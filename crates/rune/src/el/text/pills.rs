@@ -179,6 +179,8 @@ impl El {
         if inp.edit.is_plain()
             && inp.decorations.is_empty()
             && inp.decoration_strikes.is_empty()
+            && inp.decoration_double_strikes.is_empty()
+            && inp.decoration_double_underlines.is_empty()
             && inp.decoration_overlines.is_empty()
             && inp.line_fills.is_empty()
             && inp.line_widgets.is_empty()
@@ -186,6 +188,8 @@ impl El {
             // A plain field lays out and draws exactly as before rich editing existed.
             t.spans.clear();
             t.cold.strikes.clear();
+            t.cold.double_strikes.clear();
+            t.cold.double_underlines.clear();
             t.cold.overlines.clear();
             t.cold.line_fills.clear();
             t.cold.line_widgets.clear();
@@ -207,6 +211,18 @@ impl El {
         for &(start, end, color) in &inp.decoration_strikes {
             for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
                 strikes.push((ds, de, color));
+            }
+        }
+        let mut double_strikes = Vec::with_capacity(inp.decoration_double_strikes.len());
+        for &(start, end, color) in &inp.decoration_double_strikes {
+            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
+                double_strikes.push((ds, de, color));
+            }
+        }
+        let mut double_underlines = Vec::with_capacity(inp.decoration_double_underlines.len());
+        for &(start, end, color) in &inp.decoration_double_underlines {
+            for (ds, de) in inp.edit.map_range_to_display(start as usize, end as usize) {
+                double_underlines.push((ds, de, color));
             }
         }
         let mut overlines = Vec::with_capacity(inp.decoration_overlines.len());
@@ -239,6 +255,8 @@ impl El {
         }
         t.spans = flat;
         t.cold.strikes = strikes;
+        t.cold.double_strikes = double_strikes;
+        t.cold.double_underlines = double_underlines;
         t.cold.overlines = overlines;
         let mut line_widgets = Vec::with_capacity(inp.line_widgets.len());
         if !inp.line_widgets.is_empty() && !inp.edit.is_secure() && !inp.single_line {

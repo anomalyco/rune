@@ -100,6 +100,8 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
         .uncopied(0..2)
         .span_ring(0, 6, Color::WHITE, 1.0)
         .strike(0, 6, Some(Color::WHITE))
+        .double_strike(0, 6, Some(Color::WHITE))
+        .double_underline(0, 6, Some(Color::WHITE))
         .overline(0, 6, Some(Color::WHITE))
         .span_box(0..6, crate::SpanBox::new().bg(Color::WHITE))
         .no_wrap_range(0..6)
@@ -128,6 +130,8 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     assert!(c.uncopied.is_empty());
     assert!(c.rings.is_empty());
     assert!(c.strikes.is_empty());
+    assert!(c.double_strikes.is_empty());
+    assert!(c.double_underlines.is_empty());
     assert!(c.overlines.is_empty());
     assert!(c.span_boxes.is_empty());
     assert!(c.no_wrap_ranges.is_empty());
@@ -146,7 +150,35 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     let c2 = el.text.as_ref().unwrap().cold.get().unwrap();
     assert!(c2.highlights.is_empty());
     assert!(c2.isolates.is_empty());
+    assert!(c2.double_strikes.is_empty(), "set_content must clear double_strikes");
+    assert!(c2.double_underlines.is_empty(), "set_content must clear double_underlines");
     assert!(c2.line_widgets.is_empty(), "set_content must clear line_widgets");
+}
+
+#[test]
+fn double_decorations_remap_across_text_case_and_bidi_isolates() {
+    // Uppercasing "ß" (2 bytes) expands to "SS" (2 bytes); lowercasing "İ" (2 bytes) expands to "i\u{307}" (3 bytes).
+    let mut cased = spec_of(
+        text("İ total")
+            .double_underline(3, 8, Some(Color::WHITE))
+            .double_strike(0, 2, None)
+            .text_case(TextCase::Lowercase),
+    );
+    cased.apply_case();
+    assert_eq!(cased.content, "i\u{307} total");
+    assert_eq!(cased.cold.double_strikes, vec![(0, 3, None)]);
+    assert_eq!(cased.cold.double_underlines, vec![(4, 9, Some(Color::WHITE))]);
+
+    // Bidi isolate around "npm" (4..7) inserts LRI (3 bytes) and PDI (3 bytes).
+    let mut iso = spec_of(
+        text("run npm now")
+            .isolate(4..7, crate::Direction::Ltr)
+            .double_underline(4, 7, Some(Color::WHITE)) // strictly inside isolate
+            .double_strike(8, 11, None), // after isolate
+    );
+    iso.apply_isolates();
+    assert_eq!(iso.cold.double_underlines, vec![(7, 10, Some(Color::WHITE))]);
+    assert_eq!(iso.cold.double_strikes, vec![(14, 17, None)]);
 }
 
 #[test]

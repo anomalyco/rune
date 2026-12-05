@@ -130,6 +130,8 @@ fn prepare_text(
             || !t.cold.isolates.is_empty()
             || !t.cold.rings.is_empty()
             || !t.cold.strikes.is_empty()
+            || !t.cold.double_strikes.is_empty()
+            || !t.cold.double_underlines.is_empty()
             || !t.cold.overlines.is_empty()
             || !t.cold.span_boxes.is_empty()
             || !t.cold.no_wrap_ranges.is_empty()

@@ -159,16 +159,32 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn strike_decorations(
-        &self,
-        layout: &Layout<Ink>,
-        spans: &[Span],
-        strikes: &[(u32, u32, Option<Color>)],
-        default_color: Color,
-        scale: f32,
-        origin: [f32; 2],
-        out: &mut Vec<PaintedDeco>,
+        &self, layout: &Layout<Ink>, spans: &[Span], strikes: &[(u32, u32, Option<Color>)],
+        default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
     ) {
         self.line_decorations(layout, spans, strikes, default_color, scale, origin, LineDecoKind::Strike, out);
+    }
+
+    /// Double strikethrough pairs for `strikes` (`(start_byte, end_byte, color)`) in device px,
+    /// centered around the font's strikethrough midpoint on whole device pixels.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn double_strike_decorations(
+        &self, layout: &Layout<Ink>, spans: &[Span], strikes: &[(u32, u32, Option<Color>)],
+        default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
+    ) {
+        self.line_decorations(layout, spans, strikes, default_color, scale, origin, LineDecoKind::DoubleStrike, out);
+    }
+
+    /// Double underline pairs for `underlines` (`(start_byte, end_byte, color)`) in device px,
+    /// starting at the font's underline offset below the baseline on whole device pixels.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn double_underline_decorations(
+        &self, layout: &Layout<Ink>, spans: &[Span], underlines: &[(u32, u32, Option<Color>)],
+        default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
+    ) {
+        self.line_decorations(layout, spans, underlines, default_color, scale, origin, LineDecoKind::DoubleUnderline, out);
     }
 
     /// Overline lines for `overlines` (`(start_byte, end_byte, color)`) in device px, drawn along
@@ -177,14 +193,8 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn overline_decorations(
-        &self,
-        layout: &Layout<Ink>,
-        spans: &[Span],
-        overlines: &[(u32, u32, Option<Color>)],
-        default_color: Color,
-        scale: f32,
-        origin: [f32; 2],
-        out: &mut Vec<PaintedDeco>,
+        &self, layout: &Layout<Ink>, spans: &[Span], overlines: &[(u32, u32, Option<Color>)],
+        default_color: Color, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
     ) {
         self.line_decorations(layout, spans, overlines, default_color, scale, origin, LineDecoKind::Overline, out);
     }
@@ -244,14 +254,26 @@ impl TextSystem {
                 } else {
                     scan_line_deco(&line, a, b, bx0, bx1, scale, kind)
                 };
-                let fallback_off = match kind {
-                    LineDecoKind::Strike => m.line_height * 0.25,
-                    LineDecoKind::Overline => m.line_height * 0.8,
+                let fallback = match kind {
+                    LineDecoKind::Strike => (m.line_height * 0.25, scale.round().max(1.0), 0.0),
+                    LineDecoKind::Overline => (m.line_height * 0.8, scale.round().max(1.0), 0.0),
+                    LineDecoKind::DoubleUnderline => {
+                        let (h, gap) = double_stroke_and_gap(0.0, scale);
+                        (-2.0 * scale, h, gap)
+                    }
+                    LineDecoKind::DoubleStrike => {
+                        let (h, gap) = double_stroke_and_gap(0.0, scale);
+                        let top_off = m.line_height * 0.25 - scale * 0.5 + (2.0 * h + gap) * 0.5;
+                        (top_off, h, gap)
+                    }
                 };
-                let (off, h) = best.unwrap_or((fallback_off, scale.round().max(1.0)));
+                let (off, h, gap) = best.unwrap_or(fallback);
                 let x0 = origin[0] + bb.x0 as f32;
                 let y = (origin[1] + m.baseline - off).round();
                 out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, 0));
+                if gap > 0.0 {
+                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, 0));
+                }
             }
         }
     }
@@ -483,23 +505,48 @@ impl<'a> RingLookup<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum LineDecoKind { Strike, Overline }
+enum LineDecoKind { Strike, DoubleStrike, DoubleUnderline, Overline }
 
-fn line_deco_metrics(fm: &parley::FontMetrics, scale: f32, kind: LineDecoKind) -> (f32, f32) {
+/// Whole device-pixel stroke thickness and inter-stroke gap (`>= 1.0` each) so double lines stay
+/// crisp and separated across integer and fractional scales.
+fn double_stroke_and_gap(raw_size: f32, scale: f32) -> (f32, f32) {
+    let base = if raw_size > 0.0 { raw_size } else { scale };
+    let h = base.max(scale * 0.75).round().max(1.0);
+    let gap = h.max(scale.round()).max(1.0);
+    (h, gap)
+}
+
+/// Returns `(offset_above_baseline, stroke_height, gap)` in device px (`gap == 0.0` for single
+/// strokes; `gap >= 1.0` emits a second parallel stroke at `y + stroke_height + gap`).
+fn line_deco_metrics(fm: &parley::FontMetrics, scale: f32, kind: LineDecoKind) -> (f32, f32, f32) {
     match kind {
         LineDecoKind::Strike => {
             let off = if fm.strikethrough_offset != 0.0 { fm.strikethrough_offset } else { fm.ascent * 0.32 };
-            (off, fm.strikethrough_size.max(scale).round().max(1.0))
+            (off, fm.strikethrough_size.max(scale).round().max(1.0), 0.0)
+        }
+        LineDecoKind::DoubleStrike => {
+            let raw_off = if fm.strikethrough_offset != 0.0 { fm.strikethrough_offset } else { fm.ascent * 0.32 };
+            let raw_size = if fm.strikethrough_size > 0.0 { fm.strikethrough_size } else { scale };
+            let (h, gap) = double_stroke_and_gap(fm.strikethrough_size, scale);
+            // Center the two-stroke band on the single strikethrough's vertical midpoint.
+            let top_off = raw_off - raw_size * 0.5 + (2.0 * h + gap) * 0.5;
+            (top_off, h, gap)
+        }
+        LineDecoKind::DoubleUnderline => {
+            // OpenType/Parley `underline_offset` is negative below the baseline; keep at least 1 px clear.
+            let off = if fm.underline_offset < 0.0 { fm.underline_offset.min(-1.0) } else { -2.0 * scale };
+            let (h, gap) = double_stroke_and_gap(fm.underline_size, scale);
+            (off, h, gap)
         }
         LineDecoKind::Overline => {
             let h = if fm.underline_size > 0.0 { fm.underline_size } else { scale };
-            (fm.ascent, h.max(scale).round().max(1.0))
+            (fm.ascent, h.max(scale).round().max(1.0), 0.0)
         }
     }
 }
 
-fn scan_line_deco(line: &parley::Line<'_, Ink>, a: usize, b: usize, bx0: f32, bx1: f32, scale: f32, kind: LineDecoKind) -> Option<(f32, f32)> {
-    let mut best: Option<(f32, f32, f32)> = None;
+fn scan_line_deco(line: &parley::Line<'_, Ink>, a: usize, b: usize, bx0: f32, bx1: f32, scale: f32, kind: LineDecoKind) -> Option<(f32, f32, f32)> {
+    let mut best: Option<(f32, (f32, f32, f32))> = None;
     for item in line.items() {
         count_visit(Visit::StrikeItem);
         let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
@@ -507,15 +554,14 @@ fn scan_line_deco(line: &parley::Line<'_, Ink>, a: usize, b: usize, bx0: f32, bx
         let run = gr.run().text_range();
         if run.end <= a || b <= run.start { continue; }
         let overlap = (gr.offset() + gr.advance()).min(bx1) - gr.offset().max(bx0);
-        if best.is_none_or(|(prev, _, _)| overlap > prev) {
-            let (off, h) = line_deco_metrics(gr.run().font_metrics(), scale, kind);
-            best = Some((overlap, off, h));
+        if best.is_none_or(|(prev, _)| overlap > prev) {
+            best = Some((overlap, line_deco_metrics(gr.run().font_metrics(), scale, kind)));
         }
     }
-    best.map(|(_, off, h)| (off, h))
+    best.map(|(_, metrics)| metrics)
 }
 
-struct StrikeRun { order: usize, start: usize, end: usize, x0: f32, x1: f32, max_x1: f32, strike_off: f32, h: f32 }
+struct StrikeRun { order: usize, start: usize, end: usize, x0: f32, x1: f32, max_x1: f32, strike_off: f32, h: f32, gap: f32 }
 struct StrikeLine { runs: Vec<StrikeRun>, cursor: usize }
 
 impl StrikeLine {
@@ -530,8 +576,8 @@ impl StrikeLine {
             let (x0, x1) = (gr.offset(), gr.offset() + gr.advance());
             if x0 < prev_x0 { sorted = false; }
             prev_x0 = x0;
-            let (strike_off, h) = line_deco_metrics(gr.run().font_metrics(), scale, kind);
-            runs.push(StrikeRun { order, start: r.start, end: r.end, x0, x1, max_x1: x1, strike_off, h });
+            let (strike_off, h, gap) = line_deco_metrics(gr.run().font_metrics(), scale, kind);
+            runs.push(StrikeRun { order, start: r.start, end: r.end, x0, x1, max_x1: x1, strike_off, h, gap });
         }
         if !sorted {
             runs.sort_unstable_by(|a, b| a.x0.total_cmp(&b.x0).then_with(|| a.order.cmp(&b.order)));
@@ -541,28 +587,28 @@ impl StrikeLine {
         Self { runs, cursor: 0 }
     }
 
-    fn best(&mut self, a: usize, b: usize, bx0: f32, bx1: f32) -> Option<(f32, f32)> {
+    fn best(&mut self, a: usize, b: usize, bx0: f32, bx1: f32) -> Option<(f32, f32, f32)> {
         let first = seek_cursor(&self.runs, &mut self.cursor, Visit::StrikeItem, |r| r.max_x1 <= bx0);
-        let mut best: Option<(f32, usize, f32, f32)> = None;
+        let mut best: Option<(f32, usize, (f32, f32, f32))> = None;
         for r in &self.runs[first..] {
             if r.x0 >= bx1 { break; }
             count_visit(Visit::StrikeItem);
             if r.end <= a || b <= r.start || r.x1 <= bx0 { continue; }
             let overlap = r.x1.min(bx1) - r.x0.max(bx0);
-            if best.is_none_or(|(ov, ord, _, _)| overlap > ov || (overlap == ov && r.order < ord)) {
-                best = Some((overlap, r.order, r.strike_off, r.h));
+            if best.is_none_or(|(ov, ord, _)| overlap > ov || (overlap == ov && r.order < ord)) {
+                best = Some((overlap, r.order, (r.strike_off, r.h, r.gap)));
             }
         }
-        if let Some((_, _, off, h)) = best { return Some((off, h)); }
+        if let Some((_, _, metrics)) = best { return Some(metrics); }
         for r in &self.runs {
             count_visit(Visit::StrikeItem);
             if r.end <= a || b <= r.start { continue; }
             let overlap = r.x1.min(bx1) - r.x0.max(bx0);
-            if best.is_none_or(|(ov, ord, _, _)| overlap > ov || (overlap == ov && r.order < ord)) {
-                best = Some((overlap, r.order, r.strike_off, r.h));
+            if best.is_none_or(|(ov, ord, _)| overlap > ov || (overlap == ov && r.order < ord)) {
+                best = Some((overlap, r.order, (r.strike_off, r.h, r.gap)));
             }
         }
-        best.map(|(_, _, off, h)| (off, h))
+        best.map(|(_, _, metrics)| metrics)
     }
 }
 

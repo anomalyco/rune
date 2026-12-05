@@ -199,6 +199,8 @@ impl TextCold {
         self.uncopied.clear();
         self.rings.clear();
         self.strikes.clear();
+        self.double_strikes.clear();
+        self.double_underlines.clear();
         self.overlines.clear();
         self.span_boxes.clear();
         self.no_wrap_ranges.clear();
@@ -238,6 +240,12 @@ impl TextSpec {
                 (r.0, r.1) = map_range(r.0, r.1);
             }
             for r in &mut cold.strikes {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for r in &mut cold.double_strikes {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+            for r in &mut cold.double_underlines {
                 (r.0, r.1) = map_range(r.0, r.1);
             }
             for r in &mut cold.overlines {

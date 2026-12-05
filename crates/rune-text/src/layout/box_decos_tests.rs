@@ -268,3 +268,125 @@ fn overline_sits_above_strike_and_underline_splits_on_wrap_and_follows_font_size
         m_overs[1].rect[1],
     );
 }
+
+#[test]
+fn double_underline_and_double_strike_emit_crisp_parallel_pairs_across_scales() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(22.0);
+    let origin = [10.0, 20.0];
+    let src = "TOTAL amount";
+    let spans = vec![Span::new(0, 5).color(OVER_C)];
+
+    for scale in [0.75_f32, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+        let layout = ts.layout_rich(src, &spans, style, scale, None);
+        let line = layout.get(0).expect("line 0");
+        let baseline = origin[1] + line.metrics().baseline;
+        let fm = line
+            .items()
+            .find_map(|it| match it {
+                PositionedLayoutItem::GlyphRun(gr) => Some(*gr.run().font_metrics()),
+                _ => None,
+            })
+            .expect("glyph run");
+
+        let mut overs = Vec::new();
+        let mut du = Vec::new();
+        let mut ds = Vec::new();
+        ts.overline_decorations(&layout, &spans, &[(0, 5, Some(OVER_C))], Color::BLACK, scale, origin, &mut overs);
+        ts.double_underline_decorations(
+            &layout,
+            &spans,
+            &[
+                (0, 5, Some(UNDER_C)),
+                (6, src.len() as u32, None),
+                (3, 3, Some(UNDER_C)), // empty ignored
+                (5, 2, Some(UNDER_C)), // inverted ignored
+            ],
+            Color::BLACK,
+            scale,
+            origin,
+            &mut du,
+        );
+        ts.double_strike_decorations(
+            &layout,
+            &spans,
+            &[
+                (0, 5, None), // inherits covering span color (OVER_C)
+                (6, src.len() as u32, Some(STRIKE_C)),
+                (4, 4, Some(STRIKE_C)),
+                (7, 3, Some(STRIKE_C)),
+            ],
+            Color::BLACK,
+            scale,
+            origin,
+            &mut ds,
+        );
+
+        assert_eq!(du.len(), 4, "two double-underline ranges => 4 strokes at scale {scale}");
+        assert_eq!(ds.len(), 4, "two double-strike ranges => 4 strokes at scale {scale}");
+
+        // Custom color, span-inherited color, and default fallback color.
+        assert_eq!((du[0].color, du[1].color), (UNDER_C, UNDER_C));
+        assert_eq!((du[2].color, du[3].color), (Color::BLACK, Color::BLACK));
+        assert_eq!((ds[0].color, ds[1].color), (OVER_C, OVER_C));
+        assert_eq!((ds[2].color, ds[3].color), (STRIKE_C, STRIKE_C));
+
+        for (label, pair) in [("double_underline", &du[0..2]), ("double_strike", &ds[0..2])] {
+            let (top, bot) = (&pair[0], &pair[1]);
+            assert_eq!(top.rect[0], bot.rect[0], "{label} x0 mismatch at scale {scale}");
+            assert_eq!(top.rect[2], bot.rect[2], "{label} width mismatch at scale {scale}");
+            assert_eq!(top.rect[3], bot.rect[3], "{label} height mismatch at scale {scale}");
+            assert!(top.rect[2] > 0.0, "{label} positive width at scale {scale}");
+            assert!(top.rect[3] >= 1.0, "{label} thickness >= 1px at scale {scale}");
+            assert_eq!(top.rect[1].fract(), 0.0, "{label} top y crisp integer at scale {scale}");
+            assert_eq!(bot.rect[1].fract(), 0.0, "{label} bot y crisp integer at scale {scale}");
+            assert_eq!(top.rect[3].fract(), 0.0, "{label} height crisp integer at scale {scale}");
+            let gap = bot.rect[1] - (top.rect[1] + top.rect[3]);
+            assert!(gap >= 1.0 && gap.fract() == 0.0, "{label} clear gap={gap} >= 1px integer at scale {scale}");
+            assert_eq!((top.radius, bot.radius), (0.0, 0.0));
+            assert_eq!((top.corners, bot.corners), (None, None));
+        }
+
+        // Ordering: overline < double_strike < baseline < double_underline.
+        assert!(overs[0].rect[1] < ds[0].rect[1], "overline above double strike at scale {scale}");
+        assert!(ds[1].rect[1] < baseline, "double strike above baseline at scale {scale}");
+        assert!(
+            du[0].rect[1] >= baseline.round() + 1.0,
+            "double underline top y={} strictly below baseline={} at scale {scale}",
+            du[0].rect[1],
+            baseline,
+        );
+
+        // Double strike centers on the font's single-strikethrough midpoint (within half-px round).
+        let raw_off = if fm.strikethrough_offset != 0.0 { fm.strikethrough_offset } else { fm.ascent * 0.32 };
+        let raw_size = if fm.strikethrough_size > 0.0 { fm.strikethrough_size } else { scale };
+        let single_center = baseline - raw_off + raw_size * 0.5;
+        let double_center = (ds[0].rect[1] + ds[1].rect[1] + ds[1].rect[3]) * 0.5;
+        assert!(
+            (double_center - single_center).abs() <= 0.51,
+            "double strike center {double_center} tracks single strike {single_center} at scale {scale}",
+        );
+    }
+
+    // Wrapped lines emit a parallel pair per line, and mixed font sizes follow each run's metrics.
+    let wrap_src = "double decorated paragraph that wraps onto multiple visual lines";
+    let wrap_layout = ts.layout_rich(wrap_src, &[], style, 2.0, Some(160.0));
+    let mut wrap_du = Vec::new();
+    let mut wrap_ds = Vec::new();
+    ts.double_underline_decorations(&wrap_layout, &[], &[(0, wrap_src.len() as u32, Some(UNDER_C))], Color::BLACK, 2.0, origin, &mut wrap_du);
+    ts.double_strike_decorations(&wrap_layout, &[], &[(0, wrap_src.len() as u32, Some(STRIKE_C))], Color::BLACK, 2.0, origin, &mut wrap_ds);
+    assert!(wrap_du.len() >= 4 && wrap_du.len().is_multiple_of(2), "expected >=2 wrapped pairs, got {}", wrap_du.len());
+    assert_eq!(wrap_du.len(), wrap_ds.len());
+
+    let mixed = "BIG small";
+    let m_spans = vec![Span::new(0, 3).size(32.0)];
+    let m_layout = ts.layout_rich(mixed, &m_spans, style, 2.0, None);
+    let mut m_ds = Vec::new();
+    let mut m_du = Vec::new();
+    ts.double_strike_decorations(&m_layout, &m_spans, &[(0, 3, None), (4, 9, None)], Color::BLACK, 2.0, origin, &mut m_ds);
+    ts.double_underline_decorations(&m_layout, &m_spans, &[(0, 3, None), (4, 9, None)], Color::BLACK, 2.0, origin, &mut m_du);
+    assert_eq!(m_ds.len(), 4);
+    assert_eq!(m_du.len(), 4);
+    assert!(m_ds[0].rect[1] < m_ds[2].rect[1], "32pt double strike sits higher than 14pt run");
+    assert!(m_du[0].rect[3] >= m_du[2].rect[3], "32pt double underline stroke >= 14pt stroke");
+}

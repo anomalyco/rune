@@ -241,6 +241,83 @@ impl El {
         }
         self
     }
+    /// A double underline beneath bytes `start..end` in `color` (`None`: the span's or text's
+    /// colour), matching CSS `text-decoration: underline double`. Paints two parallel whole-pixel
+    /// strokes positioned from the font's underline metrics without splitting glyph runs; wrapped
+    /// lines each get their own pair. Ranges follow [`El::text_case`], [`El::isolate`] and
+    /// elision, and clear when text is concealed on secure fields. On a [`text_input`], byte
+    /// offsets are relative to `edit.text` and shift across any active IME preedit.
+    pub fn double_underline(mut self, start: usize, end: usize, color: Option<Color>) -> Self {
+        if start >= end {
+            return self;
+        }
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.decoration_double_underlines.push((start as u32, end as u32, color));
+            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text {
+            t.cold.double_underlines.push((start as u32, end as u32, color));
+        }
+        self
+    }
+    /// Double underlines `(start, end, color)` for multiple byte ranges (see
+    /// [`El::double_underline`]).
+    pub fn double_underlines(mut self, underlines: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            let before = inp.decoration_double_underlines.len();
+            inp.decoration_double_underlines.extend(
+                underlines.into_iter().filter(|&(s, e, _)| s < e).map(|(s, e, c)| (s as u32, e as u32, c)),
+            );
+            if inp.decoration_double_underlines.len() != before {
+                self.sync_input_rich();
+            }
+        } else if let Some(t) = &mut self.text {
+            for (start, end, color) in underlines {
+                if start < end {
+                    t.cold.double_underlines.push((start as u32, end as u32, color));
+                }
+            }
+        }
+        self
+    }
+    /// A double strikethrough across bytes `start..end` in `color` (`None`: the span's or text's
+    /// colour), matching CSS `text-decoration: line-through double`. Paints two parallel
+    /// whole-pixel strokes centered on the font's strikethrough metric without splitting glyph
+    /// runs; wrapped lines each get their own pair. HTML clipboard copy emits `<s>...</s>` while
+    /// plain-text copy stays untouched. Ranges follow [`El::text_case`], [`El::isolate`] and
+    /// elision, and clear when text is concealed on secure fields. On a [`text_input`], byte
+    /// offsets are relative to `edit.text` and shift across any active IME preedit.
+    pub fn double_strike(mut self, start: usize, end: usize, color: Option<Color>) -> Self {
+        if start >= end {
+            return self;
+        }
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.decoration_double_strikes.push((start as u32, end as u32, color));
+            self.sync_input_rich();
+        } else if let Some(t) = &mut self.text {
+            t.cold.double_strikes.push((start as u32, end as u32, color));
+        }
+        self
+    }
+    /// Double strikethroughs `(start, end, color)` for multiple byte ranges (see
+    /// [`El::double_strike`]).
+    pub fn double_strikes(mut self, strikes: impl IntoIterator<Item = (usize, usize, Option<Color>)>) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            let before = inp.decoration_double_strikes.len();
+            inp.decoration_double_strikes.extend(
+                strikes.into_iter().filter(|&(s, e, _)| s < e).map(|(s, e, c)| (s as u32, e as u32, c)),
+            );
+            if inp.decoration_double_strikes.len() != before {
+                self.sync_input_rich();
+            }
+        } else if let Some(t) = &mut self.text {
+            for (start, end, color) in strikes {
+                if start < end {
+                    t.cold.double_strikes.push((start as u32, end as u32, color));
+                }
+            }
+        }
+        self
+    }
     /// A paint-only [`TextHighlight`](crate::TextHighlight) over bytes of the text.
     ///
     /// Drawn from the shaped layout's glyph boxes without splitting runs, so adding, moving or

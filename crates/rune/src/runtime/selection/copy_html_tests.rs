@@ -262,3 +262,38 @@ fn an_element_that_copies_its_own_text_gives_its_html_its_text_alone_or_by_defau
     assert_eq!(text, "Alpha\nBeta");
     assert!(html.is_some_and(|h| h.contains("Alpha") && h.contains("Beta")), "no provider: the drawn text and its HTML, as before");
 }
+
+#[test]
+fn double_strike_emits_s_tag_and_double_underline_keeps_plain_and_html_clean() {
+    let mut spec = TextSpec::new("old total ok".to_owned());
+    spec.spans = vec![Span::new(0, 3).bold(), Span::new(4, 9).italic()];
+    spec.cold.double_strikes = vec![(0, 3, Some(Color::BLACK))];
+    spec.cold.double_underlines = vec![(4, 9, Some(Color::WHITE))];
+    assert_eq!(
+        inline_html(&spec, 0, spec.content.len()),
+        "<strong><s>old</s></strong> <em>total</em> ok",
+    );
+    // Partial selection inside double-struck bold range retains both outer marks.
+    assert_eq!(inline_html(&spec, 1, 6), "<strong><s>ld</s></strong> <em>to</em>");
+    // Plain text copy is untouched.
+    assert_eq!(spec.copy_slice(0, spec.content.len() as u32).as_deref(), Some("old total ok"));
+
+    // End-to-end runtime copy with text_case + bidi isolate + single & double strikes.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("doc").size(300.0, 100.0).selection_group(true).child(
+            rich("İ old total", vec![Span::new(3, 6).italic()])
+                .selectable(true)
+                .text_case(crate::TextCase::Lowercase)
+                .isolate(7..12, crate::Direction::Ltr)
+                .double_strike(3, 6, None)
+                .double_underline(7, 12, None),
+        )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("doc"));
+    rt.frame(0.0);
+    let (plain, html) = rt.copy_content().expect("selection copied");
+    assert_eq!(plain, "İ old total");
+    assert_eq!(html.as_deref(), Some("<p>İ <em><s>old</s></em> total</p>"));
+}

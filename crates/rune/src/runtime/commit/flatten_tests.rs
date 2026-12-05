@@ -419,11 +419,15 @@ fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_sty
     let field = text_input(&pw, TextStyle::new(14.0, 400.0))
         .single_line()
         .strike(2, 7, Some(st_c))
+        .double_strike(2, 7, Some(st_c))
+        .double_underline(2, 7, Some(st_c))
         .text_highlight(crate::TextHighlight::new(2..7, hi_c))
         .secure();
     let (nodes, _) = run_flatten(field, None);
     let fspec = nodes[0].text.as_ref().unwrap();
     assert!(fspec.cold.strikes.is_empty(), "masked secure input must clear strikes");
+    assert!(fspec.cold.double_strikes.is_empty(), "masked secure input must clear double_strikes");
+    assert!(fspec.cold.double_underlines.is_empty(), "masked secure input must clear double_underlines");
     assert!(fspec.cold.highlights.is_empty(), "masked secure input must clear highlights");
     assert!(fspec.cold.isolates.is_empty(), "masked secure input must clear isolates");
 

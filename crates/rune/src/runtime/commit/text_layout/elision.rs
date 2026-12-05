@@ -84,6 +84,16 @@ impl Elision {
         }).collect()
     }
 
+    /// `double_underlines` moved onto the drawn string.
+    pub(in crate::runtime) fn double_underlines(self, underlines: &[(u32, u32, Option<Color>)]) -> Vec<(u32, u32, Option<Color>)> {
+        self.strikes(underlines)
+    }
+
+    /// `double_strikes` moved onto the drawn string.
+    pub(in crate::runtime) fn double_strikes(self, strikes: &[(u32, u32, Option<Color>)]) -> Vec<(u32, u32, Option<Color>)> {
+        self.strikes(strikes)
+    }
+
     /// `overlines` moved onto the drawn string.
     pub(in crate::runtime) fn overlines(self, overlines: &[(u32, u32, Option<Color>)]) -> Vec<(u32, u32, Option<Color>)> {
         self.strikes(overlines)
