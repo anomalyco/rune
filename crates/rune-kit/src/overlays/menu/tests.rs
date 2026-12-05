@@ -489,13 +489,15 @@ fn split_context_menu_leaves_trigger_unannotated_and_anchors_to_point() {
     rt.frame(0.0);
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("bare-trigger")));
     assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("ctx-menu")));
-    let closed_area = find_a11y(&rt.accessibility_json(), "canvas-area").expect("canvas in a11y");
+    let closed_tree = rt.accessibility_json();
+    let closed_area = find_a11y(&closed_tree, "canvas-area").expect("canvas in a11y");
     assert!(closed_area.get("hasPopup").is_none());
     assert!(closed_area.get("controls").is_none());
 
     rt.update(|p, _| *p = Some(PointerPress { x: 140.0, y: 90.0 }));
     rt.frame(1.0 / 60.0);
-    let open_area = find_a11y(&rt.accessibility_json(), "canvas-area").expect("canvas in a11y");
+    let open_tree = rt.accessibility_json();
+    let open_area = find_a11y(&open_tree, "canvas-area").expect("canvas in a11y");
     assert!(open_area.get("hasPopup").is_none(), "context menu trigger must stay unannotated");
     let menu_rect = find_key(&rt, "ctx-menu").rect;
     assert!((menu_rect[0] - 140.0).abs() < 1.0 && (menu_rect[1] - 90.0).abs() < 1.0, "menu_rect={menu_rect:?}");
