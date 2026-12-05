@@ -4,6 +4,11 @@ use crate::{Acts, Kit, State};
 
 use super::{ActionButton, EditActs, action_button, editor_input, field_shell, name_field, trailing_slot};
 
+enum Leading {
+    Icon(&'static Icon),
+    El(El),
+}
+
 /// A single-line field: `TextInput::new(&s.name).placeholder("Name").on_edit(|s: &mut S| &mut s.name)`.
 ///
 /// For a visible label and wrapped help text, wrap it in [`crate::Field`] and pass `.width(None)`
@@ -20,12 +25,13 @@ pub struct TextInput {
     style: Option<TextStyle>,
     height: Option<f32>,
     width: Option<f32>,
-    leading: Option<&'static Icon>,
+    leading: Option<Leading>,
     leading_size: f32,
     plain: bool,
     trailing: Option<El>,
     copy: bool,
     clear: bool,
+    clear_label: Option<String>,
     invalid: bool,
     read_only: bool,
     auto_complete: Option<rune::AutoComplete>,
@@ -106,6 +112,7 @@ impl TextInput {
             trailing: None,
             copy: false,
             clear: false,
+            clear_label: None,
             invalid: false,
             read_only: false,
             auto_complete: None,
@@ -157,14 +164,21 @@ impl TextInput {
         self.width = w;
         self
     }
+    /// Leading static vector icon before the editor. Replaces any prior [`Self::leading`] element.
     pub fn leading_icon(mut self, i: &'static Icon) -> Self {
-        self.leading = Some(i);
+        self.leading = Some(Leading::Icon(i));
         self
     }
     /// The leading icon's side in points (default 16). The icon stays vertically centred in the
-    /// box and the text's start moves with it.
+    /// box and the text's start moves with it. Applies to [`Self::leading_icon`].
     pub fn leading_icon_size(mut self, points: f32) -> Self {
         self.leading_size = points.max(1.0);
+        self
+    }
+    /// Leading accessory element before the editor (e.g. a text prefix such as `"1:"` or a
+    /// custom icon), matching [`Self::trailing`]. Replaces any prior [`Self::leading_icon`].
+    pub fn leading(mut self, e: El) -> Self {
+        self.leading = Some(Leading::El(e));
         self
     }
     /// A borderless field for sitting inside something else, such as a header: no fill, sheen,
@@ -190,6 +204,30 @@ impl TextInput {
     }
     pub fn clear_button(mut self) -> Self {
         self.clear = true;
+        self
+    }
+    /// Custom accessible name and hover tooltip (`El::help`) for the built-in
+    /// [`Self::clear_button`], replacing the localized default (`rune::Label::Clear`, `"Clear"`).
+    /// When unset or blank, the clear button uses `rune::Label::Clear` with no tooltip. Has no
+    /// effect unless [`Self::clear_button`] is also enabled.
+    ///
+    /// ```
+    /// # use rune::TextEdit;
+    /// # use rune_kit::{Kit, TextInput};
+    /// # struct App { filter: TextEdit }
+    /// # let s = App { filter: TextEdit::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// TextInput::new(&s.filter)
+    ///     .placeholder("Filter layers")
+    ///     .clear_button()
+    ///     .clear_button_label("Clear layer filter")
+    ///     .on_edit(|s: &mut App| &mut s.filter)
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn clear_button_label(mut self, label: impl Into<String>) -> Self {
+        self.clear_label = Some(label.into());
         self
     }
     pub fn invalid(mut self, i: bool) -> Self {
@@ -287,11 +325,19 @@ impl TextInput {
         // The value stops at the box's padding: a placeholder or value longer than the box is cut
         // there, as an `input` cuts its own text, rather than running on to the border.
         let mut value = row().key("value").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y().clip_rounded(0.0);
-        if let Some(i) = self.leading {
-            value = value.child(el().key("leading").pl(m.padding_x).center().child(icon(i, self.leading_size).color(c.icon_muted)).a11y_hidden());
-        } else {
-            // With the 6 point gap after it, the text starts `padding_x` in (6 at least).
-            value = value.child(el().w((m.padding_x - 6.0).max(0.0)));
+        match self.leading {
+            Some(Leading::Icon(i)) => {
+                value = value.child(
+                    el().key("leading").pl(m.padding_x).center().child(icon(i, self.leading_size).color(c.icon_muted)).a11y_hidden(),
+                );
+            }
+            Some(Leading::El(l)) => {
+                value = value.child(row().key("leading").pl(m.padding_x).self_center().center_y().child(l));
+            }
+            None => {
+                // With the 6 point gap after it, the text starts `padding_x` in (6 at least).
+                value = value.child(el().w((m.padding_x - 6.0).max(0.0)));
+            }
         }
         value = value.child(field);
         // The editor inside carries the name; the box only routes presses to it.
@@ -309,14 +355,18 @@ impl TextInput {
             e = e.child(trailing_slot(t));
         }
         if (self.copy && !(self.secure || self.edit.is_secure())) || self.clear {
-            let (label, glyph, side, radius) = if self.clear {
-                (rune::Label::Clear, k.glyph.clear, 28.0, k.radius.md)
+            let (label, help, glyph, side, radius) = if self.clear {
+                let (label, help) = match self.clear_label.filter(|l| !l.trim().is_empty()) {
+                    Some(label) => (label.clone(), Some(label)),
+                    None => (rune::labels::label(rune::Label::Clear), None),
+                };
+                (label, help, k.glyph.clear, 28.0, k.radius.md)
             } else {
-                (rune::Label::Copy, k.glyph.copy, 20.0, k.radius.sm)
+                (rune::labels::label(rune::Label::Copy), None, k.glyph.copy, 20.0, k.radius.sm)
             };
             let mut b = action_button(
                 k,
-                ActionButton { key: "action", label, glyph, side, radius, icon_color: c.icon_muted },
+                ActionButton { key: "action", label, help, glyph, side, radius, icon_color: c.icon_muted },
                 disabled,
                 self.copy_acts,
             )

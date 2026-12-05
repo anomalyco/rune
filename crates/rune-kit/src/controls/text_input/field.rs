@@ -166,7 +166,8 @@ impl TextField {
                 k,
                 ActionButton {
                     key: "copy",
-                    label: rune::Label::Copy,
+                    label: rune::labels::label(rune::Label::Copy),
+                    help: None,
                     glyph: k.glyph.copy,
                     side: 24.0,
                     radius: k.radius.md,

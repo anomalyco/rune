@@ -125,6 +125,7 @@ fn kit_accessible_names_and_tab_words_follow_set_labels_and_respect_overrides() 
 
         // TextInput clear & copy, TextField copy.
         let ti_clear = TextInput::new(&s.edit_clear).clear_button().build(&k).key("ti-clear");
+        let ti_clear_cus = TextInput::new(&s.edit_clear).clear_button().clear_button_label("Filter leeren").build(&k).key("ti-clear-cus");
         let ti_copy = TextInput::new(&s.edit_copy).copy_button().build(&k).key("ti-copy");
         let tf_copy = TextField::new("API Key", &s.field_copy).copyable().build(&k).key("tf-copy");
 
@@ -156,7 +157,7 @@ fn kit_accessible_names_and_tab_words_follow_set_labels_and_respect_overrides() 
         let body = col().w_full().h_full().gap(4.0)
             .child(pop).child(cb_def).child(cb_cus).child(toast)
             .child(sb_busy).child(sb_attn).child(sb_unread)
-            .child(ti_clear).child(ti_copy).child(tf_copy)
+            .child(ti_clear).child(ti_clear_cus).child(ti_copy).child(tf_copy)
             .child(spin).child(load)
             .child(tabs_def).child(tabs_cus)
             .child(iz_def).child(iz_cus).child(stage);
@@ -186,6 +187,9 @@ fn kit_accessible_names_and_tab_words_follow_set_labels_and_respect_overrides() 
 
     // TextInput clear/copy & TextField copy.
     assert_eq!(by_path("ti-clear/action").label.as_deref(), Some("Leeren"));
+    assert_eq!(by_path("ti-clear/action").help, None);
+    assert_eq!(by_path("ti-clear-cus/action").label.as_deref(), Some("Filter leeren"));
+    assert_eq!(by_path("ti-clear-cus/action").help.as_deref(), Some("Filter leeren"));
     assert_eq!(by_path("ti-copy/action").label.as_deref(), Some("Kopieren"));
     assert_eq!(by_path("tf-copy/wrapper/copy").label.as_deref(), Some("Kopieren"));
 
