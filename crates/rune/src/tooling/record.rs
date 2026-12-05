@@ -81,12 +81,19 @@ impl<T> Readback<T> {
 
     /// Frames that must finish before the next `copy` has a free buffer (waits for the oldest
     /// when every buffer is in flight).
+    #[cfg(test)]
     pub(crate) fn make_room(&mut self, device: &wgpu::Device) -> Vec<(T, Vec<u8>)> {
+        self.try_make_room(device).unwrap_or_else(|e| crate::tooling::args::die(&e))
+    }
+
+    pub(crate) fn try_make_room(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
         let mut done = Vec::new();
-        if self.pending.len() >= self.slots.len() {
-            done.extend(self.pop(device, true));
+        if self.pending.len() >= self.slots.len()
+            && let Some(frame) = self.try_pop(device, true)?
+        {
+            done.push(frame);
         }
-        done
+        Ok(done)
     }
 
     /// Records a copy of `target` into the next free buffer. Call `submitted` after the encoder
@@ -113,38 +120,50 @@ impl<T> Readback<T> {
     }
 
     /// Finished frames in submission order, without waiting.
+    #[cfg(test)]
     pub(crate) fn ready(&mut self, device: &wgpu::Device) -> Vec<(T, Vec<u8>)> {
+        self.try_ready(device).unwrap_or_else(|e| crate::tooling::args::die(&e))
+    }
+
+    pub(crate) fn try_ready(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
         rune_gpu::health::poll(device, wgpu::PollType::Poll).ok();
         let mut done = Vec::new();
-        while let Some(frame) = self.pop(device, false) { done.push(frame); }
-        done
+        while let Some(frame) = self.try_pop(device, false)? { done.push(frame); }
+        Ok(done)
     }
 
     /// Waits for every frame in flight.
+    #[cfg(test)]
     pub(crate) fn finish(&mut self, device: &wgpu::Device) -> Vec<(T, Vec<u8>)> {
-        let mut done = Vec::new();
-        while let Some(frame) = self.pop(device, true) { done.push(frame); }
-        done
+        self.try_finish(device).unwrap_or_else(|e| crate::tooling::args::die(&e))
     }
 
-    fn pop(&mut self, device: &wgpu::Device, wait: bool) -> Option<(T, Vec<u8>)> {
-        let &(slot, _, mapping) = self.pending.front()?;
+    pub(crate) fn try_finish(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+        let mut done = Vec::new();
+        while let Some(frame) = self.try_pop(device, true)? { done.push(frame); }
+        Ok(done)
+    }
+
+    fn try_pop(&mut self, device: &wgpu::Device, wait: bool) -> Result<Option<(T, Vec<u8>)>, String> {
+        let Some(&(slot, _, mapping)) = self.pending.front() else { return Ok(None) };
         assert!(mapping, "Readback::submitted after submitting the copy");
         let ready = &self.slots[slot].ready;
         if !ready.load(Ordering::Acquire) {
-            if !wait { return None; }
+            if !wait { return Ok(None); }
             while !ready.load(Ordering::Acquire) {
                 match rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()) {
-                    Err(error) => crate::tooling::args::die(&format!("{error} while a frame was read back; no image was written")),
+                    Err(error) => return Err(format!("{error} while a frame was read back; no image was written")),
                     // Nothing left to wait for, and the map failed.
-                    Ok(wgpu::PollStatus::QueueEmpty) if !ready.load(Ordering::Acquire) => crate::tooling::args::die("a frame's readback failed; no image was written"),
+                    Ok(wgpu::PollStatus::QueueEmpty) if !ready.load(Ordering::Acquire) => {
+                        return Err("a frame's readback failed; no image was written".into());
+                    }
                     Ok(_) => {}
                 }
             }
         }
         let (slot, tag, _) = self.pending.pop_front().unwrap();
         let pixels = self.slots[slot].readback.take_mapped();
-        Some((tag, pixels))
+        Ok(Some((tag, pixels)))
     }
 }
 

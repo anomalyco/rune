@@ -23,12 +23,12 @@ pub(crate) fn crops_px(crops: &[[f32; 4]], scale: f32, (w, h): (u32, u32)) -> Re
 }
 
 /// Tiles `--strip`'s frames, `cols` to a row, into one PNG.
-pub(crate) fn write_strip(p: &std::path::Path, strip: &[Vec<u8>], (wp, hp): (u32, u32), crops_px: &[[u32; 4]], gap: u32, cols: usize) {
-    if strip.is_empty() { return; }
+pub(crate) fn write_strip(p: &std::path::Path, strip: &[Vec<u8>], (wp, hp): (u32, u32), crops_px: &[[u32; 4]], gap: u32, cols: usize) -> Result<(), String> {
+    if strip.is_empty() { return Ok(()); }
     let Some((sw, sh, img)) = tiled_strip(strip, (wp, hp), crops_px, gap, cols) else {
-        die(&format!("{}: the strip is too large to build", p.display()));
+        return Err(format!("{}: the strip is too large to build", p.display()));
     };
-    write_png(p, sw, sh, &img).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
+    write_png(p, sw, sh, &img).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// The whole strip's pixels, or None when its size or an offset cannot be held: every product

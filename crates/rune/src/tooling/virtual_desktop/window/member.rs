@@ -248,7 +248,7 @@ impl Member for Window {
     fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog(path) }
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog_files(paths) }
 
-    fn render(&mut self, gpu: &Gpu, slot: &Slot, px: (u32, u32), dt: f64, update_ms: f64, frame_start: Instant) {
+    fn render(&mut self, gpu: &Gpu, slot: &Slot, px: (u32, u32), dt: f64, update_ms: f64, frame_start: Instant) -> Result<(), String> {
         let mut frame = DesktopFrame {
             window: self,
             gpu,
@@ -258,8 +258,13 @@ impl Member for Window {
             update_ms,
             frame_start,
             encoded_stamp: None,
+            error: None,
         };
         host_step::run(&mut frame);
+        match frame.error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn flush_interaction(&mut self) { self.app.rt_mut().interaction_flush(); }
@@ -287,6 +292,7 @@ struct DesktopFrame<'a> {
     update_ms: f64,
     frame_start: Instant,
     encoded_stamp: Option<Instant>,
+    error: Option<String>,
 }
 
 impl DesktopFrame<'_> {
@@ -322,11 +328,19 @@ impl FrameHost for DesktopFrame<'_> {
     #[inline]
     fn reblend(&mut self) -> bool {
         let format = self.target_format();
-        let renderer = self.window.renderer.get_or_insert_with(|| {
-            let mut renderer = Renderer::try_new(&self.gpu.device, format).unwrap_or_else(|e| crate::tooling::args::die(&e));
-            renderer.attach_gpu(self.gpu);
-            renderer
-        });
+        if self.window.renderer.is_none() {
+            match Renderer::try_new(&self.gpu.device, format) {
+                Ok(mut renderer) => {
+                    renderer.attach_gpu(self.gpu);
+                    self.window.renderer = Some(renderer);
+                }
+                Err(err) => {
+                    self.error = Some(err);
+                    return false;
+                }
+            }
+        }
+        let renderer = self.window.renderer.as_mut().unwrap();
         crate::window::rebuild_renderer_core(&self.gpu.device, renderer, format, self.window.app.rt_mut());
         true
     }

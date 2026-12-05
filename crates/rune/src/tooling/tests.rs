@@ -503,7 +503,8 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
     assert!(below[0] < 112 && below[0] == below[2], "a soft shadow under the window: {below:?}");
     assert_eq!(px(180, 146), [128, 128, 128, 255], "no shadow when the window asks for none");
     assert_eq!(px(4, 156), [128, 128, 128, 255], "the backdrop elsewhere");
-    let run = headless_run().unwrap();
+    assert!(headless_run().is_none(), "try_run_windows_with_args must not leave headless_run() latched");
+    let run = headless_run::last_scoped().unwrap();
     assert_eq!(run.desktop(), Some(backdrop.as_path()));
     let frames = run.windows_at(0.5);
     let back = frames.iter().find(|f| f.key == "back").unwrap();
@@ -551,7 +552,7 @@ fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl
     crate::try_run_windows_with_args(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows()).unwrap();
     let png = ::image::open(&snap).unwrap().into_rgba8();
     std::fs::remove_dir_all(&dir).unwrap();
-    (png, headless_run().unwrap())
+    (png, headless_run::last_scoped().unwrap())
 }
 
 /// Window pixels at (20, 20) to (120, 80) of the output, and at (160, 40) to (220, 100).
@@ -696,7 +697,7 @@ fn reopen_case(script: &str, accessory: bool, windows: impl FnOnce() -> Vec<crat
     let options = crate::RunOptions { accessory };
     crate::try_run_windows_with_args(options, args.map(String::from), move |_| windows()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    headless_run().unwrap()
+    headless_run::last_scoped().unwrap()
 }
 
 #[test]

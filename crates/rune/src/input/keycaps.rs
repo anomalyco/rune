@@ -173,10 +173,15 @@ pub(crate) struct Overlay {
 
 #[cfg(any(debug_assertions, feature = "keys-overlay"))]
 impl Overlay {
+    #[cfg(test)]
     pub(crate) fn new(size: (f32, f32), scale: f32, keys: Option<Corner>, theme: Option<bool>, pointer: bool) -> Overlay {
+        Self::try_new(size, scale, keys, theme, pointer).unwrap()
+    }
+
+    pub(crate) fn try_new(size: (f32, f32), scale: f32, keys: Option<Corner>, theme: Option<bool>, pointer: bool) -> Result<Overlay, String> {
         let scene = Scene { corner: keys.unwrap_or_default(), ..Scene::default() };
         let rt = Runtime::new(scene, view, size, Env::new(true, scale));
-        Overlay { rt, keys: keys.map(|_| Keycaps::default()), ripples: pointer.then(|| (Vec::new(), 0)), theme }
+        Ok(Overlay { rt, keys: keys.map(|_| Keycaps::default()), ripples: pointer.then(|| (Vec::new(), 0)), theme })
     }
 
     pub(crate) fn set_srgb_blend(&mut self, enabled: bool) {
@@ -372,8 +377,8 @@ pub(crate) struct Overlay(std::convert::Infallible);
 
 #[cfg(not(any(debug_assertions, feature = "keys-overlay")))]
 impl Overlay {
-    pub(crate) fn new(_: (f32, f32), _: f32, _: Option<Corner>, _: Option<bool>, _: bool) -> Overlay {
-        crate::tooling::die("--keys and --pointer need Rune's `keys-overlay` feature in a release build (rune = { ..., features = [\"keys-overlay\"] }); debug builds always have it")
+    pub(crate) fn try_new(_: (f32, f32), _: f32, _: Option<Corner>, _: Option<bool>, _: bool) -> Result<Overlay, String> {
+        Err("--keys and --pointer need Rune's `keys-overlay` feature in a release build (rune = { ..., features = [\"keys-overlay\"] }); debug builds always have it".into())
     }
     pub(crate) fn set_srgb_blend(&mut self, _: bool) { match self.0 {} }
     pub(crate) fn key(&mut self, _: f64, _: &KeyEvent) { match self.0 {} }

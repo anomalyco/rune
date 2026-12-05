@@ -70,13 +70,13 @@ fn catalog_capture_crop_resolves_after_layout_and_pads_even_at_frame_edge() {
     let mut rt = crate::Runtime::new(false, view, (31.0, 23.0), crate::Env::new(true, 1.0));
     rt.frame(0.0);
     let a = args(&["--video", "out.mp4", "--crop", "target"]);
-    assert_eq!(crop::clip_rect(rt.core(), &a, 1.0, (31, 23)), Some([7, 9, 22, 14]));
+    assert_eq!(crop::clip_rect(rt.core(), &a, 1.0, (31, 23)).unwrap(), Some([7, 9, 22, 14]));
     assert_eq!(crop::even([2, 3, 1, 1]), [2, 3, 2, 2]);
     let px = vec![255; 3 * 3 * 4];
     let padded = crop::padded(&px, (3, 3), [2, 2, 2, 2]);
     assert_eq!(&padded[..4], &[255; 4]);
     assert_eq!(&padded[4..], &[0; 12]);
-    assert!(crop::clip_rect(rt.core(), &args(&["--playground", "--video", "out.mp4"]), 1.0, (31, 23)).is_none());
+    assert!(crop::clip_rect(rt.core(), &args(&["--playground", "--video", "out.mp4"]), 1.0, (31, 23)).unwrap().is_none());
 }
 
 #[test]

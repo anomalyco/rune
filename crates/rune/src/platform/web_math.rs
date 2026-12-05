@@ -504,7 +504,8 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     // it does not trigger Wake::App's invalidate and redundant redraw.
     rt.set_live_waker(live_wake);
     if let Some(attach) = attach_playground {
-        attach(&mut rt, playground, &spec, None, None, true);
+        attach(&mut rt, playground, &spec, None, None, true)
+            .unwrap_or_else(|e| crate::tooling::die(&e));
     }
     rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
     rt.track_marks = compositor.is_some();
@@ -539,7 +540,8 @@ pub(crate) fn start_web_runtime<S: 'static>(
         // it does not trigger Wake::App's invalidate and redundant redraw.
         rt.set_live_waker(live_wake);
         if let Some(attach) = attach_playground {
-            attach(&mut rt, playground, &spec, None, None, true);
+            attach(&mut rt, playground, &spec, None, None, true)
+                .unwrap_or_else(|e| crate::tooling::die(&e));
         }
         rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
         rt.track_marks = compositor.is_some();

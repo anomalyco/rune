@@ -27,7 +27,7 @@ thread_local! {
 }
 
 /// Forgets the previous run's windows and displays, at the start of a run.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
 pub(crate) fn reset() {
     WINDOWS.with(|windows| windows.borrow_mut().clear());
     LAST.with(|last| last.borrow_mut().clear());
@@ -45,6 +45,30 @@ pub(crate) fn track(window: &Arc<Window>) {
 /// Keeps `displays` as the displays last read (the headless run's virtual desktop).
 pub(crate) fn remember(displays: &[Display]) {
     LAST.with(|last| *last.borrow_mut() = displays.to_vec());
+}
+
+/// Saves and restores the thread-local `LAST` display list on drop (including during unwind) so
+/// scoped headless `try_run*` calls never leak virtual displays into later calls on the same
+/// thread.
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+#[must_use = "hold the guard for the duration of the scoped headless run"]
+pub(crate) struct DisplaysGuard {
+    prev: Vec<Display>,
+}
+
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+impl DisplaysGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = LAST.with(|last| last.borrow().clone());
+        Self { prev }
+    }
+}
+
+impl Drop for DisplaysGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        LAST.with(|last| *last.borrow_mut() = prev);
+    }
 }
 
 /// The displays connected now, with the fields a `run_windows` factory gets: native id, name,

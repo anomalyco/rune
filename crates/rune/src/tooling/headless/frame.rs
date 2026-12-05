@@ -100,11 +100,15 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) cpu_ms: Vec<f64>,
     pub(super) anim_ms: Vec<f64>,
     pub(super) rest_ms: Vec<f64>,
+    pub(super) error: Option<String>,
     #[cfg(feature = "frame-profile")]
     pub(super) profile: crate::frame::profile::Log,
 }
 
 impl HeadlessLoop<'_> {
+    fn record_error(&mut self, err: String) {
+        self.error.get_or_insert(err);
+    }
     #[inline]
     fn reblend_offscreen(&mut self, rt: &mut RuntimeCore) {
         let rt_srgb = rt.srgb_blend();
@@ -149,7 +153,7 @@ pub(super) struct HeadlessFrame<'a, 'b, F> {
     pub(super) fp_events: usize,
 }
 
-impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
+impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessFrame<'_, '_, F> {
     type Drawable = ();
     type Prepared = PreparedHeadlessFrame;
 
@@ -408,16 +412,31 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
             alpha.draw(&mut prepared.encoder, &s.target.view);
         }
         if !s.crop_locked && self.k >= s.start_frame {
-            s.clip_crop.set(crop::clip_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)));
-            if let Some(trace) = &mut s.trace { trace.crop(s.clip_crop.get(), s.scale); }
+            match crop::clip_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)) {
+                Ok(rect) => {
+                    s.clip_crop.set(rect);
+                    if let Some(trace) = &mut s.trace { trace.crop(rect, s.scale); }
+                }
+                Err(err) => s.record_error(err),
+            }
             s.crop_locked = true;
         }
         if prepared.shot.shot.snap {
-            s.snap_crop.set(crop::snap_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)));
+            match crop::snap_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)) {
+                Ok(rect) => s.snap_crop.set(rect),
+                Err(err) => s.record_error(err),
+            }
         }
         if self.want_pixels {
-            for (shot, px) in s.readback.make_room(&s.gpu.device) { (self.deliver)(shot, px); }
-            s.readback.copy(&mut prepared.encoder, &s.target, prepared.shot);
+            match s.readback.try_make_room(&s.gpu.device) {
+                Ok(done) => {
+                    for (shot, px) in done {
+                        if let Err(err) = (self.deliver)(shot, px) { s.record_error(err); }
+                    }
+                    s.readback.copy(&mut prepared.encoder, &s.target, prepared.shot);
+                }
+                Err(err) => s.record_error(err),
+            }
         }
         comp_animating
     }
@@ -493,19 +512,32 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         if let Some(g) = s.gate.as_mut() { self.app.gate_frame(g, info.animating); }
         if self.first_pixels {
             let wait = crate::time::now();
-            let done = s.readback.finish(&s.gpu.device);
-            s.in_flight.clear();
-            let marker = json!({
-                "headless_ms": s.launched.elapsed().as_secs_f64() * 1000.0,
-                "state_ms": s.state_ms, "runtime_ms": s.runtime_ms, "gpu_init_ms": s.init_ms,
-                "frame_cpu_ms": ms, "readback_ms": wait.elapsed().as_secs_f64() * 1000.0,
-                "pixel_bytes": done.last().map_or(0, |(_, px)| px.len()),
-            });
-            println!("rune-first-pixels {marker}");
-            std::io::stdout().flush().unwrap();
-            for (shot, px) in done { (self.deliver)(shot, px); }
+            match s.readback.try_finish(&s.gpu.device) {
+                Ok(done) => {
+                    s.in_flight.clear();
+                    let marker = json!({
+                        "headless_ms": s.launched.elapsed().as_secs_f64() * 1000.0,
+                        "state_ms": s.state_ms, "runtime_ms": s.runtime_ms, "gpu_init_ms": s.init_ms,
+                        "frame_cpu_ms": ms, "readback_ms": wait.elapsed().as_secs_f64() * 1000.0,
+                        "pixel_bytes": done.last().map_or(0, |(_, px)| px.len()),
+                    });
+                    println!("rune-first-pixels {marker}");
+                    std::io::stdout().flush().unwrap();
+                    for (shot, px) in done {
+                        if let Err(err) = (self.deliver)(shot, px) { s.record_error(err); }
+                    }
+                }
+                Err(err) => s.record_error(err),
+            }
         } else if self.want_pixels {
-            for (shot, px) in s.readback.ready(&s.gpu.device) { (self.deliver)(shot, px); }
+            match s.readback.try_ready(&s.gpu.device) {
+                Ok(done) => {
+                    for (shot, px) in done {
+                        if let Err(err) = (self.deliver)(shot, px) { s.record_error(err); }
+                    }
+                }
+                Err(err) => s.record_error(err),
+            }
         }
         s.in_flight.pace(&s.gpu.device);
         if self.k == s.snap_frame
@@ -530,12 +562,14 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
                 }
                 crate::tooling::apply_tree_hook(&mut tree);
                 let text = serde_json::to_string_pretty(&tree).unwrap();
-                if at_snap {
-                    crate::tooling::write_tree_file(base, &text);
+                if at_snap && let Err(err) = crate::tooling::try_write_tree_file(base, &text) {
+                    s.record_error(err);
                 }
                 for &(frame, idx) in &s.tree_frames {
-                    if frame == self.k {
-                        crate::tooling::write_tree_file(&crate::tooling::tree_at_path(base, idx), &text);
+                    if frame == self.k
+                        && let Err(err) = crate::tooling::try_write_tree_file(&crate::tooling::tree_at_path(base, idx), &text)
+                    {
+                        s.record_error(err);
                     }
                 }
             }

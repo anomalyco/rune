@@ -90,7 +90,7 @@ pub(crate) trait Member {
     fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError>;
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError>;
     /// Draws its frame into `slot`, `px` device pixels.
-    fn render(&mut self, gpu: &Gpu, slot: &Slot, px: (u32, u32), dt: f64, update_ms: f64, frame_start: Instant);
+    fn render(&mut self, gpu: &Gpu, slot: &Slot, px: (u32, u32), dt: f64, update_ms: f64, frame_start: Instant) -> Result<(), String>;
     fn flush_interaction(&mut self);
     fn backdrop_dark(&self) -> Option<bool>;
     fn tree(&self, t: f64) -> Value;
@@ -301,9 +301,9 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    pub(crate) fn new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Self {
+    pub(crate) fn new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Result<Self, crate::tooling::StartError> {
         let WindowSpec { key, mut app, options, .. } = spec;
-        let own = app.resolve_args(inherited_window_args(args, selected));
+        let own = app.try_resolve_args(inherited_window_args(args, selected))?;
         let (initial_gpu, comp) = (app.gpu.take().map(Arc::new), app.compositor.take());
         let on_ready = app.on_ready.take().filter(|_| args.realtime);
         let on_frame_encoded = app.on_frame_encoded.take();
@@ -319,7 +319,9 @@ impl Window {
         let shared_defaults = SharedWindowDefaults::from_app(&app);
         let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
-        let (spec, state, shared, mut runtime) = app.into_parts(own.scene.as_deref());
+        let (spec, state, shared, mut runtime) = app
+            .try_into_parts(own.scene.as_deref())
+            .map_err(crate::tooling::StartError::Headless)?;
         runtime.respect_user_font_smoothing = false;
         if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
         let shortcuts = crate::shortcuts::Guard::attach(&shared, Arc::new(|| {}), true, false);
@@ -330,7 +332,8 @@ impl Window {
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, Env::new(dark, scale), Arc::new(|| {}), Some(runtime));
         rt.core_mut().set_window_key(Some(&key));
         if let Some(attach) = attach_playground {
-            attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false);
+            attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false)
+                .map_err(crate::tooling::StartError::Headless)?;
         }
         let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.core.clone());
         let rt = match shared_state {
@@ -338,7 +341,7 @@ impl Window {
             None => HostRuntime::Owned(rt),
         };
         let typed = Box::new(TypedDesktopApp { rt, shared, shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_reopen, on_power });
-        Self::from_app(typed, WindowInit {
+        Ok(Self::from_app(typed, WindowInit {
             key,
             shared_core,
             shortcuts_core,
@@ -366,7 +369,7 @@ impl Window {
             keep_running,
             main,
             size,
-        })
+        }))
     }
 
     pub(super) fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {

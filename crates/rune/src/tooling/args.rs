@@ -161,57 +161,68 @@ impl Args {
     }
 
     pub fn parse() -> Args {
-        #[cfg(target_arch = "wasm32")]
-        {
-            EXTRA.set(Vec::new()).ok();
-            Args::defaults()
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let argv = process_argv();
-            let (args, extra) = Args::parse_process_argv(argv, dev_tooling_enabled());
-            EXTRA.set(extra).ok();
-            args
-        }
+        let (args, extra) = unwrap_parsed(Args::try_parse_process_split());
+        EXTRA.set(extra).ok();
+        args
     }
 
     /// Parses `argv` (without the program name); unrecognised arguments become `extra_args`.
     pub fn parse_from(argv: Vec<String>) -> Args {
-        let (args, extra) = Args::parse_split(argv);
+        let (args, extra) = unwrap_parsed(Args::try_parse_from(argv));
         EXTRA.set(extra).ok();
         args
+    }
+
+    /// Fallibly parses `argv` (without the program name), leaving `EXTRA` untouched.
+    pub(crate) fn try_parse_from(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
+        Args::try_parse_split(argv)
+    }
+
+    /// Fallibly parses the process command line, leaving `EXTRA` untouched.
+    pub(crate) fn try_parse_process_split() -> Result<(Args, Vec<String>), StartError> {
+        #[cfg(target_arch = "wasm32")]
+        { Ok((Args::defaults(), Vec::new())) }
+        #[cfg(not(target_arch = "wasm32"))]
+        { Args::try_parse_process_argv(process_argv(), dev_tooling_enabled()) }
     }
 
     /// The process's arguments, leaving `extra_args` unset so an app's own `App::args` can still
     /// set it.
     fn parse_process() -> Args {
-        #[cfg(target_arch = "wasm32")]
-        { Args::defaults() }
-        #[cfg(not(target_arch = "wasm32"))]
-        { Args::parse_process_argv(process_argv(), dev_tooling_enabled()).0 }
+        unwrap_parsed(Args::try_parse_process_split()).0
     }
 
     /// Splits a process command line into Rune's flags and app arguments. When `dev_tooling` is
     /// false (a release build without Rune's `tooling` or `hot` feature), Rune parses no process
     /// flags and leaves every argument untouched for the app (`extra_args`).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
+        unwrap_parsed(Args::try_parse_process_argv(argv, dev_tooling))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn try_parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> Result<(Args, Vec<String>), StartError> {
         if dev_tooling {
-            Args::parse_split(argv)
+            Args::try_parse_split(argv)
         } else {
-            (Args::defaults(), argv)
+            Ok((Args::defaults(), argv))
         }
     }
 
-    fn parse_split(argv: Vec<String>) -> (Args, Vec<String>) {
+    fn try_parse_split(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
         #[cfg(feature = "hot")]
         crate::hot::enable_from_env();
         let mut a = Args::defaults();
         let mut extra = Vec::new();
         let mut i = 0;
-        let val = |i: &mut usize| -> String {
+        let val = |i: &mut usize| -> Result<String, StartError> {
             *i += 1;
-            argv.get(*i).cloned().unwrap_or_else(|| die(&format!("{} needs a value", argv[*i - 1])))
+            argv.get(*i)
+                .cloned()
+                .ok_or_else(|| StartError::Headless(format!("{} needs a value", argv[*i - 1])))
+        };
+        let num_val = |s: &str| -> Result<f64, StartError> {
+            try_num(s).map_err(StartError::Headless)
         };
         use super::flags::{FlagId, lookup_flag};
         while i < argv.len() {
@@ -219,46 +230,46 @@ impl Args {
                 #[cfg(feature = "hot")]
                 Some(FlagId::Hot) => crate::hot::enable(),
                 #[cfg(feature = "hot")]
-                Some(FlagId::SnapOnPatch) => a.snap_on_patch = Some(val(&mut i).into()),
+                Some(FlagId::SnapOnPatch) => a.snap_on_patch = Some(val(&mut i)?.into()),
                 #[cfg(feature = "hot")]
-                Some(FlagId::HotControl) => a.hot_control = Some(val(&mut i).into()),
-                Some(FlagId::Snap) => a.snap = Some(val(&mut i).into()),
-                Some(FlagId::Scene) => a.scene = Some(val(&mut i)),
+                Some(FlagId::HotControl) => a.hot_control = Some(val(&mut i)?.into()),
+                Some(FlagId::Snap) => a.snap = Some(val(&mut i)?.into()),
+                Some(FlagId::Scene) => a.scene = Some(val(&mut i)?),
                 Some(FlagId::Playground) => a.playground = Some(crate::playground::arg(&argv, &mut i)),
-                Some(FlagId::Variant) => a.variant = Some(val(&mut i)),
+                Some(FlagId::Variant) => a.variant = Some(val(&mut i)?),
                 Some(FlagId::WholeWindow) => a.whole_window = true,
                 Some(FlagId::Settle) => a.settle = true,
                 Some(FlagId::At) => {
-                    let v = val(&mut i);
+                    let v = val(&mut i)?;
                     a.at_mark = mark_time(&v);
-                    a.at = a.at_mark.is_none().then(|| num(&v));
+                    a.at = if a.at_mark.is_none() { Some(num_val(&v)?) } else { None };
                 }
-                Some(FlagId::Size) => a.size = Some(parse_size(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                Some(FlagId::Theme) => a.theme = Some(val(&mut i)),
-                Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                Some(FlagId::Script) => a.script = Some(val(&mut i).into()),
-                Some(FlagId::Frames) => a.frames = Some(num(&val(&mut i)) as usize),
+                Some(FlagId::Size) => a.size = Some(parse_size(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Theme) => a.theme = Some(val(&mut i)?),
+                Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Script) => a.script = Some(val(&mut i)?.into()),
+                Some(FlagId::Frames) => a.frames = Some(num_val(&val(&mut i)?)? as usize),
                 Some(FlagId::Start) => {
-                    let v = val(&mut i);
+                    let v = val(&mut i)?;
                     a.start_mark = mark_time(&v);
-                    if a.start_mark.is_none() { a.start = num(&v); }
+                    if a.start_mark.is_none() { a.start = num_val(&v)?; }
                 }
-                Some(FlagId::Fps) => a.fps = num(&val(&mut i)),
-                Some(FlagId::VideoFps) => a.video_fps = Some(num(&val(&mut i))),
+                Some(FlagId::Fps) => a.fps = num_val(&val(&mut i)?)?,
+                Some(FlagId::VideoFps) => a.video_fps = Some(num_val(&val(&mut i)?)?),
                 Some(FlagId::Seekable) => a.seekable = true,
-                Some(FlagId::UntilIdle) => a.until_idle = Some(num(&val(&mut i))),
-                Some(FlagId::MaxDuration) => a.max_duration = Some(num(&val(&mut i))),
-                Some(FlagId::ClipOut) => a.clip_out = Some(val(&mut i).into()),
+                Some(FlagId::UntilIdle) => a.until_idle = Some(num_val(&val(&mut i)?)?),
+                Some(FlagId::MaxDuration) => a.max_duration = Some(num_val(&val(&mut i)?)?),
+                Some(FlagId::ClipOut) => a.clip_out = Some(val(&mut i)?.into()),
                 Some(FlagId::StageOnly) => a.stage_only = true,
                 Some(FlagId::Json) => a.json = true,
                 Some(FlagId::ListStories) => a.list_stories = Some(crate::playground::arg(&argv, &mut i).map(Into::into)),
-                Some(FlagId::Out) => a.out = Some(val(&mut i).into()),
-                Some(FlagId::Video) => a.video = Some(val(&mut i).into()),
+                Some(FlagId::Out) => a.out = Some(val(&mut i)?.into()),
+                Some(FlagId::Video) => a.video = Some(val(&mut i)?.into()),
                 Some(FlagId::Duration) => {
-                    let v = val(&mut i);
-                    a.duration = Some(if v == "auto" { Length::Auto } else { Length::Seconds(num(&v)) });
+                    let v = val(&mut i)?;
+                    a.duration = Some(if v == "auto" { Length::Auto } else { Length::Seconds(num_val(&v)?) });
                 }
                 Some(FlagId::Keys) => {
                     let corner = argv.get(i + 1).and_then(|v| crate::input::keycaps::Corner::parse(v));
@@ -266,60 +277,62 @@ impl Args {
                     a.keys = Some(corner.unwrap_or_default());
                 }
                 Some(FlagId::KeysTheme) => {
-                    let v = val(&mut i);
-                    a.keys_theme = crate::input::keycaps::parse_theme(&v).unwrap_or_else(|| die("--keys-theme is auto, light or dark"));
+                    let v = val(&mut i)?;
+                    a.keys_theme = crate::input::keycaps::parse_theme(&v)
+                        .ok_or_else(|| StartError::Headless("--keys-theme is auto, light or dark".into()))?;
                 }
                 Some(FlagId::Pointer) => a.pointer = true,
-                Some(FlagId::Desktop) => a.desktop = Some(val(&mut i).into()),
-                Some(FlagId::Tree) => a.tree = Some(val(&mut i).into()),
-                Some(FlagId::TreeAt) => a.tree_at = parse_tree_at(&val(&mut i)).unwrap_or_else(|e| die(&e)),
-                Some(FlagId::Html) => a.html = Some(val(&mut i).into()),
-                Some(FlagId::HtmlTemplate) => a.html_template = Some(val(&mut i).into()),
+                Some(FlagId::Desktop) => a.desktop = Some(val(&mut i)?.into()),
+                Some(FlagId::Tree) => a.tree = Some(val(&mut i)?.into()),
+                Some(FlagId::TreeAt) => a.tree_at = parse_tree_at(&val(&mut i)?).map_err(StartError::Headless)?,
+                Some(FlagId::Html) => a.html = Some(val(&mut i)?.into()),
+                Some(FlagId::HtmlTemplate) => a.html_template = Some(val(&mut i)?.into()),
                 Some(FlagId::HtmlWidths) => {
-                    let v = val(&mut i);
-                    a.html_widths = v.split(',').map(|w| positive(w).unwrap_or_else(|| die(&format!("--html-widths is a list of widths above 0: {v}")))).collect();
+                    let v = val(&mut i)?;
+                    a.html_widths = v.split(',')
+                        .map(|w| positive(w).ok_or_else(|| StartError::Headless(format!("--html-widths is a list of widths above 0: {v}"))))
+                        .collect::<Result<_, _>>()?;
                 }
-                Some(FlagId::Trace) => a.trace = Some(val(&mut i).into()),
+                Some(FlagId::Trace) => a.trace = Some(val(&mut i)?.into()),
                 Some(FlagId::Native) => a.native = true,
                 Some(FlagId::Realtime) => a.realtime = true,
-                Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i).into()),
+                Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i)?.into()),
                 Some(FlagId::TraceAll) => a.trace_all = true,
-                Some(FlagId::Strip) => a.strip = Some(val(&mut i).into()),
+                Some(FlagId::Strip) => a.strip = Some(val(&mut i)?.into()),
                 Some(FlagId::Crop) => {
-                    let v = val(&mut i);
+                    let v = val(&mut i)?;
                     match v.split(',').map(|s| s.trim().parse::<f32>()).collect::<Result<Vec<_>, _>>() {
                         Ok(r) if r.len() == 4 => a.crops.push([r[0], r[1], r[2], r[3]]),
-                        _ if v.contains(',') => die("--crop is x,y,w,h in points, or an element's key or path"),
+                        _ if v.contains(',') => return Err(StartError::Headless("--crop is x,y,w,h in points, or an element's key or path".into())),
                         _ => a.crop_key = Some(v),
                     }
                 }
-                Some(FlagId::Cols) => a.cols = (num(&val(&mut i)) as usize).max(1),
-                Some(FlagId::Every) => a.every = (num(&val(&mut i)) as usize).max(1),
+                Some(FlagId::Cols) => a.cols = (num_val(&val(&mut i)?)? as usize).max(1),
+                Some(FlagId::Every) => a.every = (num_val(&val(&mut i)?)? as usize).max(1),
                 Some(FlagId::ListScenes) => a.list_scenes = true,
                 Some(FlagId::FirstPixels) => a.first_pixels = true,
-                Some(FlagId::Window) => a.window = Some(val(&mut i)),
+                Some(FlagId::Window) => a.window = Some(val(&mut i)?),
                 Some(FlagId::ListWindows) => a.list_windows = true,
                 Some(FlagId::Chrome) => a.chrome_overlay = true,
-                Some(FlagId::CpuBoot) => a.cpu_boot = Some(val(&mut i).into()),
-                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = (num(&val(&mut i)) as usize).max(1),
-                Some(FlagId::Help) => {
-                    eprintln!("{}", *HELP);
-                    std::process::exit(0);
-                }
+                Some(FlagId::CpuBoot) => a.cpu_boot = Some(val(&mut i)?.into()),
+                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = (num_val(&val(&mut i)?)? as usize).max(1),
+                Some(FlagId::Help) => return Err(StartError::Help),
                 None => {
                     #[cfg(not(feature = "hot"))]
                     if matches!(argv[i].as_str(), "--hot" | "--snap-on-patch" | "--hot-control") {
-                        die("live editing requires the rune/hot feature; use scripts/rune-dev");
+                        return Err(StartError::Headless("live editing requires the rune/hot feature; use scripts/rune-dev".into()));
                     }
                     extra.push(argv[i].clone());
                 }
             }
             i += 1;
         }
-        a.validate().unwrap_or_else(|e| die(e));
+        a.validate().map_err(|e| StartError::Headless(e.into()))?;
         // Parsed here, before any window opens: an unreadable or malformed file ends the run now.
-        if a.window_script.is_some() { super::read_window_script(&a); }
-        (a, extra)
+        if a.window_script.is_some() {
+            super::try_read_window_script(&a).map_err(StartError::Headless)?;
+        }
+        Ok((a, extra))
     }
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
@@ -409,13 +422,24 @@ pub fn is_headless() -> bool {
 /// ([`super::flags::help_text`]), so help and flags can't drift.
 pub(super) static HELP: std::sync::LazyLock<String> = std::sync::LazyLock::new(super::flags::help_text);
 
+pub(super) fn unwrap_parsed<T>(result: Result<T, StartError>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(StartError::Help) => {
+            eprintln!("{}", *HELP);
+            std::process::exit(0);
+        }
+        Err(error) => die(&error.message()),
+    }
+}
+
 pub(crate) fn die(msg: &str) -> ! {
     eprintln!("{msg}");
     std::process::exit(2)
 }
 
-pub(crate) fn num(s: &str) -> f64 {
-    s.trim().parse().unwrap_or_else(|_| die(&format!("not a number: {s}")))
+pub(crate) fn try_num(s: &str) -> Result<f64, String> {
+    s.trim().parse().map_err(|_| format!("not a number: {s}"))
 }
 
 fn positive(s: &str) -> Option<f32> {
