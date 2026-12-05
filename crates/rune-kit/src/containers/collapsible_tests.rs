@@ -397,7 +397,7 @@ fn accordion_consumes_disclosure_and_preserves_golden_without_controls() {
     let dis_trig = req_a11y(item1, "trigger");
     assert!(states(dis_trig).contains(&"disabled"));
     assert!(actions(dis_trig).is_empty());
-    let dis_rect = find_el(&rt, "/acc/item1/trigger").rect;
+    let dis_rect = find_el(&rt, "acc/item1/trigger").rect;
     click_rect(&mut rt, dis_rect);
     assert_eq!(rt.state.disabled_toggles, 0);
 }

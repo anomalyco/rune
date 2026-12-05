@@ -188,8 +188,11 @@ fn rtl_tab_strip_fades_latin_titles_at_right_and_arabic_titles_at_left() {
         assert_eq!(fade[2], 0.0, "Arabic title must NOT fade on right edge (rtl={rtl}): {fade:?}");
 
         // Hovered inactive Latin tab in RTL: hovered fading row also fades on RIGHT, never left.
+        // Give the viewport room below the 40 pt strip so the automatic truncation tooltip opened
+        // at `help_delay` (0.5 s) during `settle` places beneath the tab rather than clamping over
+        // `hovered.rect` and mixing unfaded tooltip glyphs into `glyphs_in`.
         if rtl {
-            let mut rt = Runtime::new(S { active: "arabic".into(), rtl: true }, view, (360.0, 40.0), Env::new(true, 1.0));
+            let mut rt = Runtime::new(S { active: "arabic".into(), rtl: true }, view, (360.0, 120.0), Env::new(true, 1.0));
             settle(&mut rt);
             let (tx, ty) = rt.find("t-latin").unwrap();
             rt.pointer_move(tx, ty);
