@@ -348,7 +348,7 @@ fn drop_and_cancel_ungrab_before_finishing_while_keeping_source_window_alive_for
     assert!(fin_fx.contains(&Effect::Complete { drag_id: 1, outcome: DragOutcome::Copied }));
     assert!(state.is_idle());
 
-    // Releasing over a window with no XDND support emits UngrabAndHideIcon and cancels cleanly.
+    // Releasing over a window with no XDND support emits UngrabAndHideIcon and reports NotAccepted.
     let _ = step(
         &mut state,
         &atoms,
@@ -377,6 +377,6 @@ fn drop_and_cancel_ungrab_before_finishing_while_keeping_source_window_alive_for
     );
     let cancel_fx = step(&mut state, &atoms, Event::ButtonReleased { timestamp: 43_500 });
     assert!(cancel_fx.contains(&Effect::UngrabAndHideIcon));
-    assert!(cancel_fx.contains(&Effect::Complete { drag_id: 2, outcome: DragOutcome::Cancelled }));
+    assert!(cancel_fx.contains(&Effect::Complete { drag_id: 2, outcome: DragOutcome::NotAccepted }));
     assert!(state.is_idle());
 }

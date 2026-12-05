@@ -18,7 +18,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::sync::{Mutex, OnceLock, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicU8, AtomicUsize, Ordering}};
 
 use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL, POINT, SIZE, S_OK};
 use windows::Win32::Graphics::Gdi::HBITMAP;
@@ -163,11 +163,12 @@ fn session(p: &Pending) -> Option<DragOutcome> {
         }
         let within_app = item.drops_within_app();
         if !within_app { crate::platform::win32::drop_target::mute(true); }
-        let source: IDropSource = Source.into();
+        let end = Arc::new(AtomicU8::new(SourceEnd::None as u8));
+        let source: IDropSource = Source { end: Arc::clone(&end) }.into();
         let mut effect = DROPEFFECT_NONE;
         let result = DoDragDrop(&data, &source, effects(item), &mut effect);
         if !within_app { crate::platform::win32::drop_target::mute(false); }
-        Some(if result == DRAGDROP_S_DROP { outcome(effect) } else { DragOutcome::Cancelled })
+        Some(outcome(result, effect, SourceEnd::from_raw(end.load(Ordering::Acquire))))
     }
 }
 
@@ -340,11 +341,44 @@ fn effects(item: &DragItem) -> DROPEFFECT {
         .into_iter().filter(|&(op, _)| item.offers(op)).fold(DROPEFFECT_NONE, |m, (_, e)| m | e)
 }
 
-fn outcome(effect: DROPEFFECT) -> DragOutcome {
-    if effect.0 & DROPEFFECT_COPY.0 != 0 { DragOutcome::Copied }
-    else if effect.0 & DROPEFFECT_MOVE.0 != 0 { DragOutcome::Moved }
-    else if effect.0 & DROPEFFECT_LINK.0 != 0 { DragOutcome::Linked }
-    else { DragOutcome::Cancelled }
+/// How [`Source::QueryContinueDrag`] told OLE to end the drag loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum SourceEnd {
+    /// OLE ended the loop without `QueryContinueDrag` asking to drop or cancel
+    /// (for example capture loss, `WM_CANCELMODE`, or an OLE error).
+    None = 0,
+    /// `QueryContinueDrag` saw Escape and returned `DRAGDROP_S_CANCEL`.
+    Escaped = 1,
+    /// `QueryContinueDrag` saw left-button release and returned `DRAGDROP_S_DROP`.
+    Released = 2,
+}
+
+impl SourceEnd {
+    fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::Escaped,
+            2 => Self::Released,
+            _ => Self::None,
+        }
+    }
+}
+
+fn outcome(result: HRESULT, effect: DROPEFFECT, end: SourceEnd) -> DragOutcome {
+    if result == DRAGDROP_S_DROP {
+        if effect.0 & DROPEFFECT_COPY.0 != 0 { DragOutcome::Copied }
+        else if effect.0 & DROPEFFECT_MOVE.0 != 0 { DragOutcome::Moved }
+        else if effect.0 & DROPEFFECT_LINK.0 != 0 { DragOutcome::Linked }
+        else { DragOutcome::NotAccepted }
+    } else if result == DRAGDROP_S_CANCEL {
+        match end {
+            SourceEnd::Escaped => DragOutcome::Escaped,
+            SourceEnd::Released => DragOutcome::NotAccepted,
+            SourceEnd::None => DragOutcome::Cancelled,
+        }
+    } else {
+        DragOutcome::Cancelled
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
@@ -354,12 +388,20 @@ fn native(path: &std::path::Path) -> String { path_text(path).replace('/', "\\")
 
 /// Ends the drag when the left button comes up, cancels it on Escape; the system's cursors.
 #[implement(IDropSource)]
-struct Source;
+struct Source {
+    end: Arc<AtomicU8>,
+}
 
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        if escape.as_bool() { return DRAGDROP_S_CANCEL; }
-        if keys.0 & MK_LBUTTON.0 == 0 { return DRAGDROP_S_DROP; }
+        if escape.as_bool() {
+            self.end.store(SourceEnd::Escaped as u8, Ordering::Release);
+            return DRAGDROP_S_CANCEL;
+        }
+        if keys.0 & MK_LBUTTON.0 == 0 {
+            self.end.store(SourceEnd::Released as u8, Ordering::Release);
+            return DRAGDROP_S_DROP;
+        }
         S_OK
     }
 
@@ -478,5 +520,46 @@ mod tests {
             DROPEFFECT_COPY | DROPEFFECT_MOVE,
         );
         assert_eq!(effects(&DragItem::new().operation(DragOperation::Ask)), DROPEFFECT_NONE);
+    }
+
+    #[test]
+    fn query_continue_drag_records_escape_and_release_separately() {
+        let end = Arc::new(AtomicU8::new(SourceEnd::None as u8));
+        let source: IDropSource = Source { end: Arc::clone(&end) }.into();
+        // SAFETY: calling our own in-process `IDropSource` implementation.
+        unsafe {
+            assert_eq!(source.QueryContinueDrag(false, MK_LBUTTON), S_OK);
+            assert_eq!(SourceEnd::from_raw(end.load(Ordering::Acquire)), SourceEnd::None);
+
+            assert_eq!(source.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)), DRAGDROP_S_DROP);
+            assert_eq!(SourceEnd::from_raw(end.load(Ordering::Acquire)), SourceEnd::Released);
+
+            assert_eq!(source.QueryContinueDrag(true, MK_LBUTTON), DRAGDROP_S_CANCEL);
+            assert_eq!(SourceEnd::from_raw(end.load(Ordering::Acquire)), SourceEnd::Escaped);
+
+            // Escape takes precedence even if the left button was also up in the same call.
+            end.store(SourceEnd::None as u8, Ordering::Release);
+            assert_eq!(source.QueryContinueDrag(true, MODIFIERKEYS_FLAGS(0)), DRAGDROP_S_CANCEL);
+            assert_eq!(SourceEnd::from_raw(end.load(Ordering::Acquire)), SourceEnd::Escaped);
+        }
+    }
+
+    #[test]
+    fn outcome_distinguishes_escape_unaccepted_drop_and_ole_cancel() {
+        assert_eq!(outcome(DRAGDROP_S_DROP, DROPEFFECT_COPY, SourceEnd::Released), DragOutcome::Copied);
+        assert_eq!(outcome(DRAGDROP_S_DROP, DROPEFFECT_MOVE, SourceEnd::Released), DragOutcome::Moved);
+        assert_eq!(outcome(DRAGDROP_S_DROP, DROPEFFECT_LINK, SourceEnd::Released), DragOutcome::Linked);
+        // Target accepted in DragOver, then declined in Drop (DROPEFFECT_NONE).
+        assert_eq!(outcome(DRAGDROP_S_DROP, DROPEFFECT_NONE, SourceEnd::Released), DragOutcome::NotAccepted);
+        // Released where no target accepted: OLE returns DRAGDROP_S_CANCEL after QueryContinueDrag returned DRAGDROP_S_DROP.
+        assert_eq!(outcome(DRAGDROP_S_CANCEL, DROPEFFECT_NONE, SourceEnd::Released), DragOutcome::NotAccepted);
+        // User pressed Escape: QueryContinueDrag saw escape and returned DRAGDROP_S_CANCEL.
+        assert_eq!(outcome(DRAGDROP_S_CANCEL, DROPEFFECT_NONE, SourceEnd::Escaped), DragOutcome::Escaped);
+        // OLE aborted without Escape or button release (e.g. capture loss / WM_CANCELMODE).
+        assert_eq!(outcome(DRAGDROP_S_CANCEL, DROPEFFECT_NONE, SourceEnd::None), DragOutcome::Cancelled);
+        // Unexpected OLE error HRESULT always maps to Cancelled.
+        let err = windows::Win32::Foundation::E_UNEXPECTED;
+        assert_eq!(outcome(err, DROPEFFECT_NONE, SourceEnd::Released), DragOutcome::Cancelled);
+        assert_eq!(outcome(err, DROPEFFECT_NONE, SourceEnd::Escaped), DragOutcome::Cancelled);
     }
 }

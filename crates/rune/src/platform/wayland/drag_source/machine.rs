@@ -291,10 +291,15 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
             }
         }
         Event::Cancelled { drag_id } => {
-            if state.active_drag_id() == Some(drag_id)
-                && let Some(s) = take_session(state)
-            {
-                let outcome = if s.version < 3 && s.sent_any {
+            if state.active_drag_id() == Some(drag_id) {
+                let (s, dropped) = match std::mem::take(state) {
+                    State::Active(s) => (s, false),
+                    State::Dropped(s) => (s, true),
+                    State::Idle => unreachable!(),
+                };
+                let outcome = if dropped {
+                    DragOutcome::NotAccepted
+                } else if s.version < 3 && s.sent_any {
                     DragOutcome::Copied
                 } else {
                     DragOutcome::Cancelled

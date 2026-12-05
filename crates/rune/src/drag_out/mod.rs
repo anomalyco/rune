@@ -7,7 +7,8 @@
 //! and [`crate::El::on_drag_end`] bracket the session, so the app can style the source while
 //! it's dragged; [`DragOutcome`] says how the drop ended. Rune windows take no drops from their
 //! own app's drags unless [`DragItem::within_app`] says so, so a drag let go over the app ends
-//! [`DragOutcome::Cancelled`] and the image slides back.
+//! [`DragOutcome::NotAccepted`] (or [`DragOutcome::Cancelled`] where the platform does not
+//! distinguish an unaccepted drop from Escape) and the image slides back.
 //!
 //! macOS runs the session with `NSDraggingSource`, Windows with OLE's `DoDragDrop` and the shell's
 //! drag image (`windows`), Wayland with `wl_data_source` sharing `platform::wayland::drop`'s
@@ -587,7 +588,13 @@ pub enum DragOutcome {
     Moved,
     /// The target made a link or alias to the files.
     Linked,
-    /// Dropped nowhere that accepted it, or cancelled with Escape.
+    /// The user released the drag where no target accepted it.
+    NotAccepted,
+    /// The user cancelled the drag with Escape.
+    Escaped,
+    /// Ended without a drop when the platform does not distinguish Escape from
+    /// an unaccepted drop (macOS, or Wayland before a drop is performed), or
+    /// aborted (timeout, lost display/selection, window closed, never started).
     Cancelled,
 }
 
