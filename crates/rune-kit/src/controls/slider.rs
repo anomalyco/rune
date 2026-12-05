@@ -172,7 +172,7 @@ type ChangeFn = Rc<dyn Fn(&mut Erased, f32, bool, &mut Tx)>;
 
 const MIXED_STATE: &str = "Slider: on_change and on_cancel must take the same state type";
 
-trait SliderBind {
+pub(super) trait SliderBind {
     fn drag(&self, e: El, f: DragFn) -> El;
     fn step(&self, e: El, f: StepFn) -> El;
     fn step_limit(&self, e: El, f: StepLimitFn) -> El;
