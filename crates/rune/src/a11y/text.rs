@@ -29,7 +29,7 @@ pub(super) fn has_replaced_labels(spec: &TextSpec) -> bool {
 /// (`InlineImage::label`) by their labels, and without its `El::uncopied` bytes (Markdown's
 /// code padding and bidi isolates). A borrow when it has neither.
 pub(super) fn spoken_text(spec: &TextSpec) -> Cow<'_, str> {
-    if !has_replaced_labels(spec) && spec.cold.uncopied.is_empty() {
+    if !has_replaced_labels(spec) && spec.cold.uncopied.is_empty() && spec.cold.source_uncopied.is_empty() {
         return Cow::Borrowed(spec.source_text());
     }
     spoken_slice(spec, 0, spec.content_str().len() as u32)

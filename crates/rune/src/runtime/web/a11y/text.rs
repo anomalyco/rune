@@ -191,6 +191,13 @@ pub(super) fn positioned_runs(
 
 pub(super) fn text_runs(path: &str, spec: &crate::el::TextSpec) -> Vec<A11yRun> {
     let content_len = spec.content_str().len();
+    if content_len == 0 {
+        let t = spec
+            .extract_slice(0, 0, crate::el::Extract::SPOKEN)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default();
+        return if t.is_empty() { Vec::new() } else { vec![A11yRun::plain(t)] };
+    }
     if spec.cold.links.is_empty() {
         let t = clean_slice(spec, 0, content_len);
         return if t.is_empty() { Vec::new() } else { vec![A11yRun::plain(t)] };

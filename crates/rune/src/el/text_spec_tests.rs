@@ -105,6 +105,9 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
         .overline(0, 6, Some(Color::WHITE))
         .span_box(0..6, crate::SpanBox::new().bg(Color::WHITE))
         .no_wrap_range(0..6)
+        .text_case_range(0..6, TextCase::Uppercase)
+        .conceal(std::iter::once(6..7))
+        .replace_range(7..12, "alias")
         .span_family(0..6, "monospace")
         .text_highlight(crate::TextHighlight::new(0..6, Color::WHITE))
         .text_help(0..6, "secret range tip")
@@ -119,6 +122,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
         cold.line_widgets.push(crate::text::LineWidgetRun { at: 0, height: 24.0, child: 0 });
         cold.blocks.push(crate::edit::Block::Quote);
         cold.soft_breaks.push(1);
+        cold.source_uncopied.push((0, 2));
     }
 
     let mut concealed = spec_of(el.clone());
@@ -136,6 +140,10 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     assert!(c.overlines.is_empty());
     assert!(c.span_boxes.is_empty());
     assert!(c.no_wrap_ranges.is_empty());
+    assert!(c.case_ranges.is_empty());
+    assert!(c.concealed.is_empty());
+    assert!(c.replacements.is_empty());
+    assert!(c.source_uncopied.is_empty());
     assert!(c.span_styles.is_empty());
     assert!(c.highlights.is_empty(), "conceal must clear plaintext highlights");
     assert!(c.helps.is_empty(), "conceal must clear plaintext text_help ranges");
@@ -156,6 +164,10 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     assert!(c2.double_strikes.is_empty(), "set_content must clear double_strikes");
     assert!(c2.double_underlines.is_empty(), "set_content must clear double_underlines");
     assert!(c2.line_widgets.is_empty(), "set_content must clear line_widgets");
+    assert!(c2.case_ranges.is_empty(), "set_content must clear case_ranges");
+    assert!(c2.concealed.is_empty(), "set_content must clear concealed");
+    assert!(c2.replacements.is_empty(), "set_content must clear replacements");
+    assert!(c2.source_uncopied.is_empty(), "set_content must clear source_uncopied");
 }
 
 #[test]
