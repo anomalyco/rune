@@ -36,6 +36,51 @@ fn headless_tree_json_records_add_to_recent_only_when_opted_out() {
 }
 
 #[test]
+fn options_default_to_allow_directories_false_and_builder_toggles_it() {
+    let default_opts = FileDialogOptions::default();
+    assert!(!default_opts.allow_directories);
+    assert!(!FileDialogOptions::new().allow_directories);
+
+    let spread_opts = FileDialogOptions { title: "Attach".into(), ..Default::default() };
+    assert!(!spread_opts.allow_directories);
+
+    let mixed_opts = spread_opts.allow_directories(true);
+    assert!(mixed_opts.allow_directories);
+    assert_eq!(mixed_opts.title, "Attach");
+
+    let disabled_again = mixed_opts.allow_directories(false);
+    assert!(!disabled_again.allow_directories);
+}
+
+#[test]
+fn headless_tree_json_records_allow_directories_only_when_enabled() {
+    fn view(_: &MultiImport, _: &mut Cx<MultiImport>) -> El {
+        el().key("attach").size(80.0, 20.0).on_press_tx(|_: &mut MultiImport, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Attach".into(), ..Default::default() }
+                .allow_directories(true);
+            tx.open_files(options, |s: &mut MultiImport, result, _| {
+                s.answers.push(result.map_err(|e| e.0));
+            });
+        })
+    }
+    let mut rt = Runtime::new(MultiImport::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press_multi(&mut rt);
+    let (_, opts) = rt.file_dialog().expect("dialog should be open");
+    assert!(opts.allow_directories);
+    assert_eq!(
+        rt.file_dialog_json().unwrap(),
+        serde_json::json!({
+            "kind": "open",
+            "multiple": true,
+            "title": "Attach",
+            "filters": [],
+            "allowDirectories": true
+        })
+    );
+}
+
+#[test]
 fn scripted_dialogs_preserve_order_unicode_paths_and_cancellation() {
     let path = PathBuf::from("/fixture/录音.wav");
     let dialogs = FileDialogs::scripted([
