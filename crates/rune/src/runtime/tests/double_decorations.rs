@@ -133,8 +133,8 @@ fn double_decorations_stay_crisp_at_fractional_scales_and_invalidate_epoch_on_ch
 fn double_decorations_remap_through_elision_by_line_and_dir_by_paragraph() {
     // Elision drops ranges wholly hidden inside the truncated tail while keeping visible ranges.
     const LONG: &str = "VISIBLE middle HIDDEN_TAIL_WORD_THAT_WILL_BE_TRUNCATED";
-    let hidden_start = LONG.find("HIDDEN").unwrap();
-    let trunc_view = |_: &(), _: &mut Cx<()>| {
+    fn trunc_view(_: &(), _: &mut Cx<()>) -> El {
+        let hidden_start = LONG.find("HIDDEN").unwrap();
         col().child(
             text(LONG)
                 .key("tr")
@@ -145,7 +145,7 @@ fn double_decorations_remap_through_elision_by_line_and_dir_by_paragraph() {
                 .double_underline(0, 7, Some(DU_C))
                 .double_strike(hidden_start, LONG.len(), Some(DS_C)),
         )
-    };
+    }
     let mut rt = Runtime::new((), trunc_view, (200.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("tr")).unwrap();
@@ -162,10 +162,10 @@ fn double_decorations_remap_through_elision_by_line_and_dir_by_paragraph() {
     assert!(plain.text.as_ref().unwrap().cold.is_empty());
 
     // Multi-paragraph `by_line` paints double decorations across paragraph pieces.
-    let multi = "first line\nsecond line";
-    let by_line_view = |_: &(), _: &mut Cx<()>| {
+    const MULTI: &str = "first line\nsecond line";
+    fn by_line_view(_: &(), _: &mut Cx<()>) -> El {
         col().child(
-            text(multi)
+            text(MULTI)
                 .font(TextStyle::new(14.0, 400.0).lh(20.0))
                 .color(Color::WHITE)
                 .w(200.0)
@@ -174,7 +174,7 @@ fn double_decorations_remap_through_elision_by_line_and_dir_by_paragraph() {
                 .double_underline(0, 5, Some(DU_C))
                 .double_strike(11, 17, Some(DS_C)),
         )
-    };
+    }
     let mut rt_bl = Runtime::new((), by_line_view, (240.0, 100.0), Env::new(true, 1.0));
     rt_bl.frame(0.0);
     assert_eq!(rects_of_color(&rt_bl, DU_C).len(), 2);
