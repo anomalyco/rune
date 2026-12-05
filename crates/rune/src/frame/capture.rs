@@ -1,10 +1,14 @@
-//! Non-blocking frame pixel readback for screenshots: [`Tx::capture_frame`] and
-//! [`Tx::capture_frame_rect`].
+//! Non-blocking frame pixel readback for screenshots and live color sampling:
+//! [`Tx::capture_frame`], [`Tx::capture_frame_rect`], [`Tx::capture_frame_linear`], and
+//! [`Tx::capture_frame_rect_linear`].
 //!
 //! A handler or [`AppHandle::update`](crate::AppHandle::update) queues a capture on [`Tx`]. The
 //! next rendered frame copies its pixels (either from the presented GPU surface / straight-alpha
 //! composition texture via a staged `COPY_SRC` readback, or from the CPU painter's buffer) and
-//! delivers straight sRGB RGBA8 [`FramePixels`] on a later frame without stalling the UI thread.
+//! delivers straight sRGB RGBA8 [`FramePixels`] or straight linear extended-sRGB
+//! [`LinearFramePixels`] on a later frame without stalling the UI thread.
+
+mod decode;
 
 use std::cell::Cell;
 use std::fmt;
@@ -13,6 +17,10 @@ use std::sync::{Arc, mpsc};
 
 use crate::Tx;
 use crate::runtime::Waker;
+
+pub(crate) use decode::{
+    bytes_per_pixel, crop_rect, decode_region_to_straight_linear, decode_region_to_straight_rgba,
+};
 
 /// Pixels read back from a rendered frame ([`Tx::capture_frame`], [`Tx::capture_frame_rect`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -49,7 +57,64 @@ impl FramePixels {
     }
 }
 
-/// Why a [`Tx::capture_frame`] or [`Tx::capture_frame_rect`] request did not return pixels.
+/// Unclamped linear extended-sRGB pixels read back from a rendered frame
+/// ([`Tx::capture_frame_linear`], [`Tx::capture_frame_rect_linear`]).
+///
+/// On wide-color `Rgba16Float` surfaces (`App::wide_color(true)`), out-of-sRGB-gamut values (such
+/// as Display P3 red with `r > 1.0` and `g, b < 0.0`) and HDR values (`> 1.0`) are preserved
+/// without `[0.0, 1.0]` clamping. On 8-bit sRGB, `Rgb10a2Unorm`, and CPU-painted surfaces,
+/// straight sRGB channels are converted to linear `f32` in `[0.0, 1.0]` so callers always receive
+/// one uniform linear extended-sRGB representation across native, headless, and web renderers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearFramePixels {
+    /// Width in physical (device) pixels.
+    pub width: u32,
+    /// Height in physical (device) pixels.
+    pub height: u32,
+    /// Device pixels per window point (`width as f32 / scale` is the logical width).
+    pub scale: f32,
+    /// Tightly packed straight (not premultiplied) linear extended-sRGB `[r, g, b, a]` pixels
+    /// (`width * height` entries, row-major from top-left).
+    pub rgba: Arc<[[f32; 4]]>,
+}
+
+impl LinearFramePixels {
+    /// Returns the straight linear extended-sRGB `[r, g, b, a]` pixel at device coordinates
+    /// `(x, y)`, or `None` when out of bounds or `rgba` is shorter than `width * height`.
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[f32; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = (y as usize).checked_mul(self.width as usize)?.checked_add(x as usize)?;
+        self.rgba.get(idx).copied()
+    }
+
+    /// Returns the pixel at device coordinates `(x, y)` as an unclamped [`Color`](crate::Color),
+    /// preserving out-of-sRGB-gamut (e.g. Display P3) and HDR values, or `None` when out of bounds
+    /// or `rgba` is shorter than `width * height`.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune::{Color, LinearFramePixels};
+    ///
+    /// let p3_red = Color::p3(1.0, 0.0, 0.0);
+    /// let px = LinearFramePixels {
+    ///     width: 1,
+    ///     height: 1,
+    ///     scale: 1.0,
+    ///     rgba: Arc::from([[p3_red.r, p3_red.g, p3_red.b, p3_red.a]]),
+    /// };
+    /// let sampled = px.pixel_color(0, 0).expect("in-bounds pixel");
+    /// assert!(sampled.r > 1.2 && sampled.g < 0.0 && sampled.b < 0.0);
+    /// assert_eq!(px.pixel_color(1, 0), None);
+    /// ```
+    pub fn pixel_color(&self, x: u32, y: u32) -> Option<crate::Color> {
+        let [r, g, b, a] = self.pixel(x, y)?;
+        Some(crate::Color { r, g, b, a })
+    }
+}
+
+/// Why a frame capture request did not return pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CaptureError {
@@ -59,7 +124,7 @@ pub enum CaptureError {
     WindowClosed,
     /// The surface cannot be copied on this device (lacks `COPY_SRC`).
     UnsupportedSurface,
-    /// The rendered surface pixel format cannot be converted to RGBA8.
+    /// The rendered surface pixel format cannot be decoded for frame capture.
     UnsupportedFormat,
     /// The GPU device was lost before the readback completed.
     DeviceLost,
@@ -82,26 +147,46 @@ impl fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
-/// What a `Tx::capture_frame` or `Tx::capture_frame_rect` callback runs with on the UI thread.
-pub(crate) type CaptureFn = Box<dyn FnOnce(crate::states::States<'_>, Result<FramePixels, CaptureError>, &mut Tx)>;
+/// Target pixel representation requested by a pending capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureKind {
+    Srgb8,
+    LinearF32,
+}
+
+/// Decoded capture payload carried over the internal channel and runtime action queue so sRGB8 and
+/// linear float requests share one staging readback batch and host lifecycle.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CapturedData {
+    Srgb8(FramePixels),
+    LinearF32(LinearFramePixels),
+}
+
+/// What a `Tx::capture_frame*` callback runs with on the UI thread.
+pub(crate) type CaptureFn =
+    Box<dyn FnOnce(crate::states::States<'_>, Result<CapturedData, CaptureError>, &mut Tx)>;
 
 /// A queued capture request on [`Tx`]. `Tx` is `Clone`; clones share the callback and the runtime
 /// takes it once when latching.
 #[derive(Clone)]
 pub(crate) struct CaptureRequest {
     pub(crate) rect: Option<[f32; 4]>,
+    pub(crate) kind: CaptureKind,
     callback: Rc<Cell<Option<CaptureFn>>>,
 }
 
 impl CaptureRequest {
-    pub(crate) fn take(&self) -> Option<(Option<[f32; 4]>, CaptureFn)> {
-        self.callback.take().map(|f| (self.rect, f))
+    pub(crate) fn take(&self) -> Option<(Option<[f32; 4]>, CaptureKind, CaptureFn)> {
+        self.callback.take().map(|f| (self.rect, self.kind, f))
     }
 }
 
 impl fmt::Debug for CaptureRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CaptureRequest").field("rect", &self.rect).finish_non_exhaustive()
+        f.debug_struct("CaptureRequest")
+            .field("rect", &self.rect)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
     }
 }
 
@@ -157,18 +242,91 @@ impl Tx {
         self.push_frame_capture(Some(rect), on_result);
     }
 
+    /// Captures the next rendered frame's pixels and delivers straight linear extended-sRGB
+    /// [`LinearFramePixels`] to `on_result` on a later frame without clamping wide-gamut or HDR
+    /// channels on `Rgba16Float` surfaces.
+    ///
+    /// Reuses the same non-blocking staged readback batch as [`Tx::capture_frame`] (zero extra
+    /// render passes). On SDR 8-bit, `Rgb10a2Unorm`, and CPU-painted surfaces, pixels are decoded
+    /// from straight sRGB into linear `f32` values in `[0.0, 1.0]`.
+    ///
+    /// ```
+    /// # use rune::{CaptureError, LinearFramePixels, Tx};
+    /// # struct App { shot: Option<Result<LinearFramePixels, CaptureError>> }
+    /// # fn _capture(tx: &mut Tx) {
+    /// tx.capture_frame_linear(|s: &mut App, result, _| {
+    ///     s.shot = Some(result);
+    /// });
+    /// # }
+    /// ```
+    pub fn capture_frame_linear<S: 'static>(
+        &mut self,
+        on_result: impl FnOnce(&mut S, Result<LinearFramePixels, CaptureError>, &mut Tx) + 'static,
+    ) {
+        self.push_frame_capture_linear(None, on_result);
+    }
+
+    /// Like [`Tx::capture_frame_linear`], cropped to `rect` (`[x, y, width, height]` in window
+    /// points), rounded out to whole device pixels and clamped to the frame bounds.
+    ///
+    /// Delivers [`Err(CaptureError::EmptyRect)`](CaptureError::EmptyRect) when `rect` is empty,
+    /// non-finite, or lies outside the rendered frame.
+    ///
+    /// ```
+    /// # use rune::{CaptureError, LinearFramePixels, Tx};
+    /// # struct App { shot: Option<Result<LinearFramePixels, CaptureError>> }
+    /// # fn _capture(tx: &mut Tx) {
+    /// tx.capture_frame_rect_linear([16.0, 16.0, 9.0, 9.0], |s: &mut App, result, _| {
+    ///     s.shot = Some(result);
+    /// });
+    /// # }
+    /// ```
+    pub fn capture_frame_rect_linear<S: 'static>(
+        &mut self,
+        rect: [f32; 4],
+        on_result: impl FnOnce(&mut S, Result<LinearFramePixels, CaptureError>, &mut Tx) + 'static,
+    ) {
+        self.push_frame_capture_linear(Some(rect), on_result);
+    }
+
     fn push_frame_capture<S: 'static>(
         &mut self,
         rect: Option<[f32; 4]>,
         on_result: impl FnOnce(&mut S, Result<FramePixels, CaptureError>, &mut Tx) + 'static,
     ) {
         let f: CaptureFn = Box::new(move |states, result, tx| {
+            let typed = result.and_then(|data| match data {
+                CapturedData::Srgb8(px) => Ok(px),
+                CapturedData::LinearF32(_) => Err(CaptureError::Failed("capture format mismatch".into())),
+            });
             if let Some(s) = states.cast::<S>() {
-                on_result(s, result, tx);
+                on_result(s, typed, tx);
             }
         });
         self.cold_mut().frame_captures.push(CaptureRequest {
             rect,
+            kind: CaptureKind::Srgb8,
+            callback: Rc::new(Cell::new(Some(f))),
+        });
+    }
+
+    fn push_frame_capture_linear<S: 'static>(
+        &mut self,
+        rect: Option<[f32; 4]>,
+        on_result: impl FnOnce(&mut S, Result<LinearFramePixels, CaptureError>, &mut Tx) + 'static,
+    ) {
+        let f: CaptureFn = Box::new(move |states, result, tx| {
+            let typed = result.and_then(|data| match data {
+                CapturedData::LinearF32(px) => Ok(px),
+                CapturedData::Srgb8(_) => Err(CaptureError::Failed("capture format mismatch".into())),
+            });
+            if let Some(s) = states.cast::<S>() {
+                on_result(s, typed, tx);
+            }
+        });
+        self.cold_mut().frame_captures.push(CaptureRequest {
+            rect,
+            kind: CaptureKind::LinearF32,
             callback: Rc::new(Cell::new(Some(f))),
         });
     }
@@ -179,6 +337,7 @@ impl Tx {
 pub(crate) struct PendingCapture {
     pub(crate) id: u64,
     pub(crate) rect: Option<[f32; 4]>,
+    pub(crate) kind: CaptureKind,
 }
 
 /// Per-runtime capture request queue and callback registry owned by `HostState`.
@@ -191,10 +350,10 @@ pub(crate) struct CaptureQueue {
 
 impl CaptureQueue {
     pub(crate) fn enqueue(&mut self, request: CaptureRequest) {
-        let Some((rect, f)) = request.take() else { return };
+        let Some((rect, kind, f)) = request.take() else { return };
         self.next_id += 1;
         let id = self.next_id;
-        self.pending.push(PendingCapture { id, rect });
+        self.pending.push(PendingCapture { id, rect, kind });
         self.callbacks.push((id, f));
     }
 
@@ -232,12 +391,12 @@ impl CaptureQueue {
 /// Thread-safe reply handle handed to async readback workers so finished captures wake the host.
 #[derive(Clone)]
 pub(crate) struct ReplySink {
-    sender: mpsc::Sender<(u64, Result<FramePixels, CaptureError>)>,
+    sender: mpsc::Sender<(u64, Result<CapturedData, CaptureError>)>,
     wake: Waker,
 }
 
 impl ReplySink {
-    pub(crate) fn send(&self, id: u64, result: Result<FramePixels, CaptureError>) {
+    pub(crate) fn send(&self, id: u64, result: Result<CapturedData, CaptureError>) {
         if self.sender.send((id, result)).is_ok() {
             (self.wake)();
         }
@@ -246,8 +405,8 @@ impl ReplySink {
 
 /// Host-owned channel receiving asynchronous frame capture results, analogous to `clipboard::Client`.
 pub(crate) struct CaptureClient {
-    sender: mpsc::Sender<(u64, Result<FramePixels, CaptureError>)>,
-    replies: mpsc::Receiver<(u64, Result<FramePixels, CaptureError>)>,
+    sender: mpsc::Sender<(u64, Result<CapturedData, CaptureError>)>,
+    replies: mpsc::Receiver<(u64, Result<CapturedData, CaptureError>)>,
     wake: Waker,
 }
 
@@ -267,7 +426,7 @@ impl CaptureClient {
         ReplySink { sender: self.sender.clone(), wake: self.wake.clone() }
     }
 
-    pub(crate) fn send(&self, id: u64, result: Result<FramePixels, CaptureError>) {
+    pub(crate) fn send(&self, id: u64, result: Result<CapturedData, CaptureError>) {
         if self.sender.send((id, result)).is_ok() {
             (self.wake)();
         }
@@ -283,150 +442,34 @@ impl CaptureClient {
     }
 }
 
-/// Resolves an optional points `rect` (`[x, y, width, height]`) to whole device pixels
-/// `[x, y, width, height]` clamped to `size`.
-pub(crate) fn crop_rect(
-    rect: Option<[f32; 4]>,
-    scale: f32,
-    size: (u32, u32),
-) -> Result<[u32; 4], CaptureError> {
-    if size.0 == 0 || size.1 == 0 {
-        return Err(CaptureError::EmptyRect);
-    }
-    let Some([x, y, w, h]) = rect else {
-        return Ok([0, 0, size.0, size.1]);
-    };
-    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite()
-        || !scale.is_finite() || scale <= 0.0 || w <= 0.0 || h <= 0.0
-    {
-        return Err(CaptureError::EmptyRect);
-    }
-    let max_w = size.0 as f32;
-    let max_h = size.1 as f32;
-    let x0 = (x * scale).floor().clamp(0.0, max_w) as u32;
-    let y0 = (y * scale).floor().clamp(0.0, max_h) as u32;
-    let x1 = ((x + w) * scale).ceil().clamp(0.0, max_w) as u32;
-    let y1 = ((y + h) * scale).ceil().clamp(0.0, max_h) as u32;
-    if x1 <= x0 || y1 <= y0 {
-        return Err(CaptureError::EmptyRect);
-    }
-    Ok([x0, y0, x1 - x0, y1 - y0])
-}
-
-/// Bytes per pixel for formats Rune can decode to straight sRGB RGBA8.
-pub(crate) fn bytes_per_pixel(format: wgpu::TextureFormat) -> Option<u32> {
-    match format {
-        wgpu::TextureFormat::Rgba8Unorm
-        | wgpu::TextureFormat::Rgba8UnormSrgb
-        | wgpu::TextureFormat::Bgra8Unorm
-        | wgpu::TextureFormat::Bgra8UnormSrgb
-        | wgpu::TextureFormat::Rgb10a2Unorm => Some(4),
-        wgpu::TextureFormat::Rgba16Float => Some(8),
-        _ => None,
-    }
-}
-
-/// Extracts `region` (`[x, y, w, h]` in pixels, relative to `src`) from a premultiplied frame
-/// buffer with stride `row_bytes` and pixel `format`, converting to tightly packed straight sRGB
-/// RGBA8.
-pub(crate) fn decode_region_to_straight_rgba(
+fn decode_region_for_kind(
     src: &[u8],
     row_bytes: usize,
     region: [u32; 4],
     format: wgpu::TextureFormat,
-) -> Result<Vec<u8>, CaptureError> {
-    let bpp = bytes_per_pixel(format).ok_or(CaptureError::UnsupportedFormat)? as usize;
-    let [rx, ry, rw, rh] = region;
-    if rw == 0 || rh == 0 {
-        return Err(CaptureError::EmptyRect);
+    scale: f32,
+    kind: CaptureKind,
+) -> Result<CapturedData, CaptureError> {
+    match kind {
+        CaptureKind::Srgb8 => decode_region_to_straight_rgba(src, row_bytes, region, format).map(|rgba| {
+            CapturedData::Srgb8(FramePixels {
+                width: region[2],
+                height: region[3],
+                scale,
+                rgba: rgba.into(),
+            })
+        }),
+        CaptureKind::LinearF32 => {
+            decode_region_to_straight_linear(src, row_bytes, region, format).map(|rgba| {
+                CapturedData::LinearF32(LinearFramePixels {
+                    width: region[2],
+                    height: region[3],
+                    scale,
+                    rgba: rgba.into(),
+                })
+            })
+        }
     }
-    let out_len = (rw as usize)
-        .checked_mul(rh as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| CaptureError::Failed("capture buffer size overflow".into()))?;
-    let src_row_span = (rw as usize)
-        .checked_mul(bpp)
-        .ok_or_else(|| CaptureError::Failed("capture row size overflow".into()))?;
-    let x_off = (rx as usize)
-        .checked_mul(bpp)
-        .ok_or_else(|| CaptureError::Failed("capture offset overflow".into()))?;
-
-    let mut out = Vec::with_capacity(out_len);
-    match format {
-        wgpu::TextureFormat::Rgba8Unorm
-        | wgpu::TextureFormat::Rgba8UnormSrgb
-        | wgpu::TextureFormat::Bgra8Unorm
-        | wgpu::TextureFormat::Bgra8UnormSrgb => {
-            let bgra = matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
-            let srgb_target = format.is_srgb();
-            for row in 0..rh as usize {
-                let start = (ry as usize + row)
-                    .checked_mul(row_bytes)
-                    .and_then(|o| o.checked_add(x_off))
-                    .ok_or_else(|| CaptureError::Failed("capture row offset overflow".into()))?;
-                let slice = start
-                    .checked_add(src_row_span)
-                    .and_then(|end| src.get(start..end))
-                    .ok_or_else(|| CaptureError::Failed("mapped readback buffer shorter than expected".into()))?;
-                out.extend_from_slice(slice);
-            }
-            crate::render::surface_alpha::premul_to_straight_rgba(&mut out, bgra, srgb_target);
-        }
-        wgpu::TextureFormat::Rgba16Float => {
-            for row in 0..rh as usize {
-                let start = (ry as usize + row)
-                    .checked_mul(row_bytes)
-                    .and_then(|o| o.checked_add(x_off))
-                    .ok_or_else(|| CaptureError::Failed("capture row offset overflow".into()))?;
-                let slice = start
-                    .checked_add(src_row_span)
-                    .and_then(|end| src.get(start..end))
-                    .ok_or_else(|| CaptureError::Failed("mapped readback buffer shorter than expected".into()))?;
-                for px in slice.as_chunks::<8>().0 {
-                    let r = half::f16::from_le_bytes([px[0], px[1]]).to_f32();
-                    let g = half::f16::from_le_bytes([px[2], px[3]]).to_f32();
-                    let b = half::f16::from_le_bytes([px[4], px[5]]).to_f32();
-                    let a = half::f16::from_le_bytes([px[6], px[7]]).to_f32().clamp(0.0, 1.0);
-                    if a <= 0.0 || !a.is_finite() {
-                        out.extend_from_slice(&[0, 0, 0, 0]);
-                    } else {
-                        let to_u8 = |v: f32| {
-                            let linear = (v / a).clamp(0.0, 1.0);
-                            (crate::color::srgb_encode(linear) * 255.0).round().clamp(0.0, 255.0) as u8
-                        };
-                        out.extend_from_slice(&[to_u8(r), to_u8(g), to_u8(b), (a * 255.0).round() as u8]);
-                    }
-                }
-            }
-        }
-        wgpu::TextureFormat::Rgb10a2Unorm => {
-            for row in 0..rh as usize {
-                let start = (ry as usize + row)
-                    .checked_mul(row_bytes)
-                    .and_then(|o| o.checked_add(x_off))
-                    .ok_or_else(|| CaptureError::Failed("capture row offset overflow".into()))?;
-                let slice = start
-                    .checked_add(src_row_span)
-                    .and_then(|end| src.get(start..end))
-                    .ok_or_else(|| CaptureError::Failed("mapped readback buffer shorter than expected".into()))?;
-                for px in slice.as_chunks::<4>().0 {
-                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                    let r = (v & 0x3ff) as f32 / 1023.0;
-                    let g = ((v >> 10) & 0x3ff) as f32 / 1023.0;
-                    let b = ((v >> 20) & 0x3ff) as f32 / 1023.0;
-                    let a = ((v >> 30) & 0x3) as f32 / 3.0;
-                    if a <= 0.0 {
-                        out.extend_from_slice(&[0, 0, 0, 0]);
-                    } else {
-                        let to_u8 = |c: f32| ((c / a).clamp(0.0, 1.0) * 255.0).round() as u8;
-                        out.extend_from_slice(&[to_u8(r), to_u8(g), to_u8(b), (a * 255.0).round() as u8]);
-                    }
-                }
-            }
-        }
-        _ => return Err(CaptureError::UnsupportedFormat),
-    }
-    Ok(out)
 }
 
 /// Answers `requests` from a CPU-painted premultiplied BGRA8 buffer (`CpuPainter`).
@@ -440,12 +483,11 @@ pub(crate) fn capture_cpu_buffer(
     stride: usize,
     scale: f32,
     requests: Vec<PendingCapture>,
-    emit: &mut impl FnMut(u64, Result<FramePixels, CaptureError>),
+    emit: &mut impl FnMut(u64, Result<CapturedData, CaptureError>),
 ) {
     for req in requests {
         let res = crop_rect(req.rect, scale, size).and_then(|region| {
-            let rgba = decode_region_to_straight_rgba(bgra, stride, region, wgpu::TextureFormat::Bgra8Unorm)?;
-            Ok(FramePixels { width: region[2], height: region[3], scale, rgba: rgba.into() })
+            decode_region_for_kind(bgra, stride, region, wgpu::TextureFormat::Bgra8Unorm, scale, req.kind)
         });
         emit(req.id, res);
     }
@@ -456,6 +498,7 @@ pub(crate) struct CaptureItem {
     pub(crate) id: u64,
     /// Relative to the batched readback's origin: `[rel_x, rel_y, width, height]`.
     pub(crate) rel_rect: [u32; 4],
+    pub(crate) kind: CaptureKind,
 }
 
 /// A single staged GPU texture-to-buffer copy answering one or more capture requests for one frame.
@@ -479,7 +522,7 @@ pub(crate) fn encode_gpu_captures(
     size: (u32, u32),
     scale: f32,
     requests: Vec<PendingCapture>,
-    emit: &mut impl FnMut(u64, Result<FramePixels, CaptureError>),
+    emit: &mut impl FnMut(u64, Result<CapturedData, CaptureError>),
 ) -> Option<GpuCaptureBatch> {
     if requests.is_empty() {
         return None;
@@ -497,10 +540,10 @@ pub(crate) fn encode_gpu_captures(
         return None;
     };
 
-    let mut valid: Vec<(u64, [u32; 4])> = Vec::with_capacity(requests.len());
+    let mut valid: Vec<(u64, CaptureKind, [u32; 4])> = Vec::with_capacity(requests.len());
     for req in requests {
         match crop_rect(req.rect, scale, size) {
-            Ok(px) => valid.push((req.id, px)),
+            Ok(px) => valid.push((req.id, req.kind, px)),
             Err(err) => emit(req.id, Err(err)),
         }
     }
@@ -512,7 +555,7 @@ pub(crate) fn encode_gpu_captures(
     let mut by0 = u32::MAX;
     let mut bx1 = 0u32;
     let mut by1 = 0u32;
-    for &(_, [x, y, w, h]) in &valid {
+    for &(_, _, [x, y, w, h]) in &valid {
         bx0 = bx0.min(x);
         by0 = by0.min(y);
         bx1 = bx1.max(x + w);
@@ -524,7 +567,7 @@ pub(crate) fn encode_gpu_captures(
     readback.copy_from_origin(encoder, texture, wgpu::Origin3d { x: bx0, y: by0, z: 0 });
     let items = valid
         .into_iter()
-        .map(|(id, [x, y, w, h])| CaptureItem { id, rel_rect: [x - bx0, y - by0, w, h] })
+        .map(|(id, kind, [x, y, w, h])| CaptureItem { id, rel_rect: [x - bx0, y - by0, w, h], kind })
         .collect();
     Some(GpuCaptureBatch { readback, format, scale, items })
 }
@@ -535,7 +578,7 @@ impl GpuCaptureBatch {
     pub(crate) fn fail(
         self,
         error: CaptureError,
-        emit: &mut impl FnMut(u64, Result<FramePixels, CaptureError>),
+        emit: &mut impl FnMut(u64, Result<CapturedData, CaptureError>),
     ) {
         for item in self.items {
             emit(item.id, Err(error.clone()));
@@ -543,25 +586,27 @@ impl GpuCaptureBatch {
     }
 
     /// Decodes every request in this batch from `mapped` (the mapped readback buffer slice).
-    pub(crate) fn decode_mapped(&self, mapped: &[u8]) -> Vec<(u64, Result<FramePixels, CaptureError>)> {
+    pub(crate) fn decode_mapped(&self, mapped: &[u8]) -> Vec<(u64, Result<CapturedData, CaptureError>)> {
         let padded_row = self.readback.padded_row() as usize;
         self.items
             .iter()
             .map(|item| {
-                let res = decode_region_to_straight_rgba(mapped, padded_row, item.rel_rect, self.format)
-                    .map(|rgba| FramePixels {
-                        width: item.rel_rect[2],
-                        height: item.rel_rect[3],
-                        scale: self.scale,
-                        rgba: rgba.into(),
-                    });
+                let res = decode_region_for_kind(
+                    mapped,
+                    padded_row,
+                    item.rel_rect,
+                    self.format,
+                    self.scale,
+                    item.kind,
+                );
                 (item.id, res)
             })
             .collect()
     }
 
     /// Maps the readback buffer on a background worker thread without blocking the UI thread,
-    /// converts pixels to straight sRGB RGBA8, and delivers each result through `sink`.
+    /// converts pixels to the requested format (straight sRGB RGBA8 or straight linear
+    /// extended-sRGB `f32`), and delivers each result through `sink`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn spawn_native(self, gpu: Arc<crate::render::Gpu>, sink: ReplySink) {
         let fallback_ids: Vec<u64> = self.items.iter().map(|item| item.id).collect();
@@ -590,13 +635,11 @@ impl GpuCaptureBatch {
                 self.fail(err, &mut |id, r| sink.send(id, r));
                 return;
             }
-            let results = {
-                match slice.get_mapped_range() {
-                    Ok(view) => self.decode_mapped(&view),
-                    Err(e) => {
-                        let err = CaptureError::Failed(e.to_string());
-                        self.items.iter().map(|item| (item.id, Err(err.clone()))).collect()
-                    }
+            let results = match slice.get_mapped_range() {
+                Ok(view) => self.decode_mapped(&view),
+                Err(e) => {
+                    let err = CaptureError::Failed(e.to_string());
+                    self.items.iter().map(|item| (item.id, Err(err.clone()))).collect()
                 }
             };
             self.readback.buffer().unmap();
@@ -614,7 +657,10 @@ impl GpuCaptureBatch {
 
     /// Synchronously maps and decodes the readback buffer for headless runs and offscreen helpers.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn finish_blocking(self, device: &wgpu::Device) -> Vec<(u64, Result<FramePixels, CaptureError>)> {
+    pub(crate) fn finish_blocking(
+        self,
+        device: &wgpu::Device,
+    ) -> Vec<(u64, Result<CapturedData, CaptureError>)> {
         let map_status: Arc<std::sync::Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let map_slot = Arc::clone(&map_status);
@@ -643,8 +689,14 @@ impl GpuCaptureBatch {
 
     /// Blocking GPU readback is unsupported on `wasm32` (live web hosts use async `map_async`).
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn finish_blocking(self, _device: &wgpu::Device) -> Vec<(u64, Result<FramePixels, CaptureError>)> {
-        self.items.into_iter().map(|item| (item.id, Err(CaptureError::UnsupportedSurface))).collect()
+    pub(crate) fn finish_blocking(
+        self,
+        _device: &wgpu::Device,
+    ) -> Vec<(u64, Result<CapturedData, CaptureError>)> {
+        self.items
+            .into_iter()
+            .map(|item| (item.id, Err(CaptureError::UnsupportedSurface)))
+            .collect()
     }
 }
 

@@ -103,8 +103,8 @@ pub(in crate::runtime) enum Action {
     Shared(crate::share::DoneFn, crate::ShareResult),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
-    /// A `Tx::capture_frame` or `Tx::capture_frame_rect` callback's id and captured pixels.
-    FrameCaptured(u64, Result<crate::FramePixels, crate::CaptureError>),
+    /// A `Tx::capture_frame*` callback's id and captured pixels.
+    FrameCaptured(u64, Result<crate::frame::capture::CapturedData, crate::CaptureError>),
     /// A `Tx::after_presented` or `OverlayHandle::after_presented` callback's id and outcome.
     AfterPresented(u64, crate::PresentedOutcome),
     /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
@@ -592,7 +592,11 @@ impl RuntimeCore {
     }
 
     /// Queues capture `id`'s result for the next frame's action drain.
-    pub(crate) fn answer_frame_capture(&mut self, id: u64, result: Result<crate::FramePixels, crate::CaptureError>) {
+    pub(crate) fn answer_frame_capture(
+        &mut self,
+        id: u64,
+        result: Result<crate::frame::capture::CapturedData, crate::CaptureError>,
+    ) {
         self.frame.queue.push(Action::FrameCaptured(id, result));
     }
 
@@ -600,7 +604,7 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         id: u64,
-        result: Result<crate::FramePixels, crate::CaptureError>,
+        result: Result<crate::frame::capture::CapturedData, crate::CaptureError>,
         one: &mut Tx,
     ) -> bool {
         let Some(f) = self.host.frame_captures.take_callback(id) else { return false };

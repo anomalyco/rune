@@ -266,7 +266,7 @@ fn cancel_frame_captures_answers_pending_and_inflight_once_and_guards_requeue_lo
     // Late answer arriving from the cancelled in-flight worker must not fire callback #1 again.
     rt.core_mut().answer_frame_capture(
         inflight[0].id,
-        Ok(FramePixels { width: 1, height: 1, scale: 1.0, rgba: Arc::from([1, 2, 3, 255]) }),
+        Ok(CapturedData::Srgb8(FramePixels { width: 1, height: 1, scale: 1.0, rgba: Arc::from([1, 2, 3, 255]) })),
     );
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.results.len(), 2);
@@ -407,9 +407,446 @@ fn headless_gpu_offscreen_and_async_spawn_native_capture_real_rendered_pixels() 
         OFFSCREEN_FORMAT,
         (80, 40),
         1.0,
-        vec![PendingCapture { id: 77, rect: None }],
+        vec![PendingCapture { id: 77, rect: None, kind: CaptureKind::Srgb8 }],
         &mut |id, res| errors.push((id, res)),
     );
     assert!(none.is_none());
     assert_eq!(errors, vec![(77, Err(CaptureError::UnsupportedSurface))]);
+}
+#[test]
+fn linear_frame_pixels_accessors_preserve_unclamped_wide_gamut_and_bounds() {
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<Tx>() <= 400);
+
+    let p3_red = crate::Color::p3(1.0, 0.0, 0.0);
+    let p3_green = crate::Color::p3(0.0, 1.0, 0.0);
+    let hdr = [3.5_f32, 12.0, 0.25, 1.0];
+    let px = LinearFramePixels {
+        width: 2,
+        height: 2,
+        scale: 2.0,
+        rgba: Arc::from([
+            [p3_red.r, p3_red.g, p3_red.b, p3_red.a],
+            [p3_green.r, p3_green.g, p3_green.b, p3_green.a],
+            hdr,
+            [0.0, 0.0, 0.0, 0.0],
+        ]),
+    };
+
+    assert_eq!(px.pixel(0, 0), Some([p3_red.r, p3_red.g, p3_red.b, 1.0]));
+    let red = px.pixel_color(0, 0).expect("p3 red in bounds");
+    assert_eq!(red, p3_red);
+    assert!(red.r > 1.2 && red.g < -0.04 && red.b < -0.015);
+    let p3_rt = red.to_p3();
+    assert!((p3_rt[0] - 1.0).abs() < 1e-4 && p3_rt[1].abs() < 1e-4 && p3_rt[2].abs() < 1e-4);
+
+    let green = px.pixel_color(1, 0).expect("p3 green in bounds");
+    assert_eq!(green, p3_green);
+    assert!(green.r < -0.22 && green.g > 1.04 && green.b < -0.07);
+
+    let bright = px.pixel_color(0, 1).expect("hdr pixel in bounds");
+    assert_eq!(bright, crate::Color { r: 3.5, g: 12.0, b: 0.25, a: 1.0 });
+    assert_eq!(px.pixel_color(1, 1), Some(crate::Color::TRANSPARENT));
+
+    // Out-of-bounds, overflow, empty, and truncated buffers return None.
+    assert_eq!(px.pixel(2, 0), None);
+    assert_eq!(px.pixel(0, 2), None);
+    assert_eq!(px.pixel_color(u32::MAX, 0), None);
+    let empty = LinearFramePixels { width: 0, height: 2, scale: 1.0, rgba: Arc::from([]) };
+    assert_eq!(empty.pixel_color(0, 0), None);
+    let short = LinearFramePixels { width: 2, height: 2, scale: 1.0, rgba: Arc::from([[1.0; 4]]) };
+    assert_eq!(short.pixel(0, 0), Some([1.0; 4]));
+    assert_eq!(short.pixel(1, 0), None);
+}
+
+#[test]
+fn decode_region_linear_preserves_unclamped_f16_wide_gamut_hdr_subnormals_and_negatives() {
+    let push_f16 = |buf: &mut Vec<u8>, vals: [half::f16; 4]| {
+        for v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let push_f32 = |buf: &mut Vec<u8>, vals: [f32; 4]| {
+        push_f16(buf, vals.map(half::f16::from_f32));
+    };
+
+    // Pure Display P3 red opaque and 50%-alpha premultiplied.
+    let p3_red = crate::Color::p3(1.0, 0.0, 0.0);
+    let mut wide = Vec::new();
+    push_f32(&mut wide, [p3_red.r, p3_red.g, p3_red.b, 1.0]);
+    push_f32(&mut wide, [p3_red.r * 0.5, p3_red.g * 0.5, p3_red.b * 0.5, 0.5]);
+    // HDR > 1.0 opaque and 50%-alpha premultiplied.
+    push_f32(&mut wide, [4.0, 12.5, 100.0, 1.0]);
+    push_f32(&mut wide, [2.0, 6.25, 50.0, 0.5]);
+
+    let decoded = decode_region_to_straight_linear(&wide, 32, [0, 0, 4, 1], wgpu::TextureFormat::Rgba16Float).unwrap();
+    assert_eq!(decoded.len(), 4);
+    assert_eq!(
+        decoded[0],
+        [
+            half::f16::from_f32(p3_red.r).to_f32(),
+            half::f16::from_f32(p3_red.g).to_f32(),
+            half::f16::from_f32(p3_red.b).to_f32(),
+            1.0,
+        ]
+    );
+    assert!(decoded[0][0] > 1.2 && decoded[0][1] < -0.04 && decoded[0][2] < -0.015);
+    assert!((decoded[1][0] - p3_red.r).abs() < 0.003);
+    assert!((decoded[1][1] - p3_red.g).abs() < 0.001);
+    assert!((decoded[1][2] - p3_red.b).abs() < 0.001);
+    assert_eq!(decoded[1][3], 0.5);
+    assert_eq!(decoded[2], [4.0, 12.5, 100.0, 1.0]);
+    assert_eq!(decoded[3], [4.0, 12.5, 100.0, 0.5]);
+
+    // Existing sRGB8 readback on the exact same Display P3 red stays clamped & backward compatible.
+    let srgb8 = decode_region_to_straight_rgba(&wide, 32, [0, 0, 1, 1], wgpu::TextureFormat::Rgba16Float).unwrap();
+    assert_eq!(srgb8, vec![255, 0, 0, 255]);
+
+    // Subnormal RGB (positive & negative) and subnormal positive alpha.
+    let pos_sub = half::f16::from_bits(0x0001); // +2^-24
+    let neg_sub = half::f16::from_bits(0x8001); // -2^-24
+    let max_sub = half::f16::from_bits(0x03ff); // 1023 * 2^-24
+    let neg_two_sub = half::f16::from_bits(0x8002); // -2 * 2^-24
+    let one = half::f16::from_f32(1.0);
+    let zero = half::f16::from_f32(0.0);
+
+    let mut edge = Vec::new();
+    push_f16(&mut edge, [pos_sub, neg_sub, max_sub, one]);
+    push_f16(&mut edge, [pos_sub, neg_two_sub, zero, pos_sub]);
+    // Zero, -0.0, negative normal, negative subnormal, NaN, +inf, -inf alphas -> [0.0; 4].
+    for bad_alpha in [
+        zero,
+        half::f16::from_bits(0x8000),
+        half::f16::from_f32(-0.5),
+        neg_sub,
+        half::f16::NAN,
+        half::f16::INFINITY,
+        half::f16::NEG_INFINITY,
+    ] {
+        push_f16(&mut edge, [one, half::f16::from_f32(-0.25), half::f16::from_f32(8.0), bad_alpha]);
+    }
+    let edge_out = decode_region_to_straight_linear(&edge, edge.len(), [0, 0, 9, 1], wgpu::TextureFormat::Rgba16Float).unwrap();
+    assert_eq!(edge_out[0], [pos_sub.to_f32(), neg_sub.to_f32(), max_sub.to_f32(), 1.0]);
+    assert_eq!(edge_out[1], [1.0, -2.0, 0.0, pos_sub.to_f32()]);
+    for (i, px) in edge_out[2..].iter().enumerate() {
+        assert_eq!(*px, [0.0; 4], "invalid alpha entry {i} must decode to zero");
+    }
+
+    // Row-padded 3x2 Rgba16Float buffer (stride 32 = 24 bytes pixels + 8 bytes padding); crop [1, 1, 2, 1].
+    let mut padded = vec![0xaa_u8; 64];
+    let write_at = |buf: &mut [u8], off: usize, vals: [f32; 4]| {
+        for (i, v) in vals.into_iter().enumerate() {
+            buf[off + i * 2..off + i * 2 + 2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+        }
+    };
+    write_at(&mut padded, 32 + 8, [1.5, -0.25, 0.0, 1.0]);
+    write_at(&mut padded, 32 + 16, [-0.5, 2.0, 0.5, 0.5]);
+    let sub = decode_region_to_straight_linear(&padded, 32, [1, 1, 2, 1], wgpu::TextureFormat::Rgba16Float).unwrap();
+    assert_eq!(sub, vec![[1.5, -0.25, 0.0, 1.0], [-1.0, 4.0, 1.0, 0.5]]);
+}
+
+#[test]
+fn decode_region_linear_handles_sdr_8bit_and_rgb10a2_formats_and_errors() {
+    // Bgra8Unorm with row padding (stride 16, 2x2):
+    // (0,0)=red, (1,0)=50% alpha straight sRGB 0.5 green (premul 64/128), (0,1)=transparent garbage, (1,1)=mid gray 128.
+    let mut bgra = vec![0u8; 32];
+    bgra[0..4].copy_from_slice(&[0, 0, 255, 255]);
+    bgra[4..8].copy_from_slice(&[0, 64, 0, 128]);
+    bgra[16..20].copy_from_slice(&[99, 88, 77, 0]);
+    bgra[20..24].copy_from_slice(&[128, 128, 128, 255]);
+
+    let out = decode_region_to_straight_linear(&bgra, 16, [0, 0, 2, 2], wgpu::TextureFormat::Bgra8Unorm).unwrap();
+    assert_eq!(out[0], [1.0, 0.0, 0.0, 1.0]);
+    assert!((out[1][1] - crate::color::srgb_decode(0.5)).abs() < 1e-6);
+    assert!((out[1][3] - 128.0 / 255.0).abs() < 1e-6);
+    assert_eq!(out[2], [0.0; 4]);
+    let gray_lin = crate::color::srgb_decode(128.0 / 255.0);
+    assert!((out[3][0] - gray_lin).abs() < 1e-6 && (out[3][1] - gray_lin).abs() < 1e-6 && (out[3][2] - gray_lin).abs() < 1e-6);
+
+    // Rgba8Unorm overshoot (channel > alpha) clamps cleanly to [0.0, 1.0].
+    let rgba_over = [200u8, 0, 100, 100];
+    let over_out = decode_region_to_straight_linear(&rgba_over, 4, [0, 0, 1, 1], wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    assert_eq!(over_out[0][0], 1.0);
+    assert_eq!(over_out[0][2], 1.0);
+
+    // Bgra8UnormSrgb unpremultiplies in linear light without intermediate u8 quantization.
+    let a = 128.0_f32 / 255.0;
+    let premul_srgb = (crate::color::srgb_encode(0.5 * a) * 255.0).round() as u8;
+    let srgb_bgra = [0u8, 0, premul_srgb, 128];
+    let srgb_out = decode_region_to_straight_linear(&srgb_bgra, 4, [0, 0, 1, 1], wgpu::TextureFormat::Bgra8UnormSrgb).unwrap();
+    assert!((srgb_out[0][0] - 0.5).abs() < 0.01, "got {}", srgb_out[0][0]);
+    assert_eq!(srgb_out[0][1], 0.0);
+    assert!((srgb_out[0][3] - a).abs() < 1e-6);
+
+    // Rgba8UnormSrgb overshoot clamps cleanly to 1.0.
+    let srgb_over = [255u8, 0, 0, 200];
+    let srgb_over_out = decode_region_to_straight_linear(&srgb_over, 4, [0, 0, 1, 1], wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    assert_eq!(srgb_over_out[0][0], 1.0);
+
+    // Rgb10a2Unorm preserves 10-bit precision into linear f32 and zeroes transparent pixels.
+    let packed_opaque = 1023u32 | (512u32 << 20) | (3u32 << 30);
+    let packed_zero = 1023u32;
+    let mut r10 = Vec::new();
+    r10.extend_from_slice(&packed_opaque.to_le_bytes());
+    r10.extend_from_slice(&packed_zero.to_le_bytes());
+    let r10_out = decode_region_to_straight_linear(&r10, 8, [0, 0, 2, 1], wgpu::TextureFormat::Rgb10a2Unorm).unwrap();
+    assert_eq!(r10_out[0][0], 1.0);
+    assert_eq!(r10_out[0][1], 0.0);
+    assert!((r10_out[0][2] - crate::color::srgb_decode(512.0 / 1023.0)).abs() < 1e-6);
+    assert_eq!(r10_out[0][3], 1.0);
+    assert_eq!(r10_out[1], [0.0; 4]);
+
+    // Error paths.
+    assert_eq!(
+        decode_region_to_straight_linear(&[0; 16], 4, [0, 0, 1, 1], wgpu::TextureFormat::Depth24Plus),
+        Err(CaptureError::UnsupportedFormat)
+    );
+    assert_eq!(
+        decode_region_to_straight_linear(&[0; 16], 4, [0, 0, 0, 1], wgpu::TextureFormat::Rgba8Unorm),
+        Err(CaptureError::EmptyRect)
+    );
+    assert!(matches!(
+        decode_region_to_straight_linear(&[0; 4], 8, [0, 0, 1, 1], wgpu::TextureFormat::Rgba16Float),
+        Err(CaptureError::Failed(_))
+    ));
+}
+
+#[derive(Default)]
+struct MixedCaptureState {
+    srgb: Vec<(usize, Result<FramePixels, CaptureError>)>,
+    linear: Vec<(usize, Result<LinearFramePixels, CaptureError>)>,
+}
+
+fn mixed_capture_view(_: &MixedCaptureState, _: &mut Cx<MixedCaptureState>) -> El {
+    row()
+        .w_full()
+        .h_full()
+        .child(el().w(40.0).h(40.0).fill(crate::color::hex("#8040c0").unwrap()))
+        .child(el().w(40.0).h(40.0).fill(crate::color::hex("#0000ff").unwrap()))
+}
+
+#[test]
+fn runtime_cpu_capture_linear_mixed_with_srgb8_crops_and_cancels() {
+    let scale = 2.0_f32;
+    let mut rt = Runtime::new(
+        MixedCaptureState::default(),
+        mixed_capture_view,
+        (80.0, 40.0),
+        Env::new(true, scale),
+    );
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; 160 * 80 * 4];
+    rt.frame(0.0);
+
+    rt.update(|_, tx| {
+        tx.capture_frame(|s: &mut MixedCaptureState, res, _| s.srgb.push((1, res)));
+        tx.capture_frame_linear(|s: &mut MixedCaptureState, res, _| s.linear.push((2, res)));
+        tx.capture_frame_rect_linear([40.0, 0.0, 40.0, 40.0], |s: &mut MixedCaptureState, res, _| {
+            s.linear.push((3, res));
+        });
+        tx.capture_frame_rect_linear([500.0, 0.0, 9.0, 9.0], |s: &mut MixedCaptureState, res, _| {
+            s.linear.push((4, res));
+        });
+    });
+
+    rt.frame(1.0 / 60.0);
+    paint_cpu_and_capture(&mut rt, &mut painter, &mut buf, (160, 80));
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.srgb.len(), 1);
+    let srgb_full = rt.state.srgb[0].1.as_ref().expect("srgb8 capture");
+    let srgb_left = &srgb_full.rgba[(40 * 160 + 20) * 4..(40 * 160 + 20) * 4 + 4];
+    assert_eq!(srgb_left, &[0x80, 0x40, 0xc0, 0xff]);
+
+    assert_eq!(rt.state.linear.len(), 3);
+    let lin_full = rt.state.linear[0].1.as_ref().expect("linear full capture");
+    assert_eq!((lin_full.width, lin_full.height, lin_full.scale), (160, 80, 2.0));
+    let want_left = crate::color::hex("#8040c0").unwrap();
+    let got_left = lin_full.pixel_color(20, 40).expect("left linear pixel");
+    assert!((got_left.r - want_left.r).abs() < 1e-4);
+    assert!((got_left.g - want_left.g).abs() < 1e-4);
+    assert!((got_left.b - want_left.b).abs() < 1e-4);
+    assert_eq!(got_left.a, 1.0);
+
+    let lin_crop = rt.state.linear[1].1.as_ref().expect("linear crop capture");
+    assert_eq!((lin_crop.width, lin_crop.height, lin_crop.scale), (80, 80, 2.0));
+    assert_eq!(lin_crop.pixel(40, 40), Some([0.0, 0.0, 1.0, 1.0]));
+
+    assert_eq!(rt.state.linear[2], (4, Err(CaptureError::EmptyRect)));
+
+    // Cancelling a pending linear capture delivers WindowClosed once and ignores late replies.
+    rt.update(|_, tx| {
+        tx.capture_frame_linear(|s: &mut MixedCaptureState, res, _| s.linear.push((5, res)));
+    });
+    let inflight = rt.core_mut().take_frame_captures();
+    {
+        let (core, mut app) = rt.split_mut();
+        core.cancel_frame_captures(&mut app, CaptureError::WindowClosed);
+    }
+    assert_eq!(rt.state.linear.len(), 4);
+    assert_eq!(rt.state.linear[3], (5, Err(CaptureError::WindowClosed)));
+    rt.core_mut().answer_frame_capture(
+        inflight[0].id,
+        Ok(CapturedData::LinearF32(LinearFramePixels {
+            width: 1,
+            height: 1,
+            scale: 1.0,
+            rgba: Arc::from([[1.0, 0.0, 0.0, 1.0]]),
+        })),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.linear.len(), 4);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_display_p3_png_for_capture(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut plain = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut plain)
+        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let ihdr_len = u32::from_be_bytes(plain[8..12].try_into().unwrap()) as usize;
+    let split = 8 + 12 + ihdr_len;
+    let mut out = Vec::with_capacity(plain.len() + 16);
+    out.extend_from_slice(&plain[..split]);
+    let kind = b"cICP";
+    let body = &[12u8, 13, 0, 1];
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    let mut crc = !0u32;
+    for &b in kind.iter().chain(body.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+    out.extend_from_slice(&plain[split..]);
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn headless_gpu_rgba16float_linear_capture_preserves_p3_quad_and_p3_png() {
+    use crate::render::{Gpu, Offscreen, Renderer};
+    use crate::{Color, ColorGamut, ImageCache, ImageFilter};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let p3_png = encode_display_p3_png_for_capture(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]);
+    let p3_img = cache.load(p3_png);
+    assert_eq!(p3_img.wait(), Ok([2, 1]));
+    assert_eq!(p3_img.gamut(), ColorGamut::DisplayP3);
+
+    struct WideState {
+        img: crate::Image,
+        srgb_crop: Option<Result<FramePixels, CaptureError>>,
+        quad_crop: Option<Result<LinearFramePixels, CaptureError>>,
+        png_crop: Option<Result<LinearFramePixels, CaptureError>>,
+        full: Option<Result<LinearFramePixels, CaptureError>>,
+    }
+
+    let (w, h) = (64u32, 16u32);
+    let mut rt = Runtime::new(
+        WideState { img: p3_img, srgb_crop: None, quad_crop: None, png_crop: None, full: None },
+        |s, _| {
+            row()
+                .size(64.0, 16.0)
+                .child(el().size(16.0, 16.0).fill(Color::p3(1.0, 0.0, 0.0)))
+                .child(el().size(16.0, 16.0).fill(Color::p3(0.0, 1.0, 0.0)))
+                .child(el().size(32.0, 16.0).pixels(s.img.pixels()).image_filter(ImageFilter::Nearest))
+        },
+        (w as f32, h as f32),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(false);
+
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let mut renderer = Renderer::new(&gpu.device, format);
+    assert!(!renderer.srgb_blend());
+    let target = Offscreen::with_format(&gpu.device, w, h, format);
+
+    // Queue mixed sRGB8 + linear 9x9 crops and a full linear capture in one shared batch.
+    rt.update(|_, tx| {
+        tx.capture_frame_rect([3.0, 3.0, 9.0, 9.0], |s: &mut WideState, res, _| s.srgb_crop = Some(res));
+        tx.capture_frame_rect_linear([3.0, 3.0, 9.0, 9.0], |s: &mut WideState, res, _| s.quad_crop = Some(res));
+        tx.capture_frame_rect_linear([35.0, 3.0, 9.0, 9.0], |s: &mut WideState, res, _| s.png_crop = Some(res));
+        tx.capture_frame_linear(|s: &mut WideState, res, _| s.full = Some(res));
+    });
+    rt.frame(0.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let raw = target.read(&gpu.device);
+    let sample_raw = |x: u32, y: u32| -> [f32; 4] {
+        let at = ((y * w + x) * 8) as usize;
+        [
+            half::f16::from_le_bytes([raw[at], raw[at + 1]]).to_f32(),
+            half::f16::from_le_bytes([raw[at + 2], raw[at + 3]]).to_f32(),
+            half::f16::from_le_bytes([raw[at + 4], raw[at + 5]]).to_f32(),
+            half::f16::from_le_bytes([raw[at + 6], raw[at + 7]]).to_f32(),
+        ]
+    };
+
+    rt.frame(1.0 / 60.0);
+
+    let p3_red = Color::p3(1.0, 0.0, 0.0);
+    let quad = rt.state.quad_crop.as_ref().expect("quad crop delivered").as_ref().expect("quad crop ok");
+    assert_eq!((quad.width, quad.height, quad.scale), (9, 9, 1.0));
+    assert_eq!(quad.rgba.len(), 81);
+    let quad_px = quad.pixel_color(4, 4).expect("quad center");
+    assert!(quad_px.r > 1.2 && quad_px.g < -0.04 && quad_px.b < -0.015, "quad P3 red: {quad_px:?}");
+    assert!((quad_px.r - p3_red.r).abs() < 0.005);
+    assert!((quad_px.g - p3_red.g).abs() < 0.005);
+    assert!((quad_px.b - p3_red.b).abs() < 0.005);
+    assert_eq!(quad.pixel(4, 4).unwrap(), sample_raw(7, 7));
+
+    let png = rt.state.png_crop.as_ref().expect("png crop delivered").as_ref().expect("png crop ok");
+    assert_eq!((png.width, png.height), (9, 9));
+    let png_px = png.pixel_color(4, 4).expect("png center");
+    assert!(png_px.r > 1.2 && png_px.g < -0.04 && png_px.b < -0.015, "png P3 red: {png_px:?}");
+    assert!((png_px.r - quad_px.r).abs() < 0.005);
+    assert!((png_px.g - quad_px.g).abs() < 0.005);
+    assert!((png_px.b - quad_px.b).abs() < 0.005);
+    assert_eq!(png.pixel(4, 4).unwrap(), sample_raw(39, 7));
+
+    let full = rt.state.full.as_ref().expect("full delivered").as_ref().expect("full ok");
+    assert_eq!((full.width, full.height), (w, h));
+    let g_quad = full.pixel_color(24, 8).expect("green quad");
+    let g_png = full.pixel_color(56, 8).expect("green png");
+    assert!(g_quad.r < -0.22 && g_quad.g > 1.04 && g_quad.b < -0.07, "quad P3 green: {g_quad:?}");
+    assert!((g_png.r - g_quad.r).abs() < 0.005 && (g_png.g - g_quad.g).abs() < 0.005 && (g_png.b - g_quad.b).abs() < 0.005);
+
+    // Simultaneous sRGB8 capture over the same P3 red quad remains clamped [255, 0, 0, 255].
+    let srgb = rt.state.srgb_crop.as_ref().expect("srgb crop delivered").as_ref().expect("srgb crop ok");
+    assert_eq!((srgb.width, srgb.height), (9, 9));
+    let mid = (4 * 9 + 4) * 4;
+    assert_eq!(&srgb.rgba[mid..mid + 4], &[255, 0, 0, 255]);
+
+    // SDR Bgra8UnormSrgb linear capture returns matching linear [0.0, 1.0] values without error.
+    let mut sdr_rt = Runtime::new(
+        MixedCaptureState::default(),
+        mixed_capture_view,
+        (80.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    sdr_rt.set_srgb_blend(false);
+    let sdr_fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let mut sdr_renderer = Renderer::new(&gpu.device, sdr_fmt);
+    sdr_renderer.set_srgb_blend(false);
+    let sdr_target = Offscreen::with_format(&gpu.device, 80, 40, sdr_fmt);
+    sdr_rt.update(|_, tx| {
+        tx.capture_frame_rect_linear([10.0, 10.0, 9.0, 9.0], |s: &mut MixedCaptureState, res, _| {
+            s.linear.push((1, res));
+        });
+    });
+    sdr_rt.frame(0.0);
+    sdr_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &sdr_target, &mut sdr_rt);
+    sdr_rt.frame(1.0 / 60.0);
+
+    let sdr_px = sdr_rt.state.linear[0].1.as_ref().expect("sdr linear capture ok").pixel_color(4, 4).unwrap();
+    let want = crate::color::hex("#8040c0").unwrap();
+    for ch in [sdr_px.r, sdr_px.g, sdr_px.b, sdr_px.a] {
+        assert!((0.0..=1.0).contains(&ch), "SDR linear channel out of [0, 1]: {sdr_px:?}");
+    }
+    assert!((sdr_px.r - want.r).abs() < 0.01 && (sdr_px.g - want.g).abs() < 0.01 && (sdr_px.b - want.b).abs() < 0.01);
 }
