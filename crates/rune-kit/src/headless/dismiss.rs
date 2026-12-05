@@ -34,6 +34,7 @@ pub struct Dismiss {
     scrim: Option<El>,
     wrap: Box<dyn FnOnce(El) -> El>,
     wheel_outside: bool,
+    is_modal: bool,
 }
 
 impl Dismiss {
@@ -41,13 +42,13 @@ impl Dismiss {
     /// surface with [`El::modal_tx`] (dismissing on Escape and outside presses).
     pub fn modal<S: 'static>(scrim_key: impl Into<String>, on_dismiss: impl Fn(&mut S) + 'static) -> Self {
         let (s, wrap) = dismissal(scrim_key.into(), on_dismiss);
-        Self { scrim: Some(s), wrap, wheel_outside: false }
+        Self { scrim: Some(s), wrap, wheel_outside: false, is_modal: true }
     }
 
     /// [`Self::modal`] whose callback also receives [`Tx`].
     pub fn modal_tx<S: 'static>(scrim_key: impl Into<String>, on_dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         let (s, wrap) = dismissal_tx(scrim_key.into(), on_dismiss);
-        Self { scrim: Some(s), wrap, wheel_outside: false }
+        Self { scrim: Some(s), wrap, wheel_outside: false, is_modal: true }
     }
 
     /// Creates a non-modal dismissal: mounts an outside-press scrim and attaches
@@ -67,6 +68,26 @@ impl Dismiss {
             scrim: Some(scrim_tx(scrim_key, move |s: &mut S, tx: &mut Tx| outside(s, tx))),
             wrap: Box::new(move |e: El| e.on_escape(move |s: &mut S, tx: &mut Tx| cb(s, tx))),
             wheel_outside: false,
+            is_modal: false,
+        }
+    }
+
+    /// Creates an outside-press-only dismissal: mounts a non-modal outside-press scrim without
+    /// attaching [`El::on_escape`] or trapping Tab focus.
+    pub fn outside_only<S: 'static>(scrim_key: impl Into<String>, on_dismiss: impl Fn(&mut S) + 'static) -> Self {
+        Self::outside_only_tx(scrim_key, move |s: &mut S, _: &mut Tx| on_dismiss(s))
+    }
+
+    /// [`Self::outside_only`] whose callback also receives [`Tx`].
+    pub fn outside_only_tx<S: 'static>(
+        scrim_key: impl Into<String>,
+        on_dismiss: impl Fn(&mut S, &mut Tx) + 'static,
+    ) -> Self {
+        Self {
+            scrim: Some(scrim_tx(scrim_key, on_dismiss)),
+            wrap: Box::new(std::convert::identity),
+            wheel_outside: false,
+            is_modal: false,
         }
     }
 
@@ -76,11 +97,13 @@ impl Dismiss {
             scrim: None,
             wrap: Box::new(move |e: El| e.on_escape(on_dismiss)),
             wheel_outside: false,
+            is_modal: false,
         }
     }
 
-    /// Dismisses a modal surface on a non-momentum wheel outside it and forwards that wheel to
-    /// what lies beneath ([`El::modal_wheel_outside`]).
+    /// Dismisses the surface on a non-momentum wheel outside it and forwards that wheel to what
+    /// lies beneath ([`El::modal_wheel_outside`] for modal surfaces, [`El::wheel_dismiss_below`]
+    /// on the scrim for non-modal surfaces).
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
         self.wheel_outside = enabled;
         self
@@ -89,11 +112,14 @@ impl Dismiss {
     /// Pushes the optional scrim into `layer` and returns `surface` wrapped with modal or
     /// Escape dismissal.
     pub fn mount(self, surface: El, layer: &mut Vec<El>) -> El {
-        if let Some(s) = self.scrim {
+        if let Some(mut s) = self.scrim {
+            if self.wheel_outside && !self.is_modal {
+                s = s.wheel_dismiss_below(true);
+            }
             layer.push(s);
         }
         let mut surface = (self.wrap)(surface);
-        if self.wheel_outside {
+        if self.wheel_outside && self.is_modal {
             surface = surface.modal_wheel_outside(true);
         }
         surface

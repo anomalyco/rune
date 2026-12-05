@@ -22,6 +22,7 @@ pub struct Popover {
     floating: FloatingPlacement,
     role: &'static str,
     has_popup: Option<HasPopup>,
+    controls: bool,
     label: Option<String>,
     description: Option<String>,
     modal: bool,
@@ -48,6 +49,7 @@ impl Popover {
             floating: FloatingPlacement::new(Placement::BottomStart),
             role: "dialog",
             has_popup: Some(HasPopup::Dialog),
+            controls: true,
             label: None,
             description: None,
             modal: true,
@@ -112,6 +114,13 @@ impl Popover {
     /// Value for `aria-haspopup` on the trigger (default `Some(HasPopup::Dialog)`).
     pub fn has_popup(mut self, popup: Option<HasPopup>) -> Self {
         self.has_popup = popup;
+        self
+    }
+
+    /// Whether the trigger sets `aria-controls` to the floating surface key while open
+    /// (default `true`).
+    pub fn controls(mut self, enabled: bool) -> Self {
+        self.controls = enabled;
         self
     }
 
@@ -184,12 +193,13 @@ impl Popover {
         let open = self.open;
         let has_popup = self.has_popup;
 
+        let controls = self.controls;
         let trigger = self.trigger.map(|mut t| {
             t = t.expanded(open);
             if let Some(p) = has_popup {
                 t = t.has_popup(p);
             }
-            if open {
+            if open && controls {
                 t = t.controls(panel_key.clone());
             }
             t
@@ -216,8 +226,11 @@ impl Popover {
                 CloseKind::Modal(f) | CloseKind::NonModal(f) => f(sk),
             })
         });
-        if let Some(d) = dismiss {
-            surface = d.modal_wheel_outside(self.modal_wheel_outside).mount(surface, layer);
+        if let Some(mut d) = dismiss {
+            if self.modal_wheel_outside {
+                d = d.modal_wheel_outside(true);
+            }
+            surface = d.mount(surface, layer);
         }
 
         layer.push(self.floating.apply(surface, &anchor_key));
