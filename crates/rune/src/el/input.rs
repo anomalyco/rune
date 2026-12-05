@@ -725,6 +725,41 @@ impl El {
         }
         self
     }
+    /// Like [`El::on_input_key`], preserving any previously installed input-key handler instead of
+    /// overwriting it. No-op when this element is not a [`text_input`].
+    ///
+    /// Runs existing-first with short-circuiting on `true`, clearing any declined [`Tx::live_only`]
+    /// or [`Tx::local_only`] flags before calling `f`. Zero extra `Rc` indirection when empty.
+    pub fn chain_on_input_key<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.key = Some(match input.key.take() {
+                Some(prev) => Rc::new(move |mut s, key, tx| {
+                    Tx::took(prev(s.reborrow(), key, tx), tx) || f(downcast::<S>(s), key, tx)
+                }),
+                None => Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)),
+            });
+        }
+        self
+    }
+    /// Like [`El::on_submit`], preserving any previously installed submit handler instead of
+    /// overwriting it. No-op when this element is not a [`text_input`].
+    ///
+    /// Runs existing-first, reborrowing state across layers and meeting [`Tx::live_only`] /
+    /// [`Tx::local_only`] flags. Zero extra `Rc` indirection when empty.
+    pub fn chain_on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.submit = Some(match input.submit.take() {
+                Some(prev) => Rc::new(move |mut s, tx| {
+                    prev(s.reborrow(), tx);
+                    let flags = super::handlers::take_chain_flags(tx);
+                    f(downcast::<S>(s), tx);
+                    super::handlers::merge_chain_flags(tx, flags);
+                }),
+                None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
+            });
+        }
+        self
+    }
     /// Set the virtual keyboard layout and input mode hint for this [`text_input`] (HTML
     /// `inputmode`). Defaults to [`InputMode::Text`].
     ///

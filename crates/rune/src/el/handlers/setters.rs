@@ -156,6 +156,16 @@ impl El {
         self
     }
 
+    /// [`El::chain_on_escape`] accepting a pre-erased [`TxHandler`].
+    ///
+    /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
+    /// chains after the previously installed handler, reborrowing state and meeting
+    /// `Tx::live_only` / `Tx::local_only` flags.
+    pub fn chain_on_escape_handler(mut self, handler: TxHandler) -> Self {
+        chain_press_fn(&mut self.handlers.on_escape, handler.0);
+        self
+    }
+
     /// [`El::on_mount`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
     #[inline]
     pub fn on_mount_handler(mut self, handler: TxHandler) -> Self {
@@ -186,6 +196,19 @@ impl El {
     pub fn on_submit_handler(mut self, handler: TxHandler) -> Self {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.submit = Some(handler.0);
+        }
+        self
+    }
+
+    /// [`El::chain_on_submit`] accepting a pre-erased [`TxHandler`].
+    ///
+    /// No-op when this element is not a [`text_input`](crate::text_input). Moves `handler`'s `Rc`
+    /// directly into the slot with zero allocation when empty; otherwise chains after the
+    /// previously installed handler, reborrowing state and meeting `Tx::live_only` /
+    /// `Tx::local_only` flags.
+    pub fn chain_on_submit_handler(mut self, handler: TxHandler) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            chain_press_fn(&mut input.submit, handler.0);
         }
         self
     }
@@ -356,11 +379,32 @@ impl El {
         self
     }
 
+    /// [`El::chain_on_key_up`] accepting a pre-erased [`KeyHandler`].
+    ///
+    /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
+    /// runs the previously installed (inner/base) handler first and short-circuits on `true`.
+    pub fn chain_on_key_up_handler(mut self, handler: KeyHandler) -> Self {
+        chain_key_bubble_fn(&mut self.cold_mut().focus.key_up, handler.0);
+        self
+    }
+
     /// [`El::on_input_key`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`.
     #[inline]
     pub fn on_input_key_handler(mut self, handler: KeyHandler) -> Self {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.key = Some(handler.0);
+        }
+        self
+    }
+
+    /// [`El::chain_on_input_key`] accepting a pre-erased [`KeyHandler`].
+    ///
+    /// No-op when this element is not a [`text_input`](crate::text_input). Moves `handler`'s `Rc`
+    /// directly into the slot with zero allocation when empty; otherwise runs the previously
+    /// installed (inner/base) handler first and short-circuits on `true`.
+    pub fn chain_on_input_key_handler(mut self, handler: KeyHandler) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            chain_key_bubble_fn(&mut input.key, handler.0);
         }
         self
     }

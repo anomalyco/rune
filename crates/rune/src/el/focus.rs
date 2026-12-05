@@ -242,6 +242,24 @@ impl El {
         });
         self
     }
+    /// Like [`El::on_key_up`], but preserves any previously installed key-up handler on this
+    /// element instead of overwriting it.
+    ///
+    /// Follows bubbling (innermost-first) order: when a handler is already installed, the
+    /// previously installed (inner/base) handler runs first. If it returns `true`, it consumes
+    /// the release and `f` does not run; if it returns `false`, any [`Tx::live_only`] or
+    /// [`Tx::local_only`] set by the declined handler is cleared before `f` runs. When no handler
+    /// is installed yet, behaves identically to [`El::on_key_up`] with zero extra `Rc` indirection.
+    pub fn chain_on_key_up<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        let focus = &mut *self.cold_mut().focus;
+        focus.key_up = Some(match focus.key_up.take() {
+            Some(prev) => Rc::new(move |mut s, key, tx| {
+                Tx::took(prev(s.reborrow(), key, tx), tx) || f(downcast::<S>(s), key, tx)
+            }),
+            None => Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)),
+        });
+        self
+    }
     /// Opt into keyboard and pointer focus. Disabled controls must set this false, which also
     /// keeps a pressable control out of the Tab order under [`Cx::web_focus`](crate::Cx::web_focus).
     pub fn focusable(mut self, enabled: bool) -> Self {
@@ -816,6 +834,26 @@ impl El {
     /// ([`El::focus_return`]). rune-kit's `Popover` gives its content one from its close callback.
     pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.handlers.on_escape = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+        self
+    }
+    /// Like [`El::on_escape`], but preserves any previously installed escape handler on this
+    /// element instead of overwriting it.
+    ///
+    /// When no handler is installed yet, behaves identically to [`El::on_escape`] with zero extra
+    /// `Rc` indirection. When a handler is already installed, runs the previously installed handler
+    /// first and `f` second, reborrowing state across both layers and meeting [`Tx::live_only`] /
+    /// [`Tx::local_only`] flags.
+    pub fn chain_on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        h.on_escape = Some(match h.on_escape.take() {
+            Some(prev) => Rc::new(move |mut s, tx| {
+                prev(s.reborrow(), tx);
+                let flags = super::handlers::take_chain_flags(tx);
+                f(downcast::<S>(s), tx);
+                super::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
+        });
         self
     }
     /// Keyboard layer for an open popup while another element keeps focus.
