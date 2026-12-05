@@ -31,6 +31,8 @@ jobs:
           shared-key: check
           cache-on-failure: true
       - run: cargo check -p rune -p rune-kit
+      - name: Check hot feature
+        run: cargo check -p rune --features hot --lib --tests
       - name: Check Linux Wayland-only (x11 off)
         run: |
           cargo check -p rune --no-default-features --lib --tests
