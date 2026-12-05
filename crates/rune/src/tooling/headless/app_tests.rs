@@ -69,6 +69,8 @@ fn headless_run_power_delivers_events_and_is_a_noop_without_a_hook() {
     with_hook.run_power(crate::PowerEvent::DidWake { user: true });
     with_hook.run_power(crate::PowerEvent::ScreenLocked);
     with_hook.run_power(crate::PowerEvent::ScreenUnlocked);
+    with_hook.run_power(crate::PowerEvent::SessionInactive);
+    with_hook.run_power(crate::PowerEvent::SessionActive);
     assert!(with_hook.rt.needs_commit(), "power events run in an update transaction and mark dirty");
     assert_eq!(
         with_hook.rt.state,
@@ -78,6 +80,8 @@ fn headless_run_power_delivers_events_and_is_a_noop_without_a_hook() {
             crate::PowerEvent::DidWake { user: true },
             crate::PowerEvent::ScreenLocked,
             crate::PowerEvent::ScreenUnlocked,
+            crate::PowerEvent::SessionInactive,
+            crate::PowerEvent::SessionActive,
         ],
     );
 

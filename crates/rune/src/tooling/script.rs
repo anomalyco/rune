@@ -86,7 +86,9 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 "dark-wake" | "dark_wake" => crate::PowerEvent::DidWake { user: false },
                 "lock" | "screen-locked" | "screen_locked" => crate::PowerEvent::ScreenLocked,
                 "unlock" | "screen-unlocked" | "screen_unlocked" => crate::PowerEvent::ScreenUnlocked,
-                other => die(&format!("unknown power event {other:?}; expected sleep, wake, dark-wake, lock, or unlock")),
+                "session-active" | "session_active" => crate::PowerEvent::SessionActive,
+                "session-inactive" | "session_inactive" => crate::PowerEvent::SessionInactive,
+                other => die(&format!("unknown power event {other:?}; expected sleep, wake, dark-wake, lock, unlock, session-active, or session-inactive")),
             };
             out.push(Ev { t, kind: Kind::Power(event), pos: Pos::Rel(0.0, 0.0) });
             continue;
