@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod color_picker;
 mod controls;
 pub mod date_time;
 mod dialog;
@@ -28,15 +29,23 @@ mod radio;
 mod roving;
 pub mod scroll_bar;
 mod segmented;
+pub mod shortcut;
 pub mod slider;
 pub mod tab_strip;
 pub mod table;
 mod tabs;
+pub mod text_field;
 pub mod toast;
 mod tooltip;
 pub mod tree;
 pub mod zoom_pan;
 
+pub use color_picker::ColorFormat;
+pub use color_picker::ColorOutcome;
+pub use color_picker::ColorPicker;
+pub use color_picker::ColorPickerLabel;
+pub use color_picker::Hsv;
+pub use color_picker::Hsva;
 pub use controls::Button;
 pub use controls::Checkbox;
 pub use controls::Switch;
@@ -109,6 +118,10 @@ pub use segmented::Segmented;
 pub use segmented::SegmentedItem;
 pub use segmented::SegmentedItemState;
 pub use segmented::SegmentedMode;
+pub use shortcut::ShortcutRecorder;
+pub use shortcut::ShortcutRecorderState;
+pub use shortcut::ShortcutStep;
+pub use shortcut::shortcut_error_message;
 pub use slider::RangeHandle;
 pub use slider::RangeSlider;
 pub use slider::RangeSliderSpec;
@@ -129,6 +142,11 @@ pub use tabs::TabActivation;
 pub use tabs::TabItem;
 pub use tabs::TabState;
 pub use tabs::Tabs;
+pub use text_field::EditActs;
+pub use text_field::FieldGroup;
+pub use text_field::TextField;
+pub use text_field::join_description;
+pub use text_field::name_field;
 pub use toast::Toast;
 pub use toast::ToastEffect;
 pub use toast::ToastEntry;

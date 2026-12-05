@@ -1,23 +1,16 @@
-//! Event wiring for [`super::ColorPicker`]: attaches drag, keyboard, assistive, swatch,
-//! format-switcher, hex, and RGB channel handlers through the type-erased state witness.
+//! Event wiring for [`super::ColorPicker`]: bridges headless plane/hue/swatch emissions into hex
+//! & RGB input syncing and attaches format-switcher, hex, and RGB channel field handlers.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{Drag, El, Key, KeyEvent, Phase, Tx};
+use rune::{StateAccess, Tx};
+use rune_headless::ColorOutcome;
 
 use super::bind::{Bind, ChangeFn, Erased, InputsLensFn, LensFn, OptNumFn};
-use super::hsv::unit;
 use super::input::{HexEvent, clamp_u8, step_hex};
-use super::{ColorPicker, Hsv, STEP, clamp_hue, pack, snap, unpack};
+use super::{ColorPicker, Hsv};
 use crate::{Button, NumberField, TextInput};
-
-#[derive(Clone, Copy)]
-enum Outcome {
-    Live,
-    Commit,
-    Cancel,
-}
 
 /// The handlers of one build: what changes the colour, and the colour last emitted in this frame.
 pub(super) struct Wiring {
@@ -31,166 +24,43 @@ pub(super) struct Wiring {
 }
 
 impl Wiring {
-    /// A change from the picker's own parts: value fields follow, `on_change` fires, and
-    /// `on_commit` or `on_cancel` fires according to `outcome`.
-    fn emitter(&self) -> impl Fn(&mut Erased, Hsv, Outcome, &mut Tx) + 'static {
+    /// Unified emitter attached to [`rune_headless::ColorPicker::on_hsv_event`]: syncs value
+    /// fields, fires `on_change`, and fires `on_commit` or `on_cancel` according to `outcome`.
+    pub(super) fn hsv_emitter(&self) -> impl Fn(StateAccess<'_>, Hsv, ColorOutcome, &mut Tx) + 'static {
+        let bind = Rc::clone(&self.bind);
         let change = self.change.clone();
         let commit = self.commit.clone();
         let cancel = self.cancel.clone();
         let lens = self.lens.clone();
         let inputs_lens = self.inputs_lens.clone();
         let live = Rc::clone(&self.live);
-        move |s, hsv, outcome, tx| {
+        move |access, hsv, outcome, tx| {
             live.set(hsv);
-            if let Some(lens) = &lens {
-                ColorPicker::sync_hex(lens(s), hsv);
-            }
-            if let Some(inputs_lens) = &inputs_lens {
-                inputs_lens(s).sync(hsv);
-            }
-            if let Some(f) = &change {
-                f(s, hsv, tx);
-            }
-            match outcome {
-                Outcome::Live => {}
-                Outcome::Commit => {
-                    if let Some(f) = &commit {
-                        f(s, hsv, tx);
+            bind.with_state(access, &mut |s| {
+                if let Some(lens) = &lens {
+                    ColorPicker::sync_hex(lens(s), hsv);
+                }
+                if let Some(inputs_lens) = &inputs_lens {
+                    inputs_lens(s).sync(hsv);
+                }
+                if let Some(f) = &change {
+                    f(s, hsv, tx);
+                }
+                match outcome {
+                    ColorOutcome::Live => {}
+                    ColorOutcome::Commit => {
+                        if let Some(f) = &commit {
+                            f(s, hsv, tx);
+                        }
+                    }
+                    ColorOutcome::Cancel => {
+                        if let Some(f) = &cancel {
+                            f(s, hsv, tx);
+                        }
                     }
                 }
-                Outcome::Cancel => {
-                    if let Some(f) = &cancel {
-                        f(s, hsv, tx);
-                    }
-                }
-            }
+            });
         }
-    }
-
-    pub(super) fn square(&self, e: El) -> El {
-        let emit = Rc::new(self.emitter());
-        let live = Rc::clone(&self.live);
-        let at = |d: &Drag, base: Hsv| Hsv {
-            s: if d.w > 0.0 { unit(d.x / d.w) } else { 0.0 },
-            v: if d.h > 0.0 { 1.0 - unit(d.y / d.h) } else { 0.0 },
-            ..base
-        };
-        let (em, lv) = (Rc::clone(&emit), Rc::clone(&live));
-        let e = self.bind.drag(
-            e,
-            Rc::new(move |s, d, tx| {
-                let base = lv.get();
-                match d.phase {
-                    Phase::Down => {
-                        d.data = pack(base.s, base.v);
-                        em(s, at(d, base), Outcome::Live, tx);
-                    }
-                    Phase::Move => {
-                        tx.instant();
-                        em(s, at(d, base), Outcome::Live, tx);
-                    }
-                    Phase::Up if d.cancelled() => {
-                        let (sat, val) = unpack(d.data);
-                        em(s, Hsv { s: sat, v: val, ..base }, Outcome::Cancel, tx);
-                    }
-                    Phase::Up => em(s, at(d, base), Outcome::Commit, tx),
-                }
-            }),
-        );
-        let (em, lv) = (Rc::clone(&emit), Rc::clone(&live));
-        let e = self.bind.key(
-            e,
-            Rc::new(move |s, ev: &KeyEvent, tx| {
-                if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
-                    return false;
-                }
-                let step = if ev.mods.shift { STEP * 10.0 } else { STEP };
-                let (ds, dv) = match ev.key {
-                    Key::Left => (-step, 0.0),
-                    Key::Right => (step, 0.0),
-                    Key::Up => (0.0, step),
-                    Key::Down => (0.0, -step),
-                    Key::PageUp => (0.0, STEP * 10.0),
-                    Key::PageDown => (0.0, -STEP * 10.0),
-                    _ => return false,
-                };
-                let cur = lv.get();
-                em(s, Hsv { s: snap(cur.s + ds), v: snap(cur.v + dv), ..cur }, Outcome::Commit, tx);
-                true
-            }),
-        );
-        let (em, lv) = (Rc::clone(&emit), Rc::clone(&live));
-        let e = self.bind.step(
-            e,
-            Rc::new(move |s, delta, tx| {
-                let cur = lv.get();
-                em(s, Hsv { s: snap(cur.s + delta as f32 * STEP), ..cur }, Outcome::Commit, tx);
-            }),
-        );
-        let (em, lv) = (Rc::clone(&emit), Rc::clone(&live));
-        let e = self.bind.step_limit(
-            e,
-            Rc::new(move |s, max, tx| {
-                em(s, Hsv { s: if max { 1.0 } else { 0.0 }, ..lv.get() }, Outcome::Commit, tx);
-            }),
-        );
-        self.bind.set_value(
-            e,
-            Rc::new(move |s, target, tx| {
-                emit(s, Hsv { s: unit(target as f32 / 100.0), ..live.get() }, Outcome::Commit, tx);
-            }),
-        )
-    }
-
-    pub(super) fn hue(&self, e: El) -> El {
-        let emit = Rc::new(self.emitter());
-        let live = Rc::clone(&self.live);
-        let at = |d: &Drag, base: Hsv| Hsv { h: if d.w > 0.0 { unit(d.x / d.w) * 360.0 } else { 0.0 }, ..base };
-        let (em, lv) = (Rc::clone(&emit), Rc::clone(&live));
-        let e = self.bind.drag(
-            e,
-            Rc::new(move |s, d, tx| {
-                let base = lv.get();
-                match d.phase {
-                    Phase::Down => {
-                        d.data = base.h;
-                        em(s, at(d, base), Outcome::Live, tx);
-                    }
-                    Phase::Move => {
-                        tx.instant();
-                        em(s, at(d, base), Outcome::Live, tx);
-                    }
-                    Phase::Up if d.cancelled() => em(s, Hsv { h: d.data, ..base }, Outcome::Cancel, tx),
-                    Phase::Up => em(s, at(d, base), Outcome::Commit, tx),
-                }
-            }),
-        );
-        let (em, lv) = (Rc::clone(&emit), Rc::clone(&live));
-        let e = self.bind.step(
-            e,
-            Rc::new(move |s, delta, tx| {
-                let cur = lv.get();
-                em(s, Hsv { h: clamp_hue(cur.h.round() + delta as f32), ..cur }, Outcome::Commit, tx);
-            }),
-        );
-        let (em, lv) = (Rc::clone(&emit), Rc::clone(&live));
-        let e = self.bind.step_limit(
-            e,
-            Rc::new(move |s, max, tx| {
-                em(s, Hsv { h: if max { 360.0 } else { 0.0 }, ..lv.get() }, Outcome::Commit, tx);
-            }),
-        );
-        self.bind.set_value(
-            e,
-            Rc::new(move |s, target, tx| {
-                emit(s, Hsv { h: clamp_hue(target as f32), ..live.get() }, Outcome::Commit, tx);
-            }),
-        )
-    }
-
-    pub(super) fn swatch(&self, e: El, color: Hsv) -> El {
-        let emit = self.emitter();
-        self.bind.press(e, Rc::new(move |s, tx| emit(s, color, Outcome::Commit, tx)))
     }
 
     pub(super) fn format_toggle(&self, b: Button, lens: InputsLensFn) -> Button {
@@ -375,4 +245,3 @@ impl Wiring {
         self.bind.number_field(field, lens, channel, on_change, on_commit)
     }
 }
-

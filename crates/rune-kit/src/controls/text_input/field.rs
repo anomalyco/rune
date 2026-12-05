@@ -1,8 +1,8 @@
 use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, col, row, text};
 
-use crate::{Acts, Kit, State};
+use crate::{Acts, Kit, State, headless};
 
-use super::{ActionButton, EditActs, action_button, editor_input, name_field, trailing_slot};
+use super::{ActionButton, EditActs, action_button, editor_input, trailing_slot};
 
 /// The older labelled field (`components/text-field`): label over a bordered 32 point input.
 ///
@@ -128,23 +128,19 @@ impl TextField {
         let c = &k.c;
         let disabled = self.state == State::Disabled;
         let body = TextStyle::new(14.0, 400.0).lh(21.0);
-        let field = editor_input(k, &self.edit, body, c.text_strong, self.placeholder.clone(), c.text_weak)
+        let raw = editor_input(k, &self.edit, body, c.text_strong, self.placeholder.clone(), c.text_weak)
             .grow(1.0)
             .shrink();
-        let field = if self.multiline { field } else { field.single_line() };
-        let desc = match (
-            self.description.as_deref().filter(|s| !s.is_empty()),
-            self.error.as_deref().filter(|s| !s.is_empty()),
-        ) {
-            (Some(d), Some(e)) if d.ends_with(['.', '!', '?']) => Some(format!("{d} {e}")),
-            (Some(d), Some(e)) => Some(format!("{d}. {e}")),
-            (Some(d), None) => Some(d.to_owned()),
-            (None, Some(e)) => Some(e.to_owned()),
-            (None, None) => None,
-        };
         // Description and error describe the editor; the label above names it.
-        let field = name_field(field, Some(self.label.as_str()), &self.placeholder, desc.as_deref(), disabled);
-        let field = self.edits.apply(field, disabled);
+        let field = headless::TextField::wrap(raw)
+            .multiline(self.multiline)
+            .label(self.label.clone())
+            .placeholder_text(self.placeholder)
+            .description_opt(self.description)
+            .error_opt(self.error.clone())
+            .disabled(disabled)
+            .with_edits(self.edits)
+            .build();
         let mut wrapper = row()
             .key("wrapper")
             .w_full()
@@ -178,15 +174,16 @@ impl TextField {
             );
             wrapper = wrapper.pr(4.0).child(b);
         }
-        let mut root = col().role("textbox").gap(8.0).w_full();
+        let mut root = headless::TextField::textbox_container(col()).gap(8.0).w_full();
         if !self.hide_label {
             root = root.child(text(self.label.clone()).key("label").font(k.ty.text_xsmall_medium).color(c.text_weak).a11y_hidden());
         }
         root = root.child(wrapper);
         if let Some(e) = &self.error {
             // Announced as it appears, and read again as the field's description.
-            root = root.child(text(e.clone()).key("error").font(k.ty.text_xsmall_medium).color(c.danger.fg)
-                .wrap().w_full().live_region(rune::LiveRegion::Assertive));
+            root = root.child(headless::TextField::error_live_region(
+                text(e.clone()).key("error").font(k.ty.text_xsmall_medium).color(c.danger.fg).wrap().w_full(),
+            ));
         }
         k.disabled_dim(root, disabled)
     }

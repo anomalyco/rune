@@ -131,6 +131,7 @@ fn view(s: &App, _cx: &mut Cx<App>) -> El {
             ColorPickerLabel::Eyedropper => Some("Pipette".into()),
             ColorPickerLabel::EyedropperHelp => Some("Prélever une couleur".into()),
             ColorPickerLabel::Swatches => Some("Couleurs suggérées".into()),
+            _ => None,
         });
     } else if s.blank_labels {
         picker = picker.labels(|lbl| match lbl {
