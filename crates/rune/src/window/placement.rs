@@ -26,6 +26,13 @@ use super::surface::Win;
 use crate::el::Tx;
 use crate::windows::{OpenAs, WindowOptions, WindowPlacement};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod visibility;
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) use visibility::{
+    event_loop_display_areas, filter_reopen_position, size_for_plan,
+};
+
 /// `App::on_placement`'s hook.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type OnPlacement<S> = fn(&mut S, WindowPlacement, &mut Tx) -> bool;
@@ -212,8 +219,10 @@ impl<S: 'static> crate::App<S> {
     /// (`position / scale`, `content_size / scale`) on macOS so mixed-scale displays never halve
     /// or double coordinates; physical desktop pixels (preferring `restore` when saved while
     /// maximized or minimized) on Windows and X11; and logical size on Wayland (where position is
-    /// compositor-owned). Restores `maximized` and `full_screen` state; `minimized` is ignored so
-    /// the window opens visible.
+    /// compositor-owned). When no connected display shows a grabbable portion of the saved frame's
+    /// top strip (for example after unplugging a monitor), the saved position is dropped so the
+    /// window opens where a new window would while keeping the saved size. Restores `maximized`
+    /// and `full_screen` state; `minimized` is ignored so the window opens visible.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, WindowPlacement, el};
@@ -349,9 +358,9 @@ impl PlacementWatch {
 }
 
 /// Usable work area for `monitor` in physical desktop pixels, falling back to full monitor bounds.
-fn monitor_work_area(
-    #[allow(unused_variables)] window: &Window,
+fn monitor_work_area_for(
     monitor: &winit::monitor::MonitorHandle,
+    #[cfg_attr(not(x11), allow(unused_variables))] wayland: bool,
 ) -> ((i32, i32), (u32, u32)) {
     let fallback = ((monitor.position().x, monitor.position().y), (monitor.size().width, monitor.size().height));
     #[cfg(target_os = "macos")]
@@ -365,8 +374,6 @@ fn monitor_work_area(
     }
     #[cfg(x11)]
     {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let wayland = matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)));
         if wayland {
             fallback
         } else {
@@ -377,6 +384,20 @@ fn monitor_work_area(
     {
         fallback
     }
+}
+
+fn monitor_work_area(
+    #[cfg_attr(not(x11), allow(unused_variables))] window: &Window,
+    monitor: &winit::monitor::MonitorHandle,
+) -> ((i32, i32), (u32, u32)) {
+    #[cfg(x11)]
+    let wayland = {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+    };
+    #[cfg(not(x11))]
+    let wayland = false;
+    monitor_work_area_for(monitor, wayland)
 }
 
 /// Reads a live native window's [`WindowPlacement`]. Shared by `WindowHandle::placement` and
