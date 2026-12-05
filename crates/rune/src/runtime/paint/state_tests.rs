@@ -89,7 +89,9 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
 
     // All-zero ranks even when `has_paint_order = true`.
     for n in &mut rt.core_mut().tree.nodes {
-        n.vis.paint_order = 0;
+        if n.vis.paint_order != 0 {
+            n.vis.cold_mut().paint_order = 0;
+        }
     }
     rt.core_mut().tree.has_paint_order = true;
     check_case(&mut rt, "all-zero");
@@ -97,13 +99,13 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
 
     // All-negative ranks.
     for (i, n) in rt.core_mut().tree.nodes.iter_mut().enumerate() {
-        n.vis.paint_order = -((i % 5) as i16 + 1);
+        n.vis.cold_mut().paint_order = -((i % 5) as i16 + 1);
     }
     check_case(&mut rt, "all-negative");
 
     // All-positive ranks.
     for (i, n) in rt.core_mut().tree.nodes.iter_mut().enumerate() {
-        n.vis.paint_order = (i % 5) as i16 + 1;
+        n.vis.cold_mut().paint_order = (i % 5) as i16 + 1;
     }
     check_case(&mut rt, "all-positive");
 
