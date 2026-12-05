@@ -48,30 +48,54 @@ impl RuntimeCore {
             } else {
                 spec.cold.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * s).round() * tk) + ti
             };
-            // A one-line field's placeholder stays on its line, cut by the field's clip, as its
-            // text does; a multi-line field's wraps at its width.
-            let wrap = (!inp.single_line).then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
+            // A one-line or unwrapped field's placeholder stays on its line, cut by the field's
+            // clip, as its text does; a wrapped multi-line field's wraps at its width with the
+            // same line alignment as entered text.
+            let wraps = spec.wrap && !inp.single_line;
+            let wrap = wraps.then(|| (x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4) + FIT_SLACK);
+            let pl_align = if wraps {
+                crate::runtime::commit::text_layout::line_alignment(spec)
+            } else {
+                parley::Alignment::Start
+            };
             // A by-paragraph field's placeholder is a `dir="auto"` text of its own, as
             // Desktop's composer draws it: in its own direction, its field's padding with it.
             let own = spec.by_paragraph(true);
             let options = match spec.dir {
                 crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
                 crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
+                crate::el::TextDir::Plaintext(Some(f)) if crate::Direction::of(&inp.placeholder).is_none() => {
+                    crate::text::RichLayoutOptions::new().flow(Some(f))
+                }
                 _ => crate::text::RichLayoutOptions::new(),
             }
+            .align(pl_align)
             .mono_tab_columns(spec.cold.mono_tab_columns)
             .line_height_mode(spec.cold.line_height_mode);
             let pl_style = inp.placeholder_style.unwrap_or(spec.style);
             let pl = self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options);
             let pl_flow = crate::el::Flow::of_layout(&pl);
-            let start = if own && pl_flow != n.flow { rest_origin[0] + ins[2] - ins[0] } else { rest_origin[0] };
-            // Right to left it ends at the field's start edge, its right.
-            let pl_x = match (pl_flow, wrap) {
-                (crate::el::Flow::Ltr, _) => start + pl_indent,
-                (crate::el::Flow::Rtl, Some(_)) => start,
-                (crate::el::Flow::Rtl, None) => start - pl_indent - text_width(pl.full_width() * tk),
-            };
             let pl_w = pl.full_width() * tk;
+            let pad_shift = if own && pl_flow != n.flow { ins[2] - ins[0] } else { 0.0 };
+            let (px0, px1) = (x0 - off[0] + pad_shift, x1 - off[0] + pad_shift);
+            // Wrapped lines align inside `wrap`; unwrapped lines align between `px0` and `px1`
+            // just as `text_x` positions entered text.
+            let pl_x = match (pl_flow, wrap) {
+                (crate::el::Flow::Ltr, Some(_)) => px0 + pl_indent,
+                (crate::el::Flow::Rtl, Some(_)) => px0,
+                (_, None) => {
+                    let (ix0, ix1) = match pl_flow {
+                        crate::el::Flow::Ltr => (px0 + pl_indent, px1),
+                        crate::el::Flow::Rtl => (px0, px1 - pl_indent),
+                    };
+                    let w = text_width(pl_w);
+                    match (spec.align, pl_flow) {
+                        (Align::Start, crate::el::Flow::Ltr) | (Align::End, crate::el::Flow::Rtl) => ix0,
+                        (Align::Center, _) => ix0 + (ix1 - ix0 - w) * 0.5,
+                        (Align::End, crate::el::Flow::Ltr) | (Align::Start, crate::el::Flow::Rtl) => ix1 - w,
+                    }
+                }
+            };
             let pl_clip = if inp.single_line && (pl_x + off[0] < x0 || pl_x + off[0] + pl_w > x1) {
                 [clip[0].max(x0), clip[1], clip[2].min(x1), clip[3]]
             } else {
