@@ -1,8 +1,22 @@
 //! An overlay's native pointer, cursor, window-drag and surface input: what a press, move or
 //! layer-shell event does to the native window and its input regions.
 
+use std::borrow::Cow;
+
 use super::*;
 use crate::window::DriverBridge;
+
+/// Maps `rt.hit_regions()` from logical view points into logical window points via
+/// [`RuntimeCore::to_window`], borrowing directly when empty or unzoomed (`zoom == 1.0`).
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub(in crate::overlay) fn window_hit_regions(rt: &RuntimeCore) -> Cow<'_, [[f32; 4]]> {
+    let regions = rt.hit_regions();
+    if regions.is_empty() || rt.zoom() == 1.0 {
+        Cow::Borrowed(regions)
+    } else {
+        Cow::Owned(regions.iter().map(|&r| rt.to_window(r)).collect())
+    }
+}
 
 impl OverlayCore {
     /// The runtime's cursor while the pointer is over a hit area of a shown overlay that takes
@@ -308,21 +322,24 @@ impl OverlayCore {
         // An X11 window's input shape applies at once, with no commit to wait for.
         #[cfg(x11)]
         if let Some(Live { backing: Backing::Xwayland(surface), .. }) = self.surface.live_mut() {
-            surface.regions(rt.hit_regions());
+            let regions = window_hit_regions(rt);
+            surface.regions(&regions);
             return false;
         }
         let Some(scale) = self.live_scale() else { return false };
         #[cfg(not(target_os = "windows"))]
         let _ = scale;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let regions = window_hit_regions(rt);
         #[cfg(target_os = "macos")]
-        if let Some(panel) = &self.panel { panel.set_regions(rt.hit_regions()); }
+        if let Some(panel) = &self.panel { panel.set_regions(&regions); }
         #[cfg(target_os = "windows")]
-        if let Some(native) = &self.native { native.set_regions(rt.hit_regions(), scale); }
+        if let Some(native) = &self.native { native.set_regions(&regions, scale); }
         let Some(live) = self.surface.live() else { return false };
         #[cfg(x11)]
-        if self.options.input.resolved(self.interactive) == OverlayInput::Regions && let Some(x11) = &mut self.x11 { x11.regions(rt.hit_regions(), live.scale); }
+        if self.options.input.resolved(self.interactive) == OverlayInput::Regions && let Some(x11) = &mut self.x11 { x11.regions(&regions, live.scale); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Backing::Layer(layer) = &live.backing { return layer.input_regions(rt.hit_regions(), self.interactive); }
+        if let Backing::Layer(layer) = &live.backing { return layer.input_regions(&regions, self.interactive); }
         let _ = (live, rt);
         false
     }
@@ -357,7 +374,8 @@ impl OverlayCore {
                 _ => {
                     if let Some(layer) = self.pending_layer.layer_mut() {
                         layer.set_input(resolved);
-                        layer.input_regions(rt.hit_regions(), self.interactive);
+                        let regions = window_hit_regions(rt);
+                        layer.input_regions(&regions, self.interactive);
                         layer.commit();
                     }
                 }
@@ -399,3 +417,7 @@ impl OverlayCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "native_tests.rs"]
+mod tests;

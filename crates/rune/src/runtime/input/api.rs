@@ -151,6 +151,8 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn set_pointer_lock_supported(&mut self, supported: bool) { self.core_mut().set_pointer_lock_supported(supported); }
+    /// Native overlay regions from the most recent frame, in logical view points (`[x0, y0, x1, y1]`).
+    /// Map through [`Self::to_window`] before forwarding to a native surface or OS input shape.
     #[inline(always)]
     pub fn hit_regions(&self) -> &[[f32; 4]] { self.core().hit_regions() }
     #[inline(always)]
