@@ -3,8 +3,7 @@
 
 use std::rc::Rc;
 
-use crate::controls::time_field::value::{MAX_YEAR, MIN_YEAR};
-use crate::{DateValue, Weekday};
+use super::value::{DateValue, MAX_YEAR, MIN_YEAR, Weekday};
 
 /// Predicate for disabling individual dates (for example weekends or holidays).
 pub(crate) type DisabledDateFn = Rc<dyn Fn(DateValue) -> bool>;
@@ -163,7 +162,7 @@ impl MonthGrid {
 }
 
 /// First day of the week containing `date`, clamped to `0001-01-01`.
-pub(crate) const fn start_of_week(date: DateValue, first_day_of_week: Weekday) -> DateValue {
+pub const fn start_of_week(date: DateValue, first_day_of_week: Weekday) -> DateValue {
     let wd = date.weekday().num_days_from_sunday();
     let start = first_day_of_week.num_days_from_sunday();
     let offset = ((wd + 7 - start) % 7) as i32;
@@ -174,7 +173,7 @@ pub(crate) const fn start_of_week(date: DateValue, first_day_of_week: Weekday) -
 }
 
 /// Last day of the week containing `date`, clamped to `9999-12-31`.
-pub(crate) const fn end_of_week(date: DateValue, first_day_of_week: Weekday) -> DateValue {
+pub const fn end_of_week(date: DateValue, first_day_of_week: Weekday) -> DateValue {
     let wd = date.weekday().num_days_from_sunday();
     let start = first_day_of_week.num_days_from_sunday();
     let offset = (6 - ((wd + 7 - start) % 7)) as i32;
@@ -254,10 +253,7 @@ impl DateConstraints {
 }
 
 /// Deterministic element key for a day cell inside a calendar keyed `prefix`.
-pub(crate) fn day_key(prefix: &str, date: DateValue) -> String {
+pub fn day_key(prefix: &str, date: DateValue) -> String {
     format!("{prefix}-day-{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
 }
 
-#[cfg(test)]
-#[path = "calendar_tests.rs"]
-mod tests;

@@ -1,28 +1,25 @@
 //! State container and segment-editing operations for [`DateTimeField`](super::DateTimeField).
 
-use super::TimeFieldState;
 use super::machine::{
-    Change, DateSegment, DateTimeSegment, DateTimeSpec, EditEvent, EditPhase, step,
+    Change, DateTimeSegment, DateTimeSpec, FormattedSegment, SegmentEditEvent, SegmentEditPhase,
+    apply_no_effect, next_field_id,
 };
-use super::segment_ui::{FormattedSegment, next_field_id};
-use super::value::{DateTimeValue, DateValue, MAX_YEAR, MIN_YEAR, TimeValue};
-use super::date_slots::DateSlots;
-use crate::controls::date_picker::{DatePickerState, DatePopoverPhase};
+use super::picker_state::{DatePickerState, DatePopoverPhase};
+use super::slots::DateSlots;
+use super::time_state::TimeFieldState;
+use super::value::{DateTimeValue, DateValue, TimeValue};
 
-/// Default reference year used when formatting an empty year segment.
-const DEFAULT_STEP_YEAR: i32 = 2026;
-
-/// State for an editable [`DateTimeField`](super::DateTimeField): holds the validated [`DateTimeValue`] (`None` when
-/// empty or incomplete), date segment drafts, an embedded [`TimeFieldState`], and the active
-/// segment / digit-entry state machine.
+/// State for an editable [`DateTimeField`](super::DateTimeField): holds the validated
+/// [`DateTimeValue`] (`None` when empty or incomplete), date segment drafts, an embedded
+/// [`TimeFieldState`], and the active segment / digit-entry state machine.
 #[derive(Clone, Debug)]
 pub struct DateTimeFieldState {
-    pub(super) id: u64,
+    pub(crate) id: u64,
     value: Option<DateTimeValue>,
     slots: DateSlots,
-    pub(super) time: TimeFieldState,
-    pub(super) phase: EditPhase<DateTimeSegment>,
-    pub(super) popover: DatePopoverPhase,
+    pub(crate) time: TimeFieldState,
+    pub(crate) phase: SegmentEditPhase<DateTimeSegment>,
+    pub(crate) popover: DatePopoverPhase,
     out_of_range: bool,
 }
 
@@ -40,7 +37,7 @@ impl DateTimeFieldState {
             value: None,
             slots: DateSlots::default(),
             time: TimeFieldState::empty(),
-            phase: EditPhase::Idle,
+            phase: SegmentEditPhase::Idle,
             popover: DatePopoverPhase::Closed,
             out_of_range: false,
         };
@@ -51,6 +48,11 @@ impl DateTimeFieldState {
     /// Creates an empty state (`value() == None`).
     pub fn empty() -> DateTimeFieldState {
         DateTimeFieldState::new(None)
+    }
+
+    /// Unique per-instance identifier used to build default segment keys (`"datetime-{id}-..."`).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// The last accepted valid [`DateTimeValue`] (`None` when empty or incomplete).
@@ -66,7 +68,11 @@ impl DateTimeFieldState {
     /// The current complete [`TimeValue`], if all required time segments are filled.
     pub fn time(&self) -> Option<TimeValue> {
         self.time.value().or_else(|| {
-            TimeValue::new(self.time.hour_raw()?, self.time.minute_raw()?, self.time.second_raw().unwrap_or(0))
+            TimeValue::new(
+                self.time.hour_raw()?,
+                self.time.minute_raw()?,
+                self.time.second_raw().unwrap_or(0),
+            )
         })
     }
 
@@ -90,12 +96,18 @@ impl DateTimeFieldState {
         self.phase.is_focused()
     }
 
-    /// Whether the current edited date-time lies outside configured `min`/`max` bounds before commit.
+    /// Current segment focus / multi-digit typing phase.
+    pub fn phase(&self) -> SegmentEditPhase<DateTimeSegment> {
+        self.phase
+    }
+
+    /// Whether the current edited date-time lies outside configured `min`/`max` bounds before
+    /// commit.
     pub fn is_invalid(&self) -> bool {
         self.out_of_range
     }
 
-    /// Whether the built-in calendar popover (used by [`DateTimeField::build_with_picker`](super::DateTimeField::build_with_picker)) is open.
+    /// Whether the built-in calendar popover is open.
     pub fn is_picker_open(&self) -> bool {
         self.popover.is_open()
     }
@@ -144,7 +156,7 @@ impl DateTimeFieldState {
             picker.set_selected(value.map(DateTimeValue::date));
         }
         if let Some(seg) = self.phase.active_segment() {
-            let _ = step(&mut self.phase, EditEvent::Settled(seg));
+            apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
         }
     }
 
@@ -166,17 +178,17 @@ impl DateTimeFieldState {
         self.out_of_range = false;
     }
 
-    pub(super) fn max_day_for_current(&self) -> u8 {
+    pub(crate) fn max_day_for_current(&self) -> u8 {
         self.slots.max_day()
     }
 
-    pub(super) fn assembled(&self, spec: &DateTimeSpec) -> Option<DateTimeValue> {
+    pub(crate) fn assembled(&self, spec: &DateTimeSpec) -> Option<DateTimeValue> {
         let d = self.slots.assembled()?;
         let t = self.time.assembled(&spec.time)?;
         Some(DateTimeValue::new(d, t))
     }
 
-    pub(super) fn sync_slots_from(&mut self, dt: DateTimeValue) {
+    pub(crate) fn sync_slots_from(&mut self, dt: DateTimeValue) {
         self.slots.sync_from(dt.date());
         self.time.set_value(Some(dt.time()));
     }
@@ -209,9 +221,12 @@ impl DateTimeFieldState {
         }
     }
 
-    pub(super) fn commit(&mut self, spec: &DateTimeSpec) -> (Change<DateTimeValue>, Option<DateTimeValue>) {
+    pub(super) fn commit(
+        &mut self,
+        spec: &DateTimeSpec,
+    ) -> (Change<DateTimeValue>, Option<DateTimeValue>) {
         if let Some(seg) = self.phase.active_segment() {
-            let _ = step(&mut self.phase, EditEvent::Settled(seg));
+            apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
         }
         let next = match self.assembled(spec) {
             Some(dt) => Some(spec.clamp(dt)),
@@ -230,7 +245,12 @@ impl DateTimeFieldState {
         (changed, next)
     }
 
-    pub(super) fn apply_segment_number(&mut self, seg: DateTimeSegment, val: u32, spec: &DateTimeSpec) {
+    pub(super) fn apply_segment_number(
+        &mut self,
+        seg: DateTimeSegment,
+        val: u32,
+        spec: &DateTimeSpec,
+    ) {
         match seg {
             DateTimeSegment::Date(dseg) => self.slots.apply_segment_number(dseg, val),
             DateTimeSegment::Time(tseg) => {
@@ -254,7 +274,7 @@ impl DateTimeFieldState {
         delta: i32,
         spec: &DateTimeSpec,
     ) -> (Change<DateTimeValue>, Option<DateTimeValue>) {
-        let _ = step(&mut self.phase, EditEvent::Settled(seg));
+        apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
         match seg {
             DateTimeSegment::Date(dseg) => self.slots.step_segment(
                 dseg,
@@ -281,7 +301,7 @@ impl DateTimeFieldState {
         to_max: bool,
         spec: &DateTimeSpec,
     ) -> (Change<DateTimeValue>, Option<DateTimeValue>) {
-        let _ = step(&mut self.phase, EditEvent::Settled(seg));
+        apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
         match seg {
             DateTimeSegment::Date(dseg) => self.slots.limit_segment(
                 dseg,
@@ -310,7 +330,7 @@ impl DateTimeFieldState {
         if !target.is_finite() {
             return None;
         }
-        let _ = step(&mut self.phase, EditEvent::Settled(seg));
+        apply_no_effect(&mut self.phase, SegmentEditEvent::Settled(seg));
         let rounded = target.round().max(0.0) as u32;
         self.apply_segment_number(seg, rounded, spec);
         if spec.is_bounded() && let Some(dt) = self.assembled(spec) {
@@ -328,46 +348,7 @@ impl DateTimeFieldState {
     ) -> FormattedSegment {
         let typing = self.phase.typing_for(seg);
         match seg {
-            DateTimeSegment::Date(DateSegment::Year) => {
-                if let Some((buf, _)) = typing {
-                    let disp = format!("{buf:04}");
-                    return FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(buf), f64::from(MIN_YEAR), f64::from(MAX_YEAR), 1.0)), a11y_value: disp };
-                }
-                match self.slots.year {
-                    Some(y) => {
-                        let disp = format!("{y:04}");
-                        FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(y), f64::from(MIN_YEAR), f64::from(MAX_YEAR), 1.0)), a11y_value: disp }
-                    }
-                    None => FormattedSegment { display: "----".to_owned(), placeholder: true, range: Some((f64::from(DEFAULT_STEP_YEAR), f64::from(MIN_YEAR), f64::from(MAX_YEAR), 1.0)), a11y_value: "empty".to_owned() },
-                }
-            }
-            DateTimeSegment::Date(DateSegment::Month) => {
-                if let Some((buf, _)) = typing {
-                    let disp = format!("{buf:02}");
-                    return FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(buf), 1.0, 12.0, 1.0)), a11y_value: disp };
-                }
-                match self.slots.month {
-                    Some(m) => {
-                        let disp = format!("{m:02}");
-                        FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(m), 1.0, 12.0, 1.0)), a11y_value: disp }
-                    }
-                    None => FormattedSegment { display: "--".to_owned(), placeholder: true, range: Some((1.0, 1.0, 12.0, 1.0)), a11y_value: "empty".to_owned() },
-                }
-            }
-            DateTimeSegment::Date(DateSegment::Day) => {
-                let max_d = f64::from(self.max_day_for_current());
-                if let Some((buf, _)) = typing {
-                    let disp = format!("{buf:02}");
-                    return FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(buf), 1.0, max_d, 1.0)), a11y_value: disp };
-                }
-                match self.slots.day {
-                    Some(d) => {
-                        let disp = format!("{d:02}");
-                        FormattedSegment { display: disp.clone(), placeholder: false, range: Some((f64::from(d), 1.0, max_d, 1.0)), a11y_value: disp }
-                    }
-                    None => FormattedSegment { display: "--".to_owned(), placeholder: true, range: Some((1.0, 1.0, max_d, 1.0)), a11y_value: "empty".to_owned() },
-                }
-            }
+            DateTimeSegment::Date(dseg) => self.slots.format_segment(dseg, typing),
             DateTimeSegment::Time(tseg) => self.time.format_segment(tseg, spec.time.cycle, typing),
         }
     }

@@ -1,13 +1,14 @@
-//! Shared year/month/day slot storage and pure segment math for date-time fields.
+//! Shared year/month/day slot storage, segment formatting, and pure math for date and date-time
+//! fields.
 
-use super::machine::{DateSegment, step_segment};
-use super::value::{MAX_YEAR, MIN_YEAR, clamp_year};
-use crate::DateValue;
+use super::machine::{DateSegment, FormattedSegment, step_segment};
+use super::value::{DateValue, MAX_YEAR, MIN_YEAR, clamp_year};
 
 /// Default reference year used when stepping or formatting an empty year slot.
 pub(crate) const DEFAULT_STEP_YEAR: i32 = 2026;
 
-/// Partial year/month/day drafts used by [`DateTimeFieldState`](super::DateTimeFieldState).
+/// Partial year/month/day drafts used by [`DateFieldState`](super::DateFieldState) and
+/// [`DateTimeFieldState`](super::DateTimeFieldState).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DateSlots {
     pub year: Option<i32>,
@@ -97,9 +98,8 @@ impl DateSlots {
     ) {
         match seg {
             DateSegment::Year => {
-                let base = self
-                    .year
-                    .unwrap_or_else(|| min.map_or(DEFAULT_STEP_YEAR, DateValue::year));
+                let base =
+                    self.year.unwrap_or_else(|| min.map_or(DEFAULT_STEP_YEAR, DateValue::year));
                 self.year = Some(step_segment(base, delta, MIN_YEAR, MAX_YEAR, 1, false));
                 self.clamp_day();
             }
@@ -168,6 +168,102 @@ impl DateSlots {
             DateSegment::Day => {
                 let max_d = self.max_day();
                 self.day = Some(if to_max { max_d } else { 1 });
+            }
+        }
+    }
+
+    /// Formats one date segment into visible text and spinbutton accessibility metadata.
+    pub(crate) fn format_segment(
+        &self,
+        seg: DateSegment,
+        typing: Option<(u32, u8)>,
+    ) -> FormattedSegment {
+        match seg {
+            DateSegment::Year => {
+                let (min, max) = (f64::from(MIN_YEAR), f64::from(MAX_YEAR));
+                if let Some((buf, _)) = typing {
+                    let disp = format!("{buf:04}");
+                    return FormattedSegment {
+                        display: disp.clone(),
+                        placeholder: false,
+                        range: Some((f64::from(buf), min, max, 1.0)),
+                        a11y_value: disp,
+                    };
+                }
+                match self.year {
+                    Some(y) => {
+                        let disp = format!("{y:04}");
+                        FormattedSegment {
+                            display: disp.clone(),
+                            placeholder: false,
+                            range: Some((f64::from(y), min, max, 1.0)),
+                            a11y_value: disp,
+                        }
+                    }
+                    None => FormattedSegment {
+                        display: "----".to_owned(),
+                        placeholder: true,
+                        range: Some((f64::from(DEFAULT_STEP_YEAR), min, max, 1.0)),
+                        a11y_value: "empty".to_owned(),
+                    },
+                }
+            }
+            DateSegment::Month => {
+                if let Some((buf, _)) = typing {
+                    let disp = format!("{buf:02}");
+                    return FormattedSegment {
+                        display: disp.clone(),
+                        placeholder: false,
+                        range: Some((f64::from(buf), 1.0, 12.0, 1.0)),
+                        a11y_value: disp,
+                    };
+                }
+                match self.month {
+                    Some(m) => {
+                        let disp = format!("{m:02}");
+                        FormattedSegment {
+                            display: disp.clone(),
+                            placeholder: false,
+                            range: Some((f64::from(m), 1.0, 12.0, 1.0)),
+                            a11y_value: disp,
+                        }
+                    }
+                    None => FormattedSegment {
+                        display: "--".to_owned(),
+                        placeholder: true,
+                        range: Some((1.0, 1.0, 12.0, 1.0)),
+                        a11y_value: "empty".to_owned(),
+                    },
+                }
+            }
+            DateSegment::Day => {
+                let max_d = f64::from(self.max_day());
+                if let Some((buf, _)) = typing {
+                    let disp = format!("{buf:02}");
+                    return FormattedSegment {
+                        display: disp.clone(),
+                        placeholder: false,
+                        range: Some((f64::from(buf), 1.0, max_d, 1.0)),
+                        a11y_value: disp,
+                    };
+                }
+                match self.day {
+                    Some(d) => {
+                        let disp = format!("{d:02}");
+                        FormattedSegment {
+                            display: disp.clone(),
+                            placeholder: false,
+                            range: Some((f64::from(d), 1.0, max_d, 1.0)),
+                            a11y_value: disp,
+                        }
+                    }
+                    None => FormattedSegment {
+                        display: "--".to_owned(),
+                        placeholder: true,
+                        range: Some((1.0, 1.0, max_d, 1.0)),
+                        a11y_value: "empty".to_owned(),
+                    },
+                }
             }
         }
     }

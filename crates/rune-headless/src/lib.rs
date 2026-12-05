@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod controls;
+pub mod date_time;
 mod dialog;
 mod disclosure;
 mod dismiss;
@@ -33,6 +34,7 @@ pub use controls::Button;
 pub use controls::Checkbox;
 pub use controls::Switch;
 pub use controls::Toggle;
+pub use date_time::*;
 pub use dialog::AlertDialog;
 pub use dialog::Dialog;
 pub use dialog::dialog_focus_shield;

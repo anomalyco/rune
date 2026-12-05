@@ -1,17 +1,15 @@
-//! One keyboard handler for every segmented date/time control.
-//!
-//! [`SegmentOps`] is the small hook surface each field implements: its ordered segments, how to
-//! step/limit/clear a slot, how to resolve digit bounds, and how to apply a digit. Everything
-//! common — RTL `Left`/`Right`, `Up`/`Down`/`PageUp`/`PageDown`, `Home`/`End`,
-//! `Backspace`/`Delete`, `Enter`, separators, and the digit state machine — lives once in
-//! [`handle_segment_key`].
+//! Shared keyboard handlers for segmented date/time controls and calendar grids.
 
 use rune::{Direction, Key, KeyEvent, Tx};
 
-use super::machine::{DateSegment, DateTimeSegment, EditEffect, EditEvent, EditPhase, TimeSegment, neighbor, step};
-use super::segment_ui::seg_key;
+use super::machine::{
+    DateSegment, DateTimeSegment, SegmentEditEffect, SegmentEditEvent, SegmentEditPhase,
+    TimeSegment, neighbor, seg_key, step_segment_phase,
+};
+use super::picker_state::DatePickerEvent;
+use super::value::DateValue;
 
-/// Segment identity needed by the shared handler.
+/// Segment identity needed by [`handle_segment_key`].
 pub(crate) trait SegmentKey: Copy + Eq {
     fn key_suffix(self) -> &'static str;
 }
@@ -48,7 +46,7 @@ pub(crate) trait SegmentOps {
     fn read_only(&self) -> bool;
 
     /// The focus/typing state machine.
-    fn phase(&mut self) -> &mut EditPhase<Self::Seg>;
+    fn phase(&mut self) -> &mut SegmentEditPhase<Self::Seg>;
 
     /// Steps the focused segment (`±1` for Up/Down, `±10` for PageUp/PageDown).
     fn step_segment(&mut self, seg: Self::Seg, delta: i32, tx: &mut Tx);
@@ -169,12 +167,19 @@ pub(crate) fn handle_segment_key<O: SegmentOps>(
             let Some((max_digits, min, max, zero_to_max)) = ops.digit_bounds(seg) else {
                 return false;
             };
-            let effects = step(
+            let effects = step_segment_phase(
                 ops.phase(),
-                EditEvent::Digit { segment: seg, digit, max_digits, min, max, zero_to_max },
+                SegmentEditEvent::Digit {
+                    segment: seg,
+                    digit,
+                    max_digits,
+                    min,
+                    max,
+                    zero_to_max,
+                },
             );
             for effect in effects {
-                if let EditEffect::ApplyDigit { segment, value, advance } = effect {
+                if let SegmentEditEffect::ApplyDigit { segment, value, advance } = effect {
                     ops.apply_digit(segment, value, advance, tx);
                 }
             }
@@ -182,4 +187,42 @@ pub(crate) fn handle_segment_key<O: SegmentOps>(
         }
         _ => false,
     }
+}
+
+/// Maps a calendar gridcell [`KeyEvent`] to a [`DatePickerEvent`], respecting RTL arrow direction.
+pub fn picker_key_event(
+    ev: &KeyEvent,
+    direction: Direction,
+    cell_date: DateValue,
+) -> Option<DatePickerEvent> {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+        return None;
+    }
+    let rtl = direction == Direction::Rtl;
+    Some(match &ev.key {
+        Key::Left => DatePickerEvent::MoveDays(if rtl { 1 } else { -1 }),
+        Key::Right => DatePickerEvent::MoveDays(if rtl { -1 } else { 1 }),
+        Key::Up => DatePickerEvent::MoveDays(-7),
+        Key::Down => DatePickerEvent::MoveDays(7),
+        Key::PageUp => {
+            if ev.mods.shift {
+                DatePickerEvent::MoveYears { delta: -1, focus_cell: true }
+            } else {
+                DatePickerEvent::MoveMonths { delta: -1, focus_cell: true }
+            }
+        }
+        Key::PageDown => {
+            if ev.mods.shift {
+                DatePickerEvent::MoveYears { delta: 1, focus_cell: true }
+            } else {
+                DatePickerEvent::MoveMonths { delta: 1, focus_cell: true }
+            }
+        }
+        Key::Home => DatePickerEvent::StartOfWeek,
+        Key::End => DatePickerEvent::EndOfWeek,
+        Key::Enter => DatePickerEvent::Select(cell_date),
+        Key::Text(txt) if txt == " " => DatePickerEvent::Select(cell_date),
+        Key::Escape => DatePickerEvent::Escape,
+        _ => return None,
+    })
 }

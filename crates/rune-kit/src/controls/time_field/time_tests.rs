@@ -382,8 +382,8 @@ fn two_unkeyed_time_fields_keep_navigation_isolated() {
     rt.frame(0.0);
 
     // Click second field's hour segment and press Right: focus stays in second field.
-    let end_hour_key = format!("time-{}-hour", rt.state.end.id);
-    let end_min_key = format!("time-{}-minute", rt.state.end.id);
+    let end_hour_key = format!("time-{}-hour", rt.state.end.id());
+    let end_min_key = format!("time-{}-minute", rt.state.end.id());
     let r = el_info(&rt, &end_hour_key).rect;
     rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
     rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);

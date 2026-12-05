@@ -27,7 +27,7 @@ pub enum HourCycle {
     H12,
 }
 
-/// Day of the week for civil calendar grids ([`crate::DatePicker`]) and [`DateValue::weekday`].
+/// Day of the week for civil calendar grids ([`DatePicker`](super::DatePicker)) and [`DateValue::weekday`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Weekday {
     #[default]
@@ -109,7 +109,7 @@ impl Weekday {
     }
 }
 
-/// Segment order for [`crate::DateField`] and the date portion of [`DateTimeField`](super::DateTimeField).
+/// Segment order for [`DateField`](super::DateField) and the date portion of [`DateTimeField`](super::DateTimeField).
 ///
 /// Defaults to [`DateOrder::Ymd`] (`YYYY-MM-DD`) to avoid `MM/DD` vs `DD/MM` ambiguity; call
 /// [`DateOrder::from_locale`] to pick a locale-appropriate order from a BCP 47 tag.
@@ -159,7 +159,7 @@ impl DateOrder {
     }
 
     /// The visual separator placed between date segments for this order.
-    pub(crate) const fn separator(self) -> &'static str {
+    pub const fn separator(self) -> &'static str {
         match self {
             DateOrder::Ymd => "-",
             DateOrder::Mdy | DateOrder::Dmy => "/",
@@ -720,6 +720,3 @@ const fn civil_from_days(z: i64) -> (i32, u8, u8) {
     (year as i32, m as u8, d as u8)
 }
 
-#[cfg(test)]
-#[path = "value_tests.rs"]
-mod tests;
