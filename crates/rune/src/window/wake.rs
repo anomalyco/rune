@@ -53,6 +53,9 @@ pub(crate) enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     QuitRequest,
+    /// The last outstanding `QuitCleanup` token finished or dropped during interactive quit cleanup.
+    #[cfg(not(target_arch = "wasm32"))]
+    QuitCleanup,
     /// An assistive client asked something of a surface's accessibility tree (`crate::a11y`):
     /// the host answers at the end of the turn this wakes.
     #[cfg_attr(not(feature = "accessibility"), allow(dead_code))]
@@ -183,6 +186,12 @@ pub(crate) trait AnyHost {
     fn quit_request_hook(&mut self, _event_loop: &ActiveEventLoop, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
     /// The app starts to quit: runs `App::on_quit` (including in a window whose close ended the app).
     fn quit_hook(&mut self) {}
+    /// Timeout registered via `App::on_quit_cleanup`, or `None` when this host has no cleanup hook.
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> { None }
+    /// Whether this window opted to remain visible during an active quit cleanup phase.
+    fn keep_visible_during_quit_cleanup(&self) -> bool { false }
+    /// Runs `App::on_quit_cleanup` with its completion token (including in a window whose close ended the app).
+    fn quit_cleanup_hook(&mut self, _event_loop: &ActiveEventLoop, _cleanup: crate::QuitCleanup) {}
     /// The app quits: off the screen now, before any hook runs.
     fn vanish(&mut self) {}
     /// Runs `App::on_window_released` once for this host's live native window before teardown or

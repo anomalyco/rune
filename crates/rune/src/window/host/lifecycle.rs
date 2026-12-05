@@ -33,7 +33,7 @@ mod outer_frame;
 mod show;
 
 #[cfg(test)]
-pub(in crate::window) use close::should_park_released_gpu;
+pub(in crate::window) use close::{quit_cleanup_hook_core, should_defer_close_for_quit_cleanup, should_park_released_gpu};
 
 /// What `Host::shell` does with the pending shell, user-close, and minimize requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,11 +388,11 @@ impl Host {
     /// pop-up or file dialog (a tracking menu holds the event loop until it ends), and exits the
     /// event loop unless suppressed.
     pub(in crate::window::host) fn quit_from(&mut self, event_loop: &ActiveEventLoop, after: crate::quit::After) {
-        let suppress = crate::quit::start_programmatic_quit(after);
+        let exit_now = crate::quit::request_programmatic_quit(after);
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
-        if !suppress {
+        if exit_now {
             event_loop.exit();
         }
     }
@@ -600,7 +600,7 @@ impl Host {
                 ShellCloseAction::Minimize => self.minimize(),
                 ShellCloseAction::None => {}
             }
-            if self.life.finished() || event_loop.exiting() {
+            if self.life.finished() || event_loop.exiting() || crate::quit::cleanup::has_pending_quit() {
                 self.app.popup_cancel(&mut self.popup);
                 self.app.file_dialog_cancel(&mut self.file_dialog);
                 self.app.share_cancel();

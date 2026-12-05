@@ -271,6 +271,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         session_lock: super::session_lock::SessionLockController::default(),
         focus_order: super::app_drag::FocusOrder::default(),
         free_overlay_slots: Vec::new(),
+        quit_cleanup: crate::quit::cleanup::CleanupDriver::for_process(),
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,
     };

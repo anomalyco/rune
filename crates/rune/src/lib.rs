@@ -478,6 +478,7 @@ pub use print::print_pages;
 pub use print::print_pdf;
 pub use print::print_pixels;
 pub use print::print_supported;
+pub use quit::QuitCleanup;
 pub use quit::QuitReason;
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;

@@ -119,6 +119,9 @@ pub(in crate::window) struct Host {
     pub(in crate::window) chores: super::win32::post_frame::Chores,
     /// Its close ends the app (`Windows::window_event`): the last window of a fast-exiting app.
     pub(in crate::window) ends_app: bool,
+    /// `on_close` already ran for a non-`keep_running` close (including a last-main-window close
+    /// kept visible for `on_quit_cleanup`), so `terminate` must not invoke `on_close` again.
+    pub(in crate::window) closed_for_quit_cleanup: bool,
     /// Whether a turn is inside `App::turn_scope` now.
     pub(in crate::window) turn: any_host::Turn,
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).

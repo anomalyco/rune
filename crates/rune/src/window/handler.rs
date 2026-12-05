@@ -58,6 +58,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         self.guard(event_loop, |this| {
             let _handling = crate::quit::handling();
+            this.poll_quit_cleanup(event_loop);
             for host in this.hosts.iter_mut().flatten() { host.new_events(event_loop, cause); }
             // Before resumed there are no hosts to clean up.
             if this.factory.is_none() { this.cleanup(event_loop); }
@@ -176,6 +177,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     return;
                 }
                 WakeEvent::QuitRequest => { this.quit_request(event_loop); this.cleanup(event_loop); return; }
+                WakeEvent::QuitCleanup => { this.poll_quit_cleanup(event_loop); return; }
                 WakeEvent::Turn => { #[cfg(not(target_arch = "wasm32"))] this.turn(event_loop); return; }
                 WakeEvent::FileDrop => return,
                 WakeEvent::AppColorScheme => {
@@ -254,6 +256,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // The last window's close ends a fast-exiting app: the window can go at once.
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(event, WindowEvent::CloseRequested) && crate::quit::fast_exit_hook().is_some()
+                && !crate::quit::cleanup::has_hooks()
                 && !this.hosts.iter().flatten().any(|h| !h.owns(id) && !h.finished() && h.keeps_loop())
                 && let Some(host) = this.hosts.iter_mut().flatten().find(|h| h.owns(id) && h.keeps_loop())
             {
@@ -325,7 +328,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // the app goes on with a window shown. One that came as the app ended (its last window
             // already closing, the quit not started) isn't: the process starts the app again for it.
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-            if crate::open_url::instance::launches_waiting() && !event_loop.exiting() {
+            if crate::open_url::instance::launches_waiting() && !event_loop.exiting() && !crate::quit::quitting() {
                 let windows: Vec<_> = this.hosts.iter().map(|h| h.as_ref().map(|h| h.reopen_candidate()).unwrap_or_default()).collect();
                 if crate::platform::reopen::has_visible(&windows) {
                     crate::open_url::instance::served();
@@ -370,9 +373,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             // A window or overlay that closed, or an overlay queued via `AppHandle::overlay`,
             // is reconciled before the loop sleeps.
-            if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays() || host.has_pending_focus_window()) {
+            if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays() || host.has_pending_focus_window())
+                || crate::quit::cleanup::has_pending_quit()
+            {
                 this.cleanup(event_loop);
             }
+            this.poll_quit_cleanup(event_loop);
             #[cfg(not(target_os = "macos"))]
             if !event_loop.exiting() {
                 this.reconcile_parked_gpus();
@@ -414,7 +420,13 @@ impl ApplicationHandler<WakeEvent> for Windows {
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
             // paces the loop). Hosts whose only motion is an ambient loop sleep until its next step.
-            let deadline = this.hosts.iter().flatten().filter_map(|host| host.wake_deadline()).min();
+            let deadline = this
+                .hosts
+                .iter()
+                .flatten()
+                .filter_map(|host| host.wake_deadline())
+                .chain(this.quit_cleanup.deadline())
+                .min();
             event_loop.set_control_flow(if animating { ControlFlow::Poll }
                 else { deadline.map_or(ControlFlow::Wait, |at| ControlFlow::WaitUntil(crate::time::for_winit(at))) });
         });
@@ -430,6 +442,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             return;
         }
         let _handling = crate::quit::handling();
+        self.quit_cleanup.on_exiting();
         crate::marks::mark("loop.exiting");
         #[cfg(not(target_arch = "wasm32"))]
         crate::render::cancel_prewarm();

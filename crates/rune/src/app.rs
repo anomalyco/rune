@@ -57,7 +57,7 @@ pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeCo
 #[cfg(any(debug_assertions, test))]
 pub(crate) use dev_state::DevState;
 pub(crate) use hooks::TurnScope;
-pub(crate) use quit_request::QuitRequestHook;
+pub(crate) use quit_request::{QuitCleanupHook, QuitRequestHook};
 pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
 pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, OnGpuFallback};
 #[cfg(test)]
@@ -106,6 +106,10 @@ pub struct App<S: 'static> {
     pub(crate) on_quit_request: Option<QuitRequestHook<S>>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) on_quit: Option<fn(&mut S, &mut Tx)>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) on_quit_cleanup: Option<QuitCleanupHook<S>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) keep_visible_during_quit_cleanup: bool,
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
@@ -234,6 +238,8 @@ impl<S: 'static> App<S> {
             on_quit_request: None,
             on_close: None,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_rest: None,
             on_memory_warning: None,
             on_reopen: None,

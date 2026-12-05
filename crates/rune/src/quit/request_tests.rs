@@ -227,3 +227,78 @@ fn wake_failed_falls_back_to_terminate_now_and_resets_to_idle() {
     // WakeFailed in Idle is a no-op.
     assert!(effects(step(&mut s, RequestEvent::WakeFailed)).is_empty());
 }
+
+#[test]
+fn step_with_cleanup_wakes_only_on_interactive_quit_when_only_cleanup_hooks_exist() {
+    let mut s = RequestState::Idle;
+    // SessionEnd with only cleanup hooks (no on_quit_request) returns ReturnNow immediately.
+    assert_eq!(
+        effects(step_with_cleanup(
+            &mut s,
+            RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd },
+            false,
+            true,
+            false,
+        )),
+        vec![RequestEffect::ReturnNow],
+    );
+    assert_eq!(s, RequestState::Idle);
+
+    // Interactive User quit with only cleanup hooks wakes loop and returns NSTerminateLater.
+    assert_eq!(
+        effects(step_with_cleanup(
+            &mut s,
+            RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User },
+            false,
+            true,
+            false,
+        )),
+        vec![RequestEffect::WakeAndReturnLater],
+    );
+    assert_eq!(s, RequestState::Asking { reason: QuitReason::User });
+}
+
+#[test]
+fn step_with_cleanup_coalesces_duplicate_interactive_quit_and_lets_session_end_interrupt() {
+    // 1. Duplicate interactive Cmd+Q during active cleanup wakes loop to reply NO instead of terminating now.
+    let mut s = RequestState::Idle;
+    assert_eq!(
+        effects(step_with_cleanup(
+            &mut s,
+            RequestEvent::OsQuitRequested { has_hooks: true, quitting: true, reason: QuitReason::User },
+            false,
+            true,
+            true,
+        )),
+        vec![RequestEffect::WakeAndReturnLater],
+    );
+    assert_eq!(s, RequestState::Asking { reason: QuitReason::User });
+
+    // 2. SessionEnd while Idle during active cleanup returns ReturnNow immediately.
+    let mut s2 = RequestState::Idle;
+    assert_eq!(
+        effects(step_with_cleanup(
+            &mut s2,
+            RequestEvent::OsQuitRequested { has_hooks: true, quitting: true, reason: QuitReason::SessionEnd },
+            false,
+            true,
+            true,
+        )),
+        vec![RequestEffect::ReturnNow],
+    );
+    assert_eq!(s2, RequestState::Idle);
+
+    // 3. SessionEnd while a Defer reply is queued during active cleanup upgrades it to Allow(SessionEnd).
+    let mut s3 = RequestState::ReplyQueued { decision: ReplyDecision::Defer };
+    assert_eq!(
+        effects(step_with_cleanup(
+            &mut s3,
+            RequestEvent::OsQuitRequested { has_hooks: true, quitting: true, reason: QuitReason::SessionEnd },
+            false,
+            true,
+            true,
+        )),
+        vec![RequestEffect::ReturnLater],
+    );
+    assert_eq!(s3, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::SessionEnd) });
+}

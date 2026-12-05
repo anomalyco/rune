@@ -29,6 +29,9 @@ pub(crate) trait WindowApp {
     fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse>;
     fn run_on_close(&mut self);
     fn run_on_quit(&mut self) -> bool;
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration>;
+    fn keep_visible_during_quit_cleanup(&self) -> bool;
+    fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup) -> bool;
     fn run_on_rest(&mut self);
     fn queue_on_reopen(&mut self, has_visible_windows: bool) -> Option<Arc<AtomicBool>>;
     fn has_power(&self) -> bool;
@@ -154,6 +157,8 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         on_close,
         on_rest: None,
         on_quit,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen: None,
         on_power: None,
         on_open_args: None,
@@ -182,6 +187,8 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_quit_cleanup: Option<crate::app::QuitCleanupHook<S>>,
+    pub(super) keep_visible_during_quit_cleanup: bool,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(super) on_power: Option<crate::power::OnPower<S>>,
     pub(super) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
@@ -212,6 +219,8 @@ impl<S: 'static> TypedWindowApp<S> {
             on_close: None,
             on_rest: None,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
             on_open_args: None,
@@ -267,6 +276,8 @@ impl<S: 'static> TypedWindowApp<S> {
             on_close: spec.on_close,
             on_rest: None,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
             on_open_args: None,
@@ -284,8 +295,8 @@ impl<S: 'static> TypedWindowApp<S> {
 
     #[cfg(test)]
     pub(crate) fn from_app(mut app: crate::App<S>, waker: crate::runtime::Waker) -> Self {
-        let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_power, on_quit) = (
-            app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit,
+        let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_power, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
+            app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
         );
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
@@ -307,7 +318,7 @@ impl<S: 'static> TypedWindowApp<S> {
         };
         let turn_scope = rt.take_turn_scope();
         Self {
-            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -432,6 +443,28 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.rt.update(|s, tx| crate::hot::patched_or_original!("on_quit", f, s, tx));
         #[cfg(not(feature = "hot"))]
         self.rt.update(f);
+        true
+    }
+
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> {
+        self.on_quit_cleanup.map(|h| h.timeout)
+    }
+
+    fn keep_visible_during_quit_cleanup(&self) -> bool {
+        self.keep_visible_during_quit_cleanup
+    }
+
+    fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup) -> bool {
+        self.keep_layout();
+        let Some(hook) = self.on_quit_cleanup else {
+            return false;
+        };
+        let mut token = Some(cleanup);
+        self.rt.update(|s, tx| {
+            if let Some(cleanup) = token.take() {
+                (hook.f)(s, cleanup, tx);
+            }
+        });
         true
     }
 

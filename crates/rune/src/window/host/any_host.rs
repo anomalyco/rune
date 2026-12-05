@@ -173,6 +173,9 @@ impl AnyHost for Host {
         self.in_turn(|h| h.quit_request_in_turn(event_loop, reason))
     }
     fn quit_hook(&mut self) { self.in_turn(Self::quit_hook_in_turn) }
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> { self.app.quit_cleanup_timeout() }
+    fn keep_visible_during_quit_cleanup(&self) -> bool { self.app.keep_visible_during_quit_cleanup() }
+    fn quit_cleanup_hook(&mut self, event_loop: &ActiveEventLoop, cleanup: crate::QuitCleanup) { self.in_turn(|h| h.quit_cleanup_hook_in_turn(event_loop, cleanup)) }
     fn vanish(&mut self) {
         self.idle_inhibit.release();
         if let Some(w) = self.shown_win() { w.hide(); }
@@ -419,7 +422,10 @@ impl Host {
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
         self.life.finish();
-        self.close_hook();
+        if !self.closed_for_quit_cleanup {
+            self.closed_for_quit_cleanup = true;
+            self.close_hook();
+        }
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
