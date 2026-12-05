@@ -1,4 +1,6 @@
-use rune::{Color, Cx, Direction, El, Env, Pixels, Runtime, col, el, row, text};
+use std::{cell::RefCell, rc::Rc};
+
+use rune::{Color, Cx, Direction, El, Env, Key, KeyEvent, Pixels, Runtime, col, el, row, text};
 
 use super::*;
 use crate::{PaletteSeed, over};
@@ -605,5 +607,305 @@ fn ghost_danger_icon_button_stays_ghost_at_rest_and_turns_danger_on_hover_and_pr
     rt.pointer_up(adx, ady);
     rt.frame(0.55);
     assert_eq!(rt.state.presses, 1);
+    assert_eq!(rt.state.disabled_presses, 0);
+}
+
+#[test]
+fn icon_button_from_el_with_passes_resolved_ink_across_variants_and_states() {
+    let k = distinct_kit();
+    let collect = |configure: fn(IconButton) -> IconButton, kit: &Kit| -> Vec<Color> {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&seen);
+        let _built = configure(IconButton::from_el_with(move |ink| {
+            sink.borrow_mut().push(ink);
+            el().size(14.0, 14.0).fill(ink)
+        }))
+        .label("Action")
+        .build(kit);
+        seen.borrow().clone()
+    };
+
+    assert_eq!(collect(|b| b.variant(IconButtonVariant::Neutral), &k), vec![TEXT_BASE]);
+    assert_eq!(collect(|b| b.variant(IconButtonVariant::Danger), &k), vec![DANGER_FG]);
+    assert_eq!(collect(|b| b.variant(IconButtonVariant::Contrast), &k), vec![k.c.submit_icon]);
+    assert_eq!(collect(|b| b.variant(IconButtonVariant::Submit), &k), vec![k.c.submit_icon]);
+    assert_eq!(collect(|b| b.variant(IconButtonVariant::Ghost), &k), vec![TEXT_BASE]);
+    assert_eq!(collect(|b| b.variant(IconButtonVariant::GhostMuted), &k), vec![ICON_MUTED]);
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostMuted).state(State::Pressed), &k),
+        vec![k.c.icon_base]
+    );
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostMuted).expanded(true), &k),
+        vec![k.c.icon_base]
+    );
+
+    // Live inactive GhostDanger invokes the callback twice: rest ink then danger.fg.
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostDanger), &k),
+        vec![ICON_MUTED, DANGER_FG]
+    );
+    // Forced states, disabled, and active toggles invoke the callback once with that state's ink.
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostDanger).state(State::Hover), &k),
+        vec![DANGER_FG]
+    );
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostDanger).state(State::Pressed), &k),
+        vec![DANGER_FG]
+    );
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostDanger).state(State::Focus), &k),
+        vec![ICON_MUTED]
+    );
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostDanger).disabled(true), &k),
+        vec![ICON_MUTED]
+    );
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostDanger).pressed(true), &k),
+        vec![DANGER_FG]
+    );
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostDanger).expanded(true), &k),
+        vec![DANGER_FG]
+    );
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostDanger).pressed(true).disabled(true), &k),
+        vec![DANGER_FG]
+    );
+
+    // When a theme sets icon_muted == danger.fg, live GhostDanger avoids duplicating the glyph.
+    let mut same_ink_kit = distinct_kit();
+    same_ink_kit.c.icon_muted = DANGER_FG;
+    assert_eq!(
+        collect(|b| b.variant(IconButtonVariant::GhostDanger), &same_ink_kit),
+        vec![DANGER_FG]
+    );
+}
+
+#[test]
+fn icon_button_from_el_with_ghost_danger_cross_fades_on_live_hover_and_press() {
+    #[derive(Default)]
+    struct App {
+        presses: usize,
+        pixel_presses: usize,
+        disabled_presses: usize,
+        mask: Option<Pixels>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = distinct_kit();
+        let mut trans_kit = distinct_kit();
+        trans_kit.c.danger.bg = Color::TRANSPARENT;
+        let mask = s.mask.as_ref().unwrap().clone();
+        col()
+            .gap(8.0)
+            .child(
+                // Enclosing hover_group row: hovering the row or tab-focusing the button must not
+                // leak red hover tint into the button's own custom glyph.
+                row()
+                    .key("row")
+                    .w(180.0)
+                    .h(32.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .hover_group()
+                    .child(text("Layer 1").key("row-label").grow(1.0))
+                    .child(
+                        IconButton::from_el_with(|ink| {
+                            el().key("custom-glyph").size(12.0, 12.0).radius(2.0).fill(ink)
+                        })
+                        .variant(IconButtonVariant::GhostDanger)
+                        .label("Delete item")
+                        .on_press(|s: &mut App| s.presses += 1)
+                        .build(&k)
+                        .key("gd-live"),
+                    ),
+            )
+            .child(
+                // Even when danger.bg is transparent, hover_group_pointer isolates the button.
+                row()
+                    .key("row-trans")
+                    .w(180.0)
+                    .h(32.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .hover_group()
+                    .child(text("Layer 2").key("row-trans-label").grow(1.0))
+                    .child(
+                        IconButton::from_el_with(|ink| {
+                            el().key("custom-glyph").size(12.0, 12.0).fill(ink)
+                        })
+                        .variant(IconButtonVariant::GhostDanger)
+                        .label("Delete transparent")
+                        .build(&trans_kit)
+                        .key("gd-trans"),
+                    ),
+            )
+            .child(
+                IconButton::from_el_with(move |ink| {
+                    el().key("mask").size(16.0, 16.0).pixels(&mask).pixels_tint(ink)
+                })
+                .control_size(ControlSize::Large)
+                .variant(IconButtonVariant::GhostDanger)
+                .label("Delete raster")
+                .on_press(|s: &mut App| s.pixel_presses += 1)
+                .build(&k)
+                .key("gd-pixels"),
+            )
+            .child(
+                IconButton::from_el_with(|ink| el().key("single").size(12.0, 12.0).fill(ink))
+                    .variant(IconButtonVariant::GhostDanger)
+                    .pressed(true)
+                    .label("Active danger")
+                    .build(&k)
+                    .key("gd-active"),
+            )
+            .child(
+                IconButton::from_el_with(|ink| el().key("single").size(12.0, 12.0).fill(ink))
+                    .variant(IconButtonVariant::GhostDanger)
+                    .disabled(true)
+                    .label("Disabled danger")
+                    .on_press(|s: &mut App| s.disabled_presses += 1)
+                    .build(&k)
+                    .key("gd-disabled"),
+            )
+    }
+
+    let mask = Pixels::from_rgba(4, 4, vec![255; 4 * 4 * 4]);
+    let app = App { mask: Some(mask), ..App::default() };
+    let mut rt = Runtime::new(app, view, (240.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let find_key = |rt: &Runtime<App>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let find_sub = |rt: &Runtime<App>, parent_key: &str, suffix: &str| {
+        let p = find_key(rt, parent_key).path;
+        let full = format!("{p}/{suffix}");
+        rt.elements()
+            .into_iter()
+            .find(|e| e.path == full)
+            .unwrap_or_else(|| panic!("missing {full}"))
+    };
+
+    // Rest state: rest layer visible (ICON_MUTED), hover layer hidden (DANGER_FG), both centred.
+    let btn = find_key(&rt, "gd-live");
+    let rest_g = find_sub(&rt, "gd-live", "glyph-rest/custom-glyph");
+    let hover_g = find_sub(&rt, "gd-live", "glyph-hover/custom-glyph");
+    assert_eq!(rest_g.fill, ICON_MUTED);
+    assert_eq!(hover_g.fill, DANGER_FG);
+    assert_eq!(rest_g.opacity, 1.0);
+    assert_eq!(hover_g.opacity, 0.0);
+    for g in [&rest_g, &hover_g] {
+        assert!(((g.rect[0] + g.rect[2] * 0.5) - (btn.rect[0] + btn.rect[2] * 0.5)).abs() < 0.5);
+        assert!(((g.rect[1] + g.rect[3] * 0.5) - (btn.rect[1] + btn.rect[3] * 0.5)).abs() < 0.5);
+    }
+
+    // Active and disabled GhostDanger mount a single direct child (no cross-fade wrapper).
+    assert_eq!(find_sub(&rt, "gd-active", "single").fill, DANGER_FG);
+    assert_eq!(find_sub(&rt, "gd-disabled", "single").fill, ICON_MUTED);
+    assert_eq!(find_key(&rt, "gd-disabled").layer_opacity, 0.5);
+    assert!(!find_key(&rt, "gd-disabled").focusable);
+
+    // Accessibility tree names the button and omits both custom glyph layers.
+    let a11y = rt.accessibility_json();
+    let a11y_btn = find_a11y(&a11y, "gd-live").expect("gd-live in a11y tree");
+    assert_eq!(a11y_btn["role"], "button");
+    assert_eq!(a11y_btn["name"], "Delete item");
+    assert!(find_a11y(&a11y, "glyph-rest").is_none());
+    assert!(find_a11y(&a11y, "glyph-hover").is_none());
+    assert!(find_a11y(&a11y, "custom-glyph").is_none());
+
+    // Keyboard focus inside the hover_group row does not prematurely tint the danger glyph.
+    rt.key(KeyEvent::from(Key::Tab));
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    assert!(find_key(&rt, "gd-live").focused, "Tab reaches gd-live");
+    assert_eq!(find_sub(&rt, "gd-live", "glyph-rest/custom-glyph").opacity, 1.0);
+    assert_eq!(find_sub(&rt, "gd-live", "glyph-hover/custom-glyph").opacity, 0.0);
+
+    // Hovering the enclosing row outside the button keeps the rest glyph visible.
+    let (lx, ly) = rt.find("row-label").unwrap();
+    rt.pointer_move(lx, ly);
+    rt.frame(0.032);
+    rt.settle_all();
+    rt.frame(0.032);
+    assert_eq!(find_sub(&rt, "gd-live", "glyph-rest/custom-glyph").opacity, 1.0);
+    assert_eq!(find_sub(&rt, "gd-live", "glyph-hover/custom-glyph").opacity, 0.0);
+
+    // Hovering the button cross-fades to the danger glyph; pressing keeps it danger and clicks.
+    let (bx, by) = rt.find("gd-live").unwrap();
+    rt.pointer_move(bx, by);
+    rt.frame(0.048);
+    rt.settle_all();
+    rt.frame(0.048);
+    assert_eq!(find_sub(&rt, "gd-live", "glyph-rest/custom-glyph").opacity, 0.0);
+    assert_eq!(find_sub(&rt, "gd-live", "glyph-hover/custom-glyph").opacity, 1.0);
+    rt.pointer_down(bx, by);
+    rt.frame(0.064);
+    rt.settle_all();
+    rt.frame(0.064);
+    assert_eq!(find_sub(&rt, "gd-live", "glyph-rest/custom-glyph").opacity, 0.0);
+    assert_eq!(find_sub(&rt, "gd-live", "glyph-hover/custom-glyph").opacity, 1.0);
+    rt.pointer_up(bx, by);
+    rt.frame(0.08);
+    assert_eq!(rt.state.presses, 1);
+
+    // Leaving the button restores the rest glyph.
+    rt.pointer_move(lx, ly);
+    rt.frame(0.2);
+    rt.settle_all();
+    rt.frame(0.2);
+    assert_eq!(find_sub(&rt, "gd-live", "glyph-rest/custom-glyph").opacity, 1.0);
+    assert_eq!(find_sub(&rt, "gd-live", "glyph-hover/custom-glyph").opacity, 0.0);
+
+    // Transparent danger.bg theme still isolates row hover and swaps on direct button hover.
+    let (tlx, tly) = rt.find("row-trans-label").unwrap();
+    rt.pointer_move(tlx, tly);
+    rt.frame(0.25);
+    rt.settle_all();
+    rt.frame(0.25);
+    assert_eq!(find_sub(&rt, "gd-trans", "glyph-rest/custom-glyph").opacity, 1.0);
+    assert_eq!(find_sub(&rt, "gd-trans", "glyph-hover/custom-glyph").opacity, 0.0);
+    let (tbx, tby) = rt.find("gd-trans").unwrap();
+    rt.pointer_move(tbx, tby);
+    rt.frame(0.3);
+    rt.settle_all();
+    rt.frame(0.3);
+    assert_eq!(find_sub(&rt, "gd-trans", "glyph-rest/custom-glyph").opacity, 0.0);
+    assert_eq!(find_sub(&rt, "gd-trans", "glyph-hover/custom-glyph").opacity, 1.0);
+
+    // Large El::pixels + pixels_tint custom glyph keeps Large metrics, cross-fades, and fires.
+    let k = distinct_kit();
+    let large = k.icon_button_metrics(ControlSize::Large);
+    let pbtn = find_key(&rt, "gd-pixels");
+    assert_eq!(pbtn.rect[2], large.size);
+    assert_eq!(pbtn.rect[3], large.size);
+    let (px, py) = rt.find("gd-pixels").unwrap();
+    rt.pointer_move(px, py);
+    rt.frame(0.35);
+    rt.settle_all();
+    rt.frame(0.35);
+    assert_eq!(find_sub(&rt, "gd-pixels", "glyph-rest/mask").opacity, 0.0);
+    assert_eq!(find_sub(&rt, "gd-pixels", "glyph-hover/mask").opacity, 1.0);
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+
+    // Disabled button ignores clicks.
+    let (dx, dy) = rt.find("gd-disabled").unwrap();
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(0.4);
+    assert_eq!(rt.state.pixel_presses, 1);
     assert_eq!(rt.state.disabled_presses, 0);
 }
