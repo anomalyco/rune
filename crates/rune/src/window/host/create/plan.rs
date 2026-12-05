@@ -95,7 +95,20 @@ impl Host {
             mac_screens_ref,
         );
         let panel = cfg!(target_os = "macos") && self.macos_window.nonactivating_panel;
-        let plan = self.reopen.create_plan(self.options.resizable, panel);
+        let mut plan = self.reopen.create_plan(self.options.resizable, panel);
+        if !self.wayland && plan.position.is_some() {
+            let (displays, fallback_scale) =
+                crate::window::placement::event_loop_display_areas(event_loop, self.wayland);
+            let frame_size = crate::window::placement::size_for_plan(plan.size, attrs.inner_size);
+            plan.position = crate::window::placement::filter_reopen_position(
+                plan.position,
+                frame_size,
+                plan.open_as.full_screens(),
+                cfg!(target_os = "macos"),
+                &displays,
+                fallback_scale,
+            );
+        }
         let center_on_create = crate::window::placement::should_center_on_create(
             self.centered,
             self.options.position,
