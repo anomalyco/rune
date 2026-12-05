@@ -221,17 +221,18 @@ fn tab_always_respects_focusability_disabled_tab_index_visibility_and_ordering()
     assert_eq!(focused_key(&rt).as_deref(), Some("second"));
 
     // Even under Cx::web_focus(), focusable(false).tab_always(true) stays excluded.
+    // Blurring from "second" keeps it as web_focus's sequential starting point.
     rt.update(|s, tx| {
         s.web = true;
         tx.blur();
     });
     rt.frame(0.0);
     tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("aria-dis"));
+    tab(&mut rt);
     assert_eq!(focused_key(&rt).as_deref(), Some("first"));
     tab(&mut rt);
     assert_eq!(focused_key(&rt).as_deref(), Some("second"));
-    tab(&mut rt);
-    assert_eq!(focused_key(&rt).as_deref(), Some("aria-dis"));
 }
 
 #[test]

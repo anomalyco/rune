@@ -405,7 +405,7 @@ impl RuntimeCore {
                 .or_else(|| all.iter().copied().find(|&j| self.focus_group(j) == Some(g)));
             chosen == Some(i)
         }).collect();
-        order.sort_by_key(|&i| { let n = self.tree.nodes[i].focus.order; (if n > 0 { n } else { i32::MAX }, i) });
+        order.sort_by_key(|&i| tab_sort_key(&self.tree.nodes, i));
         order
     }
 

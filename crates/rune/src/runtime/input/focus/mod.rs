@@ -49,6 +49,14 @@ pub(in crate::runtime) struct ModalScope {
     pub(in crate::runtime) has_window_modal: bool,
 }
 
+/// Sequential Tab-order sort key for node `i`: positive `tab_index` values ascending before
+/// document-order (`tab_index <= 0`) nodes, tie-broken by tree index.
+#[inline]
+fn tab_sort_key(nodes: &[Node], i: usize) -> (i32, usize) {
+    let n = nodes[i].focus.order;
+    (if n > 0 { n } else { i32::MAX }, i)
+}
+
 /// Whether node `i` in `nodes` is not inert and has positive opacity along its ancestor chain.
 fn node_visible(nodes: &[Node], i: usize) -> bool {
     #[cfg(test)]

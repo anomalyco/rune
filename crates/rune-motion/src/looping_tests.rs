@@ -128,7 +128,7 @@ fn cycle_preserves_wall_phase_stops_still_and_cadence() {
         assert_eq!(track.sample_at(4.0, wall, false), c.sample(wall));
         assert_eq!(track.sample_at(4.0, wall, true), c.still);
     }
-    assert_eq!(track.frame_interval(), Some(f64::from(1.0 / 30.0_f32)));
+    assert_eq!(track.frame_interval(), Some(1.0 / 30.0));
 }
 #[test]
 fn delay_has_one_wake_and_no_active_frames() {
@@ -484,7 +484,7 @@ fn rotation_fps_paces_interval_normalizes_preserves_phase_and_keeps_default() {
     // Opacity cycles also accept `.fps(..)`; other loop kinds keep theirs unchanged.
     let c = Cycle { period: 1.0, phase: 0.0, stops: &[(0.0, 0.2), (1.0, 1.0)], still: 0.5, fps: Cycle::DISPLAY_RATE };
     let paced_cycle = LoopSpec::cycle(c).fps(24.0);
-    assert_eq!(LoopTrack::new(paced_cycle, 0.0).frame_interval(), Some(f64::from(1.0 / 24.0_f32)));
+    assert_eq!(LoopTrack::new(paced_cycle, 0.0).frame_interval(), Some(1.0 / 24.0));
     assert_eq!(LoopTrack::new(paced_cycle.fps(Cycle::DISPLAY_RATE), 0.0).frame_interval(), None);
     let slide = LoopSpec::slide(1.0, [-1.0, 0.0], [2.0, 0.0]);
     assert_eq!(slide.fps(24.0), slide);

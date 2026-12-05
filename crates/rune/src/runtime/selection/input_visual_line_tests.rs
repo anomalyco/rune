@@ -224,9 +224,11 @@ fn hard_wrapped_multiline_navigates_history_only_on_first_and_last_lines() {
     rt.state.edit.focus = 4;
     rt.state.edit.anchor = 4;
     rt.state.edit.affinity = Affinity::Upstream;
+    rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((1, 3)));
     rt.state.edit.affinity = Affinity::Downstream;
+    rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((1, 3)));
 
@@ -240,6 +242,7 @@ fn hard_wrapped_multiline_navigates_history_only_on_first_and_last_lines() {
         assert_eq!(r.input_at_visual_edge("prompt", false), Some(false));
         r.state.edit.set_caret(4); // after '\n'
         r.state.edit.affinity = Affinity::Upstream;
+        r.invalidate();
         r.frame(0.0);
         assert_eq!(r.input_visual_line("prompt"), Some((1, 2)), "nowrap={nowrap} after \\n");
         assert_eq!(r.input_at_visual_edge("prompt", true), Some(false));
@@ -292,11 +295,13 @@ fn soft_wrapped_boundary_distinguishes_upstream_and_downstream_affinity() {
     rt.state.edit.anchor = last_start;
     rt.state.edit.focus = last_start;
     rt.state.edit.affinity = Affinity::Upstream;
+    rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((total - 2, total)));
     assert_eq!(rt.input_at_visual_edge("prompt", false), Some(false));
 
     rt.state.edit.affinity = Affinity::Downstream;
+    rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((total - 1, total)));
     assert_eq!(rt.input_at_visual_edge("prompt", false), Some(true));
@@ -346,10 +351,12 @@ fn rtl_and_multibyte_utf8_wrapped_lines_respect_affinity() {
     rt.state.edit.anchor = wrap;
     rt.state.edit.focus = wrap;
     rt.state.edit.affinity = Affinity::Upstream;
+    rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((0, total)));
     assert_eq!(rt.input_at_visual_edge("prompt", true), Some(true));
     rt.state.edit.affinity = Affinity::Downstream;
+    rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((1, total)));
     assert_eq!(rt.input_at_visual_edge("prompt", true), Some(false));
@@ -365,6 +372,7 @@ fn rtl_and_multibyte_utf8_wrapped_lines_respect_affinity() {
 
     // Byte 0 is always on visual line 0 (even in RTL before an explicit break).
     rt.state.edit.set_caret(0);
+    rt.invalidate();
     rt.frame(0.0);
     assert_eq!(rt.input_visual_line("prompt"), Some((0, total)));
     assert_eq!(rt.input_at_visual_edge("prompt", true), Some(true));
@@ -374,6 +382,7 @@ fn rtl_and_multibyte_utf8_wrapped_lines_respect_affinity() {
     rt.state.edit.anchor = after_nl;
     rt.state.edit.focus = after_nl;
     rt.state.edit.affinity = Affinity::Upstream;
+    rt.invalidate();
     rt.frame(0.0);
     let (line_after, _) = rt.input_visual_line("prompt").unwrap();
     assert!(line_after >= 1, "after RTL \\n must not be line 0: {line_after}");
@@ -383,9 +392,11 @@ fn rtl_and_multibyte_utf8_wrapped_lines_respect_affinity() {
         rt.state.edit.anchor = rtl_wrap;
         rt.state.edit.focus = rtl_wrap;
         rt.state.edit.affinity = Affinity::Upstream;
+        rt.invalidate();
         rt.frame(0.0);
         assert_eq!(rt.input_visual_line("prompt"), Some((0, total)));
         rt.state.edit.affinity = Affinity::Downstream;
+        rt.invalidate();
         rt.frame(0.0);
         assert_eq!(rt.input_visual_line("prompt"), Some((1, total)));
     }
