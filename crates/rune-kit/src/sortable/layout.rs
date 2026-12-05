@@ -420,6 +420,92 @@ pub(crate) fn is_multi_move_noop(
     total_matches == dragged_ids.len()
 }
 
+/// Top and bottom edge-band fraction for drop-onto-enabled items (`0.25` top / `0.50` middle /
+/// `0.25` bottom).
+const DROP_ONTO_EDGE_FRACTION: f32 = 0.25;
+
+/// Outcome of resolving a pointer's vertical position during a pointer drag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedDragTarget {
+    /// Drop into an insertion gap or onto a group header.
+    Gap { target: Option<SortableTarget>, noop: bool },
+    /// Drop directly onto the middle band of an enabled, non-dragged item.
+    OntoItem { target_id: String, target_group: Option<String> },
+}
+
+fn resolve_drop_onto_item(
+    layout: &SortableLayout,
+    drop_onto: &[Vec<bool>],
+    dragged_ids: &[String],
+    primary_id: &str,
+    pointer_y: f32,
+) -> Option<(String, Option<String>)> {
+    if layout.groups.is_empty() || drop_onto.is_empty() || !pointer_y.is_finite() {
+        return None;
+    }
+    // Avoid targeting off-screen clipped rows while dragging above or below a scroll viewport.
+    if let Some(vr) = layout.viewport_rect
+        && rect_has_height(vr)
+        && !rect_contains_y(vr, pointer_y)
+    {
+        return None;
+    }
+    // Group headers keep precedence over items (matching `resolve_pointer_target`).
+    for g in &layout.groups {
+        if let Some(hr) = g.header_rect
+            && rect_contains_y(hr, pointer_y)
+        {
+            return None;
+        }
+    }
+    let drag_set = DragIdSet::new(dragged_ids);
+    for (g_idx, g) in layout.groups.iter().enumerate() {
+        if g.collapsed {
+            continue;
+        }
+        let Some(flags) = drop_onto.get(g_idx) else {
+            continue;
+        };
+        for (i_idx, it) in g.items.iter().enumerate() {
+            if !flags.get(i_idx).copied().unwrap_or(false) || !rect_has_height(it.rect) {
+                continue;
+            }
+            let top = it.rect[1];
+            let h = it.rect[3];
+            let mid_start = top + h * DROP_ONTO_EDGE_FRACTION;
+            let mid_end = top + h * (1.0 - DROP_ONTO_EDGE_FRACTION);
+            if pointer_y >= mid_start && pointer_y < mid_end {
+                if it.id == primary_id || drag_set.contains(&it.id) {
+                    return None;
+                }
+                return Some((it.id.clone(), g.id.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves whether a pointer drag targets the middle band of an enabled item or falls back to
+/// gap / group-header reordering.
+pub(crate) fn resolve_drag_target_with_drop_onto(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    primary_id: &str,
+    dragged_ids: &[String],
+    drop_onto: &[Vec<bool>],
+    pointer_y: f32,
+) -> ResolvedDragTarget {
+    if let Some((target_id, target_group)) =
+        resolve_drop_onto_item(layout, drop_onto, dragged_ids, primary_id, pointer_y)
+    {
+        return ResolvedDragTarget::OntoItem { target_id, target_group };
+    }
+    let (target, noop) =
+        resolve_drag_target(layout, from_group, from_index, dragged_ids, pointer_y);
+    ResolvedDragTarget::Gap { target, noop }
+}
+
 /// Resolves the pointer target and whether dropping there is a no-op for single- or multi-item
 /// pointer drags.
 pub(crate) fn resolve_drag_target(

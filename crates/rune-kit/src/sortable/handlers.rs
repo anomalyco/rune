@@ -10,14 +10,15 @@ use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::layout::{KeyboardStep, SortableLayout, can_step_from};
 use super::list::{SortableDragPresentation, group_key, item_key};
 use super::machine::{
-    SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove, SortableMultiMove,
-    SortablePhase, SortableReveal, SortableState,
+    PointerCommit, SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode,
+    SortableMove, SortableMultiMove, SortablePhase, SortableReveal, SortableState,
 };
 use super::measure::SortableMeasure;
 
 pub(crate) type StateAccess<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut SortableState>;
 pub(crate) type MoveHandler<S> = Rc<dyn Fn(&mut S, SortableMove, &mut Tx)>;
 pub(crate) type MultiMoveHandler<S> = Rc<dyn Fn(&mut S, SortableMultiMove, &mut Tx)>;
+pub(crate) type DropOntoHandler<S> = Rc<dyn Fn(&mut S, SortableDropOnto, &mut Tx)>;
 pub(crate) type DragStartHandler<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 
 pub(crate) struct ItemBindCtx<'a, S: 'static> {
@@ -34,6 +35,7 @@ pub(crate) struct ItemBindCtx<'a, S: 'static> {
     pub access: &'a StateAccess<S>,
     pub on_move: &'a Option<MoveHandler<S>>,
     pub on_move_multi: &'a Option<MultiMoveHandler<S>>,
+    pub on_drop_onto: &'a Option<DropOntoHandler<S>>,
     pub on_drag_start: &'a Option<DragStartHandler<S>>,
     pub labels: &'a Option<LabelsFn>,
     pub measure: &'a Rc<SortableMeasure>,
@@ -48,6 +50,7 @@ struct ItemCtx<S: 'static> {
     state: StateAccess<S>,
     on_move: Option<MoveHandler<S>>,
     on_move_multi: Option<MultiMoveHandler<S>>,
+    on_drop_onto: Option<DropOntoHandler<S>>,
     on_drag_start: Option<DragStartHandler<S>>,
     labels: Option<LabelsFn>,
     measure: Rc<SortableMeasure>,
@@ -89,6 +92,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
         access,
         on_move,
         on_move_multi,
+        on_drop_onto,
         on_drag_start,
         labels,
         measure,
@@ -102,6 +106,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
         state: access.clone(),
         on_move: on_move.clone(),
         on_move_multi: on_move_multi.clone(),
+        on_drop_onto: on_drop_onto.clone(),
         on_drag_start: on_drag_start.clone(),
         labels: labels.clone(),
         measure: measure.clone(),
@@ -134,8 +139,8 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
         let ctx = ctx.clone();
         let item = item.clone();
         slot = slot.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            let (effects, multi_move, started_drag, visual_changed, animate_move) =
-                ctx.measure.with_snapshot(|layout| match d.phase {
+            let (effects, commit, started_drag, visual_changed, animate_move) =
+                ctx.measure.with_drag_snapshot(|layout, drop_onto_flags| match d.phase {
                     Phase::Down => {
                         let st = ctx.access(s);
                         let was_held = st.is_held();
@@ -154,13 +159,14 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                         if let Some(ids) = &item.drag_ids {
                             st.set_pressed_drag_ids(ids);
                         }
-                        (fx, None, false, !was_held, false)
+                        (fx, PointerCommit::None, false, !was_held, false)
                     }
                     Phase::Move => {
                         let st = ctx.access(s);
                         let was_pressed = matches!(st.phase(), SortablePhase::Pressed { .. });
                         let prev_active = st.is_active();
                         let prev_target = st.target().cloned();
+                        let prev_drop_onto = st.drop_onto_target().map(str::to_owned);
                         let point = d.window_point();
                         let (scroll_x, max_scroll_x) = ctx.measure.scroll_x_bounds();
                         let outside_x = st.is_outside_cancel_x(point[0]);
@@ -190,13 +196,12 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                             let _ = st.step_auto_scroll_clock(tx.clock(), false);
                             0.0
                         };
-                        let fx = st.step(
-                            SortableEvent::PointerMove {
-                                point,
-                                dt_secs,
-                                repeat: tx.drag_repeat(),
-                            },
+                        let fx = st.step_pointer_move_with_drop_onto(
+                            point,
+                            dt_secs,
+                            tx.drag_repeat(),
                             layout,
+                            drop_onto_flags,
                         );
                         if !prev_active && st.is_active() && in_edge {
                             let _ = st.step_auto_scroll_clock(tx.clock(), true);
@@ -231,25 +236,19 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                         let changed = if is_lift {
                             prev_active || st.is_active()
                         } else {
-                            prev_active != st.is_active() || prev_target.as_ref() != st.target()
+                            prev_active != st.is_active()
+                                || prev_target.as_ref() != st.target()
+                                || prev_drop_onto.as_deref() != st.drop_onto_target()
                         };
-                        (fx, None, started, changed, is_lift && st.is_active())
+                        (fx, PointerCommit::None, started, changed, is_lift && st.is_active())
                     }
                     Phase::Up => {
                         let st = ctx.access(s);
                         if !d.cancelled() && st.is_active() {
-                            let _ = st.step_with_labels(
-                                SortableEvent::PointerMove {
-                                    point: d.window_point(),
-                                    dt_secs: 0.0,
-                                    repeat: false,
-                                },
-                                layout,
-                                ctx.labels.as_ref(),
-                            );
+                            st.refresh_pointer_target(d.window_point(), layout, drop_onto_flags);
                         }
-                        let (fx, multi) = st.commit_pointer_up(d.cancelled(), layout);
-                        (fx, multi, false, true, false)
+                        let (fx, commit) = st.commit_pointer_up(d.cancelled(), layout);
+                        (fx, commit, false, true, false)
                     }
                 });
             if animate_move {
@@ -260,10 +259,20 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
             if started_drag && let Some(handler) = &ctx.on_drag_start {
                 handler(s, tx);
             }
-            if let (Some(handler), Some(multi)) = (&ctx.on_move_multi, multi_move) {
-                handler(s, multi, tx);
-            } else {
-                apply_effects(s, effects, &ctx, tx);
+            match commit {
+                PointerCommit::DropOnto(onto) => {
+                    if let Some(handler) = &ctx.on_drop_onto {
+                        handler(s, onto, tx);
+                    }
+                }
+                PointerCommit::Move(multi) => {
+                    if let Some(handler) = &ctx.on_move_multi {
+                        handler(s, multi, tx);
+                    } else {
+                        apply_effects(s, effects, &ctx, tx);
+                    }
+                }
+                PointerCommit::None => apply_effects(s, effects, &ctx, tx),
             }
             if matches!(ctx.presentation, SortableDragPresentation::Ghost { .. }) {
                 ctx.measure.update_ghost_offset(ctx.access(s).ghost_position());

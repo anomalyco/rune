@@ -19,6 +19,8 @@ mod machine;
 mod measure;
 
 #[cfg(test)]
+mod drop_onto_tests;
+#[cfg(test)]
 mod list_tests;
 #[cfg(test)]
 mod machine_tests;
@@ -40,7 +42,7 @@ pub use list::{
     item_key, scroll_viewport_key,
 };
 pub use machine::{
-    SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove, SortableMultiMove,
-    SortablePhase, SortableReveal, SortableState, SortableTarget,
+    SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove,
+    SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget,
 };
 pub use measure::watch_scroll_viewport;

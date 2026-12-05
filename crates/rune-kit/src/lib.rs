@@ -241,6 +241,7 @@ pub use sortable::AutoScrollConfig;
 pub use sortable::AutoScrollStep;
 pub use sortable::KeyboardStep;
 pub use sortable::SortableDragPresentation;
+pub use sortable::SortableDropOnto;
 pub use sortable::SortableEffect;
 pub use sortable::SortableEvent;
 pub use sortable::SortableGroup;
