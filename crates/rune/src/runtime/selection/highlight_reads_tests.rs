@@ -165,12 +165,14 @@ fn wrapped_multiline_highlight_reports_lines_and_exact_union() {
     struct WrapState {
         batch: Option<HighlightLayoutBatch>,
     }
-    let body = "intro alpha beta gamma delta epsilon zeta eta theta iota kappa outro";
-    let start = body.find("alpha").unwrap();
-    let end = body.find("kappa").unwrap() + "kappa".len();
+    const BODY: &str = "intro alpha beta gamma delta epsilon zeta eta theta iota kappa outro";
+    let start = BODY.find("alpha").unwrap();
+    let end = BODY.find("kappa").unwrap() + "kappa".len();
 
-    let view = move |_: &WrapState, _: &mut Cx<WrapState>| {
-        let t = text(body)
+    fn view(_: &WrapState, _: &mut Cx<WrapState>) -> El {
+        let start = BODY.find("alpha").unwrap();
+        let end = BODY.find("kappa").unwrap() + "kappa".len();
+        let t = text(BODY)
             .key("para")
             .font(font())
             .wrap()
@@ -180,7 +182,7 @@ fn wrapped_multiline_highlight_reports_lines_and_exact_union() {
             el().w_full().h(24.0),
             col().key("scroll").size(120.0, 120.0).scroll(ScrollSpec { stick_bottom: false }).child(t),
         ])
-    };
+    }
 
     let mut rt = Runtime::new(WrapState::default(), view, (120.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
@@ -229,10 +231,11 @@ fn previous_key_anchor_tracks_surviving_highlight_across_rekey_and_range_edit() 
 
     let b1 = &rt.state.batches[0];
     let anchor = b1.previous_anchor.as_ref().expect("pre-commit anchor captured");
+    let anchor_node = anchor.node;
     assert_eq!(anchor.range, 7..12);
     assert_eq!(b1.matched_previous, Some(1), "old match-0 survived as new match-1");
     let h1 = b1.highlights[1].as_ref().unwrap();
-    assert_eq!(h1.node, anchor.node);
+    assert_eq!(h1.node, anchor_node);
     assert_eq!(h1.range, 7..10);
     assert!(h1.matches_anchor(anchor));
 
@@ -249,7 +252,7 @@ fn previous_key_anchor_tracks_surviving_highlight_across_rekey_and_range_edit() 
     rt.frame(0.0);
 
     let b2 = &rt.state.batches[1];
-    assert_eq!(b2.previous_anchor.as_ref().map(|a| (a.node, a.range.clone())), Some((anchor.node, 7..10)));
+    assert_eq!(b2.previous_anchor.as_ref().map(|a| (a.node, a.range.clone())), Some((anchor_node, 7..10)));
     assert_eq!(b2.matched_previous, None);
 
     // Querying with a missing previous_key yields None/None.
@@ -541,7 +544,7 @@ fn virtual_rows_resolves_newly_mounted_highlight_after_same_frame_scroll() {
         let rows = col().key("rows").w_full().virtual_rows(
             200,
             20.0,
-            |_: &Virt, i| format!("vr-{i}"),
+            |_: &Virt, i| format!("vr-{i}").into(),
             |_: &Virt, i| {
                 let mut t = text(format!("item {i:03} hit")).font(font()).w_full().h(20.0);
                 if i == 0 || i == 150 {
@@ -654,12 +657,12 @@ fn elided_and_empty_highlights_do_not_capture_anchors_or_report_geometry() {
         batch: Option<HighlightLayoutBatch>,
     }
 
-    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
-    let tail_start = long.find("omicron").unwrap();
-    let tail_end = long.len();
+    const LONG: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
 
-    let view = move |_: &Elide, _: &mut Cx<Elide>| {
-        let t = text(long)
+    fn view(_: &Elide, _: &mut Cx<Elide>) -> El {
+        let tail_start = LONG.find("omicron").unwrap();
+        let tail_end = LONG.len();
+        let t = text(LONG)
             .key("t")
             .font(font())
             .max_lines(1)
@@ -673,7 +676,7 @@ fn elided_and_empty_highlights_do_not_capture_anchors_or_report_geometry() {
             .size(80.0, 60.0)
             .scroll(ScrollSpec { stick_bottom: false })
             .child(t)
-    };
+    }
 
     let mut rt = Runtime::new(Elide::default(), view, (80.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
