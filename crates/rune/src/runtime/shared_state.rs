@@ -45,6 +45,10 @@ pub(crate) struct SharedWindowDefaults {
     pub(crate) max_native_materials: usize,
     pub(crate) reveal_fps: f32,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) ambient_period: Option<std::time::Duration>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) unfocused_period: Option<std::time::Duration>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) prewarm_effects: crate::PrewarmEffects,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) gpu_loss_policy: crate::GpuLossPolicy,
@@ -70,6 +74,8 @@ impl Default for SharedWindowDefaults {
             tab_visits_controls: false,
             max_native_materials: crate::MAX_NATIVE_MATERIALS,
             reveal_fps: 0.0,
+            ambient_period: None,
+            unfocused_period: None,
             prewarm_effects: crate::PrewarmEffects::NONE,
             gpu_loss_policy: crate::GpuLossPolicy::Recover,
             #[cfg(not(target_arch = "wasm32"))]
@@ -96,6 +102,8 @@ impl SharedWindowDefaults {
             tab_visits_controls: app.runtime.tab_visits_controls,
             max_native_materials: app.runtime.max_native_materials,
             reveal_fps: app.runtime.reveal_fps,
+            ambient_period: app.ambient_period,
+            unfocused_period: app.unfocused_period,
             prewarm_effects: app.prewarm_effects,
             gpu_loss_policy: app.gpu_loss_policy,
             #[cfg(not(target_arch = "wasm32"))]
