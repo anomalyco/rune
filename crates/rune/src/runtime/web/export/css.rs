@@ -578,7 +578,7 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
 pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
     let [w, h] = shape.view_box.unwrap_or([size.0, size.1]);
     let mut out = format!(
-        "<svg viewBox=\"0 0 {} {}\" preserveAspectRatio=\"none\" width=\"100%\" height=\"100%\" aria-hidden=\"true\" focusable=\"false\" shape-rendering=\"crispEdges\">",
+        "<svg viewBox=\"0 0 {} {}\" preserveAspectRatio=\"none\" width=\"100%\" height=\"100%\" aria-hidden=\"true\" focusable=\"false\">",
         num(w), num(h),
     );
     let points = |pts: &[[f32; 2]]| pts.iter().map(|p| format!("{},{}", num(p[0]), num(p[1]))).collect::<Vec<_>>().join(" ");

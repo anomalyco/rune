@@ -779,33 +779,39 @@ fn chain_on_key_up_empty_two_and_three_layers_with_short_circuit() {
     }
 
     let mut rt = Runtime::new(S::default(), view, (200.0, 120.0), Env::new(true, 1.0));
-    let up = || KeyEvent { key: Key::Enter, mods: Mods::default() };
+    rt.check_live_only(false);
+    let send_up = |rt: &mut Runtime<S>| -> (u64, u64) {
+        let (commits, skips) = (rt.stats.commits, rt.live_only_events());
+        assert!(rt.key_up(KeyEvent { key: Key::Enter, mods: Mods::default() }));
+        rt.frame(0.0);
+        (rt.stats.commits - commits, rt.live_only_events() - skips)
+    };
     rt.frame(0.0);
 
     rt.update(|_, tx| tx.focus("empty", true));
     rt.frame(0.0);
-    assert!(rt.key_up(up()));
+    assert_eq!(send_up(&mut rt), (1, 0));
     assert_eq!(rt.state.log, ["empty"]);
 
     rt.update(|s, tx| { s.log.clear(); s.take_2 = true; tx.focus("pair", true); });
     rt.frame(0.0);
-    assert!(rt.key_up(up()));
+    assert_eq!(send_up(&mut rt), (1, 0));
     assert_eq!(rt.state.log, ["p1", "p2"]);
 
     rt.update(|s, tx| { s.log.clear(); s.take_2 = false; tx.focus("triple", true); });
     rt.frame(0.0);
-    assert!(!rt.key_up(up()));
+    assert_eq!(send_up(&mut rt), (0, 0));
     assert_eq!(rt.state.log, ["u1", "u2", "u3"]);
 
     rt.state.log.clear();
     rt.state.take_1 = true;
-    assert!(rt.key_up(up()));
+    assert_eq!(send_up(&mut rt), (0, 1));
     assert_eq!(rt.state.log, ["u1"]);
 
     rt.state.log.clear();
     rt.state.take_1 = false;
     rt.state.take_2 = true;
-    assert!(rt.key_up(up()));
+    assert_eq!(send_up(&mut rt), (1, 0));
     assert_eq!(rt.state.log, ["u1", "u2"]);
 }
 
