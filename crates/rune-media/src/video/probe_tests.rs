@@ -186,7 +186,7 @@ fn macos_unsupported_extensions_fail_immediately() {
 #[test]
 fn macos_missing_directory_remote_file_url_and_corrupt_files_fail() {
     let missing = std::env::temp_dir().join(format!("rune_missing_probe_{}.mp4", std::process::id()));
-    let err = MediaInfo::probe(&missing).unwrap_err();
+    let err = MediaInfo::probe(missing.as_path()).unwrap_err();
     assert!(err.contains("no such file"), "{err}");
 
     let dir_err = MediaInfo::probe(std::env::temp_dir()).unwrap_err();
@@ -207,7 +207,7 @@ fn macos_probes_synthetic_wav_concurrently_on_worker_threads() {
     let handles: Vec<_> = (0usize..4)
         .map(|i| {
             let p = path.clone();
-            std::thread::spawn(move || if i.is_multiple_of(2) { MediaInfo::probe(&p) } else { probe_media(&p) })
+            std::thread::spawn(move || if i.is_multiple_of(2) { MediaInfo::probe(p.as_path()) } else { probe_media(p.as_path()) })
         })
         .collect();
     for handle in handles {
@@ -232,7 +232,7 @@ fn windows_rejects_headers_and_unsafe_or_missing_sources() {
     assert!(!header_err.contains("super-secret-token"));
 
     let missing = std::env::temp_dir().join(format!("rune_missing_probe_{}.mp4", std::process::id()));
-    let missing_err = MediaInfo::probe(&missing).unwrap_err();
+    let missing_err = MediaInfo::probe(missing.as_path()).unwrap_err();
     assert!(missing_err.contains("no such file"), "{missing_err}");
 
     assert!(MediaInfo::probe(std::env::temp_dir()).is_err());
@@ -257,7 +257,7 @@ fn windows_probes_synthetic_wav_concurrently_on_worker_threads() {
     let handles: Vec<_> = (0usize..4)
         .map(|i| {
             let p = path.clone();
-            std::thread::spawn(move || if i.is_multiple_of(2) { MediaInfo::probe(&p) } else { probe_media(&p) })
+            std::thread::spawn(move || if i.is_multiple_of(2) { MediaInfo::probe(p.as_path()) } else { probe_media(p.as_path()) })
         })
         .collect();
     for handle in handles {
