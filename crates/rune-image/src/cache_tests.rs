@@ -555,15 +555,17 @@ fn load_keyed_eviction_reload_invalidation_and_poison_recovery() {
     // Image::wait wakes on the condvar inside State::finish before the worker drops its temporary
     // Image(Arc<State>) handle at the end of the statement, so allow the worker to release it.
     let wait_evicted = |id: ImageId| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while cache.entries.lock().unwrap().get(&id).and_then(Weak::upgrade).is_some() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "dropped handle must release strong State promptly",
-            );
+        for _ in 0..2000 {
+            if cache.entries.lock().unwrap().get(&id).and_then(Weak::upgrade).is_none() {
+                return;
+            }
             std::thread::yield_now();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        assert!(
+            cache.entries.lock().unwrap().get(&id).and_then(Weak::upgrade).is_none(),
+            "dropped handle must release strong State promptly",
+        );
     };
 
     // Eviction & re-load: dropping all handles for key_v1 releases the cached State so a fresh
