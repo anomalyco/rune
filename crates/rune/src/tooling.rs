@@ -133,7 +133,7 @@ impl Default for Chrome {
 type TreeHook = std::sync::Arc<dyn Fn(&mut Value) + Send + Sync>;
 
 static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-static APP_ID: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static APP_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static TREE_HOOK: std::sync::RwLock<Option<TreeHook>> = std::sync::RwLock::new(None);
 
 /// Registers a hook that runs on each element tree JSON (`--tree`, `--tree-at`, `--desktop --tree`)
@@ -174,15 +174,33 @@ pub(crate) fn write_tree_file(path: &std::path::Path, text: &str) {
 
 /// The default application id windows report to the desktop (Wayland `app_id`, X11 `WM_CLASS`),
 /// so compositors match them to the app's `.desktop` entry, icon and window rules. Call before
-/// `run`. Override per window with [`App::app_id`](crate::App::app_id) or
-/// [`WindowSpec::app_id`](crate::WindowSpec::app_id).
-pub fn set_app_id(id: &'static str) {
-    APP_ID.set(id).ok();
+/// `run`; the first call wins and later calls are ignored. Override per window with
+/// [`App::app_id`](crate::App::app_id) or [`WindowSpec::app_id`](crate::WindowSpec::app_id).
+///
+/// Accepts either a static string literal or an owned `String` built at runtime:
+///
+/// ```no_run
+/// rune::set_app_id("dev.example.app");
+///
+/// let suffix = std::env::var("APP_SUFFIX").unwrap_or_default();
+/// rune::set_app_id(format!("dev.example.app{suffix}"));
+/// ```
+pub fn set_app_id(id: impl Into<String>) {
+    set_app_id_in(&APP_ID, id);
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn app_id() -> Option<&'static str> {
-    APP_ID.get().copied()
+    app_id_in(&APP_ID)
+}
+
+fn set_app_id_in(slot: &std::sync::OnceLock<String>, id: impl Into<String>) {
+    let _ = slot.get_or_init(|| id.into());
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn app_id_in(slot: &std::sync::OnceLock<String>) -> Option<&str> {
+    slot.get().map(String::as_str)
 }
 
 /// Command-line arguments Rune didn't recognise, in order, for the app to interpret. Ready
@@ -530,6 +548,9 @@ pub(crate) mod record;
 pub(crate) mod virtual_desktop;
 #[cfg(test)]
 pub(crate) mod test_alloc;
+#[cfg(test)]
+#[path = "tooling/app_id_tests.rs"]
+mod app_id_tests;
 #[cfg(test)]
 #[path = "tooling/args_tests.rs"]
 mod args_tests;
