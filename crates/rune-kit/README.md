@@ -84,8 +84,9 @@ See rustdoc on each builder and `examples/kit-gallery` for every option and scen
   sideways arrow keys, `frozen_columns`, and `virtual_columns` across 100k+ rows (`--example table`).
 - **Markdown (feature `markdown`):** streaming-friendly CommonMark + GFM tables (`Markdown::new`),
   cross-block `selectable(true)` copy, `markdown::find` byte-range highlights, `MissingImage`
-  fallback modes, `diff` fences, 80-language build-time syntax highlighting via `rune_kit::syntax`
-  (`rune-highlights`), and 17 native diagram types via `mermaid` fences (feature `mermaid`,
+  fallback modes, `diff` fences, optional 80-language build-time syntax highlighting via
+  `rune_kit::syntax` (default feature `syntax`, `rune-highlights`), and 17 native diagram types via
+  `mermaid` fences (feature `mermaid`,
   `rune-mermaid`).
 - **Diff (`rune_kit::diff`):** `diff::parse` and `FileDiff::from_texts` feed a virtualized
   `DiffView` supporting unified and split modes (wrapped via `set_wrap(true)` or unwrapped with

@@ -873,3 +873,99 @@ fn table_fade_and_prose_center_hash_and_invalidate_the_outer_cache() {
         "changing table_fade must invalidate the outer Markdown cache"
     );
 }
+
+#[test]
+fn fenced_code_blocks_render_plain_monospace_without_builtin_syntax() {
+    use std::cell::RefCell;
+
+    let src = "```rust\nlet x = 1;\n```\n\n```ts\nconst a = 2;\n```\n\n```\nplain\n```";
+    let style = MarkdownStyle::neutral(true);
+    assert_eq!(style.code_block.family, Kit::neutral(true).ty.mono.family);
+
+    let (blocks, sources, tasks, _, _) = doc_cached(src);
+    let codes: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Code(c) => Some(c.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes, ["let x = 1;", "const a = 2;", "plain"]);
+
+    let cfg_on = Markdown::new("");
+    let r_on = test_renderer(&cfg_on, &style, sources.clone(), tasks.clone());
+    let spans_on: Vec<_> = codes.iter().zip(sources.iter()).map(|(c, s)| r_on.syntax_spans(c, Some(s))).collect();
+    #[cfg(feature = "syntax")]
+    {
+        assert!(!spans_on[0].is_empty(), "rust fence gets built-in spans when syntax feature is enabled");
+        assert!(!spans_on[1].is_empty(), "ts fence gets built-in spans when syntax feature is enabled");
+        assert!(spans_on[2].is_empty(), "bare fence stays plain");
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        assert!(!crate::syntax::known("rust"));
+        assert!(crate::syntax::builtin(Some("rust"), "let x = 1;").is_empty());
+        assert!(spans_on.iter().all(Vec::is_empty), "built-in highlighter produces plain spans without syntax feature");
+    }
+
+    let style_off = style.clone().syntax_highlight(false);
+    let cfg_panic = Markdown::new("").highlight(|_, _| panic!("syntax_highlight(false) must not run highlighter"));
+    let r_off = test_renderer(&cfg_panic, &style_off, sources.clone(), tasks.clone());
+    for (c, s) in codes.iter().zip(sources.iter()) {
+        assert!(r_off.syntax_spans(c, Some(s)).is_empty());
+    }
+
+    // Custom highlighter still colours fences even when the built-in `syntax` feature is off.
+    let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    let cfg_custom = Markdown::new("").highlight(move |_, _| vec![(0..3, crate::syntax::Paint::Color(red))]);
+    let r_custom = test_renderer(&cfg_custom, &style, sources.clone(), tasks);
+    assert_eq!(r_custom.syntax_spans(codes[0], Some(&sources[0])).first().and_then(|s| s.color), Some(red));
+
+    // Full streaming render (>32 settled paragraphs for prefix memo chunks) preserves code role,
+    // plain text, selection, and CodeFrame language/copy metadata.
+    let mut doc = String::new();
+    for i in 0..34 {
+        doc.push_str(&format!("Settled paragraph {i}.\n\n"));
+    }
+    doc.push_str(src);
+    struct StreamState {
+        doc: String,
+        seen: std::rc::Rc<RefCell<Vec<(usize, Option<String>, String)>>>,
+    }
+    let seen: std::rc::Rc<RefCell<Vec<(usize, Option<String>, String)>>> = Default::default();
+    let mut rt = Runtime::new(
+        StreamState { doc, seen: seen.clone() },
+        |s: &StreamState, _: &mut Cx<StreamState>| {
+            let seen_inner = s.seen.clone();
+            col().w(520.0).child(
+                Markdown::new(s.doc.as_str())
+                    .streaming(true)
+                    .selectable(true)
+                    .code_frame(move |el, f| {
+                        seen_inner.borrow_mut().push((f.index, f.language.map(str::to_owned), f.source.to_owned()));
+                        let label = f.language.unwrap_or("text");
+                        col().child(rune::text(format!("lang:{label}")).key(format!("lang-{}", f.index))).child(el)
+                    })
+                    .code_frame_key("lang")
+                    .render(&MarkdownStyle::neutral(true))
+                    .key("md"),
+            )
+        },
+        (520.0, 900.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let els = rt.elements();
+    assert_eq!(els.iter().filter(|e| e.role == "code").count(), 3);
+    for want in ["let x = 1;", "const a = 2;", "plain"] {
+        assert!(els.iter().any(|e| e.text.as_deref() == Some(want)), "missing rendered code text {want:?}");
+    }
+    assert_eq!(
+        seen.borrow().as_slice(),
+        &[
+            (0, Some("rust".into()), "let x = 1;".into()),
+            (1, Some("ts".into()), "const a = 2;".into()),
+            (2, None, "plain".into()),
+        ]
+    );
+}
