@@ -902,23 +902,48 @@ fn span_style_letter_spacing_overrides_tracking_skips_controls_and_preserves_lin
 
 #[test]
 fn inline_fit_clamps_smaller_code_pad_with_bidi_isolates_inside_tight_strut() {
-    let mut ts = TextSystem::default();
+    // Use bundled fonts so platform `ui-monospace` metrics cannot vary across OSes.
+    // Inline code itself follows Blink's rule and is not clamped by `inline_fit::mono_fits`; at
+    // 14/15 with IBM Plex Mono, 9 pt mono stays within the Inter strut (over 13, under 2; mono
+    // under 1.643), whereas 11 pt mono overflows it (under 2.786 -> 15.786). Meanwhile the
+    // 13.5 pt isolated `CodePad` overflows unclamped (under 2.464 -> 15.464) and must be clamped.
+    let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let style = TextStyle::new(14.0, 400.0).lh(15.0);
     let plain = ts.layout_rich("say ok now", &[], style, 1.0, None);
+    let mono_only = ts.layout_rich("say ok now", &[Span::new(4, 6).mono().size(9.0)], style, 1.0, None);
     let s = "say \u{202f}\u{202f}\u{2066}ok\u{2069}\u{202f}\u{202f} now";
     let open = "say ".len();
     let code_start = s.find("ok").unwrap();
     let code_end = code_start + 2;
     let close_end = s.find(" now").unwrap();
+    let unclamped = ts.layout_rich(
+        s,
+        &[Span::new(open, code_start).size(13.5), Span::new(code_end, close_end).size(13.5)],
+        style,
+        1.0,
+        None,
+    );
     let spans = [
         Span::new(open, code_start).size(13.5),
-        Span::new(code_start, code_end).mono().size(11.0),
+        Span::new(code_start, code_end).mono().size(9.0),
         Span::new(code_end, close_end).size(13.5),
     ];
     let with_pad = ts.layout_rich(s, &spans, style, 1.0, None);
     let plain_line = plain.get(0).unwrap();
+    let mono_line = mono_only.get(0).unwrap();
+    let unclamped_line = unclamped.get(0).unwrap();
     let pad_line = with_pad.get(0).unwrap();
-    let (pm, wm) = (plain_line.metrics(), pad_line.metrics());
+    let (pm, mm, um, wm) = (plain_line.metrics(), mono_line.metrics(), unclamped_line.metrics(), pad_line.metrics());
+    assert!(
+        mm.line_height <= pm.line_height + 1e-3,
+        "mono span itself must fit tight strut ({:.3} vs plain {:.3})",
+        mm.line_height, pm.line_height
+    );
+    assert!(
+        um.line_height > pm.line_height + 0.4,
+        "13.5 pt isolated pad must overflow without mono_fits ({:.3} vs plain {:.3})",
+        um.line_height, pm.line_height
+    );
     assert!(
         wm.line_height <= pm.line_height + 1e-3,
         "smaller isolated CodePad must stay within tight strut ({:.3} vs plain {:.3})",
