@@ -11,7 +11,7 @@ use super::{
     AnyState, Closers, Menu, MenuEntry, MenuStyle, RowHover, SUBMENU_HOVER_DELAY, Select, SubToggle,
     close_submenus, plain, submenu_arrows,
 };
-use crate::{Kit, State};
+use crate::{Kit, State, headless};
 
 /// Width and height of each trailing accessory column (check indicator or submenu chevron).
 const TRAILING_SLOT: f32 = 16.0;
@@ -288,30 +288,30 @@ impl MenuItem {
             }
             None => content.child(label),
         };
-        let mut e = row()
-            .key(key.clone())
-            .role(if self.checked.is_some() { "menuitemcheckbox" } else { "menuitem" })
-            .label(a11y_name.clone())
+        let base = row()
             .radius(if standard { k.radius.sm } else { row_m.radius })
             .gap(8.0)
             .center_y();
+        let mut h_item = headless::MenuItem::new(&key, a11y_name.as_str()).disabled(disabled).visual(base);
         if let Some(on) = self.checked {
-            e = e.checked(on);
+            h_item = h_item.checked(on);
         }
-        if let Some(s) = &self.shortcut {
-            e = e.shortcut_hint(s.clone());
+        if let Some(s) = self.shortcut.as_deref() {
+            h_item = h_item.shortcut(s);
         }
         if let Some(h) = self.help {
-            e = e.help(h);
+            h_item = h_item.help(h);
         }
         match (&self.description, &self.badge) {
-            (Some(d), Some(b)) => e = e.description(format!("{d}, {b}")),
-            (Some(d), None) | (None, Some(d)) => e = e.description(d.clone()),
+            (Some(d), Some(b)) => h_item = h_item.description(format!("{d}, {b}")),
+            (Some(d), None) | (None, Some(d)) => h_item = h_item.description(d.as_str()),
             (None, None) => {}
         }
         if let Some((_, open)) = &self.sub {
-            e = e.expanded(*open);
+            h_item = h_item.expanded(*open);
         }
+        // A popup opens on its checked item (NSPopUpButton).
+        let mut e = h_item.build_menu_item(key.clone(), self.checked == Some(true));
         e = match (standard, self.description.is_some()) {
             (true, _) => e.px(8.0).py(4.0),
             (false, false) => e.h(row_m.height).pl(12.0).pr(6.0),
@@ -432,9 +432,7 @@ impl MenuItem {
         } else if trailing_slots == 1 && !has_checked {
             e = e.child(el().key("trailing-slot").size(TRAILING_SLOT, TRAILING_SLOT).a11y_hidden());
         }
-        e = k.disabled_dim(e, disabled && !standard);
-        // A popup opens on its checked item (NSPopUpButton).
-        let mut e = e.focusable(!disabled).focus_selected(self.checked == Some(true)).disabled(disabled);
+        let mut e = k.disabled_dim(e, disabled && !standard);
         if !disabled {
             // A checkbox or radio pick may keep the menu open, so it leaves submenus alone.
             let closers: Closers = if self.checked.is_some() { Rc::new([]) } else { tree.clone() };

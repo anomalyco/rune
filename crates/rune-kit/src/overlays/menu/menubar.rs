@@ -9,8 +9,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
-    El, HasPopup, Key, KeyEvent, Orientation, Picked, PointerButton, PointerEvent, PointerPress,
-    Tx, el, row,
+    El, HasPopup, Key, KeyEvent, Picked, PointerButton, PointerEvent, PointerPress, Tx, el, row,
 };
 
 use super::super::overlay::{scrim_key, trigger_key};
@@ -19,7 +18,7 @@ use super::{
     AnyState, Bind, Closers, HoverFn, KeyFn, Menu, MenuEntry, close_submenus, open_submenus,
     plain, submenu_arrows,
 };
-use crate::{Button, ButtonVariant, ControlSize, Kit};
+use crate::{Button, ButtonVariant, ControlSize, Kit, headless};
 
 /// Default horizontal spacing between menubar triggers, in points.
 const DEFAULT_GAP: f32 = 2.0;
@@ -109,7 +108,8 @@ fn step_enabled(count: usize, current: usize, forward: bool) -> Option<usize> {
     if count <= 1 || current >= count {
         return None;
     }
-    Some(if forward { (current + 1) % count } else { (current + count - 1) % count })
+    let step = if forward { crate::list_nav::NavStep::Down } else { crate::list_nav::NavStep::Up };
+    headless::RovingFocus::horizontal().wrap(true).active(Some(current)).step(step, count, |_| false)
 }
 
 fn focus_slot_menu(tx: &mut Tx, slot: &EnabledSlot, ring: bool, focus_last: bool) {
@@ -396,16 +396,13 @@ impl Menubar {
         }
         let active_closers: Closers = open_subs.into();
 
-        let mut bar = row()
-            .key(self.key.clone())
-            .role("menubar")
-            .orientation(Orientation::Horizontal)
-            .focus_group()
-            .center_y()
-            .gap(self.gap);
+        let mut h_bar = headless::Listbox::new(self.key.clone())
+            .as_menubar()
+            .container(row().center_y().gap(self.gap));
         if let Some(label) = self.label {
-            bar = bar.label(label);
+            h_bar = h_bar.label(label);
         }
+        let mut bar = h_bar.build();
 
         let live_open = Rc::new(Cell::new(active_idx));
         let mut active_menu: Option<(Menu, String, String)> = None;
@@ -428,7 +425,7 @@ impl Menubar {
             let menu_key = format!("{}-menu", slot.menu.key);
             let a11y_name = slot.a11y_label.clone().unwrap_or_else(|| slot.label.clone());
             let custom_trigger = slot.trigger.take().or_else(|| slot.menu.trigger.take());
-            let mut trigger = match custom_trigger {
+            let trigger = match custom_trigger {
                 Some(mut custom) => {
                     if let Some(help) = &slot.help {
                         custom = custom.help(help.clone());
@@ -447,18 +444,15 @@ impl Menubar {
                     btn.build(k).key(format!("{}-button", slot.menu.key))
                 }
             };
-            trigger = trigger
-                .role("menuitem")
+            let mut h_trigger = headless::MenuItem::new(&slot.menu.key, a11y_name.as_str())
                 .expanded(is_open)
                 .has_popup(HasPopup::Menu)
                 .disabled(slot.disabled)
-                .focusable(!slot.disabled);
-            if let Some(name) = crate::nonblank(a11y_name.clone()) {
-                trigger = trigger.label(name);
-            }
+                .visual(trigger);
             if !slot.disabled {
-                trigger = trigger.controls(menu_key.clone());
+                h_trigger = h_trigger.controls(menu_key.clone());
             }
+            let mut trigger = h_trigger.build_menu_item_unkeyed(false);
 
             if let (Some(info), Some(bind)) = (slot_info, self.change.as_ref()) {
                 trigger = wire_trigger(trigger, info, idx, &live_open, &active_closers, bind);

@@ -25,7 +25,7 @@ use rune::{Color, El, Key, KeyEvent, PointerPress, Tx, col, el, row, text};
 
 use super::overlay::{Modal, Placement, anchor_trigger, dismissal_tx, push_anchored_modal, scrim_key, trigger_key};
 use super::popover::fit_scroll_bar;
-use crate::Kit;
+use crate::{Kit, headless};
 
 /// A menu at a secondary-press position. Store the point from `El::on_secondary_press`
 /// in app state; clear it in `on_close` and item callbacks. Uses Menu's flipping anchor.
@@ -454,13 +454,15 @@ impl Menu {
             (None, Some(max)) => (default_min.min(max), Some(max)),
             (None, None) => (default_min, None),
         };
-        let mut frame = col().key(format!("{}-menu", self.key)).role("menu").focus_group().min_w(min_w).items_stretch();
+        let mut frame = col().min_w(min_w).items_stretch();
         if let Some(max_w) = max_w {
             frame = frame.max_w(max_w);
         }
+        let mut h_menu = headless::Menu::new(&self.key).container(frame).emit_orientation(false);
         if let Some(label) = self.label {
-            frame = frame.label(label);
+            h_menu = h_menu.label(label);
         }
+        let frame = h_menu.build();
         let look = self.look;
         let mm = k.menu_metrics();
         let row_m = k.popup_row_metrics();
@@ -543,16 +545,10 @@ impl Menu {
         // A dropdown's trigger reads as open or closed; a context menu's is just where it opened.
         let open = self.open;
         let pointer = self.context || self.at.is_some();
-        let menu_key = format!("{}-menu", self.key);
+        let h_menu = headless::Menu::new(&self.key).open(open);
         anchor_trigger(
             anchor_key,
-            self.trigger.take().map(|t| {
-                if pointer {
-                    t
-                } else {
-                    t.expanded(open).has_popup(rune::HasPopup::Menu).controls(menu_key)
-                }
-            }),
+            self.trigger.take().map(|t| if pointer { t } else { h_menu.wire_trigger(t) }),
         )
     }
 

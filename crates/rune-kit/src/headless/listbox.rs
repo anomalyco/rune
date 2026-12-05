@@ -53,11 +53,28 @@ pub struct ListboxItemState<'a> {
     pub disabled: bool,
 }
 
+struct ItemWire {
+    default_role: &'static str,
+    key: Option<String>,
+    position: Option<(usize, usize)>,
+    focusable: bool,
+    active: bool,
+    emit_aria_selected: bool,
+    preserve_blank_label: bool,
+}
+
 /// One option or menu item inside a headless [`Listbox`] or [`Menu`].
 pub struct ListboxItem {
     id: String,
     label: String,
     description: Option<String>,
+    role: Option<&'static str>,
+    checked: Option<bool>,
+    expanded: Option<bool>,
+    shortcut: Option<String>,
+    help: Option<String>,
+    has_popup: Option<HasPopup>,
+    controls: Option<String>,
     selected: bool,
     disabled: bool,
     visual: Option<El>,
@@ -76,6 +93,13 @@ impl ListboxItem {
             id: id.into(),
             label: label.into(),
             description: None,
+            role: None,
+            checked: None,
+            expanded: None,
+            shortcut: None,
+            help: None,
+            has_popup: None,
+            controls: None,
             selected: false,
             disabled: false,
             visual: None,
@@ -83,38 +107,76 @@ impl ListboxItem {
     }
 
     /// Optional accessible description (`aria-description`).
-    pub fn description(mut self, desc: impl Into<String>) -> Self {
-        self.description = nonblank(desc);
-        self
-    }
-
+    pub fn description(mut self, desc: impl Into<String>) -> Self { self.description = nonblank(desc); self }
     /// Marks the item selected (`aria-selected` on `option`, `aria-checked` on checkable menus).
-    pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
+    pub fn selected(mut self, selected: bool) -> Self { self.selected = selected; self }
+    /// Marks the item as a checkable menu item (`role="menuitemcheckbox"`, `aria-checked`).
+    pub fn checked(mut self, checked: bool) -> Self { self.role = Some("menuitemcheckbox"); self.checked = Some(checked); self }
+    /// Marks the item as a radio menu item (`role="menuitemradio"`, `aria-checked`).
+    pub fn radio(mut self, checked: bool) -> Self { self.role = Some("menuitemradio"); self.checked = Some(checked); self }
+    /// Marks the item as a submenu or popup trigger (`aria-expanded`).
+    pub fn expanded(mut self, expanded: bool) -> Self { self.expanded = Some(expanded); self }
+    /// Accessible keyboard shortcut hint (`aria-keyshortcuts`). Blank values are ignored.
+    pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self { self.shortcut = nonblank(shortcut); self }
+    /// Hover tooltip text ([`El::help`]); supplies fallback description when [`Self::description`] is unset.
+    pub fn help(mut self, help: impl Into<String>) -> Self { self.help = nonblank(help); self }
+    /// Sets `aria-haspopup` for items that open a submenu or dropdown popup.
+    pub fn has_popup(mut self, popup: HasPopup) -> Self { self.has_popup = Some(popup); self }
+    /// Sets `aria-controls` to the key of the menu or popup controlled by this item.
+    pub fn controls(mut self, target: impl Into<String>) -> Self { self.controls = nonblank(target); self }
     /// Disables the item: skips it during keyboard navigation and suppresses activation.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Supplies a custom visual [`El`] for this individual item (used when [`Listbox::render_item`]
-    /// is not set).
-    pub fn visual(mut self, visual: El) -> Self {
-        self.visual = Some(visual);
-        self
-    }
-
+    pub fn disabled(mut self, disabled: bool) -> Self { self.disabled = disabled; self }
+    /// Supplies a custom visual [`El`] for this item (used when [`Listbox::render_item`] is unset).
+    pub fn visual(mut self, visual: El) -> Self { self.visual = Some(visual); self }
     /// Returns this item's stable identifier.
-    pub fn id(&self) -> &str {
-        &self.id
+    pub fn id(&self) -> &str { &self.id }
+    /// Returns this item's accessible label.
+    pub fn label(&self) -> &str { &self.label }
+
+    fn apply_to(self, visual: El, wire: ItemWire) -> El {
+        let role = self.role.unwrap_or(wire.default_role);
+        let mut row_el = visual.role(role);
+        if let Some(key) = wire.key { row_el = row_el.key(key); }
+        if wire.preserve_blank_label {
+            if let Some(name) = nonblank(self.label) { row_el = row_el.label(name); }
+        } else {
+            row_el = row_el.label(self.label);
+        }
+        if let Some((index, count)) = wire.position { row_el = row_el.position_in_set(index + 1, count); }
+        if wire.focusable { row_el = row_el.focusable(!self.disabled); }
+        row_el = row_el.disabled(self.disabled).focus_selected(wire.active);
+        if let Some(checked) = self.checked {
+            row_el = row_el.checked(checked);
+        } else if wire.emit_aria_selected && (role == "option" || self.selected) {
+            row_el = row_el.checked(self.selected);
+        }
+        if let Some(shortcut) = self.shortcut { row_el = row_el.shortcut_hint(shortcut); }
+        if let Some(help) = self.help { row_el = row_el.help(help); }
+        if let Some(desc) = self.description { row_el = row_el.description(desc); }
+        if let Some(expanded) = self.expanded { row_el = row_el.expanded(expanded); }
+        if let Some(popup) = self.has_popup { row_el = row_el.has_popup(popup); }
+        if let Some(controls) = self.controls { row_el = row_el.controls(controls); }
+        row_el
     }
 
-    /// Returns this item's accessible label.
-    pub fn label(&self) -> &str {
-        &self.label
+    /// Wires a single non-focusable `option` row for virtualized listboxes whose keys are stamped
+    /// by `El::virtual_rows` and whose focus remains in an external field.
+    pub(crate) fn build_virtual_option(mut self, index: usize, count: usize, active: bool) -> El {
+        let v = self.visual.take().unwrap_or_else(el);
+        self.apply_to(v, ItemWire { default_role: "option", key: None, position: Some((index, count)), focusable: false, active, emit_aria_selected: false, preserve_blank_label: false })
+    }
+
+    /// Wires a single focusable `menuitem` (or checkable/radio override) keyed `key`.
+    pub(crate) fn build_menu_item(mut self, key: String, active: bool) -> El {
+        let v = self.visual.take().unwrap_or_else(el);
+        self.apply_to(v, ItemWire { default_role: "menuitem", key: Some(key), position: None, focusable: true, active, emit_aria_selected: false, preserve_blank_label: false })
+    }
+
+    /// Wires a single focusable `menuitem` preserving its existing key and non-empty label when
+    /// this item's label is blank (for menubar triggers).
+    pub(crate) fn build_menu_item_unkeyed(mut self, active: bool) -> El {
+        let v = self.visual.take().unwrap_or_else(el);
+        self.apply_to(v, ItemWire { default_role: "menuitem", key: None, position: None, focusable: true, active, emit_aria_selected: false, preserve_blank_label: true })
     }
 }
 
@@ -129,6 +191,8 @@ pub struct Listbox {
     multiselectable: bool,
     wrap: bool,
     space_activates: bool,
+    focus_group: bool,
+    emit_orientation: bool,
     active: Option<ActiveTarget>,
     items: Vec<ListboxItem>,
     container: Option<El>,
@@ -156,6 +220,8 @@ impl Listbox {
             multiselectable: false,
             wrap: true,
             space_activates: true,
+            focus_group: true,
+            emit_orientation: true,
             active: None,
             items: Vec::new(),
             container: None,
@@ -174,6 +240,20 @@ impl Listbox {
         self.container_role = "menu";
         self.item_role = "menuitem";
         self
+    }
+
+    pub(crate) fn as_menubar(mut self) -> Self {
+        self.container_role = "menubar";
+        self.item_role = "menuitem";
+        self.orientation = Orientation::Horizontal;
+        self
+    }
+
+    pub(crate) fn focus_group(mut self, enabled: bool) -> Self { self.focus_group = enabled; self }
+    pub(crate) fn emit_orientation(mut self, emit: bool) -> Self { self.emit_orientation = emit; self }
+    /// Returns `active` only when it is in bounds and refers to an enabled item.
+    pub(crate) fn clamp_active(active: Option<usize>, count: usize, is_disabled: impl Fn(usize) -> bool) -> Option<usize> {
+        active.filter(|&i| i < count && !is_disabled(i))
     }
 
     /// Accessible name for the listbox or menu.
@@ -318,25 +398,34 @@ impl Listbox {
     /// Builds the headless listbox or menu element.
     pub fn build(self) -> El {
         let count = self.items.len();
-        let controlled_active = match self.active {
-            Some(ActiveTarget::Index(i)) => Some(i),
-            Some(ActiveTarget::Id(ref id)) => self.items.iter().position(|it| it.id == *id),
-            None => None,
-        }
-        .filter(|&i| i < count && !self.items[i].disabled);
+        let controlled_active = Self::clamp_active(
+            match self.active {
+                Some(ActiveTarget::Index(i)) => Some(i),
+                Some(ActiveTarget::Id(ref id)) => self.items.iter().position(|it| it.id == *id),
+                None => None,
+            },
+            count,
+            |i| self.items[i].disabled,
+        );
         let active_idx = controlled_active
-            .or_else(|| self.items.iter().position(|it| it.selected && !it.disabled))
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .position(|it| (it.selected || it.checked == Some(true)) && !it.disabled)
+            })
             .or_else(|| self.items.iter().position(|it| !it.disabled));
 
         let mut root = self.container.unwrap_or_else(|| match self.orientation {
             Orientation::Horizontal => row(),
             Orientation::Vertical => col(),
         });
-        root = root
-            .key(self.key.clone())
-            .role(self.container_role)
-            .orientation(self.orientation)
-            .focus_group();
+        root = root.key(self.key.clone()).role(self.container_role);
+        if self.emit_orientation {
+            root = root.orientation(self.orientation);
+        }
+        if self.focus_group {
+            root = root.focus_group();
+        }
         if self.multiselectable {
             root = root.multiselectable(true);
         }
@@ -422,8 +511,7 @@ impl Listbox {
             root = bind_key(root, handler);
         }
 
-        let is_option = self.item_role == "option";
-        for (i, item) in self.items.into_iter().enumerate() {
+        for (i, mut item) in self.items.into_iter().enumerate() {
             let is_active = active_idx == Some(i);
             let visual = if let Some(render) = &self.render_item {
                 render(ListboxItemState {
@@ -435,29 +523,24 @@ impl Listbox {
                     disabled: item.disabled,
                 })
             } else {
-                item.visual.unwrap_or_else(el)
+                item.visual.take().unwrap_or_else(el)
             };
 
-            let mut row_el = visual
-                .key(item_key(&self.key, &item.id))
-                .role(self.item_role)
-                .label(item.label)
-                .position_in_set(i + 1, count)
-                .focusable(!item.disabled)
-                .disabled(item.disabled)
-                .focus_selected(is_active);
-
-            if is_option || item.selected {
-                row_el = row_el.checked(item.selected);
-            }
-            if let Some(desc) = item.description {
-                row_el = row_el.description(desc);
-            }
-            if !item.disabled
+            let id = item.id.clone();
+            let disabled = item.disabled;
+            let mut row_el = item.apply_to(visual, ItemWire {
+                default_role: self.item_role,
+                key: Some(item_key(&self.key, &id)),
+                position: Some((i, count)),
+                focusable: true,
+                active: is_active,
+                emit_aria_selected: true,
+                preserve_blank_label: false,
+            });
+            if !disabled
                 && let (Some(bind_press), Some(on_choose)) = (&self.bind_press, &self.on_choose)
             {
                 let cb = on_choose.clone();
-                let id = item.id;
                 row_el = bind_press(
                     row_el,
                     Rc::new(move |s: &mut AnyState, tx: &mut Tx| cb(s, i, &id, tx)),
@@ -616,6 +699,11 @@ impl Menu {
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.close = Some(Box::new(move |p: Popover| p.on_close_tx(f)));
         self
+    }
+
+    pub(crate) fn emit_orientation(mut self, emit: bool) -> Self { self.listbox = self.listbox.emit_orientation(emit); self }
+    pub(crate) fn wire_trigger(&self, trigger: El) -> El {
+        trigger.expanded(self.open).has_popup(HasPopup::Menu).controls(self.listbox.key.clone())
     }
 
     /// Builds a standalone inline headless menu without a popover wrapper.

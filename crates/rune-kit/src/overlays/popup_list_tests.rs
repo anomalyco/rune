@@ -940,3 +940,51 @@ fn on_outside_press_runs_before_on_close_and_supports_conditional_dismiss() {
     assert!(!rt.state.open, "primary click dismissed popup inside `on_outside_press`");
     assert_eq!(rt.state.events, vec!["outside:Primary", "canvas:swallowed"]);
 }
+
+#[test]
+fn popup_list_matches_headless_listbox_roles_positions_and_disabled_skip() {
+    struct Local { active: Option<usize>, chosen: Vec<String> }
+    fn find_node<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if v["key"] == key { return Some(v); }
+        v["children"].as_array()?.iter().find_map(|c| find_node(c, key))
+    }
+    fn has_st(n: &serde_json::Value, st: &str) -> bool {
+        n["states"].as_array().is_some_and(|a| a.iter().any(|s| s == st))
+    }
+    fn view(s: &Local, _: &mut Cx<Local>) -> El {
+        let k = Kit::neutral(true);
+        let styled = PopupList::<Local>::new("cmd", "").label("Commands").active(s.active)
+            .items([PopupItem::new("open", "Open").description("Open file"), PopupItem::new("locked", "Locked").disabled(true), PopupItem::new("save", "Save")])
+            .on_choose(|s: &mut Local, id, _| s.chosen.push(id.to_owned())).build_list(&k);
+        let raw = headless::Listbox::new("hl").label("Commands")
+            .items([headless::ListboxItem::new("open", "Open").description("Open file"), headless::ListboxItem::new("locked", "Locked").disabled(true), headless::ListboxItem::new("save", "Save")])
+            .render_item(|st| row().size(120.0, 20.0).child(text(st.label)))
+            .build();
+        col().size(320.0, 240.0).child(styled).child(raw)
+    }
+    let mut rt = Runtime::new(Local { active: Some(0), chosen: Vec::new() }, view, (320.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let tree = rt.accessibility_json();
+    let vp = find_node(&tree, "viewport").expect("styled listbox viewport");
+    let hl = find_node(&tree, "hl").expect("headless listbox");
+    assert_eq!((&vp["role"], &vp["name"]), (&hl["role"], &hl["name"]));
+    assert!(vp.get("orientation").is_none() && vp.get("activeDescendant").is_none(), "preserve golden shape");
+    let open = find_node(&tree, "cmd-option-open").unwrap();
+    let locked = find_node(&tree, "cmd-option-locked").unwrap();
+    let save = find_node(&tree, "cmd-option-save").unwrap();
+    assert_eq!(open["role"], find_node(&tree, "hl-item-open").unwrap()["role"]);
+    assert_eq!((&open["position"], &open["description"]), (&serde_json::json!(1), &serde_json::json!("Open file")));
+    assert!(has_st(open, "selected") && !has_st(save, "unselected") && has_st(locked, "disabled"));
+    assert!(open["actions"].as_array().is_none_or(|a| !a.iter().any(|v| v == "focus")));
+    rt.update(|s, _| s.active = Some(1));
+    settle(&mut rt);
+    assert!(!has_st(find_node(&rt.accessibility_json(), "cmd-option-locked").unwrap(), "selected"));
+    let (lx, ly) = rt.find("cmd-option-locked").unwrap();
+    rt.pointer_down(lx, ly);
+    rt.pointer_up(lx, ly);
+    let (sx, sy) = rt.find("cmd-option-save").unwrap();
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    settle(&mut rt);
+    assert_eq!(rt.state.chosen, vec!["save"]);
+}
