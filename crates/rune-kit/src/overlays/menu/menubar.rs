@@ -483,8 +483,7 @@ impl Menubar {
             let placement = menu.placement;
             let gutter = menu.gutter;
             let mut subs = Vec::new();
-            let surface = shield_surface(menu.surface(k, &active_closers, &mut subs))
-                .focus_return(anchor_key.clone());
+            let surface = shield_surface(menu.surface(k, &active_closers, &mut subs));
             let subs: Vec<El> = subs.into_iter().map(shield_surface).collect();
             let layer_key = format!("{}-layer", self.key);
 
@@ -503,12 +502,17 @@ impl Menubar {
                 layer.push(scrim);
             }
 
+            // Attach focus_return to the popup layer so selecting or dismissing from an open
+            // controlled submenu (mounted as a sibling of the root menu surface) shares the same
+            // return-to-trigger / keyboard_focus_only drop semantics instead of falling back to a
+            // random background control.
             let mut popup_group = el()
                 .key(layer_key.clone())
                 .role("none")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
+                .focus_return(anchor_key.clone())
                 .child(anchored(k, surface, &anchor_key, placement, gutter))
                 .children(subs);
 

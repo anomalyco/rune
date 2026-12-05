@@ -149,7 +149,7 @@ fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_match_build() {
                 .disabled(disabled)
                 .on_toggle(|s: &mut App| s.open = !s.open)
                 .build_trigger(&kit_memo);
-            col().key("clipped-box").pt(12.0).pl(16.0).w(200.0).h(52.0).clip_soft(0.0).child(trigger)
+            col().pt(12.0).pl(16.0).w(200.0).h(52.0).clip_soft(0.0).child(trigger)
         });
 
         let mut layer = Vec::new();
@@ -196,7 +196,7 @@ fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_match_build() {
     let closed_a11y = rt.accessibility_json();
     let trig_a11y = find_a11y(&closed_a11y, "scale-trigger").expect("trigger in a11y tree");
     assert_eq!(trig_a11y["hasPopup"].as_str(), Some("listbox"));
-    assert_eq!(a11y_list(trig_a11y, "controls"), ["scale-content"]);
+    assert!(a11y_list(trig_a11y, "controls").is_empty(), "closed overlay omits dangling controls ref");
     assert_eq!(trig_a11y["value"].as_str(), Some("1:750"));
     assert!(a11y_list(trig_a11y, "states").contains(&"collapsed"));
 
@@ -215,13 +215,22 @@ fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_match_build() {
         content.visible
     );
 
+    let open_a11y = rt.accessibility_json();
+    let open_trig = find_a11y(&open_a11y, "scale-trigger").expect("open trigger in a11y tree");
+    assert_eq!(a11y_list(open_trig, "controls"), ["scale-content"]);
+    assert!(a11y_list(open_trig, "states").contains(&"expanded"));
+
     // Updating overlay-only state does not invalidate the memoized trigger subtree.
     rt.update(|s, _| s.highlighted = Some("500".into()));
     rt.frame(1.0 / 60.0);
     assert_eq!(memo_builds.get(), open_builds, "overlay update must not rebuild memo trigger");
 
-    // Keyboard navigation chooses an option and returns focus to the memoized trigger.
+    // Keyboard navigation after pointer open: first Down reveals the unshown highlight on "100",
+    // second Down advances to "250", Enter picks it and returns focus to the memoized trigger.
     press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("scale-option-100"));
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("scale-option-250"));
     press_key(&mut rt, Key::Enter);
     assert!(!rt.state.open);
     assert_eq!(rt.state.current.as_deref(), Some("250"));
@@ -408,13 +417,18 @@ fn select_option_disabled_dims_exposes_a11y_blocks_clicks_and_skips_keyboard_nav
     assert!(!a11y_list(a11y_beta, "actions").contains(&"click"));
     assert!(!a11y_list(a11y_beta, "actions").contains(&"focus"));
 
-    // Clicking a disabled option keeps the listbox open and never calls on_choose.
+    // Clicking a disabled option keeps the listbox open, preserves focus, and never calls on_choose.
     click_key(&mut rt, "tier-option-beta");
     assert!(rt.state.open, "clicking disabled option must keep listbox open");
     assert_eq!(rt.state.current.as_deref(), Some("legacy"));
     assert!(rt.state.chooses.is_empty());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tier-option-alpha"));
 
-    // Arrow keys skip disabled rows (and wrap past trailing/leading disabled rows).
+    // First Down after pointer activity reveals the unshown focus highlight on "alpha";
+    // subsequent arrows skip disabled rows (and wrap past trailing/leading disabled rows).
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("tier-option-alpha"));
+    assert!(find_el(&rt, "tier-option-alpha").focus_visible);
     press_key(&mut rt, Key::Down);
     assert_eq!(focused_key(&rt).as_deref(), Some("tier-option-berry"));
     press_key(&mut rt, Key::Down);

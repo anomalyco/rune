@@ -889,7 +889,12 @@ impl<S: 'static> SortableList<S> {
 }
 
 fn drop_indicator_bar(list_key: &str, k: &Kit) -> El {
-    el().key(format!("{list_key}-drop-bar")).h(2.0).radius(1.0).fill(k.c.border_focus)
+    el().key(format!("{list_key}-drop-bar"))
+        .h(2.0)
+        .radius(1.0)
+        .fill(k.c.border_focus)
+        .transition(Transition::none())
+        .motion_intent(MotionIntent::CUT)
 }
 
 fn drag_count_badge(list_key: &str, count: usize, k: &Kit) -> El {
