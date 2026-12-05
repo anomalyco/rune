@@ -70,7 +70,7 @@ impl RuntimeCore {
             | Action::HoverChange(p, _)
             | Action::SelectionChange(p, _)
             | Action::Press(p, ..)
-            | Action::DoublePress(p, _)
+            | Action::DoublePress(p, ..)
             | Action::MiddlePress(p, _)
             | Action::AnyPress(p, ..)
             | Action::Link(p, ..)

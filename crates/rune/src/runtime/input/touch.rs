@@ -212,8 +212,8 @@ pub(in crate::runtime) fn step_hold(seq: &mut Seq, state: &mut HoldState, event:
 pub(in crate::runtime) struct Touch {
     pub(in crate::runtime) scroll: Option<scroll_touch::TouchScroll>,
     state: TouchState,
-    /// True while inside `touch_down` or `touch_up`, so synthetic pointer moves/leaves emitted
-    /// by touch handling never start a mouse link hover.
+    /// True while inside `touch_down` or `touch_up`, so synthetic pointer position syncs and
+    /// leaves emitted by touch handling never start a mouse hover or link hover.
     in_touch: bool,
     hold_seq: Seq,
     hold: HoldState,
@@ -505,7 +505,12 @@ impl RuntimeCore {
         let edge = self.edge_drag_candidates(x, y);
         let has_edge = edge_drag::any_candidate(edge);
         let scroll = self.touch_scroll_start(x, y);
-        self.pointer_move(app, x, y);
+        if !self.pointer_position_locked() {
+            self.release_hover_hold();
+            self.pointer.pos = Some((x, y));
+            if self.in_viewport(x, y) { self.pointer.set_left(false); }
+            self.refresh_hover(x, y);
+        }
         let tap_focus = self.press_down(app, x, y, true);
         let now = self.now_clock();
         let policy = self.pointer.touch.policy;
@@ -658,7 +663,7 @@ impl RuntimeCore {
     /// that `press_down` deferred so pans, pinches, edge swipes and long presses keep the active
     /// field's focus and soft keyboard undisturbed.
     fn commit_touch_tap(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
-        self.move_pointer(app, x, y, false);
+        self.move_pointer(app, x, y, false, false);
         if self.pointer.press.held().is_some_and(|h| !h.inside()) {
             return;
         }
@@ -732,3 +737,7 @@ mod controls_tests;
 #[cfg(test)]
 #[path = "touch_drag_axis_tests.rs"]
 mod drag_axis_tests;
+
+#[cfg(test)]
+#[path = "touch_modality_tests.rs"]
+mod modality_tests;
