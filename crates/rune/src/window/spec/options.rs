@@ -641,6 +641,7 @@ pub struct WindowsWindowOptions {
     pub(crate) exclude_from_capture: Option<bool>,
     pub(crate) no_activate: bool,
     pub(crate) tool_window: bool,
+    pub(crate) skip_taskbar: bool,
     pub(crate) undecorated_shadow: Option<bool>,
     pub(crate) composition_topmost: bool,
 }
@@ -680,7 +681,8 @@ impl WindowsWindowOptions {
 
     /// Sets `WS_EX_TOOLWINDOW` (and clears `WS_EX_APPWINDOW`) so the window stays off the
     /// taskbar and Alt-Tab switcher. Reapplied after style-changing window operations and across
-    /// recreation.
+    /// recreation. To hide only the taskbar button while keeping normal window chrome and
+    /// Alt-Tab behavior, use [`Self::skip_taskbar`].
     ///
     /// ```no_run
     /// use rune::WindowsWindowOptions;
@@ -690,6 +692,25 @@ impl WindowsWindowOptions {
     /// ```
     pub fn tool_window(mut self, enabled: bool) -> Self {
         self.tool_window = enabled;
+        self
+    }
+
+    /// Hides (`true`) or keeps (`false`) the window's taskbar button via COM `ITaskbarList`
+    /// (`DeleteTab` / `AddTab`) without setting `WS_EX_TOOLWINDOW`, preserving standard window
+    /// chrome (normal caption bar and minimize/maximize buttons) and Alt-Tab behavior.
+    ///
+    /// Reapplied across show/hide cycles, style-changing operations, native window recreation,
+    /// and Explorer taskbar restarts (`TaskbarCreated` / `TaskbarButtonCreated`). Defaults to
+    /// `false` (ordinary windows incur no COM initialization). Ignored on non-Windows platforms.
+    ///
+    /// ```no_run
+    /// use rune::WindowsWindowOptions;
+    ///
+    /// let opts = WindowsWindowOptions::default().skip_taskbar(true);
+    /// let _ = opts;
+    /// ```
+    pub fn skip_taskbar(mut self, skip: bool) -> Self {
+        self.skip_taskbar = skip;
         self
     }
 

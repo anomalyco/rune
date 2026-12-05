@@ -494,6 +494,7 @@ impl Host {
         {
             native_handle.native.no_activate.store(windows_window.no_activate, Ordering::Release);
             native_handle.native.tool_window.store(windows_window.tool_window, Ordering::Release);
+            native_handle.native.skip_taskbar.store(windows_window.skip_taskbar, Ordering::Release);
         }
         let mut reopen = ReopenState::new(open_as);
         if let Some(saved) = initial_placement {

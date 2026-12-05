@@ -95,6 +95,10 @@ impl Host {
                     let focus = focus && !self.no_activate();
                     if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(target_os = "windows")]
+                    if let Some(w) = &self.win {
+                        crate::platform::win32::apply_window_skip_taskbar(&w.window, &self.windows_window);
+                    }
+                    #[cfg(target_os = "windows")]
                     self.sync_window_backdrop(true);
                 }
                 RevealEffect::Unminimize => if let Some(w) = &self.win && !w.is_panel() { w.window.set_minimized(false) },

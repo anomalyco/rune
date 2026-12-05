@@ -241,6 +241,7 @@ impl Host {
             if let SurfaceMode::Cpu { cpu, .. } = &mut w.native.mode { cpu.show = None; }
             w.native.cloak.hold(&w.window, crate::time::now() + win::READY_FALLBACK, focus);
             w.window.set_visible(true);
+            crate::platform::win32::apply_window_skip_taskbar(&w.window, &self.windows_window);
             return Ok(());
         }
         // `draw_cpu` showed it with the frame.
@@ -547,6 +548,7 @@ impl FrameHost for CpuWindowFrame<'_> {
                 l.native.cloak.hold(&l.window, crate::time::now() + win::READY_FALLBACK, focus);
                 crate::marks::mark("window.cloaked");
                 l.window.set_visible(true);
+                crate::platform::win32::apply_window_skip_taskbar(&l.window, &self.host.windows_window);
                 crate::marks::mark("window.visible");
             }
             copy_first(cpu, &l.window, (width, height));

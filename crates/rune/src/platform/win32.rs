@@ -60,8 +60,8 @@ pub(crate) use frame::window_menu;
 pub(crate) use hide_now::hide_now;
 pub(crate) use placement::{apply_window_frame, restore_frame};
 pub(crate) use window_options::{
-    apply_hwnd_styles, apply_window_styles, configure_window, set_exclude_from_capture,
-    set_hwnd_exclude_from_capture,
+    apply_hwnd_skip_taskbar, apply_hwnd_styles, apply_window_skip_taskbar, apply_window_styles,
+    configure_window, set_exclude_from_capture, set_hwnd_exclude_from_capture,
 };
 
 /// Whether this process is running under Wine or Proton (`ntdll.dll` exports `wine_get_version`).

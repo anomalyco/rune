@@ -27,6 +27,8 @@ pub(super) struct NativeWindow {
     pub(super) no_activate: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(super) tool_window: AtomicBool,
+    #[cfg(target_os = "windows")]
+    pub(super) skip_taskbar: AtomicBool,
     /// What the host's meter last published.
     pub(super) stats: Arc<Mutex<SurfaceStats>>,
     pub(super) route: Mutex<Route>,
@@ -368,6 +370,9 @@ impl WindowHandle {
                 self.native.no_activate.load(Ordering::Acquire),
                 self.native.tool_window.load(Ordering::Acquire),
             );
+            if self.native.skip_taskbar.load(Ordering::Acquire) {
+                let _ = crate::platform::win32::apply_hwnd_skip_taskbar(hwnd, true);
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
