@@ -28,6 +28,7 @@ impl RuntimeCore {
             window: [x, y],
             screen: self.screen_at(x, y),
             edge: None,
+            press_mods: self.kbd.held_mods,
         }
     }
 

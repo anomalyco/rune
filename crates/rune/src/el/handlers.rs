@@ -322,6 +322,8 @@ pub struct Drag {
     pub(crate) screen: Option<(i32, i32)>,
     /// The window edge an [`El::on_edge_drag`] swipe started from (`None` for [`El::on_drag`]).
     pub(crate) edge: Option<SwipeEdge>,
+    /// The keyboard modifiers held when the press that started this gesture arrived.
+    pub(crate) press_mods: crate::Mods,
 }
 
 impl Drag {
@@ -402,6 +404,35 @@ impl Drag {
     /// Stores two-component scratch for the remaining phases of this gesture.
     pub fn set_data_xy(&mut self, value: [f32; 2]) {
         self.data_xy = value;
+    }
+
+    /// The keyboard modifiers held when the press that started this gesture arrived.
+    ///
+    /// Captured at press time and carried unchanged across `Phase::Down`, `Phase::Move`
+    /// (including [`Tx::drag_repeat_after`] repeats and drag-edge scroll moves), and `Phase::Up`
+    /// (including cancelled/escaped endings and [`El::claims_drag_axis`] handoffs), so a
+    /// `PhysicalInput::Modifiers` change arriving later in the same frame batch or mid-drag does
+    /// not overwrite them. Use [`Tx::mods`] for the live modifiers held as the handler runs.
+    ///
+    /// ```
+    /// # use rune::{Cx, Drag, El, Env, Mods, Phase, PhysicalInput, Runtime, el};
+    /// # fn view(_: &Option<Mods>, _: &mut Cx<Option<Mods>>) -> El {
+    /// #     el().size(100.0, 100.0).on_drag(|s: &mut Option<Mods>, d: &mut Drag, _| {
+    /// #         if d.phase == Phase::Down { *s = Some(d.press_mods()); }
+    /// #     })
+    /// # }
+    /// let mut rt = Runtime::new(None, view, (100.0, 100.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// let shift = Mods { shift: true, ..Mods::default() };
+    /// rt.physical_input(PhysicalInput::Modifiers(shift));
+    /// rt.pointer_down(50.0, 50.0);
+    /// rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, Some(shift));
+    /// ```
+    #[inline]
+    pub fn press_mods(&self) -> crate::Mods {
+        self.press_mods
     }
 }
 

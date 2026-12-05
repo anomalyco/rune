@@ -94,7 +94,8 @@ impl Tx {
 
     /// The modifier keys held as this handler runs, so a click can tell Shift-click (extend a
     /// list's selection) and Cmd-click (toggle a row) from a plain one. A key handler reads
-    /// the key's own [`KeyEvent::mods`](crate::KeyEvent) instead.
+    /// the key's own [`KeyEvent::mods`](crate::KeyEvent) instead; a drag handler that needs the
+    /// modifiers held when the press began reads [`Drag::press_mods`](crate::Drag::press_mods).
     pub fn mods(&self) -> crate::Mods { self.mods }
 
     /// Extended lock and modifier state as this handler runs: Caps Lock, Num Lock, Scroll Lock,

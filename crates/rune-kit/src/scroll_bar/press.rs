@@ -181,9 +181,9 @@ impl Bar {
                     // `ScrollBarStyle::windows`, Option/Alt elsewhere). A press on the thumb holds
                     // it where it was caught; a jump centres it there.
                     let jump_mod = if t.shift_jumps || cfg!(target_os = "windows") {
-                        tx.mods().shift
+                        d.press_mods().shift
                     } else {
-                        tx.mods().alt
+                        d.press_mods().alt
                     };
                     if !on_thumb && jumps == jump_mod {
                         BarPress::Pages { toward: if y < top { -1 } else { 1 } }
