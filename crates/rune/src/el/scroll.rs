@@ -106,6 +106,10 @@ impl El {
     /// On a scroll viewport, called with whether it stands more than its own height, and at
     /// least `min` points, above its bottom: where a chat shows its "jump to latest" button and
     /// hides it again near the end. Once after its first layout, then only when that changes.
+    ///
+    /// To compare strictly against a fixed point distance without clamping to the viewport's
+    /// height (for example `120.0` points on an `800.0`-point viewport), use
+    /// [`Self::on_scroll_tail_gap`] or [`Self::on_scroll_tail_gap_if`].
     pub fn on_far_from_bottom<S: 'static>(self, min: f32, f: impl Fn(&mut S, bool) + 'static) -> Self {
         self.on_far_from_bottom_if(min, None, move |s, far| { f(s, far); true })
     }
@@ -118,8 +122,57 @@ impl El {
     }
     /// Like [`Self::on_far_from_bottom`] (under `frame` if given), but the callback returns
     /// whether its report changed the view. A stationary viewport still receives its first report.
+    ///
+    /// For a fixed point threshold that is not clamped to the viewport or frame height, use
+    /// [`Self::on_scroll_tail_gap_if`].
     pub fn on_far_from_bottom_if<S: 'static>(mut self, min: f32, frame: Option<&str>, f: impl Fn(&mut S, bool) -> bool + 'static) -> Self {
-        self.handlers.on_far_from_bottom = Some((min, frame.map(Rc::from), Rc::new(move |s, far| f(downcast::<S>(s), far))));
+        let basis = frame.map_or(FarFromBottomBasis::Viewport, |k| FarFromBottomBasis::Frame(Rc::from(k)));
+        self.handlers.on_far_from_bottom = Some((min, basis, Rc::new(move |s, far| f(downcast::<S>(s), far))));
+        self
+    }
+    /// On a scroll viewport, called with whether its scroll offset stands strictly more than
+    /// `margin` points above the bottom (`end - offset > margin.max(0.0)`), without clamping
+    /// `margin` up to the viewport height. Reported once after the first layout, then only when
+    /// that boolean changes, never per frame.
+    ///
+    /// Shares the viewport's bottom-distance observer slot with [`Self::on_far_from_bottom`] and
+    /// its variants (the last call wins). Use [`Self::on_scroll_tail_gap_if`] to suppress view
+    /// rebuilds when the callback reports no change.
+    pub fn on_scroll_tail_gap<S: 'static>(self, margin: f32, f: impl Fn(&mut S, bool) + 'static) -> Self {
+        self.on_scroll_tail_gap_if(margin, move |s, far| { f(s, far); true })
+    }
+    /// Like [`Self::on_scroll_tail_gap`], but the callback returns whether its report changed the
+    /// view. Returning `false` triggers zero view rebuilds (including on the initial report after
+    /// mount). Negative and `NaN` margins clamp to `0.0`.
+    ///
+    /// Shares the viewport's bottom-distance observer slot with [`Self::on_far_from_bottom_if`]
+    /// (the last call wins).
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, ScrollSpec, col, el};
+    /// # #[derive(Default)] struct S { show_jump: bool, reports: Vec<bool> }
+    /// # fn view(_: &S, _: &mut Cx<S>) -> El {
+    /// col().key("scroll").size(200.0, 400.0).scroll(ScrollSpec::stick_bottom())
+    ///     .on_scroll_tail_gap_if(120.0, |s: &mut S, far| {
+    ///         s.reports.push(far);
+    ///         let changed = s.show_jump != far;
+    ///         s.show_jump = far;
+    ///         changed
+    ///     })
+    ///     .child(el().w_full().h(1200.0))
+    /// # }
+    /// # let mut rt = Runtime::new(S::default(), view, (200.0, 400.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.frame(1.0 / 60.0);
+    /// # assert_eq!(rt.state.reports, [false]);
+    /// # assert!(!rt.state.show_jump);
+    /// # rt.update(|_, tx| tx.scroll_to_y("scroll", 650.0)); // 150 pt above bottom (< 400 pt viewport)
+    /// # for _ in 0..3 { rt.frame(1.0 / 60.0); }
+    /// # assert_eq!(rt.state.reports, [false, true]);
+    /// # assert!(rt.state.show_jump);
+    /// ```
+    pub fn on_scroll_tail_gap_if<S: 'static>(mut self, margin: f32, f: impl Fn(&mut S, bool) -> bool + 'static) -> Self {
+        self.handlers.on_far_from_bottom = Some((margin.max(0.0), FarFromBottomBasis::Fixed, Rc::new(move |s, far| f(downcast::<S>(s), far))));
         self
     }
     /// On a scroll viewport, fade its top and bottom edges over `width` points (16–32 reads well),

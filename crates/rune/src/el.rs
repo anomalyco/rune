@@ -80,7 +80,7 @@ pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
-pub(crate) use handler_set::{CustomA11yAction, Handlers};
+pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers};
 pub use grid::{GridRow, grid};
 pub use handlers::{Drag, Phase, PointerEvent, PointerPress, SwipeEdge};
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};

@@ -705,6 +705,7 @@ impl PointerState {
     /// swaps views.
     pub(in crate::runtime) fn clear_for_stage(&mut self) {
         self.press = Press::default();
+        self.end_press_repeat();
         self.secondary = Secondary::Up;
         self.clear_buttons_down();
         self.hovered = None;

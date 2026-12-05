@@ -15,6 +15,18 @@ pub(crate) struct CustomA11yAction {
     pub handler: PressFn,
 }
 
+/// How [`crate::El::on_far_from_bottom_if`] and [`crate::El::on_scroll_tail_gap_if`] resolve their
+/// distance threshold above the scroll viewport's bottom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FarFromBottomBasis {
+    /// More than the viewport's own height, and at least `min` points.
+    Viewport,
+    /// More than the nearest ancestor frame keyed by this string, and at least `min` points.
+    Frame(std::rc::Rc<str>),
+    /// Strictly more than `margin` points above the bottom, ignoring viewport height.
+    Fixed,
+}
+
 #[derive(Clone)]
 pub(crate) struct Handlers {
     pub on_a11y_action: Option<A11yActionFn>,
@@ -80,9 +92,9 @@ pub(crate) struct Handlers {
     pub app_drop: Option<Box<crate::app_drag::AppDropSpec>>,
     pub on_at_bottom: Option<AtBottomFn>,
     pub on_growth_settled: Option<PressFn>,
-    /// `on_far_from_bottom`: its least distance, the key of the frame whose height counts in
-    /// place of the viewport's own (`on_far_from_bottom_under`), and its handler.
-    pub on_far_from_bottom: Option<(f32, Option<std::rc::Rc<str>>, AtBottomFn)>,
+    /// `on_far_from_bottom` / `on_scroll_tail_gap`: its distance threshold in points, whether it
+    /// clamps against the viewport/frame height or stays fixed, and its handler.
+    pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
     pub on_visible_rows: Option<VisibleRowsFn>,
     pub on_layout: Option<LayoutTxFn>,
     pub on_screen_layout: Option<LayoutFn>,

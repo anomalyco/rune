@@ -38,6 +38,10 @@ impl RuntimeCore {
             None
         };
         stale |= self.frame.queue.len() > queued_before;
+        if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued_before {
+            let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);
+            stale |= self.arm_recheck_held_drags(rechecks);
+        }
         // An update runs at `now_clock()` (`begin_update`); if a resting timer's frame is
         // still pending, cancel it so the upcoming frame polls at the newer clock instead of
         // running handlers at the earlier poll's clock.

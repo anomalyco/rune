@@ -172,6 +172,10 @@ impl Tx {
     /// tells that move from the hand's. Ask again from the repeat, with the repeat interval, to
     /// keep going; releasing or cancelling the press ends it.
     ///
+    /// For a per-frame tick while held, see [`Tx::drag_repeat_next_frame`]. To recheck a held
+    /// drag from outside its own handler (for example after content height grows in `update`,
+    /// `poll`, or `on_layout_tx`), see [`Tx::recheck_held_drag`].
+    ///
     /// ```
     /// # use std::time::Duration;
     /// # use rune::{Phase, el};
@@ -186,8 +190,77 @@ impl Tx {
     /// ```
     pub fn drag_repeat_after(&mut self, delay: Duration) { self.cold_mut().drag_repeat_after = Some(delay); }
 
-    /// Whether the drag handler is hearing the repeat it asked for with
-    /// [`Tx::drag_repeat_after`]; false for the hand's moves and outside drag handlers.
+    /// From a drag handler: while this press stays held, send the handler the pointer again on
+    /// the next frame as a [`Phase::Move`](crate::Phase::Move) with [`Tx::drag_repeat`] set to
+    /// `true` and fresh post-layout pointer coordinates.
+    ///
+    /// Equivalent to `self.drag_repeat_after(Duration::ZERO)`. Call again from each tick to keep
+    /// stepping every frame, and stop calling it once done so the window returns to idle.
+    /// Cancels automatically on release, Escape, focus loss, unmount, or [`Tx::cancel_pointer`].
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Phase, Runtime, el};
+    /// # #[derive(Default)] struct S { ticks: u32 }
+    /// # fn view(_: &S, _: &mut Cx<S>) -> El {
+    /// el().key("arrow").size(40.0, 40.0).on_drag(|s: &mut S, d, tx| {
+    ///     if d.phase == Phase::Down || tx.drag_repeat() {
+    ///         s.ticks += 1;
+    ///         tx.drag_repeat_next_frame();
+    ///     }
+    /// })
+    /// # }
+    /// # let mut rt = Runtime::new(S::default(), view, (80.0, 80.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.pointer_down(10.0, 10.0);
+    /// # rt.frame(1.0 / 60.0);
+    /// # rt.frame(1.0 / 60.0);
+    /// # assert_eq!(rt.state.ticks, 2);
+    /// # rt.pointer_up(10.0, 10.0);
+    /// # rt.frame(1.0 / 60.0);
+    /// # rt.frame(1.0 / 60.0);
+    /// # assert_eq!(rt.state.ticks, 2);
+    /// ```
+    #[inline]
+    pub fn drag_repeat_next_frame(&mut self) { self.drag_repeat_after(Duration::ZERO); }
+
+    /// From any handler, `poll`, or `update`: if the active held pointer drag belongs to a live
+    /// element matching `key` (its key, key path, or full path, as [`Cx::layout`](crate::Cx::layout)
+    /// resolves it), queue a [`Phase::Move`](crate::Phase::Move) tick with [`Tx::drag_repeat`]
+    /// set to `true` on the next frame, with fresh post-layout pointer coordinates.
+    ///
+    /// When called alongside a state change or scroll request, the recheck arms after that frame's
+    /// commit, layout, and scroll stepping finish so the callback observes the updated geometry
+    /// and scroll extent. When called from `update_if` returning `false` with no pending commit
+    /// or scroll work, it arms immediately for the very next frame.
+    ///
+    /// Does nothing if no drag is held, if the held element only has `on_press`, or if another
+    /// element owns the drag. Cancels automatically on release, Escape, focus loss, modal/popup
+    /// capture loss, unmount, [`El::claims_drag_axis`](crate::El::claims_drag_axis) handoff, or
+    /// [`Tx::cancel_pointer`].
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Phase, Runtime, el};
+    /// # #[derive(Default)] struct S { rechecks: u32 }
+    /// # fn view(_: &S, _: &mut Cx<S>) -> El {
+    /// el().key("track").size(20.0, 100.0).on_drag(|s: &mut S, d, tx| {
+    ///     if d.phase == Phase::Move && tx.drag_repeat() { s.rechecks += 1; }
+    /// })
+    /// # }
+    /// # let mut rt = Runtime::new(S::default(), view, (80.0, 120.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.pointer_down(10.0, 50.0);
+    /// # rt.frame(1.0 / 60.0);
+    /// # assert!(rt.update_if(|_, tx| { tx.recheck_held_drag("track"); false }));
+    /// # rt.frame(1.0 / 60.0);
+    /// # assert_eq!(rt.state.rechecks, 1);
+    /// ```
+    pub fn recheck_held_drag(&mut self, key: impl Into<String>) {
+        self.cold_mut().recheck_held_drag.push(key.into());
+    }
+
+    /// Whether the drag handler is hearing a repeat or recheck asked for with
+    /// [`Tx::drag_repeat_after`], [`Tx::drag_repeat_next_frame`], or [`Tx::recheck_held_drag`];
+    /// false for the hand's moves and outside drag handlers.
     pub fn drag_repeat(&self) -> bool { self.drag_repeat }
 
     /// Cancel any active pointer capture, drag or hover once this handler finishes, delivering a

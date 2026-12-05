@@ -402,7 +402,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_growth_settled.is_some() == on_growth_settled.is_some()
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,
-            (Some((da, ua, _)), Some((db, ub, _))) => da.to_bits() == db.to_bits() && ua == ub,
+            (Some((da, ba, _)), Some((db, bb, _))) => da.to_bits() == db.to_bits() && ba == bb,
             _ => false,
         }
         && a.on_visible_rows.is_some() == on_visible_rows.is_some()

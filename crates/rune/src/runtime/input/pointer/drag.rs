@@ -49,6 +49,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn drop_press(&mut self) -> Option<Box<capture::Held>> {
         self.select_step(selectable::phase::Event::Release);
         self.stop_drag_edge_scroll();
+        self.pointer.end_press_repeat();
         let held = self.pointer.press.drop_held();
         if held.is_some() {
             self.pointer.hover_dirty = true;
