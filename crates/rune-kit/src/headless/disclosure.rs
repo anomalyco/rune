@@ -99,6 +99,8 @@ impl DisclosureState {
 /// onto a caller-supplied content [`El`] without adding visual chrome.
 pub struct Disclosure {
     key: String,
+    trigger_key: Option<String>,
+    content_key: Option<String>,
     open: bool,
     disabled: bool,
     label: Option<String>,
@@ -112,6 +114,8 @@ impl Disclosure {
     pub fn new(key: impl Into<String>, open: bool) -> Self {
         Self {
             key: key.into(),
+            trigger_key: None,
+            content_key: None,
             open,
             disabled: false,
             label: None,
@@ -119,6 +123,24 @@ impl Disclosure {
             content: None,
             acts: Acts::default(),
         }
+    }
+
+    /// Updates whether the disclosure is open.
+    pub fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    /// Overrides the trigger element's key (defaults to `"{key}-trigger"`; blank restores default).
+    pub fn trigger_key(mut self, key: impl Into<String>) -> Self {
+        self.trigger_key = crate::nonblank(key);
+        self
+    }
+
+    /// Overrides the content region's key (defaults to `"{key}-content"`; blank restores default).
+    pub fn content_key(mut self, key: impl Into<String>) -> Self {
+        self.content_key = crate::nonblank(key);
+        self
     }
 
     /// Supplies the custom visual trigger element.
@@ -179,8 +201,8 @@ impl Disclosure {
 
     /// Builds the trigger and optional open content separately so the caller controls layout.
     pub fn build_parts(self) -> (El, Option<El>) {
-        let trigger_key = format!("{}-trigger", self.key);
-        let content_key = format!("{}-content", self.key);
+        let trigger_key = self.trigger_key.unwrap_or_else(|| format!("{}-trigger", self.key));
+        let content_key = self.content_key.unwrap_or_else(|| format!("{}-content", self.key));
         let enabled = !self.disabled;
 
         let mut trigger = self

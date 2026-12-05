@@ -12,7 +12,8 @@
 
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, spacer, text};
 
-use crate::{Acts, ControlSize, Kit, State};
+use crate::headless::Disclosure;
+use crate::{ControlSize, Kit, State};
 
 type TitleRender = Box<dyn FnOnce(TextStyle, Color) -> El>;
 
@@ -57,7 +58,7 @@ pub struct Collapsible {
     trailing: Vec<El>,
     content: Vec<El>,
     state: State,
-    acts: Acts,
+    disclosure: Disclosure,
 }
 
 impl Collapsible {
@@ -75,7 +76,7 @@ impl Collapsible {
             trailing: Vec::new(),
             content: Vec::new(),
             state: State::Rest,
-            acts: Acts::default(),
+            disclosure: Disclosure::new("", open).trigger_key("trigger").content_key("content"),
         }
     }
     pub fn ghost(mut self) -> Self {
@@ -157,11 +158,11 @@ impl Collapsible {
     }
     crate::controls::state_setters!();
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
+        self.disclosure = self.disclosure.on_toggle(f);
         self
     }
     pub fn on_toggle_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
+        self.disclosure = self.disclosure.on_toggle_tx(f);
         self
     }
 
@@ -190,10 +191,16 @@ impl Collapsible {
         inner = inner.child(title);
         inner = if self.arrow_end { inner.w_full().child(spacer()).child(arrow) } else { inner.child(arrow) };
         let has_trailing = !self.trailing.is_empty();
-        let trigger = disclosure_trigger(k, &self.title, self.open, enabled, m.height, 2.0, self.acts, |base| {
-            let trigger = if has_trailing { base.grow(1.0).min_w(0.0) } else { base.w_full() };
-            trigger.radius(k.radius_sm()).child(inner.a11y_hidden())
-        });
+        let trigger_base = row().h(m.height).center_y();
+        let trigger_base = if has_trailing { trigger_base.grow(1.0).min_w(0.0) } else { trigger_base.w_full() };
+        let trigger_el = k.focus_ring(trigger_base.radius(k.radius_sm()).child(inner.a11y_hidden()), 2.0, 2.0);
+        let (trigger, content) = self
+            .disclosure
+            .label(self.title)
+            .disabled(!enabled)
+            .trigger(trigger_el)
+            .content_with(|| col().w_full().children(self.content))
+            .build_parts();
         let header = if has_trailing {
             let trailing = row().key("trailing").gap(m.gap).center_y().children(self.trailing);
             row().key("header").w_full().h(m.height).gap(m.gap).center_y().child(trigger).child(trailing)
@@ -201,36 +208,13 @@ impl Collapsible {
             trigger
         };
         let mut root = col().role("group").w_full().radius(k.radius_md()).child(header);
-        if self.open {
-            root = root.child(col().key("content").role("region").label(self.title).w_full().children(self.content));
+        if let Some(content) = content {
+            root = root.child(content);
         }
         root
     }
 }
 
-/// Shared accessible trigger row for disclosure controls (`Collapsible`, `AccordionItem`):
-/// keyed `"trigger"`, button role, accessible label, expanded/focusable/disabled flags,
-/// header height, vertical centering, focus ring, and press handlers.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn disclosure_trigger(
-    k: &Kit,
-    title: &str,
-    expanded: bool,
-    enabled: bool,
-    height: f32,
-    ring_offset: f32,
-    acts: Acts,
-    decorate: impl FnOnce(El) -> El,
-) -> El {
-    let base = row()
-        .key("trigger")
-        .role("button")
-        .label(title)
-        .expanded(expanded)
-        .focusable(enabled)
-        .disabled(!enabled)
-        .h(height)
-        .center_y();
-    let trigger = k.focus_ring(decorate(base), 2.0, ring_offset);
-    acts.apply(trigger, enabled)
-}
+#[cfg(test)]
+#[path = "collapsible_tests.rs"]
+mod tests;
