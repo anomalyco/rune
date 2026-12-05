@@ -258,7 +258,7 @@ fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, track_key: &'static str, ta
     }
     if let Some((width, color)) = style.track_border {
         let sides = if style.track.x { [width, 0.0, 0.0, 0.0] } else { [0.0, 0.0, 0.0, width] };
-        track = track.border_sides(sides, color);
+        track = track.border_sides(sides, color).live_border(&bar.track_border);
     }
     if style.track.arrow > 0.0 {
         let (start_ic, end_ic) = if style.track.x { (&ARROW_LEFT, &ARROW_RIGHT) } else { (&ARROW_UP, &ARROW_DOWN) };

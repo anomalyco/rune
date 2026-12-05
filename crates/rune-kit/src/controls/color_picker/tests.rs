@@ -535,9 +535,9 @@ fn inputs_switcher_toggles_hex_and_rgb_and_commits_cleanly() {
     let r_node = find_a11y(find_a11y(&tree, "rgb-r-field").unwrap(), "input").unwrap();
     let g_node = find_a11y(find_a11y(&tree, "rgb-g-field").unwrap(), "input").unwrap();
     let b_node = find_a11y(find_a11y(&tree, "rgb-b-field").unwrap(), "input").unwrap();
-    assert_eq!((r_node["role"].as_str(), r_node["name"].as_str()), (Some("spinbutton"), Some("Red")));
-    assert_eq!((g_node["role"].as_str(), g_node["name"].as_str()), (Some("spinbutton"), Some("Green")));
-    assert_eq!((b_node["role"].as_str(), b_node["name"].as_str()), (Some("spinbutton"), Some("Blue")));
+    assert_eq!((r_node["role"].as_str(), r_node["name"].as_str()), (Some("spin-button"), Some("Red")));
+    assert_eq!((g_node["role"].as_str(), g_node["name"].as_str()), (Some("spin-button"), Some("Green")));
+    assert_eq!((b_node["role"].as_str(), b_node["name"].as_str()), (Some("spin-button"), Some("Blue")));
     assert_eq!(r_node["range"], serde_json::json!([17.0, 0.0, 255.0, 1.0]));
 
     // Step red channel up via keyboard -> updates color, syncs hex, commits once.

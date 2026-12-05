@@ -2,8 +2,8 @@ use std::borrow::Cow;
 
 use rune::text::{RichLayoutOptions, measure_lines, measure_lines_with};
 use rune::{
-    Color, Cursor, Cx, El, Env, Key, KeyEvent, LineFill, Mods, Runtime, ScrollSpec, Span,
-    TextEdit, TextHighlight, col,
+    Color, Cursor, Cx, El, Env, GrowthSpec, Key, KeyEvent, LineFill, Mods, Runtime, ScrollSpec,
+    Span, TextEdit, TextHighlight, col, row,
 };
 
 use super::gutter::{GutterOptions, GutterPlan, visual_rows_per_logical_line};
@@ -379,25 +379,32 @@ fn code_view_virtual_rows_chunks_share_gutter_width_and_stack_seamlessly() {
         let count = s.chunks.len();
         let gutter_w = s.shared_gutter;
         col()
+            .key("scroll")
             .w(320.0)
             .h(240.0)
             .selection_group(true)
             .scroll(ScrollSpec { stick_bottom: false })
-            .virtual_rows(
-                count,
-                48.0,
-                |_, i| Cow::Owned(format!("chunk-{i}")),
-                move |st: &S, i| {
-                    let k = Kit::neutral(true);
-                    let ch = &st.chunks[i];
-                    CodeView::new(&ch.text)
-                        .plain()
-                        .pad_y(0.0)
-                        .first_line(ch.first_line)
-                        .gutter_width(gutter_w)
-                        .line_starts(&ch.starts)
-                        .build(&k)
-                },
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        count,
+                        48.0,
+                        |_, i| Cow::Owned(format!("chunk-{i}")),
+                        move |st: &S, i| {
+                            let k = Kit::neutral(true);
+                            let ch = &st.chunks[i];
+                            CodeView::new(&ch.text)
+                                .plain()
+                                .pad_y(0.0)
+                                .first_line(ch.first_line)
+                                .gutter_width(gutter_w)
+                                .line_starts(&ch.starts)
+                                .build(&k)
+                        },
+                    ),
             )
     }
 
@@ -522,15 +529,17 @@ fn standalone_line_number_gutter_aligns_wrapped_and_active_rows() {
         (src, starts),
         |s, _| {
             let k = Kit::neutral(true);
-            LineNumberGutter::new(&s.0)
-                .first_line(1200)
-                .digits(6)
-                .line_starts(&s.1)
-                .wrap_width(Some(120.0))
-                .wrap_anywhere(true)
-                .active_line(Some(1))
-                .pad_y(PAD_Y)
-                .build(&k)
+            row().items_start().child(
+                LineNumberGutter::new(&s.0)
+                    .first_line(1200)
+                    .digits(6)
+                    .line_starts(&s.1)
+                    .wrap_width(Some(120.0))
+                    .wrap_anywhere(true)
+                    .active_line(Some(1))
+                    .pad_y(PAD_Y)
+                    .build(&k),
+            )
         },
         (200.0, 200.0),
         Env::new(true, 1.0),

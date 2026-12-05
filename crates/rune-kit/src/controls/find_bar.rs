@@ -576,9 +576,9 @@ impl FindBar {
         let divider_color = if k.forced.is_some() { c.text_base } else { c.border_base };
         bar = bar
             .child(el().key("divider").size(1.0, divider_h).mx(2.0).fill(divider_color).a11y_hidden())
-            .child(prev.build(k).key("prev").keeps_text_selection())
-            .child(next.build(k).key("next").keeps_text_selection())
-            .child(close.build(k).key("close"));
+            .child(prev.build(k).key("prev").keeps_text_selection().press_on_return())
+            .child(next.build(k).key("next").keeps_text_selection().press_on_return())
+            .child(close.build(k).key("close").press_on_return());
 
         if let Some(bind) = &hooks.bind
             && !disabled

@@ -310,7 +310,36 @@ impl<'a> TabStripCore<'a> {
         let auto = auto_scroll::view(&format!("{}-scroll", self.key));
         let mut landing = None;
         if let Some(point) = drag.incoming() {
-            let slot = landing_slot(&pitches, &room, pinned, point, &auto, vertical);
+            // In ShrinkThenScroll, evaluate drop midpoints against the resting (pre-incoming)
+            // tab width so shrinking N tabs to N+1 slots does not shift every midpoint left and
+            // drop past a tab when hovering its leading edge.
+            let resting_w = match overflow {
+                TabOverflow::ShrinkThenScroll { max_width, min_width, .. }
+                    if !vertical && measured_widths.is_none() && drag.width_lock.is_none() =>
+                {
+                    self.viewport.map_or(max_width.max(min_width), |v| {
+                        overflow.tab_width(v - taken, visible_unpinned, pinned, gap)
+                    })
+                }
+                _ => tab_w,
+            };
+            let resting_pitches: Option<Vec<f32>> = (resting_w.is_finite() && (resting_w - tab_w).abs() > f32::EPSILON).then(|| {
+                slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        if prepared.hidden[i] {
+                            0.0
+                        } else if t.pinned {
+                            pinned_w + gap
+                        } else {
+                            resting_w + gap
+                        }
+                    })
+                    .collect()
+            });
+            let hit_pitches = resting_pitches.as_deref().unwrap_or(&pitches);
+            let slot = landing_slot(hit_pitches, &room, pinned, point, &auto, vertical);
             landing = Some(slot);
             drag.open_gap(slot, if content_width { representative_w + gap } else { pitch(false, false) });
         }

@@ -598,15 +598,20 @@ fn prev_and_next_buttons_keep_text_selection_and_input_focus() {
     let selected_before = rt.selected_text().expect("active text selection");
     assert!(!selected_before.is_empty());
 
-    // Focus the search input, then press Prev and Next repeatedly.
+    // Pressing Prev and Next keeps the active static text selection intact.
+    click_el(&mut rt, "next");
+    click_el(&mut rt, "prev");
+    assert_eq!(rt.state.steps, vec![true, false]);
+    assert_eq!(rt.selected_text().as_deref(), Some(selected_before.as_str()));
+
+    // Focusing the search input replaces static selection; pressing Prev and Next keeps it focused.
     rt.update(|_, tx| tx.focus("find", false));
     rt.frame(0.0);
     assert!(find_el_path(&rt, "/input").focused);
 
     click_el(&mut rt, "next");
     click_el(&mut rt, "prev");
-    assert_eq!(rt.state.steps, vec![true, false]);
-    assert_eq!(rt.selected_text().as_deref(), Some(selected_before.as_str()));
+    assert_eq!(rt.state.steps, vec![true, false, true, false]);
     assert!(find_el_path(&rt, "/input").focused, "Prev/Next keep query input focused");
 
     click_el(&mut rt, "close");

@@ -606,6 +606,22 @@ fn accessibility_tree_exposes_menubar_direct_menuitems_states_and_menu_names() {
 
     // Web mirror exposes `menubar` and direct `menuitem` roles without `*-trigger` wrappers.
     let web = rt.a11y_json();
-    assert!(web.contains("\"menubar\""), "missing menubar in web mirror: {web}");
-    assert!(!web.contains("file-trigger"), "anchor wrapper must be omitted in web mirror: {web}");
+    let web_nodes: Vec<serde_json::Value> = serde_json::from_str(&web).expect("valid web mirror json");
+    let bar_idx = web_nodes
+        .iter()
+        .position(|n| n.get("i").and_then(|v| v.as_str()) == Some("main-bar") && n.get("o").and_then(|v| v.as_str()) == Some("menubar"))
+        .unwrap_or_else(|| panic!("missing menubar in web mirror: {web}"));
+    assert!(
+        web_nodes.iter().all(|n| {
+            n.get("i").and_then(|v| v.as_str()).is_none_or(|id| !id.ends_with("-trigger"))
+                && n.get("p").and_then(|v| v.as_str()).is_none_or(|p| !p.ends_with("-trigger"))
+        }),
+        "anchor wrapper must be omitted in web mirror: {web}"
+    );
+    let direct_items: Vec<&str> = web_nodes
+        .iter()
+        .filter(|n| n.get("a").and_then(|v| v.as_u64()) == Some(bar_idx as u64) && n.get("o").and_then(|v| v.as_str()) == Some("menuitem"))
+        .filter_map(|n| n.get("t").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(direct_items, vec!["File", "Edit", "Format", "Tools", "View"]);
 }
