@@ -686,11 +686,15 @@ impl Controller {
             done(DragOutcome::Cancelled);
             return;
         };
+        if self.state.manager.is_none() || !self.state.seats.contains_key(&seat) {
+            done(DragOutcome::Cancelled);
+            return;
+        }
+        self.state.cancel_app_drag_for_drag_out();
         let (Some(manager), Some(seat_dev)) = (&self.state.manager, self.state.seats.get(&seat)) else {
             done(DragOutcome::Cancelled);
             return;
         };
-        self.state.cancel_app_drag_for_drag_out();
         let qh = self.queue.handle();
         self.state.drag_source.start_drag(
             manager,
