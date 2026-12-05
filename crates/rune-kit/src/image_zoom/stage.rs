@@ -244,7 +244,10 @@ impl StageZoom {
 
     fn wheel(&mut self, e: rune::WheelEvent, tx: &mut Tx) -> bool {
         let pinch = e.mods.ctrl || e.mods.cmd;
-        if !pinch && self.zoom <= 1.0 { return false; }
+        if !pinch && self.zoom <= 1.0 {
+            if e.touch { tx.live_only(); }
+            return e.touch;
+        }
         if pinch {
             // A browser's delta runs the other way.
             self.zoom_at(self.zoom * super::math::wheel_zoom_factor(-e.dy), [e.x, e.y], tx);

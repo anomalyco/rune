@@ -1,4 +1,4 @@
-use rune::{Mods, Tx, WheelEvent};
+use rune::{GesturePhase, Mods, Tx, WheelEvent};
 
 use super::*;
 
@@ -69,4 +69,24 @@ fn measure_returns_pan_zero_base_and_clamps_live_pan_on_resize() {
     z.reset(&mut tx);
     assert_eq!(z.pan, [0.0, 0.0]);
     assert_eq!(z.live_pan.get(), [0.0, 0.0]);
+}
+
+#[test]
+fn touch_wheel_claims_unzoomed_stage_while_mouse_wheel_declines() {
+    let mut z = stage();
+    assert!(!z.zoomed());
+
+    assert!(!z.wheel(WheelEvent::new(0.0, 0.0).at(200.0, 150.0).phase(GesturePhase::Began), &mut Tx::default()));
+    assert!(!z.wheel(WheelEvent::new(20.0, 15.0).at(200.0, 150.0), &mut Tx::default()));
+
+    assert!(z.wheel(WheelEvent::new(0.0, 0.0).at(200.0, 150.0).phase(GesturePhase::Began).touch(true), &mut Tx::default()));
+    assert!(z.wheel(WheelEvent::new(20.0, 15.0).at(200.0, 150.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
+    assert!(!z.zoomed());
+    assert_eq!(z.pan, [0.0, 0.0]);
+
+    // Below fit (zoom < 1.0) behaves the same way: touch stays claimed, mouse declines.
+    z.zoom_by(0.5, &mut Tx::default());
+    assert!(!z.wheel(WheelEvent::new(10.0, 0.0).at(200.0, 150.0), &mut Tx::default()));
+    assert!(z.wheel(WheelEvent::new(10.0, 0.0).at(200.0, 150.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
+    assert_eq!(z.pan, [0.0, 0.0]);
 }
