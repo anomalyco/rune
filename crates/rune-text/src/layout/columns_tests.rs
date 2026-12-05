@@ -85,14 +85,14 @@ fn partition_sequential_fills_to_height_and_retains_overflow_in_last_column() {
     let lines: Vec<(f32, f32)> = (0..8).map(|i| (i as f32 * 20.0, (i + 1) as f32 * 20.0)).collect();
 
     // Unconstrained height keeps all lines in column 0.
-    assert_eq!(partition_sequential(&lines, 2, None), vec![0..8]);
-    assert_eq!(partition_sequential(&lines, 2, Some(f32::INFINITY)), vec![0..8]);
+    assert_eq!(partition_sequential(&lines, 2, None), Vec::from([0..8]));
+    assert_eq!(partition_sequential(&lines, 2, Some(f32::INFINITY)), Vec::from([0..8]));
 
     // Exact fit: 5 lines = 100 px in col 0, remaining 3 in col 1.
     assert_eq!(partition_sequential(&lines, 2, Some(100.0)), vec![0..5, 5..8]);
 
     // All lines fit in col 0 when height is generous.
-    assert_eq!(partition_sequential(&lines, 3, Some(200.0)), vec![0..8]);
+    assert_eq!(partition_sequential(&lines, 3, Some(200.0)), Vec::from([0..8]));
 
     // Overflow beyond N * cap stays in the final column (no dropped lines).
     assert_eq!(partition_sequential(&lines, 2, Some(60.0)), vec![0..3, 3..8]);
@@ -205,7 +205,7 @@ fn range_boxes_highlights_and_glyphs_stay_inside_their_column_never_bridging_gut
     let mut ts = TextSystem::default();
     let cfg = TextColumns::new(2, 24.0);
     let span_end = PROSE.len();
-    let spans = [Span::new(0, span_end).bg(Color { r: 0.2, g: 0.4, b: 0.8, a: 0.3 }).underline(Color::WHITE)];
+    let spans = [Span::new(0, span_end).bg(Color { r: 0.2, g: 0.4, b: 0.8, a: 0.3 }, 2.0).underline(Color::WHITE)];
     let cl = ts.layout_columns(PROSE, &spans, body(), 1.0, Some(344.0), None, cfg, RichLayoutOptions::new());
     let flow = TextFlow::Columns(&cl);
     let c0 = &cl.columns[0];

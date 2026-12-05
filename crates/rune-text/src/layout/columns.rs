@@ -223,7 +223,7 @@ impl ColumnLayout {
         let ranges = if bounds.is_empty() {
             Vec::new()
         } else if count <= 1 || bounds.len() <= 1 {
-            vec![0..bounds.len()]
+            Vec::from([0..bounds.len()])
         } else {
             match config.column_policy() {
                 ColumnPolicy::Balanced => partition_balanced(&bounds, count),
@@ -377,7 +377,7 @@ fn partition_sequential(
 ) -> Vec<Range<usize>> {
     let len = bounds.len();
     let Some(cap) = max_height.filter(|h| h.is_finite()) else {
-        return vec![0..len];
+        return Vec::from([0..len]);
     };
     let limit = f64::from(cap.max(0.0)) + SEQUENTIAL_SLACK_PX;
     let mut start = 0usize;

@@ -146,10 +146,11 @@ fn sequential_columns_fill_to_explicit_height_and_stay_single_when_unconstrained
 
 #[test]
 fn drag_selection_across_columns_copies_exact_utf8_without_tab_and_never_bridges_gutter() {
-    let seen_rects = std::rc::Rc::new(std::cell::RefCell::new(Vec::<[f32; 4]>::new()));
-    let sink = seen_rects.clone();
-    let view = move |_: &(), cx: &mut Cx<()>| {
-        *sink.borrow_mut() = cx.selection_rects();
+    struct S {
+        seen: std::rc::Rc<std::cell::RefCell<Vec<[f32; 4]>>>,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        *s.seen.borrow_mut() = cx.selection_rects();
         col().size(440.0, 300.0).padding(20.0).child(
             text(ARTICLE)
                 .key("mc")
@@ -159,9 +160,10 @@ fn drag_selection_across_columns_copies_exact_utf8_without_tab_and_never_bridges
                 .selectable(true)
                 .selection_color(Color { r: 0.1, g: 0.5, b: 0.9, a: 0.35 }),
         )
-    };
+    }
 
-    let mut rt = Runtime::new((), view, (440.0, 300.0), Env::new(true, 1.0));
+    let seen_rects = std::rc::Rc::new(std::cell::RefCell::new(Vec::<[f32; 4]>::new()));
+    let mut rt = Runtime::new(S { seen: seen_rects.clone() }, view, (440.0, 300.0), Env::new(true, 1.0));
     let clipboard = crate::clipboard::memory();
     rt.use_clipboard(&clipboard);
     rt.frame(0.0);
@@ -390,15 +392,18 @@ fn a11y_exposes_single_text_node_with_per_column_run_bounds() {
 
 #[test]
 fn live_text_conflict_drops_live_binding_and_resize_rebreaks_without_reshaping() {
-    let live = LiveText::new(ARTICLE);
-    let view = move |w: &f32, _: &mut Cx<f32>| {
+    struct S {
+        w: f32,
+        live: LiveText,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
         col()
             .size(600.0, 400.0)
             .child(
                 text(ARTICLE)
                     .key("resizable")
                     .font(style())
-                    .w(*w)
+                    .w(s.w)
                     .text_columns(2, 20.0),
             )
             .child(
@@ -407,7 +412,7 @@ fn live_text_conflict_drops_live_binding_and_resize_rebreaks_without_reshaping()
                     .font(style())
                     .w(240.0)
                     .text_columns(2, 16.0)
-                    .live_text(live.clone()),
+                    .live_text(&s.live),
             )
             .child(
                 text(ARTICLE)
@@ -425,9 +430,9 @@ fn live_text_conflict_drops_live_binding_and_resize_rebreaks_without_reshaping()
                     .max_lines(4)
                     .text_columns(2, 24.0),
             )
-    };
+    }
 
-    let mut rt = Runtime::new(340.0f32, view, (600.0, 400.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(S { w: 340.0, live: LiveText::new(ARTICLE) }, view, (600.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
     // live_text conflict strips `live` cleanly so multi-column text renders statically.
@@ -446,7 +451,7 @@ fn live_text_conflict_drops_live_binding_and_resize_rebreaks_without_reshaping()
 
     // Resizing width re-breaks in place without re-shaping.
     let shaped_before = rt.text.shaped;
-    rt.update(|w, _| *w = 460.0);
+    rt.update(|s, _| s.w = 460.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.text.shaped, shaped_before, "width resize must re-break cached layout, not reshape");
 }
