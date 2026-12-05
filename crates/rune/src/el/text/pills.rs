@@ -1,8 +1,112 @@
-//! Input pill builders, and keeping a field's pills and rich marks in step with its text.
+//! Input pill builders, pre-placement press interception, and keeping a field's pills and rich
+//! marks in step with its text.
 
 use super::*;
 
+/// Context handed to [`El::on_input_press`] before a [`text_input`] moves focus, finishes an
+/// active IME composition, updates its caret or selection, or starts a drag-selection gesture.
+///
+/// Inspect [`Self::offset`] (nearest caret boundary, matching
+/// [`Runtime::text_offset_at`](crate::Runtime::text_offset_at) and
+/// [`FieldMenuContext::hit_offset`](crate::FieldMenuContext::hit_offset)) or
+/// [`Self::glyph_offset`] (strict glyph-box containment, `None` in blank trailing space or
+/// above/below lines), plus [`Self::mods`], [`Self::clicks`], [`Self::point`],
+/// [`Self::pointer`], and [`Self::touch`], then return `true` to claim the press or `false` to
+/// fall through to default caret placement, multi-click, and drag selection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputPress {
+    point: PointerPress,
+    pointer: PointerEvent,
+    offset: Option<usize>,
+    glyph_offset: Option<usize>,
+    mods: crate::Mods,
+    clicks: u32,
+}
+
+impl InputPress {
+    pub(crate) fn new(
+        point: PointerPress,
+        pointer: PointerEvent,
+        offset: Option<usize>,
+        glyph_offset: Option<usize>,
+        mods: crate::Mods,
+        clicks: u32,
+    ) -> Self {
+        Self { point, pointer, offset, glyph_offset, mods, clicks }
+    }
+
+    /// Press position in window points (suitable for anchoring a popover or context menu).
+    pub fn point(&self) -> PointerPress { self.point }
+
+    /// Press position in both element-local layout points (`x`, `y`, `w`, `h`, following
+    /// scroll, scale, and rotation) and window points (`window_x`, `window_y`).
+    pub fn pointer(&self) -> PointerEvent { self.pointer }
+
+    /// Nearest caret UTF-8 byte offset in [`TextEdit::text`](crate::TextEdit::text) under the
+    /// press (matching [`Runtime::text_offset_at`](crate::Runtime::text_offset_at)), following
+    /// view-level display transforms, scale, rotation, scrolling, and single-line horizontal
+    /// scroll. `None` when the field is secure or has no mappable layout.
+    pub fn offset(&self) -> Option<usize> { self.offset }
+
+    /// UTF-8 byte offset in [`TextEdit::text`](crate::TextEdit::text) of the rendered cluster
+    /// whose glyph box strictly contains the press point, or `None` when the press landed in
+    /// blank space (past a line end, above/below text, or in an empty field), when the field is
+    /// secure, or when no layout is available. Unlike [`Self::offset`], clicking the trailing
+    /// half of the last glyph in an inline range returns a byte inside that range instead of its
+    /// exclusive end boundary, and clicking the trailing half of the character before it stays
+    /// outside the range.
+    pub fn glyph_offset(&self) -> Option<usize> { self.glyph_offset }
+
+    /// Modifier keys held when the press began.
+    pub fn mods(&self) -> crate::Mods { self.mods }
+
+    /// Click count in the current multi-click run (`1` single, `2` double, `3` triple).
+    pub fn clicks(&self) -> u32 { self.clicks }
+
+    /// Whether this press originated from a touch tap.
+    pub fn touch(&self) -> bool { self.pointer.touch() }
+}
+
 impl El {
+    /// Intercepts primary pointer presses (left-click or touch tap) on this [`text_input`]
+    /// before it moves focus, updates its caret or selection, or starts a drag-selection gesture.
+    ///
+    /// Return `true` to claim the press (leaving focus, caret, existing selection, and scroll
+    /// offset untouched, cancelling any drag selection, clearing the multi-click run, and
+    /// suppressing pending [`El::on_link`] activation); return `false` to let normal press,
+    /// Shift-extend, double/triple-click, and drag-selection handling proceed unchanged.
+    ///
+    /// Runs after [`El::on_pill_press`] when a pill did not consume the press, and receives the
+    /// full [`Mods`](crate::Mods) state including `Shift` so chords like `Cmd+Shift+click` can
+    /// be intercepted while plain `Shift+click` falls through. Skipped when disabled, inert,
+    /// behind an active modal, on an active IME composition (so the click commits preedit
+    /// normally), or when clicking an outer `role="textbox"` wrapper outside the editor itself.
+    /// No-op when this element is not a [`text_input`].
+    ///
+    /// ```no_run
+    /// # use rune::{TextEdit, TextStyle, text_input};
+    /// # struct App { edit: TextEdit, opened: bool }
+    /// # let s = App { edit: TextEdit::new("Visit https://example.com"), opened: false };
+    /// let _ = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+    ///     .on_edit(|s: &mut App| &mut s.edit)
+    ///     .on_input_press(|s: &mut App, press, _| {
+    ///         if press.mods().cmd && press.glyph_offset().is_some_and(|b| (6..25).contains(&b)) {
+    ///             s.opened = true;
+    ///             return true;
+    ///         }
+    ///         false
+    ///     });
+    /// ```
+    pub fn on_input_press<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &InputPress, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.on_input_press = Some(Rc::new(move |s, press, tx| f(downcast::<S>(s), press, tx)));
+        }
+        self
+    }
+
     /// The chip colour of each [`Mark::Pill`](crate::Mark::Pill) in a [`text_input`], and its
     /// label and icon colour (`None`: the text's). The chip defaults to the rich style's link
     /// colour at 20% opacity.
@@ -92,6 +196,35 @@ impl El {
             inp.pill_style = Some(Rc::new(style));
             self.sync_input_pills();
             self.sync_input_rich();
+        }
+        self
+    }
+
+    /// Primary press (left-click or tap) on a [`Mark::Pill`](crate::Mark::Pill) chip inside
+    /// this [`text_input`], invoked before caret placement. Called with the
+    /// pill's id and the press point in window points; return `true` to consume the press
+    /// without moving the caret or starting a text-selection drag, or `false` to fall through to
+    /// normal caret placement. Skipped while `Shift` is held so `Shift+click` continues to
+    /// extend the selection. While hovering a pill in a field with this handler, the cursor
+    /// shows [`Cursor::Pointer`].
+    ///
+    /// ```no_run
+    /// # use rune::{TextEdit, TextStyle, text_input};
+    /// # struct App { edit: TextEdit, picked: Option<String> }
+    /// # let s = App { edit: TextEdit::new("").rich(), picked: None };
+    /// let _ = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+    ///     .on_edit(|s: &mut App| &mut s.edit)
+    ///     .on_pill_press(|s: &mut App, id, _press, _tx| {
+    ///         s.picked = Some(id.to_owned());
+    ///         true
+    ///     });
+    /// ```
+    pub fn on_pill_press<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &str, PointerPress, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.on_pill_press = Some(Rc::new(move |s, id, press, tx| f(downcast::<S>(s), id, press, tx)));
         }
         self
     }

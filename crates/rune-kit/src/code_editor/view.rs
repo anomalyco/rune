@@ -257,6 +257,9 @@ impl CodeEditor {
             if let Some(f) = self.on_selection {
                 field = bind.input_selection(field, f);
             }
+            if let Some(f) = self.on_input_press {
+                field = bind.input_press(field, f);
+            }
             if let Some(f) = self.on_paste {
                 field = bind.input_paste(field, f);
             }

@@ -2,12 +2,13 @@
 
 use std::rc::Rc;
 
-use rune::{ClipboardContent, El, FieldMenuContext, PointerPress, PopupMenu, TextEdit, Tx};
+use rune::{ClipboardContent, El, FieldMenuContext, InputPress, PointerPress, PopupMenu, TextEdit, Tx};
 
 pub(super) use crate::controls::erased::{Erased, FocusFn, KeyFn, SetFn, TxFn};
 use crate::controls::erased::{self, Typed, downcast_state};
 
 pub(super) type LensFn = erased::LensFn<TextEdit>;
+pub(super) type InputPressFn = Rc<dyn Fn(&mut Erased, &InputPress, &mut Tx) -> bool>;
 pub(super) type PasteFn = Rc<dyn Fn(&mut Erased, &ClipboardContent, &mut Tx) -> bool>;
 pub(super) type CopyFn = Rc<dyn Fn(&mut Erased, bool, &mut Tx) -> Option<ClipboardContent>>;
 pub(super) type SecondaryFn = SetFn<PointerPress>;
@@ -30,6 +31,7 @@ pub(super) trait Bind {
     fn input_key(&self, e: El, f: KeyFn) -> El;
     fn input_change(&self, e: El, f: TxFn) -> El;
     fn input_selection(&self, e: El, f: TxFn) -> El;
+    fn input_press(&self, e: El, f: InputPressFn) -> El;
     fn input_paste(&self, e: El, f: PasteFn) -> El;
     fn input_copy(&self, e: El, f: CopyFn) -> El;
     fn secondary_press(&self, e: El, f: SecondaryFn) -> El;
@@ -49,6 +51,9 @@ impl<S: 'static> Bind for Typed<S> {
     fn input_change(&self, e: El, f: TxFn) -> El { self.bind_input_change(e, f) }
     fn input_selection(&self, e: El, f: TxFn) -> El {
         e.on_input_selection(move |s: &mut S, tx: &mut Tx| f(s, tx))
+    }
+    fn input_press(&self, e: El, f: InputPressFn) -> El {
+        e.on_input_press(move |s: &mut S, press: &InputPress, tx: &mut Tx| f(s, press, tx))
     }
     fn input_paste(&self, e: El, f: PasteFn) -> El {
         e.on_input_paste(move |s: &mut S, content: &ClipboardContent, tx: &mut Tx| f(s, content, tx))

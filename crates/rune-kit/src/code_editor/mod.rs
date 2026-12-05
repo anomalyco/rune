@@ -34,13 +34,14 @@ use std::panic::Location;
 use std::rc::Rc;
 
 use rune::{
-    CaretStyle, ClipboardContent, Color, FieldMenuContext, KeyEvent, LineFill, PointerPress,
+    CaretStyle, ClipboardContent, Color, FieldMenuContext, InputPress, KeyEvent, LineFill,
+    PointerPress,
     PopupMenu, SelectionStyle, Span, TextEdit, TextStyle, Tx,
 };
 
 use self::bind::{
-    Bind, CopyFn, FieldMenuBuildFn, FieldMenuPickFn, FocusFn, KeyFn, LensFn, PasteFn,
-    SecondaryFn, TxFn, erase_lens, state, typed,
+    Bind, CopyFn, FieldMenuBuildFn, FieldMenuPickFn, FocusFn, InputPressFn, KeyFn, LensFn,
+    PasteFn, SecondaryFn, TxFn, erase_lens, state, typed,
 };
 use self::highlight::HighlightSource;
 use crate::syntax::{Highlight, Highlighter, SyntaxTheme, hash_of};
@@ -125,6 +126,7 @@ pub struct CodeEditor {
     pub(super) on_key: Option<KeyFn>,
     pub(super) on_change: Option<TxFn>,
     pub(super) on_selection: Option<TxFn>,
+    pub(super) on_input_press: Option<InputPressFn>,
     pub(super) on_paste: Option<PasteFn>,
     pub(super) on_copy: Option<CopyFn>,
     pub(super) on_secondary: Option<SecondaryFn>,
@@ -188,6 +190,7 @@ impl CodeEditor {
             on_key: None,
             on_change: None,
             on_selection: None,
+            on_input_press: None,
             on_paste: None,
             on_copy: None,
             on_secondary: None,
@@ -546,6 +549,18 @@ impl CodeEditor {
     pub fn on_input_selection<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.bind.get_or_insert_with(typed::<S>);
         self.on_selection = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self
+    }
+
+    /// Intercepts primary pointer presses before caret placement or selection drag
+    /// ([`rune::El::on_input_press`]). Return `true` to claim the press without disturbing
+    /// focus, caret, existing selection, or scroll offset, or `false` to fall through.
+    pub fn on_input_press<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &InputPress, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.on_input_press = Some(Rc::new(move |s, p, tx| f(state::<S>(s), p, tx)));
         self
     }
 

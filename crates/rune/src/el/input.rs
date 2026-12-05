@@ -286,6 +286,7 @@ pub struct InputSpec {
     pub(crate) pill_copy_text: Option<PillCopyTextFn>,
     pub(crate) on_pill_press: Option<PillPressFn>,
     pub(crate) on_pill_secondary: Option<PillSecondaryFn>,
+    pub(crate) on_input_press: Option<InputPressFn>,
     pub(crate) access: Option<EditFn>,
     pub(crate) submit: Option<PressFn>,
     pub(crate) key: Option<InputKeyFn>,
@@ -403,6 +404,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         pill_copy_text: None,
         on_pill_press: None,
         on_pill_secondary: None,
+        on_input_press: None,
         access: None,
         submit: None,
         key: None,
@@ -692,34 +694,6 @@ impl El {
     pub fn pill_copy_text(mut self, f: impl Fn(&str) -> Option<String> + 'static) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.pill_copy_text = Some(Rc::new(f));
-        }
-        self
-    }
-    /// Primary press (left-click or tap) on a [`Mark::Pill`](crate::Mark::Pill) chip inside
-    /// this [`text_input`], invoked before caret placement. Called with the
-    /// pill's id and the press point in window points; return `true` to consume the press
-    /// without moving the caret or starting a text-selection drag, or `false` to fall through to
-    /// normal caret placement. Skipped while `Shift` is held so `Shift+click` continues to
-    /// extend the selection. While hovering a pill in a field with this handler, the cursor
-    /// shows [`Cursor::Pointer`].
-    ///
-    /// ```no_run
-    /// # use rune::{TextEdit, TextStyle, text_input};
-    /// # struct App { edit: TextEdit, picked: Option<String> }
-    /// # let s = App { edit: TextEdit::new("").rich(), picked: None };
-    /// let _ = text_input(&s.edit, TextStyle::new(14.0, 400.0))
-    ///     .on_edit(|s: &mut App| &mut s.edit)
-    ///     .on_pill_press(|s: &mut App, id, _press, _tx| {
-    ///         s.picked = Some(id.to_owned());
-    ///         true
-    ///     });
-    /// ```
-    pub fn on_pill_press<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &str, PointerPress, &mut Tx) -> bool + 'static,
-    ) -> Self {
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.on_pill_press = Some(Rc::new(move |s, id, press, tx| f(downcast::<S>(s), id, press, tx)));
         }
         self
     }

@@ -364,6 +364,28 @@ macro_rules! field_hook_forwarders {
         #[doc = concat!($ctor, ".on_edit(|s: &mut App| &mut s.edit).on_pill_press(|s: &mut App, id, _, _| { s.picked = Some(id.to_owned()); true }).build(&k)")]
         /// # ;
         /// ```
+        /// Primary press (left-click or touch tap) interceptor on the inner editor
+        /// ([`El::on_input_press`](rune::El::on_input_press)): runs before focus, caret
+        /// placement, or selection drag. Return `true` to claim the press without disturbing
+        /// focus, caret, existing selection, or scroll offset, or `false` to fall through.
+        /// Skipped when disabled.
+        /// ```
+        /// # use rune::TextEdit;
+        /// # use rune_kit::{Kit, TextArea, TextField, TextInput};
+        /// # struct App { edit: TextEdit, hit: Option<usize> }
+        /// # let s = App { edit: TextEdit::default(), hit: None };
+        /// # let k = Kit::neutral(true);
+        /// # let _ =
+        #[doc = concat!($ctor, ".on_edit(|s: &mut App| &mut s.edit).on_input_press(|s: &mut App, p, _| { s.hit = p.glyph_offset(); false }).build(&k)")]
+        /// # ;
+        /// ```
+        pub fn on_input_press<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, &rune::InputPress, &mut Tx) -> bool + 'static,
+        ) -> Self {
+            self.edits.input_press(f);
+            self
+        }
         pub fn on_pill_press<S: 'static>(
             mut self,
             f: impl Fn(&mut S, &str, rune::PointerPress, &mut Tx) -> bool + 'static,

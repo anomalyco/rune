@@ -4,6 +4,7 @@
 use super::*;
 
 mod pills;
+pub use pills::InputPress;
 mod selection;
 mod spans;
 mod wrap;

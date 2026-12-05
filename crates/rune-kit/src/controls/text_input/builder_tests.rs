@@ -555,3 +555,212 @@ fn text_input_and_text_area_forward_line_layouts() {
     let _ti = TextInput::new(&edit).line_layouts(layouts.clone()).build(&k);
     let _ta = TextArea::new(&edit).line_layouts(layouts).build(&k);
 }
+
+#[test]
+fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert() {
+    struct State {
+        ti: TextEdit,
+        ta: TextEdit,
+        tf: TextEdit,
+        ce: TextEdit,
+        dis_ti: TextEdit,
+        dis_ta: TextEdit,
+        dis_tf: TextEdit,
+        dis_ce: TextEdit,
+        inert_ti: TextEdit,
+        claim: bool,
+        hits: Vec<(&'static str, Option<usize>)>,
+    }
+
+    fn seed() -> TextEdit {
+        let mut e = TextEdit::new("hello world");
+        e.set_selection(6, 11); // "world"
+        e
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let claim = s.claim;
+        col()
+            .w_full()
+            .h_full()
+            .padding(8.0)
+            .gap(6.0)
+            .child(
+                TextInput::new(&s.ti)
+                    .width(Some(240.0))
+                    .on_edit(|s: &mut State| &mut s.ti)
+                    .on_input_press(move |s: &mut State, p, _| {
+                        s.hits.push(("ti", p.offset()));
+                        claim
+                    })
+                    .build(&k)
+                    .key("ti"),
+            )
+            .child(
+                TextArea::new(&s.ta)
+                    .width(Some(240.0))
+                    .rows(2)
+                    .on_edit(|s: &mut State| &mut s.ta)
+                    .on_input_press(move |s: &mut State, p, _| {
+                        s.hits.push(("ta", p.offset()));
+                        claim
+                    })
+                    .build(&k)
+                    .key("ta"),
+            )
+            .child(
+                TextField::new("Name", &s.tf)
+                    .hide_label()
+                    .on_edit(|s: &mut State| &mut s.tf)
+                    .on_input_press(move |s: &mut State, p, _| {
+                        s.hits.push(("tf", p.offset()));
+                        claim
+                    })
+                    .build(&k)
+                    .key("tf"),
+            )
+            .child(
+                crate::CodeEditor::new(&s.ce)
+                    .width(Some(240.0))
+                    .rows(2)
+                    .line_numbers(false)
+                    .on_edit(|s: &mut State| &mut s.ce)
+                    .on_input_press(move |s: &mut State, p, _| {
+                        s.hits.push(("ce", p.offset()));
+                        claim
+                    })
+                    .build(&k)
+                    .key("ce"),
+            )
+            .child(
+                TextInput::new(&s.dis_ti)
+                    .width(Some(240.0))
+                    .disabled(true)
+                    .on_edit(|s: &mut State| &mut s.dis_ti)
+                    .on_input_press(|s: &mut State, p, _| { s.hits.push(("dis_ti", p.offset())); true })
+                    .build(&k)
+                    .key("dis_ti"),
+            )
+            .child(
+                TextArea::new(&s.dis_ta)
+                    .width(Some(240.0))
+                    .rows(1)
+                    .disabled(true)
+                    .on_edit(|s: &mut State| &mut s.dis_ta)
+                    .on_input_press(|s: &mut State, p, _| { s.hits.push(("dis_ta", p.offset())); true })
+                    .build(&k)
+                    .key("dis_ta"),
+            )
+            .child(
+                TextField::new("Dis", &s.dis_tf)
+                    .hide_label()
+                    .disabled(true)
+                    .on_edit(|s: &mut State| &mut s.dis_tf)
+                    .on_input_press(|s: &mut State, p, _| { s.hits.push(("dis_tf", p.offset())); true })
+                    .build(&k)
+                    .key("dis_tf"),
+            )
+            .child(
+                crate::CodeEditor::new(&s.dis_ce)
+                    .width(Some(240.0))
+                    .rows(1)
+                    .line_numbers(false)
+                    .disabled(true)
+                    .on_edit(|s: &mut State| &mut s.dis_ce)
+                    .on_input_press(|s: &mut State, p, _| { s.hits.push(("dis_ce", p.offset())); true })
+                    .build(&k)
+                    .key("dis_ce"),
+            )
+            .child(
+                col().inert().child(
+                    TextInput::new(&s.inert_ti)
+                        .width(Some(240.0))
+                        .on_edit(|s: &mut State| &mut s.inert_ti)
+                        .on_input_press(|s: &mut State, p, _| { s.hits.push(("inert_ti", p.offset())); true })
+                        .build(&k)
+                        .key("inert_ti"),
+                ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            ti: seed(),
+            ta: seed(),
+            tf: seed(),
+            ce: seed(),
+            dis_ti: seed(),
+            dis_ta: seed(),
+            dis_tf: seed(),
+            dis_ce: seed(),
+            inert_ti: seed(),
+            claim: true,
+            hits: Vec::new(),
+        },
+        view,
+        (320.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Returning true fires on_input_press with Some(offset) and preserves selection on all 4 controls.
+    for (tag, path) in [
+        ("ti", "ti/value/input"),
+        ("ta", "ta/input"),
+        ("tf", "tf/wrapper/input"),
+        ("ce", "ce/scroll/row/input"),
+    ] {
+        let r = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("input") && e.rect[2] > e.rect[0] && e.path.ends_with(path))
+            .or_else(|| {
+                let outer = find(&rt, tag).rect;
+                rt.elements().into_iter().find(|e| {
+                    e.role == "textbox"
+                        && e.key.as_deref() == Some("input")
+                        && e.rect[0] >= outer[0]
+                        && e.rect[1] >= outer[1]
+                        && e.rect[2] <= outer[2]
+                        && e.rect[3] <= outer[3]
+                })
+            })
+            .unwrap_or_else(|| panic!("missing inner input for {tag}"))
+            .rect;
+        let (x, y) = (r[0] + 10.0, (r[1] + r[3]) * 0.5);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        let last = rt.state.hits.last().copied();
+        assert!(matches!(last, Some((t, Some(_))) if t == tag), "{tag}: unexpected hit {last:?}");
+    }
+    assert_eq!(rt.state.ti.range(), (6, 11));
+    assert_eq!(rt.state.ta.range(), (6, 11));
+    assert_eq!(rt.state.tf.range(), (6, 11));
+    assert_eq!(rt.state.ce.range(), (6, 11));
+
+    // 2. Disabled and inert fields never fire on_input_press.
+    rt.state.hits.clear();
+    for tag in ["dis_ti", "dis_ta", "dis_tf", "dis_ce", "inert_ti"] {
+        let r = find(&rt, tag).rect;
+        let (x, y) = (r[0] + 20.0, (r[1] + r[3]) * 0.5);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.hits.is_empty(), "disabled/inert must not fire: {:?}", rt.state.hits);
+
+    // 3. Returning false falls through to normal caret placement on TextInput.
+    rt.update(|s, _| s.claim = false);
+    rt.frame(1.0 / 60.0);
+    let r = find(&rt, "ti").rect;
+    let (x, y) = (r[0] + 18.0, (r[1] + r[3]) * 0.5);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.ti.focused);
+    assert_eq!(rt.state.ti.anchor, rt.state.ti.focus, "declined press moves caret");
+}
