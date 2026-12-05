@@ -99,7 +99,7 @@ fn local_asset(url: &NSURL) -> Retained<AVURLAsset> {
     unsafe { AVURLAsset::URLAssetWithURL_options(url, Some(&options)) }
 }
 
-fn asset(source: &MediaSource, headers: &[(String, String)]) -> Result<Retained<AVURLAsset>, String> {
+pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Result<Retained<AVURLAsset>, String> {
     let url = url(source)?;
     if matches!(source, MediaSource::File(_)) || url.isFileURL() {
         return Ok(local_asset(&url));
@@ -223,7 +223,7 @@ pub(super) fn same_cm(a: CMTime, b: CMTime) -> bool {
 
 /// Blocks until the asset's tracks load (a network fetch for URLs).
 #[allow(deprecated)] // The synchronous loaders are what a worker or headless run wants.
-fn meta(asset: &AVURLAsset, kind: Kind) -> Result<Meta, String> {
+pub(super) fn meta(asset: &AVURLAsset, kind: Kind) -> Result<Meta, String> {
     let duration = || {
         // SAFETY: `asset` is a live `AVURLAsset` queried synchronously on a worker or headless thread.
         seconds(unsafe { asset.duration() })
