@@ -16,7 +16,7 @@
 mod cull;
 use cull::{Cull, cull_runs, cycle_cull, units};
 #[cfg(not(target_arch = "wasm32"))]
-use cull::{PresentBaseline, Units, backdrop_effects_fit_present, gather};
+use cull::{PresentBaseline, Units, backdrop_effects_fit_present, gather_bounds, patched_bounds};
 
 use super::*;
 
@@ -470,7 +470,11 @@ impl Renderer {
             let patched: Vec<u32> = patched.iter().copied()
                 .filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize]))
                 .collect();
-            let mut rects = gather(patched.iter().flat_map(|&i| [&held[i as usize], &instances[i as usize]]), size);
+            let (w, h) = (size.0 as i32, size.1 as i32);
+            let mut rects = gather_bounds(
+                patched.iter().flat_map(|&i| [patched_bounds(held, i as usize, w, h), patched_bounds(instances, i as usize, w, h)]),
+                size,
+            );
             // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
             if rects.is_empty() { rects.push([0, 0, 1, 1]); }
             let units = this.cached_by_paint((paint, size), |d| &mut d.loop_units, || units(instances, size).map(std::sync::Arc::new))?;

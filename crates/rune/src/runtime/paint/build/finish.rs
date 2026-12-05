@@ -248,6 +248,14 @@ impl RuntimeCore {
             };
             if (eff_brightness - 1.0).abs() > 1e-6 {
                 blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend);
+                self.paint.keep.cycles.drop_slot_for(i);
+            }
+            if self.paint.keep.cycles.open_cycle.is_some() {
+                self.paint.keep.cycles.observe_node(i, self.paint.node_animated_icon);
+            }
+            let final_hit_opacity = hit_opacity * kids_fade;
+            if final_hit_opacity != effective_opacity {
+                self.paint.keep.cycles.sync_leaf_hit_scale(i, effective_opacity, final_hit_opacity);
             }
             let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
             for instance in &mut self.instances[first_instance..] {

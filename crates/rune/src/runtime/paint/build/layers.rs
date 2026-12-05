@@ -50,8 +50,12 @@ pub(super) struct NodeLayers<'a> {
     pub(super) sc: f32,
     pub(super) scale_target: Option<f32>,
     pub(super) m: f32,
+    pub(super) base_own: f32,
+    pub(super) base_opacity: f32,
     pub(super) effective_opacity: f32,
     pub(super) paint_own: f32,
+    pub(super) loop_value: Option<f32>,
+    pub(super) loop_vis: bool,
     pub(super) hairline_alpha: f32,
     pub(super) mark: u32,
     pub(super) visible: bool,
@@ -135,12 +139,7 @@ impl paint_state::PaintState {
                 sink.commit_gen, ac, start, surface_start, sink.glyph_count,
             );
         } else {
-            let before = sink.instances.len();
-            let opacity = sink.instances[start].fill[3];
-            crate::render::end_layer(sink.instances, sink.surfaces, sink.marks, start, surface_start);
-            if sink.instances.len() < before {
-                self.keep.cycles.layer_folded(start, opacity);
-            }
+            self.end_paint_layer(sink.nodes, sink.instances, sink.surfaces, sink.marks, start, surface_start);
         }
     }
 
@@ -301,7 +300,7 @@ impl RuntimeCore {
     pub(super) fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope {
         let NodeLayers {
             i, s, now, p, pinh, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
-            effective_opacity, paint_own, hairline_alpha, mark, visible, dissolve,
+            base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
             additive_parent, is_flight, allow_cache, own_turn, node_turn, next, scale_motion, vp,
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
             layers, active_cache,
@@ -540,7 +539,22 @@ impl RuntimeCore {
                 marker.uv = crate::render::pack_u64_f32(draw.state_hash);
                 self.paint.element_shaders.push(draw);
             }
+            let marker_rect = marker.rect;
             self.instances.push(marker);
+            self.maybe_open_cycle_layer(paint_keep::cycle::CycleLayerOpen {
+                node: i,
+                layer_start: start_idx,
+                rect: marker_rect,
+                base_own,
+                base_opacity,
+                pinh_paint_opacity: pinh.paint_opacity,
+                loop_value,
+                visible,
+                loop_vis,
+                blocked_layer: open_cache || in_cache || pinh.in_cache() || pinh.skip_paint()
+                    || pinh.turn != 0 || own_turn.is_some() || p.blur > 0.0 || dissolve
+                    || additive_parent || shader_isolate || is_flight,
+            });
             // Clip the completed layer, never its inputs (including off-wall blur taps).
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
             if open_cache {
