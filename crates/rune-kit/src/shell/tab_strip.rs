@@ -17,6 +17,8 @@ mod drag_out_scroll_tests;
 mod group;
 #[cfg(test)]
 mod group_tests;
+#[cfg(test)]
+mod help_tests;
 mod layout;
 mod tab;
 #[cfg(test)]
@@ -330,6 +332,10 @@ impl<'a, S: 'static> TabItem<'a, S> {
     /// A second, muted line under the title in a vertical strip (a project's name); the row
     /// grows to 45 points.
     pub fn subtitle(mut self, subtitle: impl Into<Cow<'a, str>>) -> Self { self.core.subtitle = Some(subtitle.into()); self }
+    /// Explicit hover tooltip ([`El::help`]) on the tab slot. When set, skips the strip's
+    /// automatic truncated-title and hidden-title tooltips (including vertical subtitles) so
+    /// inner labels never shadow it. Pass `""` to suppress tooltips on this tab.
+    pub fn help(mut self, text: impl Into<String>) -> Self { self.core.help = Some(text.into()); self }
     /// A 16 point leading element: a project's avatar.
     pub fn avatar(mut self, avatar: El) -> Self { self.core.avatar = Some(avatar); self }
     /// A 16 point leading icon in place of an avatar (a draft's pencil), muted until active.
@@ -704,6 +710,12 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// fades clear of both, as a hover shows them.
     pub fn hover_none(mut self, on: bool) -> Self { self.core.hover_none = on; self }
     pub fn close_tab_stop(mut self, on: bool) -> Self { self.core.close_tab_stop = on; self }
+    /// Whether tabs without an explicit [`TabItem::help`] automatically show hover tooltips when
+    /// their title or vertical subtitle is truncated (`Full` density, via
+    /// [`El::help_when_truncated`]) or hidden/omitted (`Compact`, `IconOnly`, and pinned tabs,
+    /// via [`El::help`]). Suppressed while inline-editing via [`TabItem::editor`]. Default
+    /// `true`; pass `false` for strips using a `HoverCard` or custom [`TabItem::decorate`] tips.
+    pub fn help_when_truncated(mut self, enabled: bool) -> Self { self.core.help_when_truncated = enabled; self }
     /// What a busy tab shows (default the kit's spinner at 14 points).
     pub fn busy_indicator(mut self, f: fn(&Kit) -> El) -> Self { self.core.busy = f; self }
     /// The tab list's accessible name (default "Tabs").
