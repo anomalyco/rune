@@ -61,7 +61,7 @@ pub(crate) use event_loop::{ExitAction, exit_action};
 #[cfg(not(target_arch = "wasm32"))]
 mod file_drop;
 pub(crate) mod geometry;
-mod handle;
+pub(crate) mod handle;
 mod handler;
 mod helpers;
 #[cfg(not(target_arch = "wasm32"))]

@@ -786,6 +786,20 @@ impl ConcealSeam for NativeConcealSeam<'_> {
     }
 }
 
+mod frame;
+#[cfg(any(target_os = "macos", test))]
+pub(in crate::window) use frame::{MacZoomAction, macos_zoom_action};
+#[cfg(any(all(not(target_os = "macos"), not(target_os = "windows"), not(target_arch = "wasm32")), test))]
+pub(in crate::window) use frame::outer_to_inner_logical_size;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(in crate::window) use frame::sanitize_outer_frame;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use frame::physical_outer_size_to_logical;
+#[cfg(target_os = "windows")]
+pub(crate) use frame::sanitize_scale;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use frame::top_down_to_appkit_rect;
+
 #[cfg(test)]
 #[path = "handle_tests.rs"]
 mod tests;

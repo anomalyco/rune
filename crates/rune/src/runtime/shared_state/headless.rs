@@ -400,6 +400,19 @@ impl<S: 'static> Runtime<S> {
                             host.windows[i].core.set_window_pixels(Some(pos));
                         }
                     }
+                    WakeEvent::LogicalPosition(_, (x, y)) => {
+                        if let Some(host) = self.headless_host_mut() {
+                            host.windows[i].core.set_window_origin((x as f32, y as f32));
+                        }
+                    }
+                    WakeEvent::OuterFrame(_, (x, y), size) => {
+                        if let Some(host) = self.headless_host_mut() {
+                            let scale = host.windows[i].core.window_scale();
+                            host.windows[i].core.set_window_origin((x as f32, y as f32));
+                            host.windows[i].core.set_viewport(size, scale);
+                        }
+                    }
+                    WakeEvent::Zoom(_) => {}
                     WakeEvent::Frame(_, req) => {
                         if let Some(size) = req.size
                             && let Some(host) = self.headless_host_mut()

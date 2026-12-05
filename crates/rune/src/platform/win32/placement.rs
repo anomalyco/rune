@@ -153,6 +153,82 @@ pub(crate) fn restore_frame(window: &winit::window::Window) -> Option<((i32, i32
     }
 }
 
+/// The window's current outer frame size in logical points (`GetWindowRect / scale_factor`),
+/// matching the outer-frame coordinate space of `WindowHandle::placement` and `set_outer_frame`.
+pub(crate) fn outer_size(window: &winit::window::Window) -> Option<(f32, f32)> {
+    let hwnd = super::hwnd(window)?;
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: `GetWindowRect` is a read-only Win32 query on a live top-level window.
+    if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+        return None;
+    }
+    let width = (r.right - r.left).max(0) as u32;
+    let height = (r.bottom - r.top).max(0) as u32;
+    Some(crate::window::handle::physical_outer_size_to_logical((width, height), window.scale_factor()))
+}
+
+/// Plans an atomic Win32 `SetWindowPos` for an explicit logical outer-frame `position` and `size`
+/// converted to physical desktop pixels at `scale`.
+pub(crate) fn plan_outer_frame(
+    current: [i32; 4],
+    position: (f64, f64),
+    size: (f32, f32),
+    scale: f64,
+) -> Win32WindowPosPlan {
+    let scale = crate::window::handle::sanitize_scale(scale);
+    let x = (position.0 * scale).round() as i32;
+    let y = (position.1 * scale).round() as i32;
+    let cx = (f64::from(size.0) * scale).round().max(1.0) as i32;
+    let cy = (f64::from(size.1) * scale).round().max(1.0) as i32;
+    let moved = (x, y) != (current[0], current[1]);
+    let resized = (cx, cy) != (current[2], current[3]);
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if !moved {
+        flags |= SWP_NOMOVE;
+    }
+    if !resized {
+        flags |= SWP_NOSIZE;
+    }
+    Win32WindowPosPlan { x, y, cx, cy, flags, moved, resized, content_size: None }
+}
+
+/// Atomically moves and resizes `window`'s outer frame to logical `position` and `size` in a
+/// single `SetWindowPos` call, restoring first if maximized so `WS_MAXIMIZE` clears cleanly.
+pub(crate) fn set_outer_frame(
+    window: &winit::window::Window,
+    position: (f64, f64),
+    size: (f32, f32),
+) -> Option<Win32WindowPosPlan> {
+    let hwnd = super::hwnd(window)?;
+    let scale = crate::window::handle::sanitize_scale(window.scale_factor());
+    // SAFETY: Win32 queries and `SetWindowPos` on a live window owned by this thread.
+    unsafe {
+        let was_zoomed = IsZoomed(hwnd) != 0;
+        if was_zoomed {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return None;
+        }
+        let current = [r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1)];
+        let mut plan = plan_outer_frame(current, position, size, scale);
+        if plan.moved || plan.resized {
+            SetWindowPos(hwnd, std::ptr::null_mut(), plan.x, plan.y, plan.cx, plan.cy, plan.flags);
+        }
+        let new_scale = crate::window::handle::sanitize_scale(window.scale_factor());
+        let inner = window.inner_size();
+        if inner.width > 0 && inner.height > 0 {
+            plan.content_size = Some((
+                (f64::from(inner.width) / new_scale) as f32,
+                (f64::from(inner.height) / new_scale) as f32,
+            ));
+        }
+        plan.resized |= was_zoomed;
+        Some(plan)
+    }
+}
+
 #[cfg(test)]
 #[path = "placement_tests.rs"]
 mod tests;

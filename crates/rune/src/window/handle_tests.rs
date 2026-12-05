@@ -552,3 +552,150 @@ fn set_pointer_position_rejects_non_finite_and_unbound_handles() {
     assert_eq!(handle.set_pointer_position((123.5, 45.25)), Err("window is closed".into()));
     assert!(!handle.headless_pending());
 }
+
+#[test]
+fn outer_size_returns_none_when_unbound_and_scales_physical_sizes_cleanly() {
+    let handle = WindowHandle::new("main");
+    assert_eq!(handle.outer_size(), None);
+    assert!(!handle.headless_pending());
+
+    // 1x, 1.5x, 2x, and invalid scale fallback to 1.0.
+    assert_eq!(physical_outer_size_to_logical((816, 639), 1.0), (816.0, 639.0));
+    assert_eq!(physical_outer_size_to_logical((1200, 900), 1.5), (800.0, 600.0));
+    assert_eq!(physical_outer_size_to_logical((1920, 1080), 2.0), (960.0, 540.0));
+    assert_eq!(physical_outer_size_to_logical((640, 480), 0.0), (640.0, 480.0));
+    assert_eq!(physical_outer_size_to_logical((640, 480), -2.0), (640.0, 480.0));
+    assert_eq!(physical_outer_size_to_logical((640, 480), f64::NAN), (640.0, 480.0));
+    assert_eq!(physical_outer_size_to_logical((640, 480), f64::INFINITY), (640.0, 480.0));
+}
+
+#[test]
+fn set_outer_frame_validates_inputs_and_queues_ordered_wake_events() {
+    let handle = WindowHandle::new("inspector");
+
+    // Non-finite positions and non-finite or non-positive sizes are ignored cleanly.
+    for (pos, size) in [
+        ((f64::NAN, 10.0), (400.0, 300.0)),
+        ((10.0, f64::INFINITY), (400.0, 300.0)),
+        ((10.0, 20.0), (0.0, 300.0)),
+        ((10.0, 20.0), (400.0, -1.0)),
+        ((10.0, 20.0), (f32::NAN, 300.0)),
+        ((10.0, 20.0), (400.0, f32::INFINITY)),
+    ] {
+        assert_eq!(sanitize_outer_frame(pos, size), None);
+        handle.set_outer_frame(pos, size);
+    }
+    assert!(!handle.headless_pending());
+
+    // Negative origins (displays left of or above primary) and fractional points are preserved.
+    handle.set_outer_frame((-500.5, -1300.25), (640.5, 480.25));
+    handle.zoom();
+    let taken = handle.take_headless();
+    assert!(matches!(
+        taken[..],
+        [
+            WakeEvent::OuterFrame(0, (-500.5, -1300.25), (640.5, 480.25)),
+            WakeEvent::Zoom(0),
+        ]
+    ));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn outer_frame_and_zoom_deliver_through_bound_callback_and_latched_gpu_loss() {
+    let handle = WindowHandle::new("secondary");
+    let seen = Arc::new(Mutex::new(Vec::<(usize, &'static str)>::new()));
+    let sink = Arc::clone(&seen);
+    handle.set_outer_frame((120.0, 80.0), (500.0, 400.0));
+    handle.zoom();
+
+    handle.bind_callback(
+        Arc::new(move |ev| {
+            let tag = match ev {
+                WakeEvent::OuterFrame(slot, (120.0, 80.0), (500.0, 400.0)) => (slot, "outer_frame"),
+                WakeEvent::Zoom(slot) => (slot, "zoom"),
+                _ => (usize::MAX, "other"),
+            };
+            sink.lock().unwrap().push(tag);
+        }),
+        4,
+    );
+    // Live sends after bind also deliver directly to slot 4.
+    handle.zoom();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(4, "outer_frame"), (4, "zoom"), (4, "zoom")]
+    );
+
+    // Terminal GPU loss still allows non-GPU shell geometry/zoom events.
+    assert_eq!(
+        crate::window::host::gpu_loss::classify_latched_wake_event(&WakeEvent::OuterFrame(
+            0,
+            (10.0, 20.0),
+            (300.0, 200.0),
+        )),
+        crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell,
+    );
+    assert_eq!(
+        crate::window::host::gpu_loss::classify_latched_wake_event(&WakeEvent::Zoom(0)),
+        crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell,
+    );
+}
+
+#[test]
+fn top_down_to_appkit_rect_flips_across_primary_and_secondary_displays() {
+    // Primary 1920x1080 display: top-left (0, 0), 800x600 -> AppKit bottom at 1080 - 600 = 480.
+    assert_eq!(top_down_to_appkit_rect(1080.0, (0.0, 0.0), (800.0, 600.0)), [0.0, 480.0, 800.0, 600.0]);
+    // Secondary display above primary (origin_y = -1080): top-left (100, -1080), 800x600 -> AppKit y = 1560.
+    assert_eq!(top_down_to_appkit_rect(1080.0, (100.0, -1080.0), (800.0, 600.0)), [100.0, 1560.0, 800.0, 600.0]);
+    // Secondary display below primary (origin_y = 1080): top-left (100, 1080), 800x600 -> AppKit y = -600.
+    assert_eq!(top_down_to_appkit_rect(1080.0, (100.0, 1080.0), (800.0, 600.0)), [100.0, -600.0, 800.0, 600.0]);
+    // Secondary display left of primary (x < 0) with fractional coordinates.
+    assert_eq!(
+        top_down_to_appkit_rect(1117.0, (-1440.5, 44.5), (900.0, 700.5)),
+        [-1440.5, 1117.0 - 44.5 - 700.5, 900.0, 700.5],
+    );
+}
+
+#[test]
+fn outer_to_inner_logical_size_subtracts_frame_borders_and_clamps_limits() {
+    // Borderless window: outer == inner.
+    assert_eq!(
+        outer_to_inner_logical_size((800.0, 600.0), (1600, 1200), (1600, 1200), 2.0, (100.0, 100.0), None),
+        (800.0, 600.0),
+    );
+    // Decorated X11/CSD window at 2x scale: 20 px horizontal, 76 px vertical physical chrome -> (10, 38) pt.
+    assert_eq!(
+        outer_to_inner_logical_size((810.0, 638.0), (1620, 1276), (1600, 1200), 2.0, (100.0, 100.0), None),
+        (800.0, 600.0),
+    );
+    // Clamps to min and max content size limits even if requested outer size is smaller than chrome.
+    assert_eq!(
+        outer_to_inner_logical_size((20.0, 20.0), (1020, 840), (1000, 800), 1.0, (200.0, 150.0), Some((900.0, 700.0))),
+        (200.0, 150.0),
+    );
+    assert_eq!(
+        outer_to_inner_logical_size((1400.0, 1200.0), (1020, 840), (1000, 800), 1.0, (200.0, 150.0), Some((900.0, 700.0))),
+        (900.0, 700.0),
+    );
+    // Without min_size, still floors at 1.0 x 1.0 when borders exceed requested outer size.
+    assert_eq!(
+        outer_to_inner_logical_size((10.0, 10.0), (1020, 840), (1000, 800), 1.0, (0.0, 0.0), None),
+        (1.0, 1.0),
+    );
+}
+
+#[test]
+fn macos_zoom_action_guards_panels_borderless_fullscreen_and_hidden_traffic_lights() {
+    // Ordinary titled, resizable, non-fullscreen window with visible enabled zoom button -> performZoom:.
+    assert_eq!(macos_zoom_action(false, true, true, false, true, true), MacZoomAction::PerformZoom);
+    // Titled, resizable custom chrome with hidden traffic lights -> direct zoom: (avoids NSBeep).
+    assert_eq!(macos_zoom_action(false, true, true, false, false, true), MacZoomAction::Zoom);
+    // Adopted panel, borderless, non-resizable, fullscreen, or disabled zoom button -> Ignore.
+    assert_eq!(macos_zoom_action(true, true, true, false, true, true), MacZoomAction::Ignore);
+    assert_eq!(macos_zoom_action(false, false, true, false, true, true), MacZoomAction::Ignore);
+    assert_eq!(macos_zoom_action(false, true, false, false, true, true), MacZoomAction::Ignore);
+    assert_eq!(macos_zoom_action(false, true, true, true, true, true), MacZoomAction::Ignore);
+    assert_eq!(macos_zoom_action(false, true, true, false, true, false), MacZoomAction::Ignore);
+    assert_eq!(macos_zoom_action(false, true, true, false, false, false), MacZoomAction::Ignore);
+}

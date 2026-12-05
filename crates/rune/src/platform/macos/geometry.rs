@@ -83,6 +83,16 @@ pub(crate) fn outer_size(window: &winit::window::Window, (w, h): (f32, f32)) -> 
     Some((frame.size.width as f32, frame.size.height as f32))
 }
 
+/// The window's current outer frame size in AppKit logical points (`NSWindow.frame.size`),
+/// following any adopting `NSPanel`. Returns `None` off the main thread or when no native
+/// window is attached.
+pub(crate) fn current_outer_size(window: &winit::window::Window) -> Option<(f32, f32)> {
+    let _mtm = MainThreadMarker::new()?;
+    let ns = ns_window(window)?;
+    let size = ns.frame().size;
+    (size.width.is_finite() && size.height.is_finite()).then_some((size.width as f32, size.height as f32))
+}
+
 /// Moves a window's outer frame to `rect` (top-down global points) without drawing: the
 /// caller draws its content at the new size in the same frame.
 pub(crate) fn set_window_frame(window: &winit::window::Window, [x, y, w, h]: [f32; 4]) {
@@ -90,6 +100,26 @@ pub(crate) fn set_window_frame(window: &winit::window::Window, [x, y, w, h]: [f3
     let Some(primary) = NSScreen::screens(mtm).iter().next().map(|s| s.frame().size.height) else { return };
     let rect = NSRect::new(NSPoint::new(f64::from(x), primary - f64::from(y) - f64::from(h)), NSSize::new(f64::from(w), f64::from(h)));
     if ns.frame() != rect { ns.setFrame_display(rect, false); }
+}
+
+/// Moves and resizes `window`'s outer frame (or its adopting `NSPanel`) atomically in top-down
+/// global desktop points via `NSWindow::setFrame:display:`, returning the resulting logical
+/// content size.
+pub(crate) fn set_outer_frame(
+    window: &winit::window::Window,
+    position: (f64, f64),
+    size: (f32, f32),
+) -> Option<(f32, f32)> {
+    let mtm = MainThreadMarker::new()?;
+    let ns = ns_window(window)?;
+    let primary = NSScreen::screens(mtm).iter().next()?.frame().size.height;
+    let [x, y, w, h] = crate::window::handle::top_down_to_appkit_rect(primary, position, size);
+    let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    if ns.frame() != rect {
+        ns.setFrame_display(rect, true);
+    }
+    let content = ns.contentRectForFrameRect(ns.frame()).size;
+    Some((content.width.max(1.0) as f32, content.height.max(1.0) as f32))
 }
 
 #[allow(unsafe_code)]

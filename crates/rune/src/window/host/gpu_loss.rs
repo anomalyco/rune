@@ -495,6 +495,8 @@ pub(in crate::window) fn classify_latched_wake_event(event: &crate::window::Wake
         WakeEvent::Focus(_)
         | WakeEvent::Position(_, _)
         | WakeEvent::LogicalPosition(_, _)
+        | WakeEvent::OuterFrame(_, _, _)
+        | WakeEvent::Zoom(_)
         | WakeEvent::Place(_, _)
         | WakeEvent::Level(_, _)
         | WakeEvent::ExcludeFromCapture(_, _)

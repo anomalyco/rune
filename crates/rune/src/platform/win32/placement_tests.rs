@@ -105,3 +105,36 @@ fn aspect_ratio_preserves_content_ratio_with_win32_non_client_borders() {
     assert_eq!(cw, expected_cw);
     assert!(((cw / ch) - (9.0 / 19.5)).abs() < 2e-3, "content ratio drift: {cw}/{ch}");
 }
+
+#[test]
+fn plan_outer_frame_converts_logical_points_and_sets_swp_flags_atomically() {
+    use super::plan_outer_frame;
+
+    // Atomic move + resize at 150% DPI onto a negative secondary monitor origin.
+    let current = [100, 120, 900, 600];
+    let moved_resized = plan_outer_frame(current, (-400.0, 80.0), (800.0, 600.0), 1.5);
+    assert_eq!((moved_resized.x, moved_resized.y, moved_resized.cx, moved_resized.cy), (-600, 120, 1200, 900));
+    assert!(moved_resized.moved && moved_resized.resized);
+    assert_eq!(moved_resized.flags, BASE_FLAGS);
+
+    // Move only sets SWP_NOSIZE.
+    let move_only = plan_outer_frame([150, 300, 1200, 900], (200.0, 200.0), (800.0, 600.0), 1.5);
+    assert_eq!((move_only.x, move_only.y, move_only.cx, move_only.cy), (300, 300, 1200, 900));
+    assert!(move_only.moved && !move_only.resized);
+    assert_eq!(move_only.flags, BASE_FLAGS | SWP_NOSIZE);
+
+    // Resize only sets SWP_NOMOVE.
+    let resize_only = plan_outer_frame([150, 300, 1200, 900], (100.0, 200.0), (1000.0, 700.0), 1.5);
+    assert_eq!((resize_only.x, resize_only.y, resize_only.cx, resize_only.cy), (150, 300, 1500, 1050));
+    assert!(!resize_only.moved && resize_only.resized);
+    assert_eq!(resize_only.flags, BASE_FLAGS | SWP_NOMOVE);
+
+    // Identical round-trip is a no-op with both SWP_NOMOVE and SWP_NOSIZE.
+    let same = plan_outer_frame([150, 300, 1200, 900], (100.0, 200.0), (800.0, 600.0), 1.5);
+    assert!(!same.moved && !same.resized);
+    assert_eq!(same.flags, BASE_FLAGS | SWP_NOMOVE | SWP_NOSIZE);
+
+    // Tiny fractional size still floors to 1x1 physical pixel; invalid scale falls back to 1.0.
+    let tiny = plan_outer_frame([0, 0, 500, 400], (10.0, 20.0), (0.1, 0.2), 0.0);
+    assert_eq!((tiny.x, tiny.y, tiny.cx, tiny.cy), (10, 20, 1, 1));
+}

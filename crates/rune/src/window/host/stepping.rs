@@ -502,7 +502,7 @@ impl Host {
     /// reconfigures the surface, updates the runtime viewport, and requests a redraw unless this
     /// frame is already about to draw it.
     #[cfg(not(target_os = "macos"))]
-    fn apply_immediate_resize(&mut self, size: PhysicalSize<u32>, redraw: bool) {
+    pub(in crate::window) fn apply_immediate_resize(&mut self, size: PhysicalSize<u32>, redraw: bool) {
         let Some(w) = self.win.as_mut() else { return };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let rt = self.app.rt_mut();
@@ -708,7 +708,7 @@ impl Host {
     /// macOS frame jump (`take_frame_request` with `painting = false`). Returns whether the
     /// surface size changed.
     #[cfg(target_os = "macos")]
-    fn sync_surface_size(&mut self) -> bool {
+    pub(in crate::window) fn sync_surface_size(&mut self) -> bool {
         let Some(w) = self.win.as_mut() else { return false };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let size = w.window.inner_size();
