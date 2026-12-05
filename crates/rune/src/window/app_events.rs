@@ -33,10 +33,209 @@ pub(super) fn focus_requested_host<H: ?Sized>(
     focus_host(host).then_some(slot)
 }
 
-/// Syncs whether any live non-finished host currently has `App::on_quit_request` registered.
+/// Syncs live `App::on_quit_request` / `App::on_quit_cleanup` hook presence and the live
+/// loop-keeping host count into `crate::quit`.
 pub(super) fn sync_quit_request_hooks(hosts: &[Option<Box<dyn AnyHost>>]) {
-    let any = hosts.iter().flatten().any(|h| !h.finished() && h.has_quit_request());
-    crate::quit::set_has_quit_request_hooks(any);
+    let mut has_request = false;
+    let mut has_cleanup = false;
+    let mut live_main_hosts = 0usize;
+    for host in hosts.iter().flatten() {
+        if host.finished() {
+            continue;
+        }
+        has_request |= host.has_quit_request();
+        has_cleanup |= host.quit_cleanup_timeout().is_some();
+        if host.keeps_loop() {
+            live_main_hosts += 1;
+        }
+    }
+    crate::quit::sync_hooks(has_request, has_cleanup, live_main_hosts);
+}
+
+/// Whether `WakeEvent::Reopen` and single-instance activation must be suppressed (during loop
+/// exit or once an app quit / interactive quit cleanup phase has begun).
+pub(super) const fn should_suppress_reopen(
+    quitting: bool,
+    exiting: bool,
+    cleanup_active: bool,
+) -> bool {
+    quitting || exiting || cleanup_active
+}
+
+/// Outcome returned by the host-level quit-cleanup helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CleanupStep {
+    /// Stay in the event loop waiting for outstanding tokens or the shared deadline (or no-op).
+    KeepRunning,
+    /// Cleanup completed, timed out, was skipped, or was cut short by `SessionEnd`: exit now.
+    ExitNow { after: crate::quit::After, terminate_open: bool },
+}
+
+/// Collects `(slot, max_timeout)` for every host still in `hosts` with `App::on_quit_cleanup`
+/// registered (including a last main window that closed this turn).
+pub(super) fn collect_quit_cleanup_hooks(
+    hosts: &[Option<Box<dyn AnyHost>>],
+) -> (Vec<usize>, std::time::Duration) {
+    let mut slots = Vec::new();
+    let mut max_timeout = std::time::Duration::ZERO;
+    for (slot, host) in hosts.iter().enumerate() {
+        if let Some(host) = host.as_deref()
+            && let Some(timeout) = host.quit_cleanup_timeout()
+        {
+            slots.push(slot);
+            max_timeout = max_timeout.max(timeout);
+        }
+    }
+    (slots, max_timeout)
+}
+
+fn finish_cleanup_effects(
+    driver: &mut crate::quit::cleanup::CleanupDriver,
+    effects: crate::machine::Effects<crate::quit::cleanup::CleanupEffect>,
+) -> CleanupStep {
+    use crate::quit::cleanup::{CleanupEffect, CleanupOutcome, CleanupState};
+    let mut step = CleanupStep::KeepRunning;
+    for effect in effects {
+        match effect {
+            CleanupEffect::CloseBarrier => driver.close_barrier(),
+            CleanupEffect::ExitNow { after, terminate_open } => {
+                match driver.state {
+                    CleanupState::Done { outcome: CleanupOutcome::Completed, .. } => {
+                        crate::marks::mark("quit.cleanup.done");
+                    }
+                    CleanupState::Done { outcome: CleanupOutcome::TimedOut, .. } => {
+                        crate::marks::mark("quit.cleanup.timeout");
+                    }
+                    CleanupState::Done { outcome: CleanupOutcome::SessionEnd, .. } => {
+                        crate::marks::mark("quit.cleanup.session_end");
+                    }
+                    _ => {}
+                }
+                step = CleanupStep::ExitNow { after, terminate_open };
+            }
+            CleanupEffect::DispatchHooks { .. } | CleanupEffect::ArmDeadline { .. } => {}
+        }
+    }
+    step
+}
+
+/// Starts or joins an interactive quit cleanup phase across `hosts`.
+///
+/// Guarantees `on_quit` runs once before any `on_quit_cleanup` hook, hides every window unless it
+/// opted into `keep_visible_during_quit_cleanup`, hands each registered hook a `QuitCleanup`
+/// token backed by one shared barrier and one bounded deadline (`max` of registered timeouts),
+/// skips cleanup on `QuitReason::SessionEnd` or when zero hooks exist, and coalesces repeated
+/// quit requests without re-running hooks or extending the deadline.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn begin_quit_cleanup_hosts(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    driver: &mut crate::quit::cleanup::CleanupDriver,
+    after: crate::quit::After,
+    reason: crate::QuitReason,
+    terminate_open: bool,
+    now: crate::time::Instant,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    mut send: impl FnMut(crate::quit::Event) -> Vec<crate::quit::Effect>,
+    mut run_cleanup: impl FnMut(&mut dyn AnyHost, crate::QuitCleanup),
+) -> CleanupStep {
+    use crate::quit::cleanup::{CleanupBarrier, CleanupEffect, CleanupEvent};
+    use crate::quit::{Effect, Event};
+
+    let (slots, max_timeout) = collect_quit_cleanup_hooks(hosts);
+    let effects = driver.send(CleanupEvent::Start {
+        hook_count: slots.len(),
+        timeout: max_timeout,
+        reason,
+        after,
+        terminate_open,
+        now,
+    });
+    let mut dispatch_attempt = None;
+    let mut immediate_exit = None;
+    for effect in effects {
+        match effect {
+            CleanupEffect::DispatchHooks { attempt } => dispatch_attempt = Some(attempt),
+            CleanupEffect::CloseBarrier => driver.close_barrier(),
+            CleanupEffect::ExitNow { after, terminate_open } => {
+                immediate_exit = Some((after, terminate_open));
+            }
+            CleanupEffect::ArmDeadline { .. } => {}
+        }
+    }
+    let Some(attempt) = dispatch_attempt else {
+        // Either skipped (0 hooks / SessionEnd), coalesced into an active quit, or cut short by
+        // a mid-cleanup SessionEnd.
+        if immediate_exit.is_some() {
+            for host in hosts.iter_mut().flatten() {
+                host.vanish();
+            }
+            crate::marks::mark("quit.hidden");
+        }
+        for effect in send(Event::Start { ending: false, after, reason }) {
+            if effect == Effect::RunHooks {
+                for host in hosts.iter_mut().flatten() {
+                    host.quit_hook();
+                }
+                crate::marks::mark("quit.hooks");
+                send(Event::HooksRan);
+            }
+        }
+        return match immediate_exit {
+            Some((after, terminate_open)) => CleanupStep::ExitNow { after, terminate_open },
+            None => CleanupStep::KeepRunning,
+        };
+    };
+
+    for host in hosts.iter_mut().flatten() {
+        host.cancel_menus();
+        if !host.keep_visible_during_quit_cleanup() {
+            host.vanish();
+        }
+    }
+    crate::marks::mark("quit.hidden");
+    for effect in send(Event::Start { ending: false, after, reason }) {
+        if effect == Effect::RunHooks {
+            for host in hosts.iter_mut().flatten() {
+                host.quit_hook();
+            }
+            crate::marks::mark("quit.hooks");
+            send(Event::HooksRan);
+        }
+    }
+
+    let barrier = CleanupBarrier::new(slots.len(), wake);
+    let tokens = barrier.tokens(slots.len());
+    driver.set_barrier(Arc::clone(&barrier));
+    crate::marks::mark("quit.cleanup.start");
+    for (slot, token) in slots.into_iter().zip(tokens) {
+        if let Some(Some(host)) = hosts.get_mut(slot) {
+            run_cleanup(&mut **host, token);
+        }
+    }
+    let remaining = barrier.remaining();
+    let post = driver.send(CleanupEvent::HooksDispatched {
+        attempt,
+        remaining,
+        now,
+    });
+    finish_cleanup_effects(driver, post)
+}
+
+/// Polls an active quit cleanup phase against remaining tokens and `now`.
+pub(super) fn poll_quit_cleanup_hosts(
+    driver: &mut crate::quit::cleanup::CleanupDriver,
+    now: crate::time::Instant,
+) -> CleanupStep {
+    let effects = driver.poll(now);
+    finish_cleanup_effects(driver, effects)
+}
+
+/// Cuts an active interactive quit cleanup phase short for an OS `QuitReason::SessionEnd`.
+pub(super) fn abort_quit_cleanup_hosts(
+    driver: &mut crate::quit::cleanup::CleanupDriver,
+) -> CleanupStep {
+    let effects = driver.send(crate::quit::cleanup::CleanupEvent::SessionEnd);
+    finish_cleanup_effects(driver, effects)
 }
 
 /// Syncs quit-request hooks and installs the platform quit listeners into the event loop proxy.
@@ -213,6 +412,7 @@ pub(super) fn exiting_hosts(
     mut send: impl FnMut(crate::quit::Event) -> Vec<crate::quit::Effect>,
 ) -> ExitStep {
     crate::quit::set_has_quit_request_hooks(false);
+    crate::quit::cleanup::reset_globals();
     let error_exit = is_error_exit(flags.has_startup_error, flags.has_display_error, flags.loop_exiting, flags.quitting);
     if !error_exit {
         // Every quit ends here, so the windows still open run `App::on_quit` first, unless the
@@ -341,23 +541,135 @@ impl Windows {
     /// logout does: the OS may end the process next. With `hide`, every window leaves the screen
     /// first, so the quit looks done the moment it starts and the hooks run unseen.
     pub(super) fn quit(&mut self, event_loop: &ActiveEventLoop, ending: bool, hide: bool) {
-        if quit_hosts(&mut self.hosts, ending, hide, event_loop.exiting(), crate::QuitReason::SessionEnd, crate::quit::send) {
+        let was_cleanup_active = self.quit_cleanup.is_active();
+        let cleanup_step = abort_quit_cleanup_hosts(&mut self.quit_cleanup);
+        if quit_hosts(
+            &mut self.hosts,
+            ending,
+            hide || was_cleanup_active,
+            event_loop.exiting(),
+            crate::QuitReason::SessionEnd,
+            crate::quit::send,
+        ) {
+            event_loop.exit();
+        } else if let CleanupStep::ExitNow { terminate_open, .. } = cleanup_step {
+            self.finish_quit_cleanup_exit(event_loop, terminate_open);
+        }
+    }
+
+    /// Starts or joins an interactive quit cleanup phase across all hosts.
+    pub(super) fn begin_quit_cleanup(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        after: crate::quit::After,
+        reason: crate::QuitReason,
+        terminate_open: bool,
+    ) {
+        let wake_proxy = self.proxy.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wake_proxy.send_event(WakeEvent::QuitCleanup).ok();
+        });
+        let step = begin_quit_cleanup_hosts(
+            &mut self.hosts,
+            &mut self.quit_cleanup,
+            after,
+            reason,
+            terminate_open,
+            crate::time::now(),
+            Some(wake),
+            crate::quit::send,
+            |host, token| host.quit_cleanup_hook(event_loop, token),
+        );
+        if let CleanupStep::ExitNow { terminate_open, .. } = step {
+            self.finish_quit_cleanup_exit(event_loop, terminate_open);
+        }
+    }
+
+    /// Checks whether all outstanding `QuitCleanup` tokens finished or the shared deadline expired.
+    pub(super) fn poll_quit_cleanup(&mut self, event_loop: &ActiveEventLoop) {
+        if event_loop.exiting() || !self.quit_cleanup.is_active() {
+            return;
+        }
+        if let CleanupStep::ExitNow { terminate_open, .. } =
+            poll_quit_cleanup_hosts(&mut self.quit_cleanup, crate::time::now())
+        {
+            self.finish_quit_cleanup_exit(event_loop, terminate_open);
+        }
+    }
+
+    pub(super) fn finish_quit_cleanup_exit(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        terminate_open: bool,
+    ) {
+        for host in self.hosts.iter_mut().flatten() {
+            host.vanish();
+        }
+        if terminate_open {
+            for host in self.hosts.iter_mut().flatten() {
+                host.terminate();
+            }
+        }
+        for host in self.hosts.iter_mut().flatten() {
+            host.cancel_menus();
+        }
+        if !crate::quit::programmatic_quit() {
             event_loop.exit();
         }
     }
 
     /// Handles a pending macOS `NSTerminateLater` quit request: asks live non-finished hosts in
-    /// registration order until one defers or all allow, then schedules the single native reply.
+    /// registration order until one defers or all allow, enters the interactive quit cleanup phase
+    /// when applicable (replying `NO` so AppKit returns to `kCFRunLoopDefaultMode` while Rune holds
+    /// the event loop open), and schedules the single native reply.
     pub(super) fn quit_request(&mut self, event_loop: &ActiveEventLoop) {
         let Some(reason) = crate::quit::quit_request_asking_reason() else {
             return;
         };
+        if self.quit_cleanup.is_active() {
+            if reason.is_session_end() {
+                let _ = abort_quit_cleanup_hosts(&mut self.quit_cleanup);
+                for host in self.hosts.iter_mut().flatten() {
+                    host.vanish();
+                }
+                crate::quit::finish_quit_request(true);
+            } else {
+                crate::quit::finish_quit_request(false);
+            }
+            return;
+        }
         let allow = quit_request_hosts(
             &mut self.hosts,
-            |h| h.quit_request_hook(event_loop, reason),
+            |h| {
+                if crate::quit::cleanup::has_pending_quit() {
+                    return Some(crate::QuitResponse::Quit);
+                }
+                h.quit_request_hook(event_loop, reason)
+            },
             |h| h.finished(),
         );
-        crate::quit::finish_quit_request(allow);
+        let pending = crate::quit::cleanup::take_pending_quit();
+        if pending.is_none() && !allow {
+            crate::quit::finish_quit_request(false);
+            return;
+        }
+        let after = pending.map_or(crate::quit::After::Exit, |p| p.after);
+        let merged_reason = pending.map_or(reason, |p| reason.merge(p.reason));
+        let terminate_open = pending.is_none();
+        let has_cleanup = !collect_quit_cleanup_hooks(&self.hosts).0.is_empty();
+        if !merged_reason.is_session_end() && has_cleanup {
+            self.begin_quit_cleanup(event_loop, after, merged_reason, terminate_open);
+            crate::quit::finish_quit_request(!self.quit_cleanup.is_active());
+            return;
+        }
+        if after == crate::quit::After::Relaunch {
+            let _ = crate::quit::send(crate::quit::Event::Start {
+                ending: false,
+                after,
+                reason: merged_reason,
+            });
+        }
+        crate::quit::finish_quit_request(true);
     }
 
     /// Delivers a system sleep, wake, or screen-lock transition to every live host's
@@ -374,6 +686,15 @@ impl Windows {
     /// The app was reopened: every `on_reopen` hook runs, then, unless one handled it or the
     /// app is an accessory, the default brings back a window when none shows (`reopen::target`).
     pub(super) fn reopen(&mut self, event_loop: &ActiveEventLoop) {
+        if should_suppress_reopen(
+            crate::quit::quitting(),
+            event_loop.exiting(),
+            self.quit_cleanup.is_active(),
+        ) {
+            #[cfg(target_os = "linux")]
+            crate::open_url::instance::reopen_done();
+            return;
+        }
         let candidates = |hosts: &[Option<Box<dyn AnyHost>>]| -> Vec<_> {
             hosts.iter().map(|h| h.as_ref().map(|h| h.reopen_candidate()).unwrap_or_default()).collect()
         };
@@ -429,6 +750,10 @@ mod tests;
 #[cfg(test)]
 #[path = "quit_request_tests.rs"]
 mod quit_request_tests;
+
+#[cfg(test)]
+#[path = "quit_cleanup_tests.rs"]
+mod quit_cleanup_tests;
 
 #[cfg(test)]
 #[path = "wayland_teardown_tests.rs"]

@@ -175,9 +175,66 @@ pub(crate) fn set_has_hooks(any: bool) {
     HAS_HOOKS.store(any, Ordering::Release);
 }
 
+/// Like [`step`], additionally accounting for registered `App::on_quit_cleanup` hooks and an
+/// already-active interactive cleanup phase so macOS `applicationShouldTerminate:` can:
+/// - enter `Asking` on interactive quits when only `on_quit_cleanup` hooks are registered (while
+///   returning `NSTerminateNow` immediately on `QuitReason::SessionEnd`),
+/// - coalesce repeated interactive quits during active cleanup via `Asking` -> reply `NO` instead
+///   of synchronously terminating the app, and
+/// - interrupt active cleanup immediately when `QuitReason::SessionEnd` arrives (including
+///   upgrading an un-flushed `Defer` reply to `Allow(SessionEnd)`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn step_with_cleanup(
+    state: &mut RequestState,
+    event: RequestEvent,
+    has_request_hooks: bool,
+    has_cleanup_hooks: bool,
+    cleanup_active: bool,
+) -> Effects<RequestEffect> {
+    use ReplyDecision::{Allow, Defer};
+    use RequestEffect::*;
+    use RequestEvent::OsQuitRequested;
+    use RequestState::*;
+
+    match event {
+        OsQuitRequested { quitting, reason, .. } if cleanup_active => {
+            if reason.is_session_end() {
+                match *state {
+                    Idle => Effects::one(ReturnNow),
+                    Asking { reason: prev } => {
+                        *state = Asking { reason: prev.merge(reason) };
+                        Effects::one(ReturnLater)
+                    }
+                    ReplyQueued { decision: Defer | Allow(_) } => {
+                        *state = ReplyQueued { decision: Allow(QuitReason::SessionEnd) };
+                        Effects::one(ReturnLater)
+                    }
+                    WaitingForIdle { decision: Defer | Allow(_) } => {
+                        *state = WaitingForIdle { decision: Allow(QuitReason::SessionEnd) };
+                        Effects::one(ReturnLater)
+                    }
+                }
+            } else {
+                match *state {
+                    Idle => {
+                        *state = Asking { reason };
+                        Effects::one(WakeAndReturnLater)
+                    }
+                    _ => step(state, OsQuitRequested { has_hooks: true, quitting, reason }),
+                }
+            }
+        }
+        OsQuitRequested { quitting, reason, .. } => {
+            let effective = has_request_hooks || (has_cleanup_hooks && !reason.is_session_end());
+            step(state, OsQuitRequested { has_hooks: effective, quitting, reason })
+        }
+        other => step(state, other),
+    }
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn has_hooks() -> bool {
-    HAS_HOOKS.load(Ordering::Acquire)
+    HAS_HOOKS.load(Ordering::Acquire) || super::cleanup::has_hooks()
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -195,7 +252,13 @@ pub(crate) fn pending_reason() -> Option<QuitReason> {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn send(event: RequestEvent) -> Effects<RequestEffect> {
     let mut state = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
-    step(&mut state, event)
+    step_with_cleanup(
+        &mut state,
+        event,
+        HAS_HOOKS.load(Ordering::Acquire),
+        super::cleanup::has_hooks(),
+        super::cleanup::is_active(),
+    )
 }
 
 #[cfg(test)]

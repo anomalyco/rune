@@ -405,6 +405,16 @@ impl<S: 'static> WindowSpec<S> {
         on_close(f: fn(&mut S, &mut crate::Tx));
         /// Runs in this window when the app starts to quit, like `App::on_quit`.
         on_quit(f: fn(&mut S, &mut crate::Tx));
+        /// Registers a bounded background cleanup hook for accepted interactive quits, like
+        /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup).
+        ///
+        /// Multiple windows registering `on_quit_cleanup` share one barrier and one deadline
+        /// (the maximum registered `timeout`).
+        on_quit_cleanup(timeout: std::time::Duration, f: fn(&mut S, crate::QuitCleanup, &mut crate::Tx));
+        /// Controls whether this window stays visible during an active `on_quit_cleanup` phase
+        /// so it can show cleanup progress, like
+        /// [`App::keep_visible_during_quit_cleanup`](crate::App::keep_visible_during_quit_cleanup).
+        keep_visible_during_quit_cleanup(keep: bool);
         /// Runs `enter` before and `leave` after each event-handling turn of this window, like `App::turn_scope`.
         turn_scope(enter: fn(&mut S), leave: fn(&mut S));
         /// Like [`App::turn_scope_with_key`](crate::App::turn_scope_with_key).

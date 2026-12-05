@@ -18,6 +18,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
 
+pub(crate) mod cleanup;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,6 +27,8 @@ pub(crate) mod relaunch;
 pub(crate) mod request;
 #[cfg(target_os = "windows")]
 mod win32;
+
+pub use cleanup::QuitCleanup;
 
 /// Why the application was asked to quit or is quitting.
 ///
@@ -415,6 +418,9 @@ fn watch_quit() {
     let started = crate::time::now();
     std::thread::Builder::new().name("rune-quit-watch".into()).spawn(move || loop {
         std::thread::sleep(QUIT_REPORT_EVERY);
+        if cleanup::is_active() {
+            continue;
+        }
         eprintln!("rune: still quitting {} ms after the quit started: {}", started.elapsed().as_millis(), where_the_quit_is());
     }).ok();
 }
@@ -521,6 +527,18 @@ pub(crate) fn set_has_quit_request_hooks(any: bool) {
     }
 }
 
+/// Syncs live `App::on_quit_request` / `App::on_quit_cleanup` hook presence and live main-host
+/// count into the quit subsystem.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sync_hooks(has_request: bool, has_cleanup: bool, live_main_hosts: usize) {
+    request::set_has_hooks(has_request);
+    cleanup::set_hook_state(has_cleanup, live_main_hosts);
+    #[cfg(target_os = "macos")]
+    if has_request || has_cleanup {
+        mac::warn_if_foreign_delegate();
+    }
+}
+
 /// Returns the captured [`QuitReason`] when an OS quit request is currently waiting for hosts'
 /// `on_quit_request` hooks to decide, or `None` otherwise.
 #[cfg(not(target_arch = "wasm32"))]
@@ -550,6 +568,31 @@ pub(crate) fn start_programmatic_quit(after: After) -> bool {
     let reason = request::pending_reason().unwrap_or(QuitReason::User);
     let _ = send(Event::Start { ending: false, after, reason });
     programmatic_quit()
+}
+
+/// Requests a programmatic quit or relaunch from a single host or overlay.
+///
+/// Returns `true` when the caller should exit the event loop synchronously right now (zero
+/// cleanup hooks or `QuitReason::SessionEnd`, and no pending macOS `NSTerminateLater` reply
+/// suppressing exit). Returns `false` when the quit either was deferred to `Windows` for an
+/// active/pending interactive cleanup phase or upgraded a pending macOS terminate reply.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn request_programmatic_quit(after: After) -> bool {
+    let reason = request::pending_reason()
+        .or_else(|| state().reason())
+        .unwrap_or(QuitReason::User);
+    if cleanup::is_active() {
+        let _ = send(Event::Start { ending: false, after, reason });
+        if after == After::Relaunch {
+            cleanup::queue_pending_quit(after, reason, false);
+        }
+        return false;
+    }
+    if cleanup::has_hooks() && !reason.is_session_end() {
+        cleanup::queue_pending_quit(after, reason, false);
+        return false;
+    }
+    !start_programmatic_quit(after)
 }
 
 /// Notifies the quit-request machine that a programmatic quit/relaunch or last-window exit is
