@@ -3,7 +3,6 @@
 //! subtree scoping (including `memo`, `dir_by_paragraph`, and mounted `virtual_rows`), descendant
 //! opt-back-in, and backward word-drag anchors.
 
-use super::*;
 use crate::{
     Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, ScrollSpec, TextEdit, TextStyle, col,
     el, memo, row, text, text_input,
@@ -101,8 +100,8 @@ fn unset_element_allocates_no_cold_block_and_preserves_el_and_text_spec_sizes() 
     assert!(rt.tree.nodes[b].cold.is_empty());
     assert!(rt.tree.nodes[t].cold.is_empty());
     assert!(!rt.tree.nodes[c].cold.is_empty());
-    assert!(rt.trailing_space_on_double_click_for(t));
-    assert!(!rt.trailing_space_on_double_click_for(c));
+    assert!(rt.core().trailing_space_on_double_click_for(t));
+    assert!(!rt.core().trailing_space_on_double_click_for(c));
 }
 
 #[test]
@@ -195,12 +194,12 @@ fn selectable_text_respects_per_element_subtree_override_memo_and_virtual_rows()
     rt.frame(0.0);
 
     // Effective policy queries work identically on every OS.
-    assert!(rt.trailing_space_on_double_click_for(node_index(&rt, "default-line")));
-    assert!(!rt.trailing_space_on_double_click_for(node_index(&rt, "code-line")));
-    assert!(rt.trailing_space_on_double_click_for(node_index(&rt, "prose")));
-    assert!(!rt.trailing_space_on_double_click_for(node_index(&rt, "nested-off")));
-    assert!(rt.trailing_space_on_double_click_for(node_index(&rt, "memo-text")));
-    assert!(rt.trailing_space_on_double_click_for(node_index(&rt, "vr-0")));
+    assert!(rt.core().trailing_space_on_double_click_for(node_index(&rt, "default-line")));
+    assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "code-line")));
+    assert!(rt.core().trailing_space_on_double_click_for(node_index(&rt, "prose")));
+    assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "nested-off")));
+    assert!(rt.core().trailing_space_on_double_click_for(node_index(&rt, "memo-text")));
+    assert!(rt.core().trailing_space_on_double_click_for(node_index(&rt, "vr-0")));
 
     // Default line keeps Windows trailing space; code line selects only the word.
     let cfg_off = LINE.find("config").unwrap() + 2;
@@ -233,10 +232,10 @@ fn selectable_text_respects_per_element_subtree_override_memo_and_virtual_rows()
         s.child_opt_in = true;
     });
     rt.frame(0.0);
-    assert!(!rt.trailing_space_on_double_click_for(node_index(&rt, "default-line")));
-    assert!(rt.trailing_space_on_double_click_for(node_index(&rt, "prose")));
-    assert!(!rt.trailing_space_on_double_click_for(node_index(&rt, "memo-text")));
-    assert!(!rt.trailing_space_on_double_click_for(node_index(&rt, "vr-0")));
+    assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "default-line")));
+    assert!(rt.core().trailing_space_on_double_click_for(node_index(&rt, "prose")));
+    assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "memo-text")));
+    assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "vr-0")));
 
     double_click(&mut rt, point_at_byte(&rt, "default-line", cfg_off));
     assert_eq!(rt.selected_text().as_deref(), Some("config"));
@@ -250,7 +249,7 @@ fn selectable_text_respects_per_element_subtree_override_memo_and_virtual_rows()
     // Turning root back on propagates back into the reused memo without rebuilding it.
     rt.update(|s, _| s.root_opt = Some(true));
     rt.frame(0.0);
-    assert!(rt.trailing_space_on_double_click_for(node_index(&rt, "memo-text")));
+    assert!(rt.core().trailing_space_on_double_click_for(node_index(&rt, "memo-text")));
     double_click(&mut rt, point_at_byte(&rt, "memo-text", 1));
     assert_eq!(rt.selected_text(), Some(expected_default("memo", " ")));
 }
@@ -275,7 +274,7 @@ fn dir_by_paragraph_split_pieces_inherit_trailing_space_setting() {
     );
     rt.frame(0.0);
     let p0 = node_index(&rt, "p0");
-    assert!(!rt.trailing_space_on_double_click_for(p0));
+    assert!(!rt.core().trailing_space_on_double_click_for(p0));
     double_click(&mut rt, point_at_byte(&rt, "p0", 2));
     assert_eq!(rt.selected_text().as_deref(), Some("first"));
 }
@@ -375,10 +374,10 @@ fn text_fields_and_backward_word_drag_respect_trailing_space_setting() {
     rt.frame(0.0);
 
     let cfg_off = LINE.find("config").unwrap() + 2;
-    assert!(rt.trailing_space_on_double_click_for(node_index(&rt, "single-default")));
-    assert!(!rt.trailing_space_on_double_click_for(node_index(&rt, "single-code")));
-    assert!(!rt.trailing_space_on_double_click_for(node_index(&rt, "multi-code")));
-    assert!(!rt.trailing_space_on_double_click_for(node_index(&rt, "multi-inherited")));
+    assert!(rt.core().trailing_space_on_double_click_for(node_index(&rt, "single-default")));
+    assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "single-code")));
+    assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "multi-code")));
+    assert!(!rt.core().trailing_space_on_double_click_for(node_index(&rt, "multi-inherited")));
 
     double_click(&mut rt, point_at_byte(&rt, "single-default", cfg_off));
     assert_eq!(rt.state.single_default.selected(), expected_default("config", " "));
@@ -413,7 +412,7 @@ fn text_fields_and_backward_word_drag_respect_trailing_space_setting() {
     // Toggling the field back to `true` restores Windows' trailing-space rule.
     rt.update(|s, _| s.field_opt_in = true);
     rt.frame(0.0);
-    assert!(rt.trailing_space_on_double_click_for(node_index(&rt, "single-code")));
+    assert!(rt.core().trailing_space_on_double_click_for(node_index(&rt, "single-code")));
     double_click(&mut rt, point_at_byte(&rt, "single-code", cfg_off));
     assert_eq!(rt.state.single_code.selected(), expected_default("config", " "));
 }

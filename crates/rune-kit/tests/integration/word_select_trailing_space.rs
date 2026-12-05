@@ -74,12 +74,13 @@ fn diff_view_double_click_excludes_trailing_space_by_default_and_allows_opt_in()
         let diff = DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
             .trailing_space_on_double_click(s.trailing)
             .annotation(|s: &App, _: &Annotation| {
+                let k_note = Kit::neutral(true);
                 TextArea::new(&s.note)
                     .label("Comment")
                     .rows(2)
                     .width(Some(360.0))
                     .on_edit(|s: &mut App| &mut s.note)
-                    .build(&k)
+                    .build(&k_note)
                     .key("comment")
             })
             .build(s, &k);
