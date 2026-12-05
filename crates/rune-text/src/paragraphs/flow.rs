@@ -371,18 +371,30 @@ impl<'a> TextFlow<'a> {
             for (bb, line_idx) in range_boxes(l, sa, sb, false) {
                 let (mut y0, mut y1) = (bb.y0, bb.y1);
                 if let Some(line) = l.get(line_idx) {
-                    let base = line.metrics().baseline;
+                    let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
                     let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-                    for run in line.runs() {
+                    let (mut any_min_y, mut any_max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for item in line.items() {
+                        let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                        let run = gr.run();
                         if is_hidden_size(run.font_size()) {
                             continue;
                         }
                         let r = run.text_range();
                         if r.start < sb && sa < r.end {
                             let fm = run.font_metrics();
-                            min_y = min_y.min(base - fm.ascent);
-                            max_y = max_y.max(base + fm.descent.abs());
+                            let base = gr.baseline();
+                            let (ry0, ry1) = (base - fm.ascent, base + fm.descent.abs());
+                            any_min_y = any_min_y.min(ry0);
+                            any_max_y = any_max_y.max(ry1);
+                            if bx1 <= bx0 || gr.advance() <= 0.0 || (gr.offset() + gr.advance() > bx0 + 1e-3 && gr.offset() < bx1 - 1e-3) {
+                                min_y = min_y.min(ry0);
+                                max_y = max_y.max(ry1);
+                            }
                         }
+                    }
+                    if min_y > max_y && any_min_y <= any_max_y {
+                        (min_y, max_y) = (any_min_y, any_max_y);
                     }
                     cursor::for_each_pill_box_with_lookup(l, &line, true, &mut pill_lookup, |ib, start, end| {
                         if let Some(end) = end && start < sb && sa < end {

@@ -1,11 +1,38 @@
-//! Per-range font family and OpenType feature overrides ([`SpanFamily`], [`SpanStyle`]).
+//! Per-range font family, OpenType feature, and baseline offset overrides ([`SpanFamily`],
+//! [`SpanStyle`]).
 //!
 //! Kept separate from literal-constructible [`Span`](super::Span) so apps that construct
 //! `Span { ... }` directly keep compiling unchanged.
 
+use std::fmt;
 use std::ops::Range;
 
 use rune_core::tok::Family;
+
+/// Finite logical-point value stored as canonical IEEE-754 bits (`-0.0` normalized to `0.0`) so
+/// [`SpanStyle`] remains `Eq + Hash` while formatting as a readable `f32`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FinitePt(u32);
+
+impl FinitePt {
+    fn new(v: f32) -> Option<Self> {
+        if !v.is_finite() {
+            return None;
+        }
+        let canonical = if v == 0.0 { 0.0 } else { v };
+        Some(Self(canonical.to_bits()))
+    }
+
+    fn get(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+}
+
+impl fmt::Debug for FinitePt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
 
 /// Font family override for a UTF-8 byte range of a text element (see [`SpanStyle`] and
 /// `El::span_family`).
@@ -65,11 +92,15 @@ impl From<&String> for SpanFamily {
     }
 }
 
-/// Per-range font family and OpenType feature overrides over UTF-8 byte range `start..end`.
+/// Per-range font family, OpenType feature, and inline baseline offset overrides over UTF-8 byte
+/// range `start..end`.
 ///
 /// Features layer on top of the element's `TextStyle::features` (and `El::font_features`); later
-/// settings for the same 4-byte OpenType tag win. Kept separate from literal-constructible
-/// [`Span`](super::Span) so existing `Span { ... }` literals stay source-compatible.
+/// settings for the same 4-byte OpenType tag win. Baseline offsets shift glyphs vertically within
+/// the same shaped paragraph run (positive = raised superscript, negative = lowered subscript)
+/// without inflating surrounding line spacing unless [`Self::expand_line_height`] is enabled. Kept
+/// separate from literal-constructible [`Span`](super::Span) so existing `Span { ... }` literals
+/// stay source-compatible.
 ///
 /// ```
 /// use rune_text::{SpanFamily, SpanStyle};
@@ -77,9 +108,11 @@ impl From<&String> for SpanFamily {
 /// let style = SpanStyle::new(0, 8)
 ///     .family("IBM Plex Mono")
 ///     .feature(*b"tnum", 1)
-///     .feature(*b"zero", 1);
+///     .feature(*b"zero", 1)
+///     .baseline_offset(4.0);
 /// assert_eq!(style.span_family(), Some(&SpanFamily::Named("IBM Plex Mono".into())));
 /// assert_eq!(style.span_features(), &[(*b"tnum", 1), (*b"zero", 1)]);
+/// assert_eq!(style.span_baseline_offset(), Some(4.0));
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SpanStyle {
@@ -87,6 +120,8 @@ pub struct SpanStyle {
     end: u32,
     family: Option<SpanFamily>,
     features: Vec<([u8; 4], u16)>,
+    baseline_offset: Option<FinitePt>,
+    expand_line_height: Option<bool>,
 }
 
 impl SpanStyle {
@@ -97,6 +132,8 @@ impl SpanStyle {
             end: end.min(u32::MAX as usize) as u32,
             family: None,
             features: Vec::new(),
+            baseline_offset: None,
+            expand_line_height: None,
         }
     }
 
@@ -146,6 +183,31 @@ impl SpanStyle {
         self
     }
 
+    /// Shifts this range's baseline by `points` logical points relative to the paragraph baseline
+    /// (positive raises glyphs for superscripts; negative lowers glyphs for subscripts).
+    ///
+    /// Non-finite values (`NaN`, `±inf`) are ignored, and `-0.0` is normalized to `0.0`. Passing
+    /// `0.0` explicitly resets an earlier overlapping baseline offset back to the line baseline.
+    ///
+    /// By default a non-zero shift applies CSS `line-height: 0` (`LineHeight::Absolute(0.0)`) so
+    /// typical superscripts and subscripts do not inflate surrounding paragraph line spacing. Call
+    /// [`Self::expand_line_height`] with `true` to let the shifted span keep its own line height
+    /// and expand the line box.
+    pub fn baseline_offset(mut self, points: f32) -> Self {
+        if let Some(pt) = FinitePt::new(points) {
+            self.baseline_offset = Some(pt);
+        }
+        self
+    }
+
+    /// Controls whether a baseline-shifted range keeps its normal line height (potentially
+    /// expanding the enclosing line box) instead of clamping its line-height contribution to `0`.
+    /// Defaults to `false`.
+    pub fn expand_line_height(mut self, expand: bool) -> Self {
+        self.expand_line_height = Some(expand);
+        self
+    }
+
     /// Start UTF-8 byte offset of this range.
     pub const fn start(&self) -> u32 {
         self.start
@@ -171,9 +233,31 @@ impl SpanStyle {
         &self.features
     }
 
-    /// Whether this range sets either a font family or at least one OpenType feature.
+    /// The inline baseline offset override in logical points (positive = raised, negative =
+    /// lowered), if any.
+    pub fn span_baseline_offset(&self) -> Option<f32> {
+        self.baseline_offset.map(FinitePt::get)
+    }
+
+    /// Whether a baseline-shifted range keeps its normal line height to expand the line box.
+    pub fn expands_line_height(&self) -> bool {
+        self.expand_line_height.unwrap_or(false)
+    }
+
+    /// Explicit `expand_line_height` setting on this range, if set.
+    #[doc(hidden)]
+    pub const fn span_expand_line_height(&self) -> Option<bool> {
+        self.expand_line_height
+    }
+
+    /// Whether this range sets a font family, at least one OpenType feature, or a baseline offset
+    /// override.
     pub fn has_effect(&self) -> bool {
-        self.start < self.end && (self.family.is_some() || !self.features.is_empty())
+        self.start < self.end
+            && (self.family.is_some()
+                || !self.features.is_empty()
+                || self.baseline_offset.is_some()
+                || self.expand_line_height.is_some())
     }
 
     /// Returns a clone of this override with its byte range replaced by `start..end`.
@@ -184,6 +268,8 @@ impl SpanStyle {
             end,
             family: self.family.clone(),
             features: self.features.clone(),
+            baseline_offset: self.baseline_offset,
+            expand_line_height: self.expand_line_height,
         }
     }
 }
@@ -290,11 +376,19 @@ pub(crate) fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
             for &(tag, value) in &s.features {
                 push_feature(&mut merged.features, tag, value);
             }
+            if s.baseline_offset.is_some() {
+                merged.baseline_offset = s.baseline_offset;
+            }
+            if s.expand_line_height.is_some() {
+                merged.expand_line_height = s.expand_line_height;
+            }
         }
         if let Some(last) = out.last_mut()
             && last.end == merged.start
             && last.family == merged.family
             && last.features == merged.features
+            && last.baseline_offset == merged.baseline_offset
+            && last.expand_line_height == merged.expand_line_height
         {
             last.end = merged.end;
         } else {

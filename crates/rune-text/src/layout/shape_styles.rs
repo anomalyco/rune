@@ -32,6 +32,8 @@ pub(crate) struct ResolvedSpanStyles {
     pub(crate) families: Vec<(Range<usize>, Vec<FontFamilyName<'static>>)>,
     /// Per-`SpanStyle` OpenType feature overrides `(clamped_range, features)`.
     pub(crate) features: Vec<(Range<usize>, Vec<FontFeature>)>,
+    /// Per-`SpanStyle` non-zero baseline offsets `(clamped_range, offset_pt, expand_line_height)`.
+    pub(crate) baselines: Vec<(Range<usize>, f32, bool)>,
     /// Per-script fallback stacks `(subrange, stack)` with each run's own families first,
     /// followed by the app's registered script fallbacks, followed by mono-script, symbol,
     /// math, and platform fallbacks.
@@ -213,7 +215,12 @@ impl TextSystem {
                     ligated_base.unwrap_or(base_features)
                 };
                 let merged = merge_parley_features(base, s.span_features());
-                resolved.features.push((range, merged));
+                resolved.features.push((range.clone(), merged));
+            }
+            if let Some(offset) = s.span_baseline_offset()
+                && offset != 0.0
+            {
+                resolved.baselines.push((range, offset, s.expands_line_height()));
             }
         }
 

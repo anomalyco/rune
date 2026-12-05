@@ -412,8 +412,28 @@ impl El {
     pub fn span_features_css(self, range: std::ops::Range<usize>, css: &str) -> Self {
         self.span_style(crate::text::SpanStyle::new(range.start, range.end).features_css(css))
     }
-    /// Attaches a per-range [`SpanStyle`](crate::SpanStyle) (font family and/or OpenType
-    /// features) to a [`text`](crate::text()) or [`rich`] element. Ignored on [`text_input`].
+    /// Shifts the inline baseline over UTF-8 byte `range` by `points` logical points (positive =
+    /// raised superscript, negative = lowered subscript) within the same shaped paragraph run.
+    ///
+    /// Non-finite values are ignored. Uses CSS `line-height: 0` semantics so typical superscripts
+    /// and subscripts do not inflate surrounding paragraph line spacing; pass a
+    /// [`SpanStyle`](crate::SpanStyle) with
+    /// [`expand_line_height(true)`](crate::SpanStyle::expand_line_height) to let the shifted
+    /// range expand the line box. Ignored on [`text_input`].
+    pub fn span_baseline_offset(self, range: std::ops::Range<usize>, points: f32) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).baseline_offset(points))
+    }
+    /// Shifts the inline baseline over multiple UTF-8 byte ranges (see
+    /// [`El::span_baseline_offset`]).
+    pub fn span_baseline_offsets(
+        self,
+        offsets: impl IntoIterator<Item = (std::ops::Range<usize>, f32)>,
+    ) -> Self {
+        self.span_styles(offsets.into_iter().map(|(r, pt)| crate::text::SpanStyle::new(r.start, r.end).baseline_offset(pt)))
+    }
+    /// Attaches a per-range [`SpanStyle`](crate::SpanStyle) (font family, OpenType features,
+    /// and/or inline baseline offset) to a [`text`](crate::text()) or [`rich`] element. Ignored
+    /// on [`text_input`].
     pub fn span_style(self, style: crate::text::SpanStyle) -> Self {
         self.span_styles([style])
     }
