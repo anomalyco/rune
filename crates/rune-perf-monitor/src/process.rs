@@ -344,8 +344,18 @@ impl ExportMemoryRing {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+enum ExportMemoryState {
+    #[default]
+    Inactive,
+    Active(Box<ExportMemoryRing>),
+}
+
 /// Bounded per-process memory history shared across windows, with OLS resident memory trend,
-/// signed rest-reclaim delta tracking, and a separate lazily allocated 240-sample export ring.
+/// signed rest-reclaim delta tracking, and an opt-in lazily allocated 240-sample export ring.
+///
+/// The export ring starts [`ExportMemoryState::Inactive`] (zero heap bytes) until enabled via
+/// [`Self::set_export_recording`].
 #[derive(Clone, Debug)]
 pub struct ProcessHistory {
     samples: [Option<MemorySample>; HISTORY_CAPACITY],
@@ -354,7 +364,7 @@ pub struct ProcessHistory {
     origin: Option<Instant>,
     trend: RssTrend,
     last_rest: Option<RestReclaim>,
-    export: Option<ExportMemoryRing>,
+    export: ExportMemoryState,
 }
 
 impl Default for ProcessHistory {
@@ -366,12 +376,27 @@ impl Default for ProcessHistory {
             origin: None,
             trend: RssTrend::new(Duration::from_secs(30), Duration::from_secs(2)),
             last_rest: None,
-            export: None,
+            export: ExportMemoryState::Inactive,
         }
     }
 }
 
 impl ProcessHistory {
+    /// Enables (`active == true`) or disables (`active == false`) the lazily allocated 240-sample
+    /// export memory ring. Disabling frees its heap storage immediately; enabling uses fallible
+    /// `try_reserve_exact`. Subsequent [`Self::push`] calls never allocate while inactive.
+    pub fn set_export_recording(&mut self, active: bool) {
+        if active {
+            if matches!(self.export, ExportMemoryState::Inactive)
+                && let Some(ring) = ExportMemoryRing::try_new()
+            {
+                self.export = ExportMemoryState::Active(Box::new(ring));
+            }
+        } else {
+            self.export = ExportMemoryState::Inactive;
+        }
+    }
+
     pub fn push(&mut self, sample: MemorySample) {
         if self.len > 0 {
             let back_idx = (self.head + self.len - 1) % HISTORY_CAPACITY;
@@ -381,7 +406,7 @@ impl ProcessHistory {
                 }
                 if sample.at == last.at {
                     self.samples[back_idx] = Some(sample);
-                    if let Some(exp) = self.export.as_mut() {
+                    if let ExportMemoryState::Active(exp) = &mut self.export {
                         exp.push(sample);
                     }
                     if let (Some(origin), Some(rss)) = (self.origin, sample.usage.resident) {
@@ -400,10 +425,7 @@ impl ProcessHistory {
             self.samples[idx] = Some(sample);
             self.len += 1;
         }
-        if self.export.is_none() {
-            self.export = ExportMemoryRing::try_new();
-        }
-        if let Some(exp) = self.export.as_mut() {
+        if let ExportMemoryState::Active(exp) = &mut self.export {
             exp.push(sample);
         }
         if let Some(rss) = sample.usage.resident {
@@ -415,25 +437,33 @@ impl ProcessHistory {
         HistoryIter { history: self, offset: 0 }
     }
 
-    /// Chronological iterator over the lazily allocated 240-sample export history ring.
+    /// Chronological iterator over the opt-in 240-sample export history ring (empty when inactive).
     pub fn export_samples(&self) -> impl Iterator<Item = &MemorySample> + '_ {
-        ExportHistoryIter { ring: self.export.as_ref(), offset: 0 }
+        let ring = match &self.export {
+            ExportMemoryState::Active(r) => Some(r.as_ref()),
+            ExportMemoryState::Inactive => None,
+        };
+        ExportHistoryIter { ring, offset: 0 }
     }
 
     /// Number of deduplicated samples currently retained in the export history ring.
     pub fn export_sample_count(&self) -> usize {
-        self.export.as_ref().map_or(0, |r| r.len)
+        match &self.export {
+            ExportMemoryState::Active(r) => r.len,
+            ExportMemoryState::Inactive => 0,
+        }
     }
 
-    /// Whether the lazily allocated export memory history ring currently holds heap memory.
+    /// Whether the opt-in export memory history ring currently holds allocated heap memory.
     pub fn is_export_history_allocated(&self) -> bool {
-        self.export.is_some()
+        matches!(self.export, ExportMemoryState::Active(_))
     }
 
-    /// Releases the lazily allocated export memory history ring while leaving the 24-sample live
-    /// sparkline intact (use [`Self::clear`] to clear both).
+    /// Transitions the export memory ring to inactive and frees its heap storage while leaving the
+    /// 24-sample live sparkline intact. Subsequent [`Self::push`] calls will not re-allocate until
+    /// [`Self::set_export_recording(true)`] is called again.
     pub fn release_export_history(&mut self) {
-        self.export = None;
+        self.export = ExportMemoryState::Inactive;
     }
 
     pub fn rss_bytes_per_second(&self) -> Option<f64> {
@@ -453,13 +483,20 @@ impl ProcessHistory {
         self.last_rest.map(|r| r.delta_bytes)
     }
 
+    /// Clears retained samples, trend, and rest-reclaim state across both the live sparkline and
+    /// export ring, preserving whether export recording is currently active (matching
+    /// [`crate::WindowMonitor::control`] with [`crate::Control::Clear`]).
     pub fn clear(&mut self) {
         self.head = 0;
         self.len = 0;
         self.origin = None;
         self.trend.clear();
         self.last_rest = None;
-        self.export = None;
+        if let ExportMemoryState::Active(exp) = &mut self.export {
+            exp.samples.clear();
+            exp.head = 0;
+            exp.len = 0;
+        }
     }
 }
 

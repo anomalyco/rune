@@ -16,6 +16,7 @@ mod monitor;
 mod process;
 mod spans;
 mod stages;
+mod stats_window;
 
 pub use activity::Activity;
 pub use config::ConfigError;
@@ -26,6 +27,7 @@ pub use export::CaptureExport;
 pub use export::EXPORT_SCHEMA_VERSION;
 pub use export::ExportMeta;
 pub use export_ring::EXPORT_FLAG_BREACH;
+pub use export_ring::EXPORT_FLAG_HAS_ALLOC;
 pub use export_ring::EXPORT_FLAG_HOST_VALID;
 pub use export_ring::EXPORT_FLAG_STAGE_VALID;
 pub use export_ring::EXPORT_FLAG_TRIGGER_HIT;
@@ -63,6 +65,7 @@ pub use spans::HostSpanTable;
 pub use spans::HostSpanToken;
 pub use spans::MAX_HOST_SPANS;
 pub use spans::MAX_SPAN_DEPTH;
+pub use stages::EXPORT_STAGE_COUNT;
 pub use stages::STAGE_NAMES;
 pub use stages::StageGroup;
 pub use stages::StageTimes;
@@ -70,5 +73,7 @@ pub use stages::default_stage_group;
 
 #[cfg(test)]
 mod export_tests;
+#[cfg(test)]
+mod span_tests;
 #[cfg(test)]
 mod tests;

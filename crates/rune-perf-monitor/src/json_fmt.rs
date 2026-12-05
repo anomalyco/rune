@@ -1,4 +1,4 @@
-//! Zero-dependency RFC 8259 JSON serializer for [`CaptureExport`] and UTC ISO-8601 formatter.
+//! Zero-dependency RFC 8259 JSON serializer for [`CaptureExport`] and UTC RFC 3339 formatter.
 
 use std::io::{self, Write};
 
@@ -9,7 +9,7 @@ use crate::export::{CaptureExport, EXPORT_SCHEMA_VERSION};
 use crate::export_ring::outcome_index;
 use crate::monitor::Capture;
 use crate::spans::nanos_to_us_round_u64;
-use crate::stages::{STAGE_NAMES, stage_index, stage_name_by_index};
+use crate::stages::{STAGE_NAMES, stage_name_by_index};
 
 pub(crate) fn write_capture_json(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     out.write_all(b"{\n  \"schema\": ")?;
@@ -55,7 +55,7 @@ fn write_meta(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     out.write_all(b", \"displayHz\": ")?;
     write_opt_f32(out, m.display_hz)?;
     out.write_all(b", \"scaleFactor\": ")?;
-    write_f64(out, f64::from(m.scale_factor))?;
+    write_f32(out, m.scale_factor)?;
     write!(
         out,
         ", \"viewport\": [{}, {}], \"windowCount\": {}, \"tabCount\": {}, \"runningPluginCount\": {}, \"serverCount\": {} }}",
@@ -183,7 +183,6 @@ fn write_spikes(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     if exp.spikes.is_empty() {
         return out.write_all(b"[]");
     }
-    let runtime_idx = stage_index(rune::FrameStage::Runtime);
     out.write_all(b"[")?;
     for (i, f) in exp.spikes.iter().enumerate() {
         out.write_all(if i == 0 { b"\n    " } else { b",\n    " })?;
@@ -195,11 +194,11 @@ fn write_spikes(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         write_us_as_ms(out, u64::from(f.pacing_us))?;
         out.write_all(b", \"inputToFrameMs\": ")?;
         write_opt_us_as_ms(out, f.input_to_frame_us.map(u64::from))?;
-        write!(
-            out,
-            ", \"pollCount\": {}, \"allocBytes\": {}, \"allocCount\": {}, \"stagesMs\": ",
-            f.poll_count, f.ui_alloc_bytes, f.ui_alloc_count
-        )?;
+        write!(out, ", \"pollCount\": {}, \"allocBytes\": ", f.poll_count)?;
+        write_opt_u64(out, f.has_alloc().then_some(f.ui_alloc_bytes))?;
+        out.write_all(b", \"allocCount\": ")?;
+        write_opt_u32(out, f.has_alloc().then_some(f.ui_alloc_count))?;
+        out.write_all(b", \"stagesMs\": ")?;
         if f.stage_valid() {
             out.write_all(b"{")?;
             let mut first = true;
@@ -236,19 +235,14 @@ fn write_spikes(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         }
         out.write_all(b", \"uninstrumentedRuntimeMs\": ")?;
         if f.stage_valid() && f.host_valid() {
-            let rt_us = runtime_idx.map_or(0, |idx| f.stages_us[idx]);
-            write_us_as_ms(out, u64::from(rt_us.saturating_sub(f.runtime_attributed_us)))?;
+            write_us_as_ms(out, u64::from(f.runtime_uninstrumented_us))?;
         } else {
             out.write_all(b"null")?;
         }
         out.write_all(b", \"topSystem\": ")?;
         write_opt_str(out, f.top_system)?;
         out.write_all(b", \"topSystemMs\": ")?;
-        if f.top_system.is_some() {
-            write_us_as_ms(out, u64::from(f.top_system_us))?;
-        } else {
-            out.write_all(b"null")?;
-        }
+        write_opt_us_as_ms(out, f.top_system.map(|_| u64::from(f.top_system_us)))?;
         out.write_all(b" }")?;
     }
     out.write_all(b"\n  ]")
@@ -275,7 +269,7 @@ fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     )?;
     for (i, row) in exp.memory_rows.iter().enumerate() {
         out.write_all(if i == 0 { b"\n      [" } else { b",\n      [" })?;
-        write_us_as_ms(out, row.at_us)?;
+        write_signed_us_as_ms(out, row.at_us_signed)?;
         out.write_all(b",")?; write_opt_u64(out, row.rss)?;
         out.write_all(b",")?; write_opt_u64(out, row.footprint)?;
         out.write_all(b",")?; write_opt_u64(out, row.commit)?;
@@ -293,7 +287,7 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     let at_base_us = exp.frames.first().map_or(0, |f| f.at_us);
     write!(
         out,
-        "{{\n    \"seqBase\": {seq_base},\n    \"atBaseUs\": {at_base_us},\n    \"cols\": [\"dSeq\",\"dAtUs\",\"outcome\",\"workUs\",\"pacingUs\",\"inToFrUs\",\"pollN\",\"flags\",\"allocB\",\"allocN\",\"stages\",\"hostSpans\",\"omittedHostUs\",\"topSys\",\"topSysUs\"],\n    \"rows\": ["
+        "{{\n    \"seqBase\": {seq_base},\n    \"atBaseUs\": {at_base_us},\n    \"cols\": [\"dSeq\",\"dAtUs\",\"outcome\",\"workUs\",\"pacingUs\",\"inToFrUs\",\"pollN\",\"flags\",\"allocB\",\"allocN\",\"stages\",\"hostSpans\",\"omittedHostUs\",\"rtUninstrUs\",\"topSys\",\"topSysUs\"],\n    \"rows\": ["
     )?;
     for (i, f) in exp.frames.iter().enumerate() {
         let d_seq = i128::from(f.seq) - i128::from(seq_base);
@@ -303,7 +297,11 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         write_opt_u32(out, f.work_us)?;
         write!(out, ",{},", f.pacing_us)?;
         write_opt_u32(out, f.input_to_frame_us)?;
-        write!(out, ",{},{},{},{},", f.poll_count, f.flags, f.ui_alloc_bytes, f.ui_alloc_count)?;
+        write!(out, ",{},{},", f.poll_count, f.flags)?;
+        write_opt_u64(out, f.has_alloc().then_some(f.ui_alloc_bytes))?;
+        out.write_all(b",")?;
+        write_opt_u32(out, f.has_alloc().then_some(f.ui_alloc_count))?;
+        out.write_all(b",")?;
         if f.stage_valid() {
             out.write_all(b"[")?;
             let mut first = true;
@@ -328,9 +326,15 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         } else {
             out.write_all(b"null")?;
         }
-        write!(out, ",{},", f.omitted_host_us)?;
+        out.write_all(b",")?;
+        write_opt_u32(out, f.host_valid().then_some(f.omitted_host_us))?;
+        out.write_all(b",")?;
+        write_opt_u32(out, (f.stage_valid() && f.host_valid()).then_some(f.runtime_uninstrumented_us))?;
+        out.write_all(b",")?;
         write_opt_str(out, f.top_system)?;
-        write!(out, ",{}]", f.top_system_us)?;
+        out.write_all(b",")?;
+        write_opt_u32(out, f.top_system.map(|_| f.top_system_us))?;
+        out.write_all(b"]")?;
     }
     if !exp.frames.is_empty() { out.write_all(b"\n    ")?; }
     out.write_all(b"]\n  }")
@@ -377,16 +381,20 @@ fn write_opt_str(out: &mut impl Write, v: Option<&str>) -> io::Result<()> {
     match v { Some(s) => write_json_str(out, s), None => out.write_all(b"null") }
 }
 
+fn write_f32(out: &mut impl Write, v: f32) -> io::Result<()> {
+    if !v.is_finite() { out.write_all(b"null") } else { write!(out, "{}", if v == 0.0 { 0.0 } else { v }) }
+}
+
+fn write_opt_f32(out: &mut impl Write, v: Option<f32>) -> io::Result<()> {
+    match v { Some(n) => write_f32(out, n), None => out.write_all(b"null") }
+}
+
 fn write_f64(out: &mut impl Write, v: f64) -> io::Result<()> {
     if !v.is_finite() { out.write_all(b"null") } else { write!(out, "{}", if v == 0.0 { 0.0 } else { v }) }
 }
 
 fn write_opt_f64(out: &mut impl Write, v: Option<f64>) -> io::Result<()> {
     match v { Some(n) => write_f64(out, n), None => out.write_all(b"null") }
-}
-
-fn write_opt_f32(out: &mut impl Write, v: Option<f32>) -> io::Result<()> {
-    match v { Some(n) => write_f64(out, f64::from(n)), None => out.write_all(b"null") }
 }
 
 fn write_opt_u32(out: &mut impl Write, v: Option<u32>) -> io::Result<()> {
@@ -440,7 +448,8 @@ fn write_cache_counts(out: &mut impl Write, counts: CacheCounts) -> io::Result<(
     out.write_all(b" }")
 }
 
-/// Pure-integer proleptic Gregorian UTC ISO-8601 formatter (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+/// Pure-integer proleptic Gregorian UTC RFC 3339 formatter (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+/// Writes `null` when the computed year exceeds 4 digits (`> 9999`).
 fn format_utc_iso8601_ms(ms: u64, out: &mut impl Write) -> io::Result<()> {
     let (total_secs, millis) = (ms / 1_000, ms % 1_000);
     let secs_of_day = total_secs % 86_400;
@@ -458,6 +467,9 @@ fn format_utc_iso8601_ms(ms: u64, out: &mut impl Write) -> io::Result<()> {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
+    if !(0..=9_999).contains(&year) {
+        return out.write_all(b"null");
+    }
 
     write!(out, "\"{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z\"")
 }
