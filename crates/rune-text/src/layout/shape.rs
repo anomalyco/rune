@@ -405,7 +405,7 @@ impl TextSystem {
             Family::Mono => with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts),
             Family::Named(list) => {
                 let mut families = with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]);
-                let named = self.family_aliases.resolve_family_names(&mut self.font_cx.collection, named_list(list));
+                let named = self.family_aliases.resolve_family_names(&mut self.font_cx.collection, named_list(list, system));
                 families.splice(0..0, named);
                 families
             }
