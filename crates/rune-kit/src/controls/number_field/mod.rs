@@ -162,6 +162,7 @@ pub struct NumberField {
     plain: bool,
     invalid: bool,
     read_only: bool,
+    autofocus: bool,
     caret_color: Option<Color>,
     caret_blink: Option<bool>,
     selection_color: Option<Color>,
@@ -205,6 +206,7 @@ impl NumberField {
             plain: false,
             invalid: false,
             read_only: false,
+            autofocus: false,
             caret_color: None,
             caret_blink: None,
             selection_color: None,
@@ -365,6 +367,14 @@ impl NumberField {
         self
     }
 
+    /// Mark the inner editor as the control an enclosing [`El::modal`](rune::El::modal) (or
+    /// popover under [`Cx::focus_into_popovers`](rune::Cx::focus_into_popovers)) focuses when it
+    /// opens ([`El::autofocus`](rune::El::autofocus)).
+    pub fn autofocus(mut self) -> Self {
+        self.autofocus = true;
+        self
+    }
+
     crate::controls::state_setters!(
         visual_state;
         /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
@@ -479,6 +489,9 @@ impl NumberField {
         }
         if let Some(sel_style) = self.selection_style {
             field = field.selection_style(sel_style);
+        }
+        if self.autofocus {
+            field = field.autofocus();
         }
         field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
             .invalid(show_invalid)

@@ -85,9 +85,10 @@ pub(crate) fn trailing_slot(t: El) -> El {
     row().key("trailing").self_center().center_y().child(t)
 }
 
-pub(crate) struct ActionButton<'a> {
+pub(crate) struct ActionButton {
     pub(crate) key: &'static str,
-    pub(crate) label: rune::Label<'a>,
+    pub(crate) label: String,
+    pub(crate) help: Option<String>,
     pub(crate) glyph: &'static Icon,
     pub(crate) side: f32,
     pub(crate) radius: f32,
@@ -95,16 +96,19 @@ pub(crate) struct ActionButton<'a> {
 }
 
 /// Shared inline action button (copy or clear) inside `TextInput` and `TextField`.
-pub(crate) fn action_button(k: &Kit, spec: ActionButton<'_>, disabled: bool, acts: Acts) -> El {
-    let b = row()
+pub(crate) fn action_button(k: &Kit, spec: ActionButton, disabled: bool, acts: Acts) -> El {
+    let mut b = row()
         .key(spec.key)
         .role("button")
-        .label(rune::labels::label(spec.label))
+        .label(spec.label)
         .size(spec.side, spec.side)
         .center()
         .radius(spec.radius)
         .child(icon(spec.glyph, 16.0).color(spec.icon_color))
         .disabled(disabled);
+    if let Some(help) = spec.help {
+        b = b.help(help);
+    }
     if disabled { b } else { acts.apply(k.interactive(b.hit()), true) }
 }
 
@@ -230,6 +234,20 @@ macro_rules! rich_forwarders {
         /// Browser and OS autofill hint ([`El::autofill`](rune::El::autofill), HTML `autocomplete`).
         pub fn autofill(mut self, hint: rune::Autofill) -> Self {
             self.edits.visual(move |e| e.autofill(hint));
+            self
+        }
+        /// The most characters this field takes ([`El::max_len`](rune::El::max_len), Unicode
+        /// scalar values): typing past it does nothing, and a paste or IME commit is cut to fit
+        /// at a grapheme's edge.
+        pub fn max_len(mut self, n: usize) -> Self {
+            self.edits.visual(move |e| e.max_len(n));
+            self
+        }
+        /// Mark the inner editor as the control an enclosing [`El::modal`](rune::El::modal) (or
+        /// popover under [`Cx::focus_into_popovers`](rune::Cx::focus_into_popovers)) focuses when
+        /// it opens ([`El::autofocus`](rune::El::autofocus)).
+        pub fn autofocus(mut self) -> Self {
+            self.edits.visual(El::autofocus);
             self
         }
     };
@@ -489,5 +507,7 @@ pub(crate) fn name_field(e: El, label: Option<&str>, placeholder: &str, descript
     e.description(description.unwrap_or_default()).disabled(disabled)
 }
 
+#[cfg(test)]
+mod builder_tests;
 #[cfg(test)]
 mod tests;
