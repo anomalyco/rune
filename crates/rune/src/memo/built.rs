@@ -90,7 +90,7 @@ fn prekey_text_shapes(el: &mut El, scale: f32) {
     if el.cold.input.is_none()
         && let Some(t) = &el.text
         && !t.redacted
-        && t.case.is_none()
+        && !t.has_display_projection()
         && t.cold.rings.is_empty()
         && t.shape.is_none_or(|s| s.0 != scale.to_bits())
         && let Some(t) = &mut el.text

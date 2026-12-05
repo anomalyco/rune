@@ -59,7 +59,15 @@ impl El {
                 Some(*last)
             })
             .collect();
-        let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0;
+        let projection_crosses_paragraph = t.cold.get().is_some_and(|c| {
+            let inside_one = |s: u32, e: u32| {
+                let (s, e) = (s as usize, e as usize);
+                paragraphs.iter().any(|&(a, b)| a <= s && e <= b)
+            };
+            c.concealed.iter().any(|&(s, e)| !inside_one(s, e))
+                || c.replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
+        });
+        let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0 || projection_crosses_paragraph;
         if whole || dirs.iter().all(|&d| d == dirs[0]) {
             return self;
         }
@@ -127,6 +135,10 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
         cold.double_underlines = t.cold.double_underlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
         cold.overlines = t.cold.overlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
         cold.no_wrap_ranges = t.cold.no_wrap_ranges.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+        cold.case_ranges = t.cold.case_ranges.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
+        cold.concealed = t.cold.concealed.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+        cold.replacements = t.cold.replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
+        cold.source_uncopied = t.cold.source_uncopied.iter().filter_map(|&(s, e)| clip(s, e)).collect();
         cold.span_styles = t.cold.span_styles.iter().filter_map(|s| clip(s.start(), s.end()).map(|(a, b)| s.with_range(a, b))).collect();
         cold.span_boxes = t.cold.span_boxes.iter().filter_map(|b| {
             let (start, end) = clip(b.start, b.end)?;

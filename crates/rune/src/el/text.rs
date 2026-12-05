@@ -216,6 +216,50 @@ impl El {
         }
         self
     }
+    /// Draw UTF-8 byte `range` of a static [`text`](crate::text()) or [`rich`] element in
+    /// `case` without changing its authored string (matching CSS `text-transform` on an inline
+    /// span).
+    ///
+    /// Overrides any whole-element [`El::text_case`] on `range`; when multiple per-range casing
+    /// calls overlap, later calls win. Copying, [`TextSelection::text`](crate::TextSelection::text),
+    /// accessibility, and [`ElementInfo::text`](crate::ElementInfo::text) preserve the authored
+    /// UTF-8 text; [`Span`], [`Link`], [`TextHighlight`](crate::TextHighlight), and other
+    /// authored byte ranges remap onto the displayed bytes; selection and hit-test byte offsets
+    /// stay in displayed bytes (matching [`El::text_case`]). Out-of-bounds ends clamp to the
+    /// text length; empty, inverted, or non-char-boundary ranges are skipped without allocating
+    /// cold text state. Ignored on [`text_input`] and [`El::secure`] elements.
+    pub fn text_case_range(self, range: std::ops::Range<usize>, case: crate::TextCase) -> Self {
+        self.text_case_ranges([(range, case)])
+    }
+    /// Draw multiple UTF-8 byte ranges of a static [`text`](crate::text()) or [`rich`] element
+    /// with per-range [`TextCase`](crate::TextCase) overrides (see [`El::text_case_range`]).
+    pub fn text_case_ranges(
+        mut self,
+        ranges: impl IntoIterator<Item = (std::ops::Range<usize>, crate::TextCase)>,
+    ) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        let Some(t) = &mut self.text else { return self };
+        if t.redacted {
+            return self;
+        }
+        let len = t.content.len();
+        let mut added = false;
+        for (r, case) in ranges {
+            let start = r.start.min(len);
+            let end = r.end.min(len);
+            if start >= end || !t.content.is_char_boundary(start) || !t.content.is_char_boundary(end) {
+                continue;
+            }
+            t.cold.case_ranges.push((start as u32, end as u32, case));
+            added = true;
+        }
+        if added {
+            t.shape = None;
+        }
+        self
+    }
     /// Spread each wrapped line but the last to fill the width; the last line and unwrapped text
     /// keep [`El::align`].
     pub fn justify(mut self) -> Self {
