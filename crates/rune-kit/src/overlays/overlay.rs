@@ -40,6 +40,7 @@ pub(crate) fn anchor_at(motion: Spring, content: El, anchor: &str, side: Side, a
         .token_motion(motion)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn anchor_with(motion: Spring, content: El, anchor: &str, placement: Placement, gap: f32) -> El {
     let (side, align) = placement.split();
     anchor_at(motion, content, anchor, side, align, gap)
@@ -608,9 +609,14 @@ impl Tooltip {
 
     /// Builds with `style` instead of a kit's tokens (the appearance is then up to the style).
     pub fn render(self, style: &TooltipStyle, layer: &mut Vec<El>) -> El {
-        let anchor_key = trigger_key(&self.key);
+        let mut tip = crate::headless::Tooltip::new(self.key.as_str())
+            .open(self.open)
+            .floating(crate::headless::FloatingPlacement::new(self.placement).gap(4.0));
+        if let Some(t) = self.trigger {
+            tip = tip.trigger(t);
+        }
         if !self.open {
-            return anchor_trigger(anchor_key, self.trigger);
+            return tip.build(layer);
         }
         // While it shows, the tooltip's text describes its trigger (ARIA `aria-describedby`).
         let words: Vec<&str> = self.value.iter().filter_map(|c| match c {
@@ -618,11 +624,9 @@ impl Tooltip {
             Content::El(_) => None,
         }).collect();
         let described = words.join(" ");
-        let named = described.clone();
-        let trigger = anchor_trigger(
-            anchor_key.clone(),
-            self.trigger.map(|t| if described.is_empty() { t } else { t.description(described) }),
-        );
+        if !described.is_empty() {
+            tip = tip.label(described);
+        }
         let value = self.value.into_iter().map(|c| match c {
             // Wrapping text may shrink below its one-line width, so it wraps inside the box.
             Content::El(e) if style.max_w.is_some() && e.wraps() => e.shrink(),
@@ -634,10 +638,7 @@ impl Tooltip {
                 if style.max_w.is_some() { t.wrap().shrink() } else { t }
             }
         });
-        let mut body = row().key(format!("{}-tooltip", self.key)).role("tooltip").center_y().gap(6.0).children(value);
-        if !named.is_empty() {
-            body = body.label(named);
-        }
+        let mut body = row().center_y().gap(6.0).children(value);
         if let Some(w) = style.max_w {
             body = body.max_w(w);
         }
@@ -648,8 +649,11 @@ impl Tooltip {
         for s in &style.shadows {
             body = body.box_shadow(*s);
         }
-        layer.push(anchor_with(style.motion, body, &anchor_key, self.placement, 4.0));
-        trigger
+        let (side, align) = self.placement.split();
+        body = body
+            .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
+            .token_motion(style.motion);
+        tip.content(body).build(layer)
     }
 }
 
