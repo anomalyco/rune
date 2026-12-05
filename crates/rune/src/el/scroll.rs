@@ -263,6 +263,35 @@ impl El {
         edges.no_anchor = true;
         self
     }
+    /// Opts a non-sticky, non-anchored vertical scroll viewport backed by [`El::virtual_rows`] and
+    /// [`El::virtual_row_heights`] into preserving its scroll proportion (`offset / max`) across
+    /// viewport resizes on the very first frame of the resize, mounting the full visible window
+    /// and overscan before painting so there is no blank first frame or idle follow-up commit.
+    ///
+    /// Intended for scaled document, slide-deck, and PDF viewers where every row's height tracks
+    /// the viewport width (via [`Cx::window_size`](crate::Cx::window_size) or
+    /// [`Cx::layout_size`](crate::Cx::layout_size)). Yields to `ScrollSpec::stick_bottom`,
+    /// [`El::scroll_anchor`], [`Tx::keep_on_screen`](crate::Tx::keep_on_screen), same-frame
+    /// programmatic scroll requests targeting this viewport or its rows (`Tx::scroll_to*`,
+    /// `Tx::scroll_into_view*`, `Tx::scroll_center*`, `Tx::scroll_key_to`,
+    /// `Tx::scroll_to_bottom*`, `Tx::scroll_page*`), active glides, and active or coasting touch
+    /// scrolls.
+    ///
+    /// ```
+    /// # use rune::{ScrollSpec, col};
+    /// let deck = col().scroll(ScrollSpec::default()).scroll_resize_proportion(true);
+    /// # let _ = deck;
+    /// ```
+    #[inline]
+    pub fn scroll_resize_proportion(mut self, enabled: bool) -> Self {
+        self.set_scroll_resize_proportion(enabled);
+        self
+    }
+    /// [`El::scroll_resize_proportion`] in place.
+    pub fn set_scroll_resize_proportion(&mut self, enabled: bool) -> &mut Self {
+        self.cold_mut().scroll_edges.resize_proportion = enabled;
+        self
+    }
     /// A wheel over this element turns the scroll viewport keyed `key` (or the nearest one
     /// containing it) instead of starting on what is drawn here: an overlay scroll bar's track,
     /// which draws over its viewport's edge but sits beside it in the tree, so a wheel there
@@ -672,6 +701,9 @@ pub(crate) struct ScrollEdges {
     /// Excludes this element and its subtree from anchor selection, or disables automatic scroll
     /// anchoring on a scroll viewport or virtual list (`El::no_scroll_anchor`).
     pub(crate) no_anchor: bool,
+    /// Preserves vertical scroll proportion (`offset / max`) across viewport resizes for
+    /// non-sticky, non-anchored viewports backed by `El::virtual_rows` + `El::virtual_row_heights`.
+    pub(crate) resize_proportion: bool,
     /// Explicit drag edge auto-scroll configuration (`None` = default for active payload drags).
     pub(crate) drag_auto_scroll: Option<DragAutoScroll>,
 }

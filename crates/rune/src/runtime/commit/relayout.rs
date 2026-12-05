@@ -154,7 +154,7 @@ impl RuntimeCore {
             let (mut m, text) = self.measurement(app, true);
             m.layout_reads = reads;
             m.caret_read = caret_read;
-            return match m.relayout(text, &prev_above_fit) {
+            return match m.relayout(text, &prev_above_fit, tx) {
                 Some(measured) => Measured { selection, ..measured },
                 None => {
                     self.refresh_layout_seen();
@@ -197,7 +197,7 @@ impl RuntimeCore {
 impl Measurement<'_> {
     /// Lays the last commit's nodes out again at the viewport, in its layout tree. None when a
     /// virtual list's window has to move, which only the view can build.
-    fn relayout(mut self, text: &mut TextSystem, prev_above_fit: &[(usize, CompactStyle)]) -> Option<Measured> {
+    fn relayout(mut self, text: &mut TextSystem, prev_above_fit: &[(usize, CompactStyle)], tx: &Tx) -> Option<Measured> {
         self.anchor_virtuals();
         let len = self.nodes.len();
         let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
@@ -263,7 +263,7 @@ impl Measurement<'_> {
             );
         }
         let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root, nodes, &reused);
-        if self.measure_virtuals(&nodes, false) || self.windows_move() {
+        if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move() {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &[]);
             reused.clear();
             self.memo.reused_scratch = reused;

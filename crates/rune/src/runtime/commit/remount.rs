@@ -484,7 +484,7 @@ impl Measurement<'_> {
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
         let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
-        if self.measure_virtuals(&nodes, false) {
+        if self.measure_virtuals(&nodes, false, None) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &[]);
             nodes.clear();
             *self.spare_nodes = nodes;

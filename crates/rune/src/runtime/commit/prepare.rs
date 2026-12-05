@@ -67,6 +67,7 @@ impl RuntimeCore {
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
         let mut virtual_items = virtual_items::VirtualItemsState::default();
         let scroll_requests = scroll::requests::Requests::default();
+        let mut resize_proportions = measure::ResizeProportions::default();
         let mut touch_scroll = None;
         let (mut virtual_culled, mut virtual_inputs, mut stats, mut key_warnings) = (HashSet::default(), HashMap::default(), FrameStats::default(), None);
         let mut released_layouts = Vec::new();
@@ -101,6 +102,7 @@ impl RuntimeCore {
             next_id: &mut next_id,
             scrolls: &mut scrolls,
             scroll_requests: &scroll_requests,
+            resize_proportions: &mut resize_proportions,
             touch_scroll: &mut touch_scroll,
             virtuals: &mut virtuals,
             virtual_items: &mut virtual_items,

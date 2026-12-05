@@ -180,6 +180,7 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) virtual_inputs: HashMap<String, Box<InputSpec>>,
     /// Whether an index-built list still fills its overscan, and for how many frames.
     pub(in crate::runtime) virtual_fill: virtual_fill::Fill,
+    pub(in crate::runtime) resize_proportions: measure::ResizeProportions,
     /// Keys the last view read with `Cx::layout` or `Cx::layout_size`, and what each resolved to.
     pub(in crate::runtime) layout_seen: layout_read::LayoutSeen,
     /// What the first commit's view read (`layout_seed`): the next launch's first view starts from it.
@@ -234,6 +235,7 @@ impl CommitState {
             virtual_culled: HashSet::default(),
             virtual_inputs: HashMap::default(),
             virtual_fill: virtual_fill::Fill::default(),
+            resize_proportions: measure::ResizeProportions::default(),
             layout_seen: Default::default(),
             layout_first: None,
             layout_fired: Fired::default(),
@@ -604,6 +606,7 @@ pub(super) struct Measurement<'a> {
     pub(super) next_id: &'a mut u64,
     pub(super) scrolls: &'a mut HashMap<NodeId, ScrollState>,
     pub(super) scroll_requests: &'a scroll::requests::Requests,
+    pub(super) resize_proportions: &'a mut measure::ResizeProportions,
     pub(super) touch_scroll: &'a mut Option<scroll_touch::TouchScroll>,
     pub(super) virtuals: &'a mut HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(super) virtual_items: &'a mut virtual_items::VirtualItemsState,
@@ -690,6 +693,7 @@ impl RuntimeCore {
             }
         }
         self.note_drawn_rows();
+        self.capture_resize_proportions(tx);
         self.commit.apply_scratch.released_layouts.clear();
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
@@ -712,6 +716,7 @@ impl RuntimeCore {
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
         }
+        self.finish_resize_proportions();
         let mut focus_follow_up = self.apply(app, measured, tx);
         for _ in 0..2 {
             if !focus_follow_up { break; }

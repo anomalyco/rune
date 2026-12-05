@@ -23,3 +23,18 @@ fn scroll_anchor_and_no_scroll_anchor_override_each_other() {
     let re_enabled = opted_out.scroll_anchor();
     assert!(re_enabled.cold.scroll_edges.anchor && !re_enabled.cold.scroll_edges.no_anchor);
 }
+
+#[test]
+fn scroll_resize_proportion_builder_toggles_without_growing_el_or_tx() {
+    let plain = crate::el();
+    assert!(!plain.cold.scroll_edges.resize_proportion);
+
+    let mut enabled = plain.scroll_resize_proportion(true);
+    assert!(enabled.cold.scroll_edges.resize_proportion);
+
+    enabled.set_scroll_resize_proportion(false);
+    assert!(!enabled.cold.scroll_edges.resize_proportion);
+
+    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}
