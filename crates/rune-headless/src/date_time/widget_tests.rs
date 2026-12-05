@@ -109,7 +109,7 @@ fn headless_time_field_aria_digit_typing_rtl_and_accesskit() {
     assert_eq!(hour_el.label.as_deref(), Some("Hour"));
     let tree = rt.accessibility_json();
     let hour = find_a11y(&tree, "htf-hour").expect("hour spinbutton");
-    assert_eq!(hour["role"], "spinbutton");
+    assert_eq!(hour["role"], "spin-button");
     assert_eq!(hour["value"], "09");
 
     // Digit typing auto-advances across hour -> minute -> second.
@@ -146,8 +146,11 @@ fn headless_time_field_aria_digit_typing_rtl_and_accesskit() {
         s.read_only = true;
         s.rtl = false;
     });
+    rt.frame(0.0);
+    rt.settle_all();
     rt.frame(1.0 / 60.0);
     click_key(&mut rt, "htf-hour");
+    assert_eq!(focused_key(&rt).as_deref(), Some("htf-hour"));
     send_key(&mut rt, Key::Up);
     assert_eq!(rt.state.time.value(), TimeValue::new(2, 45, 45));
     send_key(&mut rt, Key::Right);

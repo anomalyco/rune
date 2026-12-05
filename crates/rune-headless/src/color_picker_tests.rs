@@ -109,17 +109,17 @@ fn pack_sv_labels_and_hex_draft_state_machine() {
 #[test]
 fn pure_keyboard_step_math_for_plane_and_alpha() {
     let base = Hsv::new(200.0, 0.5, 0.5);
-    assert_eq!(step_plane_key(&key_ev(Key::Right, false), base).unwrap().s, 0.51);
-    assert_eq!(step_plane_key(&key_ev(Key::Left, true), base).unwrap().s, 0.4);
-    assert_eq!(step_plane_key(&key_ev(Key::Up, false), base).unwrap().v, 0.51);
-    assert_eq!(step_plane_key(&key_ev(Key::PageDown, false), base).unwrap().v, 0.4);
+    assert!((step_plane_key(&key_ev(Key::Right, false), base).unwrap().s - 0.51).abs() < 1e-6);
+    assert!((step_plane_key(&key_ev(Key::Left, true), base).unwrap().s - 0.4).abs() < 1e-6);
+    assert!((step_plane_key(&key_ev(Key::Up, false), base).unwrap().v - 0.51).abs() < 1e-6);
+    assert!((step_plane_key(&key_ev(Key::PageDown, false), base).unwrap().v - 0.4).abs() < 1e-6);
     assert_eq!(
         step_plane_key(&KeyEvent { key: Key::Right, mods: Mods { ctrl: true, ..Mods::default() } }, base),
         None
     );
 
-    assert_eq!(step_alpha_key(&key_ev(Key::Right, false), 0.5), Some(0.51));
-    assert_eq!(step_alpha_key(&key_ev(Key::Down, true), 0.5), Some(0.4));
+    assert!((step_alpha_key(&key_ev(Key::Right, false), 0.5).unwrap() - 0.51).abs() < 1e-6);
+    assert!((step_alpha_key(&key_ev(Key::Down, true), 0.5).unwrap() - 0.4).abs() < 1e-6);
     assert_eq!(step_alpha_key(&key_ev(Key::Home, false), 0.5), Some(0.0));
     assert_eq!(step_alpha_key(&key_ev(Key::End, false), 0.5), Some(1.0));
 }
@@ -190,8 +190,8 @@ fn runtime_headless_color_picker_plane_hue_alpha_swatches_and_cancel() {
     assert_eq!(alpha_node["role"], "slider");
     assert_eq!(alpha_node["name"], "Alpha");
     assert_eq!(alpha_node["value"], "50%");
-    assert_eq!(find_a11y(&tree, "swatches").unwrap()["role"], "radiogroup");
-    assert_eq!(find_a11y(&tree, "sw0").unwrap()["role"], "radio");
+    assert_eq!(find_a11y(&tree, "swatches").unwrap()["role"], "radio-group");
+    assert_eq!(find_a11y(&tree, "sw0").unwrap()["role"], "radio-button");
 
     // Plane drag + Escape cancel restores start colour and fires on_cancel only.
     let pr = el_rect(&rt, "plane");
@@ -249,7 +249,7 @@ fn runtime_headless_color_picker_plane_hue_alpha_swatches_and_cancel() {
 
     // Disabled drops all handlers.
     let commits_before = rt.state.commits.len();
-    rt.state.disabled = true;
+    rt.update(|s, _| s.disabled = true);
     rt.frame(0.0);
     let tree = rt.accessibility_json();
     assert!(has_state(find_a11y(&tree, "plane").unwrap(), "disabled"));

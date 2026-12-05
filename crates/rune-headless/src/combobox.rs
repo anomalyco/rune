@@ -699,7 +699,14 @@ impl<S: 'static> Combobox<S> {
             }
         }
 
-        let mut surface = self.surface.unwrap_or_else(col).child(field).child(list);
+        // Keep presses on disabled options, empty content, static footers, and surface gaps from
+        // falling through the non-modal surface to the dismiss scrim or blurring the search field.
+        let mut surface = self
+            .surface
+            .unwrap_or_else(col)
+            .child(crate::dialog_focus_shield())
+            .child(field)
+            .child(list);
         if let Some(footer) = self.footer {
             surface = surface.child(footer);
         }
