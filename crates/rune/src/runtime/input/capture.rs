@@ -400,6 +400,7 @@ pub(in crate::runtime) struct PointerState {
     pub(super) press_repeat: crate::runtime::press_repeat::PressRepeat,
     drag_data: f32,
     drag_data_xy: [f32; 2],
+    drag_data_rect: [f32; 4],
     /// The middle button's autoscroll (`runtime/input/autoscroll.rs`).
     pub(super) autoscroll: crate::runtime::autoscroll::Autoscroll,
     /// The finger that is down and the viewport a touch holds (`runtime/input/touch.rs`).
@@ -445,6 +446,7 @@ impl PointerState {
             press_repeat: Default::default(),
             drag_data: 0.0,
             drag_data_xy: [0.0; 2],
+            drag_data_rect: [0.0; 4],
             autoscroll: Default::default(),
             touch: Default::default(),
             hovered: None,
@@ -619,6 +621,12 @@ impl PointerState {
 
     #[inline]
     pub(super) fn set_drag_data_xy(&mut self, data: [f32; 2]) { self.drag_data_xy = data; }
+
+    #[inline]
+    pub(super) fn drag_data_rect(&self) -> [f32; 4] { self.drag_data_rect }
+
+    #[inline]
+    pub(super) fn set_drag_data_rect(&mut self, data: [f32; 4]) { self.drag_data_rect = data; }
 
     #[inline]
     pub(super) fn tint_path(&self) -> Option<&str> { self.tint.path() }

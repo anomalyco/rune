@@ -331,7 +331,15 @@ impl RuntimeCore {
         {
             return None;
         }
-        Some(c)
+        Some(if n.flow == crate::el::Flow::Rtl && n.vis.mirror_rtl {
+            match c {
+                crate::el::Cursor::ResizeNwse => crate::el::Cursor::ResizeNesw,
+                crate::el::Cursor::ResizeNesw => crate::el::Cursor::ResizeNwse,
+                other => other,
+            }
+        } else {
+            c
+        })
     }
 
     /// Whether node `i` is a control: has a control role, a press or drag handler, or a text field.

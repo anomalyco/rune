@@ -21,6 +21,7 @@ impl RuntimeCore {
             dy: 0.0,
             data: 0.0,
             data_xy: [0.0; 2],
+            data_rect: [0.0; 4],
             clicks,
             cancelled: false,
             escaped: false,

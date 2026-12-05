@@ -1,17 +1,30 @@
-//! Dialog surface: modal by default, or non-modal via [`Dialog::modal`] (`false`), and optionally
-//! draggable by its header via [`Dialog::movable`]. Whether it's open is the app's; a modal
-//! dialog's focus lifecycle is Rune's modal stack (`runtime/input/modal_focus.rs`), as Desktop's
-//! dialog stack has it (`ui/src/context/dialog-machine.ts`): the top modal holds the trap, opens
-//! on its content and hands focus back to where it was before it opened.
-use rune::{Anim, Cursor, Drag, El, Phase, TextStyle, Tx, col, el, row, text};
+//! Dialog surface: modal by default, or non-modal via [`Dialog::modal`] (`false`), optionally
+//! draggable by its header via [`Dialog::movable`], optionally corner-resizable via
+//! [`Dialog::resizable`], and optionally carrying a pinned action band via [`Dialog::footer`].
+//! Whether it's open is the app's; a modal dialog's focus lifecycle is Rune's modal stack
+//! (`runtime/input/modal_focus.rs`), as Desktop's dialog stack has it
+//! (`ui/src/context/dialog-machine.ts`): the top modal holds the trap, opens on its content and
+//! hands focus back to where it was before it opened.
+use std::any::Any;
+use std::rc::Rc;
+
+use rune::{Anim, Color, Cursor, Direction, Drag, El, Icon, Phase, TextStyle, Tx, col, el, icon, row, text};
 use super::overlay::scrim_key;
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 type ClosePolicy = Box<dyn FnOnce(El, bool, bool) -> El>;
+type MoveFn = Rc<dyn Fn(&mut dyn Any, [f32; 2])>;
+type ResizeAttach = Box<dyn FnOnce(El, [f32; 2], Option<([f32; 2], MoveFn)>) -> El>;
 
 struct Movable {
     offset: [f32; 2],
+    on_move: MoveFn,
     attach: Box<dyn FnOnce(El) -> El>,
+}
+
+struct Resizable {
+    size: [f32; 2],
+    attach: ResizeAttach,
 }
 
 fn finite_or_zero(v: f32) -> f32 {
@@ -22,7 +35,23 @@ fn sanitize_offset([x, y]: [f32; 2]) -> [f32; 2] {
     [finite_or_zero(x), finite_or_zero(y)]
 }
 
+fn sanitize_dim(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { fallback }
+}
+
+fn sanitize_size([w, h]: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
+    [sanitize_dim(w, fallback[0]), sanitize_dim(h, fallback[1])]
+}
+
+const DEFAULT_WIDTH: f32 = 480.0;
 const DEFAULT_HEIGHT: f32 = 368.0;
+const RESIZE_HANDLE_SIZE: f32 = 16.0;
+
+static RESIZE_GRIP: Icon = Icon {
+    name: "kit-dialog-resize-grip",
+    view: 16.0,
+    body: r#"<path d="M5.5 13L13 5.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><path d="M9.5 13L13 9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
+};
 
 #[derive(Clone, Copy)]
 enum DialogHeight {
@@ -47,14 +76,18 @@ pub struct Dialog {
     button: Option<Box<dyn FnOnce(El) -> El>>,
     close_button: bool,
     close_variant: IconButtonVariant,
+    footer: Option<El>,
+    footer_fill: Option<Color>,
     movable: Option<Movable>,
+    resizable: Option<Resizable>,
 }
 impl Dialog {
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
-            modal: true, outside: true, width: 480.0, height: DialogHeight::Fixed(DEFAULT_HEIGHT), header: true,
+            modal: true, outside: true, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT), header: true,
             close_label: None, close_disabled: false, close: None, button: None,
-            close_button: true, close_variant: IconButtonVariant::Ghost, movable: None }
+            close_button: true, close_variant: IconButtonVariant::Ghost,
+            footer: None, footer_fill: None, movable: None, resizable: None }
     }
     pub fn open(mut self, open: bool) -> Self { self.open = open; self }
     /// Whether the dialog opens as a modal (`true` by default). With `false`, it opens without a
@@ -104,19 +137,106 @@ impl Dialog {
         on_move: impl Fn(&mut S, [f32; 2]) + 'static,
     ) -> Self {
         let start = sanitize_offset(offset);
+        let on_move = Rc::new(on_move);
+        let move_header = Rc::clone(&on_move);
+        let move_any: MoveFn = Rc::new(move |any: &mut dyn Any, at| {
+            if let Some(s) = any.downcast_mut::<S>() {
+                on_move(s, at);
+            }
+        });
         self.movable = Some(Movable {
             offset: start,
+            on_move: move_any,
             attach: Box::new(move |header| {
                 header.cursor(Cursor::Grab).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
                     Phase::Down => d.set_data_xy(start),
                     Phase::Move => {
                         let [ox, oy] = d.data_xy();
                         tx.instant();
-                        on_move(s, sanitize_offset([ox + d.dx, oy + d.dy]));
+                        move_header(s, sanitize_offset([ox + d.dx, oy + d.dy]));
                     }
                     Phase::Up if d.cancelled() => {
                         tx.instant();
-                        on_move(s, d.data_xy());
+                        move_header(s, d.data_xy());
+                    }
+                    Phase::Up => {}
+                })
+            }),
+        });
+        self
+    }
+    /// Sizes the panel to `size` (`[width, height]` in points) and places a 16×16 corner grip in
+    /// the bottom-right corner (mirrored to bottom-left in RTL) painted in `k.c.icon_muted` with
+    /// [`Cursor::ResizeNwse`] ([`Cursor::ResizeNesw`] in RTL). Negative components clamp to
+    /// `0.0`, and non-finite components fall back to the dialog's configured width/height (480×368
+    /// by default).
+    ///
+    /// `on_resize` receives the proposed `[width, height]` (clamped at `0.0`) and returns the
+    /// clamped `[width, height]` stored by the app. When [`Self::movable`] is also set (in
+    /// either call order), the drag pins the top-left corner (top-right in RTL) by shifting
+    /// `movable`'s offset by half the clamped size delta so the panel does not drift past
+    /// min/max bounds, and a cancelled drag (Escape, window focus loss, cancelled touch) restores
+    /// both size and offset immediately. Without [`Self::movable`], the dialog resizes
+    /// symmetrically around its centre (`start + 2 * delta`) so the dragged corner tracks the
+    /// pointer 1:1.
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool, at: [f32; 2], size: [f32; 2] }
+    /// # let s = App { open: true, at: [0.0, 0.0], size: [480.0, 360.0] };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("issues", "Import issues")
+    ///     .open(s.open)
+    ///     .modal(false)
+    ///     .movable(s.at, |s: &mut App, at| s.at = at)
+    ///     .resizable(s.size, |s: &mut App, next| {
+    ///         s.size = [next[0].clamp(280.0, 900.0), next[1].clamp(200.0, 700.0)];
+    ///         s.size
+    ///     })
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn resizable<S: 'static>(
+        mut self,
+        size: [f32; 2],
+        on_resize: impl Fn(&mut S, [f32; 2]) -> [f32; 2] + 'static,
+    ) -> Self {
+        self.resizable = Some(Resizable {
+            size,
+            attach: Box::new(move |handle, start_size, movable| {
+                let start_offset = movable.as_ref().map_or([0.0, 0.0], |(o, _)| *o);
+                let move_fn = movable.map(|(_, f)| f);
+                handle.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
+                    Phase::Down => {
+                        d.set_data_rect([start_size[0], start_size[1], start_offset[0], start_offset[1]]);
+                    }
+                    Phase::Move => {
+                        let [sw, sh, ox, oy] = d.data_rect();
+                        let rtl = d.direction() == Direction::Rtl;
+                        let dx = if rtl { -d.dx } else { d.dx };
+                        let scale = if move_fn.is_some() { 1.0 } else { 2.0 };
+                        let proposed = [
+                            sanitize_dim(sw + dx * scale, sw),
+                            sanitize_dim(sh + d.dy * scale, sh),
+                        ];
+                        tx.instant();
+                        let clamped = sanitize_size(on_resize(s, proposed), [sw, sh]);
+                        if let Some(on_move) = move_fn.as_ref() {
+                            let dw = clamped[0] - sw;
+                            let dh = clamped[1] - sh;
+                            let next_ox = if rtl { ox - dw * 0.5 } else { ox + dw * 0.5 };
+                            let next_oy = oy + dh * 0.5;
+                            on_move(s, sanitize_offset([next_ox, next_oy]));
+                        }
+                    }
+                    Phase::Up if d.cancelled() => {
+                        let [sw, sh, ox, oy] = d.data_rect();
+                        tx.instant();
+                        on_resize(s, [sw, sh]);
+                        if let Some(on_move) = move_fn.as_ref() {
+                            on_move(s, [ox, oy]);
+                        }
                     }
                     Phase::Up => {}
                 })
@@ -234,6 +354,30 @@ impl Dialog {
     ///     .build(&kit, &mut layer);
     /// ```
     pub fn close_variant(mut self, variant: IconButtonVariant) -> Self { self.close_variant = variant; self }
+    /// Places a non-shrinking action band below the body, separated by a `k.c.border_base` top
+    /// divider (`k.divider_thickness()`) and padded with [`DialogMetrics::padding`](crate::DialogMetrics::padding),
+    /// with `footer` aligned to the logical end. The band keeps its height while the body shrinks
+    /// and scrolls in both fixed-height ([`Self::height`]) and [`Self::fit`] dialogs.
+    ///
+    /// ```
+    /// # use rune_kit::{Button, ButtonVariant, Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("rename", "Rename layer")
+    ///     .open(s.open)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .footer(rune::row().gap(8.0)
+    ///         .child(Button::new("Cancel").on_press(|s: &mut App| s.open = false).build(&kit))
+    ///         .child(Button::new("Rename").variant(ButtonVariant::Submit).build(&kit)))
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn footer(mut self, footer: El) -> Self { self.footer = Some(footer); self }
+    /// Fills the [`Self::footer`] band out to the panel's rounded bottom corners
+    /// ([`DialogMetrics::radius`](crate::DialogMetrics::radius)). Ignored when no footer is set;
+    /// without it the band shows the panel's own fill.
+    pub fn footer_fill(mut self, fill: Color) -> Self { self.footer_fill = Some(fill); self }
     /// Requests to dismiss the dialog: the header's close button, Escape, and outside clicks
     /// (when [`Self::modal`] and [`Self::click_outside`] are true). Without it a modal dialog
     /// still opens with its focus trap, leaves out the close button, and closes only from its
@@ -254,12 +398,25 @@ impl Dialog {
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) {
         if !self.open { return; }
         let dm = k.dialog_metrics();
+        let fallback_w = sanitize_dim(self.width, DEFAULT_WIDTH);
+        let fallback_h = match self.height {
+            DialogHeight::Fixed(h) => h,
+            DialogHeight::Fit => DEFAULT_HEIGHT,
+        };
+        let (width, height, resize_start) = match self.resizable.as_ref() {
+            Some(r) => {
+                let size = sanitize_size(r.size, [fallback_w, fallback_h]);
+                (size[0], DialogHeight::Fixed(size[1]), Some(size))
+            }
+            None => (self.width, self.height, None),
+        };
         let body = col().key("body").w_full().shrink().min_h(0.0).children(self.body);
-        let (mut panel, body) = match self.height {
+        let (mut panel, body) = match height {
             DialogHeight::Fit => (col(), body),
             DialogHeight::Fixed(h) => (col().h(h), body.grow(1.0)),
         };
-        let offset = self.movable.as_ref().map(|m| m.offset);
+        let movable_state = self.movable.as_ref().map(|m| (m.offset, Rc::clone(&m.on_move)));
+        let offset = movable_state.as_ref().map(|(o, _)| *o);
         if self.header {
             let title_font = dm.title.unwrap_or_else(|| {
                 if self.description.is_some() { TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0) }
@@ -294,10 +451,34 @@ impl Dialog {
             }
             panel = panel.child(header);
         }
+        panel = panel.child(body);
+        if let Some(footer) = self.footer {
+            let mut band = row()
+                .key("footer")
+                .w_full()
+                .padding(dm.padding)
+                .items_center()
+                .justify_end()
+                .border_sides([k.divider_thickness(), 0.0, 0.0, 0.0], k.c.border_base)
+                .child(footer);
+            if let Some(fill) = self.footer_fill {
+                band = band.fill(fill).corners([0.0, 0.0, dm.radius, dm.radius]);
+            }
+            panel = panel.child(band);
+        }
+        if let (Some(resizable), Some(start_size)) = (self.resizable, resize_start) {
+            let handle = icon(&RESIZE_GRIP, RESIZE_HANDLE_SIZE)
+                .key("resize")
+                .pin(None, None, Some(0.0), Some(0.0))
+                .color(k.c.icon_muted)
+                .cursor(Cursor::ResizeNwse)
+                .mirror_in_rtl()
+                .a11y_hidden();
+            panel = panel.child((resizable.attach)(handle, start_size, movable_state));
+        }
         panel = panel.description(self.description.unwrap_or_default());
         let mut panel = k.elevate(panel.key(format!("{}-dialog", self.key)).role("dialog").label(self.title)
-            .w_full().max_w(self.width).shrink().min_h(0.0).radius(dm.radius).fill(k.c.layer_01)
-            .child(body)
+            .w_full().max_w(width).shrink().min_h(0.0).radius(dm.radius).fill(k.c.layer_01)
             .token_motion(k.motion.overlay), &k.elevation.overlay);
         if let Some([ox, oy]) = offset {
             panel = panel.offset(ox, oy).offset_motion(Anim::INSTANT);
@@ -322,3 +503,7 @@ impl Dialog {
 #[cfg(test)]
 #[path = "dialog_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dialog_footer_resize_tests.rs"]
+mod footer_resize_tests;
