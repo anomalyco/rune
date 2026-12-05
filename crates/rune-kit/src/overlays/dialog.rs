@@ -78,6 +78,7 @@ pub struct Dialog {
     close_variant: IconButtonVariant,
     footer: Option<El>,
     footer_fill: Option<Color>,
+    preserve_focus_on_body_press: bool,
     movable: Option<Movable>,
     resizable: Option<Resizable>,
 }
@@ -87,7 +88,8 @@ impl Dialog {
             modal: true, outside: true, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT), header: true,
             close_label: None, close_disabled: false, close: None, button: None,
             close_button: true, close_variant: IconButtonVariant::Ghost,
-            footer: None, footer_fill: None, movable: None, resizable: None }
+            footer: None, footer_fill: None, preserve_focus_on_body_press: true,
+            movable: None, resizable: None }
     }
     pub fn open(mut self, open: bool) -> Self { self.open = open; self }
     /// Whether the dialog opens as a modal (`true` by default). With `false`, it opens without a
@@ -378,6 +380,33 @@ impl Dialog {
     /// ([`DialogMetrics::radius`](crate::DialogMetrics::radius)). Ignored when no footer is set;
     /// without it the band shows the panel's own fill.
     pub fn footer_fill(mut self, fill: Color) -> Self { self.footer_fill = Some(fill); self }
+    /// Keeps the currently focused control (such as a [`TextInput`](crate::TextInput)) focused when
+    /// pressing non-interactive areas of the dialog panel, header, body, or footer — `true` by
+    /// default, so clicking static labels or whitespace inside a modal dialog does not blur the
+    /// field and trigger modal focus rescue onto the header's close button. Also preserves focus
+    /// when dragging a [`Self::movable`] header or [`Self::resizable`] grip. Focusable controls,
+    /// `on_key` containers, focusable scroll views, and selectable text inside the dialog still
+    /// take focus and selection normally.
+    ///
+    /// Pass `false` to restore blur-on-empty-press (which triggers modal focus rescue on modal
+    /// dialogs, or clears focus on non-modal dialogs).
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("rename", "Rename layer")
+    ///     .open(s.open)
+    ///     .preserve_focus_on_body_press(false)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn preserve_focus_on_body_press(mut self, preserve: bool) -> Self {
+        self.preserve_focus_on_body_press = preserve;
+        self
+    }
     /// Requests to dismiss the dialog: the header's close button, Escape, and outside clicks
     /// (when [`Self::modal`] and [`Self::click_outside`] are true). Without it a modal dialog
     /// still opens with its focus trap, leaves out the close button, and closes only from its
@@ -415,6 +444,21 @@ impl Dialog {
             DialogHeight::Fit => (col(), body),
             DialogHeight::Fixed(h) => (col().h(h), body.grow(1.0)),
         };
+        if self.preserve_focus_on_body_press {
+            // Full-panel sibling shield below header/body/footer: catches clicks and taps on empty
+            // space or static text without wrapping descendants in `preserve_focus_on_press`, so
+            // interactive descendants (`web_focus` buttons, `on_key` containers like Table/Tree,
+            // focusable scroll views, and selectable text) keep normal press focus and selection.
+            panel = panel.child(
+                el().key("surface-shield")
+                    .role("none")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .a11y_hidden()
+                    .focusable(false)
+                    .preserve_focus_on_press(true)
+                    .on_press_tx_any(|tx| tx.live_only()),
+            );
+        }
         let movable_state = self.movable.as_ref().map(|m| (m.offset, Rc::clone(&m.on_move)));
         let offset = movable_state.as_ref().map(|(o, _)| *o);
         if self.header {
@@ -447,6 +491,9 @@ impl Dialog {
                 header = header.child(dismiss);
             }
             if let Some(movable) = self.movable {
+                if self.preserve_focus_on_body_press {
+                    header = header.preserve_focus_on_press(true);
+                }
                 header = (movable.attach)(header);
             }
             panel = panel.child(header);
@@ -467,13 +514,16 @@ impl Dialog {
             panel = panel.child(band);
         }
         if let (Some(resizable), Some(start_size)) = (self.resizable, resize_start) {
-            let handle = icon(&RESIZE_GRIP, RESIZE_HANDLE_SIZE)
+            let mut handle = icon(&RESIZE_GRIP, RESIZE_HANDLE_SIZE)
                 .key("resize")
                 .pin(None, None, Some(0.0), Some(0.0))
                 .color(k.c.icon_muted)
                 .cursor(Cursor::ResizeNwse)
                 .mirror_in_rtl()
                 .a11y_hidden();
+            if self.preserve_focus_on_body_press {
+                handle = handle.preserve_focus_on_press(true);
+            }
             panel = panel.child((resizable.attach)(handle, start_size, movable_state));
         }
         panel = panel.description(self.description.unwrap_or_default());
@@ -507,3 +557,7 @@ mod tests;
 #[cfg(test)]
 #[path = "dialog_footer_resize_tests.rs"]
 mod footer_resize_tests;
+
+#[cfg(test)]
+#[path = "dialog_focus_tests.rs"]
+mod focus_tests;
