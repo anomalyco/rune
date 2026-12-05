@@ -8,7 +8,7 @@
 
 use std::rc::Rc;
 
-use rune::{Align, Color, El, Shadow, Side, TextStyle, Transition, Tx, col, el, row, text};
+use rune::{Align, Color, El, Shadow, Side, TextStyle, Transition, Tx, col, row, text};
 use rune_motion::{Spring, Vec2};
 
 use super::popover::{PopupSurface, fit, raised_with};

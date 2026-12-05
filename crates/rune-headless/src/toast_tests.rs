@@ -132,7 +132,8 @@ fn toast_hover_focus_within_and_escape_callbacks_fire() {
     let mut rt = Runtime::new(App::default(), view, (480.0, 320.0), Env::new(true, 1.0));
     settle(&mut rt);
 
-    let region = find_a11y(&rt.accessibility_json(), "custom-region").expect("custom region");
+    let tree = rt.accessibility_json();
+    let region = find_a11y(&tree, "custom-region").expect("custom region");
     assert_eq!(region["name"], "Alerts");
 
     let rect = find_el(&rt, "job").target;

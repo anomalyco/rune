@@ -334,7 +334,8 @@ fn headless_hover_card_builder_roles_hover_and_escape() {
         s.label = Some("   ");
     });
     settle(&mut rt);
-    let card_node = find_a11y(&rt.accessibility_json(), "preview-card").expect("card node");
+    let tree = rt.accessibility_json();
+    let card_node = find_a11y(&tree, "preview-card").expect("card node");
     assert_eq!(card_node["role"], "group");
     assert!(card_node["name"].is_null());
 
@@ -344,7 +345,8 @@ fn headless_hover_card_builder_roles_hover_and_escape() {
         s.label = Some("File preview");
     });
     settle(&mut rt);
-    let card_node = find_a11y(&rt.accessibility_json(), "preview-card").expect("card node");
+    let tree = rt.accessibility_json();
+    let card_node = find_a11y(&tree, "preview-card").expect("card node");
     assert_eq!(card_node["role"], "dialog");
     assert_eq!(card_node["name"], "File preview");
 
