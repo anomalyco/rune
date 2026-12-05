@@ -4,7 +4,7 @@ use rune_core::tok::TextStyle;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{MiddleFit, MiddleTruncate, fit_middle, fit_middle_by};
-use crate::advance;
+use crate::{advance, with_fonts};
 
 fn style() -> TextStyle {
     TextStyle::new(13.0, 400.0).lh(16.0)
@@ -43,6 +43,7 @@ fn middle_truncate_defaults_builders_and_literals() {
 
 #[test]
 fn fit_middle_empty_and_fitting_inputs_borrow_unchanged() {
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
     let s = style();
     let opts = MiddleTruncate::tail(4).ellipsis("...");
 
@@ -66,6 +67,7 @@ fn fit_middle_empty_and_fitting_inputs_borrow_unchanged() {
 
 #[test]
 fn fit_middle_ascii_preserves_requested_tail_and_shrinks_prefix() {
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
     let s = style();
     let text = "quarterly_financial_report_v3.pdf";
     let opts = MiddleTruncate::tail(7).ellipsis("...");
@@ -109,6 +111,7 @@ fn fit_middle_ascii_preserves_requested_tail_and_shrinks_prefix() {
 
 #[test]
 fn fit_middle_falls_back_to_end_truncation_when_narrower_than_ellipsis_plus_tail() {
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
     let s = style();
     let text = "quarterly_financial_report_v3.pdf";
     let opts = MiddleTruncate::tail(14).ellipsis("...");
@@ -201,6 +204,7 @@ fn fit_middle_custom_ellipsis_lengths_including_empty_and_multibyte() {
     }
 
     // Real shaper check with multi-byte and empty ellipsis.
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
     let s = style();
     let long = "very_long_attachment_filename_final_v3.pdf";
     for ellipsis in ["...", " ⋯ ", "»", ""] {
@@ -251,6 +255,9 @@ fn fit_middle_multibyte_utf8_cjk_combining_and_emoji_respect_grapheme_boundaries
         .map(|(i, _)| i)
         .chain([mixed.len()])
         .collect();
+    // Pin thread-scoped default fonts so concurrent tests calling TextSystem::new with other
+    // sans families cannot swap the process-wide measurer between fit_middle() and advance().
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
     let s = style();
     let full_w = advance(mixed, s);
     for tail in [None, Some(0), Some(5), Some(12), Some(99)] {
@@ -268,7 +275,7 @@ fn fit_middle_multibyte_utf8_cjk_combining_and_emoji_respect_grapheme_boundaries
             assert!(fit.head <= fit.tail);
             if fit.truncated {
                 let out = fit.format(mixed, "...");
-                assert_eq!(fit.width, advance(&out, s));
+                assert_eq!(fit.width, advance(&out, s), "tail={tail:?} w={w} out={out:?}");
             }
             w += 11.0;
         }
