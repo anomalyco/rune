@@ -174,4 +174,134 @@ impl Tx {
         }
         super::hover::path_matches_within(path, key)
     }
+
+    /// Synchronous visual-line position `(line, total)` (0-based `line < total`, `total >= 1`) of
+    /// the focused text field's caret when that field matches `key` (a key or `/`-separated key
+    /// path, as [`Runtime::text_line`](crate::Runtime::text_line) resolves it).
+    ///
+    /// Uses the field's live shaped layout, current caret byte offset (or active IME preedit
+    /// caret), and [`Affinity`](crate::text::parley::Affinity) so callers inside
+    /// [`El::on_input_key`](crate::El::on_input_key) can distinguish soft-wrap boundaries
+    /// (`Affinity::Upstream` at the end of line `n` vs `Affinity::Downstream` at the start of line
+    /// `n + 1`) before the editor consumes `Up` or `Down`. An empty or single-line field returns
+    /// `Some((0, 1))`; after an explicit `\n`, both affinities report the new line. Also readable
+    /// in capture, preview, layer, and window key handlers while the field holds focus.
+    ///
+    /// Returns `None` when `key` is empty, does not match the focused text field, the field is
+    /// unmounted (including scrolled out of a virtual list), exiting, secure, not yet laid out, or
+    /// outside key dispatch. See [`Tx::input_at_visual_edge`] for history navigation, and
+    /// [`Runtime::input_visual_line`](crate::Runtime::input_visual_line) to query any mounted
+    /// field outside a handler.
+    pub fn input_visual_line(&self, key: &str) -> Option<(usize, usize)> {
+        let snap = self.cold()?.input_visual.as_deref()?;
+        snap.matches(key).then(|| snap.visual_line())
+    }
+
+    /// Whether the focused text field matching `key` currently has its caret on the first visual
+    /// line (`top == true`) or the last visual line (`top == false`), respecting soft wrapping,
+    /// explicit line breaks, and [`Affinity`](crate::text::parley::Affinity).
+    ///
+    /// Equivalent to checking `line == 0` / `line + 1 >= total` on [`Tx::input_visual_line`],
+    /// without scanning every paragraph of a multi-paragraph document. Returns `Some(true)` for
+    /// both edges on an empty or single-line field, and `None` whenever [`Tx::input_visual_line`]
+    /// returns `None`.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, col, text_input};
+    /// # struct S { edit: TextEdit, history_up: usize }
+    /// # fn view(s: &S, _: &mut Cx<S>) -> El {
+    /// col().size(200.0, 120.0).child(
+    ///     text_input(&s.edit, TextStyle::new(14.0, 400.0)).key("prompt").w_full()
+    ///         .on_edit(|s: &mut S| &mut s.edit)
+    ///         .on_input_key(|s: &mut S, ev, tx| {
+    ///             if ev.key == Key::Up && tx.input_at_visual_edge("prompt", true) == Some(true) {
+    ///                 s.history_up += 1;
+    ///                 return true;
+    ///             }
+    ///             false
+    ///         }),
+    /// )
+    /// # }
+    /// # let mut edit = TextEdit::new("first\nsecond");
+    /// # edit.focused = true;
+    /// # edit.set_caret(0);
+    /// # let mut rt = Runtime::new(S { edit, history_up: 0 }, view, (200.0, 120.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+    /// # rt.frame(0.0);
+    /// # assert_eq!(rt.state.history_up, 1);
+    /// ```
+    pub fn input_at_visual_edge(&self, key: &str, top: bool) -> Option<bool> {
+        let snap = self.cold()?.input_visual.as_deref()?;
+        snap.matches(key).then(|| snap.at_visual_edge(top))
+    }
+
+    pub(crate) fn replace_input_visual(
+        &mut self,
+        snapshot: Option<std::rc::Rc<InputVisualSnapshot>>,
+    ) -> Option<std::rc::Rc<InputVisualSnapshot>> {
+        match (self.cold.as_deref_mut(), snapshot) {
+            (Some(cold), next) => std::mem::replace(&mut cold.input_visual, next),
+            (None, Some(next)) => self.cold_mut().input_visual.replace(next),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Snapshot of the focused mounted text field's layout and live caret during key dispatch,
+/// backing [`Tx::input_visual_line`] and [`Tx::input_at_visual_edge`] with zero eager paragraph
+/// scanning when unused.
+#[derive(Clone)]
+pub(crate) struct InputVisualSnapshot {
+    pub(crate) path: String,
+    pub(crate) key: Option<String>,
+    pub(crate) source: InputVisualSource,
+    pub(crate) caret: usize,
+    pub(crate) affinity: crate::text::parley::Affinity,
+}
+
+#[derive(Clone)]
+pub(crate) enum InputVisualSource {
+    Layout(crate::text::TextLayout),
+    Computed(usize, usize),
+}
+
+impl std::fmt::Debug for InputVisualSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputVisualSnapshot")
+            .field("path", &self.path)
+            .field("key", &self.key)
+            .field("caret", &self.caret)
+            .field("affinity", &self.affinity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InputVisualSnapshot {
+    fn matches(&self, selector: &str) -> bool {
+        if selector.is_empty() {
+            return false;
+        }
+        self.path == selector
+            || crate::flight::selects(selector, &self.path, self.key.as_deref())
+            || (selector.contains('/')
+                && (self.path.strip_suffix(selector).is_some_and(|head| head.ends_with('/'))
+                    || crate::runtime::element_path::keyed_suffix_matches(&self.path, selector)))
+    }
+
+    pub(crate) fn visual_line(&self) -> (usize, usize) {
+        match &self.source {
+            InputVisualSource::Layout(laid) => laid.view().visual_line(self.caret, self.affinity),
+            InputVisualSource::Computed(line, total) => (*line, *total),
+        }
+    }
+
+    pub(crate) fn at_visual_edge(&self, top: bool) -> bool {
+        match &self.source {
+            InputVisualSource::Layout(laid) => laid.view().at_visual_edge(self.caret, self.affinity, top),
+            InputVisualSource::Computed(line, total) => {
+                if top { *line == 0 } else { *line + 1 >= *total }
+            }
+        }
+    }
 }

@@ -90,6 +90,90 @@ impl RuntimeCore {
             next: next.map(|d| model(d)),
         })
     }
+
+    fn input_caret_display_index(
+        inp: &crate::el::InputSpec,
+        spec: &crate::el::TextSpec,
+        live: Option<&crate::edit::TextEdit>,
+    ) -> (usize, parley::Affinity) {
+        let e = live.unwrap_or(&inp.edit);
+        let raw = if let Some(live) = live {
+            if live.text == inp.edit.text && live.preedit() == inp.edit.preedit() {
+                if live.preedit().is_some() {
+                    caret_index(&inp.edit, &spec.content)
+                } else {
+                    let focus = inp.edit.text.floor_char_boundary(live.focus.min(inp.edit.text.len()));
+                    inp.edit.display_index(focus).min(spec.content.len())
+                }
+            } else {
+                caret_index(live, &spec.content)
+            }
+        } else {
+            caret_index(&inp.edit, &spec.content)
+        };
+        (spec.content.floor_char_boundary(raw), e.affinity)
+    }
+
+    fn node_input_visual(
+        &self,
+        i: usize,
+        live: Option<&crate::edit::TextEdit>,
+    ) -> Option<crate::el::InputVisualSnapshot> {
+        if self.subtree_exiting(i) || self.subtree_unmounted(i) {
+            return None;
+        }
+        if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
+            .any(|k| self.tree.nodes[k].is_secure())
+        {
+            return None;
+        }
+        let n = &self.tree.nodes[i];
+        let (inp, spec) = (n.input.as_deref()?, n.text.as_deref()?);
+        if live.is_some_and(crate::edit::TextEdit::is_secure) {
+            return None;
+        }
+        let (caret, affinity) = Self::input_caret_display_index(inp, spec, live);
+        let source = if let Some(g) = inp.geometry.as_deref() {
+            let (line, total) = crate::el::TextGeometryLine::visual_line(g, &spec.content, caret, affinity)?;
+            crate::el::InputVisualSource::Computed(line, total)
+        } else {
+            crate::el::InputVisualSource::Layout(n.text_layout.clone()?)
+        };
+        Some(crate::el::InputVisualSnapshot {
+            path: n.path.clone(),
+            key: n.key.clone(),
+            source,
+            caret,
+            affinity,
+        })
+    }
+
+    /// Snapshot of the currently focused mounted non-secure text field for synchronous
+    /// `Tx::input_visual_line` and `Tx::input_at_visual_edge` queries during key dispatch.
+    pub(in crate::runtime) fn focused_input_visual_for(
+        &self,
+        live: Option<&crate::edit::TextEdit>,
+    ) -> Option<std::rc::Rc<crate::el::InputVisualSnapshot>> {
+        let i = self.focused_index()?;
+        self.node_input_visual(i, live).map(std::rc::Rc::new)
+    }
+
+    /// 0-based visual line `(line, total)` holding the caret of the text field named `key`
+    /// (focused or not), accounting for soft wrapping, explicit newlines, IME preedit, and
+    /// [`Affinity`](crate::text::parley::Affinity). Returns `None` when `key` is empty, missing,
+    /// exiting, unmounted, not a text field, secure, or not yet laid out.
+    pub fn input_visual_line(&self, key: &str) -> Option<(usize, usize)> {
+        let i = self.live_named(None, key)?;
+        Some(self.node_input_visual(i, None)?.visual_line())
+    }
+
+    /// Whether the caret of the text field named `key` (focused or not) sits on its first (`top`)
+    /// or last (`!top`) visual line. Returns `None` whenever [`Self::input_visual_line`] returns
+    /// `None`.
+    pub fn input_at_visual_edge(&self, key: &str, top: bool) -> Option<bool> {
+        let i = self.live_named(None, key)?;
+        Some(self.node_input_visual(i, None)?.at_visual_edge(top))
+    }
 }
 
 /// One laid-out visual run of the currently focused non-secure `text_input`, with per-character
@@ -271,3 +355,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "field_lines_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "input_visual_line_tests.rs"]
+mod input_visual_line_tests;

@@ -821,3 +821,43 @@ fn move_line_and_newline_range_boxes_preserve_dev_invariants() {
     assert!(boxes.iter().all(|(bb, _)| bb.x1 > bb.x0 && bb.y1 > bb.y0));
     assert!(boxes[0].0.y0 < boxes[1].0.y0 && boxes[1].0.y0 < boxes[2].0.y0);
 }
+
+#[test]
+fn text_flow_visual_line_and_edge_respect_affinity_and_lazy_runs() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Empty single layout reports (0, 1) and both edges true.
+    let empty = ts.layout_text(&input("", &[], style, TextDir::Fixed(Flow::Ltr)), false, 1.0, Some(120.0), Alignment::Start, None);
+    assert_eq!(empty.view().visual_line(0, Affinity::Downstream), (0, 1));
+    assert!(empty.view().at_visual_edge(0, Affinity::Downstream, true));
+    assert!(empty.view().at_visual_edge(0, Affinity::Downstream, false));
+
+    // Soft-wrapped single layout distinguishes Upstream vs Downstream at wrap boundary.
+    let wrapped = "alpha beta gamma delta epsilon";
+    let tl = ts.layout_text(&input(wrapped, &[], style, TextDir::Fixed(Flow::Ltr)), false, 1.0, Some(90.0), Alignment::Start, None);
+    let TextLayout::Single(ref single) = tl else { panic!("expected single layout") };
+    assert!(single.len() >= 2);
+    let boundary = single.get(0).unwrap().text_range().end;
+    let total = single.len();
+    assert_eq!(tl.view().visual_line(boundary, Affinity::Upstream), (0, total));
+    assert!(tl.view().at_visual_edge(boundary, Affinity::Upstream, true));
+    assert_eq!(tl.view().visual_line(boundary, Affinity::Downstream), (1, total));
+    assert!(!tl.view().at_visual_edge(boundary, Affinity::Downstream, true));
+
+    // Long ASCII paste with unshaped waiting runs counts lines accurately.
+    let lines: Vec<String> = (0..220).map(|i| format!("line {i:03} plain ascii")).collect();
+    let doc = lines.join("\n");
+    let big = ts.layout_text(&input(&doc, &[], style, TextDir::Fixed(Flow::Ltr)), true, 1.0, Some(400.0), Alignment::Start, None);
+    assert_eq!(big.view().visual_line(0, Affinity::Downstream), (0, 220));
+    assert!(big.view().at_visual_edge(0, Affinity::Downstream, true));
+    assert!(!big.view().at_visual_edge(0, Affinity::Downstream, false));
+    let mid_line = 110;
+    let mid_byte = doc.find(&format!("line {mid_line:03}")).unwrap();
+    assert_eq!(big.view().visual_line(mid_byte, Affinity::Downstream), (mid_line, 220));
+    assert!(!big.view().at_visual_edge(mid_byte, Affinity::Downstream, true));
+    assert!(!big.view().at_visual_edge(mid_byte, Affinity::Downstream, false));
+    assert_eq!(big.view().visual_line(doc.len(), Affinity::Downstream), (219, 220));
+    assert!(!big.view().at_visual_edge(doc.len(), Affinity::Downstream, true));
+    assert!(big.view().at_visual_edge(doc.len(), Affinity::Downstream, false));
+}

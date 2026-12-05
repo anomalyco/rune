@@ -5,6 +5,13 @@ impl RuntimeCore {
     /// Offer a logical key that already passed `held_gate` to the app, the focused
     /// input's handler, focus traversal and the focused editor, in that order.
     pub(in crate::runtime) fn route_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> input::KeyOutcome {
+        let prev_visual = one.replace_input_visual(self.focused_input_visual_for(None));
+        let outcome = self.route_key_inner(app, ev, repeat, one);
+        one.replace_input_visual(prev_visual);
+        outcome
+    }
+
+    fn route_key_inner(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> input::KeyOutcome {
         use input::KeyOutcome::{Handled, Ignored, Scrolled};
         let physical_key = one.physical_key;
         one.by_keys = true;
@@ -249,13 +256,25 @@ impl RuntimeCore {
         let Some((f, access, input_budget)) = self.focused_input().and_then(|input| Some((input.key.clone()?, input.access.clone(), input.input_budget))) else {
             return false;
         };
-        let before = (!self.edit.caret_follow && self.edit.caret_follow_check.is_none()).then(|| {
-            let path = self.kbd.focus.owned()?;
-            Some(match &access {
-                Some(access) => selection::caret::CaretFollowCheck::new(path, access(app.states())),
-                None => selection::caret::CaretFollowCheck::new(path, &self.focused_input()?.edit),
-            })
-        }).flatten();
+        let need_before = !self.edit.caret_follow && self.edit.caret_follow_check.is_none();
+        let can_read_live = self.edit.caret_follow_check.is_none()
+            && (need_before || self.focused_index().is_some());
+        let (before, visual) = match (&access, can_read_live) {
+            (Some(access), true) => {
+                let edit = access(app.states());
+                let before = need_before
+                    .then(|| self.kbd.focus.owned().map(|path| selection::caret::CaretFollowCheck::new(path, edit)))
+                    .flatten();
+                (before, self.focused_input_visual_for(Some(edit)))
+            }
+            _ => {
+                let before = need_before
+                    .then(|| Some(selection::caret::CaretFollowCheck::new(self.kbd.focus.owned()?, &self.focused_input()?.edit)))
+                    .flatten();
+                (before, self.focused_input_visual_for(None))
+            }
+        };
+        let prev_visual = one.replace_input_visual(visual);
         let took = if let Some((access, budget)) = access.as_ref().zip(input_budget) {
             let overrides = selection::click::ViewEditOverrides { input_budget: Some(budget), ..Default::default() };
             let saved = selection::click::SavedEditOverrides::apply(access(app.states()), overrides);
@@ -264,6 +283,7 @@ impl RuntimeCore {
         } else {
             Tx::took(f(app.states(), ev, one), one)
         };
+        one.replace_input_visual(prev_visual);
         if !took {
             return false;
         }
