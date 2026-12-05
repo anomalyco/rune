@@ -83,6 +83,13 @@ pub(crate) struct FrameInner {
     /// Monotonic latest-wins ticket advanced by `Pixels::replace`/`set`, `store_mips`, and
     /// `ImageCache::rgba_into`, so an older off-thread mip build never overwrites a newer frame.
     ticket: AtomicU64,
+    /// Dedicated wake sources belonging to derived `Pixels::with_animation_control` handles.
+    derived: crate::animated::control::DerivedSources,
+}
+
+fn next_pixels_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Weak reference to a `Pixels`' frame storage and live source, used by off-thread
@@ -147,6 +154,7 @@ fn store_mips_if_current_inner(
     };
     drop(replaced);
     source.notify();
+    inner.derived.notify();
     true
 }
 
@@ -166,6 +174,9 @@ pub struct Pixels {
     /// anything draws them, and a view that asks for the image again on its next build gets it
     /// back instead of fetching it anew.
     keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Optional per-view animation transport control attached via
+    /// [`Pixels::with_animation_control`].
+    pub(crate) control: Option<crate::animated::AnimationControl>,
 }
 
 impl std::fmt::Debug for Pixels {
@@ -186,19 +197,20 @@ impl Default for Pixels {
 
 impl Pixels {
     fn with_frame(frame: Frame) -> Pixels {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let generation = frame.generation;
         Pixels {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            id: next_pixels_id(),
             inner: Arc::new(FrameInner {
                 frame: Mutex::new(frame),
                 generation: AtomicU64::new(generation),
                 ticket: AtomicU64::new(0),
+                derived: crate::animated::control::DerivedSources::default(),
             }),
             source: rune_core::live::Source::new(0),
             url: None,
             srcset: None,
             keep: None,
+            control: None,
         }
     }
 
@@ -238,6 +250,46 @@ impl Pixels {
     pub(crate) fn keeping(mut self, keep: Arc<dyn std::any::Any + Send + Sync>) -> Pixels {
         self.keep = Some(keep);
         self
+    }
+
+    /// Returns a derived `Pixels` handle sharing this buffer's decoded frames and cache lifetime,
+    /// with its own atlas identity, wake source, and per-view
+    /// [`AnimationControl`](crate::AnimationControl).
+    ///
+    /// Transport mutations on `control` wake only windows and overlays rendering views linked to
+    /// `control` via `live_latch`, with zero view rebuilds and without affecting uncontrolled
+    /// handles sharing the same underlying image. Transport calls made before async decode
+    /// finishes are honored immediately on the first rendered frame.
+    pub fn with_animation_control(&self, control: &crate::animated::AnimationControl) -> Pixels {
+        let source = rune_core::live::Source::new(0);
+        self.inner.derived.add(&source);
+        control.attach(&self.inner, &source);
+        let decoded = {
+            let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            match &frame.data {
+                FrameData::Mips(decoded) => Some(Arc::clone(decoded)),
+                FrameData::Empty | FrameData::Rgba(..) | FrameData::SharedRgba(..) => None,
+            }
+        };
+        if let Some(decoded) = decoded
+            && let Some(motion) = &decoded.motion
+        {
+            motion.attach_extra_source(&source);
+        }
+        Pixels {
+            id: next_pixels_id(),
+            inner: Arc::clone(&self.inner),
+            source,
+            url: self.url.clone(),
+            srcset: self.srcset.clone(),
+            keep: self.keep.clone(),
+            control: Some(control.clone()),
+        }
+    }
+
+    pub(crate) fn notify_all(&self) {
+        self.source.notify();
+        self.inner.derived.notify();
     }
 
     /// The URL ([`ImageCache::url`](crate::ImageCache::url)) or path
@@ -587,9 +639,14 @@ impl Pixels {
             frame.width = width;
             frame.height = height;
             frame.bump_full(&self.inner.generation);
-            std::mem::replace(&mut frame.data, FrameData::Mips(mips))
+            std::mem::replace(&mut frame.data, FrameData::Mips(Arc::clone(&mips)))
         };
         drop(replaced);
+        // Attach derived sources after publishing `frame.data` so a concurrent
+        // `with_animation_control` either sees `Mips` or is observed here.
+        if let Some(motion) = &mips.motion {
+            self.inner.derived.attach_to_motion(motion);
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {

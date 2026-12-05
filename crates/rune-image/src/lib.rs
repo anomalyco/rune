@@ -46,6 +46,7 @@ mod svg;
 #[cfg(test)]
 mod tests;
 
+pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
 pub use cache::ImageCache;
 pub use cache::RgbaError;
@@ -71,6 +72,7 @@ pub use place::PixelsWrap;
 pub use place::SurfaceFit;
 #[doc(hidden)]
 pub use readback::CopyPixels;
+pub use readback::FrameRgba;
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;

@@ -68,7 +68,7 @@ pub enum Backing {
 struct AnimTrack {
     start: f64,
     #[cfg(not(target_arch = "wasm32"))]
-    stream: Option<std::sync::Weak<crate::animated::StreamMotion>>,
+    stream: Option<(u64, std::sync::Weak<crate::animated::StreamMotion>)>,
 }
 
 impl AnimTrack {
@@ -76,13 +76,15 @@ impl AnimTrack {
         Self {
             start,
             #[cfg(not(target_arch = "wasm32"))]
-            stream: _motion.stream_weak(),
+            stream: _motion.stream_id().zip(_motion.stream_weak()),
         }
     }
 
     fn trim(&self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(stream) = self.stream.as_ref().and_then(std::sync::Weak::upgrade) {
+        if let Some((_, stream)) = &self.stream
+            && let Some(stream) = stream.upgrade()
+        {
             stream.trim();
         }
     }
@@ -212,27 +214,32 @@ impl ImageAtlas {
         let bytes: &[u8] = match &data {
             FrameData::Mips(decoded) => {
                 animated = decoded.motion.is_some();
-                let mips: &[crate::Mip] = match (&decoded.motion, now) {
-                    (Some(motion), Some(now)) => {
+                let mips: &[crate::Mip] = match (&decoded.motion, &pixels.control, now) {
+                    (Some(motion), Some(control), now) => {
+                        if motion.is_stream_backed() {
+                            self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(now.unwrap_or(0.0), motion));
+                        }
+                        let target_level = crate::mips::pick_mip_level(&decoded.mips, drawn, filter, limit);
+                        let (mw, mh) = (decoded.mips[target_level].width, decoded.mips[target_level].height);
+                        let existing = self.slots.get(&(pixels.id, target_level))
+                            .filter(|s| s.generation == generation && s.w == mw && s.h == mh && !s.relocate)
+                            .map(|s| s.frame);
+                        let (i, change, streamed) = control.select_for_atlas(motion, now, existing, &pixels.source);
+                        (shown, next) = (i, change);
+                        if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
+                        else if existing == Some(i) { &decoded.mips[..] }
+                        else { motion.eager_frame(&decoded.mips, i) }
+                    }
+                    (Some(motion), None, Some(now)) => {
                         let start = self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(now, motion)).start;
                         let (i, change, streamed) = motion.select(now - start);
                         (shown, next) = (i, change.map(|t| start + t));
-                        if let Some(arc) = streamed {
-                            stream_frame.insert(arc).as_slice()
-                        } else {
-                            motion.eager_frame(&decoded.mips, i)
-                        }
+                        if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
+                        else { motion.eager_frame(&decoded.mips, i) }
                     }
                     _ => &decoded.mips[..],
                 };
-                // Choose the smallest prefiltered level that still covers both device-pixel axes
-                // when linearly filtered. Nearest-neighbour requests mip 0 so downsampled linear
-                // mips never blur hard pixel edges. No mip construction happens on the render thread.
-                if filter == ImageFilter::Linear {
-                    level = crate::mips::select_mip_level(mips, drawn).unwrap_or(0);
-                }
-                // A level past the GPU's largest texture can't go up: draw from the largest that fits.
-                while mips[level].width.max(mips[level].height) > limit && level + 1 < mips.len() { level += 1; }
+                level = crate::mips::pick_mip_level(mips, drawn, filter, limit);
                 let mip = &mips[level];
                 (w, h) = (mip.width, mip.height);
                 &mip.pixels
@@ -465,9 +472,18 @@ impl ImageAtlas {
         if self.starts.is_empty() { return; }
         let starts = &self.starts;
         let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let live_streams: HashSet<u64> = self.starts.iter()
+            .filter(|(id, _)| held.contains(id))
+            .filter_map(|(_, t)| t.stream.as_ref().map(|(sid, _)| *sid))
+            .collect();
         self.starts.retain(|id, track| {
             let keep = held.contains(id);
-            if !keep { track.trim(); }
+            #[cfg(not(target_arch = "wasm32"))]
+            let shared = track.stream.as_ref().is_some_and(|(sid, _)| live_streams.contains(sid));
+            #[cfg(target_arch = "wasm32")]
+            let shared = false;
+            if !keep && !shared { track.trim(); }
             keep
         });
     }
