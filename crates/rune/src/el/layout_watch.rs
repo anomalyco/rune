@@ -102,6 +102,30 @@ impl El {
         { self.handlers.sites.layout = Some(std::panic::Location::caller()); }
         self
     }
+    /// Like [`El::on_layout_tx`], but preserves any previously installed layout handler on this
+    /// element instead of overwriting it.
+    ///
+    /// When no layout handler is installed yet, behaves identically to [`El::on_layout_tx`] with
+    /// zero extra `Rc` indirection. When a handler is already installed, runs the previously
+    /// installed handler first and `f` second, reborrowing state across both layers.
+    #[track_caller]
+    pub fn chain_on_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        h.on_layout = Some(match h.on_layout.take() {
+            Some(prev) => Rc::new(move |mut s, r, tx| {
+                prev(s.reborrow(), r, tx);
+                let flags = super::handlers::take_chain_flags(tx);
+                f(downcast::<S>(s), r, tx);
+                super::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+        });
+        #[cfg(debug_assertions)]
+        if h.sites.layout.is_none() {
+            h.sites.layout = Some(std::panic::Location::caller());
+        }
+        self
+    }
     /// [`El::on_layout_tx`] for a component that doesn't read the app's state, so it works in
     /// any app.
     ///
@@ -184,6 +208,31 @@ impl El {
         self.handlers.on_drawn_layout = Some(Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)));
         #[cfg(debug_assertions)]
         { self.handlers.sites.drawn_layout = Some(std::panic::Location::caller()); }
+        self
+    }
+    /// Like [`El::on_drawn_layout_tx`], but preserves any previously installed drawn-layout
+    /// handler on this element instead of overwriting it.
+    ///
+    /// When no drawn-layout handler is installed yet, behaves identically to
+    /// [`El::on_drawn_layout_tx`] with zero extra `Rc` indirection. When a handler is already
+    /// installed, runs the previously installed handler first and `f` second, reborrowing state
+    /// across both layers.
+    #[track_caller]
+    pub fn chain_on_drawn_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        h.on_drawn_layout = Some(match h.on_drawn_layout.take() {
+            Some(prev) => Rc::new(move |mut s, r, tx| {
+                prev(s.reborrow(), r, tx);
+                let flags = super::handlers::take_chain_flags(tx);
+                f(downcast::<S>(s), r, tx);
+                super::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+        });
+        #[cfg(debug_assertions)]
+        if h.sites.drawn_layout.is_none() {
+            h.sites.drawn_layout = Some(std::panic::Location::caller());
+        }
         self
     }
     /// Called with `true` when this element comes on screen and `false` when it leaves, as a
@@ -290,9 +339,15 @@ impl El {
         self
     }
 
-    #[doc(hidden)]
+    /// Like [`El::on_scroll_offset`], but preserves any previously installed scroll-offset
+    /// observer on this element instead of overwriting it.
+    ///
+    /// When no observer is installed yet, behaves identically to [`El::on_scroll_offset`] with
+    /// zero extra `Rc` indirection. When an observer is already installed, runs the previously
+    /// installed observer first and `f` second.
     pub fn chain_scroll_offset(mut self, f: impl Fn(ScrollPos) + 'static) -> Self {
-        self.handlers.on_scroll_offset = Some(match self.handlers.get_mut_if_some().and_then(|h| h.on_scroll_offset.take()) {
+        let h = &mut *self.handlers;
+        h.on_scroll_offset = Some(match h.on_scroll_offset.take() {
             Some(prev) => Rc::new(move |at| {
                 prev(at);
                 f(at);

@@ -716,4 +716,6 @@ impl El {
 }
 
 #[cfg(test)]
+mod chain_tests;
+#[cfg(test)]
 mod key_tests;
