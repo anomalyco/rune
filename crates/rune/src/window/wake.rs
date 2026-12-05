@@ -163,6 +163,13 @@ pub(crate) trait AnyHost {
     fn has_pending_shared_windows(&self) -> bool { false }
     /// Promotes this host to shared state if needed and returns queued shared secondary windows.
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
+    /// Whether this host has a pending `Tx::focus_window(key)` request.
+    fn has_pending_focus_window(&self) -> bool { false }
+    /// Takes the latest `Tx::focus_window(key)` request and its monotonic call order.
+    fn take_pending_focus_window(&mut self) -> Option<(std::num::NonZeroU64, String)> { None }
+    /// Activates this host's live shown window (restoring minimized targets). Returns `true` when
+    /// a shown window was targeted; overlays, hidden windows, and finished hosts return `false`.
+    fn focus(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// Whether this host has ever created a native window.
     fn has_shown(&self) -> bool { false }
     /// The error that finished this host when its first window couldn't be created.

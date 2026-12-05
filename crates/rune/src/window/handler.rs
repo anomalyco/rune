@@ -370,7 +370,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             // A window or overlay that closed, or an overlay queued via `AppHandle::overlay`,
             // is reconciled before the loop sleeps.
-            if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays()) {
+            if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays() || host.has_pending_focus_window()) {
                 this.cleanup(event_loop);
             }
             #[cfg(not(target_os = "macos"))]
@@ -381,6 +381,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // putting off behind another window's.
             let now = crate::time::now();
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
+            if !event_loop.exiting() && this.hosts.iter().flatten().any(|host| host.has_pending_focus_window()) {
+                this.cleanup(event_loop);
+            }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             let (primary_watch, primary_pending, clipboard_watch, clipboard_pending) =
                 if wayland && !event_loop.exiting() {
