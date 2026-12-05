@@ -159,7 +159,7 @@ impl ThumbnailDecoder {
         let (tw, th) = rune_image::scaled_dimensions(nw.max(1), nh.max(1), max_size);
         let (width, height, rgba) = rune_image::downsample_rgba(uw, uh, rgba, tw, th)
             .map_err(|e| e.to_string())?;
-        Ok(DecodedFrame { width, height, rgba, actual_time: pts.max(0.0) })
+        Ok(DecodedFrame { width, height, rgba, gamut: frame.color.gamut, actual_time: pts.max(0.0) })
     }
 
     fn decode_exact(&mut self, target: f64) -> Result<(ByteFrame, f64), String> {

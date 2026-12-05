@@ -69,6 +69,16 @@ impl PixelBuffer {
                 .as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             );
+            self.0.set_attachment(
+                kCVImageBufferColorPrimariesKey,
+                if color.gamut == ColorGamut::DisplayP3 {
+                    kCVImageBufferColorPrimaries_P3_D65
+                } else {
+                    kCVImageBufferColorPrimaries_ITU_R_709_2
+                }
+                .as_ref(),
+                CVAttachmentMode::ShouldPropagate,
+            );
         }
     }
     #[allow(non_upper_case_globals)] // CoreVideo's public fourcc names.
@@ -134,7 +144,30 @@ impl PixelBuffer {
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_709_2) } => Transfer::Bt709,
             _ => return Err("unsupported transfer function; use sRGB or BT.709 (HDR is not supported)".into()),
         };
-        Ok((size, format, ColorInfo { matrix, transfer }))
+        // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferColorPrimariesKey` is a static `CFString` constant.
+        let primaries = unsafe { b.attachment(kCVImageBufferColorPrimariesKey, null_mut()) };
+        let gamut = match primaries {
+            None => ColorGamut::Srgb,
+            // SAFETY: `kCVImageBufferColorPrimaries_P3_D65` is an immutable static `CFString` constant.
+            Some(v) if unsafe { cf_equal(&v, kCVImageBufferColorPrimaries_P3_D65) } => ColorGamut::DisplayP3,
+            // SAFETY: these `kCVImageBufferColorPrimaries_*` statics are immutable `CFString` constants.
+            Some(v)
+                if unsafe {
+                    cf_equal(&v, kCVImageBufferColorPrimaries_ITU_R_709_2)
+                        || cf_equal(&v, kCVImageBufferColorPrimaries_SMPTE_C)
+                        || cf_equal(&v, kCVImageBufferColorPrimaries_EBU_3213)
+                } =>
+            {
+                ColorGamut::Srgb
+            }
+            _ => {
+                return Err(
+                    "unsupported color primaries; use BT.709, SMPTE-C, EBU-3213 or Display P3 (HDR is not supported)"
+                        .into(),
+                );
+            }
+        };
+        Ok((size, format, ColorInfo { matrix, transfer, gamut }))
     }
     /// Test source only: create a Metal-compatible IOSurface and fill it before publishing.
     /// The production decoder path never locks, reads or copies pixel memory.

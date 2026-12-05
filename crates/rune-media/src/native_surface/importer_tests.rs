@@ -148,7 +148,7 @@ fn surface_importer_imports_bgra_and_nv12_and_caches_by_frame() {
     assert_eq!(nv12.size(), [16, 10]);
     assert_eq!(nv12.upright_size(), [10, 16], "90-degree orientation swaps upright dimensions");
     assert_eq!(nv12.orient(), Orient([0, 1, -1, 0]));
-    assert_eq!(nv12.color(), ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709 });
+    assert_eq!(nv12.color(), ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::Srgb });
     assert_eq!(nv12.frame_id(), 8);
     assert_eq!(nv12.planes().len(), 2);
     assert_eq!(nv12.texture().format(), wgpu::TextureFormat::R8Unorm);

@@ -32,12 +32,49 @@ fn publish(s: &NativeSurface, b: ByteFrame, id: u64, native: bool) {
     s.push_bytes(b, id).unwrap();
 }
 
+fn f16_to_f32(h: u16) -> f32 {
+    let h = u32::from(h);
+    let sign = (h & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let mant = h & 0x03ff;
+    let bits = if exp == 0 {
+        sign | (mant as f32 * (1.0 / 16_777_216.0)).to_bits()
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13) | if mant != 0 { 0x0040_0000 } else { 0 }
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn pixel_f16(bytes: &[u8], width: u32, x: u32, y: u32) -> [f32; 4] {
+    let at = ((y * width + x) * 8) as usize;
+    [
+        f16_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])),
+        f16_to_f32(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]])),
+        f16_to_f32(u16::from_le_bytes([bytes[at + 4], bytes[at + 5]])),
+        f16_to_f32(u16::from_le_bytes([bytes[at + 6], bytes[at + 7]])),
+    ]
+}
+
 fn render_into(
     gpu: &Gpu,
     renderer: &mut SurfaceRenderer,
     draws: &[SurfaceDraw],
     size: (u32, u32),
     format: wgpu::TextureFormat,
+) -> Vec<u8> {
+    let bpp = if format == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 };
+    render_into_bpp(gpu, renderer, draws, size, format, bpp)
+}
+
+fn render_into_bpp(
+    gpu: &Gpu,
+    renderer: &mut SurfaceRenderer,
+    draws: &[SurfaceDraw],
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    bpp: u32,
 ) -> Vec<u8> {
     let (completed, completion) = std::sync::mpsc::channel();
     for d in draws {
@@ -63,7 +100,7 @@ fn render_into(
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let padded_row = (size.0 * 4).div_ceil(256) * 256;
+    let padded_row = (size.0 * bpp).div_ceil(256) * 256;
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("transfer-test-readback"),
         size: (padded_row * size.1) as u64,
@@ -98,7 +135,7 @@ fn render_into(
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-    let row = (size.0 * 4) as usize;
+    let row = (size.0 * bpp) as usize;
     let stride = padded_row as usize;
     let pixels = {
         let data = slice.get_mapped_range().expect("mapped range");
@@ -155,7 +192,7 @@ fn video_transfers_match_reference_in_linear_and_srgb_blend_on(gpu: Gpu) {
         for format in [Format::Nv12Video, Format::Nv12Full] {
             for matrix in [Matrix::Bt601, Matrix::Bt709] {
                 for transfer in [Transfer::Srgb, Transfer::Bt709] {
-                    let color = ColorInfo { matrix, transfer };
+                    let color = ColorInfo { matrix, transfer, gamut: ColorGamut::Srgb };
                     for &codes in nv12_codes {
                         id += 1;
                         publish(
@@ -209,7 +246,7 @@ fn video_transfers_match_reference_in_linear_and_srgb_blend_on(gpu: Gpu) {
 
         // BGRA frames in both transfers and both blend modes, including BT.709 code 54 (-> 70) and partial alpha.
         for transfer in [Transfer::Srgb, Transfer::Bt709] {
-            let color = ColorInfo { matrix: Matrix::Bt709, transfer };
+            let color = ColorInfo { matrix: Matrix::Bt709, transfer, gamut: ColorGamut::Srgb };
             for &v in &[0u8, 3, 16, 32, 51, 54, 64, 128, 192, 235, 255] {
                 id += 1;
                 publish(
@@ -254,7 +291,7 @@ fn video_transfers_match_reference_in_linear_and_srgb_blend_on(gpu: Gpu) {
                 width: 8,
                 height: 8,
                 format: Format::Bgra,
-                color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709 },
+                color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::Srgb },
                 planes: [[54u8, 54, 54, 128].repeat(64), Vec::new()],
             },
             id,
@@ -291,4 +328,146 @@ fn byte_frames_do_not_retain_stale_binds_on(gpu: Gpu) {
         let _ = render_into(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16), wgpu::TextureFormat::Rgba8UnormSrgb);
     }
     assert_eq!(renderer.kept_bind_counts(), vec![0], "one-shot textures must not be retained in Prepared::binds");
+}
+
+on_each_backend!(
+    display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend,
+    display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on_metal,
+    display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on
+);
+fn display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on(gpu: Gpu) {
+    let mut f16_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    let mut lin_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut srgb_renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(!f16_renderer.srgb_blend(), "Rgba16Float defaults to linear blending");
+    assert!(!lin_renderer.srgb_blend());
+    assert!(srgb_renderer.srgb_blend());
+
+    let surface = NativeSurface::new();
+    let mut id = 0u64;
+    #[cfg(target_os = "macos")]
+    let natives: &[bool] = &[false, true];
+    #[cfg(not(target_os = "macos"))]
+    let natives: &[bool] = &[false];
+
+    let bgra_cases: &[([u8; 4], Transfer)] = &[
+        ([0, 0, 255, 255], Transfer::Srgb),      // pure Display P3 red
+        ([0, 255, 0, 255], Transfer::Srgb),      // pure Display P3 green
+        ([0, 0, 255, 128], Transfer::Srgb),      // 50%-alpha Display P3 red
+        ([60, 120, 200, 255], Transfer::Srgb),   // warm Display P3 orange (in-gamut shift)
+        ([60, 120, 200, 128], Transfer::Srgb),   // 50%-alpha warm Display P3 orange
+        ([0, 0, 255, 255], Transfer::Bt709),     // pure Display P3 red with BT.709 transfer
+    ];
+
+    for &native in natives {
+        for &(bgra, transfer) in bgra_cases {
+            id += 1;
+            let color = ColorInfo { matrix: Matrix::Bt709, transfer, gamut: ColorGamut::DisplayP3 };
+            publish(
+                &surface,
+                ByteFrame { width: 8, height: 8, format: Format::Bgra, color, planes: [bgra.repeat(64), Vec::new()] },
+                id,
+                native,
+            );
+            let draws = [draw(&surface, [0.0, 0.0, 8.0, 8.0])];
+            let f16_px = render_into(&gpu, &mut f16_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba16Float);
+            let lin_px = render_into(&gpu, &mut lin_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8UnormSrgb);
+            let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8Unorm);
+
+            let rgb_in = [bgra[2] as f32 / 255.0, bgra[1] as f32 / 255.0, bgra[0] as f32 / 255.0];
+            let a = bgra[3] as f32 / 255.0;
+            let lin_srgb = rune_core::color::linear_p3_to_srgb(rgb_in.map(|x| linear(x, transfer)));
+
+            let got_f16 = pixel_f16(&f16_px, 8, 4, 4);
+            assert!(got_f16.iter().all(|v| v.is_finite()), "NaN/inf on f16: {got_f16:?}");
+            for c in 0..3 {
+                assert!(
+                    (got_f16[c] - lin_srgb[c] * a).abs() < 0.01,
+                    "f16 BGRA native={native} {bgra:?} {transfer:?} ch {c}: got {got_f16:?}, want {:?}",
+                    lin_srgb.map(|v| v * a),
+                );
+            }
+            assert!((got_f16[3] - a).abs() < 0.01);
+
+            if bgra == [0, 0, 255, 255] {
+                assert!(got_f16[0] > 1.2 && got_f16[1] < -0.04 && got_f16[2] < -0.015, "P3 red f16: {got_f16:?}");
+            }
+            if bgra == [0, 255, 0, 255] {
+                assert!(got_f16[0] < -0.22 && got_f16[1] > 1.04 && got_f16[2] < -0.07, "P3 green f16: {got_f16:?}");
+            }
+
+            let got_lin = pixel(&lin_px, 8, 4, 4);
+            let got_srgb = pixel(&srgb_px, 8, 4, 4);
+            let want_lin = lin_srgb.map(|v| srgb_u8(v * a));
+            let want_srgb = lin_srgb.map(|v| (rune_core::color::srgb_encode(v.clamp(0.0, 1.0)) * a * 255.0).round() as u8);
+            for c in 0..3 {
+                assert!(got_lin[c].abs_diff(want_lin[c]) <= 1, "lin BGRA {bgra:?}: got {got_lin:?}, want {want_lin:?}");
+                assert!(got_srgb[c].abs_diff(want_srgb[c]) <= 1, "srgb BGRA {bgra:?}: got {got_srgb:?}, want {want_srgb:?}");
+            }
+            assert_eq!(got_lin[3], bgra[3]);
+            assert_eq!(got_srgb[3], bgra[3]);
+        }
+
+        // Switching gamut in place on the same surface with identical pixels updates uniforms.
+        let orange = [60u8, 120, 200, 255].repeat(64);
+        id += 1;
+        publish(&surface, ByteFrame { width: 8, height: 8, format: Format::Bgra, color: ColorInfo::default(), planes: [orange.clone(), Vec::new()] }, id, native);
+        let srgb_out = pixel(&render_into(&gpu, &mut srgb_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
+        assert_eq!(srgb_out, [200, 120, 60, 255]);
+        id += 1;
+        let p3_info = ColorInfo { gamut: ColorGamut::DisplayP3, ..ColorInfo::default() };
+        publish(&surface, ByteFrame { width: 8, height: 8, format: Format::Bgra, color: p3_info, planes: [orange, Vec::new()] }, id, native);
+        let p3_out = pixel(&render_into(&gpu, &mut srgb_renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8), wgpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
+        assert!(p3_out[0].abs_diff(213) <= 1 && p3_out[1].abs_diff(115) <= 1 && p3_out[2].abs_diff(42) <= 1, "p3_out={p3_out:?}");
+
+        // NV12 Display P3 across both ranges, both matrices, and both transfers.
+        let nv12_samples: &[(Format, [u8; 3])] = &[
+            (Format::Nv12Full, [54, 99, 255]),    // BT.709 pure red
+            (Format::Nv12Full, [182, 30, 12]),    // BT.709 pure green
+            (Format::Nv12Video, [63, 102, 240]),  // BT.709 limited-range red
+            (Format::Nv12Video, [128, 128, 128]), // neutral gray
+        ];
+        for &(format, codes) in nv12_samples {
+            for matrix in [Matrix::Bt601, Matrix::Bt709] {
+                for transfer in [Transfer::Srgb, Transfer::Bt709] {
+                    id += 1;
+                    let color = ColorInfo { matrix, transfer, gamut: ColorGamut::DisplayP3 };
+                    publish(
+                        &surface,
+                        ByteFrame {
+                            width: 8,
+                            height: 8,
+                            format,
+                            color,
+                            planes: [vec![codes[0]; 64], [codes[1], codes[2]].repeat(16)],
+                        },
+                        id,
+                        native,
+                    );
+                    let draws = [draw(&surface, [0.0, 0.0, 8.0, 8.0])];
+                    let f16_px = render_into(&gpu, &mut f16_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba16Float);
+                    let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (8, 8), wgpu::TextureFormat::Rgba8Unorm);
+                    let ref_lin = nv12_reference(codes[0], codes[1], codes[2], format, color);
+                    let got_f16 = pixel_f16(&f16_px, 8, 4, 4);
+                    for c in 0..3 {
+                        assert!(
+                            (got_f16[c] - ref_lin[c]).abs() < 0.01,
+                            "f16 NV12 native={native} {format:?} {matrix:?} {transfer:?} {codes:?}: got {got_f16:?}, ref {ref_lin:?}",
+                        );
+                    }
+                    let want_srgb = ref_lin.map(srgb_u8);
+                    let got_srgb = pixel(&srgb_px, 8, 4, 4);
+                    for c in 0..3 {
+                        assert!(
+                            got_srgb[c].abs_diff(want_srgb[c]) <= 1,
+                            "srgb NV12 native={native} {format:?} {matrix:?} {transfer:?} {codes:?}: got {got_srgb:?}, ref {want_srgb:?}",
+                        );
+                    }
+                    if matrix == Matrix::Bt709 && (codes == [54, 99, 255] || codes == [63, 102, 240]) {
+                        assert!(got_f16[0] > 1.2 && got_f16[1] < -0.04, "NV12 P3 red must be unclamped: {got_f16:?}");
+                    }
+                }
+            }
+        }
+    }
 }

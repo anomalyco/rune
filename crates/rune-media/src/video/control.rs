@@ -340,7 +340,7 @@ fn push_placeholder(surface: &NativeSurface) {
         width: w as u32,
         height: h as u32,
         format: Format::Bgra,
-        color: ColorInfo { matrix: crate::native_surface::Matrix::Bt709, transfer: crate::native_surface::Transfer::Srgb },
+        color: ColorInfo::default(),
         planes: [rgba, Vec::new()],
     };
     surface.push_bytes(frame, u64::MAX).ok();

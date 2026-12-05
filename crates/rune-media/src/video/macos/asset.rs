@@ -16,9 +16,13 @@ use objc2_av_foundation::{
     AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
+};
 use objc2_core_media::{CMTime, CMTimeFlags, kCMTimePositiveInfinity};
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use rune_image::ColorGamut;
 
 /// The source's lowercase extension, if any.
 pub(in crate::video) fn extension(source: &MediaSource) -> Option<String> {
@@ -322,32 +326,53 @@ pub(super) fn image(generator: &AVAssetImageGenerator, at: f64) -> Result<(ByteF
     Ok((bgra(&cg)?, pts))
 }
 
-/// Draws `image` into an 8-bpc 32-bpp sRGB bitmap context configured with `info`.
-fn draw_cgimage(image: &CGImage, info: u32) -> Result<(u32, u32, Vec<u8>), String> {
+/// Selects the destination colour gamut for `image`: Display P3 for wide-gamut RGB sources
+/// (Display P3, Rec.2020, etc.) and sRGB for sRGB, Rec.709, grayscale, or untagged images.
+fn image_gamut(image: &CGImage) -> ColorGamut {
+    if CGImage::color_space(Some(image)).is_some_and(|space| space.is_wide_gamut_rgb()) {
+        ColorGamut::DisplayP3
+    } else {
+        ColorGamut::Srgb
+    }
+}
+
+/// Draws `image` into an 8-bpc 32-bpp bitmap context configured with `info`, preserving wide-gamut
+/// RGB sources in Display P3 and non-wide-gamut sources in sRGB.
+fn draw_cgimage(image: &CGImage, info: u32) -> Result<(u32, u32, Vec<u8>, ColorGamut), String> {
     let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     if w == 0 || h == 0 {
         return Err("decoded an empty frame".into());
     }
+    let gamut = image_gamut(image);
     let mut bytes = vec![0u8; w * h * 4];
-    // SAFETY: `kCGColorSpaceSRGB` is an immutable static CoreGraphics color space name constant.
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
+    // SAFETY: `kCGColorSpaceDisplayP3` and `kCGColorSpaceSRGB` are immutable static CoreGraphics
+    // color space name constants.
+    let space_name = unsafe {
+        if gamut == ColorGamut::DisplayP3 { kCGColorSpaceDisplayP3 } else { kCGColorSpaceSRGB }
+    };
+    let space = CGColorSpace::with_name(Some(space_name));
     // SAFETY: `bytes` has length `w * h * 4` matching 8-bpc 32-bpp `info` with stride `w * 4`, and outlives `context`.
     let context = unsafe { CGBitmapContextCreate(bytes.as_mut_ptr().cast(), w, h, 8, w * 4, space.as_deref(), info) }
         .ok_or("CGBitmapContextCreate failed")?;
     CGContext::draw_image(Some(&context), CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)), Some(image));
     drop(context);
-    Ok((w as u32, h as u32, bytes))
+    Ok((w as u32, h as u32, bytes, gamut))
 }
 
-/// Draws a decoded image into sRGB BGRA bytes (opaque, so premultiplied equals straight).
-fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
+/// Draws a decoded image into BGRA bytes (opaque, so premultiplied equals straight), preserving
+/// Display P3 primaries for wide-gamut sources.
+pub(super) fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
     let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-    let (width, height, bytes) = draw_cgimage(image, info)?;
+    let (width, height, bytes, gamut) = draw_cgimage(image, info)?;
     Ok(ByteFrame {
         width,
         height,
         format: Format::Bgra,
-        color: ColorInfo { matrix: crate::native_surface::Matrix::Bt709, transfer: crate::native_surface::Transfer::Srgb },
+        color: ColorInfo {
+            matrix: crate::native_surface::Matrix::Bt709,
+            transfer: crate::native_surface::Transfer::Srgb,
+            gamut,
+        },
         planes: [bytes, Vec::new()],
     })
 }
@@ -447,14 +472,15 @@ impl ThumbnailDecoder {
                 }
                 Err(err) => return Err(err),
             };
-            let (w, h, bytes) = rgba(&cg)?;
+            let (w, h, bytes, gamut) = rgba(&cg)?;
             let (width, height, rgba) = if w.max(h) > max_size {
                 let (tw, th) = rune_image::scaled_dimensions(w, h, max_size);
+                // Display P3 shares the sRGB transfer curve, so linear-light downsampling is exact.
                 rune_image::downsample_rgba(w, h, bytes, tw, th).map_err(|e| e.to_string())?
             } else {
                 (w, h, bytes)
             };
-            Ok(DecodedFrame { width, height, rgba, actual_time })
+            Ok(DecodedFrame { width, height, rgba, gamut, actual_time })
         })
     }
 }
@@ -471,12 +497,13 @@ fn copy_cgimage(generator: &AVAssetImageGenerator, at: f64) -> Result<(Retained<
     Ok((image, pts))
 }
 
-/// Draws a decoded `CGImage` directly into opaque sRGB RGBA8 bytes (`PremultipliedLast | Order32Big`).
-fn rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>), String> {
+/// Draws a decoded `CGImage` directly into opaque RGBA8 bytes (`PremultipliedLast | Order32Big`),
+/// preserving Display P3 primaries for wide-gamut sources.
+pub(super) fn rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>, ColorGamut), String> {
     let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
-    let (w, h, mut bytes) = draw_cgimage(image, info)?;
+    let (w, h, mut bytes, gamut) = draw_cgimage(image, info)?;
     for px in bytes.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
-    Ok((w, h, bytes))
+    Ok((w, h, bytes, gamut))
 }

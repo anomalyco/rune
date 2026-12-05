@@ -513,7 +513,7 @@ pub(super) unsafe fn picture(t: &IMFMediaType) -> Result<Picture, String> {
             crop,
             natural: (natural[0], natural[1]),
             format: if full { Format::Nv12Full } else { Format::Nv12Video },
-            color: ColorInfo { matrix, transfer: Transfer::Bt709 },
+            color: ColorInfo { matrix, transfer: Transfer::Bt709, gamut: rune_image::ColorGamut::Srgb },
             orient,
             frame_duration: rate.map(|(n, d)| d / n),
         })

@@ -1,2 +1,2 @@
 // Written by `cargo run -p rune --example regen_dxbc` on Windows.
-pub(super) const VIDEO_DXBC_WGSL_BLAKE3: &str = "265a2e8e1fe5f78188ab81b90b818cf3f055b8f7f02ab45f061f0c553ecc3f23";
+pub(super) const VIDEO_DXBC_WGSL_BLAKE3: &str = "1cacbc5c4931d32259998c5be91c3d9782a32b6c6c32aeb74a74876848c8f485";
