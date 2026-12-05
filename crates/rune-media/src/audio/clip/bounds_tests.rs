@@ -57,8 +57,10 @@ fn bounds_validation_covers_valid_and_invalid_ranges() {
         AudioLoopBounds::new().with_playable_range(10..10).validate(100),
         Err(AudioClipError::InvalidRange(_))
     ));
+    #[allow(clippy::reversed_empty_ranges)]
+    let inverted = 50..40;
     assert!(matches!(
-        AudioLoopBounds::new().with_playable_range(50..40).validate(100),
+        AudioLoopBounds::new().with_playable_range(inverted).validate(100),
         Err(AudioClipError::InvalidRange(_))
     ));
     assert!(matches!(
