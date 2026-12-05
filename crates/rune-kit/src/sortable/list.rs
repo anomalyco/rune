@@ -1,225 +1,64 @@
-//! General-purpose grouped/flat sortable list component built on [`SortableState`].
+//! General-purpose grouped/flat/virtualized sortable list component built on [`SortableState`].
 
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{Anim, El, Live, MotionIntent, ScrollSpec, Spring, Transition, Tx, col, el, text};
+use rune::{El, Live, ScrollSpec, Spring, Tx, col, el, text};
 
 use super::handlers::{
     DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler, StateAccess,
     wire_item_handlers,
 };
+pub use super::items::{
+    DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup,
+    SortableItem, drag_count_badge_key, drag_ghost_key, group_header_key, group_key, item_key,
+    scroll_viewport_key,
+};
+use super::items::{
+    DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, ItemStyleCtx, attach_drop_indicator,
+    build_ghost_el, collect_selected_ids_from, flat_static_layout, grouped_static_layout,
+    style_item_inner, wrap_with_scroll,
+};
 use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
-use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
+use super::layout::SortableLayout;
 use super::machine::{
     SortableDropOnto, SortableKeyboardMode, SortableMove, SortableMultiMove, SortablePhase,
     SortableState,
 };
-use super::measure::{MeasuredGroup, MeasuredItem, SortableMeasure, for_list, watch_scroll_inner};
+use super::measure::{MeasuredGroup, MeasuredItem, SortableMeasure, for_list};
+use super::virtual_rows::{VirtualBuildArgs, VirtualOptions, VirtualSpec, build_virtual_list};
 use crate::Kit;
 
-/// Default opacity of the floating dragged copy in [`SortableDragPresentation::Ghost`].
-pub const DEFAULT_GHOST_OPACITY: f32 = 0.95;
-/// Default opacity of the dimmed source slot in [`SortableDragPresentation::Ghost`].
-pub const DEFAULT_GHOST_SOURCE_OPACITY: f32 = 0.5;
-/// Opacity used for dimmed source rows in [`SortableDragPresentation::Indicator`] and secondary
-/// selected rows left in place during a multi-item [`SortableDragPresentation::Lift`] drag.
-const DIMMED_ROW_OPACITY: f32 = 0.45;
-/// Background tint alpha for highlighted drop targets (group headers and drop-onto items).
-const DROP_TARGET_FILL_ALPHA: f32 = 0.14;
-/// Focus-border width in points for highlighted drop targets (group headers and drop-onto items).
-const DROP_TARGET_BORDER_WIDTH: f32 = 1.5;
-
-/// How a pointer-dragged item is presented while dragging in a [`SortableList`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[non_exhaustive]
-pub enum SortableDragPresentation {
-    /// Lift the dragged item directly out of the list (the
-    /// [`SidebarRow::reorder`](crate::SidebarRow::reorder) look): it follows the pointer while
-    /// raised and elevated, neighbouring items spring aside to open the landing gap, and on drop
-    /// the item settles into its new slot on the list's spring (landing at once under Reduce
-    /// Motion).
-    #[default]
-    Lift,
-    /// Keep the dimmed source item in its original slot and draw the 2-point insertion bar at the
-    /// landing gap (no sibling motion), while drawing a raised, elevated copy of the item at the
-    /// pointer's grab offset.
-    Ghost {
-        /// Opacity of the raised copy following the pointer (`0.0..=1.0`, default `0.95`).
-        opacity: f32,
-        /// Opacity of the dimmed source slot left in place (`0.0..=1.0`, default `0.5`).
-        source_opacity: f32,
-    },
-    /// Indicator-only presentation: dim the item in place (`opacity(0.45)`) and draw only the
-    /// 2-point insertion bar at the landing gap, with no floating copy or sibling motion.
-    Indicator,
+enum ScrollConfig {
+    /// Default: non-virtual lists are unclipped; virtual lists auto-enable a built-in vertical
+    /// scroll viewport unless [`SortableList::scroll_viewport_key`] is provided.
+    Auto,
+    /// Caller explicitly opted into a built-in vertical scroll viewport.
+    Enabled(ScrollSpec),
+    /// Caller explicitly passed `.scrollable(false)`.
+    Disabled,
 }
 
-impl SortableDragPresentation {
-    /// Creates [`Self::Ghost`] with the default `0.95` copy opacity and `0.5` dimmed source
-    /// opacity.
-    pub const fn ghost() -> Self {
-        Self::Ghost {
-            opacity: DEFAULT_GHOST_OPACITY,
-            source_opacity: DEFAULT_GHOST_SOURCE_OPACITY,
-        }
-    }
-
-    /// Creates [`Self::Ghost`] with custom `opacity` (copy) and `source_opacity` (dimmed slot),
-    /// each clamped to `0.0..=1.0`.
-    pub fn ghost_with(opacity: f32, source_opacity: f32) -> Self {
-        let clamp = |v: f32, fallback: f32| {
-            if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback }
-        };
-        Self::Ghost {
-            opacity: clamp(opacity, DEFAULT_GHOST_OPACITY),
-            source_opacity: clamp(source_opacity, DEFAULT_GHOST_SOURCE_OPACITY),
-        }
-    }
-}
-
-/// Stable element key for an item slot inside a [`SortableList`] keyed `list_key`.
-pub fn item_key(list_key: &str, item_id: &str) -> String {
-    format!("{list_key}-item-{item_id}")
-}
-
-/// Stable element key for a group container inside a [`SortableList`] keyed `list_key`.
-pub fn group_key(list_key: &str, group_id: &str) -> String {
-    format!("{list_key}-group-{group_id}")
-}
-
-/// Stable element key for a group header inside a [`SortableList`] keyed `list_key`.
-pub fn group_header_key(list_key: &str, group_id: &str) -> String {
-    format!("{list_key}-header-{group_id}")
-}
-
-/// Stable element key for the built-in scroll viewport of a [`SortableList`] keyed `list_key`.
-pub fn scroll_viewport_key(list_key: &str) -> String {
-    format!("{list_key}-scroll")
-}
-
-/// Stable element key for the floating ghost copy in [`SortableDragPresentation::Ghost`] inside a
-/// [`SortableList`] keyed `list_key`.
-pub fn drag_ghost_key(list_key: &str) -> String {
-    format!("{list_key}-ghost")
-}
-
-/// Stable element key for the count badge shown during a multi-item drag inside a
-/// [`SortableList`] keyed `list_key`.
-pub fn drag_count_badge_key(list_key: &str) -> String {
-    format!("{list_key}-drag-count")
-}
-
-/// One sortable item wrapping any arbitrary [`El`] (of any height).
-pub struct SortableItem {
-    id: String,
-    label: String,
-    content: El,
-    selected: bool,
-    allow_drop_onto: Option<bool>,
-}
-
-impl SortableItem {
-    /// Creates a sortable item with a stable `id`, accessible `label` (used for screen-reader
-    /// announcements and `El::label`), and arbitrary `content` element.
-    pub fn new(id: impl Into<String>, label: impl Into<String>, content: El) -> Self {
-        Self { id: id.into(), label: label.into(), content, selected: false, allow_drop_onto: None }
-    }
-
-    /// Marks this item as selected for multi-item pointer drags (default `false`).
-    ///
-    /// Dragging a selected item carries every selected item across the list in display order;
-    /// dragging an unselected item moves only that item. Register [`SortableList::on_move_multi`]
-    /// (or [`SortableList::on_move_multi_tx`]) to receive multi-item commits.
-    pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    /// Overrides [`SortableList::allow_drop_onto`] for this item.
-    ///
-    /// When `true`, pointer-dragging another item into the middle 50% band of this row targets it
-    /// for [`SortableList::on_drop_onto`] while the top and bottom 25% bands reorder before or
-    /// after it. When `false`, the entire row falls back to gap reordering (useful when inspecting
-    /// [`SortableState::dragging_ids`] to exclude descendants of a dragged row or locked items).
-    pub fn allow_drop_onto(mut self, allow: bool) -> Self {
-        self.allow_drop_onto = Some(allow);
-        self
-    }
-}
-
-/// A named group inside a [`SortableList`], supporting cross-group moves, header drops,
-/// collapsed groups, and empty-group drop zones.
-pub struct SortableGroup {
-    id: String,
-    label: String,
-    header: Option<El>,
-    collapsed: bool,
-    empty_placeholder: Option<El>,
-    items: Vec<SortableItem>,
-}
-
-impl SortableGroup {
-    /// Creates a new group with a stable `id` and display/accessible `label`.
-    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            header: None,
-            collapsed: false,
-            empty_placeholder: None,
-            items: Vec::new(),
-        }
-    }
-
-    /// Replaces the default themed group header with a custom element. Dragging an item from
-    /// another group onto the header appends it to this group.
-    pub fn header(mut self, header: El) -> Self {
-        self.header = Some(header);
-        self
-    }
-
-    /// Collapses or expands this group. Collapsed groups hide their items while keeping their
-    /// header as a drop target (appending dropped items to the group).
-    pub fn collapsed(mut self, collapsed: bool) -> Self {
-        self.collapsed = collapsed;
-        self
-    }
-
-    /// Custom placeholder shown when the group has no items.
-    pub fn empty_placeholder(mut self, placeholder: El) -> Self {
-        self.empty_placeholder = Some(placeholder);
-        self
-    }
-
-    /// Appends one item to the group.
-    pub fn item(mut self, item: SortableItem) -> Self {
-        self.items.push(item);
-        self
-    }
-
-    /// Appends an iterator of items to the group.
-    pub fn items(mut self, items: impl IntoIterator<Item = SortableItem>) -> Self {
-        self.items.extend(items);
-        self
-    }
-}
-
-enum ListContent {
+enum ListContent<S: 'static> {
     Flat(Vec<SortableItem>),
     Grouped(Vec<SortableGroup>),
+    Virtual(VirtualSpec<S>),
 }
 
-/// A general-purpose sortable list supporting mixed item heights, pointer drag with lifted or
-/// ghost visual presentation and display-frame-paced edge auto-scroll, accessible keyboard
-/// reordering with live ARIA announcements, and cross-group moves (including into empty groups
-/// and onto group headers).
+/// A general-purpose sortable list supporting mixed item heights, flat virtualized rows
+/// ([`Self::virtual_rows`]), pointer drag with lifted or ghost visual presentation and
+/// display-frame-paced edge auto-scroll, accessible keyboard reordering with live ARIA
+/// announcements, and cross-group moves (including into empty groups and onto group headers).
 pub struct SortableList<S: 'static> {
     key: String,
     label: Option<String>,
-    content: ListContent,
+    content: ListContent<S>,
+    virtual_opts: VirtualOptions<S>,
     gap: f32,
     group_gap: f32,
-    scroll: Option<ScrollSpec>,
+    scroll: ScrollConfig,
     external_scroll_key: Option<String>,
     keyboard_mode: SortableKeyboardMode,
     presentation: SortableDragPresentation,
@@ -241,9 +80,10 @@ impl<S: 'static> SortableList<S> {
             key: key.into(),
             label: None,
             content: ListContent::Flat(Vec::new()),
+            virtual_opts: VirtualOptions::default(),
             gap: 4.0,
             group_gap: 12.0,
-            scroll: None,
+            scroll: ScrollConfig::Auto,
             external_scroll_key: None,
             keyboard_mode: SortableKeyboardMode::Standard,
             presentation: SortableDragPresentation::default(),
@@ -269,7 +109,9 @@ impl<S: 'static> SortableList<S> {
     pub fn items(mut self, items: impl IntoIterator<Item = SortableItem>) -> Self {
         match &mut self.content {
             ListContent::Flat(v) => v.extend(items),
-            ListContent::Grouped(_) => self.content = ListContent::Flat(items.into_iter().collect()),
+            ListContent::Grouped(_) | ListContent::Virtual(_) => {
+                self.content = ListContent::Flat(items.into_iter().collect());
+            }
         }
         self
     }
@@ -278,7 +120,9 @@ impl<S: 'static> SortableList<S> {
     pub fn item(mut self, item: SortableItem) -> Self {
         match &mut self.content {
             ListContent::Flat(v) => v.push(item),
-            ListContent::Grouped(_) => self.content = ListContent::Flat(vec![item]),
+            ListContent::Grouped(_) | ListContent::Virtual(_) => {
+                self.content = ListContent::Flat(vec![item]);
+            }
         }
         self
     }
@@ -287,7 +131,9 @@ impl<S: 'static> SortableList<S> {
     pub fn groups(mut self, groups: impl IntoIterator<Item = SortableGroup>) -> Self {
         match &mut self.content {
             ListContent::Grouped(v) => v.extend(groups),
-            ListContent::Flat(_) => self.content = ListContent::Grouped(groups.into_iter().collect()),
+            ListContent::Flat(_) | ListContent::Virtual(_) => {
+                self.content = ListContent::Grouped(groups.into_iter().collect());
+            }
         }
         self
     }
@@ -296,8 +142,86 @@ impl<S: 'static> SortableList<S> {
     pub fn group(mut self, group: SortableGroup) -> Self {
         match &mut self.content {
             ListContent::Grouped(v) => v.push(group),
-            ListContent::Flat(_) => self.content = ListContent::Grouped(vec![group]),
+            ListContent::Flat(_) | ListContent::Virtual(_) => {
+                self.content = ListContent::Grouped(vec![group]);
+            }
         }
+        self
+    }
+
+    /// Populates a flat virtualized sortable list backed by [`El::virtual_rows`], building only
+    /// rows inside the mounted scroll window (replaces any eager items or groups).
+    ///
+    /// - `count`: total number of rows (`0..count`).
+    /// - `estimated_row_height`: uniform height estimate in points for unvisited rows (or supply
+    ///   exact per-row heights with [`Self::virtual_row_heights`]).
+    /// - `id_fn`: returns the stable item id for row `i` from window state `&S`.
+    /// - `build_row`: lazily builds the [`SortableItem`] for row `i` only when mounted.
+    ///
+    /// When neither [`Self::scrollable`], [`Self::scroll`], nor [`Self::scroll_viewport_key`] is
+    /// configured, the built-in vertical scroll viewport is enabled automatically (matching
+    /// [`Table`](crate::Table)). Callers can still override scroll settings or attach an external
+    /// viewport via [`Self::scroll_viewport_key`] and [`watch_scroll_viewport`](super::watch_scroll_viewport).
+    ///
+    /// Hierarchical trees flatten to indexed rows and can control nesting per row via
+    /// [`SortableItem::allow_drop_onto`]. For multi-item drags that include offscreen selected
+    /// rows, pair with [`Self::virtual_selected`].
+    pub fn virtual_rows(
+        mut self,
+        count: usize,
+        estimated_row_height: f32,
+        id_fn: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+        build_row: impl Fn(&S, usize) -> SortableItem + 'static,
+    ) -> Self {
+        self.content = ListContent::Virtual(VirtualSpec {
+            count,
+            estimated_row_height,
+            id_fn: Rc::new(id_fn),
+            build_row: Rc::new(build_row),
+        });
+        self
+    }
+
+    /// Forwards per-row known heights to [`El::virtual_row_heights`] for a virtualized list.
+    ///
+    /// Return either an `f32` or `Option<f32>` (`None` falls back to `estimated_row_height`). May
+    /// be called before or after [`Self::virtual_rows`].
+    pub fn virtual_row_heights<H: Into<Option<f32>>>(
+        mut self,
+        height: impl Fn(&S, usize) -> H + 'static,
+    ) -> Self {
+        self.virtual_opts.heights = Some(Rc::new(move |s, i| height(s, i).into()));
+        self
+    }
+
+    /// Forwards `(overscan, edge)` viewport multipliers to [`El::virtual_overscan`] for a
+    /// virtualized list. Non-finite inputs are ignored. May be called before or after
+    /// [`Self::virtual_rows`].
+    pub fn virtual_overscan(mut self, overscan: f32, edge: f32) -> Self {
+        if overscan.is_finite() && edge.is_finite() {
+            self.virtual_opts.overscan = Some((overscan, edge));
+        }
+        self
+    }
+
+    /// Forwards a key-version hash to [`El::virtual_rows_version`] so unchanged large lists skip
+    /// calling `id_fn` for every row on commit. Bump `version` whenever rows are reordered or
+    /// replaced without changing `count`. May be called before or after [`Self::virtual_rows`].
+    pub fn virtual_rows_version(mut self, version: impl Hash) -> Self {
+        let mut h = DefaultHasher::new();
+        version.hash(&mut h);
+        self.virtual_opts.version = Some(h.finish());
+        self
+    }
+
+    /// Supplies an offscreen selection predicate for multi-item drags in [`Self::virtual_rows`]
+    /// mode so [`Self::on_move_multi`] includes selected rows scrolled outside the mounted window
+    /// without allocating an ID `Vec` every frame.
+    ///
+    /// Evaluated on mounted rows and scanned once across `0..count` on pointer down when starting
+    /// a drag from a selected row. May be called before or after [`Self::virtual_rows`].
+    pub fn virtual_selected(mut self, selected: impl Fn(&S, usize) -> bool + 'static) -> Self {
+        self.virtual_opts.selected = Some(Rc::new(selected));
         self
     }
 
@@ -314,15 +238,19 @@ impl<S: 'static> SortableList<S> {
     }
 
     /// Wraps the list in a built-in vertical scroll viewport wired for edge auto-scroll.
+    ///
+    /// Passing `false` explicitly disables the built-in scroll viewport (including the automatic
+    /// viewport enabled by [`Self::virtual_rows`]).
     pub fn scrollable(mut self, on: bool) -> Self {
-        self.scroll = on.then(ScrollSpec::default);
+        self.scroll =
+            if on { ScrollConfig::Enabled(ScrollSpec::default()) } else { ScrollConfig::Disabled };
         self
     }
 
     /// Wraps the list in a built-in vertical scroll viewport with custom `ScrollSpec`, wired for
     /// edge auto-scroll.
     pub fn scroll(mut self, spec: ScrollSpec) -> Self {
-        self.scroll = Some(spec);
+        self.scroll = ScrollConfig::Enabled(spec);
         self
     }
 
@@ -379,7 +307,7 @@ impl<S: 'static> SortableList<S> {
     /// Called when a single-item pointer drop or keyboard reorder commits a non-no-op move.
     ///
     /// Multi-item drops do not invoke `on_move`; use [`Self::on_move_multi`] when using
-    /// [`SortableItem::selected`].
+    /// [`SortableItem::selected`] or [`Self::virtual_selected`].
     pub fn on_move(mut self, f: impl Fn(&mut S, SortableMove) + 'static) -> Self {
         self.on_move = Some(Rc::new(move |s, mv, _| f(s, mv)));
         self
@@ -455,20 +383,76 @@ impl<S: 'static> SortableList<S> {
         self
     }
 
+    fn resolve_scroll(&self, is_virtual: bool) -> Option<ScrollSpec> {
+        match self.scroll {
+            ScrollConfig::Enabled(spec) => Some(spec),
+            ScrollConfig::Disabled => None,
+            ScrollConfig::Auto => {
+                (is_virtual && self.external_scroll_key.is_none()).then(ScrollSpec::default)
+            }
+        }
+    }
+
     /// Builds the sortable list element.
     pub fn build(mut self, k: &Kit) -> El {
+        let is_virtual = matches!(self.content, ListContent::Virtual(_));
+        let effective_scroll = self.resolve_scroll(is_virtual);
         let measure = for_list(&self.key);
         let list_spring = self.motion.unwrap_or(k.motion.control);
-        let active_scroll_key = if self.scroll.is_some() {
+        let active_scroll_key = if effective_scroll.is_some() {
             Some(scroll_viewport_key(&self.key))
         } else {
             self.external_scroll_key.clone()
         };
+        measure.set_host_is_scrolled(effective_scroll.is_none() && self.external_scroll_key.is_some());
+
+        let content = std::mem::replace(&mut self.content, ListContent::Flat(Vec::new()));
+        if let ListContent::Virtual(spec) = content {
+            let built = build_virtual_list(
+                VirtualBuildArgs {
+                    list_key: self.key.clone(),
+                    gap: self.gap,
+                    keyboard_mode: self.keyboard_mode,
+                    presentation: self.presentation,
+                    allow_drop_onto: self.allow_drop_onto,
+                    list_spring,
+                    snapshot: self.snapshot,
+                    access: self.access,
+                    on_move: self.on_move,
+                    on_move_multi: self.on_move_multi,
+                    on_drop_onto: self.on_drop_onto,
+                    on_drag_start: self.on_drag_start,
+                    labels: self.labels,
+                    measure: measure.clone(),
+                    active_scroll_key,
+                    spec,
+                    opts: self.virtual_opts,
+                },
+                k,
+            );
+            let mut list = col()
+                .key(self.key.clone())
+                .role("list")
+                .w_full()
+                .gap(self.group_gap)
+                .motion(list_spring)
+                .child(built.body);
+            if let Some(ref label) = self.label {
+                list = list.label(label.clone());
+            }
+            list = (built.wire_container)(list);
+            return wrap_with_scroll(&self.key, list, built.ghost, effective_scroll, &measure);
+        }
 
         let mut measured_groups = Vec::new();
-        let content = std::mem::replace(&mut self.content, ListContent::Flat(Vec::new()));
-        let static_layout = build_static_layout(&content);
-        let selected_ids = collect_selected_ids(&content);
+        let (static_layout, selected_ids) = match &content {
+            ListContent::Flat(items) => (flat_static_layout(items), collect_selected_ids_from(items.iter())),
+            ListContent::Grouped(groups) => (
+                grouped_static_layout(groups),
+                collect_selected_ids_from(groups.iter().flat_map(|g| g.items.iter())),
+            ),
+            ListContent::Virtual(_) => unreachable!("handled above"),
+        };
         let mut body_children = Vec::new();
         let mut ghost_content: Option<El> = None;
 
@@ -513,15 +497,15 @@ impl<S: 'static> SortableList<S> {
                     body_children.push(group_el);
                 }
             }
+            ListContent::Virtual(_) => unreachable!("handled above"),
         }
 
         measure.sync_groups(measured_groups);
-        measure.set_host_is_scrolled(self.scroll.is_none() && self.external_scroll_key.is_some());
 
         let ghost_el = match (self.presentation, ghost_content) {
             (SortableDragPresentation::Ghost { opacity, .. }, Some(content)) => {
                 measure.update_ghost_offset(self.snapshot.ghost_position());
-                Some(self.build_ghost(content, opacity, &measure, k))
+                Some(build_ghost_el(&self.key, content, opacity, &self.snapshot, &measure, k))
             }
             _ => None,
         };
@@ -537,50 +521,7 @@ impl<S: 'static> SortableList<S> {
             list = list.label(label.clone());
         }
 
-        if let Some(spec) = self.scroll {
-            let sk = scroll_viewport_key(&self.key);
-            let viewport = watch_scroll_inner(
-                col().key(sk).w_full().h_full().scroll(spec).child(list),
-                &measure,
-            );
-            el().key(format!("{}-host", self.key))
-                .w_full()
-                .h_full()
-                .drawn_rect_into(measure.host_rect())
-                .child(viewport)
-                .children(ghost_el)
-        } else {
-            list.drawn_rect_into(measure.host_rect()).children(ghost_el)
-        }
-    }
-
-    fn build_ghost(&self, content: El, opacity: f32, measure: &SortableMeasure, k: &Kit) -> El {
-        let alpha = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { DEFAULT_GHOST_OPACITY };
-        let mut ghost = el()
-            .key(drag_ghost_key(&self.key))
-            .absolute(0.0, 0.0)
-            .live_offset(measure.ghost_offset())
-            .radius(k.radius.sm)
-            .fill(crate::over(k.c.layer_02, k.c.bg_base))
-            .layer_opacity(alpha)
-            .raise()
-            .transition(Transition::none())
-            .motion_intent(MotionIntent::CUT)
-            .a11y_hidden()
-            .focusable(false)
-            .hover_passes_below()
-            .child(content);
-        let drag_count = self.snapshot.dragging_ids().len();
-        if drag_count > 1 {
-            ghost = ghost.child(drag_count_badge(&self.key, drag_count, k));
-        }
-        if let Some([_, _, w, h]) = self.snapshot.dragged_rect()
-            && w > 0.0
-            && h > 0.0
-        {
-            ghost = ghost.size(w, h);
-        }
-        k.elevate(ghost, &k.elevation.raised)
+        wrap_with_scroll(&self.key, list, ghost_el, effective_scroll, &measure)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -748,7 +689,6 @@ impl<S: 'static> SortableList<S> {
 
             let is_pointer_dragged = pointer_drag_id == Some(item.id.as_str());
             let is_in_drag_group = pointer_drag_id.is_some() && self.snapshot.is_dragging(&item.id);
-            let is_secondary_dragged = is_in_drag_group && !is_pointer_dragged;
             let is_drop_onto_target = allow_drop_onto
                 && !is_in_drag_group
                 && pointer_drag_id.is_some()
@@ -759,66 +699,26 @@ impl<S: 'static> SortableList<S> {
                 *ghost_content = Some(item.content.clone());
             }
 
-            let mut inner = el().key("inner").w_full().radius(k.radius.sm).child(item.content);
-            match self.presentation {
-                SortableDragPresentation::Lift => {
-                    let shift = self.snapshot.item_shift(group_id, index, self.gap);
-                    inner = inner
-                        .opacity_motion(Anim::INSTANT)
-                        .matched(format!("{}-fly-{}", self.key, item.id))
-                        .matched_motion(list_spring)
-                        .offset(0.0, shift);
-                    if is_pointer_dragged {
-                        if drag_count > 1 {
-                            inner = inner.child(drag_count_badge(&self.key, drag_count, k));
-                        }
-                        inner = k.elevate(
-                            inner
-                                .raise()
-                                .offset_motion(Anim::INSTANT)
-                                .fill(crate::over(k.c.layer_02, k.c.bg_base)),
-                            &k.elevation.raised,
-                        );
-                    } else if is_secondary_dragged {
-                        inner = inner.opacity(DIMMED_ROW_OPACITY).motion_intent(MotionIntent::CUT);
-                    } else if is_drop_onto_target {
-                        inner = inner
-                            .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
-                            .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
-                    } else if is_kbd_lifted {
-                        inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
-                    }
-                }
-                SortableDragPresentation::Ghost { source_opacity, .. } => {
-                    inner = inner.opacity_motion(Anim::INSTANT);
-                    if is_in_drag_group {
-                        let alpha = if source_opacity.is_finite() {
-                            source_opacity.clamp(0.0, 1.0)
-                        } else {
-                            DEFAULT_GHOST_SOURCE_OPACITY
-                        };
-                        inner = inner.opacity(alpha).motion_intent(MotionIntent::CUT);
-                    } else if is_drop_onto_target {
-                        inner = inner
-                            .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
-                            .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
-                    } else if is_kbd_lifted {
-                        inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
-                    }
-                }
-                SortableDragPresentation::Indicator => {
-                    inner = inner.opacity_motion(Anim::INSTANT);
-                    if is_in_drag_group {
-                        inner = inner.opacity(DIMMED_ROW_OPACITY).motion_intent(MotionIntent::CUT);
-                    } else if is_drop_onto_target {
-                        inner = inner
-                            .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
-                            .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
-                    } else if is_kbd_lifted {
-                        inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
-                    }
-                }
-            }
+            let inner = style_item_inner(
+                item.content,
+                ItemStyleCtx {
+                    list_key: &self.key,
+                    item_id: &item.id,
+                    group_id,
+                    index,
+                    gap: self.gap,
+                    drag_count,
+                    presentation: self.presentation,
+                    list_spring,
+                    snapshot: &self.snapshot,
+                    is_pointer_dragged,
+                    is_in_drag_group,
+                    is_drop_onto_target,
+                    is_kbd_lifted,
+                    hide_inline_lift: false,
+                },
+                k,
+            );
 
             let mut slot = el()
                 .key(item_key(&self.key, &item.id))
@@ -829,18 +729,8 @@ impl<S: 'static> SortableList<S> {
                 .drawn_rect_into(&rect)
                 .child(inner);
 
-            // Overlay drop indicator with zero layout shift so measured midpoints never oscillate.
-            if show_drop_bar && let Some(t) = active_target {
-                let half_gap = self.gap * 0.5;
-                if t.gap == index {
-                    let bar = drop_indicator_bar(&self.key, k)
-                        .pin(Some(0.0), Some(-1.0 - half_gap), Some(0.0), None);
-                    slot = slot.child(bar);
-                } else if t.gap == count && index + 1 == count {
-                    let bar = drop_indicator_bar(&self.key, k)
-                        .pin(Some(0.0), None, Some(0.0), Some(-1.0 - half_gap));
-                    slot = slot.child(bar);
-                }
+            if show_drop_bar {
+                slot = attach_drop_indicator(slot, &self.key, self.gap, index, count, active_target, k);
             }
 
             if let Some(ref access) = self.access {
@@ -888,95 +778,3 @@ impl<S: 'static> SortableList<S> {
     }
 }
 
-fn drop_indicator_bar(list_key: &str, k: &Kit) -> El {
-    el().key(format!("{list_key}-drop-bar"))
-        .h(2.0)
-        .radius(1.0)
-        .fill(k.c.border_focus)
-        .transition(Transition::none())
-        .motion_intent(MotionIntent::CUT)
-}
-
-fn drag_count_badge(list_key: &str, count: usize, k: &Kit) -> El {
-    el().key(drag_count_badge_key(list_key))
-        .pin(None, Some(4.0), Some(6.0), None)
-        .h(18.0)
-        .min_w(18.0)
-        .px(5.0)
-        .radius(9.0)
-        .center()
-        .fill(k.c.bg_accent)
-        .a11y_hidden()
-        .focusable(false)
-        .hover_passes_below()
-        .child(text(count.to_string()).font(k.ty.small_medium).color(k.c.text_contrast))
-}
-
-fn collect_selected_ids(content: &ListContent) -> Option<Rc<Vec<String>>> {
-    let mut ids: Vec<String> = Vec::new();
-    let mut seen: Option<std::collections::HashSet<String>> = None;
-    let mut push_unique = |item: &SortableItem| {
-        if !item.selected {
-            return;
-        }
-        if let Some(set) = &mut seen {
-            if set.insert(item.id.clone()) {
-                ids.push(item.id.clone());
-            }
-        } else if !ids.iter().any(|existing| existing == &item.id) {
-            ids.push(item.id.clone());
-            if ids.len() >= 16 {
-                seen = Some(ids.iter().cloned().collect());
-            }
-        }
-    };
-    match content {
-        ListContent::Flat(items) => items.iter().for_each(&mut push_unique),
-        ListContent::Grouped(groups) => {
-            for g in groups {
-                g.items.iter().for_each(&mut push_unique);
-            }
-        }
-    }
-    (ids.len() > 1).then(|| Rc::new(ids))
-}
-
-fn build_static_layout(content: &ListContent) -> SortableLayout {
-    let groups = match content {
-        ListContent::Flat(items) => vec![SortableGroupLayout {
-            id: None,
-            label: String::new(),
-            header_rect: None,
-            body_rect: None,
-            collapsed: false,
-            items: items
-                .iter()
-                .map(|it| SortableItemLayout {
-                    id: it.id.clone(),
-                    label: it.label.clone(),
-                    rect: [0.0; 4],
-                })
-                .collect(),
-        }],
-        ListContent::Grouped(groups) => groups
-            .iter()
-            .map(|g| SortableGroupLayout {
-                id: Some(g.id.clone()),
-                label: g.label.clone(),
-                header_rect: None,
-                body_rect: None,
-                collapsed: g.collapsed,
-                items: g
-                    .items
-                    .iter()
-                    .map(|it| SortableItemLayout {
-                        id: it.id.clone(),
-                        label: it.label.clone(),
-                        rect: [0.0; 4],
-                    })
-                    .collect(),
-            })
-            .collect(),
-    };
-    SortableLayout { groups, viewport_rect: None, scroll_offset: 0.0, max_scroll: 0.0 }
-}

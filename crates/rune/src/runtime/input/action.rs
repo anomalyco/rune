@@ -404,8 +404,17 @@ impl RuntimeCore {
                 self.run_secondary_repost(app, &modal, outer.as_deref(), down, up, one)
             }
             Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
-                let gone = (d.phase == Phase::Up && d.cancelled).then(|| self.pointer.take_drag_gone(&path)).flatten();
-                let Some(f) = gone.or_else(|| self.node(&path).and_then(|n| n.handlers.on_drag.clone())) else { return false };
+                let gone = (d.phase == Phase::Up).then(|| self.pointer.take_drag_gone(&path)).flatten();
+                let Some(f) = gone
+                    .or_else(|| self.node(&path).and_then(|n| n.handlers.on_drag.clone()))
+                    .or_else(|| {
+                        self.pointer
+                            .press_held()
+                            .filter(|h| h.path == path && self.virtual_drag_alive(&path))
+                            .and_then(|h| h.drag_handler.clone())
+                    })
+                    .or_else(|| (d.phase == Phase::Move).then(|| self.pointer.peek_drag_gone(&path)).flatten())
+                else { return false };
                 if d.phase == Phase::Move {
                     one.commit = one.commit.instant();
                 }

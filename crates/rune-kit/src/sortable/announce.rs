@@ -137,3 +137,88 @@ pub(super) fn format_direct_move_announcement(
 pub(super) fn format_cancel_announcement(label: &str, labels: Option<&LabelsFn>) -> String {
     resolve(labels, SortableLabel::AnnounceCancelled { item: label })
 }
+
+pub(super) fn format_flat_lift(
+    label: &str,
+    index: usize,
+    count: usize,
+    labels: Option<&LabelsFn>,
+) -> String {
+    resolve(
+        labels,
+        SortableLabel::AnnounceLift {
+            item: label,
+            group: None,
+            position: index + 1,
+            total: count.max(1),
+        },
+    )
+}
+
+pub(super) fn format_flat_move_preview(
+    label: &str,
+    index: usize,
+    count: usize,
+    labels: Option<&LabelsFn>,
+) -> String {
+    resolve(
+        labels,
+        SortableLabel::AnnounceMovePreview {
+            item: label,
+            group: None,
+            position: index + 1,
+            total: count.max(1),
+        },
+    )
+}
+
+pub(super) fn format_flat_drop(
+    label: &str,
+    index: usize,
+    count: usize,
+    labels: Option<&LabelsFn>,
+) -> String {
+    resolve(
+        labels,
+        SortableLabel::AnnounceDrop {
+            item: label,
+            group: None,
+            position: index + 1,
+            total: count.max(1),
+        },
+    )
+}
+
+pub(super) fn format_flat_kept(
+    label: &str,
+    index: usize,
+    count: usize,
+    labels: Option<&LabelsFn>,
+) -> String {
+    resolve(
+        labels,
+        SortableLabel::AnnounceKept {
+            item: label,
+            group: None,
+            position: index + 1,
+            total: count.max(1),
+        },
+    )
+}
+
+pub(super) fn format_flat_direct_move(
+    label: &str,
+    index: usize,
+    count: usize,
+    labels: Option<&LabelsFn>,
+) -> String {
+    resolve(
+        labels,
+        SortableLabel::AnnounceDirectMove {
+            item: label,
+            group: None,
+            position: index + 1,
+            total: count.max(1),
+        },
+    )
+}

@@ -1,10 +1,11 @@
 //! General-purpose sortable list beyond [`SidebarRow::reorder`](crate::SidebarRow::reorder).
 //!
-//! Supports arbitrary keyed [`El`](rune::El) rows of mixed heights, pointer drag with lifted or
-//! ghost visual presentation and display-frame-paced edge auto-scroll, accessible keyboard
-//! reordering (lift-move-drop with `Space`/`Enter`, `ArrowUp`/`ArrowDown`, `Escape`, direct
-//! `Alt+Arrow` moves, AccessKit custom actions, and live ARIA announcements), and moves across
-//! groups (including into empty groups and onto group headers).
+//! Supports arbitrary keyed [`El`](rune::El) rows of mixed heights, flat virtualized rows backed
+//! by [`El::virtual_rows`](rune::El::virtual_rows), pointer drag with lifted or ghost visual
+//! presentation and display-frame-paced edge auto-scroll, accessible keyboard reordering
+//! (lift-move-drop with `Space`/`Enter`, `ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`/`Home`/`End`,
+//! `Escape`, direct `Alt+Arrow` moves, AccessKit custom actions, and live ARIA announcements),
+//! and moves across groups (including into empty groups and onto group headers).
 //!
 //! All interaction phases are driven by an explicit [`rune::machine`] state machine
 //! ([`SortableState`]).
@@ -12,11 +13,15 @@
 mod announce;
 mod auto_scroll;
 mod handlers;
+mod items;
+mod keyboard;
 mod labels;
 mod layout;
 mod list;
 mod machine;
 mod measure;
+mod types;
+mod virtual_rows;
 
 #[cfg(test)]
 mod drop_onto_tests;
@@ -26,6 +31,8 @@ mod list_tests;
 mod machine_tests;
 #[cfg(test)]
 mod multi_drag_tests;
+#[cfg(test)]
+mod virtual_rows_tests;
 
 pub use auto_scroll::{
     AutoScrollConfig, AutoScrollStep, auto_scroll_velocity, can_auto_scroll, can_auto_scroll_axis,

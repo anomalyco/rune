@@ -102,7 +102,22 @@ impl RuntimeCore {
             self.input_drag(x, y, drag_move);
             return;
         }
-        let Some(i) = self.live_index(&path) else { return };
+        let Some(i) = self.live_index(&path) else {
+            if is_drag && self.virtual_drag_alive(&path) {
+                if (moved || was_left || claimed)
+                    && let Some(held) = self.pointer.press.held_mut().filter(|h| h.hit != capture::Hit::Cancelled)
+                {
+                    held.hit = held.hit.step(capture::HitEvent::Moved { inside: false });
+                }
+                if drag_move {
+                    let (dx, dy) = (x - at.0, y - at.1);
+                    let [lx, ly] = [d.start_x + dx, d.start_y + dy];
+                    let d = Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), ..d };
+                    self.frame.queue.push_press(Action::Drag(path, d, button), activation);
+                }
+            }
+            return;
+        };
         let (id, r, has_drag) = (self.tree.nodes[i].id, self.tree.nodes[i].target, is_drag && self.drags_with(i, button));
         // A hit rect is where the element was drawn (after scrolling); `target` is its
         // unscrolled layout rect, kept only for elements that were never drawn. Only the
