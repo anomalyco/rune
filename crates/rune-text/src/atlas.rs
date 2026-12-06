@@ -293,37 +293,34 @@ pub struct Atlas {
 }
 
 impl Atlas {
-    /// Marks every used row for upload (a new texture, e.g. after the window's format changed).
+    /// Marks every used row (and any explicit rows still pending in `dirty`) for upload (a new
+    /// texture, e.g. after the window's format changed).
     pub fn invalidate(&mut self) {
         self.resend_rows();
         self.resident_caches.clear();
         self.outlines.invalidate();
     }
 
-    /// Marks the rows the shelves have placed glyphs in for upload, to a texture that's new or
-    /// lost its writes. Rows below them hold nothing a glyph samples and a new texture starts
-    /// zeroed, so the never-touched rest of each 4 MiB page is neither read (a page fault per
-    /// 4 KiB) nor copied.
+    /// Marks the rows the shelves have placed glyphs in, and any explicit rows still pending, for
+    /// upload at full width, to a texture that's new or lost its writes. Rows below them hold
+    /// nothing a glyph samples and a new texture starts zeroed, so the never-touched rest of each
+    /// 4 MiB page is neither read (a page fault per 4 KiB) nor copied. Same as
+    /// [`Self::widen_dirty_rows`].
     #[doc(hidden)]
     pub fn resend_rows(&mut self) {
-        self.dirty = self.shelf.used_rows();
-        self.dirty_rect = None;
-        for page in &mut self.pages {
-            page.dirty = page.shelf.used_rows();
-            page.dirty_rect = None;
-        }
+        self.widen_dirty_rows();
     }
 
-    /// Marks `page`'s used rows for upload at full width, to a texture that's new or lost its
-    /// writes. Only that page's content is superseded, so the other pages keep what they
-    /// uploaded.
+    /// Marks `page`'s used rows, and its explicit rows still pending, for upload at full width,
+    /// to a texture that's new or lost its writes. Only that page's content is superseded, so the
+    /// other pages keep what they uploaded.
     #[doc(hidden)]
     pub fn resend_page(&mut self, page: usize) {
         if page == 0 {
-            self.dirty = self.shelf.used_rows();
+            self.dirty = union_rows(self.dirty, self.shelf.used_rows());
             self.dirty_rect = None;
         } else if let Some(p) = self.pages.get_mut(page - 1) {
-            p.dirty = p.shelf.used_rows();
+            p.dirty = union_rows(p.dirty, p.shelf.used_rows());
             p.dirty_rect = None;
         }
     }
@@ -331,7 +328,6 @@ impl Atlas {
     /// Marks every placed row dirty at full width, and keeps the rows a caller already marked:
     /// a renderer's first upload of a texture that holds nothing (an atlas a CPU painter filled
     /// keeps its masks' texels outside the rectangles this atlas tracked for its own writes).
-    /// Unlike [`Self::resend_rows`], rows a caller set stay marked.
     #[doc(hidden)]
     pub fn widen_dirty_rows(&mut self) {
         self.dirty = union_rows(self.dirty, self.shelf.used_rows());
@@ -370,21 +366,33 @@ impl Atlas {
     /// known.
     #[doc(hidden)]
     pub fn take_dirty_rect(&mut self, page: usize) -> Option<(u32, u32, u32, u32)> {
-        if page == 0 {
-            let (y0, y1) = self.dirty.take()?;
-            Some(take_rect(&mut self.dirty_rect, y0, y1))
+        let (dirty, dirty_rect) = if page == 0 {
+            (&mut self.dirty, &mut self.dirty_rect)
         } else {
             let p = self.pages.get_mut(page - 1)?;
-            let (y0, y1) = p.dirty.take()?;
-            Some(take_rect(&mut p.dirty_rect, y0, y1))
-        }
+            (&mut p.dirty, &mut p.dirty_rect)
+        };
+        let (raw_y0, raw_y1) = dirty.take()?;
+        let tracked = dirty_rect.take();
+        let (y0, y1) = clamp_rows(Some((raw_y0, raw_y1)))?;
+        Some(match tracked {
+            Some((x0, ry0, x1, ry1)) if (ry0, ry1) == (raw_y0, raw_y1) && x0 < x1 => (x0, y0, x1, y1),
+            _ => (0, y0, ATLAS_SIZE, y1),
+        })
     }
 
-    /// Rows of `page` its shelves have placed masks in, with the gutter below: what a texture of
-    /// that page must hold.
+    /// Rows of `page` its shelves have placed masks in, with the gutter below, and its explicit
+    /// rows still pending (clamped to [`ATLAS_SIZE`]): what a texture of that page must hold.
     #[doc(hidden)]
     pub fn page_rows(&self, page: usize) -> u32 {
-        self.shelf(page).used_rows().map_or(0, |(_, y1)| y1)
+        let (used, dirty) = if page == 0 {
+            (self.shelf.used_rows(), self.dirty)
+        } else if let Some(p) = self.pages.get(page - 1) {
+            (p.shelf.used_rows(), p.dirty)
+        } else {
+            return 0;
+        };
+        union_rows(dirty, used).map_or(0, |(_, y1)| y1)
     }
 
     /// Number of allocated 2048×2048 shelf pages (at least 1).
@@ -747,20 +755,18 @@ fn mark_dirty(dirty: &mut Option<(u32, u32)>, rect: &mut Option<(u32, u32, u32, 
     };
 }
 
-/// The rows either band covers.
-fn union_rows(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
-        (a, b) => a.or(b),
-    }
+/// Clamps a dirty row band `[y0, y1)` to `0..=ATLAS_SIZE`, dropping empty or inverted bands.
+fn clamp_rows(rows: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let (y0, y1) = rows?;
+    let (y0, y1) = (y0.min(ATLAS_SIZE), y1.min(ATLAS_SIZE));
+    (y1 > y0).then_some((y0, y1))
 }
 
-/// Takes the rectangle for rows `[y0, y1)`: the tracked one when it spans exactly those rows,
-/// else the rows at full width (a caller set `dirty` without a rectangle).
-fn take_rect(rect: &mut Option<(u32, u32, u32, u32)>, y0: u32, y1: u32) -> (u32, u32, u32, u32) {
-    match rect.take() {
-        Some((x0, ry0, x1, ry1)) if (ry0, ry1) == (y0, y1) && x0 < x1 => (x0, y0, x1, y1),
-        _ => (0, y0, ATLAS_SIZE, y1),
+/// The rows either band covers, clamped to `0..=ATLAS_SIZE` with empty or inverted bands dropped.
+fn union_rows(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    match (clamp_rows(a), clamp_rows(b)) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, b) => a.or(b),
     }
 }
 

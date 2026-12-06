@@ -346,3 +346,40 @@ fn fill_masks_tracks_dirty_rect_for_sub_rect_and_byte_exact_handover() {
     assert_page_matches(device, queue, &fresh.atlas, &multi.atlas, 0, "fresh handover page 0");
     assert_page_matches(device, queue, &fresh.atlas_pages[0].0, &multi.atlas, 1, "fresh handover page 1");
 }
+
+/// Explicit `Atlas::dirty` rows with no shelf placement survive Windfoil texture replacement
+/// (growing the new texture to fit) and dropped-staging `resend_uploads` recovery.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn explicit_dirty_rows_survive_windfoil_promotion_and_resend_uploads() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+    atlas.data.resize((ATLAS_SIZE * 512) as usize, 0);
+    for y in 300..320usize {
+        atlas.data[y * ATLAS_SIZE as usize + 17] = 199;
+    }
+    outlined(&mut atlas);
+    atlas.dirty = Some((300, 320));
+
+    // Windfoil promotion replaces the page texture and calls `atlas.invalidate()`; rows 300..320
+    // must grow the texture past ATLAS_START_ROWS (256 -> 512) and upload intact.
+    renderer.prepare(device, queue, &mut atlas, &[], SIZE);
+    assert_eq!(renderer.atlas.height(), 512, "replacement texture covers pending explicit rows");
+    renderer.submit_uploads();
+    let gpu_px = read_page(device, queue, &renderer.atlas);
+    for y in 300..320usize {
+        assert_eq!(gpu_px[y * ATLAS_SIZE as usize + 17], 199, "row {y} survived Windfoil invalidate");
+    }
+
+    // Pending explicit rows also survive dropped-staging `resend_uploads()` -> `resend_rows()`.
+    atlas.data[310 * ATLAS_SIZE as usize + 23] = 244;
+    atlas.dirty = Some((310, 311));
+    renderer.resend_uploads(&mut atlas);
+    assert_eq!(atlas.dirty, Some((310, 311)));
+    renderer.prepare(device, queue, &mut atlas, &[], SIZE);
+    renderer.submit_uploads();
+    let gpu_px = read_page(device, queue, &renderer.atlas);
+    assert_eq!(gpu_px[310 * ATLAS_SIZE as usize + 23], 244, "row 310 survived resend_uploads");
+}
