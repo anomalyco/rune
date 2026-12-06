@@ -110,8 +110,56 @@ impl fmt::Debug for StateAccess<'_> {
     }
 }
 
+/// Opaque read-only access to the active window's type-erased state slots (the application's state
+/// and, while a [`Playground`](crate::Playground) shows a stage, the stage's state alongside it).
+///
+/// Read-only counterpart to [`StateAccess`]. Keeps the internal two-slot state layout encapsulated
+/// while allowing component libraries to build type-erased virtual lists, grids, row heights, and
+/// read-only predicates without per-state monomorphization.
+///
+/// `StateRef<'a>` is [`Copy`], so a single callback can inspect multiple state slots without
+/// reborrowing while keeping the full `'a` borrow lifetime (for example when returning borrowed
+/// `Cow<'a, str>` row keys).
+#[derive(Clone, Copy)]
+pub struct StateRef<'a> {
+    inner: StatesRef<'a>,
+}
+
+impl<'a> StateRef<'a> {
+    #[inline]
+    pub(crate) fn new(inner: StatesRef<'a>) -> Self {
+        Self { inner }
+    }
+
+    /// Downcasts to `&'a S` when a reachable state slot holds an `S`, returning `None` otherwise
+    /// (for example, when a playground stage has been dropped).
+    #[inline]
+    pub fn cast<S: 'static>(self) -> Option<&'a S> {
+        self.inner.cast::<S>()
+    }
+
+    /// Downcasts to `&'a S`, panicking with the standard handler-state mismatch message if no
+    /// reachable state slot holds an `S`.
+    #[inline]
+    pub fn downcast<S: 'static>(self) -> &'a S {
+        downcast_ref::<S>(self.inner)
+    }
+}
+
+impl fmt::Debug for StateRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateRef").finish_non_exhaustive()
+    }
+}
+
+const STATE_MISMATCH: &str = "handler registered for a different state type than the app's";
+
 pub(crate) fn downcast<'a, S: 'static>(s: States<'a>) -> &'a mut S {
-    s.cast::<S>().expect("handler registered for a different state type than the app's")
+    s.cast::<S>().expect(STATE_MISMATCH)
+}
+
+pub(crate) fn downcast_ref<'a, S: 'static>(s: StatesRef<'a>) -> &'a S {
+    s.cast::<S>().expect(STATE_MISMATCH)
 }
 
 /// Pins an edit-access closure's signature, so Rust ties the returned borrow to the states.
