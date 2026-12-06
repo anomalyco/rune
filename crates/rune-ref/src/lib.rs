@@ -156,7 +156,9 @@ impl Scene {
                 || (p.params[1] == 1.0 && p.uv[2] > 0.0 && p.uv[3] <= 0.0)
                 || (p.params[1] == 4.0 && !color(&p.uv))
                 || (p.params[1] == 10.0 && (p.uv[0] <= 0.0 || p.uv[1] <= 0.0))
-                || (p.params[1] == 11.0 && (p.uv[2] < 0.0 || p.uv[3] < 0.0 || (p.uv[2] > 0.0) != (p.uv[3] > 0.0)))
+                // Kind 11 is radial (`uv[2] > 0`, `uv[3] > 0`) or angled linear (`uv[2] == 0`,
+                // `uv[3]` = signed `El::slant` tangent); conic (`uv[2] < 0`) is unimplemented.
+                || (p.params[1] == 11.0 && (p.uv[2] < 0.0 || (p.uv[2] > 0.0 && p.uv[3] <= 0.0)))
                 || (p.params[1] == 2.0 && (p.params[3] <= 0.0 || p.uv.iter().any(|v| *v < 0.0)))
             {
                 return Err(format!("invalid primitive {} ({})", p.node, p.source));

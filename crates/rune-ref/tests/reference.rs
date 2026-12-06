@@ -669,4 +669,15 @@ fn slanted_rect_border_and_linear_gradient_clip_opposite_corners() {
     assert_eq!(gpx(50, 20)[3], 255, "center opaque");
     assert_eq!(gpx(4, 2)[3], 255, "top-left opaque");
     assert_eq!(gpx(95, 37)[3], 255, "bottom-right opaque");
+
+    // Positive linear slant validates too; conic (`uv[2] < 0`) and non-positive radial `ry` stay rejected.
+    let check_uv = |uv| {
+        let mut p = scene.primitives[0].clone();
+        p.uv = uv;
+        Scene { primitives: vec![p], ..scene.clone() }.validate()
+    };
+    assert!(check_uv([0.01, 0.0, 0.0, 0.5]).is_ok(), "positive linear slant must validate");
+    assert!(check_uv([0.0, 0.0, -1.0, 0.0]).is_err(), "conic gradient must stay rejected");
+    assert!(check_uv([0.0, 0.0, 4.0, 0.0]).is_err(), "zero radial ry must stay rejected");
+    assert!(check_uv([0.0, 0.0, 4.0, -1.0]).is_err(), "negative radial ry must stay rejected");
 }
