@@ -193,6 +193,12 @@ impl El {
     }
 
     /// Called once when the pointer enters this hit target, not on animation frames.
+    ///
+    /// Registers the element as a pointer hit target. While another element holds pointer capture
+    /// (for example during an active `on_drag` or held press), unrelated `on_hover` targets do not
+    /// fire until capture releases (pure [`El::press_on_down`] triggers without drag handlers, such
+    /// as menubar triggers, keep hover open for press-and-slide). For press-and-scrub gestures
+    /// across segments (such as a chart scrubber), drive motion via [`El::on_drag`].
     #[track_caller]
     pub fn on_hover<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.handlers.on_hover = Some(Rc::new(move |s, _| f(downcast::<S>(s))));

@@ -194,6 +194,7 @@ impl RuntimeCore {
         self.interrupt_scroll_coast(None);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Secondary);
+        let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { return; }
         let activation = (!touch).then(|| self.classify_mouse_press());
@@ -231,6 +232,9 @@ impl RuntimeCore {
             Some(path) => capture::Secondary::Held { path, link: i.and_then(|i| self.secondary_link_kind_at(i, x, y)), left: false, activation },
             None => capture::Secondary::Up,
         });
+        if !touch && (self.pointer.secondary_held() || secondary_drag) && prev_pos.is_some_and(|p| p != (x, y)) {
+            self.refresh_hover(x, y);
+        }
         self.secondary_region_down(x, y, self.pointer.secondary_held() || secondary_drag);
         if let Some(control) = i.and_then(|i| self.secondary_focus_control(i)) {
             self.frame.queue.push(Action::FocusControl(control));
@@ -338,9 +342,10 @@ impl RuntimeCore {
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(crate::PointerButton::Secondary);
         let mut drag_left = false;
-        let dragged = if self.pointer.press.held().is_some_and(|h| h.button == crate::PointerButton::Secondary) {
+        let had_secondary_drag = self.pointer.press.held().is_some_and(|h| h.button == crate::PointerButton::Secondary);
+        let dragged = if had_secondary_drag {
             drag_left = self.pointer.press.held().is_some_and(|h| h.left);
-            self.release(app, x, y)
+            self.release_without_hover_sync(app, x, y)
         } else {
             false
         };
@@ -358,7 +363,11 @@ impl RuntimeCore {
                 } else if self.repost_allowed(&modal, outer.as_deref()) {
                     self.queue_secondary_repost(app, down, (x, y), activation);
                 }
-                self.leave_after_release(left || drag_left);
+                let was_left = left || drag_left;
+                if had_secondary_drag && !was_left {
+                    self.refresh_hover(x, y);
+                }
+                self.leave_after_release(was_left);
                 return;
             }
         };
@@ -391,7 +400,11 @@ impl RuntimeCore {
                 _ => {}
             }
         }
-        self.leave_after_release(left || drag_left);
+        let was_left = left || drag_left;
+        if !was_left && (self.in_viewport(x, y) || self.pointer_captured()) {
+            self.refresh_hover(x, y);
+        }
+        self.leave_after_release(was_left);
     }
 
     /// Resolves a reposted secondary click (`down` -> `up`) on the live, post-dismiss tree.

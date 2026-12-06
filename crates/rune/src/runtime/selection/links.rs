@@ -517,14 +517,14 @@ impl RuntimeCore {
         let path = self.pointer.hovered.as_deref()?;
         let i = self.live_index(path)?;
         if self.tree.nodes[i].text.as_ref().is_none_or(|t| t.cold.links.is_empty()) { return None; }
-        Some((self.tree.nodes[i].id, self.link_at(i, x, y)?))
+        Some((self.tree.nodes[i].id, self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k))?))
     }
 
     /// Which of node `i`'s links are hovered, pressed and keyboard-focused.
     pub(in crate::runtime) fn link_states(&self, i: usize) -> (Option<usize>, Option<usize>, Option<usize>) {
         let path = &self.tree.nodes[i].path;
         let hovered = self.pointer.pos.filter(|_| self.pointer.hovered.as_deref() == Some(path))
-            .and_then(|(x, y)| self.link_at(i, x, y));
+            .and_then(|(x, y)| self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k)));
         let pressed = self.pointer.press_held().filter(|h| h.path == *path && h.inside() && !h.moved).and_then(|h| h.link).filter(|&k| hovered == Some(k));
         let focused = self.edit.link_focus().filter(|_| self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(path));
         (hovered, pressed, focused)

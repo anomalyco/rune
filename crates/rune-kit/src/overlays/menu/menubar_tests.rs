@@ -880,3 +880,35 @@ fn keyboard_focus_only_empty_menu_and_opt_in_trigger_focus_policy() {
     assert_eq!(rt.state.open, None);
     assert_eq!(focused_key(&rt).as_deref(), Some("opt-custom-btn"));
 }
+#[test]
+fn held_press_and_slide_switches_menus_and_keeps_hover_open() {
+    let mut rt = make_rt(BarApp::default());
+    let (fx, fy) = rt.find("file-trigger").unwrap();
+    let (ex, ey) = rt.find("edit-trigger").unwrap();
+
+    // Press down on File and KEEP the primary button held while sliding to Edit and back.
+    rt.pointer_move(fx, fy);
+    settle(&mut rt);
+    rt.pointer_down(fx, fy);
+    settle(&mut rt);
+    assert!(rt.pressing(), "primary button remains held");
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+
+    rt.pointer_move(ex, ey);
+    settle(&mut rt);
+    assert!(rt.pressing(), "primary button still held during slide");
+    assert_eq!(rt.state.open.as_deref(), Some("edit"), "held press-and-slide must switch File -> Edit");
+    assert!(live_el(&rt, "edit-menu").is_some());
+
+    // Sliding back to File while still held switches back without needing release first.
+    rt.pointer_move(fx, fy);
+    settle(&mut rt);
+    assert_eq!(rt.state.open.as_deref(), Some("file"), "held press-and-slide must switch Edit -> File");
+
+    // Releasing on Edit after sliding does not close the switched menu.
+    rt.pointer_move(ex, ey);
+    settle(&mut rt);
+    rt.pointer_up(ex, ey);
+    settle(&mut rt);
+    assert_eq!(rt.state.open.as_deref(), Some("edit"));
+}
