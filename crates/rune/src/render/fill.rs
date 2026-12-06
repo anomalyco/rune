@@ -151,7 +151,7 @@ fn instance(q: &QueuedFill) -> Instance {
 
 impl Renderer {
     /// A glyph atlas page; a Windfoil renderer also draws into its pages (`FillPass`).
-    /// A glyph atlas page `rows` texels tall (`ATLAS_SIZE` wide): the first starts at
+    /// A glyph atlas page `rows` texels tall (`ATLAS_SIZE` wide): each starts at
     /// `ATLAS_START_ROWS` and grows with what its shelves hold (`prepare`).
     pub(super) fn atlas_texture(device: &wgpu::Device, filled: bool, rows: u32) -> wgpu::Texture {
         // A page the GPU fills can be read back to compare its fills with the CPU's (`fill_drift`).

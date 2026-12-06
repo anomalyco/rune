@@ -119,9 +119,10 @@ fn a_page_zero_growth_resends_that_page_only() {
 
 /// Secondary glyph atlas pages start at `ATLAS_START_ROWS` (512 KiB) instead of allocating a full
 /// `ATLAS_SIZE` (4 MiB) texture upfront, and double as their shelves fill without resending page 0.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = TextSystem::default();

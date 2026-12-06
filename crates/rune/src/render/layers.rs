@@ -136,15 +136,21 @@ impl Layers {
         }
     }
 
-    /// Keeps `t` for a later layer of its size, within `SPARE_BYTES`; the least recently used go.
+    /// Keeps `t` for a later layer of its size, within `SPARE_BYTES`; targets larger than the cap
+    /// drop directly without evicting smaller warm spares, then the least recently used go.
     fn park(&mut self, mut t: Target) {
+        if Renderer::target_bytes(&t) > SPARE_BYTES {
+            return;
+        }
         t.cache = None;
         self.spare.push(t);
         self.trim_spare(SPARE_BYTES);
     }
 
-    /// Drops the least recently used spare targets until they hold at most `limit` bytes.
+    /// Drops spare targets that individually exceed `limit` first, then the least recently used
+    /// until the pool holds at most `limit` bytes.
     fn trim_spare(&mut self, limit: u64) {
+        self.spare.retain(|t| Renderer::target_bytes(t) <= limit);
         let mut bytes: u64 = self.spare.iter().map(Renderer::target_bytes).sum();
         while bytes > limit {
             let oldest = self.spare.iter().enumerate().min_by_key(|(_, t)| t.last_used).unwrap().0;

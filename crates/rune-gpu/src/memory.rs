@@ -10,7 +10,7 @@ use std::sync::Mutex;
 /// (`4 MiB..16 MiB` device; `wgpu-hal` derives half, clamped to `4 MiB..8 MiB`, for host-visible
 /// blocks).
 ///
-/// Both device bounds and their halved host bounds are multiples of `4 MiB` so `gpu-allocator`
+/// Both device bounds and their halved, clamped host bounds are multiples of `4 MiB` so `gpu-allocator`
 /// never rounds up or emits alignment warnings. Compared with wgpu's built-in
 /// `MemoryHints::MemoryUsage` (`8 MiB..64 MiB` device, `4 MiB..32 MiB` host), capping at
 /// `16 MiB` device / `8 MiB` host stops transient 2D UI bursts from grabbing `32 MiB` CPU-mapped

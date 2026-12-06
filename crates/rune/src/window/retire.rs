@@ -181,7 +181,7 @@ impl Retire<Weak<Gpu>> {
     }
 
     /// Periodic soft give-back during sustained active drawing (`RestEffect::TrimUnused`): uses
-    /// the same non-blocking poll guard as visible idle rest and keeps the warm 8 MiB spare layer
+    /// the same non-blocking poll guard as visible idle rest and keeps the warm 4 MiB spare layer
     /// pool and recently-closed `El::cache` targets resident without blocking the UI thread.
     pub(crate) fn trim_unused(&mut self, gpu: &Arc<Gpu>, renderer: &mut Renderer, rt: &mut RuntimeCore) {
         if !gpu.is_lost()

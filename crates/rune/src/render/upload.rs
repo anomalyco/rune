@@ -440,7 +440,7 @@ impl Renderer {
                 let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
                 self.atlas_pages.push((texture, bind));
                 atlas_changed = true;
-            } else if rows > self.atlas_pages[index].0.height() {
+            } else if needed > self.atlas_pages[index].0.height() {
                 let texture = Self::atlas_texture(device, filled, needed);
                 let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
                 self.atlas_pages[index] = (texture, bind);
