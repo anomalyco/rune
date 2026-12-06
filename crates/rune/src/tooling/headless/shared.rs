@@ -95,6 +95,8 @@ impl HostedWindow {
             on_quit_request: None,
             on_close: spec.on_close,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
             on_open_url: None,
@@ -148,6 +150,7 @@ impl HostedWindow {
             opened_on_frame: None,
             last_down: (0.0, 0.0),
             drag_target: None,
+            quit_hook_ran: false,
         }
     }
 }
