@@ -2,16 +2,20 @@
 
 mod handles;
 mod setters;
+mod text;
 #[cfg(test)]
 mod handles_tests;
 #[cfg(test)]
 mod erased_tests;
+#[cfg(test)]
+mod erased_extra_tests;
 
 pub use handles::{
     A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
     MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
     WheelHandler,
 };
+pub use text::{InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler};
 
 use super::*;
 

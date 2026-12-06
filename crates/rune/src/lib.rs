@@ -166,9 +166,9 @@ pub use edit::ParagraphInfo;
 pub use edit::RichStyle;
 pub use edit::TextEdit;
 pub use el::{
-    A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
-    MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
-    WheelHandler,
+    A11yActionHandler, BoolHandler, DragHandler, EditLens, InputPressHandler, KeyHandler,
+    LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
+    PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler,
 };
 pub use el::Align;
 pub use el::Anchor;
