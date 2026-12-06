@@ -539,3 +539,249 @@ fn display_queue_watches_stop_and_drop_strictly_before_on_display_close_on_every
     }
     display_queue::reset_closed();
 }
+
+#[test]
+fn windows_alt_f4_fallback_resolution_matches_platform_and_modifiers() {
+    use crate::window::host::events::{is_windows_close_chord, resolve_window_key_fallback};
+    use crate::runtime::Unhandled;
+    use crate::{Key, KeyEvent, Mods};
+
+    let alt = Mods { alt: true, ..Mods::default() };
+    let alt_f4 = KeyEvent { key: Key::Function(4), mods: alt };
+    assert!(is_windows_close_chord(&alt_f4));
+
+    // Windows + closable window => Close (even without WS_SYSMENU, e.g. fullscreen/borderless).
+    assert!(matches!(
+        resolve_window_key_fallback(Some(&alt_f4), true, true, true),
+        Some(Unhandled::Close)
+    ));
+    assert!(matches!(
+        resolve_window_key_fallback(Some(&alt_f4), true, true, false),
+        Some(Unhandled::Close)
+    ));
+
+    // Close button disabled or non-Windows => no Close fallback.
+    assert!(resolve_window_key_fallback(Some(&alt_f4), true, false, true).is_none());
+    assert!(resolve_window_key_fallback(Some(&alt_f4), false, true, true).is_none());
+    assert!(resolve_window_key_fallback(None, true, true, true).is_none());
+
+    // Extra modifiers or other keys never trigger Close.
+    for other in [
+        KeyEvent { key: Key::Function(4), mods: Mods::default() },
+        KeyEvent { key: Key::Function(4), mods: Mods { alt: true, shift: true, ..Mods::default() } },
+        KeyEvent { key: Key::Function(4), mods: Mods { alt: true, ctrl: true, cmd: true, ..Mods::default() } },
+        KeyEvent { key: Key::Function(4), mods: Mods { alt: true, logo: true, ..Mods::default() } },
+        KeyEvent { key: Key::Function(5), mods: alt },
+    ] {
+        assert!(!is_windows_close_chord(&other), "unexpected close chord: {other:?}");
+        assert!(resolve_window_key_fallback(Some(&other), true, true, true).is_none(), "{other:?}");
+    }
+
+    // Alt+Space still resolves to WindowMenu when the window has a system menu (off macOS/iOS).
+    let alt_space = KeyEvent { key: Key::Text(" ".into()), mods: alt };
+    let expected_menu = !cfg!(any(target_os = "macos", target_os = "ios"));
+    assert_eq!(
+        matches!(resolve_window_key_fallback(Some(&alt_space), true, true, true), Some(Unhandled::WindowMenu)),
+        expected_menu,
+    );
+    assert!(resolve_window_key_fallback(Some(&alt_space), true, true, false).is_none());
+}
+
+#[test]
+fn windows_alt_f4_claimed_keeps_window_open_unclaimed_closes_and_wm_close_still_works() {
+    use crate::window::host::events::resolve_window_key_fallback;
+    use crate::input::host_events::{KeyInput, keyboard_core};
+    use crate::{Key, KeyEvent, KeyFallback, Mods, PhysicalInput, PhysicalKeyCode as Code};
+
+    struct ConsoleState {
+        events: Rc<RefCell<Vec<String>>>,
+        seen: Rc<RefCell<Vec<(bool, bool, Option<KeyFallback>)>>>,
+        claim_physical: bool,
+        claim_logical: bool,
+        dirty: bool,
+        prompt_open: bool,
+    }
+
+    fn view(s: &ConsoleState, _: &mut Cx<ConsoleState>) -> El {
+        if s.prompt_open {
+            return el().key("save-prompt");
+        }
+        el().key("console")
+            .focusable(true)
+            .on_physical_input(|s: &mut ConsoleState, ev, tx| {
+                if let PhysicalInput::Key { key: Code::F4, pressed, repeat, .. } = ev {
+                    s.seen.borrow_mut().push((*pressed, *repeat, tx.key_fallback()));
+                    return s.claim_physical;
+                }
+                false
+            })
+            .on_key(|s: &mut ConsoleState, ev, tx| {
+                if ev.key == Key::Function(4) && ev.mods.alt && s.claim_logical {
+                    assert_eq!(tx.key_fallback(), Some(KeyFallback::Close));
+                    s.events.borrow_mut().push("logical_claimed".into());
+                    return true;
+                }
+                false
+            })
+    }
+
+    fn close_req(s: &mut ConsoleState, _: &mut Tx) -> crate::CloseResponse {
+        s.events.borrow_mut().push("on_close_request".into());
+        if s.dirty {
+            s.prompt_open = true;
+            crate::CloseResponse::Defer
+        } else {
+            crate::CloseResponse::Close
+        }
+    }
+
+    fn on_close(s: &mut ConsoleState, _: &mut Tx) {
+        s.events.borrow_mut().push("on_close".into());
+    }
+
+    let make_host = |claim_physical: bool, claim_logical: bool, dirty: bool, with_hook: bool| {
+        let events = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = Rc::new(RefCell::new(Vec::<(bool, bool, Option<KeyFallback>)>::new()));
+        let mem = crate::clipboard::memory();
+        let mut rt = Runtime::new(
+            ConsoleState { events: events.clone(), seen: seen.clone(), claim_physical, claim_logical, dirty, prompt_open: false },
+            view,
+            (200.0, 140.0),
+            Env::default(),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("console", false));
+        rt.frame(0.0);
+        assert!(rt.has_focus());
+        let app = test_app_with_close_request(
+            rt,
+            with_hook.then_some(close_req as fn(&mut ConsoleState, &mut Tx) -> crate::CloseResponse),
+            Some(on_close),
+            None,
+        );
+        let mut clipboard = crate::clipboard::Client::default();
+        clipboard.use_memory(&mem);
+        let mut life = Life::Unopened;
+        life.show();
+        let host = GuardedHost {
+            app,
+            clipboard,
+            life,
+            first_frame: FirstFrame::drawn_notified(),
+            keep_running: false,
+            ends_app: false,
+            redraws: 0,
+            hides: 0,
+        };
+        (host, events, seen)
+    };
+
+    let send_alt_f4 = |host: &mut GuardedHost, pressed: bool, repeat: bool| {
+        let alt = Mods { alt: true, ..Mods::default() };
+        let mut logical = pressed.then_some(KeyEvent { key: Key::Function(4), mods: alt });
+        let mut unhandled = resolve_window_key_fallback(logical.as_ref(), true, true, true);
+        host.app.with_driver(&mut |rt, app| {
+            let queued = keyboard_core(
+                rt,
+                app,
+                KeyInput {
+                    physical: Some(Code::F4),
+                    logical: logical.take(),
+                    base: None,
+                    mods: alt,
+                    pressed,
+                    repeat,
+                    unhandled: unhandled.take(),
+                    text: None,
+                    consumed_mods: Default::default(),
+                },
+            );
+            assert!(queued || !pressed);
+        });
+        host.app.frame(0.0);
+        host.shell_step()
+    };
+
+    // 1. Focused element claiming Alt+F4 in on_physical_input sees KeyFallback::Close and keeps window open.
+    let (mut host, events, seen) = make_host(true, false, false, true);
+    assert_eq!(send_alt_f4(&mut host, true, false), ShellCloseAction::None);
+    assert_eq!(send_alt_f4(&mut host, true, true), ShellCloseAction::None);
+    assert_eq!(send_alt_f4(&mut host, false, false), ShellCloseAction::None);
+    assert!(host.life.shown());
+    assert!(events.borrow().is_empty());
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, false, Some(KeyFallback::Close)),
+            (true, true, None),
+            (false, false, None),
+        ]
+    );
+    // Normal WM_CLOSE / titlebar X / SC_CLOSE (Host::close_requested) still closes even when keys are claimed.
+    assert_eq!(host.close_requested(false), CloseDecision::Close);
+    assert!(host.life.finished());
+    assert_eq!(*events.borrow(), vec!["on_close_request", "on_close"]);
+
+    // 2. Logical on_key claiming Alt+F4 also receives KeyFallback::Close and suppresses close.
+    let (mut host, events, seen) = make_host(false, true, false, true);
+    assert_eq!(send_alt_f4(&mut host, true, false), ShellCloseAction::None);
+    assert!(host.life.shown());
+    assert_eq!(*seen.borrow(), vec![(true, false, Some(KeyFallback::Close))]);
+    assert_eq!(*events.borrow(), vec!["logical_claimed"]);
+
+    // 3. Unclaimed Alt+F4 on a dirty window invokes on_close_request once (Defer); repeat does not re-fire.
+    let (mut host, events, seen) = make_host(false, false, true, true);
+    assert_eq!(send_alt_f4(&mut host, true, true), ShellCloseAction::None);
+    assert_eq!(send_alt_f4(&mut host, false, false), ShellCloseAction::None);
+    assert!(events.borrow().is_empty(), "repeat and release must not close");
+    assert_eq!(send_alt_f4(&mut host, true, false), ShellCloseAction::UserCloseRequest);
+    assert!(host.life.shown());
+    assert_eq!(*events.borrow(), vec!["on_close_request"]);
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            (true, true, None),
+            (false, false, None),
+            (true, false, Some(KeyFallback::Close)),
+        ]
+    );
+    host.app.frame(0.0);
+    assert!(host.app.rt().find("save-prompt").is_some());
+
+    // 4. Unclaimed Alt+F4 on clean or unguarded windows closes through on_close.
+    for with_hook in [true, false] {
+        let (mut host, events, _) = make_host(false, false, false, with_hook);
+        assert_eq!(send_alt_f4(&mut host, true, false), ShellCloseAction::UserCloseRequest);
+        assert!(host.life.finished());
+        let expected = if with_hook { vec!["on_close_request", "on_close"] } else { vec!["on_close"] };
+        assert_eq!(*events.borrow(), expected);
+    }
+}
+
+#[test]
+fn vendored_winit_delivers_windows_alt_f4_and_patch_stays_in_sync() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let kb = std::fs::read_to_string(manifest.join("../../vendor/winit/src/platform_impl/windows/keyboard.rs"))
+        .expect("read vendor/winit windows/keyboard.rs");
+    assert!(
+        !kb.contains("Don't dispatch Alt+F4 to the application"),
+        "vendor/winit windows/keyboard.rs must dispatch Alt+F4 instead of dropping it",
+    );
+    let el = std::fs::read_to_string(manifest.join("../../vendor/winit/src/platform_impl/windows/event_loop.rs"))
+        .expect("read vendor/winit windows/event_loop.rs");
+    assert!(
+        el.contains("should_def_window_proc_syskeydown(wparam)"),
+        "vendor/winit windows/event_loop.rs must skip DefWindowProcW for WM_SYSKEYDOWN(VK_F4)",
+    );
+    let patch = std::fs::read_to_string(manifest.join("../../vendor/winit.patch"))
+        .expect("read vendor/winit.patch");
+    for needle in [
+        "should_def_window_proc_syskeydown",
+        "-                        // Don't dispatch Alt+F4 to the application.",
+    ] {
+        assert!(
+            patch.contains(needle),
+            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves Alt+F4 delivery",
+        );
+    }
+}

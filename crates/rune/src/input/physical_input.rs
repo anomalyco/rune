@@ -12,9 +12,10 @@ use crate::{Mods, PhysicalKeyCode};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum KeyFallback {
-    /// Standard window close (`Window › Close`, macOS `⌘W` under
-    /// [`App::standard_menus`](crate::App::standard_menus)), including clicks on the menu item
-    /// and System Settings shortcut remaps. Only fires on the initial press, not repeats.
+    /// Standard window close (macOS `Window › Close` / `⌘W` under
+    /// [`App::standard_menus`](crate::App::standard_menus), including clicks on the menu item
+    /// and System Settings shortcut remaps; Windows `Alt+F4` when the close button is enabled).
+    /// Only fires on the initial press, not repeats.
     Close,
     /// Standard window minimize (`Window › Minimize`, macOS `⌘M` under
     /// [`App::standard_menus`](crate::App::standard_menus)), including clicks on the menu item
@@ -67,7 +68,8 @@ impl crate::El {
     ///
     /// Returning `true` also intercepts keys Rune is handing over for a pending window or menu
     /// fallback action (macOS `App::standard_menus` Close/Minimize including menu clicks and
-    /// System Settings remaps, `MenuItem::keys_first` shortcuts, and `Alt+Space` window menu).
+    /// System Settings remaps, Windows `Alt+F4` Close, `MenuItem::keys_first` shortcuts, and
+    /// `Alt+Space` window menu).
     /// Check [`Tx::key_fallback`](crate::Tx::key_fallback) and return `false` to let those
     /// actions fall through while still consuming ordinary keys.
     pub fn on_physical_input<S: 'static>(mut self,

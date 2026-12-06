@@ -8,6 +8,9 @@ mod geometry;
 #[cfg(test)]
 pub(in crate::window) use geometry::clear_surface_cover_on_resize;
 mod keys;
+pub(in crate::window) use keys::window_key_fallback;
+#[cfg(test)]
+pub(in crate::window) use keys::{is_windows_close_chord, resolve_window_key_fallback};
 mod pointer;
 
 impl Host {
