@@ -339,15 +339,16 @@ impl El {
         }
         self
     }
-    /// One line, clipped with a 1.5 em trailing fade only when it overflows. No ellipsis. Sets
-    /// `flex-shrink: 1` and lowers an automatic `min-width` to `0` while preserving any explicit
-    /// [`El::min_w`] and leaving `min-height` untouched.
+    /// One line, clipped horizontally with a 1.5 em trailing fade only when it overflows. No
+    /// ellipsis. Sets `flex-shrink: 1` and lowers an automatic `min-width` to `0` while preserving
+    /// any explicit [`El::min_w`] and leaving `min-height` untouched. A [`text_input`] ignores it.
     pub fn truncate_fade(self) -> Self {
         self.truncate_fade_width(TRUNCATE_FADE_EM)
     }
     /// [`El::truncate_fade`] with a fade `em` ems wide. Preserves any explicit [`El::min_w`] and
-    /// leaves `min-height` untouched.
+    /// leaves `min-height` untouched. A [`text_input`] ignores it.
     pub fn truncate_fade_width(self, em: f32) -> Self {
+        if self.cold.input.is_some() { return self; }
         self.one_line(|t| {
             t.truncate = false;
             t.truncate_fade = true;

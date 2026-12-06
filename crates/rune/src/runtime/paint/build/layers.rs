@@ -458,15 +458,17 @@ impl RuntimeCore {
                 *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
             }
         }
-        // Live/truncated text adds a glyph-only rectangle below. Consume the inherited
-        // rounded mask first so the text clip cannot move its corner centres, unless that
-        // rectangle sits clear of the corners and the glyphs can skip the mask.
+        // Live/truncated text adds a glyph-only rectangle below when it overflows. Consume the
+        // inherited rounded mask first so the text clip cannot move its corner centres, unless
+        // its conservative ink bounds sit clear of the corners and the glyphs can skip the mask.
+        let text_clip = self.text_clip(i, (r, r_exact), sc, *clip);
+        let trunc_clip = text_clip.is_none().then(|| self.truncate_clip(i, (r, r_exact), sc, *clip)).flatten();
         let glyphs_clear = rounded.is_some_and(|(mask, radii)| {
-            self.text_clip(i, (r, r_exact), sc, *clip).is_some_and(|(text, ..)| inside_rounded(text, mask, radii))
+            text_clip.is_some_and(|(tc, ..)| inside_rounded(self.text_ink_bounds(i, (r, r_exact), sc, tc), mask, radii))
         });
-        let rounded_isolate = rounded.is_some() && (n.text.as_ref().is_some_and(|t| (t.truncate_fade || t.cold.live.is_some()) && !glyphs_clear)
+        let rounded_isolate = rounded.is_some() && ((text_clip.is_some() && !glyphs_clear)
             || n.input.as_ref().is_some_and(|i| i.single_line)
-            || self.truncate_clip(i, (r, r_exact), sc, *clip).is_some()
+            || trunc_clip.is_some()
             || (n.collapsing && n.vis.clip.is_none() && n.scroll.is_none()));
         let shader_isolate = own_shader.is_some() && effective_opacity > 0.001 && w > 0.0 && h > 0.0;
         *isolate |= open_cache || rounded_isolate || shader_isolate;
