@@ -69,7 +69,7 @@ fn apply_missed_core(
     if !stepped { state.app.covered_wake(); }
     state.clipboard.flush_core(state.app.rt_mut());
     crate::haptics::flush_live(state.app.rt_mut(), false);
-    state.reports.skipped();
+    state.reports.skipped(crate::FrameSkip::from_missed(missed));
     effects
 }
 
@@ -99,7 +99,7 @@ fn apply_lost_present_core(
     *surface_ok = false;
     *presented = None;
     *idle = true;
-    reports.skipped();
+    reports.skipped(crate::FrameSkip::Surface);
     match surface_retries.loss_retry(now, policy, software_available) {
         Some(at) => {
             let _ = backoff.step(BackoffEvent::At(at));
@@ -177,7 +177,7 @@ impl Host {
             self.app.covered_wake();
             let _ = self.app.rt_mut().take_hold_frame();
             self.clipboard.flush_core(self.app.rt_mut());
-            self.frame_reports.skipped();
+            self.frame_reports.skipped(crate::FrameSkip::Covered);
         }
         crate::haptics::flush_live(self.app.rt_mut(), false);
     }
@@ -352,3 +352,7 @@ mod tests;
 #[cfg(test)]
 #[path = "draw/material_gate_tests.rs"]
 mod material_gate_tests;
+
+#[cfg(test)]
+#[path = "draw/skip_tests.rs"]
+mod skip_tests;

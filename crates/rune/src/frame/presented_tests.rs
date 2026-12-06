@@ -94,7 +94,7 @@ fn correlates_drawable_seq_to_frame_encoded_seq_in_submission_order() {
     // Frame 1: Unchanged (no drawable)
     encoded.unchanged(Some(t(16)));
     // Frame 2: Skipped (no drawable)
-    encoded.skipped();
+    encoded.skipped(crate::FrameSkip::Covered);
     // Frame 3: Drawn (drawable 2)
     let s3 = encoded.drawn(Some(t(25)), Some(t(33)), t(24), 0.5).unwrap();
     presented.push_and_drain(2, s3);
@@ -280,7 +280,7 @@ fn only_on_frame_presented_without_on_frame_encoded_numbers_seq_without_stamping
     assert!(!reports.wanted(), "no refresh_hz query when on_frame_encoded is unset");
     assert_eq!(reports.drawn(None, None, base, 0.0), Some(0));
     reports.unchanged(None);
-    reports.skipped();
+    reports.skipped(crate::FrameSkip::Covered);
     assert_eq!(reports.drawn(None, None, base, 0.0), Some(3));
 }
 

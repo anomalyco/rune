@@ -23,7 +23,7 @@ fn reports_number_each_frame_of_their_window() {
     assert!(encoded.is_some(), "a hook takes the encode time");
     reports.drawn(encoded, Some(target), started, 0.0);
     reports.unchanged(Some(target));
-    reports.skipped();
+    reports.skipped(FrameSkip::Covered);
     let log = log.borrow();
     let seen: Vec<_> = log.iter().map(|f| (f.seq(), f.outcome(), f.window(), f.presents_at())).collect();
     assert_eq!(seen, vec![
@@ -45,7 +45,7 @@ fn a_drawn_frame_splits_its_work_into_update_and_encode() {
     // A clock step can put the stamp before the update ended: encode time is never negative.
     reports.drawn(Some(started), None, started, 2.0);
     reports.unchanged(None);
-    reports.skipped();
+    reports.skipped(FrameSkip::Covered);
     let log = log.borrow();
     assert_eq!(log[0].update_ms(), Some(2.0));
     assert!((log[0].encode_ms().unwrap() - 3.0).abs() < 1e-9, "{:?}", log[0].encode_ms());
@@ -61,12 +61,12 @@ fn reports_carry_the_display_refresh_the_host_last_set() {
     let (log, hook) = logging();
     let mut reports = FrameReports::new(Some(hook), Some("main"));
     assert!(reports.wanted());
-    reports.skipped();
+    reports.skipped(FrameSkip::Covered);
     reports.set_refresh(Some(120.0));
     reports.unchanged(None);
     reports.drawn(reports.stamp(), None, crate::time::now(), 0.0);
     reports.set_refresh(Some(0.0));
-    reports.skipped();
+    reports.skipped(FrameSkip::Covered);
     let hz: Vec<_> = log.borrow().iter().map(FrameEncoded::refresh_hz).collect();
     assert_eq!(hz, vec![None, Some(120.0), Some(120.0), None], "a rate that isn't one reads as unknown");
 }
@@ -77,7 +77,7 @@ fn without_a_hook_nothing_is_timed_or_counted() {
     assert_eq!(reports.stamp(), None);
     reports.drawn(None, None, crate::time::now(), 1.0);
     reports.unchanged(None);
-    reports.skipped();
+    reports.skipped(FrameSkip::Covered);
     reports.set_refresh(Some(60.0));
     assert!(!reports.wanted());
     assert!(reports.0.is_none());
@@ -90,11 +90,11 @@ fn a_window_spec_keeps_its_app_s_hook_until_it_sets_its_own() {
     let (app_calls, window_calls) = (calls.clone(), calls.clone());
     let window = WindowSpec::from_app("main", App::new(spec()).on_frame_encoded(move |_| app_calls.borrow_mut().push("app")));
     let mut reports = FrameReports::new(window.app.on_frame_encoded, Some("main"));
-    reports.skipped();
+    reports.skipped(FrameSkip::Covered);
     let window = WindowSpec::from_app("main", App::new(spec()).on_frame_encoded(|_| unreachable!()))
         .on_frame_encoded(move |_| window_calls.borrow_mut().push("window"));
     let mut reports = FrameReports::new(window.app.on_frame_encoded, Some("main"));
-    reports.skipped();
+    reports.skipped(FrameSkip::Covered);
     assert!(WindowSpec::new("plain", spec()).app.on_frame_encoded.is_none());
     assert_eq!(*calls.borrow(), vec!["app", "window"]);
 }
@@ -125,7 +125,7 @@ fn drawn_with_present_reports_present_return_and_urgent_admission() {
     reports.drawn_with_present(Some(encoded), Some(present_returned), None, started, 1.0, true);
     reports.drawn_with_present(Some(encoded), Some(present_returned), Some(started + Duration::from_millis(8)), started, 1.0, false);
     reports.unchanged(None);
-    reports.skipped();
+    reports.skipped(FrameSkip::Covered);
 
     let log = log.borrow();
     assert_eq!(log[0].started(), Some(started));
@@ -234,7 +234,7 @@ fn unchanged_and_skipped_frames_retire_stale_input_and_drawn_carries_cache_count
 
     // Skipped drops stale input so a frame 30s later does not report a 30,000ms spike.
     reports.note_input_dispatch(t0 + Duration::from_secs(1));
-    reports.skipped();
+    reports.skipped(FrameSkip::Covered);
     reports.latch_input();
     let mut counts = FrameCacheCounts::default();
     counts.memo_hits = 99;
@@ -326,4 +326,105 @@ fn post_latch_input_after_idle_latch_is_not_attributed_to_already_stepped_frame(
     let log = log.borrow();
     assert_eq!(log[0].input_to_frame(), None);
     assert_eq!(log[1].input_to_frame(), Some(Duration::from_millis(12)));
+}
+#[test]
+fn skipped_reports_every_frame_skip_reason_and_none_for_drawn_and_unchanged() {
+    use std::collections::HashSet;
+
+    let (log, hook) = logging();
+    let gate = crate::FrameGate::new(true);
+    let obs_seen = Rc::new(RefCell::new(Vec::<(u64, FrameOutcome, Option<FrameSkip>)>::new()));
+    let o_ref = obs_seen.clone();
+    let slot = crate::frame::stage::ObservationSlot::new(crate::frame::stage::ObservationRegistration {
+        gate: gate.clone(),
+        hook: Box::new(move |obs| {
+            if let crate::FrameObservation::Encoded(f) = obs {
+                o_ref.borrow_mut().push((f.seq(), f.outcome(), f.skipped()));
+            }
+        }),
+    });
+    let mut reports = FrameReports::with_observability(Some(hook), false, Some(slot), Some("main"));
+    let t0 = crate::time::now();
+
+    let saved = reports.begin_attempt(Some(gate.state()));
+    reports.drawn(Some(t0 + Duration::from_millis(2)), None, t0, 1.0);
+    reports.end_attempt(saved);
+
+    let saved = reports.begin_attempt(Some(gate.state()));
+    reports.unchanged(None);
+    reports.end_attempt(saved);
+
+    for reason in [FrameSkip::Timeout, FrameSkip::Covered, FrameSkip::Surface] {
+        let saved = reports.begin_attempt(Some(gate.state()));
+        reports.skipped(reason);
+        reports.end_attempt(saved);
+    }
+
+    let expected = vec![
+        (0, FrameOutcome::Drawn, None),
+        (1, FrameOutcome::Unchanged, None),
+        (2, FrameOutcome::Skipped, Some(FrameSkip::Timeout)),
+        (3, FrameOutcome::Skipped, Some(FrameSkip::Covered)),
+        (4, FrameOutcome::Skipped, Some(FrameSkip::Surface)),
+    ];
+    let legacy: Vec<_> = log.borrow().iter().map(|f| (f.seq(), f.outcome(), f.skipped())).collect();
+    assert_eq!(legacy, expected);
+    assert_eq!(*obs_seen.borrow(), expected);
+    for f in log.borrow().iter() {
+        assert_eq!(f.skipped().is_some(), f.outcome() == FrameOutcome::Skipped);
+        if f.outcome() == FrameOutcome::Skipped {
+            assert_eq!(
+                (f.presents_at(), f.started(), f.update_ms(), f.encode_ms(), f.present_returned(), f.cache_counts(), f.urgent_admitted()),
+                (None, None, None, None, None, None, false),
+            );
+        }
+    }
+
+    // Verify Copy, Clone, Debug, PartialEq, Eq, and Hash on public `crate::FrameSkip`.
+    let variants = [crate::FrameSkip::Timeout, crate::FrameSkip::Covered, crate::FrameSkip::Surface];
+    let copied: crate::FrameSkip = variants[0];
+    let cloned: crate::FrameSkip = copied;
+    assert_eq!(copied, cloned);
+    let set: HashSet<crate::FrameSkip> = variants.into_iter().collect();
+    assert_eq!(set.len(), 3);
+    assert_eq!(format!("{:?}", crate::FrameSkip::Timeout), "Timeout");
+    assert_eq!(format!("{:?}", crate::FrameSkip::Covered), "Covered");
+    assert_eq!(format!("{:?}", crate::FrameSkip::Surface), "Surface");
+}
+
+#[test]
+fn frame_skip_classifies_every_internal_missed_variant() {
+    use crate::window::Missed;
+    assert_eq!(FrameSkip::from_missed(Missed::Timeout), FrameSkip::Timeout);
+    assert_eq!(FrameSkip::from_missed(Missed::Occluded), FrameSkip::Covered);
+    assert_eq!(FrameSkip::from_missed(Missed::Outdated), FrameSkip::Surface);
+    assert_eq!(FrameSkip::from_missed(Missed::Unconfigured), FrameSkip::Surface);
+}
+
+#[test]
+fn skipped_gate_off_advances_seq_without_emitting_and_gate_on_delivers_reason() {
+    let gate = crate::FrameGate::new(false);
+    let obs_seen = Rc::new(RefCell::new(Vec::<(u64, FrameOutcome, Option<FrameSkip>)>::new()));
+    let o_ref = obs_seen.clone();
+    let slot = crate::frame::stage::ObservationSlot::new(crate::frame::stage::ObservationRegistration {
+        gate: gate.clone(),
+        hook: Box::new(move |obs| {
+            if let crate::FrameObservation::Encoded(f) = obs {
+                o_ref.borrow_mut().push((f.seq(), f.outcome(), f.skipped()));
+            }
+        }),
+    });
+    let mut reports = FrameReports::with_observability(None, false, Some(slot), Some("main"));
+
+    let saved = reports.begin_attempt(Some(gate.state()));
+    reports.skipped(FrameSkip::Timeout);
+    reports.end_attempt(saved);
+    assert!(obs_seen.borrow().is_empty());
+    assert_eq!(reports.next_seq(), Some(1));
+
+    gate.set_enabled(true);
+    let saved = reports.begin_attempt(Some(gate.state()));
+    reports.skipped(FrameSkip::Surface);
+    reports.end_attempt(saved);
+    assert_eq!(*obs_seen.borrow(), vec![(1, FrameOutcome::Skipped, Some(FrameSkip::Surface))]);
 }
