@@ -162,7 +162,9 @@ impl El {
     /// space across displays of any scale. Elsewhere the window's desktop pixel position is
     /// divided by its own scale, so it's exact on the primary display and wherever displays
     /// share a scale; on Wayland, which hides window positions, the origin reads `(0, 0)`.
-    /// Headless runs place windows on the script's virtual desktop.
+    /// Headless script runs place windows on the script's virtual desktop; unit tests on
+    /// [`Runtime`](crate::Runtime) can move the window with
+    /// [`Runtime::set_window_origin`](crate::Runtime::set_window_origin).
     pub fn on_screen_layout<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
         self.handlers.on_screen_layout = Some(Rc::new(move |s, r| f(downcast::<S>(s), r)));
         self
