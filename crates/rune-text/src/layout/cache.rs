@@ -226,7 +226,8 @@ impl TextSystem {
         self.line_scan = None;
     }
 
-    /// commits, and older ones, most recently used first, while they fit in `STALE_BYTES`.
+    /// commits, and older ones, most recently used first, within each cache's stale byte budget
+    /// (`STALE_BYTES`, `STALE_PARAGRAPH_BYTES`, `STALE_ELISION_BYTES`, `STALE_RUN_BYTES`).
     pub fn end_commit(&mut self) {
         let g = self.generation;
         let layouts_before = self.layouts.len();

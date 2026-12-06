@@ -270,9 +270,10 @@ const MAX_LAST: usize = 4;
 #[cfg(feature = "syntax")]
 const STREAM_CACHE_BYTES: usize = 2 << 20;
 
-/// Commits an idle streaming lexer stays cached during sustained drawing before active eviction.
+/// Commits an idle streaming lexer stays cached during sustained drawing before active eviction
+/// once retained stream state exceeds half of [`STREAM_CACHE_BYTES`].
 #[cfg(feature = "syntax")]
-const STREAM_STALE_COMMITS: u64 = 128;
+const STREAM_STALE_COMMITS: u64 = 2048;
 
 #[cfg(all(test, feature = "syntax"))]
 thread_local! {
@@ -495,7 +496,7 @@ impl Lexers {
 
     fn evict_streams(&mut self) {
         let now = rune::commit_generation();
-        if now > 0 {
+        if now > 0 && self.stream_bytes() > STREAM_CACHE_BYTES / 2 {
             self.streams.retain(|s| s.commit == 0 || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS);
         }
         while self.streams.len() > MAX_STREAMS

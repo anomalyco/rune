@@ -19,7 +19,7 @@ pub(crate) const CONTENDED_TURN_FRAMES: usize = 4;
 /// Idle timeout before the shared `rune-anim` thread exits and drops all open decoders.
 const IDLE_EXIT: Duration = Duration::from_secs(3);
 /// Most decoders kept open at once; opening another closes the least recently used.
-pub(crate) const MAX_DECODERS: usize = 16;
+pub(crate) const MAX_DECODERS: usize = 32;
 /// Most decoded canvas bytes open decoders hold at once; opening another closes the least
 /// recently used until it fits. A decoder bigger than this alone stays open by itself, since
 /// its animation can't play without it.

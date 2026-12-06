@@ -346,8 +346,8 @@ fn overlay_give_back_drops_freed_image_textures_at_rest_and_all_on_hide_then_wak
         target.read(&gpu.device)
     };
 
-    // Frame 1: both small (shelf page 0: 1024x128) and large (standalone page 1: 1025x64) shown.
-    let page0_bytes = 1024u64 * 128 * 4;
+    // Frame 1: both small (shelf page 0: 1024xIMAGE_PAGE_START_ROWS) and large (standalone page 1: 1025x64) shown.
+    let page0_bytes = 1024u64 * u64::from(crate::pixels::IMAGE_PAGE_START_ROWS) * 4;
     let page1_bytes = 1025u64 * 64 * 4;
     overlay.rt.frame(0.0);
     let _ = render_read(&mut overlay);

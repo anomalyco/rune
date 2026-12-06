@@ -32,7 +32,8 @@ pub fn max_side() -> u32 {
     LIMIT.load(Ordering::Relaxed)
 }
 /// Rows a shelf page starts with (`ImagePage::new`).
-pub(crate) const IMAGE_PAGE_START_ROWS: u32 = 64;
+#[doc(hidden)]
+pub const IMAGE_PAGE_START_ROWS: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placed {

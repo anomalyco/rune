@@ -497,11 +497,16 @@ fn cached(
     let key = CacheKey { src: src.into(), dialect };
     // Parsed text is about as long as its source, plus each block's bookkeeping and nested digests.
     let bytes = 2 * src.len() + 64 * parsed.cuts.len() + parsed.meta_bytes + parsed.chunks.heap_bytes() + 128;
-    c.max_len = c.max_len.max(key.src.len());
-    c.docs.insert(key.clone(), parsed.clone(), bytes);
-    let docs = &c.docs;
-    c.recent.retain(|k| docs.peek(k as &dyn CacheLookup).is_some());
-    c.remember(key);
+    let key_len = key.src.len();
+    let evicted = c.docs.insert(key.clone(), parsed.clone(), bytes);
+    if evicted {
+        let docs = &c.docs;
+        c.recent.retain(|k| docs.peek(k as &dyn CacheLookup).is_some());
+    }
+    if !evicted || c.docs.peek(&key as &dyn CacheLookup).is_some() {
+        c.max_len = c.max_len.max(key_len);
+        c.remember(key);
+    }
     (parsed.doc, parsed.meta, parsed.chunks)
 }
 

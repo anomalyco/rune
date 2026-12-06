@@ -17,11 +17,12 @@ struct Slot<V> {
 }
 
 /// Commits an entry may stay unused before periodic active eviction drops it during sustained
-/// drawing (where full idle `rest` hooks do not fire). Active screens and streams update every
-/// commit they draw, so only stale inactive-tab entries age out.
-const STALE_COMMITS: u64 = 128;
+/// drawing (where full idle `rest` hooks do not fire). `commit_generation()` is shared across all
+/// windows and overlays on the thread, so 2,048 commits (~12 s at 165 Hz) avoids thrashing
+/// memoized rows, paused streams, or sibling windows; sweeps also only run past half budget.
+const STALE_COMMITS: u64 = 2048;
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
-const SWEEP_INTERVAL: u64 = 32;
+const SWEEP_INTERVAL: u64 = 64;
 
 pub(crate) struct Budget<K, V> {
     map: HashMap<K, Slot<V>>,
@@ -97,10 +98,13 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         }
     }
 
-    pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) {
+    /// Inserts `key`, returning `true` if active TTL sweeping or budget eviction removed at least
+    /// one entry.
+    pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) -> bool {
         let now = rune::commit_generation();
-        if now > 0 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL {
-            self.sweep_stale(now);
+        let mut evicted = false;
+        if now > 0 && self.bytes > self.limit / 2 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL {
+            evicted |= self.sweep_stale(now);
         }
         self.clock += 1;
         let slot = Slot { value, bytes, used: self.clock, commit: now };
@@ -109,28 +113,31 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         }
         self.bytes += bytes;
         if self.bytes > self.limit {
-            self.evict(now);
+            evicted |= self.evict(now);
         }
+        evicted
     }
 
-    fn sweep_stale(&mut self, now: u64) {
+    fn sweep_stale(&mut self, now: u64) -> bool {
         self.last_sweep = now;
         if self.map.is_empty() {
-            return;
+            return false;
         }
         let before = self.map.len();
         let bytes = &mut self.bytes;
         self.map.retain(|_, s| {
-            if now.saturating_sub(s.commit) <= STALE_COMMITS {
+            if s.commit == 0 || now.saturating_sub(s.commit) <= STALE_COMMITS {
                 true
             } else {
                 *bytes -= s.bytes;
                 false
             }
         });
-        if self.map.len() < before {
+        let removed = self.map.len() < before;
+        if removed {
             self.shrink_sparse();
         }
+        removed
     }
 
     fn shrink_sparse(&mut self) {
@@ -142,7 +149,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
 
     /// Drops the least recently used entries the last two commits didn't use, down to three
     /// quarters of the budget so the next few inserts don't evict again.
-    fn evict(&mut self, now: u64) {
+    fn evict(&mut self, now: u64) -> bool {
         // Outside any commit (a test, a tool) nothing counts as on screen.
         let kept = |s: &Slot<V>| now > 0 && s.commit + 1 >= now;
         let mut old: Vec<(u64, usize)> = self.map.values().filter(|s| !kept(s)).map(|s| (s.used, s.bytes)).collect();
@@ -158,10 +165,15 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             bytes -= b;
             last = Some(used);
         }
-        let Some(last) = last else { return };
+        let Some(last) = last else { return false };
+        let before = self.map.len();
         self.map.retain(|_, s| kept(s) || s.used > last);
         self.bytes = bytes;
-        self.shrink_sparse();
+        let removed = self.map.len() < before;
+        if removed {
+            self.shrink_sparse();
+        }
+        removed
     }
 
 }
@@ -210,18 +222,25 @@ mod tests {
         };
         commit();
         let mut b = Budget::new(1024);
-        b.insert("stale", (), 100);
-        b.insert("active", (), 80);
+        // Below half budget (512 B): stale entries stay warm without sweeping.
+        assert!(!b.insert("stale", (), 300));
+        assert!(!b.insert("active", (), 200));
         for step in 0..(STALE_COMMITS + SWEEP_INTERVAL) {
             commit();
             if step == STALE_COMMITS / 2 {
                 assert!(b.get("active").is_some(), "active entry touched mid-window stays warm");
             }
         }
-        b.insert("fresh", (), 40);
-        assert!(b.peek("stale").is_none(), "entry older than STALE_COMMITS is reclaimed");
+        assert!(!b.insert("bump", (), 100));
+        assert!(b.peek("stale").is_some(), "below half budget, stale entry is not swept");
+        assert_eq!(b.bytes(), 600);
+
+        // Once above half budget (600 > 512), the next insert sweeps entries older than STALE_COMMITS.
+        assert!(b.insert("fresh", (), 40));
+        assert!(b.peek("stale").is_none(), "entry older than STALE_COMMITS is reclaimed above half budget");
         assert!(b.peek("active").is_some(), "recently touched entry stays cached");
+        assert!(b.peek("bump").is_some());
         assert!(b.peek("fresh").is_some());
-        assert_eq!(b.bytes(), 120);
+        assert_eq!(b.bytes(), 340);
     }
 }

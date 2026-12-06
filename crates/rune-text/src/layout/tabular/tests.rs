@@ -386,7 +386,7 @@ fn cache_bound_and_invalidation_on_font_scale_and_drop_shaped() {
     let style = TextStyle::new(12.0, 400.0).features("'tnum' 1");
     let layouts_before = text.cached_layout_count();
 
-    // Exceed MAX_TABULAR_TEMPLATES (256) with 300 distinct masks.
+    // Exceed MAX_TABULAR_TEMPLATES (128) with 300 distinct masks.
     for i in 0..300u32 {
         let prefix = format!("M{:02}{:02}", (b'A' + (i / 26) as u8) as char, (b'a' + (i % 26) as u8) as char);
         let a = format!("{prefix} 00");

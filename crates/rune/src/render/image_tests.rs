@@ -251,11 +251,11 @@ fn gpu_shared_page_eviction_rest_shrink_and_reupload_draw_exact_pixels() {
     assert_eq!(images.pages.len(), 1);
     assert_eq!(renderer.images.len(), 1);
 
-    // rest() evicts dropped/unshown slots and shrinks page 0 from 1024x1024 to 1024x128.
+    // rest() evicts dropped/unshown slots and shrinks page 0 from 1024x1024 to start rows.
     images.rest();
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     let (tex, _) = renderer.images[0].as_ref().expect("page 0 texture stays live");
-    assert_eq!((tex.width(), tex.height()), (1024, 128));
+    assert_eq!((tex.width(), tex.height()), (1024, crate::pixels::IMAGE_PAGE_START_ROWS));
 
     // Returning image re-uploads on this frame alongside the intact persistent image.
     let ret_placed = images.place(&returning, [64.0; 2]).unwrap();
@@ -412,7 +412,7 @@ fn gpu_empty_middle_shelf_page_drops_texture_on_upload() {
     images.end_frame();
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     let (tex, _) = renderer.images[1].as_ref().expect("reused page 1 recreated GPU texture");
-    assert_eq!((tex.width(), tex.height()), (1024, 128));
+    assert_eq!((tex.width(), tex.height()), (1024, crate::pixels::IMAGE_PAGE_START_ROWS));
 
     let inst = Instance {
         rect: [0.0, 0.0, 4.0, 4.0],
