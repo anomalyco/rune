@@ -1,0 +1,1 @@
+- Updated `LineChart` in `rune-kit` to fit x-axis labels automatically to the plot's laid-out width with collision-free spacing and edge alignment (mirroring automatically in RTL), and added `LineChart::max_x_labels(max)` (`0` hides the x-label strip) while preserving every label for the hover readout and band accessible names (#4023, thanks @WeGoToMars).

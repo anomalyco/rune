@@ -146,6 +146,8 @@ impl BarChart {
             height: self.height,
             format: &self.format,
             hover: self.hover.as_ref(),
+            max_x_labels: None,
+            auto_fit_x: false,
         };
         root.child(frame.build(k, marks))
     }

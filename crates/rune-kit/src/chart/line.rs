@@ -12,8 +12,10 @@ struct Series {
 }
 
 /// One or more series of values over shared x labels (days, runs, versions), each drawn as a
-/// line through the centres of equal x bands, with value ticks on the left and the labels under
-/// their bands. A non-finite value (`f32::NAN`) leaves a gap in its line.
+/// line through the centres of equal x bands, with value ticks on the left and non-overlapping x
+/// labels fitted automatically to the plot's laid-out width (capped at 12 by default, or
+/// configured with [`Self::max_x_labels`]). Every label stays available in the hover readout and
+/// each band's accessible name. A non-finite value (`f32::NAN`) leaves a gap in its line.
 ///
 /// ```
 /// # use rune_kit::{Kit, LineChart};
@@ -43,6 +45,7 @@ pub struct LineChart {
     format: Format,
     hovered: Option<usize>,
     hover: Option<Hover>,
+    max_x_labels: Option<usize>,
 }
 
 impl LineChart {
@@ -59,6 +62,7 @@ impl LineChart {
             format: Rc::new(plain),
             hovered: None,
             hover: None,
+            max_x_labels: None,
         }
     }
     /// The accessible name (what the chart shows).
@@ -67,8 +71,19 @@ impl LineChart {
         self
     }
     /// The x labels, one per value; the series' longest sets how many bands there are.
+    /// Visible axis labels thin automatically to fit the plot's laid-out width while every label
+    /// remains in the hover readout and each band's accessible name.
     pub fn labels<I: IntoIterator<Item = T>, T: Into<String>>(mut self, labels: I) -> Self {
         self.labels = labels.into_iter().map(Into::into).collect();
+        self
+    }
+    /// Caps how many x labels appear along the axis (`0` hides the x-label strip).
+    ///
+    /// Every label from [`Self::labels`] is still used for the hover readout and accessible band
+    /// names. For `max > 0`, narrow plots still widen the stride so rendered labels never overlap.
+    /// When unset, up to 12 labels are fitted automatically to the plot's laid-out width.
+    pub fn max_x_labels(mut self, max: usize) -> Self {
+        self.max_x_labels = Some(max);
         self
     }
     /// Adds a series in the next theme colour.
@@ -172,6 +187,8 @@ impl LineChart {
             height: self.height,
             format: &self.format,
             hover: self.hover.as_ref(),
+            max_x_labels: self.max_x_labels,
+            auto_fit_x: true,
         };
         root.child(frame.build(k, marks))
     }
