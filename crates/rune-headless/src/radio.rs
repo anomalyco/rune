@@ -2,19 +2,13 @@
 //! `radio` roles, `aria-checked`, disabled-item skipping, roving keyboard navigation (arrows,
 //! `Home`, `End`, RTL inversion), `Space` / `Enter` activation, and caller-supplied visuals.
 
-use std::any::Any;
 use std::rc::Rc;
 
-use rune::{El, Key, KeyEvent, Mods, Orientation, Tx, col, el, row};
+use rune::{El, Key, KeyHandler, Mods, Orientation, Tx, TxHandler, col, el, row};
 
 use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
-use crate::{Acts, format_shortcut, nonblank};
+use crate::{Acts, ItemHandler, format_shortcut, nonblank};
 
-pub(crate) type AnyState = dyn Any + 'static;
-pub(crate) type SelectCb = Rc<dyn Fn(&mut AnyState, usize, &str, &mut Tx)>;
-pub(crate) type BindKey =
-    Box<dyn FnOnce(El, Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool>) -> El>;
-pub(crate) type BindPress = Rc<dyn Fn(El, Rc<dyn Fn(&mut AnyState, &mut Tx)>) -> El>;
 type RenderRadio = Box<dyn Fn(RadioItemState<'_>) -> El>;
 
 #[derive(Default)]
@@ -71,9 +65,9 @@ pub(crate) struct RovingGroupConfig {
 pub(crate) fn make_roving_handler(
     meta: Rc<[NavMeta]>,
     cfg: RovingGroupConfig,
-    on_select: Option<SelectCb>,
-) -> Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool> {
-    Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| -> bool {
+    on_select: Option<ItemHandler>,
+) -> KeyHandler {
+    KeyHandler::from_erased(move |s, ev, tx| -> bool {
         if ev.key == Key::Enter && !cfg.return_activates {
             return false;
         }
@@ -251,6 +245,12 @@ impl RadioItem {
         self
     }
 
+    /// Installs a pre-erased [`TxHandler`] selection handler (dropped when disabled).
+    pub fn on_select_handler(mut self, handler: TxHandler) -> Self {
+        self.acts.press_handler(handler);
+        self
+    }
+
     /// Replaces any queued selection handlers with those collected in `acts`.
     pub fn with_acts(mut self, acts: Acts) -> Self {
         self.acts = acts;
@@ -351,9 +351,7 @@ pub struct RadioGroup {
     container: Option<El>,
     items_container: Option<El>,
     render_item: Option<RenderRadio>,
-    on_select: Option<SelectCb>,
-    bind_key: Option<BindKey>,
-    bind_press: Option<BindPress>,
+    on_select: Option<ItemHandler>,
 }
 
 impl RadioGroup {
@@ -375,8 +373,6 @@ impl RadioGroup {
             items_container: None,
             render_item: None,
             on_select: None,
-            bind_key: None,
-            bind_press: None,
         }
     }
 
@@ -400,7 +396,7 @@ impl RadioGroup {
         self
     }
 
-    /// Arrow-key navigation axis when [`Self::on_select`] is attached (default
+    /// Arrow-key navigation axis when [`Self::on_select`] or [`Self::on_select_handler`] is attached (default
     /// [`RovingAxis::Both`] per the WAI-ARIA Radio Group pattern).
     pub fn axis(mut self, axis: RovingAxis) -> Self {
         self.axis = axis;
@@ -489,20 +485,20 @@ impl RadioGroup {
     /// [`Self::on_select`] receiving [`Tx`]. Chains after any per-item [`RadioItem::on_select`]
     /// handlers on pointer/keyboard press.
     pub fn on_select_tx<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static,
     ) -> Self {
-        self.bind_key = Some(Box::new(|e: El, h| {
-            e.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))
-        }));
-        self.bind_press = Some(Rc::new(|e: El, h| {
-            e.chain_on_press_tx(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))
-        }));
-        self.on_select = Some(Rc::new(move |s: &mut AnyState, i: usize, id: &str, tx: &mut Tx| {
-            if let Some(s) = s.downcast_mut::<S>() {
+        self.on_select_handler(Rc::new(move |s, i, id, tx| {
+            if let Some(s) = s.cast::<S>() {
                 f(s, i, id, tx);
             }
-        }));
+        }))
+    }
+
+    /// Installs a pre-erased [`ItemHandler`] for group selection, wiring roving keyboard
+    /// navigation and chaining after any per-item press handler.
+    pub fn on_select_handler(mut self, handler: ItemHandler) -> Self {
+        self.on_select = Some(handler);
         self
     }
 
@@ -530,7 +526,7 @@ impl RadioGroup {
             root = root.description(desc);
         }
 
-        let has_key_handler = !self.disabled && self.bind_key.is_some();
+        let has_key_handler = !self.disabled && self.on_select.is_some();
         let mut resolved = Vec::with_capacity(count);
         for (i, mut item) in self.items.into_iter().enumerate() {
             let is_disabled = self.disabled || item.disabled;
@@ -556,9 +552,7 @@ impl RadioGroup {
             resolved.push((item, visual, item_key, assign_key, is_checked, is_disabled));
         }
 
-        if !self.disabled
-            && let Some(bind_key) = self.bind_key
-        {
+        if has_key_handler {
             let meta: Rc<[NavMeta]> = resolved
                 .iter()
                 .map(|(item, _, key, _, _, is_disabled)| NavMeta {
@@ -579,7 +573,7 @@ impl RadioGroup {
                 },
                 self.on_select.clone(),
             );
-            root = bind_key(root, handler);
+            root = root.on_key_handler(handler);
         }
 
         let mut built_items = Vec::with_capacity(count);
@@ -599,13 +593,12 @@ impl RadioGroup {
                 },
             );
             if !is_disabled
-                && let (Some(bind_press), Some(on_select)) = (&self.bind_press, &self.on_select)
+                && let Some(on_select) = &self.on_select
             {
                 let cb = on_select.clone();
-                node = bind_press(
-                    node,
-                    Rc::new(move |s: &mut AnyState, tx: &mut Tx| cb(s, i, &id, tx)),
-                );
+                node = node.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                    cb(s, i, &id, tx);
+                }));
             }
             built_items.push(node);
         }

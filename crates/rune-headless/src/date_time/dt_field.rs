@@ -4,10 +4,11 @@
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{El, KeyEvent, Tx, el, row, text};
+use rune::{BoolHandler, El, KeyEvent, KeyHandler, Tx, TxHandler, el, row, text};
 
 use super::bind::{
-    Bind, Erased, FocusFn, KeyFn, LensFn, OptLensFn, TxFn, ValueFn, erase_lens, state, typed,
+    LegacyCloseFn, ValueFn, erase_bool, erase_key, erase_lens, erase_notify, erase_tx,
+    state_any,
 };
 use super::calendar::{DisabledDateFn, day_key};
 use super::dt_state::DateTimeFieldState;
@@ -19,12 +20,13 @@ use super::picker::{DatePicker, DatePickerEmbed, DatePickerPopover};
 use super::picker_state::DatePickerState;
 use super::value::{DateOrder, DateTimeValue, DateValue, HourCycle, Weekday};
 use super::wiring::DateTimeWiring;
-use crate::{Placement, content_key, nonblank};
+use crate::{Lens, Notify, OptionalLens, Placement, content_key, nonblank, pin_opt_lens};
 
 type RenderSegment = Box<dyn Fn(SegmentState<'_, DateTimeSegment>) -> El>;
 type RenderDateSeparator = Box<dyn Fn(&'static str) -> El>;
 type RenderTimeSeparator = Box<dyn Fn(TimeSeparator) -> El>;
 type RenderPickerButton = Box<dyn Fn(PickerButtonState<'_>) -> El>;
+type MakeLegacyClose = Box<dyn FnOnce(String) -> LegacyCloseFn>;
 
 /// Headless combined segmented local date and time field (`role="group"` containing
 /// `role="spinbutton"` date and time parts) with zero default visual chrome.
@@ -45,18 +47,18 @@ pub struct DateTimeField {
     placement: Placement,
     date_picker_open: bool,
     date_picker_controls: Option<String>,
-    on_date_picker_toggle: Option<TxFn>,
+    on_date_picker_toggle: Option<TxHandler>,
     label: Option<String>,
     description: Option<String>,
     invalid: bool,
     read_only: bool,
     disabled: bool,
-    lens: Option<LensFn<DateTimeFieldState>>,
+    lens: Option<Lens<DateTimeFieldState>>,
     on_change: Option<ValueFn<DateTimeValue>>,
     on_commit: Option<ValueFn<DateTimeValue>>,
-    on_focus_change: Option<FocusFn>,
-    on_key: Option<KeyFn>,
-    bind: Option<Rc<dyn Bind>>,
+    on_focus_change: Option<BoolHandler>,
+    on_key: Option<KeyHandler>,
+    legacy_close: Option<MakeLegacyClose>,
     container: Option<El>,
     segments_container: Option<El>,
     leading: Option<El>,
@@ -98,7 +100,7 @@ impl DateTimeField {
             on_commit: None,
             on_focus_change: None,
             on_key: None,
-            bind: None,
+            legacy_close: None,
             container: None,
             segments_container: None,
             leading: None,
@@ -235,15 +237,9 @@ impl DateTimeField {
     }
 
     /// Displays a trailing calendar button (`role="button"`, `aria-haspopup="dialog"`) wired to `f`.
-    pub fn on_date_picker_toggle<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_date_picker_toggle =
-            Some(Rc::new(move |s: &mut Erased, tx: &mut Tx| f(state::<S>(s), tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
+    pub fn on_date_picker_toggle<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.on_date_picker_toggle_handler(erase_tx(f)) }
+    /// Installs a pre-erased [`TxHandler`] for the custom trailing calendar toggle button.
+    pub fn on_date_picker_toggle_handler(mut self, handler: TxHandler) -> Self { self.on_date_picker_toggle = Some(handler); self }
 
     /// Accessible name for the `role="group"` container and calendar popover.
     pub fn label(mut self, label: impl Into<String>) -> Self {
@@ -280,71 +276,40 @@ impl DateTimeField {
         mut self,
         f: impl for<'a> Fn(&'a mut S) -> &'a mut DateTimeFieldState + 'static,
     ) -> Self {
-        self.lens = Some(erase_lens::<S, DateTimeFieldState>(f));
-        self.bind = Some(typed::<S>());
+        let f = Rc::new(f);
+        let f_close = Rc::clone(&f);
+        self.lens = Some(erase_lens::<S, DateTimeFieldState>(move |s| f(s)));
+        self.legacy_close = Some(Box::new(move |btn_key| {
+            Rc::new(move |s, tx| {
+                f_close(state_any::<S>(s)).close_picker();
+                tx.focus(btn_key.clone(), true);
+            })
+        }));
         self
     }
-
+    /// Installs a pre-erased [`Lens<DateTimeFieldState>`].
+    pub fn on_edit_lens(mut self, lens: Lens<DateTimeFieldState>) -> Self { self.lens = Some(lens); self.legacy_close = None; self }
     /// Called whenever the accepted [`DateTimeValue`] changes.
-    pub fn on_change<S: 'static>(
-        self,
-        f: impl Fn(&mut S, Option<DateTimeValue>) + 'static,
-    ) -> Self {
-        self.on_change_tx(move |s: &mut S, v, _| f(s, v))
-    }
-
+    pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, Option<DateTimeValue>) + 'static) -> Self { self.on_change_tx(move |s: &mut S, v, _| f(s, v)) }
     /// [`Self::on_change`] with access to [`Tx`].
-    pub fn on_change_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<DateTimeValue>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_change =
-            Some(Rc::new(move |s: &mut Erased, v, tx: &mut Tx| f(state::<S>(s), v, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
+    pub fn on_change_tx<S: 'static>(self, f: impl Fn(&mut S, Option<DateTimeValue>, &mut Tx) + 'static) -> Self { self.on_change_handler(erase_notify(f)) }
+    /// Installs a pre-erased change callback.
+    pub fn on_change_handler(mut self, handler: Notify<Option<DateTimeValue>>) -> Self { self.on_change = Some(handler); self }
     /// Called when the user commits a value via Enter, blur, stepping, calendar pick, or assistive
     /// `SetValue`.
-    pub fn on_commit<S: 'static>(
-        self,
-        f: impl Fn(&mut S, Option<DateTimeValue>) + 'static,
-    ) -> Self {
-        self.on_commit_tx(move |s: &mut S, v, _| f(s, v))
-    }
-
+    pub fn on_commit<S: 'static>(self, f: impl Fn(&mut S, Option<DateTimeValue>) + 'static) -> Self { self.on_commit_tx(move |s: &mut S, v, _| f(s, v)) }
     /// [`Self::on_commit`] with access to [`Tx`].
-    pub fn on_commit_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<DateTimeValue>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_commit =
-            Some(Rc::new(move |s: &mut Erased, v, tx: &mut Tx| f(state::<S>(s), v, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
+    pub fn on_commit_tx<S: 'static>(self, f: impl Fn(&mut S, Option<DateTimeValue>, &mut Tx) + 'static) -> Self { self.on_commit_handler(erase_notify(f)) }
+    /// Installs a pre-erased commit callback.
+    pub fn on_commit_handler(mut self, handler: Notify<Option<DateTimeValue>>) -> Self { self.on_commit = Some(handler); self }
     /// Called with `true` when focus enters the field and `false` when focus leaves it.
-    pub fn on_focus_change<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_focus_change =
-            Some(Rc::new(move |s: &mut Erased, focused, tx: &mut Tx| f(state::<S>(s), focused, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
+    pub fn on_focus_change<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self { self.on_focus_change_handler(erase_bool(f)) }
+    /// Installs a pre-erased [`BoolHandler`] for field focus-within changes.
+    pub fn on_focus_change_handler(mut self, handler: BoolHandler) -> Self { self.on_focus_change = Some(handler); self }
     /// Intercepts keys while any segment inside the field has focus (`El::on_key`).
-    pub fn on_key<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static,
-    ) -> Self {
-        self.on_key =
-            Some(Rc::new(move |s: &mut Erased, ev, tx: &mut Tx| f(state::<S>(s), ev, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
+    pub fn on_key<S: 'static>(self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self { self.on_key_handler(erase_key(f)) }
+    /// Installs a pre-erased [`KeyHandler`] for segment key interception.
+    pub fn on_key_handler(mut self, handler: KeyHandler) -> Self { self.on_key = Some(handler); self }
 
     /// Supplies a custom outer group container [`El`] (defaults to unstyled `row()`).
     pub fn container(mut self, container: El) -> Self {
@@ -444,10 +409,8 @@ impl DateTimeField {
 
         let wire = (!disabled)
             .then(|| {
-                let bind = self.bind.as_ref()?;
                 let lens = self.lens.as_ref()?;
                 Some(DateTimeWiring {
-                    bind: Rc::clone(bind),
                     lens: Rc::clone(lens),
                     on_change: self.on_change.clone(),
                     on_commit: self.on_commit.clone(),
@@ -491,6 +454,10 @@ impl DateTimeField {
             );
             match &wire {
                 Some(w) => w.bind_segment(decorated, seg),
+                None if !disabled => match &self.on_key {
+                    Some(hook) => decorated.on_key_handler(hook.clone()),
+                    None => decorated,
+                },
                 None => decorated,
             }
         };
@@ -586,7 +553,7 @@ impl DateTimeField {
                         picker_btn_key.clone(),
                         self.today,
                     );
-                    Rc::new(move |s: &mut Erased, tx: &mut Tx| {
+                    TxHandler::from_erased(move |s, tx| {
                         let st = lens(s);
                         if st.is_picker_open() {
                             st.close_picker();
@@ -595,17 +562,19 @@ impl DateTimeField {
                             let anchor = st.popover.open(st.date(), today, min_date, max_date);
                             tx.focus(day_key(&cal, anchor), true);
                         }
-                    }) as TxFn
+                    })
                 })
             });
-            if !picker_disabled && let (Some(bind), Some(toggle)) = (self.bind.as_ref(), toggle) {
-                btn = bind.press(btn, toggle);
+            if !picker_disabled && let Some(toggle) = toggle {
+                btn = btn.on_press_handler(toggle);
             }
             box_el = box_el.child(btn);
         }
 
         if let Some(w) = &wire {
             box_el = w.bind_container(box_el, self.on_focus_change);
+        } else if !disabled && let Some(cb) = self.on_focus_change {
+            box_el = box_el.on_focus_within_change_handler(cb);
         }
 
         if !built_in_picker {
@@ -613,25 +582,20 @@ impl DateTimeField {
         }
 
         let popover_label = self.label.unwrap_or_else(|| "Choose date".to_owned());
-        let (pop_bind, on_close) = match &wire {
-            Some(w) => {
-                let (lens, bk) = (Rc::clone(&w.lens), picker_btn_key.clone());
-                (
-                    Some(Rc::clone(&w.bind)),
-                    Some(Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                        lens(s).close_picker();
-                        tx.focus(bk.clone(), true);
-                    }) as TxFn),
-                )
-            }
-            None => (None, None),
-        };
+        let on_close = wire.as_ref().map(|w| {
+            let (lens, bk) = (Rc::clone(&w.lens), picker_btn_key.clone());
+            TxHandler::from_erased(move |s, tx| {
+                lens(s).close_picker();
+                tx.focus(bk.clone(), true);
+            })
+        });
+        let on_close_any = wire.as_ref().and_then(|_| self.legacy_close.map(|m| m(picker_btn_key.clone())));
         let picker = (picker_open).then(|| self.state.picker()).flatten().map(|picker_state| {
             match &wire {
                 Some(w) => {
                     let lens = Rc::clone(&w.lens);
-                    let lens_opt: OptLensFn<DatePickerState> =
-                        Rc::new(move |s: &mut Erased| lens(s).picker_mut());
+                    let lens_opt: OptionalLens<DatePickerState> =
+                        Rc::new(pin_opt_lens(move |s| lens(s).picker_mut()));
                     let (lens_s, on_change, on_commit, bk_s) = (
                         Rc::clone(&w.lens),
                         w.on_change.clone(),
@@ -639,8 +603,8 @@ impl DateTimeField {
                         picker_btn_key.clone(),
                     );
                     let on_select =
-                        Rc::new(move |s: &mut Erased, picked: DateValue, tx: &mut Tx| {
-                            let st = lens_s(s);
+                        Rc::new(move |mut s: rune::StateAccess<'_>, picked: DateValue, tx: &mut Tx| {
+                            let st = lens_s(s.reborrow());
                             let prev = st.value();
                             st.set_date(Some(picked));
                             if spec.is_bounded() && let Some(dt) = st.assembled(&spec) {
@@ -651,15 +615,11 @@ impl DateTimeField {
                             let next = st.value();
                             st.close_picker();
                             tx.focus(bk_s.clone(), true);
-                            if next != prev && let Some(cb) = &on_change {
-                                cb(s, next, tx);
-                            }
-                            if let Some(cb) = &on_commit {
-                                cb(s, next, tx);
-                            }
+                            if next != prev && let Some(cb) = &on_change { cb(s.reborrow(), next, tx); }
+                            if let Some(cb) = &on_commit { cb(s, next, tx); }
                         });
                     let (lens_e, bk_e) = (Rc::clone(&w.lens), picker_btn_key.clone());
-                    let on_escape = Rc::new(move |s: &mut Erased, tx: &mut Tx| {
+                    let on_escape = TxHandler::from_erased(move |s, tx| {
                         lens_e(s).close_picker();
                         tx.focus(bk_e.clone(), true);
                     });
@@ -673,7 +633,6 @@ impl DateTimeField {
                             max: max_date,
                             first_day_of_week: self.first_day_of_week,
                             is_disabled: self.is_date_disabled,
-                            bind: Some(Rc::clone(&w.bind)),
                             lens: Some(lens_opt),
                             on_select: Some(on_select),
                             on_escape: Some(on_escape),
@@ -690,7 +649,6 @@ impl DateTimeField {
                         max: max_date,
                         first_day_of_week: self.first_day_of_week,
                         is_disabled: self.is_date_disabled,
-                        bind: None,
                         lens: None,
                         on_select: None,
                         on_escape: None,
@@ -706,8 +664,8 @@ impl DateTimeField {
             popover_label,
             self.placement,
             picker_open,
-            pop_bind,
             on_close,
+            on_close_any,
             picker,
         );
         (box_el, Some(pop))

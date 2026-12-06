@@ -17,7 +17,7 @@
 //! Zero visual chrome or design tokens, and zero wall-clock calls.
 
 use rune::machine::Effects;
-use rune::{El, LiveRegion, Tx, col};
+use rune::{BoolHandler, El, LiveRegion, Tx, TxHandler, col};
 
 use crate::nonblank;
 
@@ -45,7 +45,6 @@ pub const FADE_SECS: f32 = 0.16;
 /// on CSS `ease` (Sonner's `[data-sonner-toast] > * { transition: opacity 400ms }`).
 pub const CONTENT_FADE_SECS: f32 = 0.4;
 
-type Hook = Box<dyn FnOnce(El) -> El>;
 
 /// The toasts, oldest first, and the stack's state. See the module docs.
 #[derive(Clone, Debug)]
@@ -368,9 +367,9 @@ pub struct Toast {
     description: Option<String>,
     labelled_by: Option<String>,
     described_by: Option<String>,
-    hover: Option<Hook>,
-    focus_within: Option<Hook>,
-    escape: Option<Hook>,
+    hover: Option<BoolHandler>,
+    focus_within: Option<BoolHandler>,
+    escape: Option<TxHandler>,
 }
 
 impl Toast {
@@ -444,39 +443,46 @@ impl Toast {
 
     /// Called with `true` when the pointer enters the toast (descendants included) and `false`
     /// when it leaves, for pausing auto-dismiss timers on hover.
-    pub fn on_hover_change<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.hover = Some(Box::new(move |e: El| e.on_hover_change(f)));
-        self
+    pub fn on_hover_change<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.on_hover_change_handler(BoolHandler::new(f))
     }
 
     /// State-independent variant of [`Self::on_hover_change`].
-    pub fn on_hover_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        self.hover = Some(Box::new(move |e: El| e.on_hover_change_any(f)));
+    pub fn on_hover_change_any(self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
+        self.on_hover_change_handler(BoolHandler::any(f))
+    }
+
+    /// Installs a pre-erased [`BoolHandler`] for hover changes.
+    pub fn on_hover_change_handler(mut self, handler: BoolHandler) -> Self {
+        self.hover = Some(handler);
         self
     }
 
     /// Called with `true` when focus enters any focusable descendant of the toast and `false`
     /// when focus leaves the toast subtree.
-    pub fn on_focus_within_change<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.focus_within = Some(Box::new(move |e: El| e.on_focus_within_change(f)));
-        self
+    pub fn on_focus_within_change<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.on_focus_within_change_handler(BoolHandler::new(f))
     }
 
     /// State-independent variant of [`Self::on_focus_within_change`].
-    pub fn on_focus_within_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        self.focus_within = Some(Box::new(move |e: El| e.on_focus_within_change_any(f)));
+    pub fn on_focus_within_change_any(self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
+        self.on_focus_within_change_handler(BoolHandler::any(f))
+    }
+
+    /// Installs a pre-erased [`BoolHandler`] for focus-within changes.
+    pub fn on_focus_within_change_handler(mut self, handler: BoolHandler) -> Self {
+        self.focus_within = Some(handler);
         self
     }
 
     /// Attaches [`El::on_escape`] to the toast surface.
-    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.escape = Some(Box::new(move |e: El| e.on_escape(f)));
+    pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_escape_handler(TxHandler::new(f))
+    }
+
+    /// Installs a pre-erased [`TxHandler`] for `Escape` dismissal.
+    pub fn on_escape_handler(mut self, handler: TxHandler) -> Self {
+        self.escape = Some(handler);
         self
     }
 
@@ -499,13 +505,13 @@ impl Toast {
             root = root.live_region(live);
         }
         if let Some(hover) = self.hover {
-            root = hover(root);
+            root = root.on_hover_change_handler(hover);
         }
         if let Some(focus_within) = self.focus_within {
-            root = focus_within(root);
+            root = root.on_focus_within_change_handler(focus_within);
         }
         if let Some(escape) = self.escape {
-            root = escape(root);
+            root = root.on_escape_handler(escape);
         }
         root
     }
@@ -519,8 +525,8 @@ pub struct ToastRegion {
     toasts: Vec<El>,
     pin: [Option<f32>; 4],
     gap: f32,
-    hover: Option<Hook>,
-    focus_within: Option<Hook>,
+    hover: Option<BoolHandler>,
+    focus_within: Option<BoolHandler>,
 }
 
 impl ToastRegion {
@@ -592,32 +598,34 @@ impl ToastRegion {
 
     /// Attaches [`El::on_hover_change`] to the region (for driving [`ToastStack`]
     /// `PointerOver`/`PointerLeft`).
-    pub fn on_hover_change<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.hover = Some(Box::new(move |e: El| e.on_hover_change(f)));
-        self
+    pub fn on_hover_change<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.on_hover_change_handler(BoolHandler::new(f))
     }
 
     /// State-independent variant of [`Self::on_hover_change`].
-    pub fn on_hover_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        self.hover = Some(Box::new(move |e: El| e.on_hover_change_any(f)));
+    pub fn on_hover_change_any(self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
+        self.on_hover_change_handler(BoolHandler::any(f))
+    }
+
+    /// Installs a pre-erased [`BoolHandler`] for region hover changes.
+    pub fn on_hover_change_handler(mut self, handler: BoolHandler) -> Self {
+        self.hover = Some(handler);
         self
     }
 
     /// Attaches [`El::on_focus_within_change`] to the region.
-    pub fn on_focus_within_change<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.focus_within = Some(Box::new(move |e: El| e.on_focus_within_change(f)));
-        self
+    pub fn on_focus_within_change<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.on_focus_within_change_handler(BoolHandler::new(f))
     }
 
     /// State-independent variant of [`Self::on_focus_within_change`].
-    pub fn on_focus_within_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        self.focus_within = Some(Box::new(move |e: El| e.on_focus_within_change_any(f)));
+    pub fn on_focus_within_change_any(self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
+        self.on_focus_within_change_handler(BoolHandler::any(f))
+    }
+
+    /// Installs a pre-erased [`BoolHandler`] for region focus-within changes.
+    pub fn on_focus_within_change_handler(mut self, handler: BoolHandler) -> Self {
+        self.focus_within = Some(handler);
         self
     }
 
@@ -632,10 +640,10 @@ impl ToastRegion {
             .gap(self.gap)
             .children(self.toasts);
         if let Some(hover) = self.hover {
-            region = hover(region);
+            region = region.on_hover_change_handler(hover);
         }
         if let Some(focus_within) = self.focus_within {
-            region = focus_within(region);
+            region = region.on_focus_within_change_handler(focus_within);
         }
         region
     }

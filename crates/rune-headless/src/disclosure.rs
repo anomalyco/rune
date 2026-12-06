@@ -1,7 +1,7 @@
 //! Disclosure open/close state machine and headless [`Disclosure`] builder.
 
 use rune::machine::Effects;
-use rune::{El, Tx, col};
+use rune::{El, Tx, TxHandler, col};
 
 use crate::Acts;
 
@@ -196,6 +196,12 @@ impl Disclosure {
     /// State-independent toggle callback.
     pub fn on_toggle_tx_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
         self.acts.press_tx_any(f);
+        self
+    }
+
+    /// Installs a pre-erased [`TxHandler`] invoked on toggle when enabled (dropped when disabled).
+    pub fn on_toggle_handler(mut self, handler: TxHandler) -> Self {
+        self.acts.press_handler(handler);
         self
     }
 

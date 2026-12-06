@@ -5,19 +5,16 @@
 
 use std::rc::Rc;
 
-use rune::{El, KeyEvent, Orientation, Tx, col, el, row};
+use rune::{El, Orientation, Tx, TxHandler, col, el, row};
 
 use super::controls::Toggle;
 use super::radio::{
-    AnyState, BindKey, BindPress, NavMeta, RadioGroup, RadioItem, RadioSelection,
-    RovingGroupConfig, SelectCb, make_roving_handler,
+    NavMeta, RadioGroup, RadioItem, RadioSelection, RovingGroupConfig, make_roving_handler,
 };
 use super::roving::RovingAxis;
 use super::tabs::{TabActivation, TabItem, Tabs};
-use crate::{Acts, format_shortcut, nonblank};
+use crate::{Acts, ItemHandler, format_shortcut, nonblank};
 
-type BindRadio = Box<dyn FnOnce(RadioGroup) -> RadioGroup>;
-type BindTabs = Box<dyn FnOnce(Tabs) -> Tabs>;
 type RenderSegment = Box<dyn Fn(SegmentedItemState<'_>) -> El>;
 
 /// Accessibility role and selection semantics for [`Segmented`].
@@ -149,6 +146,12 @@ impl SegmentedItem {
         self
     }
 
+    /// Installs a pre-erased [`TxHandler`] activation handler (dropped when disabled).
+    pub fn on_select_handler(mut self, handler: TxHandler) -> Self {
+        self.acts.press_handler(handler);
+        self
+    }
+
     /// Replaces any queued activation handlers with those collected in `acts`.
     pub fn with_acts(mut self, acts: Acts) -> Self {
         self.acts = acts;
@@ -222,11 +225,7 @@ pub struct Segmented {
     items: Vec<SegmentedItem>,
     container: Option<El>,
     render_item: Option<RenderSegment>,
-    bind_radio: Option<BindRadio>,
-    bind_tabs: Option<BindTabs>,
-    bind_toggle_key: Option<BindKey>,
-    bind_toggle_press: Option<BindPress>,
-    on_select_toggle: Option<SelectCb>,
+    on_select: Option<ItemHandler>,
 }
 
 impl Segmented {
@@ -247,11 +246,7 @@ impl Segmented {
             items: Vec::new(),
             container: None,
             render_item: None,
-            bind_radio: None,
-            bind_tabs: None,
-            bind_toggle_key: None,
-            bind_toggle_press: None,
-            on_select_toggle: None,
+            on_select: None,
         }
     }
 
@@ -388,30 +383,20 @@ impl Segmented {
 
     /// [`Self::on_select`] receiving [`Tx`].
     pub fn on_select_tx<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static,
     ) -> Self {
-        let f = Rc::new(f);
-        let f_radio = f.clone();
-        self.bind_radio = Some(Box::new(move |rg: RadioGroup| {
-            rg.on_select_tx(move |s: &mut S, i, id, tx| f_radio(s, i, id, tx))
-        }));
-        let f_tabs = f.clone();
-        self.bind_tabs = Some(Box::new(move |tabs: Tabs| {
-            tabs.on_select_tx(move |s: &mut S, i, id, tx| f_tabs(s, i, id, tx))
-        }));
-        self.bind_toggle_key = Some(Box::new(|e: El, h| {
-            e.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))
-        }));
-        self.bind_toggle_press = Some(Rc::new(|e: El, h| {
-            e.chain_on_press_tx(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))
-        }));
-        self.on_select_toggle =
-            Some(Rc::new(move |s: &mut AnyState, i: usize, id: &str, tx: &mut Tx| {
-                if let Some(s) = s.downcast_mut::<S>() {
-                    f(s, i, id, tx);
-                }
-            }));
+        self.on_select_handler(Rc::new(move |s, i, id, tx| {
+            if let Some(s) = s.cast::<S>() {
+                f(s, i, id, tx);
+            }
+        }))
+    }
+
+    /// Installs a pre-erased [`ItemHandler`] for segment activation, chaining after any
+    /// per-segment press handler across all [`SegmentedMode`] variants.
+    pub fn on_select_handler(mut self, handler: ItemHandler) -> Self {
+        self.on_select = Some(handler);
         self
     }
 
@@ -470,8 +455,8 @@ impl Segmented {
                 })
             });
         }
-        if let Some(bind) = self.bind_radio {
-            rg = bind(rg);
+        if let Some(on_select) = self.on_select {
+            rg = rg.on_select_handler(on_select);
         }
         rg.build()
     }
@@ -492,7 +477,6 @@ impl Segmented {
             container = container.description(desc);
         }
 
-        let has_group_select = self.bind_tabs.is_some();
         let mut tab_items = Vec::with_capacity(count);
         for (i, mut item) in self.items.into_iter().enumerate() {
             let is_disabled = self.disabled || item.disabled;
@@ -520,9 +504,7 @@ impl Segmented {
             {
                 visual = visual.shortcut_hint(sc);
             }
-            if !has_group_select {
-                visual = item.acts.apply(visual, !is_disabled);
-            }
+            visual = item.acts.apply(visual, !is_disabled);
             let label = nonblank(item.label).unwrap_or_default();
             let mut tab = TabItem::new(item.id, label).disabled(is_disabled).trigger(visual);
             if let Some(ctrl) = item.controls {
@@ -542,9 +524,9 @@ impl Segmented {
             tabs = tabs.label(label);
         }
         if !self.disabled
-            && let Some(bind) = self.bind_tabs
+            && let Some(on_select) = self.on_select
         {
-            tabs = bind(tabs);
+            tabs = tabs.on_select_handler(on_select);
         }
         let mut built = tabs.build_tablist();
         if self.disabled {
@@ -575,7 +557,8 @@ impl Segmented {
             root = root.description(desc);
         }
 
-        let has_key_handler = !self.disabled && self.bind_toggle_key.is_some();
+        let has_key_handler =
+            !self.disabled && (self.on_select.is_some() || (!self.items.is_empty() && !self.key.is_empty()));
         let mut resolved = Vec::with_capacity(count);
         for (i, mut item) in self.items.into_iter().enumerate() {
             let is_disabled = self.disabled || item.disabled;
@@ -606,9 +589,7 @@ impl Segmented {
             .position(|(_, _, _, _, sel, dis)| *sel && !*dis)
             .or_else(|| resolved.iter().position(|(_, _, _, _, _, dis)| !*dis));
 
-        if !self.disabled
-            && let Some(bind_key) = self.bind_toggle_key
-        {
+        if has_key_handler {
             let meta: Rc<[NavMeta]> = resolved
                 .iter()
                 .map(|(item, _, key, _, _, is_disabled)| NavMeta {
@@ -627,9 +608,9 @@ impl Segmented {
                     select_on_move: false,
                     fallback_active: active_stop,
                 },
-                self.on_select_toggle.clone(),
+                self.on_select.clone(),
             );
-            root = bind_key(root, handler);
+            root = root.on_key_handler(handler);
         }
 
         let mut built_items = Vec::with_capacity(count);
@@ -661,14 +642,12 @@ impl Segmented {
                 node = node.controls(ctrl);
             }
             if !is_disabled
-                && let (Some(bind_press), Some(on_select)) =
-                    (&self.bind_toggle_press, &self.on_select_toggle)
+                && let Some(on_select) = &self.on_select
             {
                 let cb = on_select.clone();
-                node = bind_press(
-                    node,
-                    Rc::new(move |s: &mut AnyState, tx: &mut Tx| cb(s, i, &id, tx)),
-                );
+                node = node.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                    cb(s, i, &id, tx);
+                }));
             }
             built_items.push(node);
         }

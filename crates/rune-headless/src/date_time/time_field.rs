@@ -4,10 +4,13 @@
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{El, KeyEvent, Tx, el, row, text};
+use rune::{
+    BoolHandler, El, KeyEvent, KeyHandler, StateAccess, StepHandler, Tx, TxHandler, ValueHandler,
+    el, row, text,
+};
 
 use super::bind::{
-    Bind, Erased, FocusFn, KeyFn, LensFn, ValueFn, erase_lens, notify, notify_change, state, typed,
+    ValueFn, erase_bool, erase_key, erase_lens, erase_notify, notify, notify_change,
 };
 use super::keys::{SegmentOps, handle_segment_key};
 use super::machine::{
@@ -16,7 +19,7 @@ use super::machine::{
 };
 use super::time_state::TimeFieldState;
 use super::value::{HourCycle, TimeValue};
-use crate::nonblank;
+use crate::{Lens, Notify, nonblank};
 
 type RenderSegment = Box<dyn Fn(SegmentState<'_, TimeSegment>) -> El>;
 type RenderSeparator = Box<dyn Fn(TimeSeparator) -> El>;
@@ -38,12 +41,11 @@ pub struct TimeField {
     invalid: bool,
     read_only: bool,
     disabled: bool,
-    lens: Option<LensFn<TimeFieldState>>,
+    lens: Option<Lens<TimeFieldState>>,
     on_change: Option<ValueFn<TimeValue>>,
     on_commit: Option<ValueFn<TimeValue>>,
-    on_focus_change: Option<FocusFn>,
-    on_key: Option<KeyFn>,
-    bind: Option<Rc<dyn Bind>>,
+    on_focus_change: Option<BoolHandler>,
+    on_key: Option<KeyHandler>,
     container: Option<El>,
     segments_container: Option<El>,
     leading: Option<El>,
@@ -76,7 +78,6 @@ impl TimeField {
             on_commit: None,
             on_focus_change: None,
             on_key: None,
-            bind: None,
             container: None,
             segments_container: None,
             leading: None,
@@ -189,68 +190,29 @@ impl TimeField {
     }
 
     /// Binds this field to its [`TimeFieldState`] in the application state.
-    pub fn on_edit<S: 'static>(
-        mut self,
-        f: impl for<'a> Fn(&'a mut S) -> &'a mut TimeFieldState + 'static,
-    ) -> Self {
-        self.lens = Some(erase_lens::<S, TimeFieldState>(f));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
+    pub fn on_edit<S: 'static>(self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TimeFieldState + 'static) -> Self { self.on_edit_lens(erase_lens::<S, TimeFieldState>(f)) }
+    /// Installs a pre-erased [`Lens<TimeFieldState>`].
+    pub fn on_edit_lens(mut self, lens: Lens<TimeFieldState>) -> Self { self.lens = Some(lens); self }
     /// Called whenever the accepted [`TimeValue`] changes.
-    pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, Option<TimeValue>) + 'static) -> Self {
-        self.on_change_tx(move |s: &mut S, v, _| f(s, v))
-    }
-
+    pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, Option<TimeValue>) + 'static) -> Self { self.on_change_tx(move |s: &mut S, v, _| f(s, v)) }
     /// [`Self::on_change`] with access to [`Tx`].
-    pub fn on_change_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<TimeValue>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_change =
-            Some(Rc::new(move |s: &mut Erased, v, tx: &mut Tx| f(state::<S>(s), v, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
+    pub fn on_change_tx<S: 'static>(self, f: impl Fn(&mut S, Option<TimeValue>, &mut Tx) + 'static) -> Self { self.on_change_handler(erase_notify(f)) }
+    /// Installs a pre-erased change callback.
+    pub fn on_change_handler(mut self, handler: Notify<Option<TimeValue>>) -> Self { self.on_change = Some(handler); self }
     /// Called when the user commits a value via Enter, blur, stepping, or assistive `SetValue`.
-    pub fn on_commit<S: 'static>(self, f: impl Fn(&mut S, Option<TimeValue>) + 'static) -> Self {
-        self.on_commit_tx(move |s: &mut S, v, _| f(s, v))
-    }
-
+    pub fn on_commit<S: 'static>(self, f: impl Fn(&mut S, Option<TimeValue>) + 'static) -> Self { self.on_commit_tx(move |s: &mut S, v, _| f(s, v)) }
     /// [`Self::on_commit`] with access to [`Tx`].
-    pub fn on_commit_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<TimeValue>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_commit =
-            Some(Rc::new(move |s: &mut Erased, v, tx: &mut Tx| f(state::<S>(s), v, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
+    pub fn on_commit_tx<S: 'static>(self, f: impl Fn(&mut S, Option<TimeValue>, &mut Tx) + 'static) -> Self { self.on_commit_handler(erase_notify(f)) }
+    /// Installs a pre-erased commit callback.
+    pub fn on_commit_handler(mut self, handler: Notify<Option<TimeValue>>) -> Self { self.on_commit = Some(handler); self }
     /// Called with `true` when focus enters the field and `false` when focus leaves it.
-    pub fn on_focus_change<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_focus_change =
-            Some(Rc::new(move |s: &mut Erased, focused, tx: &mut Tx| f(state::<S>(s), focused, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
+    pub fn on_focus_change<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self { self.on_focus_change_handler(erase_bool(f)) }
+    /// Installs a pre-erased [`BoolHandler`] for field focus-within changes.
+    pub fn on_focus_change_handler(mut self, handler: BoolHandler) -> Self { self.on_focus_change = Some(handler); self }
     /// Intercepts keys while any segment inside the field has focus (`El::on_key`).
-    pub fn on_key<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static,
-    ) -> Self {
-        self.on_key =
-            Some(Rc::new(move |s: &mut Erased, ev, tx: &mut Tx| f(state::<S>(s), ev, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
+    pub fn on_key<S: 'static>(self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self { self.on_key_handler(erase_key(f)) }
+    /// Installs a pre-erased [`KeyHandler`] for segment key interception.
+    pub fn on_key_handler(mut self, handler: KeyHandler) -> Self { self.on_key = Some(handler); self }
 
     /// Supplies a custom outer group container [`El`] (defaults to unstyled `row()`).
     pub fn container(mut self, container: El) -> Self {
@@ -309,10 +271,8 @@ impl TimeField {
 
         let wire = (!disabled)
             .then(|| {
-                let bind = self.bind.as_ref()?;
                 let lens = self.lens.as_ref()?;
                 Some(TimeWiring {
-                    bind: Rc::clone(bind),
                     lens: Rc::clone(lens),
                     on_change: self.on_change.clone(),
                     on_commit: self.on_commit.clone(),
@@ -377,6 +337,8 @@ impl TimeField {
             );
             if let Some(w) = &wire {
                 seg_el = w.bind_segment(seg_el, seg);
+            } else if !disabled && let Some(hook) = &self.on_key {
+                seg_el = seg_el.on_key_handler(hook.clone());
             }
             seg_row = seg_row.child(seg_el);
         }
@@ -403,164 +365,95 @@ impl TimeField {
         }
         if let Some(w) = &wire {
             box_el = w.bind_container(box_el, self.on_focus_change);
+        } else if !disabled && let Some(cb) = self.on_focus_change {
+            box_el = box_el.on_focus_within_change_handler(cb);
         }
         box_el
     }
 }
 
 struct TimeWiring {
-    bind: Rc<dyn Bind>,
-    lens: LensFn<TimeFieldState>,
+    lens: Lens<TimeFieldState>,
     on_change: Option<ValueFn<TimeValue>>,
     on_commit: Option<ValueFn<TimeValue>>,
-    on_key: Option<KeyFn>,
+    on_key: Option<KeyHandler>,
     spec: TimeSpec,
     prefix: Rc<str>,
     read_only: bool,
 }
 
 impl TimeWiring {
-    fn bind_container(&self, mut e: El, on_focus_change: Option<FocusFn>) -> El {
+    fn bind_container(&self, mut e: El, on_focus_change: Option<BoolHandler>) -> El {
         let first_key = seg_key(&self.prefix, TimeSegment::Hour.key_suffix());
         let (lens, prefix) = (Rc::clone(&self.lens), Rc::clone(&self.prefix));
-        e = self
-            .bind
-            .press(
-                e.hit(),
-                Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                    let target = lens(s)
-                        .phase
-                        .active_segment()
-                        .map(|seg| seg_key(&prefix, seg.key_suffix()))
-                        .unwrap_or_else(|| first_key.clone());
-                    tx.focus(target, false);
-                }),
-            )
+        e = e
+            .hit()
+            .on_press_handler(TxHandler::from_erased(move |s, tx| {
+                let target = lens(s)
+                    .phase
+                    .active_segment()
+                    .map(|seg| seg_key(&prefix, seg.key_suffix()))
+                    .unwrap_or_else(|| first_key.clone());
+                tx.focus(target, false);
+            }))
             .role("group");
-
         let (lens, on_change, on_commit, spec, read_only) = (
-            Rc::clone(&self.lens),
-            self.on_change.clone(),
-            self.on_commit.clone(),
-            self.spec,
-            self.read_only,
+            Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec, self.read_only,
         );
-        self.bind.focus_within_change(
-            e,
-            Rc::new(move |s: &mut Erased, within: bool, tx: &mut Tx| {
-                if !within {
-                    let effects =
-                        step_segment_phase(&mut lens(s).phase, SegmentEditEvent::FieldBlurred);
-                    if !read_only && !effects.is_empty() {
-                        let (changed, committed) = lens(s).commit(&spec);
-                        notify(s, tx, changed, committed, &on_change, &on_commit);
-                    }
+        e.on_focus_within_change_handler(BoolHandler::from_erased(move |mut s, within, tx| {
+            if !within {
+                let effects = step_segment_phase(&mut lens(s.reborrow()).phase, SegmentEditEvent::FieldBlurred);
+                if !read_only && !effects.is_empty() {
+                    let (changed, committed) = lens(s.reborrow()).commit(&spec);
+                    notify(s.reborrow(), tx, changed, committed, &on_change, &on_commit);
                 }
-                if let Some(cb) = &on_focus_change {
-                    cb(s, within, tx);
-                }
-            }),
-        )
+            }
+            if let Some(cb) = &on_focus_change { cb.call(s, within, tx); }
+        }))
     }
 
     fn bind_segment(&self, mut e: El, seg: TimeSegment) -> El {
         let lens = Rc::clone(&self.lens);
-        e = self.bind.focus_change(
-            e,
-            Rc::new(move |s: &mut Erased, focused: bool, _tx: &mut Tx| {
-                let ev = if focused {
-                    SegmentEditEvent::SegmentFocused(seg)
-                } else {
-                    SegmentEditEvent::SegmentBlurred(seg)
-                };
-                apply_no_effect(&mut lens(s).phase, ev);
-            }),
-        );
-
+        e = e.on_focus_change_handler(BoolHandler::from_erased(move |s, focused, _tx| {
+            let ev = if focused { SegmentEditEvent::SegmentFocused(seg) } else { SegmentEditEvent::SegmentBlurred(seg) };
+            apply_no_effect(&mut lens(s).phase, ev);
+        }));
         let (lens, on_change, on_commit, on_key, spec, prefix, read_only) = (
-            Rc::clone(&self.lens),
-            self.on_change.clone(),
-            self.on_commit.clone(),
-            self.on_key.clone(),
-            self.spec,
-            Rc::clone(&self.prefix),
-            self.read_only,
+            Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(),
+            self.on_key.clone(), self.spec, Rc::clone(&self.prefix), self.read_only,
         );
-        e = self.bind.key(
-            e,
-            Rc::new(move |s: &mut Erased, ev: &KeyEvent, tx: &mut Tx| {
-                if let Some(hook) = &on_key && hook(s, ev, tx) {
-                    return true;
-                }
-                let mut ops = TimeOps {
-                    s,
-                    lens: &lens,
-                    on_change: &on_change,
-                    on_commit: &on_commit,
-                    spec: &spec,
-                    prefix: &prefix,
-                    read_only,
-                };
-                handle_segment_key(&mut ops, ev, tx, seg)
-            }),
-        );
-
+        e = e.on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+            if let Some(hook) = &on_key && hook.call(s.reborrow(), ev, tx) { return true; }
+            let mut ops = TimeOps { s: &mut s, lens: &lens, on_change: &on_change, on_commit: &on_commit, spec: &spec, prefix: &prefix, read_only };
+            handle_segment_key(&mut ops, ev, tx, seg)
+        }));
         if !self.read_only {
-            let (lens, on_change, on_commit, spec) = (
-                Rc::clone(&self.lens),
-                self.on_change.clone(),
-                self.on_commit.clone(),
-                self.spec,
-            );
-            e = self.bind.step(
-                e,
-                Rc::new(move |s: &mut Erased, delta: i32, tx: &mut Tx| {
-                    let (changed, committed) = lens(s).apply_step_and_clamp(seg, delta, &spec);
-                    notify(s, tx, changed, committed, &on_change, &on_commit);
-                }),
-            );
-
-            let (lens, on_change, on_commit, spec) = (
-                Rc::clone(&self.lens),
-                self.on_change.clone(),
-                self.on_commit.clone(),
-                self.spec,
-            );
-            e = self.bind.step_limit(
-                e,
-                Rc::new(move |s: &mut Erased, to_max: bool, tx: &mut Tx| {
-                    let (changed, committed) = lens(s).apply_limit_and_clamp(seg, to_max, &spec);
-                    notify(s, tx, changed, committed, &on_change, &on_commit);
-                }),
-            );
-
+            let (lens, on_change, on_commit, spec) = (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
+            e = e.on_step_handler(StepHandler::from_erased(move |mut s, delta, tx| {
+                let (changed, committed) = lens(s.reborrow()).apply_step_and_clamp(seg, delta, &spec);
+                notify(s, tx, changed, committed, &on_change, &on_commit);
+            }));
+            let (lens, on_change, on_commit, spec) = (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
+            e = e.on_step_limit_handler(BoolHandler::from_erased(move |mut s, to_max, tx| {
+                let (changed, committed) = lens(s.reborrow()).apply_limit_and_clamp(seg, to_max, &spec);
+                notify(s, tx, changed, committed, &on_change, &on_commit);
+            }));
             if seg != TimeSegment::Period {
-                let (lens, on_change, on_commit, spec) = (
-                    Rc::clone(&self.lens),
-                    self.on_change.clone(),
-                    self.on_commit.clone(),
-                    self.spec,
-                );
-                e = self.bind.set_value(
-                    e,
-                    Rc::new(move |s: &mut Erased, target: f64, tx: &mut Tx| {
-                        if let Some((changed, committed)) =
-                            lens(s).apply_a11y_set(seg, target, &spec)
-                        {
-                            notify(s, tx, changed, committed, &on_change, &on_commit);
-                        }
-                    }),
-                );
+                let (lens, on_change, on_commit, spec) = (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
+                e = e.on_set_value_handler(ValueHandler::from_erased(move |mut s, target, tx| {
+                    if let Some((changed, committed)) = lens(s.reborrow()).apply_a11y_set(seg, target, &spec) {
+                        notify(s, tx, changed, committed, &on_change, &on_commit);
+                    }
+                }));
             }
         }
-
         e
     }
 }
 
-struct TimeOps<'a> {
-    s: &'a mut Erased,
-    lens: &'a LensFn<TimeFieldState>,
+struct TimeOps<'a, 's> {
+    s: &'a mut StateAccess<'s>,
+    lens: &'a Lens<TimeFieldState>,
     on_change: &'a Option<ValueFn<TimeValue>>,
     on_commit: &'a Option<ValueFn<TimeValue>>,
     spec: &'a TimeSpec,
@@ -568,53 +461,32 @@ struct TimeOps<'a> {
     read_only: bool,
 }
 
-impl SegmentOps for TimeOps<'_> {
+impl SegmentOps for TimeOps<'_, '_> {
     type Seg = TimeSegment;
-
-    fn segments(&self) -> Vec<TimeSegment> {
-        time_segments(self.spec.cycle, self.spec.show_seconds)
-    }
-
-    fn prefix(&self) -> &str {
-        self.prefix
-    }
-
-    fn read_only(&self) -> bool {
-        self.read_only
-    }
-
-    fn phase(&mut self) -> &mut SegmentEditPhase<TimeSegment> {
-        &mut (self.lens)(self.s).phase
-    }
-
+    fn segments(&self) -> Vec<TimeSegment> { time_segments(self.spec.cycle, self.spec.show_seconds) }
+    fn prefix(&self) -> &str { self.prefix }
+    fn read_only(&self) -> bool { self.read_only }
+    fn phase(&mut self) -> &mut SegmentEditPhase<TimeSegment> { &mut (self.lens)(self.s.reborrow()).phase }
     fn step_segment(&mut self, seg: TimeSegment, delta: i32, tx: &mut Tx) {
-        let (changed, committed) = (self.lens)(self.s).apply_step_and_clamp(seg, delta, self.spec);
-        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+        let (changed, committed) = (self.lens)(self.s.reborrow()).apply_step_and_clamp(seg, delta, self.spec);
+        notify(self.s.reborrow(), tx, changed, committed, self.on_change, self.on_commit);
     }
-
     fn limit_segment(&mut self, seg: TimeSegment, to_max: bool, tx: &mut Tx) {
-        let (changed, committed) =
-            (self.lens)(self.s).apply_limit_and_clamp(seg, to_max, self.spec);
-        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+        let (changed, committed) = (self.lens)(self.s.reborrow()).apply_limit_and_clamp(seg, to_max, self.spec);
+        notify(self.s.reborrow(), tx, changed, committed, self.on_change, self.on_commit);
     }
-
     fn clear_segment(&mut self, seg: TimeSegment, tx: &mut Tx) {
-        let st = (self.lens)(self.s);
+        let st = (self.lens)(self.s.reborrow());
         apply_no_effect(&mut st.phase, SegmentEditEvent::Settled(seg));
         st.clear_segment(seg, self.spec.allow_empty, self.spec.cycle);
         let changed = st.sync_after_edit(self.spec);
-        notify_change(self.s, tx, changed, self.on_change);
+        notify_change(self.s.reborrow(), tx, changed, self.on_change);
     }
-
     fn commit(&mut self, tx: &mut Tx) {
-        let (changed, committed) = (self.lens)(self.s).commit(self.spec);
-        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+        let (changed, committed) = (self.lens)(self.s.reborrow()).commit(self.spec);
+        notify(self.s.reborrow(), tx, changed, committed, self.on_change, self.on_commit);
     }
-
-    fn is_separator(&self, _seg: TimeSegment, text: &str) -> bool {
-        text == ":"
-    }
-
+    fn is_separator(&self, _seg: TimeSegment, text: &str) -> bool { text == ":" }
     fn digit_bounds(&mut self, seg: TimeSegment) -> Option<(u8, u32, u32, bool)> {
         Some(match (seg, self.spec.cycle) {
             (TimeSegment::Hour, HourCycle::H24) => (2, 0, 23, false),
@@ -623,30 +495,22 @@ impl SegmentOps for TimeOps<'_> {
             (TimeSegment::Period, _) => return None,
         })
     }
-
     fn apply_digit(&mut self, seg: TimeSegment, value: u32, advance: bool, tx: &mut Tx) {
-        (self.lens)(self.s).apply_segment_number(seg, value, self.spec.cycle);
-        let changed = (self.lens)(self.s).sync_after_edit(self.spec);
-        notify_change(self.s, tx, changed, self.on_change);
-        if advance {
-            self.focus_neighbor(seg, 1, tx);
-        }
+        (self.lens)(self.s.reborrow()).apply_segment_number(seg, value, self.spec.cycle);
+        let changed = (self.lens)(self.s.reborrow()).sync_after_edit(self.spec);
+        notify_change(self.s.reborrow(), tx, changed, self.on_change);
+        if advance { self.focus_neighbor(seg, 1, tx); }
     }
-
     fn period_text(&mut self, seg: TimeSegment, text: &str, tx: &mut Tx) -> bool {
-        if seg != TimeSegment::Period {
-            return false;
-        }
+        if seg != TimeSegment::Period { return false; }
         let next_pm = match text.chars().next() {
             Some('a' | 'A') => Some(false),
             Some('p' | 'P') => Some(true),
-            Some(' ') => Some(!(self.lens)(self.s).pm_raw().unwrap_or(false)),
+            Some(' ') => Some(!(self.lens)(self.s.reborrow()).pm_raw().unwrap_or(false)),
             _ => None,
         };
-        let Some(pm) = next_pm else {
-            return false;
-        };
-        let st = (self.lens)(self.s);
+        let Some(pm) = next_pm else { return false; };
+        let st = (self.lens)(self.s.reborrow());
         apply_no_effect(&mut st.phase, SegmentEditEvent::Settled(seg));
         st.set_period(pm);
         if self.spec.is_bounded() && let Some(t) = st.assembled(self.spec) {
@@ -657,7 +521,7 @@ impl SegmentOps for TimeOps<'_> {
             st.pm = Some(clamped.is_pm());
         }
         let changed = st.sync_after_edit(self.spec);
-        notify_change(self.s, tx, changed, self.on_change);
+        notify_change(self.s.reborrow(), tx, changed, self.on_change);
         true
     }
 }

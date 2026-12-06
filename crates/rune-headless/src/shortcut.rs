@@ -6,9 +6,12 @@
 //! Backspace clear, modifier requirement check, refusal retention until a new chord starts, and
 //! focus-loss cancellation even while disabled).
 
+use std::marker::PhantomData;
 use std::rc::Rc;
 
-use rune::{El, Mods, PhysicalInput, PhysicalKeyCode, Shortcut, ShortcutError, Tx};
+use rune::{El, Mods, PhysicalInput, PhysicalInputHandler, PhysicalKeyCode, Shortcut, ShortcutError, Tx, TxHandler};
+
+use crate::{Lens, OptionalLens, ShortcutChangeHandler, pin_lens, pin_opt_lens};
 
 /// Default accessible placeholder / value when idle with no shortcut recorded.
 pub const DEFAULT_PLACEHOLDER: &str = "Record shortcut";
@@ -350,10 +353,9 @@ pub fn decorate_control(
     control
 }
 
-/// Headless shortcut recorder wrapping a caller-supplied visual [`El`] with `role="button"`,
-/// focusability, accessible name / value / recording description, press-to-record activation, and
-/// physical-input capture wiring.
-pub struct ShortcutRecorder<S> {
+/// Non-generic, type-erased companion to [`ShortcutRecorder<S>`] backed by
+/// [`Lens<ShortcutRecorderState>`] and [`ShortcutChangeHandler`].
+pub struct ErasedShortcutRecorder {
     key: String,
     state: ShortcutRecorderState,
     content: El,
@@ -363,9 +365,116 @@ pub struct ShortcutRecorder<S> {
     recording_description: String,
     disabled: bool,
     unmodified: bool,
-    access: ShortcutAccess<S>,
-    change: Option<ShortcutChange<S>>,
+    press_access: Lens<ShortcutRecorderState>,
+    input_access: OptionalLens<ShortcutRecorderState>,
+    change: Option<ShortcutChangeHandler>,
 }
+
+impl ErasedShortcutRecorder {
+    /// Wraps `content` as a non-generic headless shortcut recorder keyed `key`.
+    pub fn new(
+        key: impl Into<String>,
+        state: &ShortcutRecorderState,
+        content: El,
+        lens: Lens<ShortcutRecorderState>,
+    ) -> Self {
+        let input_lens = Rc::clone(&lens);
+        Self::with_access(
+            key,
+            state,
+            content,
+            lens,
+            Rc::new(pin_opt_lens(move |s| Some(input_lens(s)))),
+        )
+    }
+
+    fn with_access(
+        key: impl Into<String>,
+        state: &ShortcutRecorderState,
+        content: El,
+        press_access: Lens<ShortcutRecorderState>,
+        input_access: OptionalLens<ShortcutRecorderState>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            state: state.clone(),
+            content,
+            label: None,
+            idle_placeholder: DEFAULT_PLACEHOLDER.to_owned(),
+            recording_placeholder: DEFAULT_RECORDING_PLACEHOLDER.to_owned(),
+            recording_description: DEFAULT_RECORDING_DESCRIPTION.to_owned(),
+            disabled: false,
+            unmodified: false,
+            press_access,
+            input_access,
+            change: None,
+        }
+    }
+
+    /// Accessible name describing what the shortcut does.
+    pub fn label(mut self, label: impl Into<String>) -> Self { self.label = Some(label.into()); self }
+    /// Sets or clears the optional accessible name.
+    pub fn label_opt(mut self, label: Option<String>) -> Self { self.label = label; self }
+    /// Overrides the fallback text used for the accessible name/value when no keycaps are shown.
+    pub fn placeholders(mut self, idle: impl Into<String>, recording: impl Into<String>) -> Self {
+        self.idle_placeholder = idle.into();
+        self.recording_placeholder = recording.into();
+        self
+    }
+    /// Overrides the accessible description announced while actively recording.
+    pub fn recording_description(mut self, desc: impl Into<String>) -> Self { self.recording_description = desc.into(); self }
+    /// Installs a pre-erased [`ShortcutChangeHandler`] invoked on proposed chord changes.
+    pub fn on_change_handler(mut self, change: ShortcutChangeHandler) -> Self { self.change = Some(change); self }
+    /// Installs an optional pre-erased [`ShortcutChangeHandler`].
+    pub fn on_change_handler_opt(mut self, change: Option<ShortcutChangeHandler>) -> Self { self.change = change; self }
+    /// Whether chords without a primary modifier are proposed instead of refused locally (default `false`).
+    pub fn allow_unmodified(mut self, allow: bool) -> Self { self.unmodified = allow; self }
+    /// Disables pressing and capturing on the control (still cancelling active capture on `FocusLost`).
+    pub fn disabled(mut self, disabled: bool) -> Self { self.disabled = disabled; self }
+    /// Marks an error message element with `key("error")` and `role("alert")`.
+    pub fn error_alert(content: El) -> El { content.key("error").role("alert") }
+
+    /// Returns `content` decorated with ARIA semantics, press-to-record, and physical-input
+    /// capture handling.
+    pub fn build(self) -> El {
+        let disabled = self.disabled;
+        let unmodified = self.unmodified;
+        let mut control = decorate_control(
+            self.content,
+            &self.key,
+            &self.state,
+            self.label,
+            (&self.idle_placeholder, &self.recording_placeholder),
+            &self.recording_description,
+            disabled,
+        );
+        if !disabled {
+            let access = self.press_access;
+            control = control.on_press_handler(TxHandler::from_erased(move |s, _tx| access(s).begin()));
+        }
+        let access = self.input_access;
+        let change = self.change;
+        control.on_physical_input_handler(PhysicalInputHandler::from_erased(move |mut s, event, tx| {
+            let Some(st) = access(s.reborrow()) else { return false };
+            match st.step_physical(event, disabled, unmodified) {
+                ShortcutStep::Pass => false,
+                ShortcutStep::Consumed => true,
+                ShortcutStep::Propose(next) => {
+                    let result = change.as_ref().map_or(Ok(()), |f| f(s.reborrow(), next.as_ref(), tx));
+                    if let Some(st) = access(s) {
+                        st.finish_change(next, result);
+                    }
+                    true
+                }
+            }
+        }))
+    }
+}
+
+/// Headless shortcut recorder wrapping a caller-supplied visual [`El`] with `role="button"`,
+/// focusability, accessible name / value / recording description, press-to-record activation, and
+/// physical-input capture wiring. Thin state-typed wrapper over [`ErasedShortcutRecorder`].
+pub struct ShortcutRecorder<S>(ErasedShortcutRecorder, PhantomData<fn(&mut S)>);
 
 impl<S: 'static> ShortcutRecorder<S> {
     /// Wraps `content` as a headless shortcut recorder keyed `key`.
@@ -385,118 +494,44 @@ impl<S: 'static> ShortcutRecorder<S> {
         content: El,
         access: ShortcutAccess<S>,
     ) -> Self {
-        Self {
-            key: key.into(),
-            state: state.clone(),
-            content,
-            label: None,
-            idle_placeholder: DEFAULT_PLACEHOLDER.to_owned(),
-            recording_placeholder: DEFAULT_RECORDING_PLACEHOLDER.to_owned(),
-            recording_description: DEFAULT_RECORDING_DESCRIPTION.to_owned(),
-            disabled: false,
-            unmodified: false,
-            access,
-            change: None,
-        }
+        let input_access = Rc::clone(&access);
+        let press = Rc::new(pin_lens(move |s| access(s.downcast::<S>())));
+        let input = Rc::new(pin_opt_lens(move |s| s.cast::<S>().map(|st| input_access(st))));
+        Self(ErasedShortcutRecorder::with_access(key, state, content, press, input), PhantomData)
     }
 
-    /// Accessible name describing what the shortcut does (e.g. `"Show window"`). When set, the
-    /// recorded keys (or placeholder) are exposed as the accessible value; when omitted, they name
-    /// the control directly.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
+    /// Unwraps the underlying type-erased [`ErasedShortcutRecorder`].
+    pub fn into_erased(self) -> ErasedShortcutRecorder { self.0 }
+    /// Accessible name describing what the shortcut does.
+    pub fn label(mut self, label: impl Into<String>) -> Self { self.0 = self.0.label(label); self }
     /// Sets or clears the optional accessible name.
-    pub fn label_opt(mut self, label: Option<String>) -> Self {
-        self.label = label;
-        self
-    }
-
+    pub fn label_opt(mut self, label: Option<String>) -> Self { self.0 = self.0.label_opt(label); self }
     /// Overrides the fallback text used for the accessible name/value when no keycaps are shown.
-    pub fn placeholders(
-        mut self,
-        idle: impl Into<String>,
-        recording: impl Into<String>,
-    ) -> Self {
-        self.idle_placeholder = idle.into();
-        self.recording_placeholder = recording.into();
-        self
-    }
-
+    pub fn placeholders(mut self, idle: impl Into<String>, recording: impl Into<String>) -> Self { self.0 = self.0.placeholders(idle, recording); self }
     /// Overrides the accessible description announced while actively recording.
-    pub fn recording_description(mut self, desc: impl Into<String>) -> Self {
-        self.recording_description = desc.into();
-        self
-    }
-
+    pub fn recording_description(mut self, desc: impl Into<String>) -> Self { self.0 = self.0.recording_description(desc); self }
     /// Registers the validation / registration callback invoked on proposed chord changes.
     pub fn on_change(
-        mut self,
+        self,
         change: impl Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), ShortcutError> + 'static,
     ) -> Self {
-        self.change = Some(Rc::new(change));
-        self
+        self.on_change_rc(Some(Rc::new(change)))
     }
-
     /// Installs a pre-wrapped optional [`ShortcutChange`] callback.
     pub fn on_change_rc(mut self, change: Option<ShortcutChange<S>>) -> Self {
-        self.change = change;
+        self.0 = self.0.on_change_handler_opt(change.map(|f| -> ShortcutChangeHandler {
+            Rc::new(move |s, sc, tx| f(s.downcast::<S>(), sc, tx))
+        }));
         self
     }
-
-    /// Whether chords without a primary modifier (`Ctrl`, `Alt`, `Cmd`/`Super`) are proposed to
-    /// `on_change` instead of refused locally (default `false`).
-    pub fn allow_unmodified(mut self, allow: bool) -> Self {
-        self.unmodified = allow;
-        self
-    }
-
-    /// Disables pressing and capturing on the control (while still cancelling an active capture if
-    /// [`PhysicalInput::FocusLost`] arrives).
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
+    /// Whether chords without a primary modifier are proposed instead of refused locally (default `false`).
+    pub fn allow_unmodified(mut self, allow: bool) -> Self { self.0 = self.0.allow_unmodified(allow); self }
+    /// Disables pressing and capturing on the control (still cancelling active capture on `FocusLost`).
+    pub fn disabled(mut self, disabled: bool) -> Self { self.0 = self.0.disabled(disabled); self }
     /// Marks an error message element with `key("error")` and `role("alert")`.
-    pub fn error_alert(content: El) -> El {
-        content.key("error").role("alert")
-    }
-
-    /// Returns `content` decorated with ARIA semantics, press-to-record, and physical-input
-    /// capture handling.
-    pub fn build(self) -> El {
-        let disabled = self.disabled;
-        let unmodified = self.unmodified;
-        let mut control = decorate_control(
-            self.content,
-            &self.key,
-            &self.state,
-            self.label,
-            (&self.idle_placeholder, &self.recording_placeholder),
-            &self.recording_description,
-            disabled,
-        );
-        if !disabled {
-            let access = self.access.clone();
-            control = control.on_press(move |s: &mut S| access(s).begin());
-        }
-        let access = self.access;
-        let change = self.change;
-        control.on_physical_input(move |s: &mut S, event, tx| {
-            match access(s).step_physical(event, disabled, unmodified) {
-                ShortcutStep::Pass => false,
-                ShortcutStep::Consumed => true,
-                ShortcutStep::Propose(next) => {
-                    let result = change.as_ref().map_or(Ok(()), |f| f(s, next.as_ref(), tx));
-                    access(s).finish_change(next, result);
-                    true
-                }
-            }
-        })
-    }
+    pub fn error_alert(content: El) -> El { ErasedShortcutRecorder::error_alert(content) }
+    /// Returns `content` decorated with ARIA semantics, press-to-record, and physical-input capture.
+    pub fn build(self) -> El { self.0.build() }
 }
 
 #[cfg(test)]

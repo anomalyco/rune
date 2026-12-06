@@ -5,7 +5,7 @@
 //! callers drive [`TooltipState::step`] with their own monotonic clock in seconds (`now: f64`).
 
 use rune::machine::Effects;
-use rune::{El, Tx};
+use rune::{BoolHandler, El, Tx, TxHandler};
 
 use crate::{FloatingPlacement, Placement, anchor_trigger, nonblank, trigger_key};
 
@@ -23,7 +23,6 @@ pub const DEFAULT_HOVER_CARD_OPEN_DELAY: f64 = 0.3;
 /// card without dismissing it.
 pub const DEFAULT_HOVER_CARD_CLOSE_DELAY: f64 = 0.2;
 
-type Hook = Box<dyn FnOnce(El) -> El>;
 
 /// Standard tooltip surface sub-element key: `{key}-tooltip`.
 pub fn tooltip_key(key: &str) -> String {
@@ -397,10 +396,10 @@ pub struct Tooltip {
     label: Option<String>,
     describe_trigger: bool,
     described_by: bool,
-    trigger_hover: Option<Hook>,
-    trigger_focus: Option<Hook>,
-    content_hover: Option<Hook>,
-    escape: Option<Hook>,
+    trigger_hover: Option<BoolHandler>,
+    trigger_focus: Option<BoolHandler>,
+    content_hover: Option<BoolHandler>,
+    escape: Option<TxHandler>,
 }
 
 impl Tooltip {
@@ -491,39 +490,31 @@ impl Tooltip {
 
     /// Attaches [`El::on_hover_change`] to the trigger anchor wrapper (for driving
     /// [`TooltipState`]).
-    pub fn on_trigger_hover<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.trigger_hover = Some(Box::new(move |e: El| e.on_hover_change(f)));
-        self
+    pub fn on_trigger_hover<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.on_trigger_hover_handler(BoolHandler::new(f))
     }
-
+    /// Installs a pre-erased trigger hover [`BoolHandler`].
+    pub fn on_trigger_hover_handler(mut self, handler: BoolHandler) -> Self { self.trigger_hover = Some(handler); self }
     /// Attaches [`El::on_focus_within_change`] to the trigger anchor wrapper (for driving
     /// [`TooltipState`] on keyboard focus).
-    pub fn on_trigger_focus<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.trigger_focus = Some(Box::new(move |e: El| e.on_focus_within_change(f)));
-        self
+    pub fn on_trigger_focus<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.on_trigger_focus_handler(BoolHandler::new(f))
     }
-
+    /// Installs a pre-erased trigger focus-within [`BoolHandler`].
+    pub fn on_trigger_focus_handler(mut self, handler: BoolHandler) -> Self { self.trigger_focus = Some(handler); self }
     /// Attaches [`El::on_hover_change`] to the open tooltip surface (WCAG 1.4.13 hoverable
     /// tooltips).
-    pub fn on_content_hover<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.content_hover = Some(Box::new(move |e: El| e.on_hover_change(f)));
-        self
+    pub fn on_content_hover<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.on_content_hover_handler(BoolHandler::new(f))
     }
-
+    /// Installs a pre-erased content hover [`BoolHandler`].
+    pub fn on_content_hover_handler(mut self, handler: BoolHandler) -> Self { self.content_hover = Some(handler); self }
     /// Attaches [`El::on_escape`] to the open tooltip surface so `Escape` dismisses it.
-    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.escape = Some(Box::new(move |e: El| e.on_escape(f)));
-        self
+    pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_escape_handler(TxHandler::new(f))
     }
+    /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
+    pub fn on_escape_handler(mut self, handler: TxHandler) -> Self { self.escape = Some(handler); self }
 
     /// Returns the keyed trigger wrapper (`{key}-trigger`) and, when open, pushes the anchored
     /// tooltip surface (`{key}-tooltip`, `role="tooltip"`) into `layer`.
@@ -545,10 +536,10 @@ impl Tooltip {
         });
         let mut anchor = anchor_trigger(anchor_key.clone(), trigger);
         if let Some(hover) = self.trigger_hover {
-            anchor = hover(anchor);
+            anchor = anchor.on_hover_change_handler(hover);
         }
         if let Some(focus) = self.trigger_focus {
-            anchor = focus(anchor);
+            anchor = anchor.on_focus_within_change_handler(focus);
         }
         if !open {
             return anchor;
@@ -559,10 +550,10 @@ impl Tooltip {
             surface = surface.label(label);
         }
         if let Some(hover) = self.content_hover {
-            surface = hover(surface);
+            surface = surface.on_hover_change_handler(hover);
         }
         if let Some(escape) = self.escape {
-            surface = escape(surface);
+            surface = surface.on_escape_handler(escape);
         }
         layer.push(self.floating.apply(surface, &anchor_key));
         anchor
@@ -582,9 +573,9 @@ pub struct HoverCard {
     label: Option<String>,
     description: Option<String>,
     described_by: bool,
-    hover: Option<Hook>,
-    trigger_hover: Option<Hook>,
-    escape: Option<Hook>,
+    hover: Option<BoolHandler>,
+    trigger_hover: Option<BoolHandler>,
+    escape: Option<TxHandler>,
 }
 
 impl HoverCard {
@@ -680,39 +671,31 @@ impl HoverCard {
 
     /// Called with `true` when the pointer enters the open card surface (descendants included)
     /// and `false` when it leaves.
-    pub fn on_hover<S: 'static>(mut self, f: impl Fn(&mut S, bool) + 'static) -> Self {
-        self.hover =
-            Some(Box::new(move |e: El| e.on_hover_change(move |s: &mut S, over, _| f(s, over))));
-        self
+    pub fn on_hover<S: 'static>(self, f: impl Fn(&mut S, bool) + 'static) -> Self {
+        self.on_hover_handler(BoolHandler::new(move |s: &mut S, over, _| f(s, over)))
     }
-
     /// [`Self::on_hover`] receiving [`Tx`] for cancelling or scheduling close timers.
-    pub fn on_hover_tx<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.hover = Some(Box::new(move |e: El| e.on_hover_change(f)));
-        self
+    pub fn on_hover_tx<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.on_hover_handler(BoolHandler::new(f))
     }
-
+    /// Installs a pre-erased card hover [`BoolHandler`].
+    pub fn on_hover_handler(mut self, handler: BoolHandler) -> Self { self.hover = Some(handler); self }
     /// Called with `true` when the pointer enters the trigger anchor and `false` when it leaves.
-    pub fn on_trigger_hover<S: 'static>(mut self, f: impl Fn(&mut S, bool) + 'static) -> Self {
-        self.trigger_hover =
-            Some(Box::new(move |e: El| e.on_hover_change(move |s: &mut S, over, _| f(s, over))));
-        self
+    pub fn on_trigger_hover<S: 'static>(self, f: impl Fn(&mut S, bool) + 'static) -> Self {
+        self.on_trigger_hover_handler(BoolHandler::new(move |s: &mut S, over, _| f(s, over)))
     }
-
     /// [`Self::on_trigger_hover`] receiving [`Tx`].
-    pub fn on_trigger_hover_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.trigger_hover = Some(Box::new(move |e: El| e.on_hover_change(f)));
-        self
+    pub fn on_trigger_hover_tx<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.on_trigger_hover_handler(BoolHandler::new(f))
     }
-
+    /// Installs a pre-erased trigger hover [`BoolHandler`].
+    pub fn on_trigger_hover_handler(mut self, handler: BoolHandler) -> Self { self.trigger_hover = Some(handler); self }
     /// Attaches [`El::on_escape`] to the open card surface.
-    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.escape = Some(Box::new(move |e: El| e.on_escape(f)));
-        self
+    pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_escape_handler(TxHandler::new(f))
     }
+    /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
+    pub fn on_escape_handler(mut self, handler: TxHandler) -> Self { self.escape = Some(handler); self }
 
     /// Returns the keyed trigger wrapper (`{key}-trigger`) and, when open, pushes the anchored
     /// card surface (`{key}-card`) into `layer`.
@@ -729,7 +712,7 @@ impl HoverCard {
         });
         let mut anchor = anchor_trigger(anchor_key.clone(), trigger);
         if let Some(hover) = self.trigger_hover {
-            anchor = hover(anchor);
+            anchor = anchor.on_hover_change_handler(hover);
         }
         if !self.open {
             return anchor;
@@ -746,10 +729,10 @@ impl HoverCard {
             surface = surface.description(description);
         }
         if let Some(hover) = self.hover {
-            surface = hover(surface);
+            surface = surface.on_hover_change_handler(hover);
         }
         if let Some(escape) = self.escape {
-            surface = escape(surface);
+            surface = surface.on_escape_handler(escape);
         }
         layer.push(self.floating.apply(surface, &anchor_key));
         anchor

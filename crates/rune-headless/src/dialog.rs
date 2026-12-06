@@ -7,11 +7,9 @@
 //! the dialog active on empty-area presses — without prescribing any visual chrome or design
 //! tokens.
 
-use rune::{El, Tx, col, el};
+use rune::{El, Tx, TxHandler, col, el};
 
 use crate::{nonblank, scrim_key};
-
-type ClosePolicy = Box<dyn FnOnce(El, bool, bool) -> El>;
 
 /// Standard dialog panel sub-element key: `{key}-dialog`.
 pub fn dialog_key(key: &str) -> String {
@@ -58,7 +56,7 @@ pub struct Dialog {
     content: Option<El>,
     scrim: Option<El>,
     layer_box: Option<El>,
-    close: Option<ClosePolicy>,
+    close: Option<TxHandler>,
 }
 
 impl Dialog {
@@ -196,27 +194,19 @@ impl Dialog {
     /// Registers a dismissal callback for `Escape` and (on modal dialogs with
     /// [`Self::click_outside`]) outside clicks. May be called before or after [`Self::modal`],
     /// [`Self::click_outside`], or [`Self::close_disabled`].
-    pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.close = Some(Box::new(move |e, modal, outside| {
-            if modal {
-                e.modal(outside, f)
-            } else {
-                e.on_escape(move |s: &mut S, _: &mut Tx| f(s))
-            }
-        }));
-        self
+    pub fn on_close<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_close_handler(TxHandler::new(move |s: &mut S, _: &mut Tx| f(s)))
     }
 
     /// [`Self::on_close`] whose callback also receives [`Tx`] so dismissal can focus, scroll, or
     /// announce in the same commit.
-    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.close = Some(Box::new(move |e, modal, outside| {
-            if modal {
-                e.modal_tx(outside, f)
-            } else {
-                e.on_escape(f)
-            }
-        }));
+    pub fn on_close_tx<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_close_handler(TxHandler::new(f))
+    }
+
+    /// Installs a pre-erased [`TxHandler`] for dialog dismissal.
+    pub fn on_close_handler(mut self, handler: TxHandler) -> Self {
+        self.close = Some(handler);
         self
     }
 
@@ -248,7 +238,7 @@ impl Dialog {
         }
         if self.modal {
             panel = match (self.close, self.close_disabled) {
-                (Some(close), false) => close(panel, true, self.click_outside),
+                (Some(close), false) => panel.modal_handler(self.click_outside, close),
                 _ => panel.modal_trap(),
             };
             let backdrop = self
@@ -263,7 +253,7 @@ impl Dialog {
         } else {
             panel = panel.hit();
             if let (Some(close), false) = (self.close, self.close_disabled) {
-                panel = close(panel, false, false);
+                panel = panel.on_escape_handler(close);
             }
         }
         let container = self
@@ -369,6 +359,12 @@ impl AlertDialog {
     /// [`Self::on_close`] whose callback also receives [`Tx`].
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.0 = self.0.on_close_tx(f);
+        self
+    }
+
+    /// Installs a pre-erased [`TxHandler`] for alert dialog dismissal.
+    pub fn on_close_handler(mut self, handler: TxHandler) -> Self {
+        self.0 = self.0.on_close_handler(handler);
         self
     }
 

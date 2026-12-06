@@ -1,23 +1,15 @@
 //! Composable headless [`Listbox`] and [`Menu`] primitives with full ARIA roles, disabled-aware
 //! roving keyboard navigation, type-ahead, and render-prop / slot-based custom visuals.
 
-use std::any::Any;
 use std::rc::Rc;
 
-use rune::{El, HasPopup, KeyEvent, Orientation, Tx, col, el, row};
+use rune::{El, HasPopup, KeyHandler, Orientation, Tx, TxHandler, col, el, row};
 
 use super::floating::FloatingPlacement;
 use super::popover::Popover;
 use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
-use crate::{Placement, nonblank};
+use crate::{ItemHandler, Notify, Placement, StrHandler, nonblank};
 
-type AnyState = dyn Any + 'static;
-type ActiveCb = Rc<dyn Fn(&mut AnyState, usize, &mut Tx)>;
-type ActiveIdCb = Rc<dyn Fn(&mut AnyState, &str, &mut Tx)>;
-type ChooseCb = Rc<dyn Fn(&mut AnyState, usize, &str, &mut Tx)>;
-type EscapeCb = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
-type BindKey = Box<dyn FnOnce(El, Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool>) -> El>;
-type BindPress = Rc<dyn Fn(El, Rc<dyn Fn(&mut AnyState, &mut Tx)>) -> El>;
 type RenderItem = Box<dyn Fn(ListboxItemState<'_>) -> El>;
 
 enum ActiveTarget {
@@ -197,12 +189,10 @@ pub struct Listbox {
     items: Vec<ListboxItem>,
     container: Option<El>,
     render_item: Option<RenderItem>,
-    on_active: Option<ActiveCb>,
-    on_active_id: Option<ActiveIdCb>,
-    on_choose: Option<ChooseCb>,
-    on_escape: Option<EscapeCb>,
-    bind_key: Option<BindKey>,
-    bind_press: Option<BindPress>,
+    on_active: Option<Notify<usize>>,
+    on_active_id: Option<StrHandler>,
+    on_choose: Option<ItemHandler>,
+    on_escape: Option<TxHandler>,
 }
 
 impl Listbox {
@@ -230,8 +220,6 @@ impl Listbox {
             on_active_id: None,
             on_choose: None,
             on_escape: None,
-            bind_key: None,
-            bind_press: None,
         }
     }
 
@@ -332,71 +320,38 @@ impl Listbox {
     }
 
     /// [`Self::on_active`] with [`Tx`].
-    pub fn on_active_tx<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
-        self.ensure_state_binders::<S>();
-        self.on_active = Some(Rc::new(move |s: &mut AnyState, i: usize, tx: &mut Tx| {
-            if let Some(s) = s.downcast_mut::<S>() {
-                f(s, i, tx);
-            }
-        }));
-        self
+    pub fn on_active_tx<S: 'static>(self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
+        self.on_active_handler(Rc::new(move |s, i, tx| { if let Some(s) = s.cast::<S>() { f(s, i, tx); } }))
     }
-
+    /// Installs a pre-erased [`Notify<usize>`] invoked when keyboard roving changes active index.
+    pub fn on_active_handler(mut self, handler: Notify<usize>) -> Self { self.on_active = Some(handler); self }
     /// Called with the item's `id` when keyboard roving navigation moves the active item.
     pub fn on_active_id<S: 'static>(self, f: impl Fn(&mut S, &str) + 'static) -> Self {
         self.on_active_id_tx(move |s: &mut S, id, _: &mut Tx| f(s, id))
     }
-
     /// [`Self::on_active_id`] with [`Tx`].
-    pub fn on_active_id_tx<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.ensure_state_binders::<S>();
-        self.on_active_id = Some(Rc::new(move |s: &mut AnyState, id: &str, tx: &mut Tx| {
-            if let Some(s) = s.downcast_mut::<S>() {
-                f(s, id, tx);
-            }
-        }));
-        self
+    pub fn on_active_id_tx<S: 'static>(self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
+        self.on_active_id_handler(Rc::new(move |s, id, tx| { if let Some(s) = s.cast::<S>() { f(s, id, tx); } }))
     }
-
+    /// Installs a pre-erased [`StrHandler`] invoked when keyboard roving changes active item id.
+    pub fn on_active_id_handler(mut self, handler: StrHandler) -> Self { self.on_active_id = Some(handler); self }
     /// Called when an enabled item is chosen via click, `Enter`, or `Space`.
     pub fn on_choose<S: 'static>(self, f: impl Fn(&mut S, usize, &str) + 'static) -> Self {
         self.on_choose_tx(move |s: &mut S, i, id, _: &mut Tx| f(s, i, id))
     }
-
-    /// [`Self::on_choose`] with [`Tx`].
-    pub fn on_choose_tx<S: 'static>(mut self, f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static) -> Self {
-        self.ensure_state_binders::<S>();
-        self.on_choose = Some(Rc::new(move |s: &mut AnyState, i: usize, id: &str, tx: &mut Tx| {
-            if let Some(s) = s.downcast_mut::<S>() {
-                f(s, i, id, tx);
-            }
-        }));
-        self
+    /// [`Self::on_choose`] with [`Tx`]. Chains after any press handler already on an item visual.
+    pub fn on_choose_tx<S: 'static>(self, f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static) -> Self {
+        self.on_choose_handler(Rc::new(move |s, i, id, tx| { if let Some(s) = s.cast::<S>() { f(s, i, id, tx); } }))
     }
-
+    /// Installs a pre-erased [`ItemHandler`] invoked when an enabled item is chosen, chaining
+    /// after any press handler already attached to an item visual.
+    pub fn on_choose_handler(mut self, handler: ItemHandler) -> Self { self.on_choose = Some(handler); self }
     /// Called when `Escape` is pressed while focus is inside the listbox.
-    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.ensure_state_binders::<S>();
-        self.on_escape = Some(Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
-            if let Some(s) = s.downcast_mut::<S>() {
-                f(s, tx);
-            }
-        }));
-        self
+    pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_escape_handler(TxHandler::from_erased(move |s, tx| { if let Some(s) = s.cast::<S>() { f(s, tx); } }))
     }
-
-    fn ensure_state_binders<S: 'static>(&mut self) {
-        if self.bind_key.is_none() {
-            self.bind_key = Some(Box::new(|e: El, f| {
-                e.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| f(s as &mut AnyState, ev, tx))
-            }));
-        }
-        if self.bind_press.is_none() {
-            self.bind_press = Some(Rc::new(|e: El, f| {
-                e.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s as &mut AnyState, tx))
-            }));
-        }
-    }
+    /// Installs a pre-erased [`TxHandler`] invoked when `Escape` is pressed inside the listbox.
+    pub fn on_escape_handler(mut self, handler: TxHandler) -> Self { self.on_escape = Some(handler); self }
 
     /// Builds the headless listbox or menu element.
     pub fn build(self) -> El {
@@ -450,7 +405,11 @@ impl Listbox {
             })
             .collect();
 
-        if let Some(bind_key) = self.bind_key {
+        let has_callbacks = self.on_active.is_some()
+            || self.on_active_id.is_some()
+            || self.on_choose.is_some()
+            || self.on_escape.is_some();
+        if has_callbacks || (!self.items.is_empty() && !self.key.is_empty()) {
             let axis = match self.orientation {
                 Orientation::Horizontal => RovingAxis::Horizontal,
                 Orientation::Vertical => RovingAxis::Vertical,
@@ -462,7 +421,7 @@ impl Listbox {
             let on_choose = self.on_choose.clone();
             let on_escape = self.on_escape.clone();
 
-            let handler = Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| -> bool {
+            let handler = KeyHandler::from_erased(move |mut s, ev, tx| -> bool {
                 let current = controlled_active.or_else(|| {
                     tx.focused()
                         .and_then(|focused| nav_meta.iter().position(|it| it.key == focused))
@@ -485,7 +444,7 @@ impl Listbox {
                         tx.focus(key.clone(), true);
                         tx.scroll_into_view(key);
                         if let Some(cb) = &on_active {
-                            cb(s, idx, tx);
+                            cb(s.reborrow(), idx, tx);
                         }
                         if let Some(cb) = &on_active_id {
                             cb(s, &nav_meta[idx].id, tx);
@@ -502,7 +461,7 @@ impl Listbox {
                     }
                     RovingOutcome::Escape => {
                         if let Some(cb) = &on_escape {
-                            cb(s, tx);
+                            cb.call(s, tx);
                             true
                         } else {
                             false
@@ -511,7 +470,7 @@ impl Listbox {
                     RovingOutcome::Ignored => false,
                 }
             });
-            root = bind_key(root, handler);
+            root = root.on_key_handler(handler);
         }
 
         for (i, mut item) in self.items.into_iter().enumerate() {
@@ -541,13 +500,12 @@ impl Listbox {
                 preserve_blank_label: false,
             });
             if !disabled
-                && let (Some(bind_press), Some(on_choose)) = (&self.bind_press, &self.on_choose)
+                && let Some(on_choose) = &self.on_choose
             {
                 let cb = on_choose.clone();
-                row_el = bind_press(
-                    row_el,
-                    Rc::new(move |s: &mut AnyState, tx: &mut Tx| cb(s, i, &id, tx)),
-                );
+                row_el = row_el.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                    cb(s, i, &id, tx);
+                }));
             }
             root = root.child(row_el);
         }
@@ -564,7 +522,7 @@ pub struct Menu {
     trigger: Option<El>,
     open: bool,
     floating: FloatingPlacement,
-    close: Option<Box<dyn FnOnce(Popover) -> Popover>>,
+    close: Option<TxHandler>,
 }
 
 impl Menu {
@@ -663,46 +621,29 @@ impl Menu {
     }
 
     /// [`Self::on_active`] with [`Tx`].
-    pub fn on_active_tx<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
-        self.listbox = self.listbox.on_active_tx(f);
-        self
-    }
-
+    pub fn on_active_tx<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self { self.listbox = self.listbox.on_active_tx(f); self }
+    /// Installs a pre-erased [`Notify<usize>`] invoked when keyboard roving moves active index.
+    pub fn on_active_handler(mut self, handler: Notify<usize>) -> Self { self.listbox = self.listbox.on_active_handler(handler); self }
     /// Called with the item's `id` when keyboard roving moves the active menu item.
-    pub fn on_active_id<S: 'static>(mut self, f: impl Fn(&mut S, &str) + 'static) -> Self {
-        self.listbox = self.listbox.on_active_id(f);
-        self
-    }
-
+    pub fn on_active_id<S: 'static>(mut self, f: impl Fn(&mut S, &str) + 'static) -> Self { self.listbox = self.listbox.on_active_id(f); self }
     /// [`Self::on_active_id`] with [`Tx`].
-    pub fn on_active_id_tx<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.listbox = self.listbox.on_active_id_tx(f);
-        self
-    }
-
+    pub fn on_active_id_tx<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self { self.listbox = self.listbox.on_active_id_tx(f); self }
+    /// Installs a pre-erased [`StrHandler`] invoked when keyboard roving moves active item id.
+    pub fn on_active_id_handler(mut self, handler: StrHandler) -> Self { self.listbox = self.listbox.on_active_id_handler(handler); self }
     /// Called when an enabled menu item is chosen.
-    pub fn on_choose<S: 'static>(mut self, f: impl Fn(&mut S, usize, &str) + 'static) -> Self {
-        self.listbox = self.listbox.on_choose(f);
-        self
-    }
-
+    pub fn on_choose<S: 'static>(mut self, f: impl Fn(&mut S, usize, &str) + 'static) -> Self { self.listbox = self.listbox.on_choose(f); self }
     /// [`Self::on_choose`] with [`Tx`].
-    pub fn on_choose_tx<S: 'static>(mut self, f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static) -> Self {
-        self.listbox = self.listbox.on_choose_tx(f);
-        self
-    }
-
+    pub fn on_choose_tx<S: 'static>(mut self, f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static) -> Self { self.listbox = self.listbox.on_choose_tx(f); self }
+    /// Installs a pre-erased [`ItemHandler`] invoked when an enabled menu item is chosen.
+    pub fn on_choose_handler(mut self, handler: ItemHandler) -> Self { self.listbox = self.listbox.on_choose_handler(handler); self }
+    /// Installs a pre-erased [`TxHandler`] invoked when `Escape` is pressed inside an inline menu.
+    pub fn on_escape_handler(mut self, handler: TxHandler) -> Self { self.listbox = self.listbox.on_escape_handler(handler); self }
     /// Called when the anchored menu is dismissed via Escape or outside press.
-    pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.close = Some(Box::new(move |p: Popover| p.on_close(f)));
-        self
-    }
-
+    pub fn on_close<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self { self.on_close_handler(TxHandler::new(move |s: &mut S, _: &mut Tx| f(s))) }
     /// [`Self::on_close`] with [`Tx`].
-    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.close = Some(Box::new(move |p: Popover| p.on_close_tx(f)));
-        self
-    }
+    pub fn on_close_tx<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.on_close_handler(TxHandler::new(f)) }
+    /// Installs a pre-erased [`TxHandler`] invoked when the anchored menu is dismissed.
+    pub fn on_close_handler(mut self, handler: TxHandler) -> Self { self.close = Some(handler); self }
 
     /// Whether the menu container emits an accessibility orientation attribute (default `true`).
     pub fn emit_orientation(mut self, emit: bool) -> Self { self.listbox = self.listbox.emit_orientation(emit); self }
@@ -730,7 +671,7 @@ impl Menu {
             pop = pop.trigger(t);
         }
         if let Some(close) = self.close {
-            pop = close(pop);
+            pop = pop.on_close_handler(close);
         }
         if self.open {
             pop = pop.content(self.listbox.build());

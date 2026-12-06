@@ -2,7 +2,7 @@
 //! WAI-ARIA roles, states, keyboard activation, and disabled-safe handlers to caller-supplied
 //! [`El`] visuals without prescribing any visual chrome.
 
-use rune::{El, HasPopup, Tx};
+use rune::{El, HasPopup, Tx, TxHandler};
 
 use crate::{Acts, format_shortcut, nonblank};
 
@@ -123,6 +123,13 @@ impl Button {
         self
     }
 
+    /// Installs a pre-erased [`TxHandler`] for press events (dropped when disabled or
+    /// `aria_disabled`).
+    pub fn on_press_handler(mut self, handler: TxHandler) -> Self {
+        self.acts.press_handler(handler);
+        self
+    }
+
     /// Replaces any queued press handlers with those collected in `acts`.
     pub fn with_acts(mut self, acts: Acts) -> Self {
         self.acts = acts;
@@ -235,6 +242,12 @@ impl Toggle {
         self
     }
 
+    /// Installs a pre-erased [`TxHandler`] for toggle events (dropped when disabled).
+    pub fn on_toggle_handler(mut self, handler: TxHandler) -> Self {
+        self.acts.press_handler(handler);
+        self
+    }
+
     /// Replaces any queued toggle handlers with those collected in `acts`.
     pub fn with_acts(mut self, acts: Acts) -> Self {
         self.acts = acts;
@@ -322,6 +335,12 @@ impl Switch {
     /// State-independent toggle handler.
     pub fn on_toggle_tx_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
         self.acts.press_tx_any(f);
+        self
+    }
+
+    /// Installs a pre-erased [`TxHandler`] for toggle events (dropped when disabled).
+    pub fn on_toggle_handler(mut self, handler: TxHandler) -> Self {
+        self.acts.press_handler(handler);
         self
     }
 
@@ -419,6 +438,12 @@ impl Checkbox {
     /// State-independent toggle handler.
     pub fn on_toggle_tx_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
         self.acts.press_tx_any(f);
+        self
+    }
+
+    /// Installs a pre-erased [`TxHandler`] for toggle events (dropped when disabled).
+    pub fn on_toggle_handler(mut self, handler: TxHandler) -> Self {
+        self.acts.press_handler(handler);
         self
     }
 

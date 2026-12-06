@@ -6,16 +6,16 @@ use std::any::Any;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{Current, El, KeyEvent, LiveRegion, Tx, col, el, row, text};
+use rune::{BoolHandler, Current, El, KeyHandler, LiveRegion, StateAccess, Tx, TxHandler, col, el, row, text};
 
-use super::bind::{Bind, Erased, OptLensFn, SelectFn, TxFn, erase_opt_lens, state, typed};
+use super::bind::{LegacyCloseFn, SelectFn, erase_notify, erase_opt_lens, erase_tx};
 use super::calendar::{
     CalendarDay, CalendarMonth, DateConstraints, DisabledDateFn, MonthGrid, day_key,
 };
 use super::keys::picker_key_event;
 use super::picker_state::{DatePickerEffect, DatePickerEvent, DatePickerState};
 use super::value::{DateValue, Weekday};
-use crate::{Dismiss, Placement, Popover, nonblank};
+use crate::{Dismiss, Lens, Notify, OptionalLens, Placement, Popover, nonblank, pin_opt_lens};
 
 type RenderNav = Box<dyn Fn(CalendarNavState) -> El>;
 type RenderHeading = Box<dyn Fn(CalendarMonth) -> El>;
@@ -142,8 +142,8 @@ pub struct DatePickerPopover {
     label: String,
     placement: Placement,
     open: bool,
-    bind: Option<Rc<dyn Bind>>,
-    on_close: Option<TxFn>,
+    on_close: Option<TxHandler>,
+    on_close_any: Option<LegacyCloseFn>,
     picker: Option<DatePicker>,
 }
 
@@ -156,21 +156,11 @@ impl DatePickerPopover {
         label: String,
         placement: Placement,
         open: bool,
-        bind: Option<Rc<dyn Bind>>,
-        on_close: Option<TxFn>,
+        on_close: Option<TxHandler>,
+        on_close_any: Option<LegacyCloseFn>,
         picker: Option<DatePicker>,
     ) -> Self {
-        Self {
-            popover_key,
-            calendar_key,
-            picker_btn_key,
-            label,
-            placement,
-            open,
-            bind,
-            on_close,
-            picker,
-        }
+        Self { popover_key, calendar_key, picker_btn_key, label, placement, open, on_close, on_close_any, picker }
     }
 
     /// Popover key (`"{prefix}-popover"`).
@@ -208,15 +198,26 @@ impl DatePickerPopover {
         self.picker.take()
     }
 
-    /// Returns the type-erased close-and-refocus handler (`close_picker()` + focus trigger button).
+    /// Returns the legacy `&mut dyn Any` close-and-refocus handler when bound via generic
+    /// `on_edit<S>`. Prefer [`Self::close_tx_handler`], which also works with `on_edit_lens`.
     pub fn close_handler(&self) -> Option<Rc<dyn Fn(&mut (dyn Any + 'static), &mut Tx)>> {
+        self.on_close_any.clone()
+    }
+
+    /// Returns the type-erased [`TxHandler`] close-and-refocus handler (`close_picker()` + focus
+    /// trigger button) for both generic `on_edit<S>` and erased `on_edit_lens` bindings.
+    pub fn close_tx_handler(&self) -> Option<TxHandler> {
         self.on_close.clone()
     }
 
     /// Builds a non-modal [`Dismiss`] wired to close the popover and return focus to the button.
     pub fn dismiss(&self, scrim_key: impl Into<String>, escape: bool) -> Option<Dismiss> {
-        let (bind, close) = (self.bind.as_ref()?, self.on_close.as_ref()?);
-        Some(bind.dismiss(scrim_key.into(), escape, Rc::clone(close)))
+        let close = self.on_close.clone()?;
+        Some(if escape {
+            Dismiss::non_modal_handler(scrim_key, close)
+        } else {
+            Dismiss::outside_only_handler(scrim_key, close)
+        })
     }
 
     /// Mounts this popover using headless [`Popover`] with `trigger` and optional `content`
@@ -228,8 +229,8 @@ impl DatePickerPopover {
             .placement(self.placement)
             .modal(false)
             .open(self.open);
-        if let (Some(bind), Some(close)) = (&self.bind, &self.on_close) {
-            pop = bind.popover_close(pop, Rc::clone(close));
+        if let Some(close) = self.on_close.clone() {
+            pop = pop.on_close_handler(close);
         }
         if self.open {
             let body = content.or_else(|| self.picker.take().map(DatePicker::build));
@@ -251,10 +252,9 @@ pub(crate) struct DatePickerEmbed {
     pub max: Option<DateValue>,
     pub first_day_of_week: Weekday,
     pub is_disabled: Option<DisabledDateFn>,
-    pub bind: Option<Rc<dyn Bind>>,
-    pub lens: Option<OptLensFn<DatePickerState>>,
+    pub lens: Option<OptionalLens<DatePickerState>>,
     pub on_select: Option<SelectFn<DateValue>>,
-    pub on_escape: Option<TxFn>,
+    pub on_escape: Option<TxHandler>,
 }
 
 /// Headless month-grid calendar builder (`role="grid"` with `role="columnheader"` weekdays and
@@ -269,10 +269,9 @@ pub struct DatePicker {
     first_day_of_week: Weekday,
     is_disabled: Option<DisabledDateFn>,
     disabled: bool,
-    lens: Option<OptLensFn<DatePickerState>>,
+    lens: Option<OptionalLens<DatePickerState>>,
     on_select: Option<SelectFn<DateValue>>,
-    on_escape: Option<TxFn>,
-    bind: Option<Rc<dyn Bind>>,
+    on_escape: Option<TxHandler>,
     root_container: Option<El>,
     header_container: Option<El>,
     grid_container: Option<El>,
@@ -301,7 +300,6 @@ impl DatePicker {
             lens: None,
             on_select: None,
             on_escape: None,
-            bind: None,
             root_container: None,
             header_container: None,
             grid_container: None,
@@ -324,7 +322,6 @@ impl DatePicker {
         p.max = embed.max;
         p.first_day_of_week = embed.first_day_of_week;
         p.is_disabled = embed.is_disabled;
-        p.bind = embed.bind;
         p.lens = embed.lens;
         p.on_select = embed.on_select;
         p.on_escape = embed.on_escape;
@@ -388,47 +385,29 @@ impl DatePicker {
     }
 
     /// Binds this calendar to its [`DatePickerState`] in the application state.
-    pub fn on_edit<S: 'static>(
-        mut self,
-        f: impl for<'a> Fn(&'a mut S) -> &'a mut DatePickerState + 'static,
-    ) -> Self {
-        self.lens = Some(erase_opt_lens::<S, DatePickerState>(move |s| Some(f(s))));
-        self.bind = Some(typed::<S>());
-        self
+    pub fn on_edit<S: 'static>(self, f: impl for<'a> Fn(&'a mut S) -> &'a mut DatePickerState + 'static) -> Self {
+        self.on_edit_opt_lens(erase_opt_lens::<S, DatePickerState>(move |s| Some(f(s))))
     }
-
     /// Binds this calendar to an optional [`DatePickerState`] (such as inside a popover phase).
-    pub fn on_edit_opt<S: 'static>(
-        mut self,
-        f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut DatePickerState> + 'static,
-    ) -> Self {
-        self.lens = Some(erase_opt_lens::<S, DatePickerState>(f));
-        self.bind = Some(typed::<S>());
-        self
+    pub fn on_edit_opt<S: 'static>(self, f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut DatePickerState> + 'static) -> Self {
+        self.on_edit_opt_lens(erase_opt_lens::<S, DatePickerState>(f))
     }
-
+    /// Installs a pre-erased [`Lens<DatePickerState>`].
+    pub fn on_edit_lens(self, lens: Lens<DatePickerState>) -> Self {
+        self.on_edit_opt_lens(Rc::new(pin_opt_lens(move |s| Some(lens(s)))))
+    }
+    /// Installs a pre-erased [`OptionalLens<DatePickerState>`].
+    pub fn on_edit_opt_lens(mut self, lens: OptionalLens<DatePickerState>) -> Self { self.lens = Some(lens); self }
     /// Called when the user selects an enabled date via click, `Enter`, or `Space`.
-    pub fn on_select<S: 'static>(self, f: impl Fn(&mut S, DateValue) + 'static) -> Self {
-        self.on_select_tx(move |s: &mut S, d, _| f(s, d))
-    }
-
+    pub fn on_select<S: 'static>(self, f: impl Fn(&mut S, DateValue) + 'static) -> Self { self.on_select_tx(move |s: &mut S, d, _| f(s, d)) }
     /// [`Self::on_select`] with access to [`Tx`].
-    pub fn on_select_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, DateValue, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_select =
-            Some(Rc::new(move |s: &mut Erased, d, tx: &mut Tx| f(state::<S>(s), d, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
+    pub fn on_select_tx<S: 'static>(self, f: impl Fn(&mut S, DateValue, &mut Tx) + 'static) -> Self { self.on_select_handler(erase_notify(f)) }
+    /// Installs a pre-erased selection callback.
+    pub fn on_select_handler(mut self, handler: Notify<DateValue>) -> Self { self.on_select = Some(handler); self }
     /// Called when the user presses `Escape` while a calendar cell has focus.
-    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.on_escape = Some(Rc::new(move |s: &mut Erased, tx: &mut Tx| f(state::<S>(s), tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
+    pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.on_escape_handler(erase_tx(f)) }
+    /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
+    pub fn on_escape_handler(mut self, handler: TxHandler) -> Self { self.on_escape = Some(handler); self }
 
     /// Supplies a custom root container [`El`] (defaults to unstyled `col()`).
     pub fn root_container(mut self, container: El) -> Self {
@@ -505,10 +484,8 @@ impl DatePicker {
 
         let wire = (!disabled)
             .then(|| {
-                let bind = self.bind.as_ref()?;
                 let lens = self.lens.as_ref()?;
                 Some(PickerWiring {
-                    bind: Rc::clone(bind),
                     lens: Rc::clone(lens),
                     on_select: self.on_select.clone(),
                     on_escape: self.on_escape.clone(),
@@ -673,33 +650,26 @@ impl DatePicker {
 }
 
 struct PickerWiring {
-    bind: Rc<dyn Bind>,
-    lens: OptLensFn<DatePickerState>,
+    lens: OptionalLens<DatePickerState>,
     on_select: Option<SelectFn<DateValue>>,
-    on_escape: Option<TxFn>,
+    on_escape: Option<TxHandler>,
     first_day_of_week: Weekday,
     constraints: DateConstraints,
     prefix: Rc<str>,
 }
 
 impl PickerWiring {
-    fn dispatch(&self, s: &mut Erased, tx: &mut Tx, event: DatePickerEvent) {
-        let Some(st) = (self.lens)(s) else {
-            return;
-        };
+    fn dispatch(&self, mut s: StateAccess<'_>, tx: &mut Tx, event: DatePickerEvent) {
+        let Some(st) = (self.lens)(s.reborrow()) else { return };
         let effects = st.step_with_constraints(event, self.first_day_of_week, &self.constraints);
         for eff in effects {
             match eff {
                 DatePickerEffect::FocusDate(d) => tx.focus(day_key(&self.prefix, d), true),
                 DatePickerEffect::Selected(d) => {
-                    if let Some(cb) = &self.on_select {
-                        cb(s, d, tx);
-                    }
+                    if let Some(cb) = &self.on_select { cb(s.reborrow(), d, tx); }
                 }
                 DatePickerEffect::Dismiss => {
-                    if let Some(cb) = &self.on_escape {
-                        cb(s, tx);
-                    }
+                    if let Some(cb) = &self.on_escape { cb.call(s.reborrow(), tx); }
                 }
             }
         }
@@ -707,50 +677,30 @@ impl PickerWiring {
 
     fn bind_nav(&self, e: El, event: DatePickerEvent) -> El {
         let w = self.clone_wire();
-        self.bind.press(e, Rc::new(move |s: &mut Erased, tx: &mut Tx| w.dispatch(s, tx, event)))
+        e.on_press_handler(TxHandler::from_erased(move |s, tx| w.dispatch(s, tx, event)))
     }
 
     fn bind_day(&self, mut e: El, date: DateValue, day_disabled: bool) -> El {
         let w_focus = self.clone_wire();
-        e = self.bind.focus_change(
-            e,
-            Rc::new(move |s: &mut Erased, focused: bool, tx: &mut Tx| {
-                let ev = if focused {
-                    DatePickerEvent::CellFocused(date)
-                } else {
-                    DatePickerEvent::CellBlurred(date)
-                };
-                w_focus.dispatch(s, tx, ev);
-            }),
-        );
-
+        e = e.on_focus_change_handler(BoolHandler::from_erased(move |s, focused, tx| {
+            let ev = if focused { DatePickerEvent::CellFocused(date) } else { DatePickerEvent::CellBlurred(date) };
+            w_focus.dispatch(s, tx, ev);
+        }));
         let w_key = self.clone_wire();
-        e = self.bind.key(
-            e,
-            Rc::new(move |s: &mut Erased, ev: &KeyEvent, tx: &mut Tx| {
-                let Some(event) = picker_key_event(ev, tx.key_direction(), date) else {
-                    return false;
-                };
-                w_key.dispatch(s, tx, event);
-                true
-            }),
-        );
-
+        e = e.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+            let Some(event) = picker_key_event(ev, tx.key_direction(), date) else { return false };
+            w_key.dispatch(s, tx, event);
+            true
+        }));
         if !day_disabled {
             let w_press = self.clone_wire();
-            e = self.bind.press(
-                e,
-                Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                    w_press.dispatch(s, tx, DatePickerEvent::Select(date));
-                }),
-            );
+            e = e.on_press_handler(TxHandler::from_erased(move |s, tx| w_press.dispatch(s, tx, DatePickerEvent::Select(date))));
         }
         e
     }
 
     fn clone_wire(&self) -> PickerWiring {
         PickerWiring {
-            bind: Rc::clone(&self.bind),
             lens: Rc::clone(&self.lens),
             on_select: self.on_select.clone(),
             on_escape: self.on_escape.clone(),
