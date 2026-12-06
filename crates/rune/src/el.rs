@@ -75,7 +75,7 @@ pub(crate) use crate::clipboard::tx::{
     FormatReadFn, FormatsFn, PrimaryReadFn, PrimarySelectionRead, ReadFn,
 };
 pub use crate::cursor::{Cursor, CursorImage};
-pub use crate::states::StateAccess;
+pub use crate::states::{StateAccess, StateRef};
 pub use direction::Direction;
 pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_side, mirror_visual, step as step_direction};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};

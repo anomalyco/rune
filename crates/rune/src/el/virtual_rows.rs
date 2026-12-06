@@ -10,6 +10,8 @@ use crate::El;
 use crate::el::ElFlags;
 use crate::states::downcast;
 
+mod erased;
+
 impl El {
     /// Window keyed rows of a growth stack inside a vertical scroll viewport.
     /// Unvisited rows use an estimated height; measurement preserves the visible anchor.
@@ -100,16 +102,13 @@ impl El {
     /// though rows build later during layout or a scroll-only remount.
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtual_rows<S: 'static>(
-        mut self,
+        self,
         count: usize,
         estimated_row_height: f32,
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        let cold = self.cold_mut();
-        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
-        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
-        self.virtualize(estimated_row_height)
+        self.set_virtual_rows(RowSource::new(count, key, build), estimated_row_height)
     }
 
     /// Horizontal counterpart to [`El::virtual_rows`]: windows `count` items along the X axis
@@ -140,22 +139,13 @@ impl El {
     /// ```
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtual_cols<S: 'static>(
-        mut self,
+        self,
         count: usize,
         estimated_col_width: f32,
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        if matches!(
-            self.style.flex_direction(),
-            taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
-        ) {
-            self.style.set_flex_direction(taffy::style::FlexDirection::Row);
-        }
-        let cold = self.cold_mut();
-        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Horizontal);
-        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
-        self.virtualize(estimated_col_width)
+        self.set_virtual_cols(RowSource::new(count, key, build), estimated_col_width)
     }
 
     /// Virtualized 2D wrapped grid of `count` tiles inside a vertical [`scroll`](El::scroll) or
@@ -187,20 +177,13 @@ impl El {
     /// ```
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtual_grid<S: 'static>(
-        mut self,
+        self,
         count: usize,
         cell_size: (f32, f32),
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        let cell_w = if cell_size.0.is_finite() { cell_size.0.max(1.0) } else { 1.0 };
-        let cell_h = if cell_size.1.is_finite() { cell_size.1.max(1.0) } else { 1.0 };
-        let prev_cols = self.cold.virtual_grid.and_then(|g| g.cols);
-        let cold = self.cold_mut();
-        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
-        cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w, cols: prev_cols });
-        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
-        self.virtualize(cell_h)
+        self.set_virtual_grid(RowSource::new(count, key, build), cell_size)
     }
 
     /// Locks an [`El::virtual_grid`] container to a fixed column count (`cols.max(1)`) instead
@@ -477,11 +460,15 @@ impl RowHeights {
     pub(crate) fn new<S: 'static, H: Into<Option<f32>>>(
         f: impl Fn(&S, usize) -> H + 'static,
     ) -> Self {
+        Self::from_raw(Rc::new(move |s, i| f(state::<S>(s), i).into()))
+    }
+
+    fn from_raw(func: Rc<RowHeightFn>) -> Self {
         let id = std::num::NonZeroU64::new(
             NEXT_ROW_HEIGHTS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )
         .expect("row heights id counter");
-        RowHeights { id, func: Rc::new(move |s, i| f(state::<S>(s), i).into()) }
+        RowHeights { id, func }
     }
 
     #[inline]
@@ -689,6 +676,14 @@ impl RowSource {
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
+        Self::from_parts(
+            count,
+            Box::new(key_fn(move |s, i| key(state::<S>(s), i))),
+            Box::new(move |s, i| build(state::<S>(s), i)),
+        )
+    }
+
+    fn from_parts(count: usize, key: Box<KeyFn>, build: Box<BuildFn>) -> Self {
         let id = std::num::NonZeroU64::new(
             NEXT_ROW_SOURCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )
@@ -696,8 +691,8 @@ impl RowSource {
         RowSource {
             id,
             count,
-            key: Box::new(key_fn(move |s, i| key(state::<S>(s), i))),
-            build: Box::new(move |s, i| build(state::<S>(s), i)),
+            key,
+            build,
             deps: crate::memo::deferred::Deferred::capture(),
             tracked: crate::tracked::is_recording(),
         }
@@ -769,3 +764,7 @@ mod overscan_tests;
 #[cfg(test)]
 #[path = "virtual_rows_reveal_tests.rs"]
 mod reveal_tests;
+
+#[cfg(test)]
+#[path = "erased_virtual_tests.rs"]
+mod erased_virtual_tests;
