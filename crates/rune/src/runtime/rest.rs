@@ -204,24 +204,25 @@ impl RuntimeCore {
     }
 
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): releases
-    /// stale text layouts (keeping the last commit and every layout still held by a live node),
-    /// unshown image atlas slots and trailing shelf rows, orphaned path IDs, cold memos, oversized
-    /// node/paint/motion/a11y scratch capacity (with 2x live headroom), dormant scene slots (when
-    /// no spring, exit, or travel is running), and companion thread-local caches not used by the
-    /// last commit. Skips rewind-tape compaction and `App::on_rest`, never disturbs active loops
-    /// or springs, and never marks the view dirty.
+    /// stale text layouts (keeping the last commit and every layout or elision still held by a
+    /// live node), unshown image atlas slots and empty pages (preserving `shown` slots, deferred
+    /// rects, live shelf row heights, and shared animated decoders), orphaned path IDs, oversized
+    /// node/commit/paint/motion/a11y scratch capacity (with 2x live headroom), and dormant scene
+    /// slots (when no spring, exit, or travel is running). Keeps in-grace cold memos and parked
+    /// virtual lists warm, skips companion thread-local rest hooks (which clear caches globally
+    /// across windows/overlays), rewind-tape compaction, and `App::on_rest`, never disturbs
+    /// active loops or springs, and never marks the view dirty.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self) {
-        // Release `spare_nodes` and cold memos before trimming text/images so stale `Rc<Layout>`
-        // and `Pixels` handles from prior commits drop their strong counts on this pass.
+        // Release `spare_nodes` before trimming text/images so stale `Rc<Layout>` references from
+        // prior commits drop their strong counts on this pass.
         self.prune_path_ids();
         self.tree.rest();
-        self.commit.rest();
+        self.commit.trim_unused();
         self.text.trim_unused();
-        self.images.rest();
+        self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
         self.shrink_frame_tables();
-        run_thread_rest_hooks();
     }
 
     /// Releases cached layouts, dormant scene slots, spare node/paint/memo capacity and companion

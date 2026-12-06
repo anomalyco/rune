@@ -7,7 +7,7 @@
 //! A window drawing continuously past [`SUSTAINED_TRIM_AFTER`] issues a periodic soft
 //! [`RestEffect::TrimUnused`] on active wakes: it releases unused runtime caches and oversized
 //! scratch buffers (`RuntimeCore::trim_unused`), drops unshown `El::cache` textures past a short
-//! frame grace, prunes emptied/shrunk GPU image atlas pages, and trims spare layer targets down to
+//! frame grace, prunes emptied GPU image atlas pages, and trims spare layer targets down to
 //! an 8 MiB warm pool so menus and hovers stay instant without hoarding 32 MiB forever.
 //!
 //! A window that has drawn nothing for [`REST_AFTER`] (or [`PRESSED_AFTER`] while the system says
@@ -59,12 +59,13 @@ pub(crate) enum RestEvent {
     Woke { now: Instant },
 }
 
-/// What a transition asks for (`Host::give_back` / `OverlayCore::give_back`).
+/// What a transition asks for (`Host::trim_unused` / `Host::give_back` and `OverlayCore::trim_unused` / `OverlayCore::give_back`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestEffect {
     /// Periodic soft trim during sustained active drawing (`RuntimeCore::trim_unused`,
     /// `Renderer::trim_unused` keeping an 8 MiB warm spare layer pool, and guarded heap trim);
-    /// skips rewind-tape compaction and `App::on_rest` so animations keep running smoothly.
+    /// preserves warm-switch caches, skips thread-local rest hooks, rewind-tape compaction, and
+    /// `App::on_rest` so animations keep running smoothly.
     TrimUnused,
     /// What the screen on show doesn't use (runtime caches, `App::on_rest`, and renderer pools).
     GiveBackUnused,

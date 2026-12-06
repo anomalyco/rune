@@ -463,6 +463,52 @@ impl ImageAtlas {
         }
         let keep = self.pages.iter().rposition(|page| page.live_slots > 0).map_or(0, |i| i + 1);
         self.pages.truncate(keep);
+        self.shrink_sparse_tables();
+        #[cfg(test)]
+        self.slots.check_live_slots(&self.pages);
+    }
+
+    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): evicts
+    /// unshown slots, empties pages left with zero live slots and no deferred rects, forgets
+    /// orphaned animation starts without calling `StreamMotion::trim` on decoders another window's
+    /// atlas may share, and shrinks sparse table capacities.
+    ///
+    /// Unlike [`Self::rest`], keeps currently `shown` slots intact (even if a transient `Pixels`
+    /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
+    /// `deferred_this_frame` rects, and skips `shrink_to_fit_rows` so live GPU textures are not
+    /// dropped and re-uploaded mid-animation.
+    pub fn trim_unused(&mut self) {
+        let Self { pages, slots, .. } = self;
+        slots.retain(pages, |_, s, pages| {
+            let keep = s.shown || s.touched;
+            if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
+            keep
+        });
+        if !self.starts.is_empty() {
+            let starts = &self.starts;
+            let held: HashSet<u64> = self.slots.iter()
+                .map(|(&(id, _), _)| id)
+                .filter(|id| starts.contains_key(id))
+                .collect();
+            self.starts.retain(|id, _| held.contains(id));
+        }
+        let deferred = self.all_deferred_pages();
+        let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
+        for (i, page) in self.pages.iter_mut().enumerate() {
+            if page.live_slots == 0 && !held(i) {
+                page.empty();
+            }
+        }
+        let keep = self.pages.iter().enumerate()
+            .rposition(|(i, page)| page.live_slots > 0 || held(i))
+            .map_or(0, |i| i + 1);
+        self.pages.truncate(keep);
+        self.shrink_sparse_tables();
+        #[cfg(test)]
+        self.slots.check_live_slots(&self.pages);
+    }
+
+    fn shrink_sparse_tables(&mut self) {
         let pages_cap = (self.pages.len().saturating_mul(2)).max(4);
         if self.pages.capacity() > pages_cap {
             self.pages.shrink_to(pages_cap);
@@ -472,14 +518,26 @@ impl ImageAtlas {
         if self.starts.capacity() > starts_cap {
             self.starts.shrink_to(starts_cap);
         }
-        if self.deferred_prev_frame.capacity() > 32 {
-            self.deferred_prev_frame.shrink_to(32);
+        let prev_cap = (self.deferred_prev_frame.len().saturating_mul(2)).max(32);
+        if self.deferred_prev_frame.capacity() > prev_cap {
+            self.deferred_prev_frame.shrink_to(prev_cap);
         }
-        if self.deferred_this_frame.capacity() > 32 {
-            self.deferred_this_frame.shrink_to(32);
+        let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
+        if self.deferred_this_frame.capacity() > this_cap {
+            self.deferred_this_frame.shrink_to(this_cap);
         }
-        #[cfg(test)]
-        self.slots.check_live_slots(&self.pages);
+    }
+
+    /// Per page, whether either deferred-free list still references a rect on it.
+    fn all_deferred_pages(&self) -> Vec<bool> {
+        if self.deferred_this_frame.is_empty() && self.deferred_prev_frame.is_empty() {
+            return Vec::new();
+        }
+        let mut deferred = vec![false; self.pages.len()];
+        for &(p, ..) in self.deferred_this_frame.iter().chain(&self.deferred_prev_frame) {
+            if let Some(d) = deferred.get_mut(p) { *d = true; }
+        }
+        deferred
     }
 
     /// Forgets the animation start (trimming its stream) of every image left without a slot.

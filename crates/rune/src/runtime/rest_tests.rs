@@ -509,6 +509,7 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
 
     let pinned = Pixels::new();
     pinned.set(32, 32, [20, 220, 80, 255].repeat(32 * 32));
+    let pinned_check = pinned.clone();
     let stale: Vec<Pixels> = (0..12)
         .map(|i| {
             let p = Pixels::new();
@@ -516,6 +517,7 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
             p
         })
         .collect();
+    let stale_check = stale[0].clone();
 
     let mut rt = Runtime::new(
         SpinState { large: true, pinned, stale },
@@ -538,15 +540,23 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     assert!(rt.core().tree.nodes.len() < 16, "exits finished before active trim");
     assert!(rt.core().text.cached_layout_count() >= 400, "stale layouts stayed cached while continuously drawing");
     let commits_before = rt.stats.commits;
+    let page0_height = rt.core().images.pages[0].height;
+    let memo_before = rt.core().commit.memo_len();
+    assert!(memo_before >= 400, "cold memos stay warm within COLD_GRACE_COMMITS before trim");
+    rt.core_mut().images.clear_page_uploads(0);
 
     rt.core_mut().trim_unused();
 
     assert!(!rt.core().commit.dirty, "trim_unused must not mark the view dirty");
     assert_eq!(rt.stats.commits, commits_before, "trim_unused must not trigger a commit");
+    assert_eq!(rt.core().commit.memo_len(), memo_before, "trim_unused preserves in-grace cold memos");
     assert!(rt.core().text.cached_layout_count() <= 4, "stale text layouts dropped: {}", rt.core().text.cached_layout_count());
     assert!(rt.core().tree.path_ids.len() < 32, "exited paths pruned: {}", rt.core().tree.path_ids.len());
     assert_eq!(rt.core().images.pages.len(), 1, "only pinned image's page stays live");
-    assert_eq!(rt.core().images.pages[0].height, 128, "shelf page 0 shrinks to minimum rows");
+    assert_eq!(rt.core().images.pages[0].height, page0_height, "active trim skips shrink_to_fit_rows");
+    assert!(rt.core().images.has_slot(&pinned_check, 0), "shown image slot stays pinned");
+    assert!(!rt.core().images.has_slot(&stale_check, 0), "unshown image slots evicted");
+    assert_eq!(rt.core().images.pages[0].dirty, None, "active trim triggers no full re-upload");
     assert_eq!(rt.core().images.cpu_bytes(), 0, "Backing::Gpu retains zero CPU page bytes");
 
     // Continuous 120 Hz loop animation continues smoothly with no rebuild or stall.

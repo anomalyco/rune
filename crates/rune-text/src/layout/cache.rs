@@ -288,7 +288,7 @@ impl TextSystem {
             let g = self.generation.wrapping_sub(1);
             self.layouts.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
             self.paragraphs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
-            self.elisions.retain(|_, e| e.used == g);
+            self.elisions.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value.layout) > 1));
             self.runs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
         }
         fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {

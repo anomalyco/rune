@@ -184,7 +184,9 @@ impl Retire<Weak<Gpu>> {
     /// the same non-blocking poll guard as visible idle rest and keeps the warm 8 MiB spare layer
     /// pool and recently-closed `El::cache` targets resident without blocking the UI thread.
     pub(crate) fn trim_unused(&mut self, gpu: &Arc<Gpu>, renderer: &mut Renderer, rt: &mut RuntimeCore) {
-        if crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight()) {
+        if !gpu.is_lost()
+            && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight())
+        {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);

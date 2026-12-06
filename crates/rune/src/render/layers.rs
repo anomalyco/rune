@@ -95,11 +95,15 @@ impl Layers {
     }
 
     /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
-    /// `El::cache` targets in `retained` still age out during sustained animation.
+    /// `El::cache` targets in `retained` still age out during sustained animation while live
+    /// targets keep a fresh stamp and receive their full grace if hidden later.
     #[inline]
     pub(super) fn tick_retained_age(&mut self) {
         if !self.retained.is_empty() {
             self.frame_stamp += 1;
+            for t in self.targets.iter_mut().flatten() {
+                t.last_used = self.frame_stamp;
+            }
         }
     }
 
@@ -417,7 +421,7 @@ impl Renderer {
     /// unshown `El::cache` textures untouched for at least [`RETAINED_TRIM_GRACE_FRAMES`] frames
     /// (removing evicted nodes from `resident`), trims spare layer targets down to
     /// [`WARM_SPARE_BYTES`] (8 MiB instead of draining to 0 mid-animation), prunes GPU textures
-    /// for image atlas pages emptied or shrunk by `ImageAtlas::rest`, clears backdrop copies and
+    /// for image atlas pages emptied by `ImageAtlas::trim_unused`, clears backdrop copies and
     /// the blur pyramid when the last frame read none, and trims oversized staging chunks.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {

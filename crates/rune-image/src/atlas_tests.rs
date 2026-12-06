@@ -666,3 +666,51 @@ fn rest_evicts_unshown_live_slots_shrinks_shelf_and_reclaims_sparse_table_capaci
     assert_eq!(atlas.cpu_bytes(), 0);
     drop(unshown);
 }
+
+#[test]
+fn trim_unused_evicts_unshown_keeps_dropped_shown_deferred_and_row_height() {
+    let make = |rgba: [u8; 4]| {
+        let p = Pixels::new();
+        p.set(32, 32, rgba.repeat(32 * 32));
+        p
+    };
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let transient_shown = make([10, 200, 30, 255]);
+    let mut unshown = Vec::new();
+    for i in 0..300u32 {
+        unshown.push(make([(i & 0xff) as u8, 80, 140, 255]));
+    }
+    atlas.place(&transient_shown, [32.0; 2]).unwrap();
+    for px in &unshown {
+        atlas.place(px, [32.0; 2]).unwrap();
+    }
+    atlas.end_frame();
+    let peak_cap = atlas.slots.capacity();
+    let height_before = atlas.pages[0].height;
+    assert!(height_before > IMAGE_PAGE_START_ROWS);
+
+    // Next frame shows only `transient_shown` (plus a mid-frame resized image to populate deferred_prev_frame).
+    let resizer = make([5, 5, 5, 255]);
+    atlas.place(&transient_shown, [32.0; 2]).unwrap();
+    atlas.place(&resizer, [32.0; 2]).unwrap();
+    resizer.set(64, 64, [6, 6, 6, 255].repeat(64 * 64));
+    atlas.place(&resizer, [64.0; 2]).unwrap();
+    atlas.end_frame();
+    assert!(!atlas.deferred_prev_frame.is_empty());
+
+    // Drop transient owner before trim_unused: shown slot must stay intact until next ordinary paint.
+    let transient_id = transient_shown.id;
+    drop(transient_shown);
+    atlas.pages[0].dirty = None;
+    atlas.trim_unused();
+
+    assert!(atlas.slots.contains_key(&(transient_id, 0)), "shown slot stays intact even after transient Pixels drop");
+    assert!(atlas.has_slot(&resizer, 0));
+    assert_eq!(atlas.slots.len(), 2, "unshown live slots evicted");
+    assert!(!atlas.deferred_prev_frame.is_empty(), "deferred_prev_frame preserved across active trim");
+    assert_eq!(atlas.pages[0].height, height_before, "active trim skips shrink_to_fit_rows");
+    assert_eq!(atlas.pages[0].dirty, None, "active trim triggers no full re-upload");
+    assert!(atlas.slots.capacity() < peak_cap, "sparse slot table shrinks");
+    drop(unshown);
+}
