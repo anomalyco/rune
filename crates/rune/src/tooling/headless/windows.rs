@@ -17,6 +17,9 @@ use crate::{WindowHandle, WindowSpec};
 #[path = "windows/target.rs"]
 mod target;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "windows/focus_tests.rs"]
+mod focus_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "windows/target_tests.rs"]
 mod target_tests;
 
@@ -534,6 +537,9 @@ impl WindowPool {
             }
             pool.active = Some(cap);
         }
+        if !args.list_windows && let Some(initial) = pool.active.take() {
+            pool.focus(Some(initial));
+        }
         Ok(pool)
     }
 
@@ -555,14 +561,11 @@ impl WindowPool {
 
     pub(super) fn focus(&mut self, next: Option<usize>) {
         if self.active == next { return; }
-        let had_multiple = self.windows.len() > 1 || self.active.is_some();
         if let Some(old) = self.active {
             if self.pointer_captured == Some(old) { self.pointer_captured = None; }
-            if had_multiple {
-                self.windows[old].app.window_focus(false);
-            }
+            self.windows[old].app.window_focus(false);
         }
-        if let Some(new) = next && had_multiple {
+        if let Some(new) = next {
             self.windows[new].app.window_focus(true);
         }
         self.active = next;
