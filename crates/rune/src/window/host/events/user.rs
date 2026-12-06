@@ -109,9 +109,21 @@ impl Host {
             WakeEvent::FrameSlot(_) => {
                 // The frame that waited for room in the swap chain draws when signalled, or
                 // re-checks swap-chain and GPU liveness after a timeout (keeping backpressure
-                // while still full).
-                if let Some(w) = &mut self.win
-                    && w.native.slot.came_back() != crate::window::win32::slot::CameBack::Stale
+                // while still full). When a wait times out while user input is still queued (such
+                // as Escape closing a modal menu behind a slow WARP or saturated-GPU frame), drain
+                // the input with a zero-draw step so app state, focus, and UI Automation update in
+                // this turn without queueing extra GPU frames.
+                let Some(outcome) = self.win.as_mut().map(|w| w.native.slot.came_back()) else {
+                    return;
+                };
+                if outcome.should_drain_input() && self.run_immediate_dispatch(event_loop) {
+                    // Never park a pending slot liveness re-check behind `Tx::hold_frame`.
+                    self.reset_frame_hold();
+                }
+                if outcome.should_redraw()
+                    && !self.life.finished()
+                    && !event_loop.exiting()
+                    && let Some(w) = &self.win
                 {
                     w.request_redraw();
                 }

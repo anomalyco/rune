@@ -330,6 +330,7 @@ impl Host {
                 #[cfg(target_os = "windows")]
                 crate::platform::win32::drop_paint(&w.window);
                 self.paint(event_loop);
+                self.a11y_turn();
             }
         }
         // Guard: never let the event loop rest with user input still queued for a drawable
