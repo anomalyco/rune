@@ -258,6 +258,19 @@ impl TextSystem {
     /// redraws the current screen stays cached.
     #[doc(hidden)]
     pub fn rest(&mut self) {
+        self.trim_caches(false);
+    }
+
+    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): drops
+    /// stale entries outside the last commit unless a mounted node still holds a strong `Rc`
+    /// reference to them, shrinks sparse cache tables and scratch buffers, resets peak Parley
+    /// layout scratch, drops orphaned glyph runs, and trims this thread's fallback measurer.
+    #[doc(hidden)]
+    pub fn trim_unused(&mut self) {
+        self.trim_caches(true);
+    }
+
+    fn trim_caches(&mut self, keep_held: bool) {
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
             let cap = (m.len().saturating_mul(2)).max(floor);
             if m.capacity() > cap {
@@ -273,10 +286,10 @@ impl TextSystem {
         if self.generation > 0 {
             // `end_commit` moved the generation on after the last commit.
             let g = self.generation.wrapping_sub(1);
-            self.layouts.retain(|_, e| e.used == g);
-            self.paragraphs.retain(|_, e| e.used == g);
-            self.elisions.retain(|_, e| e.used == g);
-            self.runs.retain(|_, e| e.used == g);
+            self.layouts.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
+            self.paragraphs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
+            self.elisions.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value.layout) > 1));
+            self.runs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
         }
         fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {
             let cap = (c.len().saturating_mul(2)).max(floor);

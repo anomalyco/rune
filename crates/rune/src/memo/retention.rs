@@ -116,8 +116,20 @@ impl MemoCache {
         }
     }
 
+    /// Shrinks table and scratch capacities to retained bounds while keeping in-grace cold memos
+    /// warm for fast tab switches during sustained continuous drawing (`RestEffect::TrimUnused`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trim_unused(&mut self) {
+        self.shrink_sparse();
+    }
+
     /// Flushes all cold (unmounted) entries and shrinks table/scratch capacities to live bounds.
     pub(crate) fn rest(&mut self) {
+        self.flush_cold();
+        self.shrink_sparse();
+    }
+
+    fn shrink_sparse(&mut self) {
         fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
             let cap = (v.len().saturating_mul(2)).max(floor);
             if v.capacity() > cap { v.shrink_to(cap); }
@@ -126,7 +138,6 @@ impl MemoCache {
             let cap = (m.len().saturating_mul(2)).max(floor);
             if m.capacity() > cap { m.shrink_to(cap); }
         }
-        self.flush_cold();
         shrink_map(&mut self.entries, 64);
         shrink_map(&mut self.flattened, 64);
         shrink_map(&mut self.flattened_lists, 32);

@@ -470,3 +470,96 @@ fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
         "dead overlay paths must be pruned from unresolved_anchor_warnings on rest"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops() {
+    use crate::pixels::{Backing, Pixels};
+
+    struct SpinState {
+        large: bool,
+        pinned: Pixels,
+        stale: Vec<Pixels>,
+    }
+
+    fn spin_view(s: &SpinState, _: &mut Cx<SpinState>) -> El {
+        if s.large {
+            col().key("big").size(800.0, 600.0)
+                .child(el().key("pin").size(32.0, 32.0).pixels(&s.pinned))
+                .children(s.stale.iter().enumerate().map(|(i, px)| {
+                    el().key(format!("img-{i}")).size(256.0, 256.0).pixels(px)
+                }))
+                .children((0..400).map(|i| {
+                    memo(format!("m-{i}"), i, move || {
+                        el().h(18.0).child(text(format!("Transient stream line {i}")))
+                    })
+                }))
+        } else {
+            col().key("small").size(800.0, 600.0)
+                .child(el().key("pin").size(32.0, 32.0).pixels(&s.pinned))
+                .child(text("Thinking...").key("status"))
+                .child(
+                    el().key("spinner")
+                        .size(16.0, 16.0)
+                        .fill(crate::Color::WHITE)
+                        .looping(crate::LoopSpec::rotation(1.0)),
+                )
+        }
+    }
+
+    let pinned = Pixels::new();
+    pinned.set(32, 32, [20, 220, 80, 255].repeat(32 * 32));
+    let pinned_check = pinned.clone();
+    let stale: Vec<Pixels> = (0..12)
+        .map(|i| {
+            let p = Pixels::new();
+            p.set(256, 256, [i as u8 * 15, 60, 180, 255].repeat(256 * 256));
+            p
+        })
+        .collect();
+    let stale_check = stale[0].clone();
+
+    let mut rt = Runtime::new(
+        SpinState { large: true, pinned, stale },
+        spin_view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().images.set_backing(Backing::Gpu);
+    #[cfg(debug_assertions)]
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    assert!(rt.core().text.cached_layout_count() >= 400);
+    assert!(rt.core().tree.path_ids.len() >= 400);
+
+    // Switch to the compact view and let default exits finish while the spinner loop keeps running.
+    rt.update(|s, _| s.large = false);
+    for _ in 0..120 {
+        assert!(rt.frame(1.0 / 60.0), "spinner loop keeps window animating");
+    }
+    assert!(rt.core().tree.nodes.len() < 16, "exits finished before active trim");
+    assert!(rt.core().text.cached_layout_count() >= 400, "stale layouts stayed cached while continuously drawing");
+    let commits_before = rt.stats.commits;
+    let page0_height = rt.core().images.pages[0].height;
+    let memo_before = rt.core().commit.memo_len();
+    assert!(memo_before >= 400, "cold memos stay warm within COLD_GRACE_COMMITS before trim");
+    rt.core_mut().images.clear_page_uploads(0);
+
+    rt.core_mut().trim_unused();
+
+    assert!(!rt.core().commit.dirty, "trim_unused must not mark the view dirty");
+    assert_eq!(rt.stats.commits, commits_before, "trim_unused must not trigger a commit");
+    assert_eq!(rt.core().commit.memo_len(), memo_before, "trim_unused preserves in-grace cold memos");
+    assert!(rt.core().text.cached_layout_count() <= 4, "stale text layouts dropped: {}", rt.core().text.cached_layout_count());
+    assert!(rt.core().tree.path_ids.len() < 32, "exited paths pruned: {}", rt.core().tree.path_ids.len());
+    assert_eq!(rt.core().images.pages.len(), 1, "only pinned image's page stays live");
+    assert_eq!(rt.core().images.pages[0].height, page0_height, "active trim skips shrink_to_fit_rows");
+    assert!(rt.core().images.has_slot(&pinned_check, 0), "shown image slot stays pinned");
+    assert!(!rt.core().images.has_slot(&stale_check, 0), "unshown image slots evicted");
+    assert_eq!(rt.core().images.pages[0].dirty, None, "active trim triggers no full re-upload");
+    assert_eq!(rt.core().images.cpu_bytes(), 0, "Backing::Gpu retains zero CPU page bytes");
+
+    // Continuous 120 Hz loop animation continues smoothly with no rebuild or stall.
+    assert!(rt.frame(1.0 / 120.0), "spinner loop still animating after trim_unused");
+    assert_eq!(rt.stats.commits, commits_before, "next animated frame needs no rebuild");
+}

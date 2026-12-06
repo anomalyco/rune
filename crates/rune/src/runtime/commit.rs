@@ -337,9 +337,20 @@ impl CommitState {
         self.apply_scratch.has_revealed = true;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) fn trim_unused(&mut self) {
+        self.memo.trim_unused();
+        self.shrink_tables();
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
-        use crate::runtime::rest::{shrink_map, shrink_set};
         self.memo.rest();
+        self.recent_virtuals.clear();
+        self.shrink_tables();
+    }
+
+    fn shrink_tables(&mut self) {
+        use crate::runtime::rest::{shrink_map, shrink_set};
         self.apply_scratch.rest();
         // Asked through `Deref` first: rects shared with the last view's memo are copied only to
         // shrink them, never to find out whether they need it.
@@ -353,7 +364,7 @@ impl CommitState {
         *self.ring_owners.get_mut() = RingOwners::default();
         shrink_set(&mut self.mounted_seen, 64);
         shrink_set(&mut self.mounted_seen_spare, 64);
-        shrink_map(&mut self.virtuals, 16); self.recent_virtuals.clear();
+        shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
         shrink_set(&mut self.virtual_culled, 16);
         shrink_map(&mut self.virtual_inputs, 16);
