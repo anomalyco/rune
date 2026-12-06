@@ -41,6 +41,20 @@ pub(crate) const fn default_wgpu_backends_for(windows: bool) -> wgpu::Backends {
     if windows { wgpu::Backends::DX12 } else { wgpu::Backends::all() }
 }
 
+/// Ordered single-backend wgpu masks probed sequentially for Android `ANativeWindow` surfaces:
+/// Vulkan first, then GLES. Using a separate cached `wgpu::Instance` per backend ensures Vulkan
+/// and EGL never attach HAL surfaces to the same `ANativeWindow` concurrently (`EGL_BAD_ALLOC`).
+pub const ANDROID_SURFACE_BACKENDS: [wgpu::Backends; 2] = [
+    wgpu::Backends::VULKAN,
+    wgpu::Backends::GL,
+];
+
+/// Returns `true` when `expected` selects exactly one wgpu backend bit and `adapter_backend`
+/// matches it, rejecting both cross-backend pairings and combined backend masks.
+pub fn single_backend_matches(adapter_backend: wgpu::Backend, expected: wgpu::Backends) -> bool {
+    expected.bits().count_ones() == 1 && expected.contains(wgpu::Backends::from(adapter_backend))
+}
+
 /// Makes GPUs from now on with `backend`, process-wide. Returns `true` when the active backend
 /// changed, so a caller with a prewarm running on the old backend can start it over.
 #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
@@ -302,7 +316,10 @@ fn defaulted(env: Option<&str>, chosen: Option<GpuBackend>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT, GpuBackend, default_wgpu_backends, default_wgpu_backends_for, defaulted, gate, reason_for, resolve};
+    use super::{
+        ANDROID_SURFACE_BACKENDS, DEFAULT, GpuBackend, default_wgpu_backends,
+        default_wgpu_backends_for, defaulted, gate, reason_for, resolve, single_backend_matches,
+    };
 
     #[test]
     fn default_wgpu_backends_restricts_windows_to_dx12() {
@@ -314,6 +331,25 @@ mod tests {
         assert_eq!(default_wgpu_backends(), wgpu::Backends::DX12);
         #[cfg(not(target_os = "windows"))]
         assert_eq!(default_wgpu_backends(), wgpu::Backends::all());
+    }
+
+    #[test]
+    fn android_surface_backends_orders_vulkan_before_gl_as_single_backends() {
+        assert_eq!(ANDROID_SURFACE_BACKENDS, [wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+        for backend in ANDROID_SURFACE_BACKENDS {
+            assert_eq!(backend.bits().count_ones(), 1, "each Android surface probe must enable one backend: {backend:?}");
+        }
+    }
+
+    #[test]
+    fn single_backend_matches_accepts_exact_and_rejects_mismatched_or_mixed() {
+        assert!(single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::VULKAN));
+        assert!(single_backend_matches(wgpu::Backend::Gl, wgpu::Backends::GL));
+        assert!(!single_backend_matches(wgpu::Backend::Gl, wgpu::Backends::VULKAN));
+        assert!(!single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::GL));
+        assert!(!single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::VULKAN | wgpu::Backends::GL));
+        assert!(!single_backend_matches(wgpu::Backend::Gl, wgpu::Backends::all()));
+        assert!(!single_backend_matches(wgpu::Backend::Vulkan, wgpu::Backends::empty()));
     }
 
     #[test]

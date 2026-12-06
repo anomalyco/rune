@@ -69,23 +69,43 @@ pub(crate) unsafe fn android_gpu_and_surface(
     native_window: *mut c_void,
     transparent: bool,
 ) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
+    if native_window.is_null() {
+        return Err("null ANativeWindow pointer".to_owned());
+    }
     let mut slot = ANDROID_SHARED_GPU
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(gpu) = slot.as_ref() {
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
         let surface = unsafe { create_android_surface(&gpu.instance, native_window) }?;
+        if !gpu.adapter.is_surface_supported(&surface) {
+            let backend = gpu.adapter.get_info().backend;
+            drop(surface);
+            return Err(format!(
+                "cached Android GPU adapter ({backend:?}) does not support ANativeWindow surface"
+            ));
+        }
         return Ok((Arc::clone(gpu), surface));
     }
-    let instance = Gpu::instance();
-    // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
-    let surface = unsafe { create_android_surface(&instance, native_window) }?;
-    let gpu = Arc::new(Gpu::try_with_surface(
-        instance,
-        &surface,
-        wgpu::Features::empty(),
-        transparent,
-    )?);
+    let (gpu, surface) = crate::platform::android::surface::select_android_gpu_and_surface(
+        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
+        Gpu::wgpu_instance_for,
+        |instance, _| {
+            // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
+            unsafe { create_android_surface(instance, native_window) }
+        },
+        |instance, surface, _| {
+            let gpu = Gpu::try_with_surface(
+                instance.clone(),
+                surface,
+                wgpu::Features::empty(),
+                transparent,
+            )?;
+            let actual_backend = gpu.adapter.get_info().backend;
+            let supported = gpu.adapter.is_surface_supported(surface);
+            Ok((Arc::new(gpu), actual_backend, supported))
+        },
+    )?;
     *slot = Some(Arc::clone(&gpu));
     Ok((gpu, surface))
 }
