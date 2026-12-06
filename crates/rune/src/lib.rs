@@ -268,9 +268,7 @@ pub use file_dialog::ScriptedFileDialog;
 pub use frame::capture::CaptureError;
 pub use frame::capture::FramePixels;
 pub use frame::capture::LinearFramePixels;
-pub use frame::encoded::FrameCacheCounts;
-pub use frame::encoded::FrameEncoded;
-pub use frame::encoded::FrameOutcome;
+pub use frame::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip};
 pub use frame::after_presented::PresentedOutcome;
 pub use frame::presented::FramePresented;
 #[cfg(feature = "frame-profile")]

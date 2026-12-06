@@ -218,7 +218,7 @@ fn stage_seq_correlates_with_frame_encoded_and_closes_before_encoded_fires() {
         let _scope = obs.scope_stages(seq);
         let mut redraw = StageGuard::enter(FrameStage::Redraw);
         redraw.end();
-        reports.skipped();
+        reports.skipped(crate::FrameSkip::Covered);
     }
     assert_eq!(
         *timeline.borrow(),
@@ -246,7 +246,7 @@ fn stage_seq_correlates_with_frame_encoded_and_closes_before_encoded_fires() {
     assert_eq!(stage_only_reports.next_seq(), Some(1));
     stage_only_reports.unchanged(None);
     assert_eq!(stage_only_reports.next_seq(), Some(2));
-    stage_only_reports.skipped();
+    stage_only_reports.skipped(crate::FrameSkip::Covered);
     assert_eq!(stage_only_reports.next_seq(), Some(3));
 }
 

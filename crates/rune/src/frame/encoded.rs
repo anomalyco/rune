@@ -37,6 +37,7 @@ pub struct FrameEncoded {
     at: Instant,
     present_returned: Option<Instant>,
     outcome: FrameOutcome,
+    skipped: Option<FrameSkip>,
     window: Option<Rc<str>>,
     seq: u64,
     presents_at: Option<Instant>,
@@ -60,8 +61,48 @@ pub enum FrameOutcome {
     /// no drawable and encoded nothing.
     Unchanged,
     /// Due but not drawn: the window is covered, minimised or occluded, or no drawable came in
-    /// time. The runtime may still have stepped.
+    /// time. The runtime may still have stepped. Call [`FrameEncoded::skipped`] for the
+    /// per-attempt [`FrameSkip`] reason.
     Skipped,
+}
+
+/// Why a [`FrameOutcome::Skipped`] frame attempt did not draw.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrameSkip {
+    /// No drawable was acquired in time, acquisition hit a transient validation failure, or a
+    /// `frame-profile` simulated loop miss fired (`RUNE_MISS_LOOP_FRAMES`). The caller may
+    /// retry on the next tick without treating the frame as withdrawn.
+    Timeout,
+    /// The window was covered, minimised, occluded, or zero-sized, including covered-frame
+    /// wakes on GPU/CPU paths and the Unix URL-callback backoff wake.
+    Covered,
+    /// The surface was outdated (including when a final reconfigure succeeded at the end of
+    /// the attempt) or unconfigured, or the GPU device was lost during submission or present.
+    Surface,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FrameSkip {
+    /// Maps an internal surface-acquisition miss to the public per-attempt skip reason.
+    #[inline]
+    pub(crate) const fn from_missed(missed: crate::window::Missed) -> Self {
+        match missed {
+            crate::window::Missed::Occluded => Self::Covered,
+            crate::window::Missed::Timeout => Self::Timeout,
+            crate::window::Missed::Outdated | crate::window::Missed::Unconfigured => Self::Surface,
+        }
+    }
+}
+
+/// Internal outcome payload guaranteeing `outcome == Skipped` iff `skipped.is_some()`.
+#[derive(Clone, Copy)]
+enum ReportOutcome {
+    Drawn,
+    #[cfg(not(target_arch = "wasm32"))]
+    Unchanged,
+    #[cfg(not(target_arch = "wasm32"))]
+    Skipped(FrameSkip),
 }
 
 impl FrameEncoded {
@@ -70,6 +111,11 @@ impl FrameEncoded {
     pub fn at(&self) -> Instant { self.at }
 
     pub fn outcome(&self) -> FrameOutcome { self.outcome }
+
+    /// Per-attempt reason this frame was skipped: `Some(reason)` whenever
+    /// [`outcome`](Self::outcome) is [`FrameOutcome::Skipped`], and `None` for
+    /// [`FrameOutcome::Drawn`] and [`FrameOutcome::Unchanged`].
+    pub fn skipped(&self) -> Option<FrameSkip> { self.skipped }
 
     /// The window's key (`WindowSpec::new`; `"main"` for `App::run`).
     pub fn window(&self) -> Option<&str> { self.window.as_deref() }
@@ -425,7 +471,7 @@ impl FrameReports {
             self.report(
                 deliver_legacy,
                 deliver_obs,
-                FrameOutcome::Drawn,
+                ReportOutcome::Drawn,
                 at,
                 present_returned,
                 presents_at,
@@ -453,7 +499,7 @@ impl FrameReports {
             self.report(
                 deliver_legacy,
                 deliver_obs,
-                FrameOutcome::Unchanged,
+                ReportOutcome::Unchanged,
                 crate::time::now(),
                 None,
                 presents_at,
@@ -468,7 +514,7 @@ impl FrameReports {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn skipped(&mut self) {
+    pub(crate) fn skipped(&mut self, reason: FrameSkip) {
         let Some(r) = self.0.as_mut() else { return };
         let deliver_legacy = r.hook.is_some();
         let deliver_obs = r.obs_wanted();
@@ -479,7 +525,7 @@ impl FrameReports {
             self.report(
                 deliver_legacy,
                 deliver_obs,
-                FrameOutcome::Skipped,
+                ReportOutcome::Skipped(reason),
                 crate::time::now(),
                 None,
                 None,
@@ -498,7 +544,7 @@ impl FrameReports {
         &mut self,
         deliver_legacy: bool,
         deliver_obs: bool,
-        outcome: FrameOutcome,
+        outcome: ReportOutcome,
         at: Instant,
         present_returned: Option<Instant>,
         presents_at: Option<Instant>,
@@ -508,11 +554,19 @@ impl FrameReports {
         urgent_admitted: bool,
     ) {
         let Some(r) = &mut self.0 else { return };
+        let (outcome, skipped) = match outcome {
+            ReportOutcome::Drawn => (FrameOutcome::Drawn, None),
+            #[cfg(not(target_arch = "wasm32"))]
+            ReportOutcome::Unchanged => (FrameOutcome::Unchanged, None),
+            #[cfg(not(target_arch = "wasm32"))]
+            ReportOutcome::Skipped(reason) => (FrameOutcome::Skipped, Some(reason)),
+        };
         let (started, update_ms, encode_ms) = (work.map(|w| w.0), work.map(|w| w.1), work.map(|w| w.2));
         let frame = FrameEncoded {
             at,
             present_returned,
             outcome,
+            skipped,
             window: r.window.clone(),
             seq: r.seq,
             presents_at,
