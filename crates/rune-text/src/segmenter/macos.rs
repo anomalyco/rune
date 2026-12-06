@@ -1,0 +1,300 @@
+//! Word and line-break boundaries in Thai, Lao, Khmer, Burmese, Chinese and Japanese from macOS's
+//! system ICU (`/usr/lib/libicucore.A.dylib`, always present in the dyld shared cache), mirroring
+//! Windows' `icu.dll` backend (`segmenter/win32.rs`). The macOS build links none of ICU4X's
+//! complex-script dictionaries (about 3.8 MB: 2.0 MB CJK word data plus 1.8 MB
+//! Thai/Lao/Khmer/Burmese word and line data). Parley takes these boundaries for both word breaks
+//! inside those runs and line-break opportunities in Thai, Lao, Khmer and Burmese
+//! (`parley_engine::dictionary`), and selection / word motion take them from [`words`].
+//!
+//! Using `libicucore`'s `UBRK_WORD` directly (rather than `CFStringTokenizer`, whose Japanese
+//! tokenizer runs Apple's MeCab morpheme splitter and splits compounds such as `日本語` into
+//! `日本` + `語`) matches Chromium's, Safari `Intl.Segmenter`'s, Windows `icu.dll`'s and ICU4X's
+//! shared `cjdict` word boundaries.
+//!
+//! Unlike Windows (`win32.rs`, which defers loading `icu.dll` off the UI thread and keeps
+//! `parley_engine/line-dictionaries` baked), `libicucore.A.dylib` is already in the dyld shared
+//! cache at process start, so it loads synchronously via `dlopen(..., RTLD_LAZY | RTLD_LOCAL)`
+//! on first complex-script use with zero warmup thread and zero symbol pollution for apps that
+//! bundle their own ICU. ASCII and non-complex-script inputs stay on ICU4X's lightweight
+//! rule-based segmenter without touching `libicucore`. The `segmenter-dictionaries` feature links
+//! ICU4X's dictionaries instead.
+
+#![allow(unsafe_code)]
+
+use std::cell::RefCell;
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::OnceLock;
+
+/// Gives Parley macOS's system ICU word boundaries, once per process.
+pub(crate) fn install() {
+    parley_engine::dictionary::set_dictionary_segmenter(dictionary_words);
+}
+
+/// Appends the word boundaries strictly inside `text` (ascending UTF-8 byte offsets) for one
+/// dictionary language (`th`, `lo`, `km`, `my`, or `ja`).
+pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+    if text.is_empty() {
+        return;
+    }
+    let Some(bounds) = word_bounds(text, language) else {
+        return;
+    };
+    // ICU's word iterator can end a token where UAX #14 forbids a line break: after standalone
+    // marks with no base letter (U+0E31 U+0308; LineBreakTest 17.0.0, case 14571), and before a
+    // non-starter, combining mark or ZWJ (LB9, LB21: U+17D6 U+17D6; 16.0.0, cases 16121 and
+    // 16123).
+    out.extend(
+        bounds
+            .into_iter()
+            .filter(|&b| super::is_valid_dictionary_boundary(text, b)),
+    );
+}
+
+/// `text`'s word boundaries as strictly ascending UTF-8 byte offsets past `0`, ending with
+/// `text.len()` (empty for empty `text`). ASCII and non-complex scripts run on ICU4X's rule-based
+/// segmenter without touching `libicucore`; complex-script runs delegate their strictly interior
+/// boundaries to `ubrk_open(UBRK_WORD, ...)` with that script's dictionary locale.
+pub(crate) fn words(text: &str) -> Vec<usize> {
+    super::words_with_complex_segmenter(text, |run, language, out| {
+        let Some(bounds) = word_bounds(run, language) else {
+            return false;
+        };
+        out.extend(bounds);
+        true
+    })
+}
+
+/// Darwin `<dlfcn.h>` constants (resolved from `libSystem.B.dylib`, always linked on macOS).
+const RTLD_LAZY: c_int = 0x1;
+const RTLD_LOCAL: c_int = 0x4;
+
+unsafe extern "C" {
+    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+type UBreakIterator = c_void;
+type UbrkOpenFn = unsafe extern "C" fn(
+    kind: i32,
+    locale: *const c_char,
+    text: *const u16,
+    len: i32,
+    status: *mut i32,
+) -> *mut UBreakIterator;
+type UbrkSetTextFn = unsafe extern "C" fn(
+    bi: *mut UBreakIterator,
+    text: *const u16,
+    len: i32,
+    status: *mut i32,
+);
+type UbrkNextFn = unsafe extern "C" fn(bi: *mut UBreakIterator) -> i32;
+type UbrkCloseFn = unsafe extern "C" fn(bi: *mut UBreakIterator);
+
+struct Icu {
+    open: UbrkOpenFn,
+    set_text: UbrkSetTextFn,
+    next: UbrkNextFn,
+    close: UbrkCloseFn,
+}
+
+/// Resolves Apple's unversioned ICU break-iterator symbols once from the dyld shared cache.
+fn icu() -> Option<&'static Icu> {
+    static ICU: OnceLock<Option<Icu>> = OnceLock::new();
+    ICU.get_or_init(|| {
+        // SAFETY: NUL-terminated absolute path to Apple's system ICU in the dyld shared cache;
+        // `RTLD_LOCAL` avoids exposing symbols globally, and the handle is intentionally kept for
+        // the process lifetime so cached function pointers stay valid.
+        let handle = unsafe { dlopen(c"/usr/lib/libicucore.A.dylib".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` is non-null, each symbol name is NUL-terminated, and Apple compiles
+        // `libicucore` with `--disable-renaming` using the standard `unicode/ubrk.h` C ABI.
+        unsafe {
+            let load = |name: &CStr| -> Option<*mut c_void> {
+                let sym = dlsym(handle, name.as_ptr());
+                (!sym.is_null()).then_some(sym)
+            };
+            let open = load(c"ubrk_open")?;
+            let set_text = load(c"ubrk_setText")?;
+            let next = load(c"ubrk_next")?;
+            let close = load(c"ubrk_close")?;
+            Some(Icu {
+                open: std::mem::transmute::<*mut c_void, UbrkOpenFn>(open),
+                set_text: std::mem::transmute::<*mut c_void, UbrkSetTextFn>(set_text),
+                next: std::mem::transmute::<*mut c_void, UbrkNextFn>(next),
+                close: std::mem::transmute::<*mut c_void, UbrkCloseFn>(close),
+            })
+        }
+    })
+    .as_ref()
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum LangSlot {
+    Th = 0,
+    Lo = 1,
+    Km = 2,
+    My = 3,
+    Ja = 4,
+    Root = 5,
+}
+
+impl LangSlot {
+    const COUNT: usize = 6;
+
+    fn from_language(language: &str) -> Self {
+        match language {
+            "th" => Self::Th,
+            "lo" => Self::Lo,
+            "km" => Self::Km,
+            "my" => Self::My,
+            "ja" => Self::Ja,
+            _ => Self::Root,
+        }
+    }
+
+    fn locale(self) -> &'static CStr {
+        match self {
+            Self::Th => c"th",
+            Self::Lo => c"lo",
+            Self::Km => c"km",
+            Self::My => c"my",
+            Self::Ja => c"ja",
+            Self::Root => c"",
+        }
+    }
+}
+
+/// Owned ICU `UBreakIterator` closed automatically when the owning thread exits.
+struct OwnedBreakIterator {
+    raw: *mut UBreakIterator,
+    close: UbrkCloseFn,
+}
+
+impl Drop for OwnedBreakIterator {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was opened by `ubrk_open` and is closed exactly once on drop.
+        unsafe { (self.close)(self.raw) };
+    }
+}
+
+/// Thread-local reusable ICU break iterators (one per dictionary language).
+/// `UBreakIterator` is not thread-safe; keeping one cache per thread avoids both mutex contention
+/// and per-run iterator initialization while allocating nothing on ASCII-only threads.
+struct IteratorCache {
+    /// `None` = uninitialized; `Some(None)` = ICU failed to open the iterator for this locale.
+    slots: [Option<Option<OwnedBreakIterator>>; LangSlot::COUNT],
+    utf16: Vec<u16>,
+    units: Vec<usize>,
+}
+
+impl IteratorCache {
+    fn new() -> Self {
+        Self {
+            slots: [const { None }; LangSlot::COUNT],
+            utf16: Vec::new(),
+            units: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static CACHE: RefCell<Option<IteratorCache>> = const { RefCell::new(None) };
+}
+
+/// Static empty UTF-16 buffer used to detach cached `UBreakIterator`s after each call so no
+/// iterator ever retains a pointer into the reusable `utf16` scratch `Vec`.
+static EMPTY_U16: [u16; 1] = [0];
+
+/// System ICU (`UBRK_WORD`) word boundaries in `text` for `language`, as strictly ascending UTF-8
+/// byte offsets past `0`. Returns `None` if `libicucore` or the locale iterator is unavailable.
+fn word_bounds(text: &str, language: &str) -> Option<Vec<usize>> {
+    const UBRK_WORD: i32 = 1;
+    const UBRK_DONE: i32 = -1;
+
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let icu = icu()?;
+    let slot = LangSlot::from_language(language);
+
+    CACHE.with_borrow_mut(|cell| {
+        let cache = cell.get_or_insert_with(IteratorCache::new);
+        cache.utf16.clear();
+        cache.utf16.extend(text.encode_utf16());
+        let Ok(utf16_len) = i32::try_from(cache.utf16.len()) else {
+            return None;
+        };
+        let max_unit = cache.utf16.len();
+
+        let entry = &mut cache.slots[slot as usize];
+        let it = match entry {
+            Some(existing) => {
+                let it = existing.as_ref()?.raw;
+                let mut status = 0i32;
+                // SAFETY: `it` is a live `UBreakIterator` and `cache.utf16` stays pinned for the
+                // duration of iteration below until detached back to `EMPTY_U16`.
+                unsafe { (icu.set_text)(it, cache.utf16.as_ptr(), utf16_len, &mut status) };
+                if status > 0 {
+                    let mut detach = 0i32;
+                    // SAFETY: `EMPTY_U16` has `'static` lifetime; length `0` detaches `cache.utf16`.
+                    unsafe { (icu.set_text)(it, EMPTY_U16.as_ptr(), 0, &mut detach) };
+                    return None;
+                }
+                it
+            }
+            None => {
+                let mut status = 0i32;
+                // SAFETY: `slot.locale()` is a NUL-terminated `'static` C string and `cache.utf16`
+                // stays valid until detached back to `EMPTY_U16` below.
+                let raw = unsafe {
+                    (icu.open)(
+                        UBRK_WORD,
+                        slot.locale().as_ptr(),
+                        cache.utf16.as_ptr(),
+                        utf16_len,
+                        &mut status,
+                    )
+                };
+                // ICU's warnings are negative (e.g. locale fallback) and failures positive (`U_FAILURE`).
+                let created = if raw.is_null() || status > 0 {
+                    if !raw.is_null() {
+                        // SAFETY: an iterator ICU allocated despite failing is still ours to close.
+                        unsafe { (icu.close)(raw) };
+                    }
+                    None
+                } else {
+                    Some(OwnedBreakIterator { raw, close: icu.close })
+                };
+                entry.insert(created).as_ref()?.raw
+            }
+        };
+
+        cache.units.clear();
+        let mut last = 0usize;
+        loop {
+            // SAFETY: `it` is a live iterator currently bound to `cache.utf16`.
+            let at = unsafe { (icu.next)(it) };
+            if at == UBRK_DONE {
+                break;
+            }
+            if at > 0 {
+                let unit = (at as usize).min(max_unit);
+                if unit > last {
+                    cache.units.push(unit);
+                    last = unit;
+                }
+            }
+        }
+
+        // Detach `cache.utf16` immediately so no cached iterator can dangle across reallocations
+        // or thread exit.
+        let mut detach = 0i32;
+        // SAFETY: `EMPTY_U16` has `'static` lifetime; length `0` clears the pointer to `cache.utf16`.
+        unsafe { (icu.set_text)(it, EMPTY_U16.as_ptr(), 0, &mut detach) };
+
+        Some(super::utf16_to_utf8_offsets(text, &cache.units))
+    })
+}
