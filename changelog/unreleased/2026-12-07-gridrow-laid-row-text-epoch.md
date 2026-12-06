@@ -1,0 +1,1 @@
+- Fixed `GridRow` (`El::grid`) retaining stale `LaidRow` layouts (such as missing-glyph boxes) across `TextSystem::drop_shaped` / async font arrival by recording `TextSystem::text_epoch()` on `LaidRow`, dropping mismatched cached layouts before re-shaping, and skipping row cache writes if `text_epoch()` advances mid-row. Reported by @LevPin (#4099).

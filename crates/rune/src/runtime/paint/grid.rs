@@ -73,6 +73,9 @@ impl state::PaintState {
             let (start, glyphs) = (instances.len(), *glyph_count);
             let mut pages = Some(Vec::new());
             let laid = Self::laid_row(text, s, row, cols * cw, flow);
+            if !laid.cached {
+                pages = None;
+            }
 
             // Background and selection runs: a filled box each, under the text.
             for f in &row.fills {
@@ -135,16 +138,19 @@ impl state::PaintState {
         text.set_emit(crate::text::outline::Emit::Atlas);
     }
 
-    /// Row `row`'s shaped line and cells at this scale and width, shaped on its first paint.
+    /// Row `row`'s shaped line and cells at this scale, width, and text epoch, shaped on its first
+    /// paint or after [`TextSystem::text_epoch`] advances.
     fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f32, flow: crate::el::Flow) -> LaidRowRef {
-        let fits = |l: &LaidRow| l.scale == s.to_bits() && l.width == width_pt.to_bits();
+        let epoch = text.text_epoch();
+        let fits = |l: &LaidRow| l.scale == s.to_bits() && l.width == width_pt.to_bits() && l.epoch == epoch;
         if let Some(l) = row.laid.borrow().as_ref().filter(|l| fits(l)) {
-            return LaidRowRef { line: l.line.clone(), cells: l.cells.clone() };
+            return LaidRowRef { line: l.line.clone(), cells: l.cells.clone(), cached: true };
         }
+        *row.laid.borrow_mut() = None;
         // As commit lays a text node out: its direction from the element's flow, and its layout
         // at its box's width when it wraps. A row's texts start left to right, so most need no
         // copy; the layout's key is the one commit's shape key gives.
-        let mut shape = |spec: &crate::el::TextSpec, wrap: Option<f32>| {
+        let shape = |text: &mut TextSystem, spec: &crate::el::TextSpec, wrap: Option<f32>| {
             let dir = crate::el::step_text_dir(spec.dir, crate::el::TextDirEvent::Flatten(Some(flow)));
             if spec.dir == dir && spec.shape.is_none() {
                 return text.layout_for_spec(&spec.as_text_input(s, false), s, wrap, line_alignment(spec));
@@ -154,10 +160,20 @@ impl state::PaintState {
             spec.shape = None;
             text.layout_for_spec(&spec.as_text_input(s, false), s, wrap, line_alignment(&spec))
         };
-        let line = shape(&row.line, row.line.wrap.then_some(width_pt * s));
-        let cells: Vec<_> = row.cells.iter().map(|c| shape(&c.spec, None)).collect();
-        *row.laid.borrow_mut() = Some(LaidRow { scale: s.to_bits(), width: width_pt.to_bits(), line: line.clone(), cells: cells.clone() });
-        LaidRowRef { line, cells }
+        let line = shape(text, &row.line, row.line.wrap.then_some(width_pt * s));
+        let line_epoch = text.text_epoch();
+        let cells: Vec<_> = row.cells.iter().map(|c| shape(text, &c.spec, None)).collect();
+        let cached = text.text_epoch() == line_epoch;
+        if cached {
+            *row.laid.borrow_mut() = Some(LaidRow {
+                scale: s.to_bits(),
+                width: width_pt.to_bits(),
+                epoch: line_epoch,
+                line: line.clone(),
+                cells: cells.clone(),
+            });
+        }
+        LaidRowRef { line, cells, cached }
     }
 
     /// One text's decorations and glyphs from `origin`, as a still, unscaled text node paints
@@ -221,4 +237,5 @@ impl state::PaintState {
 struct LaidRowRef {
     line: Rc<parley::Layout<crate::text::Ink>>,
     cells: Vec<Rc<parley::Layout<crate::text::Ink>>>,
+    cached: bool,
 }
