@@ -6,7 +6,9 @@ use rune::{El, Shortcut, ShortcutError, Tx, col, row, text};
 use rune_headless::shortcut::{
     DEFAULT_PLACEHOLDER, DEFAULT_RECORDING_PLACEHOLDER, ShortcutAccess, ShortcutChange,
 };
-pub use rune_headless::{ShortcutRecorderState, shortcut_error_message};
+pub use rune_headless::{
+    ShortcutRecorderState, ShortcutRejection, shortcut_error_message, shortcut_rejection_message,
+};
 
 use crate::{Keybind, Kit, headless};
 
@@ -108,7 +110,7 @@ impl<S: 'static> ShortcutRecorder<S> {
 fn build_control_visual(k: &Kit, state: &ShortcutRecorderState, width: f32) -> El {
     let labels = state.keycaps();
     let placeholder = if state.is_recording() { DEFAULT_RECORDING_PLACEHOLDER } else { DEFAULT_PLACEHOLDER };
-    let border = if state.error().is_some() {
+    let border = if state.rejection().is_some() {
         k.c.danger.border
     } else if state.is_recording() {
         k.c.border_focus
@@ -144,8 +146,12 @@ fn wrap_field(
     control: El,
 ) -> El {
     let mut root = col().key(format!("{key}-field")).w(width).gap(4.0).child(control);
-    if let Some(error) = state.error() {
-        let err = text(message(error, state.refused()))
+    if let Some(rejection) = state.rejection() {
+        let copy = match rejection {
+            ShortcutRejection::Error(error) => message(error, state.refused()),
+            ShortcutRejection::Message(_) => shortcut_rejection_message(rejection, state.refused()),
+        };
+        let err = text(copy)
             .font(k.ty.small_medium)
             .color(k.c.danger.fg)
             .wrap()

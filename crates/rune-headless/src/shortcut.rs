@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use rune::{El, Mods, PhysicalInput, PhysicalInputHandler, PhysicalKeyCode, Shortcut, ShortcutError, Tx, TxHandler};
 
-use crate::{Lens, OptionalLens, ShortcutChangeHandler, pin_opt_lens};
+use crate::{Lens, OptionalLens, ShortcutChangeHandler, ShortcutValidateHandler, pin_opt_lens};
 
 /// Default accessible placeholder / value when idle with no shortcut recorded.
 pub const DEFAULT_PLACEHOLDER: &str = "Record shortcut";
@@ -67,10 +67,29 @@ impl Recording {
     }
 }
 
+/// Why a proposed shortcut change was rejected during capture.
+///
+/// Separates OS/key registration failures ([`ShortcutError`]) from application-specific policy
+/// refusal copy (such as reserved app shortcuts or custom modifier requirements) without altering
+/// [`rune::ShortcutError`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortcutRejection {
+    /// A registration or key-mapping error from [`rune::ShortcutError`].
+    Error(ShortcutError),
+    /// A human-facing policy refusal message supplied by the application.
+    Message(String),
+}
+
+impl From<ShortcutError> for ShortcutRejection {
+    fn from(error: ShortcutError) -> Self {
+        Self::Error(error)
+    }
+}
+
 /// Why a chord was refused, and the chord (`None` for a refused clear or a key that can't be one).
 #[derive(Clone, Debug)]
 struct Refusal {
-    error: ShortcutError,
+    rejection: ShortcutRejection,
     chord: Option<Shortcut>,
 }
 
@@ -83,7 +102,8 @@ pub enum ShortcutStep {
     /// unchanged chord, or local modifier refusal).
     Consumed,
     /// A new shortcut (`Some`) or clear (`None`) should be validated/registered by the caller,
-    /// who must pass the outcome back to [`ShortcutRecorderState::finish_change`].
+    /// who must pass the outcome back to [`ShortcutRecorderState::finish_change`] or
+    /// [`ShortcutRecorderState::finish_validation`].
     Propose(Option<Shortcut>),
 }
 
@@ -121,9 +141,21 @@ impl ShortcutRecorderState {
         }
     }
 
-    /// Returns the error from the most recently refused chord in the active capture.
+    /// Returns the [`ShortcutError`] from the most recently refused chord in the active capture.
+    ///
+    /// Returns `None` when no refusal is active or when the refusal was a custom
+    /// [`ShortcutRejection::Message`] (use [`Self::rejection`] to observe both variants).
     pub fn error(&self) -> Option<&ShortcutError> {
-        self.refusal().map(|r| &r.error)
+        match self.rejection()? {
+            ShortcutRejection::Error(error) => Some(error),
+            ShortcutRejection::Message(_) => None,
+        }
+    }
+
+    /// Returns the rejection (either a [`ShortcutError`] or a custom policy message) from the most
+    /// recently refused chord in the active capture.
+    pub fn rejection(&self) -> Option<&ShortcutRejection> {
+        self.refusal().map(|r| &r.rejection)
     }
 
     /// The chord `on_change` just refused, until another chord starts.
@@ -196,12 +228,14 @@ impl ShortcutRecorderState {
                 if let Some(finishing) = self.phase.finishing_mut() {
                     *finishing = Some(key);
                 }
-                if key == PhysicalKeyCode::Escape {
-                    self.cancel();
-                    return Outcome::Consumed;
-                }
-                if key == PhysicalKeyCode::Backspace {
-                    return Outcome::Change(None);
+                if mods == Mods::default() {
+                    if key == PhysicalKeyCode::Escape {
+                        self.cancel();
+                        return Outcome::Consumed;
+                    }
+                    if key == PhysicalKeyCode::Backspace {
+                        return Outcome::Change(None);
+                    }
                 }
                 match Shortcut::from_physical_key(key, mods) {
                     Ok(shortcut) => Outcome::Change(Some(shortcut)),
@@ -229,10 +263,10 @@ impl ShortcutRecorderState {
         self.held = mods;
     }
 
-    /// `chord` was refused with `error`: the capture goes on, showing both.
-    fn refuse(&mut self, error: ShortcutError, chord: Option<Shortcut>) {
+    /// `chord` was refused with `rejection`: the capture goes on, showing both.
+    fn refuse(&mut self, rejection: impl Into<ShortcutRejection>, chord: Option<Shortcut>) {
         if let Some(refusal) = self.phase.refusal_mut() {
-            *refusal = Some(Refusal { error, chord });
+            *refusal = Some(Refusal { rejection: rejection.into(), chord });
         }
     }
 
@@ -268,13 +302,28 @@ impl ShortcutRecorderState {
 
     /// Completes a [`ShortcutStep::Propose`] with the application's registration result.
     pub fn finish_change(&mut self, next: Option<Shortcut>, result: Result<(), ShortcutError>) {
+        self.finish_validation(next, result.map_err(ShortcutRejection::Error));
+    }
+
+    /// Completes a [`ShortcutStep::Propose`] with a [`ShortcutRejection`] validation or
+    /// registration result.
+    ///
+    /// On `Ok(())`, commits `next`, clears any unregistered marker, and exits capture mode
+    /// (swallowing repeats/release of the finishing key). On `Err(rejection)`, preserves the
+    /// committed shortcut and stays in capture mode with `rejection` exposed via
+    /// [`Self::rejection`] (and [`Self::error`] for [`ShortcutRejection::Error`]).
+    pub fn finish_validation(
+        &mut self,
+        next: Option<Shortcut>,
+        result: Result<(), ShortcutRejection>,
+    ) {
         match result {
             Ok(()) => {
                 self.shortcut = next;
                 self.unregistered = false;
                 self.cancel();
             }
-            Err(error) => self.refuse(error, next),
+            Err(rejection) => self.refuse(rejection, next),
         }
     }
 }
@@ -323,10 +372,33 @@ pub fn shortcut_error_message(error: &ShortcutError, shortcut: Option<&Shortcut>
     }
 }
 
+/// Formats a [`ShortcutRejection`] for user-facing error display.
+///
+/// Delegates [`ShortcutRejection::Error`] to [`shortcut_error_message`]. Returns a custom
+/// [`ShortcutRejection::Message`] verbatim when non-blank, falling back to
+/// [`shortcut_error_message`] when empty or whitespace-only so alerts never render blank.
+pub fn shortcut_rejection_message(
+    rejection: &ShortcutRejection,
+    shortcut: Option<&Shortcut>,
+) -> String {
+    match rejection {
+        ShortcutRejection::Error(error) => shortcut_error_message(error, shortcut),
+        ShortcutRejection::Message(message) => {
+            if message.trim().is_empty() {
+                shortcut_error_message(&ShortcutError::InvalidAccelerator(String::new()), shortcut)
+            } else {
+                message.clone()
+            }
+        }
+    }
+}
+
 /// Shared state-access closure type for [`ShortcutRecorder`].
 pub type ShortcutAccess<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ShortcutRecorderState>;
 /// Shared change-validation callback type for [`ShortcutRecorder`].
 pub type ShortcutChange<S> = Rc<dyn Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), ShortcutError>>;
+/// Shared policy-validation / registration callback type for [`ShortcutRecorder`].
+pub type ShortcutValidate<S> = Rc<dyn Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), ShortcutRejection>>;
 
 /// Decorates an arbitrary visual [`El`] with a shortcut recorder's WAI-ARIA `button` role,
 /// focusability, disabled state, accessible name / value, and active-recording description.
@@ -368,6 +440,9 @@ pub struct ErasedShortcutRecorder {
     unmodified: bool,
     press_access: OptionalLens<ShortcutRecorderState>,
     input_access: OptionalLens<ShortcutRecorderState>,
+    on_begin: Option<TxHandler>,
+    on_cancel: Option<TxHandler>,
+    validate: Option<ShortcutValidateHandler>,
     change: Option<ShortcutChangeHandler>,
 }
 
@@ -421,6 +496,9 @@ impl ErasedShortcutRecorder {
             unmodified: false,
             press_access,
             input_access,
+            on_begin: None,
+            on_cancel: None,
+            validate: None,
             change: None,
         }
     }
@@ -437,6 +515,27 @@ impl ErasedShortcutRecorder {
     }
     /// Overrides the accessible description announced while actively recording.
     pub fn recording_description(mut self, desc: impl Into<String>) -> Self { self.recording_description = desc.into(); self }
+    /// Installs a pre-erased [`TxHandler`] invoked once when a press transitions the recorder
+    /// into active capture mode (not re-fired when pressed while already recording).
+    pub fn on_begin_handler(mut self, handler: TxHandler) -> Self { self.on_begin = Some(handler); self }
+    /// Installs an optional pre-erased [`TxHandler`] for capture begin.
+    pub fn on_begin_handler_opt(mut self, handler: Option<TxHandler>) -> Self { self.on_begin = handler; self }
+    /// Installs a pre-erased [`TxHandler`] invoked on every exit from active capture that skips
+    /// `on_validate` / `on_change` (bare `Escape`, `FocusLost` while recording even when
+    /// disabled, and unchanged-chord no-ops; never when already idle or swallowing). Direct calls
+    /// to [`ShortcutRecorderState::cancel`] do not pass through this builder hook.
+    pub fn on_cancel_handler(mut self, handler: TxHandler) -> Self { self.on_cancel = Some(handler); self }
+    /// Installs an optional pre-erased [`TxHandler`] for capture cancel.
+    pub fn on_cancel_handler_opt(mut self, handler: Option<TxHandler>) -> Self { self.on_cancel = handler; self }
+    /// Installs a pre-erased [`ShortcutValidateHandler`] invoked on proposed chord changes.
+    ///
+    /// Can be used standalone (returning `Err(ShortcutRejection::Message(_))` for custom policy
+    /// copy or `Err(ShortcutRejection::Error(_))` for registration failures) or combined with
+    /// [`Self::on_change_handler`], in which case `validate` runs first and short-circuits
+    /// `change` on `Err`. Returning `Ok(())` when `on_change_handler` is unset commits the chord.
+    pub fn on_validate_handler(mut self, validate: ShortcutValidateHandler) -> Self { self.validate = Some(validate); self }
+    /// Installs an optional pre-erased [`ShortcutValidateHandler`].
+    pub fn on_validate_handler_opt(mut self, validate: Option<ShortcutValidateHandler>) -> Self { self.validate = validate; self }
     /// Installs a pre-erased [`ShortcutChangeHandler`] invoked on proposed chord changes.
     pub fn on_change_handler(mut self, change: ShortcutChangeHandler) -> Self { self.change = Some(change); self }
     /// Installs an optional pre-erased [`ShortcutChangeHandler`].
@@ -464,23 +563,49 @@ impl ErasedShortcutRecorder {
         );
         if !disabled {
             let access = self.press_access;
-            control = control.on_press_handler(TxHandler::from_erased(move |s, _tx| {
-                if let Some(st) = access(s) {
+            let on_begin = self.on_begin;
+            control = control.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+                let entered = {
+                    let Some(st) = access(s.reborrow()) else { return };
+                    let was_recording = st.is_recording();
                     st.begin();
+                    !was_recording
+                };
+                if entered && let Some(f) = on_begin.as_ref() {
+                    f.call(s, tx);
                 }
             }));
         }
         let access = self.input_access;
+        let on_cancel = self.on_cancel;
+        let validate = self.validate;
         let change = self.change;
         control.on_physical_input_handler(PhysicalInputHandler::from_erased(move |mut s, event, tx| {
-            let Some(st) = access(s.reborrow()) else { return false };
-            match st.step_physical(event, disabled, unmodified) {
+            let (step, cancelled) = {
+                let Some(st) = access(s.reborrow()) else { return false };
+                let was_recording = st.is_recording();
+                let step = st.step_physical(event, disabled, unmodified);
+                let cancelled = was_recording && !st.is_recording();
+                (step, cancelled)
+            };
+            match step {
                 ShortcutStep::Pass => false,
-                ShortcutStep::Consumed => true,
+                ShortcutStep::Consumed => {
+                    if cancelled && let Some(f) = on_cancel.as_ref() {
+                        f.call(s, tx);
+                    }
+                    true
+                }
                 ShortcutStep::Propose(next) => {
-                    let result = change.as_ref().map_or(Ok(()), |f| f(s.reborrow(), next.as_ref(), tx));
+                    let mut result = match validate.as_ref() {
+                        Some(f) => f(s.reborrow(), next.as_ref(), tx),
+                        None => Ok(()),
+                    };
+                    if result.is_ok() && let Some(f) = change.as_ref() {
+                        result = f(s.reborrow(), next.as_ref(), tx).map_err(ShortcutRejection::Error);
+                    }
                     if let Some(st) = access(s) {
-                        st.finish_change(next, result);
+                        st.finish_validation(next, result);
                     }
                     true
                 }
@@ -528,6 +653,37 @@ impl<S: 'static> ShortcutRecorder<S> {
     pub fn placeholders(mut self, idle: impl Into<String>, recording: impl Into<String>) -> Self { self.0 = self.0.placeholders(idle, recording); self }
     /// Overrides the accessible description announced while actively recording.
     pub fn recording_description(mut self, desc: impl Into<String>) -> Self { self.0 = self.0.recording_description(desc); self }
+    /// Registers a callback invoked once when a press transitions the recorder into active
+    /// capture mode (not re-fired when pressed while already recording).
+    pub fn on_begin(mut self, begin: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.0 = self.0.on_begin_handler(TxHandler::new(begin));
+        self
+    }
+    /// Registers a callback invoked on every exit from active capture that skips
+    /// `on_validate` / `on_change` (bare `Escape`, `FocusLost` while recording even when
+    /// disabled, and unchanged-chord no-ops; never when already idle or swallowing). Direct calls
+    /// to [`ShortcutRecorderState::cancel`] do not pass through this builder hook.
+    pub fn on_cancel(mut self, cancel: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.0 = self.0.on_cancel_handler(TxHandler::new(cancel));
+        self
+    }
+    /// Registers a policy-validation / registration callback returning [`ShortcutRejection`].
+    ///
+    /// Runs before [`Self::on_change`] when both are installed, short-circuiting on `Err`, and
+    /// commits directly on `Ok(())` when `on_change` is unset.
+    pub fn on_validate(
+        self,
+        validate: impl Fn(&mut S, Option<&Shortcut>, &mut Tx) -> Result<(), ShortcutRejection> + 'static,
+    ) -> Self {
+        self.on_validate_rc(Some(Rc::new(validate)))
+    }
+    /// Installs a pre-wrapped optional [`ShortcutValidate`] callback.
+    pub fn on_validate_rc(mut self, validate: Option<ShortcutValidate<S>>) -> Self {
+        self.0 = self.0.on_validate_handler_opt(validate.map(|f| -> ShortcutValidateHandler {
+            Rc::new(move |s, sc, tx| f(s.downcast::<S>(), sc, tx))
+        }));
+        self
+    }
     /// Registers the validation / registration callback invoked on proposed chord changes.
     pub fn on_change(
         self,

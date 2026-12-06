@@ -181,3 +181,16 @@ fn recording_the_same_chord_retries_it_after_mark_unregistered() {
     assert_eq!(rt.state.changes, 2);
     assert_eq!(rt.state.recorder.shortcut().unwrap().to_string(), "ctrl+k");
 }
+
+#[test]
+fn kit_reexports_and_renders_custom_shortcut_rejection_message() {
+    let mut rt = runtime();
+    let ctrl_q: rune::Shortcut = "ctrl+q".parse().unwrap();
+    let msg = rune_kit::ShortcutRejection::Message("Ctrl+Q is reserved.".into());
+    assert_eq!(rune_kit::shortcut_rejection_message(&msg, Some(&ctrl_q)), "Ctrl+Q is reserved.");
+    rt.state.recorder.begin();
+    rt.state.recorder.finish_validation(Some(ctrl_q), Err(msg));
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(shows(&rt, "Ctrl+Q is reserved."));
+}
