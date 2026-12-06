@@ -768,3 +768,118 @@ fn virtual_layout_visible_rows_and_decorate_hooks_compose_without_breaking_drag(
     assert_eq!(rt.state.moves[0].from_index, 50);
     assert_eq!(rt.state.moves[0].to_index, 52);
 }
+
+#[derive(Clone, Copy)]
+enum SelectionListMode {
+    EagerFlat,
+    EagerGrouped,
+    VirtualItemFlag,
+    VirtualPredicate,
+}
+
+struct SelectionA11yApp {
+    mode: SelectionListMode,
+    selected: [bool; 3],
+    sortable: SortableState,
+}
+
+fn selection_a11y_view(s: &SelectionA11yApp, _: &mut Cx<SelectionA11yApp>) -> El {
+    let k = Kit::neutral(true);
+    let ids = ["a", "b", "c"];
+    let labels = ["Alpha", "Beta", "Gamma"];
+    let mut list = SortableList::new("sela11y")
+        .state(&s.sortable, |s: &mut SelectionA11yApp| &mut s.sortable);
+    list = match s.mode {
+        SelectionListMode::EagerFlat => list.items(
+            (0..3).map(|i| {
+                SortableItem::new(ids[i], labels[i], el().h(32.0).w_full().child(text(labels[i])))
+                    .selected(s.selected[i])
+            }),
+        ),
+        SelectionListMode::EagerGrouped => list.groups([SortableGroup::new("g1", "Group 1").items(
+            (0..3).map(|i| {
+                SortableItem::new(ids[i], labels[i], el().h(32.0).w_full().child(text(labels[i])))
+                    .selected(s.selected[i])
+            }),
+        )]),
+        SelectionListMode::VirtualItemFlag => list
+            .virtual_rows(
+                3,
+                32.0,
+                move |_: &SelectionA11yApp, i| Cow::Borrowed(ids[i]),
+                move |s: &SelectionA11yApp, i| {
+                    SortableItem::new(
+                        ids[i],
+                        labels[i],
+                        el().h(32.0).w_full().child(text(labels[i])),
+                    )
+                    .selected(s.selected[i])
+                },
+            )
+            .virtual_rows_version(s.selected),
+        SelectionListMode::VirtualPredicate => list
+            .virtual_rows(
+                3,
+                32.0,
+                move |_: &SelectionA11yApp, i| Cow::Borrowed(ids[i]),
+                move |_: &SelectionA11yApp, i| {
+                    SortableItem::new(
+                        ids[i],
+                        labels[i],
+                        el().h(32.0).w_full().child(text(labels[i])),
+                    )
+                },
+            )
+            .virtual_selected(|s: &SelectionA11yApp, i| s.selected[i])
+            .virtual_rows_version(s.selected),
+    };
+    list.build(&k)
+}
+
+fn assert_selection_a11y(rt: &Runtime<SelectionA11yApp>, expected: [bool; 3], tag: &str) {
+    let ids = ["a", "b", "c"];
+    let labels = ["Alpha", "Beta", "Gamma"];
+    let elements = rt.elements();
+    let tree = rt.accessibility_tree();
+    for i in 0..3 {
+        let key = item_key("sela11y", ids[i]);
+        let info = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap_or_else(|| panic!("missing slot element {key} ({tag})"));
+        assert_eq!(info.item_selected, expected[i], "item_selected mismatch for {} ({tag})", ids[i]);
+
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == rune::accesskit::Role::ListItem && n.label() == Some(labels[i]))
+            .unwrap_or_else(|| panic!("missing ListItem a11y node {} ({tag})", labels[i]));
+        let want_a11y = expected[i].then_some(true);
+        assert_eq!(node.is_selected(), want_a11y, "a11y is_selected mismatch for {} ({tag})", labels[i]);
+    }
+}
+
+#[test]
+fn sortable_item_selected_sets_focus_selected_on_listitem_slot() {
+    let modes = [
+        (SelectionListMode::EagerFlat, "eager-flat"),
+        (SelectionListMode::EagerGrouped, "eager-grouped"),
+        (SelectionListMode::VirtualItemFlag, "virtual-item-flag"),
+        (SelectionListMode::VirtualPredicate, "virtual-predicate"),
+    ];
+    for (mode, tag) in modes {
+        let app = SelectionA11yApp {
+            mode,
+            selected: [true, false, true],
+            sortable: SortableState::new(),
+        };
+        let mut rt = Runtime::new(app, selection_a11y_view, (240.0, 200.0), Env::new(true, 1.0));
+        step_frames(&mut rt, 2);
+        assert_selection_a11y(&rt, [true, false, true], tag);
+
+        // Toggling selection updates focus_selected and omits is_selected when cleared.
+        rt.update(|s, _| s.selected = [false, true, false]);
+        step_frames(&mut rt, 2);
+        assert_selection_a11y(&rt, [false, true, false], tag);
+    }
+}
