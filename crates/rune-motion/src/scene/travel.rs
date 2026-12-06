@@ -73,7 +73,8 @@ impl Scene {
         let (Some(a), Some(b)) = (self.slot(from), self.slot(to)) else { return };
         if self.store.reduced_motion() && !anim.is_instant() {
             self.remove(from);
-            let entrance = self.enter_anim(b);
+            let mut entrance = self.enter_anim(b);
+            entrance.preserve_reduced_easing = false;
             let acts = self.nodes[b].phase_step(&mut self.exiting, PhaseEvent::FadeIn { entrance });
             self.apply(b, acts);
             return;

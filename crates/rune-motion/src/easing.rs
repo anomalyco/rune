@@ -58,6 +58,21 @@ impl Easing {
             Easing::Piecewise(stops) => piecewise(x, stops),
         }
     }
+
+    /// Whether this timing function continuously and monotonically maps `[0, 1]` onto `[0, 1]`
+    /// without overshoot, undershoot, reversal, or discrete steps.
+    ///
+    /// Used by [`crate::PropClass::reduce_preserving_easing`] to guard opt-in easing preservation
+    /// under Reduce Motion: [`Easing::OVERSHOOT`], [`Easing::Steps`], non-monotonic or jumping
+    /// [`Easing::Piecewise`] tables, and non-finite parameters return `false`.
+    pub fn is_monotonic_unit(&self) -> bool {
+        match self {
+            Easing::Linear => true,
+            Easing::CubicBezier(b) => b.is_monotonic_unit(),
+            Easing::Steps(_, _) => false,
+            Easing::Piecewise(stops) => piecewise_is_monotonic_unit(stops),
+        }
+    }
 }
 
 /// A unit cubic Bézier through (0,0), (x1,y1), (x2,y2), (1,1), stored as polynomial coefficients.
@@ -104,6 +119,39 @@ impl CubicBezier {
     #[inline]
     pub fn eval(&self, x: f32) -> f32 {
         self.eval_with_slope(x).0
+    }
+
+    /// Whether this unit cubic Bézier is monotonically non-decreasing on `[0, 1]` (and therefore
+    /// bounded within `[0, 1]` with no overshoot, undershoot, or reversal).
+    pub fn is_monotonic_unit(&self) -> bool {
+        if !(self.x1.is_finite()
+            && self.y1.is_finite()
+            && self.x2.is_finite()
+            && self.y2.is_finite()
+            && (0.0..=1.0).contains(&self.x1)
+            && (0.0..=1.0).contains(&self.x2))
+        {
+            return false;
+        }
+        if self.y1 < 0.0 || self.y2 > 1.0 {
+            return false;
+        }
+        let y1 = f64::from(self.y1);
+        let y2 = f64::from(self.y2);
+        // y(t) = a t^3 + b t^2 + c t; y'(t) = 3a t^2 + 2b t + c.
+        // Endpoints already satisfy y'(0) = 3 y1 >= 0 and y'(1) = 3(1 - y2) >= 0.
+        let c = 3.0 * y1;
+        let b = 3.0 * (y2 - y1) - c;
+        let a = 1.0 - c - b;
+        let qa = 3.0 * a;
+        let qb = 2.0 * b;
+        if qa > 0.0 {
+            let neg_qb = -qb;
+            if neg_qb > 0.0 && neg_qb < 2.0 * qa {
+                return 4.0 * qa * c >= qb * qb;
+            }
+        }
+        true
     }
 
     fn slope_at(&self, t: f32) -> f32 {
@@ -170,6 +218,28 @@ fn steps(x: f32, n: u16, pos: StepPosition) -> f32 {
         StepPosition::None => (n - 1.0).max(1.0),
     };
     (step.min(jumps) / jumps).clamp(0.0, 1.0)
+}
+
+fn piecewise_is_monotonic_unit(stops: &[[f32; 2]]) -> bool {
+    match stops {
+        [] => true,
+        [_] => false,
+        _ => {
+            if stops.iter().any(|&[x, y]| !x.is_finite() || !y.is_finite() || !(0.0..=1.0).contains(&y)) {
+                return false;
+            }
+            let first = stops[0];
+            let last = stops[stops.len() - 1];
+            if first[0] < 0.0 || last[0] > 1.0 || first[1] != 0.0 || last[1] != 1.0 {
+                return false;
+            }
+            stops.windows(2).all(|w| {
+                let [x0, y0] = w[0];
+                let [x1, y1] = w[1];
+                x1 >= x0 && y1 >= y0 && (x1 > x0 || y1 == y0)
+            })
+        }
+    }
 }
 
 fn piecewise(x: f32, stops: &[[f32; 2]]) -> (f32, f32) {
