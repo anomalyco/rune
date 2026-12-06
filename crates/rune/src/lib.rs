@@ -166,12 +166,10 @@ pub use edit::ParagraphInfo;
 pub use edit::RichStyle;
 pub use edit::TextEdit;
 pub use el::{
-    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, BoolHandler, DragHandler,
-    DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler,
-    DropTextHandler, EditLens, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler,
-    LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler, PayloadDragEndHandler,
-    PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, PhysicalInputHandler,
-    PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler,
+    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, BoolHandler, DragHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, EditLens,
+    FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
+    PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, PhysicalInputHandler, PillPressHandler, PointerHandler, StepHandler,
+    TxHandler, ValueHandler, WheelHandler,
 };
 pub use el::Align;
 pub use el::Anchor;

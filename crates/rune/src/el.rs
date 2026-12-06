@@ -86,11 +86,12 @@ pub use grid::{GridRow, grid};
 pub use handlers::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, BoolHandler, Drag, DragHandler,
     DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler,
-    DropTextHandler, EditLens, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler,
-    LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler, PayloadDragEndHandler,
+    DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler,
+    InputPasteHandler, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler,
+    LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler, PayloadDragEndHandler,
     PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler,
-    PointerEvent, PointerHandler, PointerPress, StepHandler, SwipeEdge, TxHandler, ValueHandler,
-    WheelHandler,
+    PillPressHandler, PointerEvent, PointerHandler, PointerPress, StepHandler, SwipeEdge,
+    TxHandler, ValueHandler, WheelHandler,
 };
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
 pub use help::{HelpKey, TextHelp};
