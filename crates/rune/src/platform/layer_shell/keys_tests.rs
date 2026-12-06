@@ -621,7 +621,7 @@ fn idle_exclusive_layer_wakes_neither_watchdog_nor_loop() -> std::io::Result<()>
 
 #[test]
 fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
-    use xkbcommon::xkb;
+    use super::xkb;
 
     const MOD1: u32 = 1 << 3;
     const MOD3: u32 = 1 << 5;
@@ -658,8 +658,8 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
                 }};
             }};"#
         );
-        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        xkb::Keymap::new_from_string(&ctx, map_str, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS)
+        let ctx = xkb::Context::new().expect("libxkbcommon loaded");
+        xkb::Keymap::new_from_str(&ctx, &map_str)
             .expect("valid synthetic xkb keymap")
     };
 
@@ -674,7 +674,7 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
             modifier_map Mod4 { <LWIN> };
         "#);
         let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
-        let mut st = xkb::State::new(&keymap);
+        let mut st = xkb::State::new(&keymap).expect("xkb state");
 
         st.update_mask(MOD3, 0, 0, 0, 0, 0);
         let mods = super::key_mods(&st, masks);
@@ -706,7 +706,7 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
             modifier_map Mod4 { <LWIN> };
         "#);
         let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
-        let mut st = xkb::State::new(&keymap);
+        let mut st = xkb::State::new(&keymap).expect("xkb state");
         st.update_mask(MOD4, 0, 0, 0, 0, 0);
         assert!(!super::key_mods(&st, masks).logo, "Hyper on Mod4 must not falsely set Mods::logo");
         assert!(super::key_modifier_state(&st, masks).hyper());
@@ -722,7 +722,7 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
             modifier_map Mod4 { <LWIN> };
         "#);
         let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
-        let mut st = xkb::State::new(&keymap);
+        let mut st = xkb::State::new(&keymap).expect("xkb state");
         st.update_mask(MOD4, 0, 0, 0, 0, 0);
         let mods = super::key_mods(&st, masks);
         let ext = super::key_modifier_state(&st, masks);
@@ -774,21 +774,16 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
                 modifier_map Mod5 { <RALT> };
             };
         };"#;
-        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap = xkb::Keymap::new_from_string(
-            &ctx,
-            map_str.to_owned(),
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::COMPILE_NO_FLAGS,
-        )
-        .expect("valid xkb keymap with LevelThree and ScrollLock");
+        let ctx = xkb::Context::new().expect("libxkbcommon loaded");
+        let keymap = xkb::Keymap::new_from_str(&ctx, map_str)
+            .expect("valid xkb keymap with LevelThree and ScrollLock");
         let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
         assert_eq!(masks.alt, MOD1);
         assert_eq!(masks.super_mod, MOD4);
         assert_eq!(masks.alt_graph, MOD5);
         assert_eq!(masks.scroll_lock, MOD3);
 
-        let mut st = xkb::State::new(&keymap);
+        let mut st = xkb::State::new(&keymap).expect("xkb state");
         st.update_mask(MOD5, 0, 0, 0, 0, 0);
         assert!(super::key_modifier_state(&st, masks).alt_graph());
         assert!(!super::key_modifier_state(&st, masks).scroll_lock());
@@ -824,14 +819,9 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
                 modifier_map Mod4 { <LWIN> };
             };
         };"#;
-        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap = xkb::Keymap::new_from_string(
-            &ctx,
-            map_str.to_owned(),
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::COMPILE_NO_FLAGS,
-        )
-        .expect("valid minimal xkb keymap without vmods");
+        let ctx = xkb::Context::new().expect("libxkbcommon loaded");
+        let keymap = xkb::Keymap::new_from_str(&ctx, map_str)
+            .expect("valid minimal xkb keymap without vmods");
         let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
         assert_eq!(masks.alt, MOD1);
         assert_eq!(masks.super_mod, MOD4);
@@ -841,7 +831,7 @@ fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
 
 #[test]
 fn a_keyboard_surface_reuses_the_compiled_keymap_until_the_seat_sends_another() {
-    use xkbcommon::xkb;
+    use super::xkb;
 
     const SHIFT: u32 = 1 << 0;
     const MOD3: u32 = 1 << 5;
@@ -910,13 +900,13 @@ fn a_keyboard_surface_reuses_the_compiled_keymap_until_the_seat_sends_another() 
     let first = super::keymap::compile_keymap(us.clone()).expect("first us keymap");
     let second = super::keymap::compile_keymap(us.clone()).expect("cached us keymap");
     assert_eq!(super::keymap::compilations_for_test(), 1, "second surface must reuse cached keymap");
-    assert_eq!(first.keymap.get_raw_ptr(), second.keymap.get_raw_ptr());
+    assert_eq!(first.keymap.as_raw_ptr(), second.keymap.as_raw_ptr());
     assert!(first.mod_masks.super_active(MOD4));
     assert!(!first.mod_masks.hyper_active(MOD3));
 
     // Each surface still keeps an independent xkb::State over the shared xkb::Keymap.
-    let mut state_a = xkb::State::new(&first.keymap);
-    let state_b = xkb::State::new(&second.keymap);
+    let mut state_a = xkb::State::new(&first.keymap).expect("xkb state a");
+    let state_b = xkb::State::new(&second.keymap).expect("xkb state b");
     state_a.update_mask(SHIFT, 0, 0, 0, 0, 0);
     assert_eq!(state_a.key_get_one_sym(key_ad01).raw(), 'Q' as u32);
     assert_eq!(state_b.key_get_one_sym(key_ad01).raw(), 'q' as u32);
@@ -926,21 +916,21 @@ fn a_keyboard_surface_reuses_the_compiled_keymap_until_the_seat_sends_another() 
     assert_eq!(super::keymap::compilations_for_test(), 2);
     let after_bad = super::keymap::compile_keymap(us.clone()).expect("preserved us keymap");
     assert_eq!(super::keymap::compilations_for_test(), 2, "failed compile must not evict cached keymap");
-    assert_eq!(after_bad.keymap.get_raw_ptr(), first.keymap.get_raw_ptr());
+    assert_eq!(after_bad.keymap.as_raw_ptr(), first.keymap.as_raw_ptr());
 
     // A layout change compiles the new payload, replaces the entry, updates modifier masks,
     // and produces the new layout's keysym. Keep `first` alive so the allocator cannot reuse
     // its address for `next`.
     let next = super::keymap::compile_keymap(azerty.clone()).expect("azerty keymap");
     assert_eq!(super::keymap::compilations_for_test(), 3);
-    assert_ne!(next.keymap.get_raw_ptr(), first.keymap.get_raw_ptr());
+    assert_ne!(next.keymap.as_raw_ptr(), first.keymap.as_raw_ptr());
     assert!(next.mod_masks.hyper_active(MOD3), "new keymap must refresh cached modifier masks");
-    let next_state = xkb::State::new(&next.keymap);
+    let next_state = xkb::State::new(&next.keymap).expect("next xkb state");
     assert_eq!(next_state.key_get_one_sym(key_ad01).raw(), 'a' as u32);
 
     let next_cached = super::keymap::compile_keymap(azerty.clone()).expect("cached azerty keymap");
     assert_eq!(super::keymap::compilations_for_test(), 3);
-    assert_eq!(next_cached.keymap.get_raw_ptr(), next.keymap.get_raw_ptr());
+    assert_eq!(next_cached.keymap.as_raw_ptr(), next.keymap.as_raw_ptr());
 
     // Cache is thread-local (libxkbcommon refcounts are not atomic), so another thread's
     // compilations do not touch this thread's cache or counter.
@@ -949,7 +939,7 @@ fn a_keyboard_surface_reuses_the_compiled_keymap_until_the_seat_sends_another() 
         super::keymap::clear_cache_for_test();
         let compiled = super::keymap::compile_keymap(us_other).expect("worker keymap");
         assert_eq!(super::keymap::compilations_for_test(), 1);
-        let st = xkb::State::new(&compiled.keymap);
+        let st = xkb::State::new(&compiled.keymap).expect("worker xkb state");
         assert_eq!(st.key_get_one_sym(key_ad01).raw(), 'q' as u32);
     })
     .join()

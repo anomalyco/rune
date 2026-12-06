@@ -10,19 +10,19 @@ fn special_keysyms_are_named_keys() {
         (0xff13, Key::Pause), (0xff6b, Key::Pause), (0xff67, Key::ContextMenu),
         (0xff61, Key::PrintScreen), (0xff15, Key::PrintScreen), (0xff63, Key::Insert),
         (0xffbe, Key::Function(1)), (0xffd5, Key::Function(24)), (0xff55, Key::PageUp),
-        (xkbcommon::xkb::keysyms::KEY_XF86Back, Key::BrowserBack),
-        (xkbcommon::xkb::keysyms::KEY_XF86Forward, Key::BrowserForward),
+        (super::xkb::keysyms::XF86_Back, Key::BrowserBack),
+        (super::xkb::keysyms::XF86_Forward, Key::BrowserForward),
     ] {
         assert_eq!(named_keysym(symbol), Some(key), "keysym {symbol:#x}");
     }
     for (symbol, media) in [
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioPlay, MediaKey::Play),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioPause, MediaKey::Pause),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioNext, MediaKey::Next),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioPrev, MediaKey::Previous),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioStop, MediaKey::Stop),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioForward, MediaKey::FastForward),
-        (xkbcommon::xkb::keysyms::KEY_XF86AudioRewind, MediaKey::Rewind),
+        (super::xkb::keysyms::XF86_AudioPlay, MediaKey::Play),
+        (super::xkb::keysyms::XF86_AudioPause, MediaKey::Pause),
+        (super::xkb::keysyms::XF86_AudioNext, MediaKey::Next),
+        (super::xkb::keysyms::XF86_AudioPrev, MediaKey::Previous),
+        (super::xkb::keysyms::XF86_AudioStop, MediaKey::Stop),
+        (super::xkb::keysyms::XF86_AudioForward, MediaKey::FastForward),
+        (super::xkb::keysyms::XF86_AudioRewind, MediaKey::Rewind),
     ] {
         assert_eq!(named_keysym(symbol), Some(Key::Media(media)), "media keysym {symbol:#x}");
     }
@@ -43,7 +43,7 @@ fn special_keysyms_are_named_keys() {
 
 #[test]
 fn keypad_keysyms_map_to_named_keys_and_produce_key_events() {
-    use xkbcommon::xkb::keysyms;
+    use super::xkb::keysyms;
     use crate::platform::layer_shell_machine::keyboard::key_event_from;
     use crate::{KeyEvent, Mods, PhysicalKeyCode};
 
@@ -51,22 +51,22 @@ fn keypad_keysyms_map_to_named_keys_and_produce_key_events() {
     let ctrl = Mods { ctrl: true, cmd: true, ..Default::default() };
 
     for (symbol, expected, utf32, text, physical) in [
-        (keysyms::KEY_KP_Tab, Key::Tab, '\t' as u32, "\t", None),
-        (keysyms::KEY_KP_Enter, Key::Enter, '\r' as u32, "\r", Some(PhysicalKeyCode::NumpadEnter)),
-        (keysyms::KEY_KP_F1, Key::Function(1), 0, "", None),
-        (keysyms::KEY_KP_F2, Key::Function(2), 0, "", None),
-        (keysyms::KEY_KP_F3, Key::Function(3), 0, "", None),
-        (keysyms::KEY_KP_F4, Key::Function(4), 0, "", None),
-        (keysyms::KEY_KP_Home, Key::Home, 0, "", Some(PhysicalKeyCode::Numpad7)),
-        (keysyms::KEY_KP_Left, Key::Left, 0, "", Some(PhysicalKeyCode::Numpad4)),
-        (keysyms::KEY_KP_Up, Key::Up, 0, "", Some(PhysicalKeyCode::Numpad8)),
-        (keysyms::KEY_KP_Right, Key::Right, 0, "", Some(PhysicalKeyCode::Numpad6)),
-        (keysyms::KEY_KP_Down, Key::Down, 0, "", Some(PhysicalKeyCode::Numpad2)),
-        (keysyms::KEY_KP_Page_Up, Key::PageUp, 0, "", Some(PhysicalKeyCode::Numpad9)),
-        (keysyms::KEY_KP_Page_Down, Key::PageDown, 0, "", Some(PhysicalKeyCode::Numpad3)),
-        (keysyms::KEY_KP_End, Key::End, 0, "", Some(PhysicalKeyCode::Numpad1)),
-        (keysyms::KEY_KP_Insert, Key::Insert, 0, "", Some(PhysicalKeyCode::Numpad0)),
-        (keysyms::KEY_KP_Delete, Key::Delete, 0x7f, "\x7f", Some(PhysicalKeyCode::NumpadDecimal)),
+        (keysyms::KP_Tab, Key::Tab, '\t' as u32, "\t", None),
+        (keysyms::KP_Enter, Key::Enter, '\r' as u32, "\r", Some(PhysicalKeyCode::NumpadEnter)),
+        (keysyms::KP_F1, Key::Function(1), 0, "", None),
+        (keysyms::KP_F2, Key::Function(2), 0, "", None),
+        (keysyms::KP_F3, Key::Function(3), 0, "", None),
+        (keysyms::KP_F4, Key::Function(4), 0, "", None),
+        (keysyms::KP_Home, Key::Home, 0, "", Some(PhysicalKeyCode::Numpad7)),
+        (keysyms::KP_Left, Key::Left, 0, "", Some(PhysicalKeyCode::Numpad4)),
+        (keysyms::KP_Up, Key::Up, 0, "", Some(PhysicalKeyCode::Numpad8)),
+        (keysyms::KP_Right, Key::Right, 0, "", Some(PhysicalKeyCode::Numpad6)),
+        (keysyms::KP_Down, Key::Down, 0, "", Some(PhysicalKeyCode::Numpad2)),
+        (keysyms::KP_Page_Up, Key::PageUp, 0, "", Some(PhysicalKeyCode::Numpad9)),
+        (keysyms::KP_Page_Down, Key::PageDown, 0, "", Some(PhysicalKeyCode::Numpad3)),
+        (keysyms::KP_End, Key::End, 0, "", Some(PhysicalKeyCode::Numpad1)),
+        (keysyms::KP_Insert, Key::Insert, 0, "", Some(PhysicalKeyCode::Numpad0)),
+        (keysyms::KP_Delete, Key::Delete, 0x7f, "\x7f", Some(PhysicalKeyCode::NumpadDecimal)),
     ] {
         let named = named_keysym(symbol);
         assert_eq!(named.as_ref(), Some(&expected), "keysym {symbol:#x}");
@@ -83,7 +83,7 @@ fn keypad_keysyms_map_to_named_keys_and_produce_key_events() {
     }
 
     // Typing or unmapped keypad keysyms stay None in named_keysym.
-    for symbol in [keysyms::KEY_KP_Space, keysyms::KEY_KP_Begin, keysyms::KEY_KP_0, keysyms::KEY_KP_9] {
+    for symbol in [keysyms::KP_Space, keysyms::KP_Begin, keysyms::KP_0, keysyms::KP_9] {
         assert_eq!(named_keysym(symbol), None, "keysym {symbol:#x}");
     }
 }
@@ -137,27 +137,21 @@ fn read_keymap_fd_ignores_and_preserves_shared_file_offset() -> std::io::Result<
 
 #[test]
 fn xkb_compose_feeds_dead_keys_and_resets_after_composed_or_cancelled() {
-    use xkbcommon::xkb;
+    use super::xkb;
     use crate::platform::layer_shell_machine::keyboard::ComposeOutcome;
 
-    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let context = xkb::Context::new().expect("libxkbcommon loaded");
     let table_src = concat!(
         "<dead_acute> <a> : \"á\" aacute\n",
         "<dead_acute> <A> : \"Á\" Aacute\n",
         "<dead_acute> <dead_acute> : \"´\" acute\n",
     );
-    let table = xkb::compose::Table::new_from_buffer(
-        &context,
-        table_src.as_bytes(),
-        "en_US.UTF-8",
-        xkb::compose::FORMAT_TEXT_V1,
-        xkb::compose::COMPILE_NO_FLAGS,
-    )
-    .expect("in-memory compose table");
-    let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+    let table = xkb::compose::Table::new_from_buffer(&context, table_src.as_bytes(), "en_US.UTF-8")
+        .expect("in-memory compose table");
+    let mut compose = xkb::compose::State::new(&table).expect("compose state");
 
-    let dead_acute = xkb::Keysym::new(xkb::keysyms::KEY_dead_acute);
-    let shift = xkb::Keysym::new(xkb::keysyms::KEY_Shift_L);
+    let dead_acute = xkb::Keysym::new(xkb::keysyms::dead_acute);
+    let shift = xkb::Keysym::new(xkb::keysyms::Shift_L);
     let key_a = xkb::Keysym::new('a' as u32);
     let key_cap_a = xkb::Keysym::new('A' as u32);
     let key_q = xkb::Keysym::new('q' as u32);
@@ -189,7 +183,7 @@ fn xkb_compose_feeds_dead_keys_and_resets_after_composed_or_cancelled() {
 
 #[test]
 fn xkb_compose_table_is_cached_per_locale_and_states_reset_independently() {
-    use xkbcommon::xkb;
+    use super::xkb;
     use crate::platform::layer_shell_machine::compose_cache::{MAX_LOCALES, TableCache};
     use crate::platform::layer_shell_machine::keyboard::ComposeOutcome;
 
@@ -210,23 +204,16 @@ fn xkb_compose_table_is_cached_per_locale_and_states_reset_independently() {
     let mut compiles = 0usize;
     let mut build = |locale: &str| {
         compiles += 1;
-        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        xkb::compose::Table::new_from_buffer(
-            &context,
-            table_src.as_bytes(),
-            locale,
-            xkb::compose::FORMAT_TEXT_V1,
-            xkb::compose::COMPILE_NO_FLAGS,
-        )
-        .ok()
+        let context = xkb::Context::new()?;
+        xkb::compose::Table::new_from_buffer(&context, table_src.as_bytes(), locale)
     };
     let table_a = cache.resolve("en_US.UTF-8", &mut build).expect("first cached table");
     let table_b = cache.resolve("en_US.UTF-8", &mut build).expect("reused cached table");
     assert_eq!(compiles, 1, "same locale must share one compiled xkb::compose::Table");
 
-    let mut surface_a = xkb::compose::State::new(&table_a, xkb::compose::STATE_NO_FLAGS);
-    let mut surface_b = xkb::compose::State::new(&table_b, xkb::compose::STATE_NO_FLAGS);
-    let dead_acute = xkb::Keysym::new(xkb::keysyms::KEY_dead_acute);
+    let mut surface_a = xkb::compose::State::new(&table_a).expect("compose state a");
+    let mut surface_b = xkb::compose::State::new(&table_b).expect("compose state b");
+    let dead_acute = xkb::Keysym::new(xkb::keysyms::dead_acute);
     let key_a = xkb::Keysym::new('a' as u32);
 
     assert_eq!(feed_compose(&mut surface_a, dead_acute), ComposeOutcome::Composing);

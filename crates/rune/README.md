@@ -75,12 +75,19 @@ python3 check_rune_pins.py --rune-manifest rune-Cargo.toml
 
 ### Linux system packages
 
-Linux builds link `libxkbcommon` and `libwayland-client`:
+Linux builds load `libxkbcommon.so.0` and `libwayland-client.so.0` at runtime via `dlopen` (no
+link-time `-lxkbcommon` or `-lwayland-client` dependency, so headerless hosts and
+`x86_64-unknown-linux-musl` targets link without `-dev` headers). Install the runtime libraries on
+hosts that open windows or run Linux keyboard tests:
 
-- **Debian/Ubuntu:** `apt-get install libxkbcommon-dev libwayland-dev` (plus `libxkbcommon-x11-0`
+- **Debian/Ubuntu:** `apt-get install libxkbcommon0 libwayland-client0` (plus `libxkbcommon-x11-0`
   and `mesa-vulkan-drivers` for X11/Xvfb or software Vulkan).
-- **Fedora:** `dnf install libxkbcommon-devel wayland-devel`
+- **Fedora:** `dnf install libxkbcommon wayland-client`
 - **Arch:** `pacman -S libxkbcommon wayland`
+
+On `musl` targets, Rust defaults to `+crt-static`, where musl's stub `dlopen` cannot load shared
+libraries at runtime. Windowed binaries on musl distributions (such as Alpine) need
+`RUSTFLAGS="-C target-feature=-crt-static"`.
 
 Headless `--snap` runs need no display server. Visible opaque and transparent windows fall back to
 `CpuPainter` when no Vulkan driver is present unless `CpuFirst::Off` or `WGPU_ADAPTER_NAME` is set.
