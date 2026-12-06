@@ -43,7 +43,7 @@ fn main() {
 }
 ```
 
-On Linux, install `libxkbcommon-dev` and `libwayland-dev` (or distro equivalents). On Windows, the MSVC toolchain (`x86_64-pc-windows-msvc`) is recommended.
+On Linux, builds require no `-dev` headers (`libxkbcommon.so.0` and `libwayland-client.so.0` are loaded at runtime via `dlopen`); install `libxkbcommon0` and `libwayland-client0` (or distro equivalents) to open windows. On Windows, the MSVC toolchain (`x86_64-pc-windows-msvc`) is recommended.
 
 - Repository: <https://github.com/anomalyco/rune>
 - Framework guide: <https://github.com/anomalyco/rune/blob/{{REV}}/crates/rune/README.md>

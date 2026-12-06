@@ -622,6 +622,14 @@ fn rune_binary_new_check_and_doctor_work_end_to_end() {
     let doc_out = String::from_utf8_lossy(&doctor.stdout);
     assert!(doc_out.contains("project: smoke-app"));
     assert!(doc_out.contains("Rune pins: URL, rev, and [patch.crates-io] agree"));
+    assert!(!doc_out.contains("libxkbcommon-dev"));
+    assert!(!doc_out.contains("libwayland-dev"));
+    assert!(!doc_out.contains("via pkg-config"));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(doc_out.contains("linux runtime library: libxkbcommon"));
+        assert!(doc_out.contains("linux runtime library: libwayland-client"));
+    }
 }
 
 #[test]

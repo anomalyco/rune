@@ -1,7 +1,7 @@
 //! Cross-platform CLI for creating, checking, and running Rune apps with guarded hot reload.
 //!
 //! Workspace lints enforce `deny(unsafe_code)` across the crate; only the leaf process-group
-//! signal helpers in `dev::proc` opt in locally.
+//! signal helpers in `dev::proc` and the Linux `dlopen` probe in `doctor` opt in locally.
 
 pub mod args;
 pub mod config;
