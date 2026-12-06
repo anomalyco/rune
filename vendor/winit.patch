@@ -7858,3 +7858,171 @@ index 82e71773a..180e3682b 100644
  impl WinitView {
      pub(super) fn new(
          app_delegate: &ApplicationDelegate,
+diff --git a/src/platform_impl/windows/event_loop.rs b/src/platform_impl/windows/event_loop.rs
+index 37606be8a..01497e1be 100644
+--- a/src/platform_impl/windows/event_loop.rs
++++ b/src/platform_impl/windows/event_loop.rs
+@@ -33,7 +33,7 @@ use windows_sys::Win32::System::Threading::{
+ use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
+ use windows_sys::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW};
+ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
++    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_F4,
+ };
+ use windows_sys::Win32::UI::Input::Pointer::{
+     POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+@@ -1806,7 +1806,7 @@ unsafe fn public_window_callback_inner(
+         },
+ 
+         WM_KEYDOWN | WM_SYSKEYDOWN => {
+-            if msg == WM_SYSKEYDOWN {
++            if msg == WM_SYSKEYDOWN && should_def_window_proc_syskeydown(wparam) {
+                 result = ProcResult::DefWindowProc(wparam);
+             }
+         },
+@@ -2716,6 +2716,15 @@ fn get_pointer_move_kind(
+     }
+ }
+ 
++/// Rune: Alt+F4 (`WM_SYSKEYDOWN` + `VK_F4`) is dispatched as `WindowEvent::KeyboardInput` so
++/// the application can offer it to focused elements (`KeyFallback::Close`) and close only if
++/// unhandled; skip `DefWindowProcW` here so Windows does not unconditionally turn it into
++/// `WM_SYSCOMMAND(SC_CLOSE)` -> `WM_CLOSE`.
++#[inline]
++fn should_def_window_proc_syskeydown(wparam: WPARAM) -> bool {
++    wparam as VIRTUAL_KEY != VK_F4
++}
++
+ #[cfg(test)]
+ mod mouse_dblclk_tests {
+     use std::cell::RefCell;
+@@ -2843,4 +2852,61 @@ mod mouse_dblclk_tests {
+             ]
+         );
+     }
++
++    #[test]
++    fn syskeydown_alt_f4_emits_keyboard_input_without_def_window_proc_and_preserves_wm_close() {
++        use crate::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
++        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F10, VK_MENU, VK_SPACE};
++
++        assert!(!should_def_window_proc_syskeydown(VK_F4 as WPARAM));
++        assert!(should_def_window_proc_syskeydown(VK_SPACE as WPARAM));
++        assert!(should_def_window_proc_syskeydown(VK_F10 as WPARAM));
++        assert!(should_def_window_proc_syskeydown(VK_MENU as WPARAM));
++
++        let (userdata, _) = test_window_data();
++        let seen = Rc::new(RefCell::new(Vec::<(&'static str, Option<(ElementState, PhysicalKey, Key, bool)>)>::new()));
++        let captured = Rc::clone(&seen);
++        unsafe {
++            userdata.event_loop_runner.set_event_handler(move |event| match event {
++                Event::WindowEvent { event: WindowEvent::KeyboardInput { event, is_synthetic: false, .. }, .. } => {
++                    captured.borrow_mut().push((
++                        "key",
++                        Some((event.state, event.physical_key, event.logical_key, event.repeat)),
++                    ));
++                },
++                Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
++                    captured.borrow_mut().push(("close", None));
++                },
++                _ => {},
++            });
++        }
++        let _guard = ClearHandlerGuard(&userdata.event_loop_runner);
++
++        const SC_F4: isize = 0x3E;
++        const KF_ALTDOWN: isize = 1 << 29;
++        const KF_REPEAT: isize = 1 << 30;
++        const KF_UP: isize = 1 << 31;
++
++        let down_res = unsafe {
++            public_window_callback_inner(0, WM_SYSKEYDOWN, VK_F4 as WPARAM, (SC_F4 << 16) | KF_ALTDOWN | 1, &userdata)
++        };
++        assert_eq!(down_res, 0);
++
++        let up_res = unsafe {
++            public_window_callback_inner(0, WM_SYSKEYUP, VK_F4 as WPARAM, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | KF_UP | 1, &userdata)
++        };
++        assert_eq!(up_res, 0);
++
++        let close_res = unsafe { public_window_callback_inner(0, WM_CLOSE, 0, 0, &userdata) };
++        assert_eq!(close_res, 0);
++
++        assert_eq!(
++            *seen.borrow(),
++            vec![
++                ("key", Some((ElementState::Pressed, PhysicalKey::Code(KeyCode::F4), Key::Named(NamedKey::F4), false))),
++                ("key", Some((ElementState::Released, PhysicalKey::Code(KeyCode::F4), Key::Named(NamedKey::F4), false))),
++                ("close", None),
++            ]
++        );
++    }
+ }
+diff --git a/src/platform_impl/windows/keyboard.rs b/src/platform_impl/windows/keyboard.rs
+index 705976d64..467a8d399 100644
+--- a/src/platform_impl/windows/keyboard.rs
++++ b/src/platform_impl/windows/keyboard.rs
+@@ -13,7 +13,7 @@ use windows_sys::Win32::System::SystemServices::LANG_KOREAN;
+ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, MapVirtualKeyExW,
+     MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, VIRTUAL_KEY, VK_ABNT_C2, VK_ADD, VK_CAPITAL, VK_CLEAR,
+-    VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_F4, VK_HOME, VK_INSERT,
++    VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT,
+     VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK,
+     VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7,
+     VK_NUMPAD8, VK_NUMPAD9, VK_PACKET, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+@@ -124,11 +124,9 @@ impl KeyEventBuilder {
+                     MatchResult::MessagesToDispatch(self.pending.complete_multi(key_events))
+                 },
+                 WM_KEYDOWN | WM_SYSKEYDOWN => {
+-                    if msg_kind == WM_SYSKEYDOWN && wparam as VIRTUAL_KEY == VK_F4 {
+-                        // Don't dispatch Alt+F4 to the application.
+-                        // This is handled in `event_loop.rs`
+-                        return MatchResult::Nothing;
+-                    }
++                    // Rune: dispatch Alt+F4 (`WM_SYSKEYDOWN` + `VK_F4`) as `KeyboardInput` so
++                    // the application can offer it to focused elements (`KeyFallback::Close`) and
++                    // close only if unhandled; `event_loop.rs` skips `DefWindowProcW` for it.
+                     // Rune: preserve an unpaired high surrogate across the two VK_PACKET presses
+                     // that deliver a supplementary-plane Unicode character; drop it on any real key.
+                     if wparam as VIRTUAL_KEY != VK_PACKET {
+@@ -1279,6 +1277,39 @@ mod rune_posted_key_handler_tests {
+         ]);
+         assert_eq!(typed, "ll");
+     }
++
++    #[test]
++    fn syskeydown_alt_f4_dispatches_press_repeat_and_release() {
++        use crate::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
++        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4;
++        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_SYSKEYDOWN, WM_SYSKEYUP};
++
++        const SC_F4: isize = 0x3E;
++        const KF_ALTDOWN: isize = 1 << 29;
++        const KF_REPEAT: isize = 1 << 30;
++        const KF_UP: isize = 1 << 31;
++
++        let b = KeyEventBuilder::default();
++        let mut res = ProcResult::DefWindowProc(VK_F4 as usize);
++        let press = b.process_message(0, WM_SYSKEYDOWN, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | 1, false, &mut res);
++        assert_eq!(press.len(), 1);
++        assert_eq!(press[0].event.state, ElementState::Pressed);
++        assert_eq!(press[0].event.physical_key, PhysicalKey::Code(KeyCode::F4));
++        assert_eq!(press[0].event.logical_key, Key::Named(NamedKey::F4));
++        assert!(!press[0].event.repeat);
++        assert!(!press[0].is_synthetic);
++        assert!(matches!(res, ProcResult::Value(0)));
++
++        let repeat = b.process_message(0, WM_SYSKEYDOWN, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | 1, false, &mut res);
++        assert_eq!(repeat.len(), 1);
++        assert_eq!(repeat[0].event.state, ElementState::Pressed);
++        assert!(repeat[0].event.repeat);
++
++        let release = b.process_message(0, WM_SYSKEYUP, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | KF_UP | 1, false, &mut res);
++        assert_eq!(release.len(), 1);
++        assert_eq!(release[0].event.state, ElementState::Released);
++        assert_eq!(release[0].event.physical_key, PhysicalKey::Code(KeyCode::F4));
++    }
+ }
+ 
+ #[derive(Debug, Copy, Clone)]

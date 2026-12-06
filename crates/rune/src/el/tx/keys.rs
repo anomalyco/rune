@@ -28,8 +28,9 @@ impl Tx {
     ///   [`KeyFallback::Minimize`](crate::KeyFallback::Minimize): macOS standard
     ///   `Window › Close` (`⌘W`) and `Window › Minimize` (`⌘M`) under
     ///   [`App::standard_menus`](crate::App::standard_menus), including clicks on those menu items
-    ///   and System Settings shortcut remaps. Only set on the initial press (`!repeat`), matching
-    ///   when the window action actually fires.
+    ///   and System Settings shortcut remaps, and Windows `Alt+F4` (`Close`) when the window's
+    ///   close button is enabled. Only set on the initial press (`!repeat`), matching when the
+    ///   window action actually fires.
     /// - [`KeyFallback::Menu`](crate::KeyFallback::Menu): an app menu item marked
     ///   [`MenuItem::keys_first`](crate::MenuItem::keys_first) (macOS and Windows). Set on repeats
     ///   too when the host repeats the menu item (macOS).

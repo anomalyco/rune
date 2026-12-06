@@ -258,19 +258,16 @@ impl Host {
 
     /// Handles `WindowEvent::KeyboardInput` while latched: never delivers keys to app view
     /// handlers, while preserving platform close/window-menu shortcuts (`Cmd+W` / `performClose:`
-    /// via `native_menu::take_unhandled`, `Alt+Space` window menu on Windows).
+    /// via `native_menu::take_unhandled`, `Alt+F4` close on Windows, and `Alt+Space` window menu).
     pub(in crate::window) fn handle_latched_keyboard(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
         if event.state != ElementState::Pressed {
             return;
         }
         let Some(l) = self.win.as_ref() else { return };
         let logical = map_key_event(event, self.mods);
-        let unhandled = crate::native_menu::take_unhandled(logical.as_ref()).or_else(|| {
-            logical
-                .as_ref()
-                .filter(|ev| ev.is_window_menu_chord() && chrome::has_window_menu(&l.window))
-                .map(|_| crate::runtime::Unhandled::WindowMenu)
-        });
+        let unhandled = crate::native_menu::take_unhandled(logical.as_ref())
+            .or_else(|| super::events::window_key_fallback(logical.as_ref(), &l.window))
+            .filter(|u| u.fires_on(event.repeat));
         match unhandled {
             Some(crate::runtime::Unhandled::Close) => self.close_requested(event_loop),
             Some(crate::runtime::Unhandled::Minimize) => self.minimize(),
