@@ -19,6 +19,164 @@ use crate::{
     AccelerationStructureEntries, CommandEncoder as _,
 };
 
+/// Minimum recorded command-list high-water mark before a drop in list count
+/// can trigger `ID3D12CommandAllocator` recreation.
+const LIST_SPIKE_MIN: u32 = 4;
+/// A submission must record at most `peak.lists / LIST_SHRINK_FACTOR` lists to
+/// count as cooled down after a list-count spike.
+const LIST_SHRINK_FACTOR: u32 = 2;
+/// Minimum recorded command high-water mark before a drop in command volume can
+/// trigger `ID3D12CommandAllocator` recreation.
+const COMMAND_SPIKE_MIN: u32 = 512;
+/// A submission must record at most `peak.commands / COMMAND_SHRINK_FACTOR`
+/// commands to count as cooled down after a command-volume spike.
+const COMMAND_SHRINK_FACTOR: u32 = 4;
+/// Consecutive cooled-down resets required before releasing and recreating a
+/// bloated `ID3D12CommandAllocator`. Prevents recreation churn on alternating
+/// busy/quiet frames while reclaiming peak driver slabs after transient bursts.
+const COOLDOWN_RESETS: u32 = 32;
+/// Scratch-buffer capacities retained across allocator recreation without churn.
+const TEMP_BARRIER_RETAIN_CAPACITY: usize = 64;
+const INTERMEDIATE_BUF_RETAIN_CAPACITY: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct AllocatorPeak {
+    lists: u32,
+    commands: u32,
+}
+
+impl AllocatorPeak {
+    fn observe(self, submission: SubmissionStats) -> Self {
+        Self {
+            lists: self.lists.max(submission.lists),
+            commands: self.commands.max(submission.commands),
+        }
+    }
+
+    fn is_cooled_by(self, submission: SubmissionStats) -> bool {
+        let list_cooled = self.lists >= LIST_SPIKE_MIN
+            && submission.lists.saturating_mul(LIST_SHRINK_FACTOR) <= self.lists;
+        let command_cooled = self.commands >= COMMAND_SPIKE_MIN
+            && submission.commands.saturating_mul(COMMAND_SHRINK_FACTOR) <= self.commands;
+        list_cooled || command_cooled
+    }
+}
+
+/// Recorded workload counters accumulated between `reset_all` calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SubmissionStats {
+    pub(super) lists: u32,
+    pub(super) commands: u32,
+}
+
+impl SubmissionStats {
+    #[inline]
+    fn record_list(&mut self) {
+        self.lists = self.lists.saturating_add(1);
+        self.commands = self.commands.saturating_add(1);
+    }
+
+    #[inline]
+    fn record_commands(&mut self, count: u32) {
+        self.commands = self.commands.saturating_add(count);
+    }
+}
+
+/// Rune: explicit state machine deciding when to release and recreate a DX12
+/// `ID3D12CommandAllocator`.
+///
+/// `ID3D12CommandAllocator::Reset` intentionally retains its high-water-mark
+/// allocation forever (for example, NVIDIA `nvwgf2umx.dll` keeps multi-MiB
+/// driver slabs committed after a single busy frame). Only releasing all
+/// referencing command lists and the allocator returns that memory to the OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AllocatorTrimState {
+    /// Normal steady-state or growing usage: reuse the current allocator.
+    Steady { peak: AllocatorPeak },
+    /// A previous spike raised `peak`, and `cool_resets` consecutive resets
+    /// (`1..COOLDOWN_RESETS`) recorded substantially less work than `peak`.
+    Cooling { peak: AllocatorPeak, cool_resets: u32 },
+    /// Cooldown elapsed and `reset_all` is replacing the allocator.
+    Recreating { peak: AllocatorPeak },
+}
+
+impl Default for AllocatorTrimState {
+    fn default() -> Self {
+        Self::Steady {
+            peak: AllocatorPeak::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocatorTrimEvent {
+    Reset(SubmissionStats),
+    Recreated,
+    RecreateFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocatorTrimEffect {
+    ResetInPlace,
+    RecreateAllocator,
+    None,
+}
+
+impl AllocatorTrimState {
+    fn step(&mut self, event: AllocatorTrimEvent) -> AllocatorTrimEffect {
+        match (*self, event) {
+            (Self::Steady { peak }, AllocatorTrimEvent::Reset(sub)) => {
+                let peak = peak.observe(sub);
+                if peak.is_cooled_by(sub) {
+                    *self = Self::Cooling {
+                        peak,
+                        cool_resets: 1,
+                    };
+                } else {
+                    *self = Self::Steady { peak };
+                }
+                AllocatorTrimEffect::ResetInPlace
+            }
+            (Self::Cooling { peak, cool_resets }, AllocatorTrimEvent::Reset(sub)) => {
+                let peak = peak.observe(sub);
+                if peak.is_cooled_by(sub) {
+                    let next = cool_resets.saturating_add(1);
+                    if next >= COOLDOWN_RESETS {
+                        *self = Self::Recreating { peak };
+                        return AllocatorTrimEffect::RecreateAllocator;
+                    }
+                    *self = Self::Cooling {
+                        peak,
+                        cool_resets: next,
+                    };
+                } else {
+                    *self = Self::Steady { peak };
+                }
+                AllocatorTrimEffect::ResetInPlace
+            }
+            (Self::Recreating { .. }, AllocatorTrimEvent::Recreated) => {
+                *self = Self::default();
+                AllocatorTrimEffect::None
+            }
+            (Self::Recreating { peak }, AllocatorTrimEvent::RecreateFailed) => {
+                // Keep `peak` so recreation is retried after another full cooldown
+                // window instead of calling `CreateCommandAllocator` on every reset.
+                *self = Self::Steady { peak };
+                AllocatorTrimEffect::None
+            }
+            (Self::Recreating { peak }, AllocatorTrimEvent::Reset(sub)) => {
+                *self = Self::Steady {
+                    peak: peak.observe(sub),
+                };
+                AllocatorTrimEffect::ResetInPlace
+            }
+            (_, AllocatorTrimEvent::Recreated | AllocatorTrimEvent::RecreateFailed) => {
+                AllocatorTrimEffect::None
+            }
+        }
+    }
+}
+
 fn make_box(origin: &wgt::Origin3d, size: &crate::CopyExtent) -> Direct3D12::D3D12_BOX {
     Direct3D12::D3D12_BOX {
         left: origin.x,
@@ -103,6 +261,7 @@ impl super::CommandEncoder {
                 Some(self.shared.sampler_heap.heap().clone()),
             ])
         };
+        self.current_submission.record_commands(1);
     }
 
     unsafe fn end_pass(&mut self) {
@@ -187,6 +346,9 @@ impl super::CommandEncoder {
     // about the root parameters being incompatible with root signature.
     fn update_root_elements(&mut self) {
         use super::PassKind as Pk;
+
+        self.current_submission
+            .record_commands(1 + self.pass.dirty_root_elements.count_ones());
 
         while self.pass.dirty_root_elements != 0 {
             let list = self.list.as_ref().unwrap();
@@ -383,6 +545,90 @@ impl super::CommandEncoder {
 
         (t, buffer)
     }
+
+    /// Resets or recreates the encoder's `ID3D12CommandAllocator`.
+    ///
+    /// Separated from `crate::CommandEncoder::reset_all` so unit tests can inject
+    /// `CreateCommandAllocator` failures and verify the fallback path.
+    ///
+    /// # Safety
+    ///
+    /// Caller must satisfy `crate::CommandEncoder::reset_all`'s contract: this
+    /// encoder must be in the closed state, the GPU must have finished executing
+    /// every command list recorded against `self.allocator`, and `command_buffers`
+    /// must yield all extant `CommandBuffer`s produced by this encoder.
+    unsafe fn reset_all_with<I, F>(&mut self, command_buffers: I, create_allocator: F)
+    where
+        I: Iterator<Item = super::CommandBuffer>,
+        F: FnOnce(
+            &Direct3D12::ID3D12Device,
+        ) -> windows::core::Result<Direct3D12::ID3D12CommandAllocator>,
+    {
+        debug_assert!(self.list.is_none() && self.list2.is_none());
+        self.intermediate_copy_bufs.clear();
+        let submission = mem::take(&mut self.current_submission);
+
+        // Rune: never reset, drop, or recreate a command allocator on a removed device; no new
+        // commands will ever be recorded on it, and a timed-out drain on a removed device could
+        // still have the driver unwinding a list recorded in this allocator.
+        if self.shared.drain.is_removed() {
+            for cmd_buf in command_buffers {
+                self.free_lists.push((cmd_buf.raw, cmd_buf.list2));
+            }
+            return;
+        }
+
+        match self.allocator_trim.step(AllocatorTrimEvent::Reset(submission)) {
+            AllocatorTrimEffect::ResetInPlace | AllocatorTrimEffect::None => {
+                for cmd_buf in command_buffers {
+                    self.free_lists.push((cmd_buf.raw, cmd_buf.list2));
+                }
+                // SAFETY: caller guarantees this encoder is closed and all command lists
+                // associated with `self.allocator` have completed GPU execution.
+                if let Err(e) = unsafe { self.allocator.Reset() } {
+                    log::error!("ID3D12CommandAllocator::Reset() failed with {e}");
+                }
+            }
+            AllocatorTrimEffect::RecreateAllocator => match create_allocator(&self.device) {
+                Ok(new_allocator) => {
+                    // Release every command list bound to the old allocator BEFORE dropping
+                    // `self.allocator` so D3D12 runtime / driver internal references drop to
+                    // zero and peak command memory slabs return to the OS immediately.
+                    for cmd_buf in command_buffers {
+                        drop(cmd_buf);
+                    }
+                    self.free_lists.clear();
+                    self.free_lists.shrink_to_fit();
+                    self.temp.clear();
+                    if self.temp.barriers.capacity() > TEMP_BARRIER_RETAIN_CAPACITY {
+                        self.temp.barriers.shrink_to_fit();
+                    }
+                    if self.intermediate_copy_bufs.capacity() > INTERMEDIATE_BUF_RETAIN_CAPACITY {
+                        self.intermediate_copy_bufs.shrink_to_fit();
+                    }
+                    self.allocator = new_allocator;
+                    self.allocator_trim.step(AllocatorTrimEvent::Recreated);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "ID3D12Device::CreateCommandAllocator() failed during trim,                          falling back to Reset(): {e}"
+                    );
+                    // Drop unused pooled lists from the prior spike and keep only the
+                    // command lists returned from this submission.
+                    self.free_lists.clear();
+                    for cmd_buf in command_buffers {
+                        self.free_lists.push((cmd_buf.raw, cmd_buf.list2));
+                    }
+                    self.allocator_trim.step(AllocatorTrimEvent::RecreateFailed);
+                    // SAFETY: caller guarantees this encoder is closed and all command lists
+                    // associated with `self.allocator` have completed GPU execution.
+                    if let Err(reset_err) = unsafe { self.allocator.Reset() } {
+                        log::error!("ID3D12CommandAllocator::Reset() failed with {reset_err}");
+                    }
+                }
+            },
+        }
+    }
 }
 
 impl crate::CommandEncoder for super::CommandEncoder {
@@ -432,6 +678,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         self.list = Some(list);
         self.list2 = list2;
+        self.current_submission.record_list();
         Ok(())
     }
     unsafe fn discard_encoding(&mut self) {
@@ -450,19 +697,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         Ok(super::CommandBuffer { raw, list2, marker })
     }
     unsafe fn reset_all<I: Iterator<Item = super::CommandBuffer>>(&mut self, command_buffers: I) {
-        self.intermediate_copy_bufs.clear();
-        for cmd_buf in command_buffers {
-            self.free_lists.push((cmd_buf.raw, cmd_buf.list2));
-        }
-        // Rune: never reset a command allocator on a removed device; no new commands will ever
-        // be recorded on it, and a timed-out drain on a removed device could still have the
-        // driver unwinding a list recorded in this allocator.
-        if self.shared.drain.is_removed() {
-            return;
-        }
-        if let Err(e) = unsafe { self.allocator.Reset() } {
-            log::error!("ID3D12CommandAllocator::Reset() failed with {e}");
-        }
+        let create = |device: &Direct3D12::ID3D12Device| {
+            // SAFETY: `device` is a live `ID3D12Device` and `DIRECT` matches the
+            // allocator type created in `Device::create_command_encoder`.
+            unsafe { device.CreateCommandAllocator(Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT) }
+        };
+        // SAFETY: caller satisfies `CommandEncoder::reset_all`'s safety contract.
+        unsafe { self.reset_all_with(command_buffers, create) };
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
@@ -517,6 +758,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .unwrap()
                     .ResourceBarrier(&self.temp.barriers)
             };
+            self.current_submission
+                .record_commands(self.temp.barriers.len().min(u32::MAX as usize) as u32);
         }
     }
 
@@ -616,19 +859,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .unwrap()
                     .ResourceBarrier(&self.temp.barriers)
             };
+            self.current_submission
+                .record_commands(self.temp.barriers.len().min(u32::MAX as usize) as u32);
         }
     }
 
     unsafe fn clear_buffer(&mut self, buffer: &super::Buffer, range: crate::MemoryRange) {
         let list = self.list.as_ref().unwrap();
         let mut offset = range.start;
+        let mut copies = 0u32;
         while offset < range.end {
             let size = super::ZERO_BUFFER_SIZE.min(range.end - offset);
             unsafe {
                 list.CopyBufferRegion(&buffer.resource, offset, &self.shared.zero_buffer, 0, size)
             };
             offset += size;
+            copies = copies.saturating_add(1);
         }
+        self.current_submission.record_commands(copies);
     }
 
     unsafe fn copy_buffer_to_buffer<T>(
@@ -640,6 +888,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         T: Iterator<Item = crate::BufferCopy>,
     {
         let list = self.list.as_ref().unwrap();
+        let mut copies = 0u32;
         for r in regions {
             unsafe {
                 list.CopyBufferRegion(
@@ -650,7 +899,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     r.size.get(),
                 )
             };
+            copies = copies.saturating_add(1);
         }
+        self.current_submission.record_commands(copies);
     }
 
     unsafe fn copy_texture_to_texture<T>(
@@ -663,6 +914,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         T: Iterator<Item = crate::TextureCopy>,
     {
         let list = self.list.as_ref().unwrap();
+        let mut copies = 0u32;
 
         for r in regions {
             let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
@@ -692,7 +944,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     Some(&src_box),
                 )
             };
+            copies = copies.saturating_add(1);
         }
+        self.current_submission.record_commands(copies);
     }
 
     unsafe fn copy_buffer_to_texture<T>(
@@ -704,6 +958,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         T: Iterator<Item = crate::BufferTextureCopy>,
     {
         let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
+        let mut copies = 0u32;
 
         for naive_copy_region in regions {
             let is_offset_aligned = naive_copy_region.buffer_layout.offset % offset_alignment == 0;
@@ -760,7 +1015,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     Some(&src_box),
                 )
             };
+            copies = copies.saturating_add(1);
         }
+        self.current_submission.record_commands(copies);
     }
 
     unsafe fn copy_texture_to_buffer<T>(
@@ -797,6 +1054,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             unsafe {
                 list.CopyTextureRegion(&dst_location, 0, 0, 0, &src_location, Some(&src_box))
             };
+            this.current_submission.record_commands(1);
         };
 
         let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
@@ -1880,5 +2138,283 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _intersection_group_data: crate::PipelineGroupData<super::Buffer>,
     ) {
         unreachable!("Ray tracing pipelines not supported")
+    }
+}
+
+#[cfg(test)]
+mod allocator_trim_tests {
+    use super::*;
+
+    fn stats(lists: u32, commands: u32) -> SubmissionStats {
+        SubmissionStats { lists, commands }
+    }
+
+    #[test]
+    fn steady_and_growing_workloads_never_recreate() {
+        let mut state = AllocatorTrimState::default();
+        // Below spike thresholds: 3 lists dropping to 1 never triggers recreation.
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(3, 120))),
+            AllocatorTrimEffect::ResetInPlace
+        );
+        for _ in 0..(COOLDOWN_RESETS * 4) {
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(1, 5))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+        }
+
+        // Steady heavy workload stays in place without churning.
+        let mut heavy = AllocatorTrimState::default();
+        for i in 0..(COOLDOWN_RESETS * 4) {
+            assert_eq!(
+                heavy.step(AllocatorTrimEvent::Reset(stats(12, 2000 + i))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+        }
+    }
+
+    #[test]
+    fn list_spike_recreates_after_cooldown_and_settles() {
+        let mut state = AllocatorTrimState::default();
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(16, 16))),
+            AllocatorTrimEffect::ResetInPlace
+        );
+        for _ in 1..COOLDOWN_RESETS {
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+        }
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+            AllocatorTrimEffect::RecreateAllocator
+        );
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Recreated),
+            AllocatorTrimEffect::None
+        );
+        // Once recreated, steady 1-list frames never recreate again.
+        for _ in 0..(COOLDOWN_RESETS * 4) {
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+        }
+    }
+
+    #[test]
+    fn single_list_command_spike_recreates_after_cooldown() {
+        let mut state = AllocatorTrimState::default();
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(1, 2048))),
+            AllocatorTrimEffect::ResetInPlace
+        );
+        for _ in 1..COOLDOWN_RESETS {
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(1, 16))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+        }
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(1, 16))),
+            AllocatorTrimEffect::RecreateAllocator
+        );
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Recreated),
+            AllocatorTrimEffect::None
+        );
+        assert_eq!(state, AllocatorTrimState::default());
+    }
+
+    #[test]
+    fn alternating_burst_resets_cooldown() {
+        let mut state = AllocatorTrimState::default();
+        state.step(AllocatorTrimEvent::Reset(stats(12, 12)));
+        for _ in 1..COOLDOWN_RESETS {
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+        }
+        // A warm burst right before the threshold cancels cooldown.
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(8, 8))),
+            AllocatorTrimEffect::ResetInPlace
+        );
+        for _ in 1..COOLDOWN_RESETS {
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+        }
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+            AllocatorTrimEffect::RecreateAllocator
+        );
+    }
+
+    #[test]
+    fn recreate_failure_backs_off_full_cooldown() {
+        let mut state = AllocatorTrimState::default();
+        state.step(AllocatorTrimEvent::Reset(stats(1, 1024)));
+        for _ in 1..COOLDOWN_RESETS {
+            state.step(AllocatorTrimEvent::Reset(stats(1, 8)));
+        }
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(1, 8))),
+            AllocatorTrimEffect::RecreateAllocator
+        );
+        state.step(AllocatorTrimEvent::RecreateFailed);
+
+        // Must wait another full cooldown before retrying `CreateCommandAllocator`.
+        for _ in 1..COOLDOWN_RESETS {
+            assert_eq!(
+                state.step(AllocatorTrimEvent::Reset(stats(1, 8))),
+                AllocatorTrimEffect::ResetInPlace
+            );
+        }
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(1, 8))),
+            AllocatorTrimEffect::RecreateAllocator
+        );
+    }
+
+    #[test]
+    fn saturating_arithmetic_handles_u32_max() {
+        let mut state = AllocatorTrimState::default();
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(u32::MAX, u32::MAX))),
+            AllocatorTrimEffect::ResetInPlace
+        );
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(u32::MAX, u32::MAX))),
+            AllocatorTrimEffect::ResetInPlace
+        );
+        assert_eq!(
+            state.step(AllocatorTrimEvent::Reset(stats(1, 1))),
+            AllocatorTrimEffect::ResetInPlace
+        );
+    }
+
+    fn open_test_encoder() -> Option<(
+        super::super::Instance,
+        crate::OpenDevice<super::super::Api>,
+        super::super::CommandEncoder,
+    )> {
+        use crate::{Adapter as _, Device as _, Instance as _};
+        // SAFETY: test creates a standalone DX12 instance with default options.
+        let instance = unsafe {
+            super::super::Instance::init(&crate::InstanceDescriptor {
+                name: "dx12-allocator-trim-test",
+                flags: wgt::InstanceFlags::empty(),
+                memory_budget_thresholds: Default::default(),
+                backend_options: Default::default(),
+                telemetry: None,
+                display: None,
+            })
+        }
+        .ok()?;
+        // SAFETY: enumerating adapters with no surface requires no external handles.
+        let mut adapters = unsafe { instance.enumerate_adapters(None) };
+        if adapters.is_empty() {
+            return None;
+        }
+        let idx = adapters
+            .iter()
+            .position(|a| a.info.device_type == wgt::DeviceType::Cpu)
+            .unwrap_or(0);
+        let exposed = adapters.swap_remove(idx);
+        // SAFETY: adapter is live and requested features/limits are downlevel defaults.
+        let open = unsafe {
+            exposed.adapter.open(
+                wgt::Features::empty(),
+                &wgt::Limits::downlevel_defaults(),
+                &wgt::MemoryHints::default(),
+            )
+        }
+        .ok()?;
+        // SAFETY: queue belongs to `open.device`.
+        let encoder = unsafe {
+            open.device
+                .create_command_encoder(&crate::CommandEncoderDescriptor {
+                    label: None,
+                    queue: &open.queue,
+                })
+        }
+        .ok()?;
+        Some((instance, open, encoder))
+    }
+
+    fn run_submission(encoder: &mut super::super::CommandEncoder, lists: usize) {
+        use crate::CommandEncoder as _;
+        let mut buffers = Vec::with_capacity(lists);
+        for _ in 0..lists {
+            // SAFETY: encoder is closed before `begin_encoding` and open before `end_encoding`.
+            unsafe {
+                encoder.begin_encoding(None).unwrap();
+                buffers.push(encoder.end_encoding().unwrap());
+            }
+        }
+        // SAFETY: encoder is closed and none of the recorded buffers were submitted to a GPU queue.
+        unsafe { encoder.reset_all(buffers.into_iter()) };
+    }
+
+    #[test]
+    fn dx12_encoder_recreates_allocator_after_spike_and_falls_back_on_error() {
+        use crate::CommandEncoder as _;
+        let Some((_instance, _open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+
+        let initial_ptr = encoder.allocator.as_raw();
+        run_submission(&mut encoder, 10);
+        assert_eq!(encoder.free_lists.len(), 10);
+        assert_eq!(encoder.allocator.as_raw(), initial_ptr);
+
+        // Cooldown holds the warm allocator for `COOLDOWN_RESETS - 1` small resets.
+        for _ in 1..COOLDOWN_RESETS {
+            run_submission(&mut encoder, 1);
+            assert_eq!(encoder.allocator.as_raw(), initial_ptr);
+        }
+
+        // The `COOLDOWN_RESETS`-th small reset recreates the allocator and clears `free_lists`.
+        run_submission(&mut encoder, 1);
+        let recreated_ptr = encoder.allocator.as_raw();
+        assert_ne!(recreated_ptr, initial_ptr);
+        assert!(encoder.free_lists.is_empty());
+
+        // Subsequent steady 1-list submissions reuse the recreated allocator and single list.
+        for _ in 0..(COOLDOWN_RESETS * 2) {
+            run_submission(&mut encoder, 1);
+            assert_eq!(encoder.allocator.as_raw(), recreated_ptr);
+            assert_eq!(encoder.free_lists.len(), 1);
+        }
+
+        // Inject `CreateCommandAllocator` failure after another spike to verify fallback.
+        run_submission(&mut encoder, 10);
+        assert_eq!(encoder.free_lists.len(), 10);
+        for _ in 1..COOLDOWN_RESETS {
+            run_submission(&mut encoder, 1);
+        }
+        // SAFETY: encoder is closed before `begin_encoding` and open before `end_encoding`.
+        let buf = unsafe {
+            encoder.begin_encoding(None).unwrap();
+            encoder.end_encoding().unwrap()
+        };
+        // SAFETY: encoder is closed and `buf` was never submitted to a GPU queue.
+        unsafe {
+            encoder.reset_all_with(core::iter::once(buf), |_| {
+                Err(windows::core::Error::from(Foundation::E_OUTOFMEMORY))
+            });
+        }
+        assert_eq!(encoder.allocator.as_raw(), recreated_ptr);
+        assert_eq!(encoder.free_lists.len(), 1);
+
+        // Encoding continues cleanly on the retained allocator.
+        run_submission(&mut encoder, 2);
+        assert_eq!(encoder.free_lists.len(), 2);
+        assert_eq!(encoder.allocator.as_raw(), recreated_ptr);
     }
 }

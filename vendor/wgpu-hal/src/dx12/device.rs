@@ -904,6 +904,8 @@ impl crate::Device for super::Device {
             list: None,
             list2: None,
             free_lists: Vec::new(),
+            allocator_trim: super::command::AllocatorTrimState::default(),
+            current_submission: super::command::SubmissionStats::default(),
             pass: super::PassState::new(),
             temp: super::Temp::default(),
             end_of_pass_timer_query: None,

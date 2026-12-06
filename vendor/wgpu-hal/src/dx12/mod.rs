@@ -1320,6 +1320,10 @@ pub struct CommandEncoder {
         Direct3D12::ID3D12GraphicsCommandList,
         Option<Direct3D12::ID3D12GraphicsCommandList2>,
     )>,
+    /// Rune: spike-cooldown state machine that recreates bloated `ID3D12CommandAllocator`s.
+    allocator_trim: command::AllocatorTrimState,
+    /// Rune: recorded command-list and command counts for the current submission cycle.
+    current_submission: command::SubmissionStats,
     pass: PassState,
     temp: Temp,
 
