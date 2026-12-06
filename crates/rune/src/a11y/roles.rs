@@ -206,6 +206,9 @@ pub(crate) const ROLES: &[RoleSpec] = &[
     RoleSpec::role("menubar", Role::MenuBar).aria_container(),
     RoleSpec::role("timer", Role::Timer),
     RoleSpec::role("meter", Role::Meter),
+    RoleSpec::role("description-list", Role::DescriptionList).container("dl"),
+    RoleSpec::role("term", Role::Term).container("dt"),
+    RoleSpec::role("definition", Role::Definition).container("dd"),
     RoleSpec::new("sidebar-grip", AkRole::Separator),
     RoleSpec::new("presentation", AkRole::Omit),
 ];
@@ -369,6 +372,8 @@ const fn ak_meta(role: Role) -> AkRoleMeta {
         Role::Dialog => D.focus("dialog"),
         Role::AlertDialog => D.focus("alertdialog"),
         Role::Region => D.focus("region"),
+        Role::Term => D.focus("term"),
+        Role::Definition => D.focus("definition"),
         Role::Image => D.focus("img"),
         _ => D,
     }
