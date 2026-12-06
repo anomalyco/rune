@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use rune::{El, Mods, PhysicalInput, PhysicalInputHandler, PhysicalKeyCode, Shortcut, ShortcutError, Tx, TxHandler};
 
-use crate::{Lens, OptionalLens, ShortcutChangeHandler, pin_lens, pin_opt_lens};
+use crate::{Lens, OptionalLens, ShortcutChangeHandler, pin_opt_lens};
 
 /// Default accessible placeholder / value when idle with no shortcut recorded.
 pub const DEFAULT_PLACEHOLDER: &str = "Record shortcut";
@@ -354,7 +354,8 @@ pub fn decorate_control(
 }
 
 /// Non-generic, type-erased companion to [`ShortcutRecorder<S>`] backed by
-/// [`Lens<ShortcutRecorderState>`] and [`ShortcutChangeHandler`].
+/// [`Lens<ShortcutRecorderState>`] (or [`OptionalLens<ShortcutRecorderState>`] via
+/// [`Self::with_optional_lens`]) and [`ShortcutChangeHandler`].
 pub struct ErasedShortcutRecorder {
     key: String,
     state: ShortcutRecorderState,
@@ -365,34 +366,47 @@ pub struct ErasedShortcutRecorder {
     recording_description: String,
     disabled: bool,
     unmodified: bool,
-    press_access: Lens<ShortcutRecorderState>,
+    press_access: OptionalLens<ShortcutRecorderState>,
     input_access: OptionalLens<ShortcutRecorderState>,
     change: Option<ShortcutChangeHandler>,
 }
 
 impl ErasedShortcutRecorder {
     /// Wraps `content` as a non-generic headless shortcut recorder keyed `key`.
+    ///
+    /// For tolerant dispatch when the active state may not match or the recorder slot may be
+    /// absent, use [`Self::with_optional_lens`].
     pub fn new(
         key: impl Into<String>,
         state: &ShortcutRecorderState,
         content: El,
         lens: Lens<ShortcutRecorderState>,
     ) -> Self {
-        let input_lens = Rc::clone(&lens);
-        Self::with_access(
-            key,
-            state,
-            content,
-            lens,
-            Rc::new(pin_opt_lens(move |s| Some(input_lens(s)))),
-        )
+        let opt = Rc::new(pin_opt_lens(move |s| Some(lens(s))));
+        Self::with_optional_lens(key, state, content, opt)
+    }
+
+    /// Wraps `content` as a non-generic headless shortcut recorder keyed `key` backed by a
+    /// tolerant [`OptionalLens<ShortcutRecorderState>`].
+    ///
+    /// When `lens` returns `None` (for example after a state/stage switch or when an optional
+    /// slot is absent), pressing silently no-ops and physical-input events decline (`false`)
+    /// without panicking.
+    pub fn with_optional_lens(
+        key: impl Into<String>,
+        state: &ShortcutRecorderState,
+        content: El,
+        lens: OptionalLens<ShortcutRecorderState>,
+    ) -> Self {
+        let input_access = Rc::clone(&lens);
+        Self::with_access(key, state, content, lens, input_access)
     }
 
     fn with_access(
         key: impl Into<String>,
         state: &ShortcutRecorderState,
         content: El,
-        press_access: Lens<ShortcutRecorderState>,
+        press_access: OptionalLens<ShortcutRecorderState>,
         input_access: OptionalLens<ShortcutRecorderState>,
     ) -> Self {
         Self {
@@ -450,7 +464,11 @@ impl ErasedShortcutRecorder {
         );
         if !disabled {
             let access = self.press_access;
-            control = control.on_press_handler(TxHandler::from_erased(move |s, _tx| access(s).begin()));
+            control = control.on_press_handler(TxHandler::from_erased(move |s, _tx| {
+                if let Some(st) = access(s) {
+                    st.begin();
+                }
+            }));
         }
         let access = self.input_access;
         let change = self.change;
@@ -495,7 +513,7 @@ impl<S: 'static> ShortcutRecorder<S> {
         access: ShortcutAccess<S>,
     ) -> Self {
         let input_access = Rc::clone(&access);
-        let press = Rc::new(pin_lens(move |s| access(s.downcast::<S>())));
+        let press = Rc::new(pin_opt_lens(move |s| Some(access(s.downcast::<S>()))));
         let input = Rc::new(pin_opt_lens(move |s| s.cast::<S>().map(|st| input_access(st))));
         Self(ErasedShortcutRecorder::with_access(key, state, content, press, input), PhantomData)
     }

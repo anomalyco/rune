@@ -45,10 +45,23 @@ use crate::{KeyEvent, MagnifyEvent, PhysicalInput, WheelEvent};
 pub struct TxHandler(pub(crate) PressFn);
 
 impl TxHandler {
-    /// Creates a `TxHandler` that downcasts the active state to `&mut S`.
+    /// Creates a `TxHandler` that downcasts the active state to `&mut S`, panicking on a state
+    /// type mismatch. Use [`Self::try_new`] to silently skip instead.
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         Self(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+    }
+
+    /// Creates a `TxHandler` using a checked cast to `&mut S` ([`StateAccess::cast`]), silently
+    /// skipping when no reachable state slot holds an `S` (matching
+    /// [`El::on_focus_lost`](crate::El::on_focus_lost)).
+    #[inline]
+    pub fn try_new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        Self(Rc::new(move |s, tx| {
+            if let Some(s) = s.cast::<S>() {
+                f(s, tx);
+            }
+        }))
     }
 
     /// Creates a state-independent `TxHandler` that works in any app.
