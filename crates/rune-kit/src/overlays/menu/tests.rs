@@ -656,8 +656,14 @@ fn styled_menu_matches_headless_menu_roles_keys_and_disabled_skip() {
     assert_eq!(s_export["description"], "Beta");
     assert!(has_state(s_export, "collapsed"));
 
-    // Keyboard Down from edit-item0 skips disabled edit-item1 -> edit-item2; Enter toggles wrap.
+    // First Down reveals the hidden focus highlight on edit-item0 after a non-keyboard open
+    // (matching NSMenu); second Down skips disabled edit-item1 -> edit-item2; Enter toggles wrap.
     assert!(find_key(&rt, "edit-item0").focused);
+    assert!(!find_key(&rt, "edit-item0").focus_visible);
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(find_key(&rt, "edit-item0").focused);
+    assert!(find_key(&rt, "edit-item0").focus_visible, "first Down reveals focus highlight");
     rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
     assert!(find_key(&rt, "edit-item2").focused, "Down must skip disabled edit-item1");
