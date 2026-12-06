@@ -12,7 +12,7 @@ default = ["embedded-fonts", "png", "svg", "rune-image/default"]
 # the bytes (about 1.25 MB native).
 embedded-fonts = []
 # Windows and macOS: link ICU4X's complex-script dictionaries instead of delegating to the OS
-# (`icu.dll` on Windows, `CFStringTokenizer` on macOS). On Windows this opts back into the ~2.0 MB
+# (`icu.dll` on Windows, `libicucore.A.dylib` on macOS). On Windows this opts back into the ~2.0 MB
 # word dictionaries (Server Core / pre-1903); Thai/Lao/Khmer/Burmese line dictionaries stay baked.
 # On macOS this opts back into the full ~3.8 MB CJK + Southeast Asian word and line dictionaries.
 # Other native platforms always link `parley/complex-scripts`.
@@ -53,7 +53,7 @@ zeroize = { workspace = true }
 # `complex-scripts`: Chinese and Japanese words (2.0 MB) and Thai, Lao, Khmer and Burmese words and
 # line breaks (1.8 MB); without them a Thai phrase never wraps and every CJK line logs a missing
 # segmentation model. A browser has its own (`Intl.Segmenter`, `segmenter/web.rs`), Windows has
-# its own (`icu.dll`, `segmenter/win32.rs`), and macOS has its own (`CFStringTokenizer`,
+# its own (`icu.dll`, `segmenter/win32.rs`), and macOS has its own (`libicucore.A.dylib`,
 # `segmenter/macos.rs`); none of them link `complex-scripts` by default.
 parley = { workspace = true, features = ["std", "complex-scripts"] }
 
@@ -77,10 +77,6 @@ objc2-core-text = { version = "0.3.2", default-features = false, features = ["st
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2-core-graphics = { workspace = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# `CFStringTokenizer` for `segmenter/macos.rs` (CJK and Southeast Asian word and line breaks).
-objc2-core-foundation = { workspace = true, features = ["CFStringTokenizer"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2 = { workspace = true }

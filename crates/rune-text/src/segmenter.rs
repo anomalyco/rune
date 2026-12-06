@@ -1,5 +1,5 @@
 //! Platform word segmentation for Parley dictionaries and double-click / accessibility word
-//! boundaries: `icu.dll` on Windows and `CFStringTokenizer` on macOS (unless
+//! boundaries: `icu.dll` on Windows and `libicucore.A.dylib` on macOS (unless
 //! `segmenter-dictionaries` is enabled), `Intl.Segmenter` on web, and ICU4X's compiled
 //! dictionaries on Linux, iOS and Android.
 
@@ -17,7 +17,7 @@ pub fn install() {
     win32::install();
 }
 
-/// Installs macOS's `CFStringTokenizer` dictionary segmenter into Parley.
+/// Installs macOS's system ICU (`libicucore.A.dylib`) dictionary segmenter into Parley.
 #[cfg(all(target_os = "macos", not(feature = "segmenter-dictionaries")))]
 #[doc(hidden)]
 pub fn install() {
@@ -40,8 +40,8 @@ pub fn install() {
 
 /// Where each of `text`'s words ends, in order, the last at `text.len()` (empty for empty `text`):
 /// ICU4X's dictionaries on Linux/iOS/Android (or when `segmenter-dictionaries` is enabled), the
-/// browser's (`Intl.Segmenter`) on web, Windows' own (`icu.dll`) on Windows, and CoreFoundation's
-/// `CFStringTokenizer` on macOS.
+/// browser's (`Intl.Segmenter`) on web, Windows' own (`icu.dll`) on Windows, and system ICU
+/// (`libicucore.A.dylib`) on macOS.
 #[doc(hidden)]
 pub fn words(text: &str) -> Vec<usize> {
     #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]

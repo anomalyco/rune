@@ -1,4 +1,4 @@
-//! Unit tests for platform segmenter helpers (cross-platform) and macOS `CFStringTokenizer`
+//! Unit tests for platform segmenter helpers (cross-platform) and macOS `libicucore`
 //! delegation (`#[cfg(target_os = "macos")]`).
 
 use super::*;
