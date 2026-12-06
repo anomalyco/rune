@@ -651,6 +651,7 @@ impl RuntimeCore {
         if self.pointer.autoscroll_press(button) { self.pointer.pos = Some((x, y)); return; }
         if self.pointer.press.is_held() { return; }
         let activation = Some(self.classify_mouse_press());
+        let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         if starts_gesture { self.queue_any_press(button, x, y, false, activation); }
         if button == PointerButton::Middle { self.tint_down(x, y, button); }
@@ -689,6 +690,9 @@ impl RuntimeCore {
         self.pointer.clear_press_clicks();
         let now = self.now_clock();
         self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation));
+        if prev_pos.is_some_and(|p| p != (x, y)) {
+            self.refresh_hover(x, y);
+        }
     }
 
     /// Element `i` opted in to `button` ([`El::pointer_buttons`]); every element takes the

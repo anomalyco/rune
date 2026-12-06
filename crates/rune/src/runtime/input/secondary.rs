@@ -194,6 +194,7 @@ impl RuntimeCore {
         self.interrupt_scroll_coast(None);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Secondary);
+        let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { return; }
         let activation = (!touch).then(|| self.classify_mouse_press());
@@ -231,6 +232,9 @@ impl RuntimeCore {
             Some(path) => capture::Secondary::Held { path, link: i.and_then(|i| self.secondary_link_kind_at(i, x, y)), left: false, activation },
             None => capture::Secondary::Up,
         });
+        if !touch && (self.pointer.secondary_held() || secondary_drag) && prev_pos.is_some_and(|p| p != (x, y)) {
+            self.refresh_hover(x, y);
+        }
         self.secondary_region_down(x, y, self.pointer.secondary_held() || secondary_drag);
         if let Some(control) = i.and_then(|i| self.secondary_focus_control(i)) {
             self.frame.queue.push(Action::FocusControl(control));
@@ -390,6 +394,9 @@ impl RuntimeCore {
                 }
                 _ => {}
             }
+        }
+        if !(left || drag_left) {
+            self.refresh_hover(x, y);
         }
         self.leave_after_release(left || drag_left);
     }

@@ -2,73 +2,9 @@
 //! delays, and the hover and press tracks hover styles and press scales animate.
 use super::*;
 
-/// Hover under a pointer that hasn't moved while layout carries content under it: a row
-/// expanding and the rows below sliding, a growth stack, a flight, a glide the app asked for.
-/// As on macOS, where tracking areas enter and exit as the mouse moves and re-sync once layout
-/// settles, hover doesn't light each row that passes: it waits for the motion to settle or the
-/// pointer to move. What leaves the tree or turns inert lets go at once, and presses are never
-/// held.
-#[derive(Default)]
-pub(in crate::runtime) struct HoverHold {
-    hold: Hold,
-    /// Scratch for the hover tracks `update_interaction` would change.
-    flips: Vec<Flip>,
-    /// True when `flips` and `candidates` were just computed by `refresh_hover_for_build`.
-    flips_ready: bool,
-    /// Scratch for what `hover_within` would become.
-    within: Within,
-    /// Visible (`paint.seen`) plus active/special node indices reused across hover passes.
-    candidates: Vec<u32>,
-    /// Nodes whose hover or press track target is currently non-rest, kept so an element that
-    /// scrolls offscreen still visits `update_interaction` to untint back to rest.
-    active_tracks: Vec<NodeId>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Hold {
-    /// Hover follows the pointer, and moving layout may hold it.
-    #[default]
-    Free,
-    /// The last pass held hover: moving layout carried an element whose hover would change.
-    Held,
-    /// The pointer moved, pressed or a hand scrolled while layout moved: hover follows the
-    /// pointer until the motion settles.
-    Released,
-}
-
-impl HoverHold {
-    /// The last pass held hover.
-    pub(in crate::runtime) fn held(&self) -> bool { self.hold == Hold::Held }
-
-    /// Hover follows the pointer until layout settles.
-    pub(in crate::runtime) fn released(&self) -> bool { self.hold == Hold::Released }
-
-    /// Notes whether this pass held hover. Released, nothing holds it.
-    fn set_held(&mut self, held: bool) {
-        if self.hold != Hold::Released { self.hold = if held { Hold::Held } else { Hold::Free }; }
-    }
-
-    /// The hand moved: with layout `moving`, hover follows the pointer until it settles.
-    fn release(&mut self, moving: bool) {
-        if self.hold != Hold::Released { self.hold = if moving { Hold::Released } else { Hold::Free }; }
-    }
-
-    /// Layout settled: a released hold may hold again.
-    fn settled(&mut self) {
-        if self.hold == Hold::Released { self.hold = Hold::Free; }
-    }
-}
-
-/// Node `i`'s hover track: where it would go, how, whether that changes it, and whether it
-/// lands now whatever the hold (a leave from an element turned inert). `member`: the track is
-/// the element's own group-style one (`El::group_motion`, `P_GROUP_LIT`), not its hover.
-#[derive(Clone, Copy)]
-struct Flip { i: usize, id: NodeId, on: bool, anim: Anim, changed: bool, now: bool, member: bool }
-
-/// What `hover_within` would become: the `on_hover_change` elements the pointer is inside
-/// (one node per path), and those of them entering.
-#[derive(Default)]
-struct Within { inside: Vec<usize>, entering: Vec<usize> }
+mod hold;
+pub(in crate::runtime) use hold::HoverHold;
+use hold::{Flip, Within};
 
 /// Viewport `s` moves content under a still pointer on its own at `now`: a glide, an app's
 /// instant scrolls frame after frame (a glide it steps itself), or slack letting rows down.
@@ -152,13 +88,34 @@ impl RuntimeCore {
         self.refresh_hover_inner(x, y, true)
     }
 
+    /// Whether node `i` may enter or remain in `hover_hit` / `hover_within` / `hover_alone`
+    /// while `captured` holds the pointer: the captured element, its ancestors, or a node that was
+    /// already active under the pointer when capture began.
+    #[inline]
+    fn capture_allows_within(&self, i: usize, captured: Option<&str>, already: bool) -> bool {
+        already || captured.is_none_or(|cap| holds(&self.tree.nodes[i].path, cap))
+    }
+
+    /// Whether node `i` may become the primary `hovered` target while `captured` holds the
+    /// pointer: the captured element itself, or a node already held as `pointer.hovered` when
+    /// capture began (avoiding flicker during an ancestor press).
+    #[inline]
+    fn capture_allows_hovered(&self, i: usize, captured: Option<&str>) -> bool {
+        let Some(cap) = captured else { return true };
+        let path = self.tree.nodes[i].path.as_str();
+        path == cap || self.pointer.hovered.as_deref() == Some(path)
+    }
+
     fn refresh_hover_inner(&mut self, x: f32, y: f32, for_build: bool) -> bool {
         self.pointer.hover_hold.flips_ready = false;
         if self.pointer.hover_hold.released() && !self.layout_moving() { self.pointer.hover_hold.settled(); }
         let touch = self.pointer.is_touch_input();
+        let captured = self.pointer.captured_path();
         let top = (!self.pointer.left()).then(|| self.top_hover_hit(x, y)).flatten();
-        let hover_top = (!touch).then_some(top).flatten();
-        let hovered = (!touch && !self.pointer.left()).then(|| self.hover_target(top, x, y)).flatten();
+        let hover_top = (!touch).then_some(top).flatten()
+            .filter(|&i| self.capture_allows_within(i, captured, self.pointer.hover_hit.as_deref() == Some(self.tree.nodes[i].path.as_str())));
+        let hovered = (!touch && !self.pointer.left()).then(|| self.hover_target(top, x, y)).flatten()
+            .filter(|&i| self.capture_allows_hovered(i, captured));
         // What `within_next` and `decide_hold` read under the pointer's own position.
         let tracked = self.within_tracked();
         let pos_top = if self.pointer.pos == Some((x, y)) { top }
@@ -201,7 +158,8 @@ impl RuntimeCore {
         let top = (!touch).then(|| self.pos_top()).flatten();
         let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
         self.within_next(top, &mut within);
-        let hovered = (!touch && !self.pointer.left()).then_some(self.pointer.pos).flatten().filter(|_| self.pointer.hover_may_hold()).and_then(|(x, y)| self.hover_target(top, x, y));
+        let captured = self.pointer.captured_path();
+        let hovered = (!touch && !self.pointer.left()).then_some(self.pointer.pos).flatten().filter(|_| self.pointer.hover_may_hold()).and_then(|(x, y)| self.hover_target(top, x, y)).filter(|&i| self.capture_allows_hovered(i, captured));
         let held = self.decide_hold(hovered, Some(&within), None, top);
         self.pointer.hover_hold.set_held(held);
         self.apply_within(&within.inside, held);
@@ -248,6 +206,7 @@ impl RuntimeCore {
     fn within_next(&self, top: Option<usize>, w: &mut Within) {
         w.inside.clear();
         w.entering.clear();
+        let captured = self.pointer.captured_path();
         let has = |inside: &[usize], path: &str| inside.iter().any(|&j| self.tree.nodes[j].path == path);
         if let Some(top) = top {
             for &(id, _) in self.hit.hits() {
@@ -257,7 +216,9 @@ impl RuntimeCore {
                     && self.node_holds(i, top)
                     && !has(&w.inside, &n.path)
                 {
-                    if !self.pointer.hover_within.contains(&n.path) { w.entering.push(i); }
+                    let already = self.pointer.hover_within.contains(&n.path);
+                    if !self.capture_allows_within(i, captured, already) { continue; }
+                    if !already { w.entering.push(i); }
                     w.inside.push(i);
                 }
             }
@@ -440,6 +401,12 @@ impl RuntimeCore {
                 let handler = cold.on_link_hover.clone()?;
                 if cold.links.is_empty() { return None; }
                 let k = self.link_at(i, x, y)?;
+                if let Some(cap) = self.pointer.captured_path()
+                    && cap != path
+                    && self.pointer.link_hover.as_deref().is_none_or(|cur| cur.path != path || cur.link_index != k)
+                {
+                    return None;
+                }
                 let id = self.tree.nodes[i].text.as_deref()?.cold.links.get(k)?.id.clone();
                 Some((i, k, id, handler, Some((x, y))))
             })
@@ -578,8 +545,16 @@ impl RuntimeCore {
     fn hovered_alone_in(&self, top: Option<usize>, candidates: &[u32]) -> Option<usize> {
         if !self.tree.has_hover_alone { return None; }
         self.pointer.pos?;
+        let captured = self.pointer.captured_path();
         candidates.iter().map(|&idx| idx as usize)
-            .filter(|&i| self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && self.pointer_hovers(i, top))
+            .filter(|&i| {
+                let n = &self.tree.nodes[i];
+                n.vis.cold.get().is_some_and(|c| c.hover_alone)
+                    && !self.subtree_exiting(i)
+                    && self.allowed(i)
+                    && self.pointer_hovers(i, top)
+                    && self.capture_allows_within(i, captured, self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0) > 0.0)
+            })
             .max_by_key(|&i| self.tree.nodes[i].path.len())
     }
 
@@ -598,11 +573,13 @@ impl RuntimeCore {
     /// The `hover_group_shared` keys of the elements under the pointer or holding keyboard focus.
     fn shared_hovered_in(&self, top: Option<usize>, candidates: &[u32]) -> Vec<Rc<str>> {
         if !self.tree.has_hover_share { return Vec::new(); }
+        let captured = self.pointer.captured_path();
         candidates.iter().map(|&idx| idx as usize)
             .filter_map(|i| {
                 let vc = self.tree.nodes[i].vis.cold.get()?;
                 let key = vc.hover_share.as_ref()?;
-                (!self.subtree_exiting(i) && self.allowed(i) && (self.pointer_hovers(i, top) || (!vc.hover_pointer_only && self.keyboard_within(i)))).then(|| key.clone())
+                let ptr = self.pointer_hovers(i, top) && captured.is_none_or(|cap| holds(&self.tree.nodes[i].path, cap));
+                (!self.subtree_exiting(i) && self.allowed(i) && (ptr || (!vc.hover_pointer_only && self.keyboard_within(i)))).then(|| key.clone())
             })
             .collect()
     }
@@ -778,7 +755,8 @@ impl RuntimeCore {
             let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
             let tracked = self.within_tracked();
             if tracked { self.within_next(top, &mut within); }
-            let hovered = (!self.pointer.left()).then_some(self.pointer.pos).flatten().filter(|_| self.pointer.hover_may_hold()).and_then(|(x, y)| self.hover_target(top, x, y));
+            let captured = self.pointer.captured_path();
+            let hovered = (!self.pointer.left()).then_some(self.pointer.pos).flatten().filter(|_| self.pointer.hover_may_hold()).and_then(|(x, y)| self.hover_target(top, x, y)).filter(|&i| self.capture_allows_hovered(i, captured));
             let held = self.decide_hold(hovered, tracked.then_some(&within), Some(&flips), top);
             self.pointer.hover_hold.within = within;
             active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);

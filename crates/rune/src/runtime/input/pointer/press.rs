@@ -140,6 +140,7 @@ impl RuntimeCore {
         self.drop_drag_out_request();
         // A host that didn't act on the last press's request mustn't get it with this one.
         self.host.titlebar.action = None;
+        let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         if starts_gesture { self.queue_any_press(crate::PointerButton::Primary, x, y, touch, activation); }
         // A press is the hand's: hover follows the pointer through moving layout.
@@ -209,6 +210,9 @@ impl RuntimeCore {
                 self.input_touch_down(ji, (x, y), now, second, link.filter(|_| ji == ti));
             } else {
                 self.input_down(ji, (x, y), now, second, link.filter(|_| ji == ti), ji == ti, activation);
+                if prev_pos.is_some_and(|p| p != (x, y)) {
+                    self.refresh_hover(x, y);
+                }
             }
             return true;
         }
@@ -234,6 +238,9 @@ impl RuntimeCore {
         let mut held = capture::Held::new(path.clone(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler).activation(activation);
         held.touch = touch;
         self.pointer.hold_press(held);
+        if !touch && prev_pos.is_some_and(|p| p != (x, y)) {
+            self.refresh_hover(x, y);
+        }
         if let Some(threshold) = app_drag_threshold {
             self.arm_app_drag(path, (x, y), threshold);
         }
@@ -344,7 +351,6 @@ impl RuntimeCore {
         let Some(held) = self.pointer.press.release(first) else { return false };
         let (inside, double) = (held.inside(), held.hit.second());
         let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, activation, .. } = *held;
-        if !left { self.refresh_hover_within(); }
         if moved { self.pointer.clear_press_clicks(); }
         if input_capture {
             if input_following
@@ -355,6 +361,7 @@ impl RuntimeCore {
             {
                 self.link_up(&path, k, x, y, button, activation);
             }
+            if !left { self.refresh_hover(x, y); }
             return moved;
         }
         let Some(i) = self.live_index(&path) else {
@@ -373,6 +380,7 @@ impl RuntimeCore {
                     activation,
                 );
             }
+            if !left { self.refresh_hover(x, y); }
             return moved;
         };
         let n = &self.tree.nodes[i];
@@ -409,6 +417,7 @@ impl RuntimeCore {
         if double_press {
             self.frame.queue.push_press(Action::DoublePress(path, held.touch, point), activation);
         }
+        if !left { self.refresh_hover(x, y); }
         moved
     }
 }
