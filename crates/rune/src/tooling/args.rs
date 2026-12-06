@@ -73,9 +73,10 @@ pub struct Args {
     pub(crate) crop_key: Option<String>,
     /// `--whole-window`: snapshots include the playground chrome; keyed crops search the whole window.
     pub(crate) whole_window: bool,
-    /// `--settle`: run up to 3 zero-dt passes at the `--snap`/`--tree` capture frame so layout
-    /// callbacks (`on_layout`, `on_layout_tx`, `on_screen_layout`, `on_drawn_layout`,
-    /// `drawn_rect_into`, `on_visible`) deliver and re-commit before capture.
+    /// `--settle`: run up to 3 zero-dt passes (and wait on `App::settle_ready` when installed)
+    /// before each captured `--snap`, `--tree`, `--video`, `--out`, `--strip`, or `--frames`
+    /// frame so layout callbacks (`on_layout`, `on_layout_tx`, `on_screen_layout`,
+    /// `on_drawn_layout`, `drawn_rect_into`, `on_visible`) and async updates settle before capture.
     pub(crate) settle: bool,
     /// `--html OUT.html`: write the scene as a static page (`tooling::html`).
     pub(crate) html: Option<PathBuf>,
@@ -349,7 +350,8 @@ impl Args {
         if self.max_duration.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--max-duration must be finite and above zero"); }
         if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some()) { return Err("clip capture flags require a headless run"); }
         if self.desktop.is_some() && (self.crop_key.is_some() || self.stage_only || self.until_idle.is_some() || self.clip_out.is_some() || self.list_stories.is_some()) { return Err("keyed crop, idle stop, clip metadata and story listing require a single-window capture; drop --desktop"); }
-        if self.settle && self.snap.is_none() && self.tree.is_none() { return Err("--settle needs --snap or --tree"); }
+        let settle_target = pixels || self.tree.is_some() || self.frames.is_some();
+        if self.settle && !settle_target { return Err("--settle needs --snap, --tree, --video, --out, --strip or --frames"); }
         if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
         if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
         if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }

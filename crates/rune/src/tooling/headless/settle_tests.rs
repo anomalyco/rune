@@ -582,3 +582,343 @@ fn settle_ready_bounds_wait_and_reports_timeout_in_tree_and_skips_without_flag()
     assert!(!called.load(std::sync::atomic::Ordering::SeqCst), "settle_ready must not run without --settle");
     assert!(raw.get("settle").is_none(), "tree without --settle must not include settle status");
 }
+
+#[test]
+fn should_settle_frame_matches_captured_frames_for_video_out_strip_and_frames() {
+    let settled_frames = |argv: &[&str]| -> Vec<usize> {
+        let args = crate::tooling::Args::parse_from(argv.iter().map(|s| (*s).to_owned()).collect());
+        let tl = super::super::Timeline::of(&args, &[]).unwrap();
+        let has_video = args.video.is_some();
+        (0..=tl.last_frame)
+            .filter(|&k| super::should_settle_frame(k, tl.start_frame, tl.frames, tl.snap_frame, &tl.tree_frames, &args, has_video))
+            .collect()
+    };
+
+    assert_eq!(settled_frames(&["--snap", "a.png", "--at", "0.3", "--fps", "10", "--settle"]), vec![3]);
+    assert_eq!(settled_frames(&["--tree", "a.json", "--tree-at", "0.1,0.3", "--fps", "10", "--settle"]), vec![0, 1, 3]);
+    assert_eq!(settled_frames(&["--video", "a.mp4", "--frames", "4", "--settle"]), vec![0, 1, 2, 3]);
+    assert_eq!(settled_frames(&["--video", "a.mp4", "--start", "0.2", "--frames", "3", "--fps", "10", "--settle"]), vec![2, 3, 4]);
+    assert_eq!(settled_frames(&["--video", "a.mp4", "--duration", "0.3", "--fps", "10", "--settle"]), vec![0, 1, 2]);
+    assert_eq!(settled_frames(&["--out", "dir", "--frames", "4", "--settle"]), vec![0, 1, 2, 3]);
+    assert_eq!(settled_frames(&["--out", "dir", "--frames", "4", "--every", "2", "--settle"]), vec![0, 2]);
+    assert_eq!(settled_frames(&["--strip", "s.png", "--frames", "4", "--every", "2", "--settle"]), vec![0, 2]);
+    assert_eq!(settled_frames(&["--out", "dir", "--frames", "4", "--every", "2", "--tree", "t.json", "--settle"]), vec![0, 2, 3]);
+    assert_eq!(settled_frames(&["--video", "a.mp4", "--out", "dir", "--frames", "4", "--every", "2", "--settle"]), vec![0, 1, 2, 3]);
+    assert_eq!(settled_frames(&["--frames", "3", "--settle"]), vec![0, 1, 2]);
+    assert_eq!(settled_frames(&["--frames", "3", "--start", "0.2", "--fps", "10", "--settle"]), vec![2, 3, 4]);
+    assert_eq!(settled_frames(&["--frames", "0", "--settle"]), Vec::<usize>::new());
+    assert_eq!(settled_frames(&["--frames", "0", "--snap", "a.png", "--settle"]), vec![0]);
+}
+
+#[test]
+fn settle_summary_records_counts_waits_and_timeout_line() {
+    let mut summary = super::SettleSummary::default();
+    assert!(summary.timeout_summary_line().is_none());
+    assert!(summary.to_json().is_none());
+
+    summary.record(super::SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 4.25 });
+    summary.record(super::SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 1.5 });
+    assert!(summary.timeout_summary_line().is_none());
+    assert_eq!(summary.to_json().unwrap()["frames"].as_u64(), Some(2));
+    assert_eq!(summary.to_json().unwrap()["timeouts"].as_u64(), Some(0));
+
+    summary.record(super::SettleReadyOutcome { ready: false, timed_out: true, wait_ms: 25.125 });
+    let line = summary.timeout_summary_line().expect("timeout summary line");
+    assert!(line.contains("1 of 3 frame(s)"), "unexpected line: {line}");
+    assert!(line.contains("total wait 30.9 ms"), "unexpected line: {line}");
+    assert!(line.contains("max 25.1 ms"), "unexpected line: {line}");
+    let json = summary.to_json().unwrap();
+    assert_eq!(json["frames"].as_u64(), Some(3));
+    assert_eq!(json["timeouts"].as_u64(), Some(1));
+    assert_eq!(json["maxWaitMs"].as_f64(), Some(25.125));
+}
+
+#[test]
+fn settle_ready_waits_per_frame_for_out_frames_without_advancing_clock() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+    use std::sync::{Arc, Mutex};
+
+    struct State {
+        req_tx: std::sync::mpsc::Sender<usize>,
+        requested: Option<usize>,
+        decoded: Option<usize>,
+        seen_times: Arc<Mutex<Vec<f64>>>,
+        ready_at: Arc<Mutex<Vec<(usize, f64)>>>,
+        current_t: f64,
+    }
+
+    fn poll(s: &mut State, t: f64, _: &mut crate::Tx) -> bool {
+        s.current_t = t;
+        s.seen_times.lock().unwrap().push(t);
+        let idx = (t * 10.0).round() as usize;
+        if s.requested != Some(idx) {
+            s.requested = Some(idx);
+            s.req_tx.send(idx).ok();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let fill = match s.decoded {
+            Some(0) => oklch(0.65, 0.22, 25.0),
+            Some(1) => oklch(0.75, 0.2, 145.0),
+            Some(2) => oklch(0.6, 0.22, 260.0),
+            _ => Color::BLACK,
+        };
+        el().key("frame-fill").w_full().h_full().fill(fill)
+    }
+
+    let dir = std::env::temp_dir().join(format!("rune-settle-out-frames-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run = |tag: &str, delays_ms: [u64; 3]| -> (Vec<image::RgbaImage>, Value, Vec<f64>, Vec<(usize, f64)>) {
+        let out = dir.join(tag);
+        let clip = dir.join(format!("{tag}.json"));
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<usize>();
+        let seen_times = Arc::new(Mutex::new(Vec::new()));
+        let ready_at = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_times.clone();
+        let ready_clone = ready_at.clone();
+
+        let mut spec = AppSpec::new("settle-out-frames", (16.0, 16.0), || unreachable!(), view);
+        spec.poll = Some(poll);
+        let app = App::new(spec)
+            .init(move || State {
+                req_tx,
+                requested: None,
+                decoded: None,
+                seen_times: seen_clone,
+                ready_at: ready_clone,
+                current_t: 0.0,
+            })
+            .settle_ready(std::time::Duration::from_secs(2), |s| {
+                let ready = s.requested.is_some() && s.decoded == s.requested;
+                if ready && let Some(idx) = s.decoded {
+                    let mut log = s.ready_at.lock().unwrap();
+                    if log.last().is_none_or(|&(last, _)| last != idx) {
+                        log.push((idx, s.current_t));
+                    }
+                }
+                ready
+            });
+        let handle = app.handle();
+        let worker = std::thread::spawn(move || {
+            while let Ok(idx) = req_rx.recv() {
+                std::thread::sleep(std::time::Duration::from_millis(delays_ms[idx]));
+                handle.update(move |s, _| s.decoded = Some(idx));
+            }
+        });
+        let args = crate::tooling::Args::parse_from(vec![
+            "--out".into(), out.to_string_lossy().into_owned(),
+            "--clip-out".into(), clip.to_string_lossy().into_owned(),
+            "--frames".into(), "3".into(),
+            "--fps".into(), "10".into(),
+            "--scale".into(), "1".into(),
+            "--settle".into(),
+        ]);
+        crate::tooling::headless(app, args);
+        worker.join().unwrap();
+
+        let imgs = (0..3)
+            .map(|i| image::open(out.join(format!("frame_{i:04}.png"))).unwrap().into_rgba8())
+            .collect();
+        let meta: Value = serde_json::from_str(&std::fs::read_to_string(&clip).unwrap()).unwrap();
+        let seen = seen_times.lock().unwrap().clone();
+        let ready = ready_at.lock().unwrap().clone();
+        (imgs, meta, seen, ready)
+    };
+
+    let (imgs_a, meta_a, seen_a, ready_a) = run("a", [25, 10, 20]);
+    let (imgs_b, meta_b, _seen_b, ready_b) = run("b", [10, 30, 10]);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(imgs_a, imgs_b, "runs with different async completion delays produce identical frames");
+    let p0 = imgs_a[0].get_pixel(8, 8).0;
+    let p1 = imgs_a[1].get_pixel(8, 8).0;
+    let p2 = imgs_a[2].get_pixel(8, 8).0;
+    assert!(p0[0] > 150 && p0[1] < 120 && p0[2] < 120, "frame 0 is red: {p0:?}");
+    assert!(p1[1] > 150 && p1[0] < 120 && p1[2] < 120, "frame 1 is green: {p1:?}");
+    assert!(p2[2] > 150 && p2[0] < 120, "frame 2 is blue: {p2:?}");
+
+    assert!(seen_a.windows(2).all(|w| w[1] >= w[0]), "virtual clock never regresses: {seen_a:?}");
+    assert!(
+        seen_a.iter().all(|&t| [0.0, 0.1, 0.2].iter().any(|&exp| (t - exp).abs() < 1e-6)),
+        "waiting on settle_ready must not advance virtual clock: {seen_a:?}",
+    );
+    for ready in [ready_a, ready_b] {
+        assert_eq!(ready.len(), 3);
+        for (idx, expected_t) in [(0, 0.0), (1, 0.1), (2, 0.2)] {
+            assert_eq!(ready[idx].0, idx);
+            assert!((ready[idx].1 - expected_t).abs() < 1e-6, "frame {idx} settled at wrong t: {:?}", ready[idx]);
+        }
+    }
+    for meta in [meta_a, meta_b] {
+        assert_eq!(meta["settle"]["frames"].as_u64(), Some(3));
+        assert_eq!(meta["settle"]["timeouts"].as_u64(), Some(0));
+        assert!(meta["settle"]["totalWaitMs"].as_f64().unwrap_or(0.0) >= 25.0);
+    }
+}
+
+#[test]
+fn settle_ready_bounds_per_frame_timeout_for_frames_and_skips_without_flag() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    struct State {
+        frame: Option<usize>,
+        frame2_ready: bool,
+    }
+
+    fn poll(s: &mut State, t: f64, _: &mut crate::Tx) -> bool {
+        let idx = (t * 10.0).round() as usize;
+        if s.frame != Some(idx) {
+            s.frame = Some(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("rune-settle-frames-timeout-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Bare --frames with --settle: frame 0 ready immediately, frame 1 times out, frame 2 waits and succeeds.
+    let clip = dir.join("clip.json");
+    let (kick_tx, kick_rx) = std::sync::mpsc::channel::<()>();
+    let mut kicked = false;
+    let frame2_settled = Arc::new(AtomicBool::new(false));
+    let frame2_flag = frame2_settled.clone();
+    let mut spec = AppSpec::new("settle-frames-timeout", (16.0, 16.0), || unreachable!(), |_, _| el().w(8.0).h(8.0));
+    spec.poll = Some(poll);
+    let app = App::new(spec)
+        .init(|| State { frame: None, frame2_ready: false })
+        .settle_ready(std::time::Duration::from_millis(40), move |s| match s.frame {
+            Some(0) => true,
+            Some(1) => false,
+            Some(2) => {
+                if !s.frame2_ready && !kicked {
+                    kicked = true;
+                    kick_tx.send(()).ok();
+                }
+                if s.frame2_ready {
+                    frame2_flag.store(true, Ordering::SeqCst);
+                }
+                s.frame2_ready
+            }
+            _ => true,
+        });
+    let handle = app.handle();
+    let worker = std::thread::spawn(move || {
+        if kick_rx.recv().is_ok() {
+            handle.update(|s, _| s.frame2_ready = true);
+        }
+    });
+    let started = crate::time::now();
+    crate::tooling::headless(app, crate::tooling::Args::parse_from(vec![
+        "--frames".into(), "3".into(),
+        "--fps".into(), "10".into(),
+        "--scale".into(), "1".into(),
+        "--clip-out".into(), clip.to_string_lossy().into_owned(),
+        "--settle".into(),
+    ]));
+    let elapsed = started.elapsed();
+    worker.join().unwrap();
+
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(&clip).unwrap()).unwrap();
+    assert_eq!(meta["settle"]["frames"].as_u64(), Some(3));
+    assert_eq!(meta["settle"]["timeouts"].as_u64(), Some(1));
+    assert!(meta["settle"]["maxWaitMs"].as_f64().unwrap_or(0.0) >= 30.0);
+    assert!(frame2_settled.load(Ordering::SeqCst), "frame 2 still waited for settle_ready after frame 1 timed out");
+    assert!(elapsed < std::time::Duration::from_secs(2), "per-frame timeout must bound wait: {elapsed:?}");
+
+    // 2. Without --settle: settle_ready is never invoked and clip sidecar omits settle summary.
+    let raw_out = dir.join("raw");
+    let raw_clip = dir.join("raw.json");
+    let called = Arc::new(AtomicBool::new(false));
+    let called_pred = called.clone();
+    let app = App::new(AppSpec::new("settle-frames-raw", (16.0, 16.0), || (), |_, _| el().w(8.0).h(8.0)))
+        .settle_ready(std::time::Duration::from_secs(10), move |_| {
+            called_pred.store(true, Ordering::SeqCst);
+            false
+        });
+    crate::tooling::headless(app, crate::tooling::Args::parse_from(vec![
+        "--out".into(), raw_out.to_string_lossy().into_owned(),
+        "--clip-out".into(), raw_clip.to_string_lossy().into_owned(),
+        "--frames".into(), "3".into(),
+        "--fps".into(), "10".into(),
+        "--scale".into(), "1".into(),
+    ]));
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&raw_clip).unwrap()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!called.load(Ordering::SeqCst), "settle_ready must not run without --settle");
+    assert!(raw.get("settle").is_none(), "clip sidecar without --settle must not include settle status");
+}
+
+#[test]
+fn settle_ready_waits_per_frame_for_video_when_ffmpeg_available() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    if !std::process::Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) { return; }
+    let _turn = crate::tooling::headless_run::test_turn();
+
+    struct State {
+        req_tx: std::sync::mpsc::Sender<usize>,
+        requested: Option<usize>,
+        decoded: Option<usize>,
+    }
+
+    fn poll(s: &mut State, t: f64, _: &mut crate::Tx) -> bool {
+        let idx = (t * 10.0).round() as usize;
+        if s.requested != Some(idx) {
+            s.requested = Some(idx);
+            s.req_tx.send(idx).ok();
+            true
+        } else {
+            false
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("rune-settle-video-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let video = dir.join("out.mp4");
+    let clip = dir.join("clip.json");
+
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<usize>();
+    let mut spec = AppSpec::new("settle-video", (32.0, 32.0), || unreachable!(), |s: &State, _| {
+        let fill = if s.decoded == s.requested { oklch(0.75, 0.2, 145.0) } else { Color::BLACK };
+        el().w_full().h_full().fill(fill)
+    });
+    spec.poll = Some(poll);
+    let app = App::new(spec)
+        .init(move || State { req_tx, requested: None, decoded: None })
+        .settle_ready(std::time::Duration::from_secs(2), |s| s.requested.is_some() && s.decoded == s.requested);
+    let handle = app.handle();
+    let worker = std::thread::spawn(move || {
+        while let Ok(idx) = req_rx.recv() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            handle.update(move |s, _| s.decoded = Some(idx));
+        }
+    });
+    crate::tooling::headless(app, crate::tooling::Args::parse_from(vec![
+        "--video".into(), video.to_string_lossy().into_owned(),
+        "--clip-out".into(), clip.to_string_lossy().into_owned(),
+        "--frames".into(), "3".into(),
+        "--fps".into(), "10".into(),
+        "--scale".into(), "1".into(),
+        "--settle".into(),
+    ]));
+    worker.join().unwrap();
+
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(&clip).unwrap()).unwrap();
+    assert_eq!(meta["framesWritten"].as_u64(), Some(3));
+    assert_eq!(meta["settle"]["frames"].as_u64(), Some(3));
+    assert_eq!(meta["settle"]["timeouts"].as_u64(), Some(0));
+    assert!(meta["settle"]["totalWaitMs"].as_f64().unwrap_or(0.0) >= 15.0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

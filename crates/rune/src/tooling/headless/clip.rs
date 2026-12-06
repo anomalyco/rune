@@ -47,7 +47,7 @@ pub(super) fn write(
         Kind::Mark(name) => Some(json!({ "name": name, "timeSec": ev.t, "frame": (ev.t * args.fps).round() as usize })),
         _ => None,
     }).collect();
-    let value = json!({
+    let mut value = json!({
         "scene": args.scene, "story": args.playground.as_ref().and_then(|s| s.as_deref()),
         "variant": args.variant, "sizePt": [state.size.0, state.size.1], "scale": state.scale,
         "pixelSize": [pixel_size.0, pixel_size.1], "cropPx": state.clip_crop.get(),
@@ -56,6 +56,9 @@ pub(super) fn write(
         "marks": marks, "idleAtFrame": idle_at, "animatingFrames": state.anim_ms.len(),
         "cpuMsP50": q(0.5), "cpuMsP95": q(0.95),
     });
+    if let Some(settle) = state.settle_summary.to_json() {
+        value["settle"] = settle;
+    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
@@ -87,6 +90,7 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
     if let Some(path) = &state.args.tree {
         let mut tree = crate::tooling::tree_json_core(rt, k as f64 * state.dt);
         if let Some(placed) = &state.placed { tree["placed"] = placed.clone(); }
+        if let Some(outcome) = state.settle_outcome { tree["settle"] = outcome.to_json(); }
         crate::tooling::apply_tree_hook(&mut tree);
         crate::tooling::try_write_tree_file(path, &tree.to_string())?;
     }

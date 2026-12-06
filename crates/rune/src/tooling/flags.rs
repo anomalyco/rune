@@ -216,7 +216,7 @@ define_flags! {
     Settle => {
         name: "--settle",
         value: FlagValue::None,
-        description: "settle layout callbacks (and App::settle_ready) before --snap/--tree capture",
+        description: "settle layout callbacks (and App::settle_ready) before each captured frame",
     },
     At => {
         name: "--at",
