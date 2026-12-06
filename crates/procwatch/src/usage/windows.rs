@@ -30,6 +30,90 @@ const _: () = assert!(size_of::<ProcessMemoryCountersEx>() == 44);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ProcessMemoryCountersEx>() == 80);
 
+/// Win32 `PROCESS_MEMORY_COUNTERS_EX2` (`psapi.h`, Windows 10 1903+ / Windows 11).
+///
+/// Extends [`ProcessMemoryCountersEx`] with `PrivateWorkingSetSize` (`SIZE_T`, matching Windows
+/// Task Manager's Memory column) and `SharedCommitUsage` (`ULONG64`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ProcessMemoryCountersEx2 {
+    pub cb: u32,
+    pub page_fault_count: u32,
+    pub peak_working_set_size: usize,
+    pub working_set_size: usize,
+    pub quota_peak_paged_pool_usage: usize,
+    pub quota_paged_pool_usage: usize,
+    pub quota_peak_non_paged_pool_usage: usize,
+    pub quota_non_paged_pool_usage: usize,
+    pub pagefile_usage: usize,
+    pub peak_pagefile_usage: usize,
+    pub private_usage: usize,
+    pub private_working_set_size: usize,
+    pub shared_commit_usage: u64,
+}
+
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(ProcessMemoryCountersEx2, cb) == offset_of!(ProcessMemoryCountersEx, cb));
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, page_fault_count)
+            == offset_of!(ProcessMemoryCountersEx, page_fault_count)
+    );
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, peak_working_set_size)
+            == offset_of!(ProcessMemoryCountersEx, peak_working_set_size)
+    );
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, working_set_size)
+            == offset_of!(ProcessMemoryCountersEx, working_set_size)
+    );
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, quota_peak_paged_pool_usage)
+            == offset_of!(ProcessMemoryCountersEx, quota_peak_paged_pool_usage)
+    );
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, quota_paged_pool_usage)
+            == offset_of!(ProcessMemoryCountersEx, quota_paged_pool_usage)
+    );
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, quota_peak_non_paged_pool_usage)
+            == offset_of!(ProcessMemoryCountersEx, quota_peak_non_paged_pool_usage)
+    );
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, quota_non_paged_pool_usage)
+            == offset_of!(ProcessMemoryCountersEx, quota_non_paged_pool_usage)
+    );
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, pagefile_usage)
+            == offset_of!(ProcessMemoryCountersEx, pagefile_usage)
+    );
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, peak_pagefile_usage)
+            == offset_of!(ProcessMemoryCountersEx, peak_pagefile_usage)
+    );
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, private_usage)
+            == offset_of!(ProcessMemoryCountersEx, private_usage)
+    );
+    assert!(
+        offset_of!(ProcessMemoryCountersEx2, private_working_set_size)
+            == size_of::<ProcessMemoryCountersEx>()
+    );
+};
+
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(size_of::<ProcessMemoryCountersEx2>() == 56);
+    assert!(std::mem::offset_of!(ProcessMemoryCountersEx2, private_working_set_size) == 44);
+    assert!(std::mem::offset_of!(ProcessMemoryCountersEx2, shared_commit_usage) == 48);
+};
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<ProcessMemoryCountersEx2>() == 96);
+    assert!(std::mem::offset_of!(ProcessMemoryCountersEx2, private_working_set_size) == 80);
+    assert!(std::mem::offset_of!(ProcessMemoryCountersEx2, shared_commit_usage) == 88);
+};
+
 /// Win32 `FILETIME` (`minwindef.h`): 100-nanosecond intervals split into low and high 32-bit halves.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,7 +129,7 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
     fn K32GetProcessMemoryInfo(
         process: *mut c_void,
-        ppsmem_counters: *mut ProcessMemoryCountersEx,
+        ppsmem_counters: *mut c_void,
         cb: u32,
     ) -> i32;
     fn GetProcessTimes(
@@ -61,7 +145,8 @@ pub(crate) fn usage() -> Usage {
     read_usage_with(
         |ptr, cb| {
             // SAFETY: `GetCurrentProcess` returns a pseudo-handle that must not be closed.
-            // `ptr` points to a valid `ProcessMemoryCountersEx` buffer of `cb` bytes.
+            // `read_with` always passes a writable `ProcessMemoryCountersEx2` or
+            // `ProcessMemoryCountersEx` buffer whose initialized `cb` equals the `cb` argument.
             unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), ptr, cb) }
         },
         |creation, exit, kernel, user| {
@@ -73,7 +158,7 @@ pub(crate) fn usage() -> Usage {
 }
 
 pub(crate) fn read_usage_with(
-    mem_call: impl FnOnce(*mut ProcessMemoryCountersEx, u32) -> i32,
+    mem_call: impl FnMut(*mut c_void, u32) -> i32,
     time_call: impl FnOnce(*mut FileTime, *mut FileTime, *mut FileTime, *mut FileTime) -> i32,
 ) -> Usage {
     let mut out = read_with(mem_call);
@@ -81,16 +166,33 @@ pub(crate) fn read_usage_with(
     out
 }
 
-pub(crate) fn read_with(
-    call: impl FnOnce(*mut ProcessMemoryCountersEx, u32) -> i32,
-) -> Usage {
-    let cb = size_of::<ProcessMemoryCountersEx>() as u32;
+pub(crate) fn read_with(mut call: impl FnMut(*mut c_void, u32) -> i32) -> Usage {
+    let cb_ex2 = size_of::<ProcessMemoryCountersEx2>() as u32;
+    let cb_ex = size_of::<ProcessMemoryCountersEx>() as u32;
+    let mut raw2 = MaybeUninit::<ProcessMemoryCountersEx2>::zeroed();
+    // SAFETY: `cb` is at offset 0 of `ProcessMemoryCountersEx2` and initialized before the FFI call.
+    unsafe {
+        (*raw2.as_mut_ptr()).cb = cb_ex2;
+    }
+    if call(raw2.as_mut_ptr().cast::<c_void>(), cb_ex2) != 0 {
+        // SAFETY: the buffer was zero-initialized before the call and `call` reported success.
+        let counters = unsafe { raw2.assume_init() };
+        return Usage {
+            resident: Some(counters.working_set_size as u64),
+            resident_peak: Some(counters.peak_working_set_size as u64),
+            private_commit: (counters.cb >= cb_ex).then_some(counters.private_usage as u64),
+            anonymous_resident: (counters.cb >= cb_ex2)
+                .then_some(counters.private_working_set_size as u64),
+            ..Usage::default()
+        };
+    }
+
     let mut raw = MaybeUninit::<ProcessMemoryCountersEx>::zeroed();
     // SAFETY: `cb` is at offset 0 of `ProcessMemoryCountersEx` and initialized before the FFI call.
     unsafe {
-        (*raw.as_mut_ptr()).cb = cb;
+        (*raw.as_mut_ptr()).cb = cb_ex;
     }
-    if call(raw.as_mut_ptr(), cb) == 0 {
+    if call(raw.as_mut_ptr().cast::<c_void>(), cb_ex) == 0 {
         return Usage::default();
     }
     // SAFETY: the buffer was zero-initialized before the call and `call` reported success.
@@ -98,7 +200,7 @@ pub(crate) fn read_with(
     Usage {
         resident: Some(counters.working_set_size as u64),
         resident_peak: Some(counters.peak_working_set_size as u64),
-        private_commit: (counters.cb >= cb).then_some(counters.private_usage as u64),
+        private_commit: (counters.cb >= cb_ex).then_some(counters.private_usage as u64),
         ..Usage::default()
     }
 }

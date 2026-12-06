@@ -173,32 +173,145 @@ fn usage_reads_windows_memory_counters() {
     let resident = u.resident.unwrap();
     let peak = u.resident_peak.unwrap();
     let private = u.private_commit.unwrap();
+    let pws = u.anonymous_resident.unwrap();
     assert!(resident > 0, "{u:?}");
     assert!(peak >= resident, "{u:?}");
     assert!(private > 0, "{u:?}");
+    assert!(pws > 0 && pws <= resident, "{u:?}");
     let cpu_before = u.cpu_time.unwrap();
     assert_cpu_time_advances(cpu_before);
     assert_eq!(u.footprint, None);
     assert_eq!(u.footprint_peak, None);
-    assert_eq!(u.anonymous_resident, None);
     assert_eq!(u.fds, None);
 }
 
 #[cfg(windows)]
 #[test]
 #[allow(unsafe_code)]
-fn windows_failed_call_never_reads_output() {
-    let u = usage::windows::read_with(|ptr, cb| {
-        assert_eq!(cb as usize, std::mem::size_of::<usage::windows::ProcessMemoryCountersEx>());
-        // SAFETY: `read_with` allocates and zero-initializes the buffer for this callback.
+fn windows_memory_counters_ex2_layout_and_fallback() {
+    use std::mem::{offset_of, size_of};
+    use usage::windows::{ProcessMemoryCountersEx, ProcessMemoryCountersEx2};
+
+    let cb_ex = size_of::<ProcessMemoryCountersEx>() as u32;
+    let cb_ex2 = size_of::<ProcessMemoryCountersEx2>() as u32;
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!((cb_ex, cb_ex2), (80, 96));
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!((cb_ex, cb_ex2), (44, 56));
+    assert_eq!(
+        offset_of!(ProcessMemoryCountersEx2, private_working_set_size),
+        size_of::<ProcessMemoryCountersEx>()
+    );
+    assert_eq!(
+        offset_of!(ProcessMemoryCountersEx2, shared_commit_usage),
+        size_of::<ProcessMemoryCountersEx>() + size_of::<usize>()
+    );
+
+    // Full EX2 fill populates anonymous_resident from PrivateWorkingSetSize.
+    let mut calls = Vec::new();
+    let full = usage::windows::read_with(|ptr, cb| {
+        calls.push(cb);
+        let p = ptr.cast::<ProcessMemoryCountersEx2>();
+        // SAFETY: `read_with` allocates and zero-initializes `ProcessMemoryCountersEx2` for `cb_ex2`.
         unsafe {
-            assert_eq!((*ptr).cb, cb);
-            (*ptr).working_set_size = 999;
-            (*ptr).peak_working_set_size = 999;
-            (*ptr).private_usage = 999;
+            assert_eq!((*p).cb, cb_ex2);
+            (*p).cb = cb_ex2;
+            (*p).working_set_size = 16_384;
+            (*p).peak_working_set_size = 32_768;
+            (*p).private_usage = 12_288;
+            (*p).private_working_set_size = 8_192;
+            (*p).shared_commit_usage = 4_096;
+        }
+        1
+    });
+    assert_eq!(calls, [cb_ex2]);
+    assert_eq!(full.resident, Some(16_384));
+    assert_eq!(full.resident_peak, Some(32_768));
+    assert_eq!(full.private_commit, Some(12_288));
+    assert_eq!(full.anonymous_resident, Some(8_192));
+
+    // EX2 succeeding with a truncated `cb` (EX-only) leaves anonymous_resident None without retry.
+    calls.clear();
+    let short = usage::windows::read_with(|ptr, cb| {
+        calls.push(cb);
+        let p = ptr.cast::<ProcessMemoryCountersEx2>();
+        // SAFETY: `read_with` allocates and zero-initializes `ProcessMemoryCountersEx2` for `cb_ex2`.
+        unsafe {
+            (*p).cb = cb_ex;
+            (*p).working_set_size = 16_384;
+            (*p).peak_working_set_size = 20_480;
+            (*p).private_usage = 10_240;
+            (*p).private_working_set_size = 999;
+        }
+        1
+    });
+    assert_eq!(calls, [cb_ex2]);
+    assert_eq!(short.resident, Some(16_384));
+    assert_eq!(short.private_commit, Some(10_240));
+    assert_eq!(short.anonymous_resident, None);
+
+    // When EX2 fails (older Windows), read_with falls back to EX cleanly.
+    calls.clear();
+    let fallback = usage::windows::read_with(|ptr, cb| {
+        calls.push(cb);
+        if cb == cb_ex2 {
+            return 0;
+        }
+        assert_eq!(cb, cb_ex);
+        let p = ptr.cast::<ProcessMemoryCountersEx>();
+        // SAFETY: `read_with` allocates and zero-initializes `ProcessMemoryCountersEx` for `cb_ex`.
+        unsafe {
+            assert_eq!((*p).cb, cb_ex);
+            (*p).cb = cb_ex;
+            (*p).working_set_size = 4_096;
+            (*p).peak_working_set_size = 8_192;
+            (*p).private_usage = 2_048;
+        }
+        1
+    });
+    assert_eq!(calls, [cb_ex2, cb_ex]);
+    assert_eq!(fallback.resident, Some(4_096));
+    assert_eq!(fallback.resident_peak, Some(8_192));
+    assert_eq!(fallback.private_commit, Some(2_048));
+    assert_eq!(fallback.anonymous_resident, None);
+}
+
+#[cfg(windows)]
+#[test]
+#[allow(unsafe_code)]
+fn windows_failed_call_never_reads_output() {
+    use std::mem::size_of;
+    use usage::windows::{ProcessMemoryCountersEx, ProcessMemoryCountersEx2};
+
+    let cb_ex2 = size_of::<ProcessMemoryCountersEx2>() as u32;
+    let cb_ex = size_of::<ProcessMemoryCountersEx>() as u32;
+    let mut seen = Vec::new();
+    let u = usage::windows::read_with(|ptr, cb| {
+        seen.push(cb);
+        if cb == cb_ex2 {
+            let p = ptr.cast::<ProcessMemoryCountersEx2>();
+            // SAFETY: `read_with` allocates and zero-initializes the EX2 buffer for this callback.
+            unsafe {
+                assert_eq!((*p).cb, cb);
+                (*p).working_set_size = 999;
+                (*p).peak_working_set_size = 999;
+                (*p).private_usage = 999;
+                (*p).private_working_set_size = 999;
+            }
+        } else {
+            assert_eq!(cb, cb_ex);
+            let p = ptr.cast::<ProcessMemoryCountersEx>();
+            // SAFETY: `read_with` allocates and zero-initializes the EX buffer for this callback.
+            unsafe {
+                assert_eq!((*p).cb, cb);
+                (*p).working_set_size = 999;
+                (*p).peak_working_set_size = 999;
+                (*p).private_usage = 999;
+            }
         }
         0
     });
+    assert_eq!(seen, [cb_ex2, cb_ex]);
     assert_eq!(u, Usage::default());
 }
 
@@ -264,12 +377,14 @@ fn windows_cpu_time_conversion_and_failure_isolation() {
     // CPU time read failure preserves memory counters.
     let mem_only = usage::windows::read_usage_with(
         |ptr, cb| {
-            // SAFETY: `read_with` allocates and zero-initializes `ptr` with `cb` bytes.
+            let p = ptr.cast::<usage::windows::ProcessMemoryCountersEx2>();
+            // SAFETY: `read_with` first passes a zero-initialized `ProcessMemoryCountersEx2` buffer.
             unsafe {
-                (*ptr).cb = cb;
-                (*ptr).working_set_size = 4096;
-                (*ptr).peak_working_set_size = 8192;
-                (*ptr).private_usage = 2048;
+                (*p).cb = cb;
+                (*p).working_set_size = 4096;
+                (*p).peak_working_set_size = 8192;
+                (*p).private_usage = 2048;
+                (*p).private_working_set_size = 1024;
             }
             1
         },
@@ -278,6 +393,7 @@ fn windows_cpu_time_conversion_and_failure_isolation() {
     assert_eq!(mem_only.resident, Some(4096));
     assert_eq!(mem_only.resident_peak, Some(8192));
     assert_eq!(mem_only.private_commit, Some(2048));
+    assert_eq!(mem_only.anonymous_resident, Some(1024));
     assert_eq!(mem_only.cpu_time, None);
 }
 

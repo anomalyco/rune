@@ -388,6 +388,10 @@ impl Inner {
         staging.oversized_active.store(self.oversized.is_active(), Ordering::Release);
         if matches!(effect, Some(oversized::Effect::Evict)) {
             self.oversized_free.clear();
+            // Drain already-returned chunks now that `oversized` is `Cold`: normal <= 4 MiB
+            // chunks move into `free`, while returned oversized buffers drop immediately instead
+            // of staying queued in `returned` across empty flushes until the next `stage` miss.
+            self.receive();
         }
         effect
     }

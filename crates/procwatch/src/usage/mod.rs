@@ -21,7 +21,14 @@ pub struct Usage {
     pub resident_peak: Option<u64>,
     /// Committed private memory in bytes (Windows `PrivateUsage`).
     pub private_commit: Option<u64>,
-    /// Anonymous resident memory in bytes (Linux `RssAnon`).
+    /// Private/anonymous resident memory in bytes: resident pages not shared with other processes.
+    ///
+    /// - Windows: `PrivateWorkingSetSize` from `PROCESS_MEMORY_COUNTERS_EX2` (matches Task
+    ///   Manager's Memory column; includes private copy-on-write dirtied pages in addition to
+    ///   private anonymous allocations). `None` on older Windows builds without `EX2`.
+    /// - Linux: `RssAnon` from `/proc/self/status` (anonymous resident pages, excluding
+    ///   file-backed mappings).
+    /// - macOS: `None` (use [`Self::footprint`]).
     pub anonymous_resident: Option<u64>,
     /// Open file descriptors, when available without walking threads.
     pub fds: Option<u32>,
@@ -34,7 +41,9 @@ pub struct Usage {
 ///
 /// - macOS: `footprint`, `footprint_peak`, `resident`, `cpu_time`, and `fds` via libproc
 ///   (`proc_pid_rusage` / `RUSAGE_INFO_V4` and `PROC_PIDLISTFDS`).
-/// - Windows: `resident` (working set), `resident_peak`, and `private_commit` via
+/// - Windows: `resident` (working set), `resident_peak`, `private_commit` (`PrivateUsage`), and
+///   `anonymous_resident` (`PrivateWorkingSetSize` via `PROCESS_MEMORY_COUNTERS_EX2`, falling
+///   back to `PROCESS_MEMORY_COUNTERS_EX` with `anonymous_resident: None` on older Windows) via
 ///   `K32GetProcessMemoryInfo`, plus `cpu_time` via `GetProcessTimes`.
 /// - Linux: `resident` (`VmRSS`), `resident_peak` (`VmHWM`), and `anonymous_resident` (`RssAnon`)
 ///   from `/proc/self/status`, plus `cpu_time` via `getrusage(RUSAGE_SELF)`.
