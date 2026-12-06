@@ -289,3 +289,50 @@ fn partial_scroll_remount_does_not_revive_cold_view_level_memos() {
     instant_update(&mut rt, |s| s.tab = 0);
     assert_eq!(TAB_A_BUILDS.get(), 3, "cold memo evicted after COLD_GRACE_COMMITS commits");
 }
+
+#[test]
+fn native_surface_memos_evict_immediately_on_unmount_without_marking_has_pixels() {
+    use crate::{NativeSurface, SurfaceFit};
+
+    struct App {
+        show: bool,
+        surface: NativeSurface,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(120.0, 120.0).children(s.show.then(|| {
+            let s1 = s.surface.clone();
+            let s2 = s.surface.clone();
+            let s3 = s.surface.clone();
+            col().key("wrap").children([
+                memo("plain-item", 0u32, || text("ok")),
+                memo("surf-root", 0u32, move || el().size(16.0, 16.0).native_surface(&s1, SurfaceFit::Fill)),
+                memo("surf-outer", 0u32, move || {
+                    let inner = s2.clone();
+                    col().child(memo("surf-inner", 0u32, move || {
+                        el().size(16.0, 16.0).native_surface(&inner, SurfaceFit::Contain)
+                    }))
+                }),
+                memo("surf-wrap-direct", 0u32, move || {
+                    let inner = s3.clone();
+                    memo("surf-leaf", 0u32, move || {
+                        col().child(el().size(16.0, 16.0).native_surface(&inner, SurfaceFit::Fill))
+                    })
+                }),
+            ])
+        }))
+    }
+
+    let mut rt = Runtime::new(
+        App { show: true, surface: NativeSurface::new() },
+        view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.commit.memo_len(), 6, "plain + 5 surface-bearing memos live");
+    assert!(!rt.commit.memo_has_pixels(), "has_surface must stay separate from has_pixels so drop_images stays image-only");
+
+    instant_update(&mut rt, |s| s.show = false);
+    assert_eq!(rt.commit.memo_len(), 1, "every direct, nested, and wrapped NativeSurface memo evicts immediately on unmount");
+    assert_eq!(rt.commit.memo_live_len(), 0);
+}

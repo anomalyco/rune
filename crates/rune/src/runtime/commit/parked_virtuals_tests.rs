@@ -267,3 +267,281 @@ fn sync_known_heights_skips_when_unchanged_and_invalidates_on_version_tracked_wi
     rt.frame(1.0 / 60.0);
     assert_eq!(HEIGHT_CALLS.get(), 0, "state_unchanged scroll commit skips scan even without explicit version");
 }
+
+#[test]
+fn restored_virtual_list_does_not_trust_state_unchanged_for_keys_or_heights() {
+    struct App {
+        tab: u8,
+        keys: Vec<String>,
+        heights: Vec<f32>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let body = if s.tab == 0 {
+            col().key("scroll-a").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                region_with("rows-a", s.keys.len(), || {
+                    col().w_full().growth(GrowthSpec::default())
+                        .virtual_rows(
+                            s.keys.len(),
+                            40.0,
+                            |s: &App, i| {
+                                KEY_CALLS.set(KEY_CALLS.get() + 1);
+                                Cow::Borrowed(s.keys[i].as_str())
+                            },
+                            |s: &App, i| el().w_full().h(s.heights[i]),
+                        )
+                        .virtual_row_heights(|s: &App, i| {
+                            HEIGHT_CALLS.set(HEIGHT_CALLS.get() + 1);
+                            s.heights[i]
+                        })
+                }),
+            )
+        } else {
+            col().key("other").w_full().h(200.0).child(text("b"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let keys: Vec<String> = (0..50).map(|i| format!("r{i}")).collect();
+    let heights = vec![50.0; 50];
+    let mut rt = Runtime::new(App { tab: 0, keys, heights }, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    instant_update(&mut rt, |s| s.tab = 1);
+    assert!(rt.commit.recent_virtuals.contains_key("root/scroll-a/rows-a"));
+
+    // Same-count reorder + offscreen height edit while parked, then restore with state_unchanged = true.
+    rt.state.keys.swap(0, 1);
+    rt.state.heights[0] = 77.0;
+    rt.state.heights[49] = 93.0;
+    rt.state.tab = 0;
+    KEY_CALLS.set(0);
+    HEIGHT_CALLS.set(0);
+    rt.commit.set_state_unchanged(true);
+    let mut tx = crate::Tx::default();
+    tx.instant();
+    rt.commit(&tx);
+
+    let v = &rt.commit.virtuals["root/scroll-a/rows-a"];
+    assert!(KEY_CALLS.get() > 0, "restored list must re-check keys even when state_unchanged is true");
+    assert_eq!(HEIGHT_CALLS.get(), 50, "restored list must re-scan heights even when state_unchanged is true");
+    assert_eq!(v.keys[0], "r1");
+    assert_eq!(v.keys[1], "r0");
+    assert_eq!(v.height("r1"), 77.0);
+    assert_eq!(v.height("r49"), 93.0);
+
+    // Same keys (same_keys == true) + same RowHeights::id() via cold region_with hit,
+    // only an offscreen height changed while parked -> must STILL re-scan heights under state_unchanged.
+    instant_update(&mut rt, |s| s.tab = 1);
+    rt.state.heights[49] = 111.0;
+    rt.state.tab = 0;
+    HEIGHT_CALLS.set(0);
+    rt.commit.set_state_unchanged(true);
+    rt.commit(&tx);
+    assert_eq!(HEIGHT_CALLS.get(), 50, "restored list must re-scan heights even when keys match and state_unchanged is true");
+    assert_eq!(rt.commit.virtuals["root/scroll-a/rows-a"].height("r49"), 111.0);
+}
+
+#[test]
+fn non_committing_content_height_probe_leaves_recent_virtuals_untouched() {
+    struct App {
+        tab: u8,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let body = if s.tab == 0 {
+            col().key("scroll-a").size(400.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                col().key("rows-a").w_full().growth(GrowthSpec::default())
+                    .virtual_rows(
+                        40,
+                        40.0,
+                        |_: &App, i| {
+                            KEY_CALLS.set(KEY_CALLS.get() + 1);
+                            Cow::Owned(format!("a-{i}"))
+                        },
+                        |_: &App, i| el().w_full().h(if i == 0 { 88.0 } else { 40.0 }),
+                    )
+                    .virtual_rows_version(1u64),
+            )
+        } else {
+            col().key("other").size(400.0, 200.0).child(text("b"))
+        };
+        col().key("root").w_full().h(200.0).child(body)
+    }
+
+    let mut rt = Runtime::new(App { tab: 0 }, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    instant_update(&mut rt, |s| s.tab = 1);
+    assert!(rt.commit.recent_virtuals.contains_key("root/scroll-a/rows-a"));
+
+    // Flip state without committing and run a non-committing probe (`measure_pass(..., false)`).
+    rt.state.tab = 0;
+    let _h = rt.content_height();
+    assert!(
+        rt.commit.recent_virtuals.contains_key("root/scroll-a/rows-a"),
+        "non-committing probe must not pop from recent_virtuals"
+    );
+    assert!(
+        !rt.commit.virtuals.contains_key("root/scroll-a/rows-a"),
+        "non-committing probe must not strand a temporary entry in commit.virtuals"
+    );
+
+    // Subsequent real commit still gets the warm parked hit with zero key scans!
+    KEY_CALLS.set(0);
+    let mut tx = crate::Tx::default();
+    tx.instant();
+    rt.commit(&tx);
+    assert_eq!(KEY_CALLS.get(), 0, "warm commit after probe still reuses parked keys");
+    assert_eq!(rt.commit.virtuals["root/scroll-a/rows-a"].height("a-0"), 88.0);
+}
+
+#[test]
+fn multi_pass_discard_measured_preserves_restored_cross_width_invalidation() {
+    struct App {
+        tab: u8,
+        expand_on_probe: bool,
+    }
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        let body = if s.tab == 0 {
+            let side_w = if s.expand_on_probe && cx.layout_size("tab-a-probe").is_some() { 120.0 } else { 0.0 };
+            crate::row().key("split").w_full().h(200.0).children([
+                el().key("side").w(side_w).h(200.0),
+                col().key("scroll-a").grow(1.0).min_w(0.0).h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                    col().key("rows-a").w_full().growth(GrowthSpec::default())
+                        .virtual_rows(
+                            80,
+                            40.0,
+                            |_: &App, i| Cow::Owned(format!("a-{i}")),
+                            |_: &App, i| el().w_full().h(if i == 70 { 120.0 } else { 40.0 }),
+                        )
+                        .virtual_rows_version(1u64),
+                ),
+                el().key("tab-a-probe").absolute(0.0, 0.0).size(1.0, 1.0),
+            ])
+        } else {
+            col().key("other").w_full().h(200.0).child(text("b"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt = Runtime::new(App { tab: 0, expand_on_probe: false }, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // Visit row 70 so it records measured height 120.0 at cross-width 400.0, then scroll back to top.
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_key_to("a-70", 0.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.virtuals["root/split/scroll-a/rows-a"].height("a-70"), 120.0);
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to("scroll-a", 0.0, 0.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.commit.virtuals["root/split/scroll-a/rows-a"].range.contains(&70));
+    assert_eq!(rt.commit.virtuals["root/split/scroll-a/rows-a"].height("a-70"), 120.0);
+
+    // Park tab A (measured at 400.0pt wide).
+    instant_update(&mut rt, |s| s.tab = 1);
+    assert!(rt.commit.recent_virtuals.contains_key("root/split/scroll-a/rows-a"));
+
+    // Return with expand_on_probe = true:
+    // Pass 1 sees layout_size("tab-a-probe") == None -> measures at 400.0 (matches parked 400.0!).
+    // settle_layout_reads discards Pass 1 and runs Pass 2 with side_w = 120.0 -> measures at 280.0!
+    instant_update(&mut rt, |s| {
+        s.expand_on_probe = true;
+        s.tab = 0;
+    });
+    let v = &rt.commit.virtuals["root/split/scroll-a/rows-a"];
+    assert!(!v.range.contains(&70), "row 70 stays offscreen at top");
+    assert_eq!(
+        v.height("a-70"),
+        40.0,
+        "restored_check_cross stayed armed across discard_measured and invalidated offscreen height when Pass 2 narrowed to 280pt"
+    );
+}
+
+#[test]
+fn unmount_during_scale_change_parks_with_prior_measured_env_and_invalidates_on_return() {
+    struct App {
+        tab: u8,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let body = if s.tab == 0 {
+            col().key("scroll-a").size(400.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                col().key("rows-a").w_full().growth(GrowthSpec::default())
+                    .virtual_rows(
+                        80,
+                        40.0,
+                        |_: &App, i| Cow::Owned(format!("a-{i}")),
+                        |_: &App, i| el().w_full().h(if i == 70 { 120.0 } else { 40.0 }),
+                    )
+                    .virtual_rows_version(1u64),
+            )
+        } else {
+            col().key("other").size(400.0, 200.0).child(text("b"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt = Runtime::new(App { tab: 0 }, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // Measure row 70 at scale 1.0, then scroll back to top so row 70 is offscreen.
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_key_to("a-70", 0.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.virtuals["root/scroll-a/rows-a"].height("a-70"), 120.0);
+    rt.update_if(|_, tx| {
+        tx.instant();
+        tx.scroll_to("scroll-a", 0.0, 0.0);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.commit.virtuals["root/scroll-a/rows-a"].range.contains(&70));
+
+    // Change scale to 2.0 AND unmount tab A on the same frame: must park with measured_env (scale 1.0), not unmount env (2.0).
+    rt.set_viewport((400.0, 200.0), 2.0);
+    instant_update(&mut rt, |s| s.tab = 1);
+    assert!(rt.commit.recent_virtuals.contains_key("root/scroll-a/rows-a"));
+
+    // Return to tab A at scale 2.0: stale scale 1.0 offscreen height must be invalidated back to estimate 40.0.
+    instant_update(&mut rt, |s| s.tab = 0);
+    let v = &rt.commit.virtuals["root/scroll-a/rows-a"];
+    assert!(!v.range.contains(&70));
+    assert_eq!(v.height("a-70"), 40.0, "stale scale-1.0 measured height invalidated when returning at scale 2.0");
+}
+
+#[test]
+fn note_measured_cross_populates_none_stamp_and_clears_on_width_change() {
+    use crate::el::virtual_list::{KnownHeightsKey, VirtualList, norm_f32_bits};
+    use crate::el::virtual_rows::RowHeights;
+
+    let mut v = VirtualList::default();
+    v.set_keys_deduping(vec!["a".into(), "b".into()], 1, None, false);
+    let heights = RowHeights::new(|_: &(), _| Some(50.0f32));
+    let unit = ();
+    let state = crate::states::StatesRef::one(&unit);
+    let key = KnownHeightsKey {
+        version: Some(1),
+        whole_rows: false,
+        scale_bits: norm_f32_bits(1.0),
+        zoom_bits: norm_f32_bits(1.0),
+        text_scale_bits: norm_f32_bits(1.0),
+        languages_gen: 0,
+        icon_swap: 0,
+        text_epoch: 0,
+        bound_bits: (u32::MAX, norm_f32_bits(400.0), norm_f32_bits(400.0)),
+        committed_cross_bits: None,
+    };
+    v.sync_known_heights_checked(Some(&heights), state, key, false, None, false);
+    assert!(v.has_heights_stamp(), "stamp created with committed_cross_bits = None");
+
+    v.note_measured_cross(400.0);
+    assert!(v.has_heights_stamp(), "first layout populates committed_cross_bits without clearing stamp");
+
+    v.note_measured_cross(320.0);
+    assert!(!v.has_heights_stamp(), "second layout at different width clears stamp even when initial committed_cross_bits was None");
+}

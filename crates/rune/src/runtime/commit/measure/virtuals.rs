@@ -10,6 +10,7 @@ impl Measurement<'_> {
     /// above the viewport adjust the scroll offset by exactly the same amount.
     pub(in crate::runtime) fn measure_virtuals(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>) -> bool {
         let mut retry = false;
+        let park_env = self.committing.then(|| keeps::park_env(self));
         for (path, v) in self.virtuals.iter_mut() {
             let Some(ci) = node_at(self.path_ids, self.node_index, nodes, path, |n| n.virtual_list) else { continue };
             if v.is_grid() {
@@ -48,7 +49,7 @@ impl Measurement<'_> {
                     }
                 }
             }
-            v.note_measured_cross(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w });
+            if let Some(env) = park_env { v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env); }
             let Some(si) = node_at(self.path_ids, self.node_index, nodes, &v.scroll_path, |_| true) else { continue };
             let scroll = &nodes[si];
             let Some(scroll_spec) = scroll.scroll else { continue };
@@ -249,12 +250,7 @@ impl Measurement<'_> {
         };
         let list = self.committed_node(path);
         let park_env = keeps::park_env(self);
-        let restored = if !self.virtuals.contains_key(path) {
-            let parked = self.recent_virtuals.take(path, horizontal, park_env);
-            let hit = parked.is_some();
-            self.virtuals.insert(path.to_owned(), parked.unwrap_or_default());
-            hit
-        } else { false };
+        let restored = keeps::ensure_virtual(self, path, horizontal, park_env);
         let v = self.virtuals.get_mut(path).expect("inserted above");
         let whole_rows = !horizontal && grid_spec.is_none() && el.style.whole_rows_column();
         let estimate = if whole_rows { (estimate + 0.5).floor() } else { estimate };
@@ -337,7 +333,7 @@ impl Measurement<'_> {
         let prev_version = v.keys_version;
         let same = match source {
             Some(rows) => rows.count == v.keys.len()
-                && (self.state_unchanged || (version.is_some() && version == prev_version) || (0..rows.count).all(|i| (rows.key)(state, i) == v.keys[i])),
+                && ((!restored && self.state_unchanged) || (version.is_some() && version == prev_version) || (0..rows.count).all(|i| (rows.key)(state, i) == v.keys[i])),
             None => v.same_keys(el.children.iter().map(|c| c.key.as_deref())),
         };
         v.keys_version = version;
@@ -407,7 +403,7 @@ impl Measurement<'_> {
         v.set_estimate(estimate);
         let committed_cross = list.map(|li| if horizontal { self.nodes[li].local.h } else { self.nodes[li].local.w });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
-        let heights_changed = v.sync_known_heights_checked(el.cold.virtual_row_heights.as_ref(), state, heights_key, same, appended_from, self.state_unchanged || !self.pass.trusts_estimates());
+        let heights_changed = v.sync_known_heights_checked(el.cold.virtual_row_heights.as_ref(), state, heights_key, same, appended_from, !restored && (self.state_unchanged || !self.pass.trusts_estimates()));
         v.anchor = anchor;
         let owned = self.scroll_requests.owns(scroll_path);
         let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)

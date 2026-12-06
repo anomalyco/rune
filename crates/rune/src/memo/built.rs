@@ -27,6 +27,8 @@ pub(crate) struct Shared {
     /// Whether any descendant holds a `Pixels` / `Image` handle (`El::pixels`, `El::image_menu`,
     /// inline/pill image, or `El::pill_image`).
     pub(crate) has_pixels: bool,
+    /// Whether any descendant holds a `NativeSurface` / video stream handle (`El::native_surface` / `El::video`).
+    pub(crate) has_surface: bool,
 }
 
 impl El {
@@ -123,6 +125,18 @@ pub(crate) fn el_has_pixels(el: &El) -> bool {
         || el.children.iter().any(el_has_pixels)
 }
 
+/// Whether `el` itself (excluding children) holds a `NativeSurface` / video stream handle.
+fn own_has_surface(el: &El) -> bool {
+    el.vis.cold.get().is_some_and(|v| v.surface.is_some())
+}
+
+/// Whether `el` or anything under it holds a `NativeSurface` / video stream handle.
+fn el_has_surface(el: &El) -> bool {
+    own_has_surface(el)
+        || el.memo_children().is_some_and(|m| m.has_surface)
+        || el.children.iter().any(el_has_surface)
+}
+
 /// Whether `el` or anything under it is a focused field.
 pub(crate) fn has_focused_input(el: &El) -> bool {
     el.cold.input.as_ref().is_some_and(|i| i.edit.focused)
@@ -139,6 +153,8 @@ pub(crate) struct Built {
     pub(crate) has_path_bind: bool,
     /// Whether the root or any descendant holds a `Pixels` / `Image` handle.
     pub(crate) has_pixels: bool,
+    /// Whether the root or any descendant holds a `NativeSurface` / video stream handle.
+    pub(crate) has_surface: bool,
     /// Built by a [`region`](super::region): what it shows is what it read, so its virtual lists'
     /// rows can be kept with it while their reads hold.
     pub(crate) region: bool,
@@ -165,14 +181,16 @@ impl Built {
             let reusable = !duplicate_keys && children.iter().all(el_flatten_reusable);
             let has_path_bind = children.iter().any(has_path_bind);
             let has_pixels = children.iter().any(el_has_pixels);
-            Rc::new(Shared { children, focused_input, duplicate_keys, has_virtual, reusable, has_path_bind, has_pixels })
+            let has_surface = children.iter().any(el_has_surface);
+            Rc::new(Shared { children, focused_input, duplicate_keys, has_virtual, reusable, has_path_bind, has_pixels, has_surface })
         };
         el.flags.set(ElFlags::HAS_VIRTUAL, el.cold.virtual_estimate.is_some() || el.cold.virtual_items.is_some());
         let reusable = shared.reusable && !shared.duplicate_keys && el_flatten_reusable(&el);
         let has_path_bind = shared.has_path_bind || el.cold.get().is_some_and(|c| c.on_path.is_some());
         let has_pixels = shared.has_pixels || own_has_pixels(&el);
+        let has_surface = shared.has_surface || own_has_surface(&el);
         let id = NEXT_BUILT_ID.fetch_add(1, Ordering::Relaxed);
-        (Rc::new(Built { id, reusable, has_path_bind, has_pixels, region, root: el, children: shared }), key)
+        (Rc::new(Built { id, reusable, has_path_bind, has_pixels, has_surface, region, root: el, children: shared }), key)
     }
 
     /// The root, with its children shared rather than copied.

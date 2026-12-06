@@ -131,22 +131,11 @@ impl RuntimeCore {
                     detached.push((path.clone(), node.is_some()));
                 }
             }
-            if !detached.is_empty() {
-                let icon_swap = crate::memo::hash_of(&crate::text::icon::swap_state());
-                let park_env = parked_virtuals::VirtualParkEnv::new(
-                    self.env.scale,
-                    self.host.zoom.k,
-                    self.host.system_text_scale,
-                    self.host.languages_gen,
-                    icon_swap,
-                    self.viewport,
-                );
-                for (path, reused_non_virtual) in detached {
-                    if let Some(list) = self.commit.virtuals.remove(&path)
-                        && !reused_non_virtual
-                    {
-                        self.commit.recent_virtuals.park(path, list, park_env);
-                    }
+            for (path, reused_non_virtual) in detached {
+                if let Some(list) = self.commit.virtuals.remove(&path)
+                    && !reused_non_virtual
+                {
+                    self.commit.recent_virtuals.park(path, list);
                 }
             }
         }

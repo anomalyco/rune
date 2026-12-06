@@ -3,10 +3,14 @@
 //! re-collection (`0..rows.count`), deduplication and height re-measurement.
 //!
 //! Parked tables live outside `CommitState::virtuals` so mounted-only invariants in `apply`,
-//! selection, accessibility, remount eligibility and prune tests stay unchanged. All parked
-//! tables are flushed immediately on `CommitState::rest()` and `CommitState::clear_memo()`.
+//! selection, accessibility, remount eligibility and prune tests stay unchanged. Each table
+//! remembers the exact [`VirtualParkEnv`] under which its `measured` heights were laid out
+//! (stored inside `VirtualList::heights_cache`) rather than the unmount commit's environment.
+//! All parked tables are flushed immediately on `CommitState::rest()` and
+//! `CommitState::clear_memo()`.
 
-use crate::el::virtual_list::{VirtualList, norm_f32_bits};
+use crate::el::virtual_list::{VirtualList, VirtualParkEnv};
+use crate::runtime::HashMap;
 
 /// Maximum number of recently-unmounted virtual tables retained across tabs.
 pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 16;
@@ -14,76 +18,33 @@ pub(in crate::runtime) const RECENT_VIRTUALS_CAP: usize = 16;
 /// Upper bound on total row keys held across all parked virtual tables.
 pub(in crate::runtime) const RECENT_VIRTUALS_MAX_KEYS: usize = 65_536;
 
-/// Display/layout environment snapshot used to invalidate parked row measurements when DPI scale,
-/// zoom, OS text scale, languages, icon swap size, or cross-axis viewport dimension changed while
-/// a tab was unmounted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::runtime) struct VirtualParkEnv {
-    pub scale_bits: u32,
-    pub zoom_bits: u32,
-    pub text_scale_bits: u32,
-    pub languages_gen: u64,
-    pub icon_swap: u64,
-    pub viewport_bits: (u32, u32),
-}
-
-impl VirtualParkEnv {
-    #[inline]
-    pub(in crate::runtime) fn new(
-        scale: f32,
-        zoom: f32,
-        text_scale: f32,
-        languages_gen: u64,
-        icon_swap: u64,
-        viewport: (f32, f32),
-    ) -> Self {
-        Self {
-            scale_bits: norm_f32_bits(scale),
-            zoom_bits: norm_f32_bits(zoom),
-            text_scale_bits: norm_f32_bits(text_scale),
-            languages_gen,
-            icon_swap,
-            viewport_bits: (norm_f32_bits(viewport.0), norm_f32_bits(viewport.1)),
-        }
-    }
-
-    #[inline]
-    fn metrics_match(self, other: Self, horizontal: bool) -> bool {
-        self.scale_bits == other.scale_bits
-            && self.zoom_bits == other.zoom_bits
-            && self.text_scale_bits == other.text_scale_bits
-            && self.languages_gen == other.languages_gen
-            && self.icon_swap == other.icon_swap
-            && if horizontal {
-                self.viewport_bits.1 == other.viewport_bits.1
-            } else {
-                self.viewport_bits.0 == other.viewport_bits.0
-            }
-    }
-}
-
 struct ParkedVirtual {
     path: String,
     list: VirtualList,
-    env: VirtualParkEnv,
 }
 
-/// Small oldest-first LRU cache of recently-unmounted [`VirtualList`] tables (newest at back).
+/// Small oldest-first LRU cache of recently-unmounted [`VirtualList`] tables (newest at back),
+/// plus temporary non-committing probe paths rolled back in `CommitState::discard_measured`.
 #[derive(Default)]
 pub(crate) struct RecentVirtuals {
     entries: Vec<ParkedVirtual>,
     total_keys: usize,
+    probe_paths: Vec<String>,
 }
 
 impl RecentVirtuals {
     /// Scrubs all mounted/closure/resource state from `list` and parks its reusable key/height
-    /// tables under `path`. Empty lists or lists larger than [`RECENT_VIRTUALS_MAX_KEYS`] are
-    /// dropped without parking.
-    pub(in crate::runtime) fn park(&mut self, path: String, mut list: VirtualList, env: VirtualParkEnv) {
+    /// tables under `path`. If `list` has no uniform `measured_env` (never laid out, or mixed
+    /// across environments while live), stale `measured` heights are invalidated immediately so
+    /// only `keys`/`places`/`known` are retained.
+    pub(in crate::runtime) fn park(&mut self, path: String, mut list: VirtualList) {
         self.remove_path(&path);
         let keys_len = list.keys.len();
         if keys_len == 0 || keys_len > RECENT_VIRTUALS_MAX_KEYS {
             return;
+        }
+        if list.measured_env().is_none() {
+            list.invalidate_measured(false);
         }
         list.prepare_for_park();
         while !self.entries.is_empty()
@@ -94,11 +55,12 @@ impl RecentVirtuals {
             self.total_keys = self.total_keys.saturating_sub(evicted.list.keys.len());
         }
         self.total_keys += keys_len;
-        self.entries.push(ParkedVirtual { path, list, env });
+        self.entries.push(ParkedVirtual { path, list });
     }
 
-    /// Pops a parked table for `path`, invalidating stale `measured` heights if orientation or
-    /// display/cross-axis metrics changed while unmounted (keeping `keys`/`places` intact).
+    /// Pops a parked table for `path` and marks it `restored_pending` for the active commit,
+    /// invalidating stale `measured` heights if orientation or display/cross-axis metrics changed
+    /// since the table's recorded `measured_env` (keeping `keys`/`places` intact).
     pub(in crate::runtime) fn take(
         &mut self,
         path: &str,
@@ -108,14 +70,22 @@ impl RecentVirtuals {
         let idx = self.entries.iter().position(|e| e.path == path)?;
         let mut entry = self.entries.remove(idx);
         self.total_keys = self.total_keys.saturating_sub(entry.list.keys.len());
-        if entry.list.horizontal != horizontal {
-            entry.list.invalidate_measured(true);
-        } else if !entry.env.metrics_match(env, horizontal) {
-            entry.list.invalidate_measured(false);
-        } else {
-            entry.list.arm_restored_cross_check();
-        }
+        entry.list.mark_restored(horizontal, env);
         Some(entry.list)
+    }
+
+    /// Records a temporary `VirtualList` inserted into `CommitState::virtuals` by a
+    /// non-committing `measure_pass(..., false)` probe (`content_height` / `measure_content`) so
+    /// `rollback_probes` removes it in `discard_measured` without shadowing any parked entry.
+    pub(in crate::runtime) fn note_probe(&mut self, path: &str) {
+        self.probe_paths.push(path.to_owned());
+    }
+
+    /// Removes any temporary non-committing probe entries added to `virtuals`.
+    pub(in crate::runtime) fn rollback_probes(&mut self, virtuals: &mut HashMap<String, VirtualList>) {
+        for path in self.probe_paths.drain(..) {
+            virtuals.remove(&path);
+        }
     }
 
     /// Drops any parked table whose path satisfies `drop_if` (e.g. reused by a non-virtual node).
@@ -139,6 +109,8 @@ impl RecentVirtuals {
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.total_keys = 0;
+        self.probe_paths.clear();
+        self.probe_paths.shrink_to_fit();
     }
 
     fn remove_path(&mut self, path: &str) {

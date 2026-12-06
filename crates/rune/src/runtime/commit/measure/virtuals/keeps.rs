@@ -33,22 +33,52 @@ fn has_offscreen_pin(v: &crate::el::virtual_list::VirtualList) -> bool {
 }
 
 #[inline]
-pub(super) fn park_env(m: &crate::runtime::commit::Measurement<'_>) -> crate::runtime::commit::parked_virtuals::VirtualParkEnv {
+pub(super) fn park_env(m: &crate::runtime::commit::Measurement<'_>) -> crate::el::virtual_list::VirtualParkEnv {
     let icon_swap = crate::memo::hash_of(&crate::text::icon::swap_state());
-    crate::runtime::commit::parked_virtuals::VirtualParkEnv::new(
+    crate::el::virtual_list::VirtualParkEnv::new(
         m.env.scale,
         m.zoom,
         m.system_text_scale,
         m.languages_gen,
         icon_swap,
+        m.text_epoch,
         m.viewport,
     )
+}
+
+/// Ensures `m.virtuals` has an entry at `path`, popping from `recent_virtuals` only on
+/// committing passes (and tagging non-committing probes for rollback in `discard_measured`).
+/// Returns `true` while the entry was restored during this commit and has not yet committed
+/// via `commit_mounted()`, revalidating its env across multi-pass retries (`apply_zoom`, etc.).
+pub(super) fn ensure_virtual(
+    m: &mut crate::runtime::commit::Measurement<'_>,
+    path: &str,
+    horizontal: bool,
+    env: crate::el::virtual_list::VirtualParkEnv,
+) -> bool {
+    if let Some(v) = m.virtuals.get_mut(path) {
+        if v.is_restored_pending() {
+            v.revalidate_restored(horizontal, env);
+            return true;
+        }
+        return false;
+    }
+    if m.committing {
+        let parked = m.recent_virtuals.take(path, horizontal, env);
+        let hit = parked.is_some();
+        m.virtuals.insert(path.to_owned(), parked.unwrap_or_default());
+        hit
+    } else {
+        m.virtuals.insert(path.to_owned(), Default::default());
+        m.recent_virtuals.note_probe(path);
+        false
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn known_heights_key(
-    env: crate::runtime::commit::parked_virtuals::VirtualParkEnv,
+    env: crate::el::virtual_list::VirtualParkEnv,
     version: Option<u64>,
     whole_rows: bool,
     horizontal: bool,
@@ -71,6 +101,7 @@ pub(super) fn known_heights_key(
         text_scale_bits: env.text_scale_bits,
         languages_gen: env.languages_gen,
         icon_swap: env.icon_swap,
+        text_epoch: env.text_epoch,
         bound_bits,
         committed_cross_bits: committed_cross.filter(|&c| c > 0.0 && c.is_finite()).map(norm_f32_bits),
     }

@@ -79,7 +79,7 @@ impl MemoCache {
                 e.cold_since = 0;
                 return true;
             }
-            if grace == 0 || max_cold == 0 || e.built.has_pixels {
+            if grace == 0 || max_cold == 0 || e.built.has_pixels || e.built.has_surface {
                 return false;
             }
             if e.cold_since == 0 {

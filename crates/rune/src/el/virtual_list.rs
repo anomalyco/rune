@@ -14,7 +14,7 @@ mod heights;
 mod mounted;
 mod places;
 pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
-pub(crate) use heights::{KnownHeightsKey, norm_f32_bits};
+pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
 use places::Places;
 
 #[derive(Debug, Default)]

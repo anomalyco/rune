@@ -15,6 +15,7 @@ impl VirtualList {
         }
         self.shown = shown;
         self.mounted = self.indexed.then(|| Mounted::of(self));
+        self.heights_cache.commit_restored();
     }
 
     /// Scrubs all live-mount, closure, element, `Pixels` and scroll-anchor references before
@@ -47,5 +48,6 @@ impl VirtualList {
         self.reported_visible = None;
         self.mounted = None;
         self.row_reads = Default::default();
+        self.heights_cache.commit_restored();
     }
 }
