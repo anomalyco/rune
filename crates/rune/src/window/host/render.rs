@@ -291,7 +291,7 @@ pub(super) fn prepare_window_render(
     // `Frame::draw_ui` included. A loop-only frame knows what changed.
     let part = {
         let rt = host.app.rt();
-        let copy_dst = l.config.usage.contains(wgpu::TextureUsages::COPY_DST);
+        let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
         let whole = if l.alpha.is_some() {
             Some("alpha")
         } else if images_changed {

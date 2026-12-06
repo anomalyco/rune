@@ -96,7 +96,7 @@ mod webgl_shader_tests;
 use pass::{ActivePass, Backdrop};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use damaged::KeptDraw;
+pub(crate) use damaged::{KeptDraw, restore_via_copy as damage_restore_via_copy};
 pub(crate) use damaged::MAX_RECTS;
 pub(crate) use damaged::supports_clear;
 #[cfg(target_arch = "wasm32")]
