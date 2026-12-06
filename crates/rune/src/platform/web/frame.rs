@@ -139,6 +139,7 @@ impl Running {
         if let Some(keep_awake) = rt.host.window_keep_awake.take() {
             super::input::sync_keep_awake(&self.input.handle, keep_awake);
         }
+        super::fullscreen::flush(rt, &self.input.handle);
         let _ = rt.host.represented_file.take_change();
         let _ = rt.host.document_edited.take_change();
         if !self.embedded

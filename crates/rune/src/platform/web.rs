@@ -18,6 +18,7 @@ mod drop;
 mod file_dialog;
 mod frame;
 mod full_faces;
+mod fullscreen;
 mod gpu;
 mod handler;
 mod handover;

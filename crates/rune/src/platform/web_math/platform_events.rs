@@ -65,6 +65,15 @@ pub(crate) fn apply_transparency(rt: &mut RuntimeCore, event: &serde_json::Value
     rt.set_system_reduced_transparency(event["reduced"].as_bool().unwrap_or(false))
 }
 
+pub(crate) fn apply_fullscreen(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+    let active = event["active"].as_bool().unwrap_or(false);
+    if rt.is_full_screen() == active {
+        return false;
+    }
+    rt.set_full_screen(active);
+    true
+}
+
 pub(crate) fn apply_contrast(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
     let colors = parse_contrast(&event["colors"]);
     let increased = event["increased"].as_bool().unwrap_or(false) || colors.is_some();

@@ -472,3 +472,36 @@ fn audio_lifecycle_primes_play_while_loading_and_handles_errors() {
     assert!(!host.has_element());
     assert!(host.commands.contains(&Command::Drop));
 }
+
+#[test]
+fn js_element_access_classification_and_lazy_creation() {
+    assert_eq!(classify_element_access(false, false, false), ElementAccess::Unavailable);
+    assert_eq!(classify_element_access(false, false, true), ElementAccess::Unavailable);
+    assert_eq!(classify_element_access(true, true, false), ElementAccess::Unavailable);
+    assert_eq!(classify_element_access(true, true, true), ElementAccess::Unavailable);
+    assert_eq!(classify_element_access(true, false, false), ElementAccess::Create);
+    assert_eq!(classify_element_access(true, false, true), ElementAccess::Ready);
+
+    // Lazy creation for a paused video clip (before preload/play/first draw) creates the
+    // detached element on demand for a valid URL (including MediaSource blob: URLs).
+    let t0 = rune_core::time::now();
+    let mut c = Control { muted: true, kind: Kind::Video, ..Control::default() };
+    let source = MediaSource::Url("blob:https://example.com/1234-5678".into());
+    let mut host = FakeMediaHost::new(Kind::Video, true);
+    assert!(!host.has_element());
+    assert_eq!(classify_element_access(true, c.failed(), host.has_element()), ElementAccess::Create);
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0, false));
+    assert!(host.has_element());
+    assert!(!c.failed());
+    assert_eq!(classify_element_access(true, c.failed(), host.has_element()), ElementAccess::Ready);
+
+    // Invalid source fails the clip and leaves no element to expose.
+    let mut bad = Control { muted: true, kind: Kind::Video, ..Control::default() };
+    let bad_source = MediaSource::Url("file:///tmp/movie.mp4".into());
+    let mut bad_host = FakeMediaHost::new(Kind::Video, true);
+    assert!(!run_web_turn(&mut bad, &bad_source, &[], &mut bad_host, t0, false));
+    assert!(!bad_host.has_element());
+    assert!(bad.failed());
+    assert_eq!(classify_element_access(true, bad.failed(), bad_host.has_element()), ElementAccess::Unavailable);
+}
+

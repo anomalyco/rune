@@ -396,9 +396,15 @@ impl RuntimeCore {
         if self.host.set_maximized(maximized) { self.commit.dirty = true; }
     }
 
+    /// Whether the host currently confirms full screen (`Cx::is_full_screen`).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn is_full_screen(&self) -> bool { self.host.full_screen }
+
     /// What [`Cx::is_full_screen`] reports. On macOS this flips at the start of the Space
     /// transition (`WillEnter` / `WillExit`) and reconciles on completion or failure; on Windows
-    /// and Linux it updates from confirmed OS window state. A change re-runs the view and its memos.
+    /// and Linux it updates from confirmed OS window state; on web it updates from
+    /// `fullscreenchange`. A change re-runs the view and its memos.
     #[inline]
     pub fn set_full_screen(&mut self, full_screen: bool) {
         if self.host.set_full_screen(full_screen) { self.commit.dirty = true; }

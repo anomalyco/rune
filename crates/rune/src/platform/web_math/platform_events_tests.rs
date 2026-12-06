@@ -350,3 +350,59 @@ fn prefers_contrast_more_alone_sets_increased_contrast_and_reruns_view() {
     rt.frame(0.0);
     assert_eq!(seen.borrow().as_slice(), &[(None, false), (None, true), (None, false)]);
 }
+
+#[test]
+fn fullscreen_event_updates_cx_and_short_circuits_unchanged_values() {
+    #[derive(Default)]
+    struct FsState(Arc<std::cell::RefCell<Vec<bool>>>);
+    let seen = Arc::new(std::cell::RefCell::new(Vec::<bool>::new()));
+    let seen_init = seen.clone();
+    let spec = AppSpec::new(
+        "web-fullscreen",
+        (390.0, 844.0),
+        FsState::default,
+        |s: &FsState, cx: &mut Cx<FsState>| -> El {
+            s.0.borrow_mut().push(cx.is_full_screen());
+            el().size(100.0, 40.0)
+        },
+    );
+    let (mut rt, _, _, _, _) = super::super::start_web_runtime(
+        App::new(spec).init(move || FsState(seen_init.clone())),
+        (390.0, 844.0),
+        Env::default(),
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+    );
+    rt.frame(0.0);
+    assert_eq!(seen.borrow().as_slice(), &[false]);
+    assert!(!rt.core().is_full_screen());
+
+    // Requesting fullscreen never flips is_full_screen optimistically.
+    rt.update(|_, tx| tx.toggle_full_screen());
+    rt.frame(0.0);
+    assert!(!rt.core().is_full_screen());
+    assert_eq!(seen.borrow().as_slice(), &[false, false]);
+    assert_eq!(rt.core_mut().take_full_screen_request(), Some(crate::el::FullScreenRequest::Toggle));
+
+    // Unchanged false event is a no-op.
+    assert!(!apply_fullscreen(rt.core_mut(), &json!({ "kind": "fullscreen", "active": false })));
+
+    // Confirmed fullscreenchange(true) flips state, marks dirty, and rebuilds view.
+    assert!(apply_fullscreen(rt.core_mut(), &json!({ "kind": "fullscreen", "active": true })));
+    assert!(rt.core().is_full_screen());
+    rt.frame(0.0);
+    assert_eq!(seen.borrow().as_slice(), &[false, false, true]);
+
+    // Duplicate true event short-circuits without rebuilding.
+    assert!(!apply_fullscreen(rt.core_mut(), &json!({ "kind": "fullscreen", "active": true })));
+
+    // Leaving fullscreen flips back to false and rebuilds view.
+    assert!(apply_fullscreen(rt.core_mut(), &json!({ "kind": "fullscreen", "active": false })));
+    assert!(!rt.core().is_full_screen());
+    rt.frame(0.0);
+    assert_eq!(seen.borrow().as_slice(), &[false, false, true, false]);
+
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}
+

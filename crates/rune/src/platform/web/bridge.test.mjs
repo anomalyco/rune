@@ -6625,3 +6625,156 @@ test('automation mode: clearing focus in island A never steals DOM focus from is
         bridge.destroy(hB);
     }
 });
+
+test('setFullScreen and toggleFullScreen target documentElement for full-window pages, update strictly from fullscreenchange, and handle rejections and missing APIs', async () => {
+    const { events, doc, h } = setup();
+    const flushMicrotasks = () => new Promise(r => queueMicrotask(r));
+    const root = doc.documentElement;
+    const reqCalls = [];
+    let exitCalls = 0;
+    doc.fullscreenElement = null;
+    doc.fullscreenEnabled = true;
+
+    try {
+        // 1. Missing APIs are safe no-ops and never flip state optimistically.
+        bridge.setFullScreen(h, true);
+        bridge.toggleFullScreen(h);
+        bridge.setFullScreen(h, false);
+        assert.deepEqual(events, []);
+
+        // 2. Rejected requestFullscreen promise is swallowed cleanly without flipping state.
+        let unhandled = 0;
+        const onUnhandled = () => { unhandled++; };
+        process.on('unhandledRejection', onUnhandled);
+        try {
+            root.requestFullscreen = () => {
+                reqCalls.push('reject');
+                return Promise.reject(Object.assign(new Error('denied'), { name: 'NotAllowedError' }));
+            };
+            bridge.setFullScreen(h, true);
+            assert.deepEqual(reqCalls, ['reject'], 'requestFullscreen must be called synchronously');
+            assert.deepEqual(events, [], 'must not emit fullscreen event optimistically');
+            await flushMicrotasks();
+            await new Promise(r => setTimeout(r, 0));
+            assert.equal(unhandled, 0, 'rejected requestFullscreen must not trigger unhandledRejection');
+            assert.deepEqual(events, []);
+        } finally {
+            process.off('unhandledRejection', onUnhandled);
+        }
+
+        // 3. Explicit fullscreenEnabled === false skips calling requestFullscreen.
+        reqCalls.length = 0;
+        doc.fullscreenEnabled = false;
+        bridge.setFullScreen(h, true);
+        assert.deepEqual(reqCalls, []);
+        doc.fullscreenEnabled = true;
+
+        // 4. Synchronous throw from requestFullscreen is caught cleanly.
+        root.requestFullscreen = () => { reqCalls.push('throw'); throw new Error('boom'); };
+        bridge.setFullScreen(h, true);
+        assert.deepEqual(reqCalls, ['throw']);
+        assert.deepEqual(events, []);
+
+        // 5. Enter updates strictly on fullscreenchange; duplicate webkitfullscreenchange is ignored.
+        reqCalls.length = 0;
+        root.requestFullscreen = () => { reqCalls.push('enter'); return Promise.resolve(); };
+        doc.exitFullscreen = () => { exitCalls++; return Promise.resolve(); };
+        bridge.toggleFullScreen(h);
+        assert.deepEqual(reqCalls, ['enter']);
+        assert.deepEqual(events, [], 'still false until fullscreenchange fires');
+
+        doc.fullscreenElement = root;
+        doc.dispatchEvent({ type: 'fullscreenchange' });
+        doc.dispatchEvent({ type: 'webkitfullscreenchange' });
+        assert.deepEqual(events, [{ kind: 'fullscreen', active: true }]);
+
+        // Redundant setFullScreen(true) while already fullscreen is a no-op.
+        bridge.setFullScreen(h, true);
+        assert.deepEqual(reqCalls, ['enter']);
+
+        // 6. Toggle while fullscreen exits via document.exitFullscreen, updating on fullscreenchange.
+        events.length = 0;
+        bridge.toggleFullScreen(h);
+        assert.equal(exitCalls, 1);
+        assert.deepEqual(events, [], 'must not exit optimistically before fullscreenchange');
+
+        doc.fullscreenElement = null;
+        doc.dispatchEvent({ type: 'fullscreenchange' });
+        assert.deepEqual(events, [{ kind: 'fullscreen', active: false }]);
+
+        // 7. Synchronous fullscreenchange inside requestFullscreen is deferred via h.syncing microtask.
+        events.length = 0;
+        root.requestFullscreen = () => {
+            doc.fullscreenElement = root;
+            doc.dispatchEvent({ type: 'fullscreenchange' });
+        };
+        bridge.setFullScreen(h, true);
+        assert.deepEqual(events, [], 're-entrant fullscreenchange must defer while h.syncing is true');
+        await flushMicrotasks();
+        assert.deepEqual(events, [{ kind: 'fullscreen', active: true }]);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('inline embedded canvases target canvas.parentElement and stay isolated across sibling islands', async () => {
+    const { doc, body, canvas: canvasInit, h: hInit } = setup({ embedded: true });
+    bridge.destroy(hInit);
+    canvasInit.remove();
+
+    const containerA = doc.createElement('div');
+    const containerB = doc.createElement('div');
+    const canvasA = doc.createElement('canvas');
+    const canvasB = doc.createElement('canvas');
+    containerA.append(canvasA);
+    containerB.append(canvasB);
+    body.append(containerA, containerB);
+
+    const eventsA = [];
+    const eventsB = [];
+    const calls = [];
+    doc.fullscreenElement = null;
+    doc.fullscreenEnabled = true;
+    doc.documentElement.requestFullscreen = () => { calls.push('doc'); };
+    containerA.requestFullscreen = () => { calls.push('A'); return Promise.resolve(); };
+    containerB.requestFullscreen = () => { calls.push('B'); return Promise.resolve(); };
+    doc.exitFullscreen = () => { calls.push('exit'); return Promise.resolve(); };
+
+    const hA = bridge.mount(canvasA, msg => eventsA.push(JSON.parse(msg)), true, false, false);
+    const hB = bridge.mount(canvasB, msg => eventsB.push(JSON.parse(msg)), true, false, false);
+    try {
+        bridge.setFullScreen(hA, true);
+        assert.deepEqual(calls, ['A'], 'embedded canvas must fullscreen its container, not documentElement');
+
+        doc.fullscreenElement = containerA;
+        doc.dispatchEvent({ type: 'fullscreenchange' });
+        assert.deepEqual(eventsA, [{ kind: 'fullscreen', active: true }]);
+        assert.deepEqual(eventsB, [], 'sibling island must stay non-fullscreen');
+
+        // Island B requesting exit must NOT exit island A's fullscreen.
+        bridge.setFullScreen(hB, false);
+        assert.deepEqual(calls, ['A']);
+
+        // Island A exiting calls document.exitFullscreen and clears only island A on fullscreenchange.
+        eventsA.length = 0;
+        bridge.setFullScreen(hA, false);
+        assert.deepEqual(calls, ['A', 'exit']);
+        doc.fullscreenElement = null;
+        doc.dispatchEvent({ type: 'fullscreenchange' });
+        assert.deepEqual(eventsA, [{ kind: 'fullscreen', active: false }]);
+        assert.deepEqual(eventsB, []);
+
+        // Pre-fullscreen mount reports active: true on a microtask.
+        doc.fullscreenElement = containerB;
+        const lateEvents = [];
+        const hLate = bridge.mount(canvasB, msg => lateEvents.push(JSON.parse(msg)), true, false, false);
+        assert.deepEqual(lateEvents, []);
+        await new Promise(r => queueMicrotask(r));
+        assert.deepEqual(lateEvents, [{ kind: 'fullscreen', active: true }]);
+        bridge.destroy(hLate);
+    } finally {
+        bridge.destroy(hA);
+        bridge.destroy(hB);
+    }
+});
+

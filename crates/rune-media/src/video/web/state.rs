@@ -393,6 +393,32 @@ pub(super) fn next_due(c: &Control, rvfc_supported: bool, now: Instant) -> Optio
     }
 }
 
+/// Result of checking whether a web media element should be exposed for `Player::js_element`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ElementAccess {
+    /// Headless run (playback not enabled) or failed clip: return `None`.
+    Unavailable,
+    /// Underlying `<video>` / `<audio>` element already exists: return it without driving.
+    Ready,
+    /// Active playback, non-failed clip, no element yet: drive once to validate and create lazily.
+    Create,
+}
+
+/// Classifies how `Player::js_element` should obtain the detached DOM media element.
+pub(super) fn classify_element_access(
+    playback_enabled: bool,
+    failed: bool,
+    has_element: bool,
+) -> ElementAccess {
+    if !playback_enabled || failed {
+        ElementAccess::Unavailable
+    } else if has_element {
+        ElementAccess::Ready
+    } else {
+        ElementAccess::Create
+    }
+}
+
 /// Applies a rejected `play()` promise outcome to `Control`, guarded by `playing`.
 /// Returns `true` if state changed and callers should settle/wake listeners.
 pub(super) fn apply_play_error(c: &mut Control, action: PlayErrorAction) -> bool {

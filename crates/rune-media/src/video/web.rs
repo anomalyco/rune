@@ -10,9 +10,9 @@ mod state;
 
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
 use self::state::{
-    FrameSample, FrameUploadTracker, HAVE_METADATA, WebMediaHost, apply_play_error,
-    classify_play_error, item_from_dom, next_due, parse_metadata, run_web_turn, sanitize_time,
-    validate_source,
+    ElementAccess, FrameSample, FrameUploadTracker, HAVE_METADATA, WebMediaHost, apply_play_error,
+    classify_element_access, classify_play_error, item_from_dom, next_due, parse_metadata,
+    run_web_turn, sanitize_time, validate_source,
 };
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
 use super::phases::{Item, LOAD_PATIENCE};
@@ -557,6 +557,28 @@ pub(super) fn preload(shared: &Arc<Shared>) {
     if shared.kind == Kind::Video {
         drive(shared);
     }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn js_element(shared: &Arc<Shared>) -> Option<JsValue> {
+    {
+        let native = lock(&shared.native);
+        let ctl = lock(&shared.ctl);
+        match classify_element_access(playback_enabled(), ctl.failed(), native.element.is_some()) {
+            ElementAccess::Unavailable => return None,
+            ElementAccess::Ready => {
+                return native.element.as_ref().map(|el| JsValue::from(el.media.clone()));
+            }
+            ElementAccess::Create => {}
+        }
+    }
+    drive(shared);
+    let native = lock(&shared.native);
+    let ctl = lock(&shared.ctl);
+    if ctl.failed() {
+        return None;
+    }
+    native.element.as_ref().map(|el| JsValue::from(el.media.clone()))
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]

@@ -346,6 +346,21 @@ impl Player {
         &self.surface
     }
 
+    /// On web (`wasm32`, with the `web-video` feature), returns the detached browser
+    /// `HTMLVideoElement` (or `HTMLAudioElement` for [`Player::audio`]) backing this clip,
+    /// creating it lazily when playback is active and the source is valid.
+    ///
+    /// Typed as [`wasm_bindgen::JsValue`] (matching `WebFile::js_file` and `FileHandle::js_file`)
+    /// so Rune's public API does not pin callers to a specific `web-sys` version; callers can
+    /// immediately invoke browser APIs such as `requestPictureInPicture()`.
+    ///
+    /// Returns `None` in headless runs (before a windowed web event loop starts), on failed
+    /// clips, or if the browser document is unavailable.
+    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+    pub fn js_element(&self) -> Option<wasm_bindgen::JsValue> {
+        backend::js_element(&self.shared)
+    }
+
     fn read(&self) -> MutexGuard<'_, Control> {
         if self.shared.kind == Kind::Audio && !playback_enabled() {
             self.shared.open_now();
