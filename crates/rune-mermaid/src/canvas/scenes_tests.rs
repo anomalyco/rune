@@ -119,7 +119,8 @@ fn only_the_same_growing_source_on_the_same_line_is_outgrown() {
 fn entries_and_bytes_stay_within_their_caps_least_recently_used_first() {
     let style = DiagramStyle::neutral(true);
     let srcs: Vec<String> = (0..CACHE_LEN * 3).map(|i| format!("graph TD\n  N{i}")).collect();
-    let key = |i: usize| Lookup::new(&srcs[i], &style, None, false);
+    let epoch = rune::text::font_epoch();
+    let key = |i: usize| Lookup::with_epoch(&srcs[i], &style, None, false, epoch);
     let mut c = Cache::default();
     for i in 0..srcs.len() {
         c.insert(&key(i), none());
@@ -207,4 +208,41 @@ fn settled_epoch_allows_unchanged_and_cold_init_only() {
     assert_eq!(settled_epoch(1, 2), None);
     assert_eq!(settled_epoch(0, 2), None);
     assert_eq!(settled_epoch(1 << 63, (1 << 63) + 1), None);
+}
+
+#[test]
+fn stale_scenes_evict_by_commit_age_on_insert() {
+    let _fonts = rune::text::with_families("Inter", "ui-monospace");
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    let mut commit = || {
+        rt.invalidate();
+        rt.frame(0.01);
+    };
+    let style = DiagramStyle::neutral(true);
+    let old_k = Lookup::new("graph TD\n  Old", &style, None, false);
+    let warm_k = Lookup::new("graph TD\n  Warm", &style, None, false);
+    let bump_k = Lookup::new("graph TD\n  Bump", &style, None, false);
+    let fresh_k = Lookup::new("graph TD\n  Fresh", &style, None, false);
+
+    commit();
+    let mut c = Cache::default();
+    // Stay at or below half budget: stale entries remain warm until pressure passes CACHE_BYTES / 2.
+    c.insert_sized(&old_k, none(), CACHE_BYTES / 4);
+    c.insert_sized(&warm_k, none(), CACHE_BYTES / 4);
+    for step in 0..=STALE_COMMITS {
+        commit();
+        if step == STALE_COMMITS / 2 {
+            assert!(c.get(&warm_k).is_some());
+        }
+    }
+    c.insert_sized(&bump_k, none(), 64);
+    assert!(c.contains(&old_k), "below half budget, stale scene is kept");
+    assert!(c.bytes() > CACHE_BYTES / 2);
+
+    // Once above half budget, the next insert sweeps entries older than STALE_COMMITS.
+    c.insert_sized(&fresh_k, none(), 64);
+    assert!(!c.contains(&old_k), "scene unused past STALE_COMMITS is evicted above half budget");
+    assert!(c.contains(&warm_k), "recently used scene stays cached");
+    assert!(c.contains(&bump_k));
+    assert!(c.contains(&fresh_k));
 }

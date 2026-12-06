@@ -40,9 +40,9 @@ use probe::*;
 /// Maximum byte length eligible for tabular-digit templating.
 pub(crate) const MAX_TABULAR_LEN: usize = 64;
 /// Maximum cached masks (observed, verified, or ineligible) kept per `TextSystem`.
-pub(crate) const MAX_TABULAR_TEMPLATES: usize = 256;
+pub(crate) const MAX_TABULAR_TEMPLATES: usize = 128;
 /// Byte budget for cached tabular templates.
-const MAX_TABULAR_BYTES: usize = 2 << 20;
+const MAX_TABULAR_BYTES: usize = 1 << 20;
 
 /// 102-byte order-2 De Bruijn sequence over ASCII `'0'..='9'` with a leading `'0'` so all 100
 /// ordered digit pairs `(a, b)` occur strictly interior (at indices `0..101`, never depending on

@@ -14,11 +14,11 @@ use super::glyph_emit::{DIRECT_WRITE_KEY, Placed, atlas_quad, first_line_in_band
 use crate::*;
 
 /// Bytes all entries may hold before the least recently painted go.
-const MAX_BYTES: usize = 8 << 20;
+const MAX_BYTES: usize = 4 << 20;
 /// Entries kept at most.
-const MAX_ENTRIES: usize = 4096;
+const MAX_ENTRIES: usize = 2048;
 /// One paragraph's share: past it, an entry drops its lines and starts again from what shows.
-const ENTRY_BYTES: usize = 2 << 20;
+const ENTRY_BYTES: usize = 1 << 20;
 /// A line not flattened yet.
 const UNFLAT: u32 = u32::MAX;
 

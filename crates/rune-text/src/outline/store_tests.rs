@@ -98,7 +98,7 @@ fn failed_none_glyph_lookups_stay_bounded_without_evicting_live_outlines() {
 #[test]
 fn total_glyph_entry_cap_stops_unbounded_growth_and_resets_cleanly() {
     let mut store = OutlineStore::default();
-    // Fill store up to MAX_GLYPHS using compact 4-texel dummy outlines (65536 * 4 = 262144 texels < 4M budget).
+    // Fill store up to MAX_GLYPHS using compact 4-texel dummy outlines (32768 * 4 = 131072 texels < 2M budget).
     for i in 0..MAX_GLYPHS as u32 {
         assert!(
             matches!(store.glyph(key(i), || Some(built_dummy(i))), Found::Outline(_)),

@@ -12,11 +12,11 @@ pub use crate::shelf::ImagePage;
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 /// Maximum retained atlas pages when evicting unshown slots across frames.
-pub const IMAGE_ATLAS_MAX_PAGES: usize = 16;
-/// Maximum retained decoded CPU pixel bytes across atlas pages (64 MiB: 16 full 1024×1024 pages).
-pub const IMAGE_ATLAS_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const IMAGE_ATLAS_MAX_PAGES: usize = 10;
+/// Maximum retained decoded pixel bytes across atlas pages (40 MiB: 10 full 1024×1024 pages).
+pub const IMAGE_ATLAS_MAX_BYTES: usize = 40 * 1024 * 1024;
 /// Maximum retained slot entries in the atlas.
-pub const IMAGE_ATLAS_MAX_SLOTS: usize = 4096;
+pub const IMAGE_ATLAS_MAX_SLOTS: usize = 2560;
 
 /// The largest texture side of any GPU that draws images in this process (`limit_side`).
 static LIMIT: AtomicU32 = AtomicU32::new(crate::MAX_SIDE);
@@ -32,7 +32,8 @@ pub fn max_side() -> u32 {
     LIMIT.load(Ordering::Relaxed)
 }
 /// Rows a shelf page starts with (`ImagePage::new`).
-pub(crate) const IMAGE_PAGE_START_ROWS: u32 = 128;
+#[doc(hidden)]
+pub const IMAGE_PAGE_START_ROWS: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placed {

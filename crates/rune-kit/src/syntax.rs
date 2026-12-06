@@ -268,7 +268,12 @@ const MAX_LAST: usize = 4;
 
 /// Estimated bytes of cached stream state kept across concurrent streaming blocks.
 #[cfg(feature = "syntax")]
-const STREAM_CACHE_BYTES: usize = 4 << 20;
+const STREAM_CACHE_BYTES: usize = 2 << 20;
+
+/// Commits an idle streaming lexer stays cached during sustained drawing before active eviction
+/// once retained stream state exceeds half of [`STREAM_CACHE_BYTES`].
+#[cfg(feature = "syntax")]
+const STREAM_STALE_COMMITS: u64 = 2048;
 
 #[cfg(all(test, feature = "syntax"))]
 thread_local! {
@@ -490,6 +495,10 @@ impl Lexers {
     }
 
     fn evict_streams(&mut self) {
+        let now = rune::commit_generation();
+        if now > 0 && self.stream_bytes() > STREAM_CACHE_BYTES / 2 {
+            self.streams.retain(|s| s.commit == 0 || now.saturating_sub(s.commit) <= STREAM_STALE_COMMITS);
+        }
         while self.streams.len() > MAX_STREAMS
             || (self.streams.len() > 1 && self.stream_bytes() > STREAM_CACHE_BYTES)
         {
@@ -646,7 +655,7 @@ fn tidy(mut v: Vec<Highlight>, src: &str) -> Vec<Highlight> {
 }
 
 /// Estimated bytes of highlights kept beyond those on screen (see [`Budget`]).
-const CACHE_BYTES: usize = 4 << 20;
+const CACHE_BYTES: usize = 2 << 20;
 
 struct Entry {
     id: u64,

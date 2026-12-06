@@ -13,14 +13,14 @@ use super::{MathKey, RenderedMath};
 /// Cached entries (ready + failed) kept for rows that aren't showing them; what the last two commits
 /// drew and what is still rendering are never evicted, so a screen of math may go over it.
 const MAX_CACHE_ENTRIES: usize = 256;
-/// RGBA bytes kept the same way: about two screens of a 2560×1440 window full of math (one bitmap is
-/// at most 4 MiB).
-const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// RGBA bytes kept the same way beyond the active `KEEP_COMMITS` window (one bitmap is at most
+/// 4 MiB; typical rendered equations are 10–150 KiB).
+const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Commits a bitmap stays after a view drew it or it finished, whatever the caps.
 const KEEP_COMMITS: u64 = 16;
 /// Sources whose last finish is remembered, and the bytes of their text.
 const MAX_FINISHED: usize = 4096;
-const MAX_FINISHED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FINISHED_BYTES: usize = 1024 * 1024;
 /// What one remembered source costs besides its text: its key in two maps and its count.
 const FINISHED_OVERHEAD: usize = 64;
 /// Rows whose waiting sources are remembered ([`super::collect`]).
@@ -166,6 +166,14 @@ impl MathCache {
             .collect();
         for k in &ready_keys {
             self.remove_entry(k);
+        }
+        let cap = (self.entries.len().saturating_mul(2)).max(8);
+        if self.entries.capacity() > cap {
+            self.entries.shrink_to(cap);
+        }
+        let src_cap = (self.rendered_srcs.len().saturating_mul(2)).max(8);
+        if self.rendered_srcs.capacity() > src_cap {
+            self.rendered_srcs.shrink_to(src_cap);
         }
     }
 

@@ -11,7 +11,6 @@ mod dirty;
 pub use convert::*;
 pub(crate) use dirty::{DirtyHistory, clip_rects, copy_subrects, extract_subrect, rect_contains};
 pub use crate::atlas::*;
-pub(crate) use crate::atlas::IMAGE_PAGE_START_ROWS;
 use crate::ColorGamut;
 #[cfg(test)]
 use crate::place::ImageFilter;

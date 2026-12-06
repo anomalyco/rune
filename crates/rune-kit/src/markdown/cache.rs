@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use super::*;
 
 /// Estimated bytes of parsed documents kept beyond those on screen (see [`budget`]).
-const CACHE_BYTES: usize = 16 << 20;
+const CACHE_BYTES: usize = 8 << 20;
 
 pub(super) type Doc = (
     Rc<Vec<Block>>,
@@ -135,6 +135,7 @@ impl Cache {
         self.docs.rest();
         let docs = &self.docs;
         self.recent.retain(|k| docs.peek(k as &dyn CacheLookup).is_some());
+        self.max_len = self.docs.keys().map(|k| k.src.len()).max().unwrap_or(0);
     }
 }
 
@@ -496,9 +497,16 @@ fn cached(
     let key = CacheKey { src: src.into(), dialect };
     // Parsed text is about as long as its source, plus each block's bookkeeping and nested digests.
     let bytes = 2 * src.len() + 64 * parsed.cuts.len() + parsed.meta_bytes + parsed.chunks.heap_bytes() + 128;
-    c.max_len = c.max_len.max(key.src.len());
-    c.docs.insert(key.clone(), parsed.clone(), bytes);
-    c.remember(key);
+    let key_len = key.src.len();
+    let evicted = c.docs.insert(key.clone(), parsed.clone(), bytes);
+    if evicted {
+        let docs = &c.docs;
+        c.recent.retain(|k| docs.peek(k as &dyn CacheLookup).is_some());
+    }
+    if !evicted || c.docs.peek(&key as &dyn CacheLookup).is_some() {
+        c.max_len = c.max_len.max(key_len);
+        c.remember(key);
+    }
     (parsed.doc, parsed.meta, parsed.chunks)
 }
 

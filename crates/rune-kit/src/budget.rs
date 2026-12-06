@@ -16,16 +16,25 @@ struct Slot<V> {
     commit: u64,
 }
 
+/// Commits an entry may stay unused before periodic active eviction drops it during sustained
+/// drawing (where full idle `rest` hooks do not fire). `commit_generation()` is shared across all
+/// windows and overlays on the thread, so 2,048 commits (~12 s at 165 Hz) avoids thrashing
+/// memoized rows, paused streams, or sibling windows; sweeps also only run past half budget.
+const STALE_COMMITS: u64 = 2048;
+/// Minimum commit advance between active stale-entry sweeps on `insert`.
+const SWEEP_INTERVAL: u64 = 64;
+
 pub(crate) struct Budget<K, V> {
     map: HashMap<K, Slot<V>>,
     bytes: usize,
     limit: usize,
     clock: u64,
+    last_sweep: u64,
 }
 
 impl<K: Hash + Eq, V> Budget<K, V> {
     pub(crate) fn new(limit: usize) -> Self {
-        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0 }
+        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0 }
     }
 
     pub(crate) fn get<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
@@ -72,9 +81,15 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.bytes
     }
 
+    /// Iterates over currently cached keys without counting them as used.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
+    }
+
     /// Drops entries not used in the last commit and shrinks sparse bucket capacity at rest.
     pub(crate) fn rest(&mut self) {
         let now = rune::commit_generation();
+        self.last_sweep = now;
         self.map.retain(|_, s| now > 0 && s.commit == now);
         self.bytes = self.map.values().map(|s| s.bytes).sum();
         let cap = (self.map.len().saturating_mul(2)).max(8);
@@ -83,22 +98,58 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         }
     }
 
-    pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) {
+    /// Inserts `key`, returning `true` if active TTL sweeping or budget eviction removed at least
+    /// one entry.
+    pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) -> bool {
+        let now = rune::commit_generation();
+        let mut evicted = false;
+        if now > 0 && self.bytes > self.limit / 2 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL {
+            evicted |= self.sweep_stale(now);
+        }
         self.clock += 1;
-        let slot = Slot { value, bytes, used: self.clock, commit: rune::commit_generation() };
+        let slot = Slot { value, bytes, used: self.clock, commit: now };
         if let Some(old) = self.map.insert(key, slot) {
             self.bytes -= old.bytes;
         }
         self.bytes += bytes;
         if self.bytes > self.limit {
-            self.evict();
+            evicted |= self.evict(now);
+        }
+        evicted
+    }
+
+    fn sweep_stale(&mut self, now: u64) -> bool {
+        self.last_sweep = now;
+        if self.map.is_empty() {
+            return false;
+        }
+        let before = self.map.len();
+        let bytes = &mut self.bytes;
+        self.map.retain(|_, s| {
+            if s.commit == 0 || now.saturating_sub(s.commit) <= STALE_COMMITS {
+                true
+            } else {
+                *bytes -= s.bytes;
+                false
+            }
+        });
+        let removed = self.map.len() < before;
+        if removed {
+            self.shrink_sparse();
+        }
+        removed
+    }
+
+    fn shrink_sparse(&mut self) {
+        let cap = (self.map.len().saturating_mul(2)).max(8);
+        if self.map.capacity() > cap.saturating_mul(2) {
+            self.map.shrink_to(cap);
         }
     }
 
     /// Drops the least recently used entries the last two commits didn't use, down to three
     /// quarters of the budget so the next few inserts don't evict again.
-    fn evict(&mut self) {
-        let now = rune::commit_generation();
+    fn evict(&mut self, now: u64) -> bool {
         // Outside any commit (a test, a tool) nothing counts as on screen.
         let kept = |s: &Slot<V>| now > 0 && s.commit + 1 >= now;
         let mut old: Vec<(u64, usize)> = self.map.values().filter(|s| !kept(s)).map(|s| (s.used, s.bytes)).collect();
@@ -114,9 +165,15 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             bytes -= b;
             last = Some(used);
         }
-        let Some(last) = last else { return };
+        let Some(last) = last else { return false };
+        let before = self.map.len();
         self.map.retain(|_, s| kept(s) || s.used > last);
         self.bytes = bytes;
+        let removed = self.map.len() < before;
+        if removed {
+            self.shrink_sparse();
+        }
+        removed
     }
 
 }
@@ -154,5 +211,36 @@ mod tests {
         left.sort();
         assert_eq!(left, ["d", "e"], "the least recently used go until under three quarters");
         assert_eq!(b.bytes, 70);
+    }
+
+    #[test]
+    fn stale_entries_evict_by_commit_age_while_active_entries_stay_warm() {
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        let mut commit = || {
+            rt.invalidate();
+            rt.frame(0.01);
+        };
+        commit();
+        let mut b = Budget::new(1024);
+        // Below half budget (512 B): stale entries stay warm without sweeping.
+        assert!(!b.insert("stale", (), 300));
+        assert!(!b.insert("active", (), 200));
+        for step in 0..(STALE_COMMITS + SWEEP_INTERVAL) {
+            commit();
+            if step == STALE_COMMITS / 2 {
+                assert!(b.get("active").is_some(), "active entry touched mid-window stays warm");
+            }
+        }
+        assert!(!b.insert("bump", (), 100));
+        assert!(b.peek("stale").is_some(), "below half budget, stale entry is not swept");
+        assert_eq!(b.bytes(), 600);
+
+        // Once above half budget (600 > 512), the next insert sweeps entries older than STALE_COMMITS.
+        assert!(b.insert("fresh", (), 40));
+        assert!(b.peek("stale").is_none(), "entry older than STALE_COMMITS is reclaimed above half budget");
+        assert!(b.peek("active").is_some(), "recently touched entry stays cached");
+        assert!(b.peek("bump").is_some());
+        assert!(b.peek("fresh").is_some());
+        assert_eq!(b.bytes(), 340);
     }
 }

@@ -511,8 +511,8 @@ fn give_back_drops_freed_image_pages_at_rest_and_all_pages_when_hidden_and_wakes
         target.read(&gpu.device)
     };
 
-    // Frame 1: small image on shelf page 0 (1024x128 = 524,288 B) + large standalone page 1 (1025x64 = 262,400 B).
-    let page0_bytes = 1024u64 * 128 * 4;
+    // Frame 1: small image on shelf page 0 (1024xIMAGE_PAGE_START_ROWS) + large standalone page 1 (1025x64 = 262,400 B).
+    let page0_bytes = 1024u64 * u64::from(crate::pixels::IMAGE_PAGE_START_ROWS) * 4;
     let page1_bytes = 1025u64 * 64 * 4;
     rt.frame(0.0);
     let _ = draw_read(&mut rt, &mut renderer);
@@ -619,8 +619,8 @@ fn give_back_truncates_trailing_empty_image_pages_at_rest() {
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
     };
 
-    // Frame 1: shelf page 0 uploaded (1024x128 = 524,288 B).
-    let page0_bytes = 1024u64 * 128 * 4;
+    // Frame 1: shelf page 0 uploaded (1024xIMAGE_PAGE_START_ROWS).
+    let page0_bytes = 1024u64 * u64::from(crate::pixels::IMAGE_PAGE_START_ROWS) * 4;
     rt.frame(0.0);
     draw_once(&mut rt, &mut renderer);
     assert_eq!(renderer.image_texture_count(), 1);

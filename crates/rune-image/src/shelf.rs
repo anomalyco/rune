@@ -45,6 +45,11 @@ impl Shelves {
         self.used_rows = 0;
     }
 
+    pub(crate) fn release(&mut self) {
+        self.bands = Vec::new();
+        self.used_rows = 0;
+    }
+
     fn alloc_standalone(&mut self, page_w: u32, page_h: u32, w: u32, h: u32) -> Option<(u32, u32)> {
         if self.used_rows == 0 && w == page_w && h == page_h {
             self.used_rows = h;
@@ -296,7 +301,7 @@ impl ImagePage {
 
     /// A shelf page starts with the rows its first image needs (at least
     /// `IMAGE_PAGE_START_ROWS`) and grows as its shelves fill (`allocate`), up to
-    /// `IMAGE_ATLAS_SIZE`: a window that shows a few icons holds 512 KiB of it, not 4 MiB.
+    /// `IMAGE_ATLAS_SIZE`: a window that shows a few icons holds 256 KiB of it, not 4 MiB.
     /// In GPU-backed mode (`retain_cpu == false`), `data` stays empty (0 bytes) and dirty
     /// rectangles upload directly from `Pixels`.
     pub(crate) fn new(w: u32, h: u32, retain_cpu: bool) -> Self {
@@ -373,11 +378,11 @@ impl ImagePage {
 
     pub(crate) fn empty(&mut self) {
         debug_assert_eq!(self.live_slots, 0, "emptied a page that still holds slots");
-        self.shelves.reset();
+        self.shelves.release();
         self.active = false;
         self.dirty = None;
         self.full_upload = false;
-        self.pending.clear();
+        self.pending = Vec::new();
         self.data = Vec::new();
     }
 

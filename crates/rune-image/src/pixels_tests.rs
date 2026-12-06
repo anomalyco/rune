@@ -772,7 +772,8 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
 
     let before_bytes: usize = atlas.pages.iter().map(|p| p.data.len()).sum();
     assert_eq!(atlas.pages.len(), 3);
-    assert_eq!(before_bytes, 4 * 1024 * 1024 + 4 * 1024 * 1024 + 1024 * 128 * 4);
+    let start_bytes = 1024 * crate::atlas::IMAGE_PAGE_START_ROWS as usize * 4;
+    assert_eq!(before_bytes, 4 * 1024 * 1024 + 4 * 1024 * 1024 + start_bytes);
 
     // Draw only page 2: page 1 loses all its slots while page 2 keeps the pages vec at length 3.
     assert_eq!(atlas.place(&p2, [64.0; 2]), Some(p2_placed));
@@ -785,7 +786,7 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
         "empty middle shelf page must free its 4 MiB buffer, still holds {} bytes",
         atlas.pages[1].data.len(),
     );
-    assert_eq!(atlas.pages[2].data.len(), 1024 * 128 * 4);
+    assert_eq!(atlas.pages[2].data.len(), start_bytes);
     let after_bytes: usize = atlas.pages.iter().map(|p| p.data.len()).sum();
     assert_eq!(after_bytes, before_bytes - 4 * 1024 * 1024);
 
@@ -795,14 +796,14 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
     assert_eq!(atlas.pages[0].dirty, Some((0, atlas.pages[0].height)));
     assert_eq!(atlas.pages[2].dirty, Some((0, atlas.pages[2].height)));
 
-    // A new 64x64 image reuses the freed middle page at its initial 128-row height, while page 0
+    // A new 64x64 image reuses the freed middle page at its initial start-row height, while page 0
     // and page 2 keep their placed slots and pixels intact.
     let reused = Pixels::new();
     reused.set(64, 64, [77, 88, 99, 255].repeat(64 * 64));
     let reused_placed = atlas.place(&reused, [64.0; 2]).unwrap();
     assert_eq!(reused_placed.page, 1);
     assert_eq!(reused_placed.rect, [0, 0, 64, 64]);
-    assert_eq!(atlas.pages[1].height, 128);
+    assert_eq!(atlas.pages[1].height, crate::atlas::IMAGE_PAGE_START_ROWS);
     assert_eq!(&atlas.pages[1].data[..4], &[77, 88, 99, 255]);
     assert_eq!(atlas.place(&p0[0], [512.0; 2]), Some(p0_placed[0]));
     assert_eq!(atlas.place(&p2, [64.0; 2]), Some(p2_placed));
