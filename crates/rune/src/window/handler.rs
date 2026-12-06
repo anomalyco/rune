@@ -455,14 +455,16 @@ impl ApplicationHandler<WakeEvent> for Windows {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let has_display_error = self.display_error.is_some();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if has_display_error
-            && let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
-            && let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw()
-        {
-            let ptr = wl.display.as_ptr() as usize;
-            crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
-            crate::platform::wayland::drop::mark_display_dead(ptr);
-            crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+        if has_display_error {
+            if let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
+                && let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw()
+            {
+                let ptr = wl.display.as_ptr() as usize;
+                crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
+                crate::platform::wayland::drop::mark_display_dead(ptr);
+                crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+            }
+            self.session_lock.mark_display_dead();
         }
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         let has_display_error = false;

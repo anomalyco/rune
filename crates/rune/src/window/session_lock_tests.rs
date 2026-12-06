@@ -360,3 +360,82 @@ fn release_wayland_drops_wire_while_display_is_live() -> std::io::Result<()> {
     drop(ctrl);
     Ok(())
 }
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn forget_wayland_skips_libwayland_after_display_close_without_exiting_or_pool_lookup() -> std::io::Result<()> {
+    use crate::platform::layer_shell::SharedGlobals;
+    use crate::platform::session_lock::tests::{MockLockCompositor, ServerEvent};
+
+    // 1. Live socket: forget_wayland marks both the wire and its SharedGlobals dead directly
+    //    (without calling exiting(), release_wayland(), or SharedGlobals::mark_display_dead) so
+    //    neither the wire nor any sibling Arc<SharedGlobals> sends destroy requests.
+    let (conn, _raw, wl_handle, comp) = MockLockCompositor::spawn(true, vec![10], true)?;
+    let mut ctrl = SessionLockController {
+        wire: SessionLockWire::new(wl_handle),
+        ..Default::default()
+    };
+    let sibling_globals = SharedGlobals::acquire_display(wl_handle).expect("sibling globals");
+    ctrl.handle_command(HubCommand::Lock {
+        on_event: Box::new(|_| {}),
+        handle: Arc::new(HandleState::default()),
+    });
+    assert!(matches!(comp.next_event(), ServerEvent::ManagerBound { .. }));
+    assert!(matches!(comp.next_event(), ServerEvent::LockRequested { .. }));
+
+    ctrl.forget_wayland();
+    assert!(ctrl.wire.is_none());
+    assert!(sibling_globals.is_dead(), "forget_wayland must directly mark SharedGlobals dead");
+    drop(sibling_globals);
+
+    conn.roundtrip().expect("roundtrip on live display");
+    assert_eq!(comp.manager_destroyed(), 0, "forget_wayland must not send manager.destroy");
+    assert_eq!(comp.try_next_event(std::time::Duration::from_millis(40)), None);
+    comp.finish(conn);
+    drop(ctrl);
+
+    // 2. Closed wl_display (#4105 regression): disconnect conn WITHOUT calling exiting() or
+    //    SharedGlobals::mark_display_dead(), then call forget_wayland() and drop ctrl.
+    let (conn2, _raw2, wl_handle2, comp2) = MockLockCompositor::spawn(true, vec![10], false)?;
+    let mut ctrl2 = SessionLockController {
+        wire: SessionLockWire::new(wl_handle2),
+        ..Default::default()
+    };
+    ctrl2.handle_command(HubCommand::Lock {
+        on_event: Box::new(|_| {}),
+        handle: Arc::new(HandleState::default()),
+    });
+    assert!(matches!(comp2.next_event(), ServerEvent::ManagerBound { .. }));
+    assert!(matches!(comp2.next_event(), ServerEvent::LockRequested { .. }));
+
+    drop(conn2);
+    ctrl2.forget_wayland();
+    assert!(ctrl2.wire.is_none());
+    drop(ctrl2);
+    comp2.finish_without_conn();
+
+    // 3. mark_display_dead() marks wire + SharedGlobals dead in place (used when exiting() detects
+    //    has_display_error even if display_handle lookup fails).
+    let (conn3, _raw3, wl_handle3, comp3) = MockLockCompositor::spawn(true, vec![10], true)?;
+    let mut ctrl3 = SessionLockController {
+        wire: SessionLockWire::new(wl_handle3),
+        ..Default::default()
+    };
+    let sibling3 = SharedGlobals::acquire_display(wl_handle3).expect("sibling3 globals");
+    ctrl3.handle_command(HubCommand::Lock {
+        on_event: Box::new(|_| {}),
+        handle: Arc::new(HandleState::default()),
+    });
+    assert!(matches!(comp3.next_event(), ServerEvent::ManagerBound { .. }));
+    assert!(matches!(comp3.next_event(), ServerEvent::LockRequested { .. }));
+
+    ctrl3.mark_display_dead();
+    assert!(ctrl3.wire.is_some());
+    assert!(sibling3.is_dead(), "mark_display_dead must mark SharedGlobals dead in place");
+    drop(sibling3);
+    drop(ctrl3);
+    conn3.roundtrip().expect("roundtrip on live display 3");
+    assert_eq!(comp3.manager_destroyed(), 0, "marked-dead drop must not send manager.destroy");
+    comp3.finish(conn3);
+    Ok(())
+}

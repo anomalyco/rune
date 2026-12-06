@@ -202,7 +202,7 @@ impl MockLockCompositor {
         self.finish_without_conn();
     }
 
-    fn finish_without_conn(mut self) {
+    pub(crate) fn finish_without_conn(mut self) {
         drop(self.server_tx);
         if let Some(handle) = self.handle.take() {
             handle.join().unwrap();

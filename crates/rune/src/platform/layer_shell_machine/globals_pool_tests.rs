@@ -41,6 +41,7 @@ fn display_pool_reuses_live_entry_across_show_hide_cycles_and_drops_with_last_ho
                     drops: dropped_ref,
                 })
             },
+            |g| g.alive.store(false, Ordering::Release),
         )
         .expect("created")
     };
@@ -107,6 +108,7 @@ fn display_pool_evicts_dead_entry_and_late_drop_does_not_remove_replacement() {
                     drops: dropped_ref,
                 })
             },
+            |g| g.alive.store(false, Ordering::Release),
         )
         .expect("created")
     };
@@ -135,9 +137,132 @@ fn display_pool_evicts_dead_entry_and_late_drop_does_not_remove_replacement() {
 #[test]
 fn display_pool_failed_create_leaves_no_entry() {
     let pool = DisplayPool::<usize>::new();
-    let res = pool.acquire(0x4000, |_| true, || None);
+    let res = pool.acquire(0x4000, |_| true, || None, |_| {});
     assert!(res.is_none());
     assert_eq!(pool.len(), 0);
+}
+
+#[test]
+fn display_pool_close_marks_current_and_retired_entries_dead_for_matching_key_only() {
+    let pool = Arc::new(DisplayPool::<FakeGlobals>::new());
+    let created = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    let make = |key: usize| {
+        let pool_ref = pool.clone();
+        let created_ref = created.clone();
+        let dropped_ref = dropped.clone();
+        pool.acquire(
+            key,
+            |g| g.alive.load(Ordering::Acquire),
+            || {
+                let id = created_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                Some(FakeGlobals {
+                    key,
+                    id,
+                    alive: AtomicBool::new(true),
+                    pool: pool_ref,
+                    drops: dropped_ref,
+                })
+            },
+            |g| g.alive.store(false, Ordering::Release),
+        )
+        .expect("created")
+    };
+
+    // Create first entry, temporarily fail is_alive so a second entry replaces it, then restore
+    // alive=true on the evicted first entry (simulating a long-lived caller holding a retired
+    // SharedGlobals that pool.get(key) no longer returns).
+    let retired = make(0x5000);
+    retired.alive.store(false, Ordering::Release);
+    let current = make(0x5000);
+    retired.alive.store(true, Ordering::Release);
+    let other_display = make(0x6000);
+
+    assert!(!Arc::ptr_eq(&retired, &current));
+    assert!(pool.get(0x5000).is_some_and(|g| Arc::ptr_eq(&g, &current)));
+
+    let marked = AtomicUsize::new(0);
+    pool.close(0x5000, |g| {
+        g.alive.store(false, Ordering::Release);
+        marked.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(marked.load(Ordering::SeqCst), 2, "close must visit both current and retired entries");
+    assert!(!current.alive.load(Ordering::Acquire), "current entry must be marked dead");
+    assert!(!retired.alive.load(Ordering::Acquire), "evicted/retired entry must also be marked dead");
+    assert!(other_display.alive.load(Ordering::Acquire), "other display key must remain alive");
+
+    // Reusing the closed display pointer address after close starts fresh and alive.
+    let reused_addr = make(0x5000);
+    assert!(reused_addr.alive.load(Ordering::Acquire));
+    assert_eq!(reused_addr.id, 4);
+
+    drop(retired);
+    drop(current);
+    assert!(pool.get(0x5000).is_some_and(|g| Arc::ptr_eq(&g, &reused_addr)));
+    drop(reused_addr);
+    drop(other_display);
+    assert_eq!(pool.len(), 0, "all closed and replaced entries prune once dropped");
+}
+
+#[test]
+fn display_pool_close_during_inflight_create_invokes_on_closed_and_returns_none() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let on_closed_called = Arc::new(AtomicBool::new(false));
+    let alive_at_drop = Arc::new(AtomicBool::new(true));
+
+    struct DropCheck {
+        key: usize,
+        alive: AtomicBool,
+        pool: Arc<DisplayPool<DropCheck>>,
+        drops: Arc<AtomicUsize>,
+        alive_at_drop: Arc<AtomicBool>,
+    }
+    impl Drop for DropCheck {
+        fn drop(&mut self) {
+            self.alive_at_drop.store(self.alive.load(Ordering::Acquire), Ordering::SeqCst);
+            self.pool.release(self.key, self);
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let check_pool = Arc::new(DisplayPool::<DropCheck>::new());
+    let res = check_pool.acquire(
+        0x7000,
+        |g| g.alive.load(Ordering::Acquire),
+        || {
+            // Simulate display closing while create() runs outside the pool lock.
+            check_pool.close(0x7000, |g| g.alive.store(false, Ordering::Release));
+            Some(DropCheck {
+                key: 0x7000,
+                alive: AtomicBool::new(true),
+                pool: Arc::clone(&check_pool),
+                drops: Arc::clone(&dropped),
+                alive_at_drop: Arc::clone(&alive_at_drop),
+            })
+        },
+        |g| {
+            on_closed_called.store(true, Ordering::SeqCst);
+            g.alive.store(false, Ordering::Release);
+        },
+    );
+
+    assert!(res.is_none(), "acquire must discard value created across a display close");
+    assert!(on_closed_called.load(Ordering::SeqCst), "on_closed must run before Drop");
+    assert!(!alive_at_drop.load(Ordering::SeqCst), "value must already be marked dead when Drop runs");
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(check_pool.len(), 0);
+}
+
+#[test]
+fn display_pool_panicking_create_clears_inflight_slot() {
+    let pool = Arc::new(DisplayPool::<usize>::new());
+    let pool_clone = Arc::clone(&pool);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        pool_clone.acquire(0x8000, |_| true, || -> Option<usize> { panic!("boom") }, |_| {})
+    }));
+    assert!(caught.is_err());
+    assert_eq!(pool.len(), 0, "inflight guard must prune empty slot after panic");
 }
 
 #[test]

@@ -228,6 +228,15 @@ impl SessionLockController {
         hub().disconnect();
     }
 
+    /// Marks any attached Wayland `SessionLockWire` and its `Arc<SharedGlobals>` dead without
+    /// calling into `libwayland-client` or consulting `DisplayPool`.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn mark_display_dead(&mut self) {
+        if let Some(wire) = self.wire.as_mut() {
+            wire.mark_dead();
+        }
+    }
+
     /// Drops the Wayland `SessionLockWire` (and its `Arc<SharedGlobals>` handle) while winit's
     /// `wl_display` is still open so neither proxy drop can run after `run_app` disconnects it.
     /// Fail-closed: dropping while locked sends neither `unlock_and_destroy` nor `destroy`.
@@ -235,6 +244,17 @@ impl SessionLockController {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.wire = None;
+        }
+    }
+
+    /// Post-`run_app` safety net: marks any still-attached `SessionLockWire` and its
+    /// `Arc<SharedGlobals>` dead directly (independent of `DisplayPool` and display pointer lookup)
+    /// and releases the wire with zero `libwayland-client` calls once winit has closed `wl_display`.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn forget_wayland(&mut self) {
+        if let Some(mut wire) = self.wire.take() {
+            wire.mark_dead();
+            drop(wire);
         }
     }
 }

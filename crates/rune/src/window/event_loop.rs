@@ -150,6 +150,47 @@ pub(crate) fn exit_action(
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+fn mark_wayland_display_dead(ptr: usize) {
+    crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
+    crate::platform::wayland::drop::mark_display_dead(ptr);
+    crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+}
+
+/// Runs `on_drop` once with `display_ptr` on scope exit (normal return or panic unwind).
+/// Declared after `Windows` in `run_configured` so foreign-display holders are marked dead
+/// before `Windows` drops if `EventLoop::run_app` unwinds after disconnecting `wl_display`.
+#[cfg(any(
+    all(test, not(target_arch = "wasm32")),
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+))]
+struct DisplayCloseGuard<F: FnOnce(usize)> {
+    display_ptr: Option<usize>,
+    on_drop: Option<F>,
+}
+
+#[cfg(any(
+    all(test, not(target_arch = "wasm32")),
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+))]
+impl<F: FnOnce(usize)> DisplayCloseGuard<F> {
+    fn new(display_ptr: Option<usize>, on_drop: F) -> Self {
+        Self { display_ptr, on_drop: Some(on_drop) }
+    }
+}
+
+#[cfg(any(
+    all(test, not(target_arch = "wasm32")),
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+))]
+impl<F: FnOnce(usize)> Drop for DisplayCloseGuard<F> {
+    fn drop(&mut self) {
+        if let (Some(ptr), Some(on_drop)) = (self.display_ptr.take(), self.on_drop.take()) {
+            on_drop(ptr);
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn run_configured(_: Factory, _: Args, _: LaunchConfig) -> Result<(), String> {
     Err("native window factories are unsupported on web; use App::run for one canvas".into())
@@ -284,16 +325,21 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             winit::raw_window_handle::RawDisplayHandle::Wayland(wl) => Some(wl.display.as_ptr() as usize),
             _ => None,
         });
+    // Declared after `windows` so on panic unwind out of `run_app` (after winit drops
+    // `event_loop` and disconnects `wl_display`) foreign-display handles are marked dead *before*
+    // `windows` drops.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    let dead_display_guard = DisplayCloseGuard::new(wayland_display_ptr, mark_wayland_display_dead);
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
     crate::marks::mark("loop.exited");
-    // Winit owns `wl_display` and has closed it now that `run_app` returned. Mark any surviving
-    // pooled `SharedGlobals` dead even if `run_app` errored out before invoking `exiting`.
+    // Winit owns `wl_display` and has closed it now that `run_app` returned. Mark every surviving
+    // `SharedGlobals` (including evicted entries) and wire controller dead, and detach any
+    // surviving `SessionLockWire` directly without relying on `DisplayPool` or `wl_display` ptr.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    if let Some(ptr) = wayland_display_ptr {
-        crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
-        crate::platform::wayland::drop::mark_display_dead(ptr);
-        crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+    {
+        drop(dead_display_guard);
+        windows.session_lock.forget_wayland();
     }
     // The windows' interaction timing queued its last rollups as they closed.
     crate::tooling::interaction::flush();
@@ -530,4 +576,55 @@ fn launch_config_forwards_open_inactive_and_preserves_normal_launch_activation()
     let windows_acc = LaunchConfig::for_windows(crate::RunOptions { accessory: true });
     assert!(windows_acc.accessory);
     assert!(!windows_acc.open_inactive);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn display_close_guard_marks_display_dead_before_holder_drops_on_return_and_unwind() {
+    use std::sync::{Arc, Mutex};
+
+    struct Holder {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            self.log.lock().unwrap().push("holder.drop".into());
+        }
+    }
+
+    // Normal return: explicit drop marks dead once before holder drops.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    {
+        let holder = Holder { log: Arc::clone(&log) };
+        let mark_log = Arc::clone(&log);
+        let guard = DisplayCloseGuard::new(Some(0x1234), move |ptr| {
+            mark_log.lock().unwrap().push(format!("mark_dead:{ptr:#x}"));
+        });
+        drop(guard);
+        drop(holder);
+    }
+    assert_eq!(*log.lock().unwrap(), vec!["mark_dead:0x1234", "holder.drop"]);
+
+    // Panic unwind: guard declared after holder drops first, marking display dead before holder drops.
+    let unwind_log = Arc::new(Mutex::new(Vec::new()));
+    let unwind_log_inner = Arc::clone(&unwind_log);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _holder = Holder { log: Arc::clone(&unwind_log_inner) };
+        let mark_log = Arc::clone(&unwind_log_inner);
+        let _guard = DisplayCloseGuard::new(Some(0x5678), move |ptr| {
+            mark_log.lock().unwrap().push(format!("mark_dead:{ptr:#x}"));
+        });
+        panic!("simulated run_app unwind");
+    }));
+    assert!(caught.is_err());
+    assert_eq!(*unwind_log.lock().unwrap(), vec!["mark_dead:0x5678", "holder.drop"]);
+
+    // Absent display pointer (e.g. X11 / non-Wayland): callback is not invoked.
+    let none_log = Arc::new(Mutex::new(Vec::new()));
+    let mark_none = Arc::clone(&none_log);
+    let guard = DisplayCloseGuard::new(None, move |ptr| {
+        mark_none.lock().unwrap().push(format!("mark_dead:{ptr:#x}"));
+    });
+    drop(guard);
+    assert!(none_log.lock().unwrap().is_empty());
 }
