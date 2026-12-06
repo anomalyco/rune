@@ -803,7 +803,7 @@ fn gpu_memory_policy_defaults_to_memory_usage_and_maps_to_wgpu_hints() {
     };
 
     assert_eq!(GpuMemoryPolicy::default(), GpuMemoryPolicy::MemoryUsage);
-    assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::default()), wgpu::MemoryHints::MemoryUsage));
+    assert_manual(GpuMemoryPolicy::default(), crate::gpu::memory::MEMORY_USAGE_BLOCK_SIZE);
     assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::Performance), wgpu::MemoryHints::Performance));
     assert_manual(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) }, (4 * MIB)..(8 * MIB));
     assert_manual(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) }, (4 * MIB)..(4 * MIB));
@@ -895,7 +895,7 @@ fn gpu_memory_policy_child() {
 
     let mode = crate::env::var("RUNE_TEST_GPU_MEMORY_POLICY").expect("policy test mode");
     let (expected_device, expected_host) = match mode.as_str() {
-        "default" => (8 * MIB, 4 * MIB),
+        "default" => (4 * MIB, 4 * MIB),
         "manual-setter" => {
             crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
             (4 * MIB, 4 * MIB)

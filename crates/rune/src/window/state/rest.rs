@@ -1,5 +1,5 @@
 //! A window's memory at rest. Between frames the renderer keeps what the next one may reuse:
-//! spare layer targets (`render::layers`, up to 32 MiB) and `El::cache` textures no layer drew
+//! spare layer targets (`render::layers`, up to 16 MiB) and `El::cache` textures no layer drew
 //! last frame (up to the cache budget), which the screen on show doesn't use; and the scratch
 //! targets of its layers, its backdrop copies and blur pyramid, and returned staging chunks (up to
 //! 4 MiB), which each of its frames uses again.
@@ -8,7 +8,7 @@
 //! [`RestEffect::TrimUnused`] on active wakes: it releases unused runtime caches and oversized
 //! scratch buffers (`RuntimeCore::trim_unused`), drops unshown `El::cache` textures past a short
 //! frame grace, prunes emptied GPU image atlas pages, and trims spare layer targets down to
-//! an 8 MiB warm pool so menus and hovers stay instant without hoarding 32 MiB forever.
+//! a 4 MiB warm pool so menus and hovers stay instant without hoarding 16 MiB forever.
 //!
 //! A window that has drawn nothing for [`REST_AFTER`] (or [`PRESSED_AFTER`] while the system says
 //! memory is low) gives back all of the first kind (including every spare target).
@@ -63,7 +63,7 @@ pub(crate) enum RestEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestEffect {
     /// Periodic soft trim during sustained active drawing (`RuntimeCore::trim_unused`,
-    /// `Renderer::trim_unused` keeping an 8 MiB warm spare layer pool, and guarded heap trim);
+    /// `Renderer::trim_unused` keeping a 4 MiB warm spare layer pool, and guarded heap trim);
     /// preserves warm-switch caches, skips thread-local rest hooks, rewind-tape compaction, and
     /// `App::on_rest` so animations keep running smoothly.
     TrimUnused,

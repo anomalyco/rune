@@ -392,6 +392,7 @@ impl Renderer {
                 || atlas.has_pending_fills()
                 || atlas.page_rows(0) > self.atlas.height()
                 || self.atlas_pages.len() != atlas.pages.len()
+                || self.atlas_pages.iter().enumerate().any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
                 || atlas.outlines.has_records());
         let mut glyph_atlas_stage = if atlas_work {
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::GlyphAtlas)
@@ -402,7 +403,7 @@ impl Renderer {
         // fills atlas pages on the GPU, so the pages are made again as ones it can draw into.
         if atlas.outlines.has_records() && self.select(device, variant::Event::OutlinesWanted) {
             self.atlas = Self::atlas_texture(device, true, self.atlas.height());
-            for page in &mut self.atlas_pages { page.0 = Self::atlas_texture(device, true, ATLAS_SIZE); }
+            for page in &mut self.atlas_pages { page.0 = Self::atlas_texture(device, true, page.0.height()); }
             self.rebind_all(device);
             atlas.invalidate();
         }
@@ -431,11 +432,24 @@ impl Renderer {
         self.atlas_pages.truncate(atlas.pages.len());
         let filled = self.uber.outlines().is_some();
         for index in 0..atlas.pages.len() {
+            let dirty_rows = atlas.pages[index].dirty;
+            let rows = atlas.page_rows(index + 1).max(dirty_rows.map_or(0, |(_, y1)| y1));
+            let needed = rows.min(ATLAS_SIZE).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             if index >= self.atlas_pages.len() {
-                let texture = Self::atlas_texture(device, filled, ATLAS_SIZE);
+                let texture = Self::atlas_texture(device, filled, needed);
                 let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
                 self.atlas_pages.push((texture, bind));
                 atlas_changed = true;
+            } else if needed > self.atlas_pages[index].0.height() {
+                let texture = Self::atlas_texture(device, filled, needed);
+                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
+                self.atlas_pages[index] = (texture, bind);
+                atlas_changed = true;
+                atlas.resend_page(index + 1);
+                if let Some((a, b)) = dirty_rows {
+                    let page = &mut atlas.pages[index];
+                    page.dirty = Some(page.dirty.map_or((a, b), |(c, d)| (a.min(c), b.max(d))));
+                }
             }
             if let Some(rect) = atlas.take_dirty_rect(index + 1) {
                 atlas.rows_uploaded(index + 1, (rect.1, rect.3));

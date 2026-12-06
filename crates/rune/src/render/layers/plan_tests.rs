@@ -221,6 +221,7 @@ struct Old { retained: Vec<OldHeld>, spare: Vec<OldHeld>, slots: Vec<Option<OldH
 
 impl Old {
     fn park(&mut self, mut t: OldHeld) {
+        if t.bytes() > SPARE_BYTES { return; }
         t.cache = None;
         self.spare.push(t);
         let mut bytes: u64 = self.spare.iter().map(OldHeld::bytes).sum();
@@ -806,4 +807,21 @@ fn thin_shrinking_layer_keeps_target_within_floored_area_limit() {
     }
     // 640 -> 320 (at 319) -> 192 (at 159) -> 128 (at 95): 4 creates total (3 after initial).
     assert_eq!(creates, 4, "thin layer reallocates at halvings, not every 64 px step");
+}
+
+/// Closing a layer target larger than `SPARE_BYTES` drops it directly instead of pushing it into
+/// the spare pool and evicting smaller warm spares.
+#[test]
+fn oversized_target_drops_without_evicting_smaller_spares() {
+    let (mut planner, mut pools) = (Planner::default(), Old::default());
+    // Park two small warm spares (64x64 = 32 KiB each).
+    pools.spare.push(OldHeld::new([64, 64]));
+    pools.spare.push(OldHeld::new([128, 64]));
+    // Slot 0 holds a 2048x2048 Rgba16Float target (32 MiB > 16 MiB SPARE_BYTES).
+    pools.slots = vec![Some(OldHeld::new([2048, 2048]))];
+    let flat = Spec::plain([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0]);
+    let moves = step_plan(&mut planner, &mut pools, &[flat], 10);
+    assert!(moves.contains(&Move::DropSlot(0)), "oversized target drops directly: {moves:?}");
+    assert!(!moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))), "must not park or evict spares: {moves:?}");
+    assert_eq!(pools.spare.len(), 2, "smaller warm spares stay intact");
 }

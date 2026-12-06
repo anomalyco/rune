@@ -16,12 +16,12 @@ use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Poo
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (64 MiB).
 pub const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
-/// What spare layer targets may hold (Layers::spare): a full-window layer at 2880x1800 or two menus' worth.
-const SPARE_BYTES: u64 = 32 * 1024 * 1024;
+/// What spare layer targets may hold (Layers::spare): several menus/dialogs or 512 small targets.
+const SPARE_BYTES: u64 = 16 * 1024 * 1024;
 /// Warm spare layer target pool kept during periodic active soft trims (`Renderer::trim_unused`),
-/// keeping menus and hovers instant without hoarding 32 MiB of old resize/popup targets forever.
+/// keeping menus and hovers instant without hoarding 16 MiB of old resize/popup targets forever.
 #[cfg(not(target_arch = "wasm32"))]
-const WARM_SPARE_BYTES: u64 = 8 * 1024 * 1024;
+const WARM_SPARE_BYTES: u64 = 4 * 1024 * 1024;
 /// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
 #[cfg(not(target_arch = "wasm32"))]
 const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
@@ -136,15 +136,21 @@ impl Layers {
         }
     }
 
-    /// Keeps `t` for a later layer of its size, within `SPARE_BYTES`; the least recently used go.
+    /// Keeps `t` for a later layer of its size, within `SPARE_BYTES`; targets larger than the cap
+    /// drop directly without evicting smaller warm spares, then the least recently used go.
     fn park(&mut self, mut t: Target) {
+        if Renderer::target_bytes(&t) > SPARE_BYTES {
+            return;
+        }
         t.cache = None;
         self.spare.push(t);
         self.trim_spare(SPARE_BYTES);
     }
 
-    /// Drops the least recently used spare targets until they hold at most `limit` bytes.
+    /// Drops spare targets that individually exceed `limit` first, then the least recently used
+    /// until the pool holds at most `limit` bytes.
     fn trim_spare(&mut self, limit: u64) {
+        self.spare.retain(|t| Renderer::target_bytes(t) <= limit);
         let mut bytes: u64 = self.spare.iter().map(Renderer::target_bytes).sum();
         while bytes > limit {
             let oldest = self.spare.iter().enumerate().min_by_key(|(_, t)| t.last_used).unwrap().0;
@@ -420,7 +426,7 @@ impl Renderer {
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
     /// unshown `El::cache` textures untouched for at least [`RETAINED_TRIM_GRACE_FRAMES`] frames
     /// (removing evicted nodes from `resident`), trims spare layer targets down to
-    /// [`WARM_SPARE_BYTES`] (8 MiB instead of draining to 0 mid-animation), prunes GPU textures
+    /// [`WARM_SPARE_BYTES`] (4 MiB instead of draining to 0 mid-animation), prunes GPU textures
     /// for image atlas pages emptied by `ImageAtlas::trim_unused`, clears backdrop copies and
     /// the blur pyramid when the last frame read none, and trims oversized staging chunks.
     #[cfg(not(target_arch = "wasm32"))]

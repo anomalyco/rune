@@ -117,6 +117,48 @@ fn a_page_zero_growth_resends_that_page_only() {
     assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "page 1 untouched by the growth");
 }
 
+/// Secondary glyph atlas pages start at `ATLAS_START_ROWS` (512 KiB) instead of allocating a full
+/// `ATLAS_SIZE` (4 MiB) texture upfront, and double as their shelves fill without resending page 0.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    outlined(&mut text.atlas);
+
+    // Fill almost all of page 0 with a 1900px icon so a small 160px icon opens page 1 with <= 256 rows.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 160, [0.0, 0.0]).is_some());
+    assert_eq!(text.atlas.page_count(), 2, "the 160px icon overflowed onto page 1");
+    assert!(text.atlas.page_rows(1) <= ATLAS_START_ROWS, "page 1 starts within ATLAS_START_ROWS");
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert_eq!(renderer.atlas_pages[0].0.height(), ATLAS_START_ROWS, "page 1 starts at 512 KiB, not 4 MiB");
+    let before = renderer.uploads.stats();
+
+    // Keep page 0 active this frame, then place a 300px icon so page 1 crosses 256 rows into 512.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 300, [0.0, 0.0]).is_some());
+    assert_eq!(text.atlas.page_count(), 2, "still two pages");
+    let rows1 = text.atlas.page_rows(1);
+    assert!(rows1 > ATLAS_START_ROWS && rows1 <= ATLAS_START_ROWS * 2, "page 1 grew into 512-row bucket ({rows1})");
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let now = renderer.uploads.stats();
+    assert_eq!(renderer.atlas_pages[0].0.height(), ATLAS_START_ROWS * 2, "page 1 doubled to 512 rows");
+    assert_eq!(
+        now.bytes - before.bytes,
+        u64::from(rows1) * u64::from(ATLAS_SIZE),
+        "only page 1's rows were resent on growth (page 0 stayed untouched)",
+    );
+
+    renderer.submit_uploads();
+    assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "page 0 untouched by page 1 growth");
+    assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "page 1 after lazy growth");
+}
+
 /// Visible idle rest (`give_back(false)`) keeps `Uploads::atlas_rect` scratch warm for reuse.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

@@ -6,21 +6,33 @@
 use std::ops::Range;
 use std::sync::Mutex;
 
+/// Default suballocated device-memory block-size range for [`GpuMemoryPolicy::MemoryUsage`]
+/// (`4 MiB..16 MiB` device; `wgpu-hal` derives half, clamped to `4 MiB..8 MiB`, for host-visible
+/// blocks).
+///
+/// Both device bounds and their halved, clamped host bounds are multiples of `4 MiB` so `gpu-allocator`
+/// never rounds up or emits alignment warnings. Compared with wgpu's built-in
+/// `MemoryHints::MemoryUsage` (`8 MiB..64 MiB` device, `4 MiB..32 MiB` host), capping at
+/// `16 MiB` device / `8 MiB` host stops transient 2D UI bursts from grabbing `32 MiB` CPU-mapped
+/// or `64 MiB` device heaps that remain pinned as the allocator's last general block, while
+/// resources larger than the active block size use dedicated heaps that free immediately.
+pub const MEMORY_USAGE_BLOCK_SIZE: Range<u64> = (4 * 1024 * 1024)..(16 * 1024 * 1024);
+
 /// Startup GPU memory suballocation policy for wgpu devices.
 ///
 /// Configure before the first window, overlay, or prewarm creates a GPU device via
 /// `rune::App::gpu_memory_policy` or `rune::set_gpu_memory_policy`.
 ///
-/// Maps directly to wgpu's `MemoryHints` on backends that suballocate device memory (D3D12 on
-/// Windows and Vulkan on Linux). Rune's native Metal backend, wgpu's Metal backend, and browser
-/// backends (WebGPU and WebGL2) ignore it.
+/// Maps to wgpu's `MemoryHints` on backends that suballocate device memory (D3D12 on Windows and
+/// Vulkan on Linux). Rune's native Metal backend, wgpu's Metal backend, and browser backends
+/// (WebGPU and WebGL2) ignore it.
 ///
-/// The default is [`Self::MemoryUsage`], which favors smaller suballocation blocks over peak
-/// throughput.
+/// The default is [`Self::MemoryUsage`], which caps suballocation blocks at
+/// [`MEMORY_USAGE_BLOCK_SIZE`] (`4 MiB..16 MiB` device, `4 MiB..8 MiB` host).
 ///
-/// In [`Self::Manual`], `block_size` bounds the suballocator's block range in bytes, not the
-/// maximum size of a texture or buffer: resources larger than the block range still succeed via
-/// dedicated allocations.
+/// In [`Self::MemoryUsage`] and [`Self::Manual`], `block_size` bounds the suballocator's shared
+/// block range in bytes, not the maximum size of a texture or buffer: resources larger than the
+/// block range still succeed via dedicated allocations.
 ///
 /// # Example
 ///
@@ -35,7 +47,8 @@ use std::sync::Mutex;
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum GpuMemoryPolicy {
-    /// Favor lower reserved GPU memory (wgpu's `MemoryHints::MemoryUsage`, Rune's default).
+    /// Favor lower reserved GPU memory (Rune's default: `MemoryHints::Manual` with
+    /// [`MEMORY_USAGE_BLOCK_SIZE`], giving `4 MiB..16 MiB` device and `4 MiB..8 MiB` host blocks).
     #[default]
     MemoryUsage,
     /// Favor throughput with larger suballocation blocks (wgpu's `MemoryHints::Performance`).
@@ -65,7 +78,9 @@ fn normalize_block_size(range: &Range<u64>) -> Range<u64> {
 
 fn normalize(policy: &GpuMemoryPolicy) -> GpuMemoryPolicy {
     match policy {
-        GpuMemoryPolicy::MemoryUsage => GpuMemoryPolicy::MemoryUsage,
+        GpuMemoryPolicy::MemoryUsage => GpuMemoryPolicy::Manual {
+            block_size: MEMORY_USAGE_BLOCK_SIZE,
+        },
         GpuMemoryPolicy::Performance => GpuMemoryPolicy::Performance,
         GpuMemoryPolicy::Manual { block_size } => GpuMemoryPolicy::Manual {
             block_size: normalize_block_size(block_size),
@@ -92,7 +107,9 @@ pub fn current() -> GpuMemoryPolicy {
 /// Converts `policy` to `wgpu::MemoryHints`, clamping degenerate `Manual` ranges safely.
 pub fn to_wgpu_hints(policy: &GpuMemoryPolicy) -> wgpu::MemoryHints {
     match policy {
-        GpuMemoryPolicy::MemoryUsage => wgpu::MemoryHints::MemoryUsage,
+        GpuMemoryPolicy::MemoryUsage => wgpu::MemoryHints::Manual {
+            suballocated_device_memory_block_size: MEMORY_USAGE_BLOCK_SIZE,
+        },
         GpuMemoryPolicy::Performance => wgpu::MemoryHints::Performance,
         GpuMemoryPolicy::Manual { block_size } => wgpu::MemoryHints::Manual {
             suballocated_device_memory_block_size: normalize_block_size(block_size),

@@ -50,9 +50,10 @@ fn one_layer_left_of_a_burst_reads_no_spare() {
     let burst = burst();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &burst, (256, 256));
     let visits = renderer.layers.planner.parked.visits;
+    let spare_cap = (SPARE_BYTES / (64 * 64 * 8)) as usize;
     for frame in 0..4 {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &burst[..3], (256, 256));
-        assert_eq!(renderer.layers.spare.len(), 1023, "the burst's other targets are parked");
+        assert_eq!(renderer.layers.spare.len(), spare_cap, "the burst's other targets park up to SPARE_BYTES");
         assert_eq!(renderer.layers.planner.parked.visits, visits, "frame {frame} read a spare");
         assert!(warm_sized(&renderer), "a burst's planning buffers go once it ends");
     }
@@ -128,9 +129,10 @@ fn a_menu_after_a_burst_opens_and_closes_without_allocating() {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, instances, (256, 256));
     }
     let (warm, allocations) = (renderer.layers.planner.capacities(), renderer.layer_stats().allocations);
+    let spare_cap = (SPARE_BYTES / (64 * 64 * 8)) as usize;
     for toggle in 0..4 {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (256, 256));
-        assert_eq!(renderer.layers.spare.len(), 1024, "the burst's targets are all parked");
+        assert_eq!(renderer.layers.spare.len(), spare_cap, "the burst's targets park up to SPARE_BYTES");
         assert_eq!(renderer.layers.planner.capacities(), warm, "closing {toggle}");
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, menu, (256, 256));
         assert_eq!(renderer.layers.planner.capacities(), warm, "opening {toggle}");
