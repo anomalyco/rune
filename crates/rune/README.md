@@ -355,7 +355,8 @@ $S --window KEY --list-windows                 # select a secondary window or ov
 
 - **Headless integration tests:** `App::headless_runtime` drives clicks, keys, `TextEdit` input,
   timers, and layout/a11y assertions in `cargo test` without opening windows (`on_ready` is
-  skipped unless `--realtime` is passed on the CLI).
+  skipped by default; use `App::headless_runtime_with_on_ready` in tests or `--realtime` on the
+  CLI to run it once after the first frame).
 - **Playground (`App::playground`):** register component stories via `rune-register` and launch
   with `--playground` to browse stories across themes, scales, and reduced motion, or snapshot
   them headlessly by story ID.

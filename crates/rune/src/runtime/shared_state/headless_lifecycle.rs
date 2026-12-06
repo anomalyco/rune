@@ -15,12 +15,14 @@ use crate::runtime::{Runtime, Tx};
 use crate::{CloseResponse, QuitReason, QuitResponse};
 
 /// Cold attachment on [`RuntimeHooks<S>`](crate::runtime::RuntimeHooks) storing the main window's
-/// close/quit hooks and accepted close/quit state for headless [`Runtime<S>`]s.
+/// close/quit hooks, optional first-frame `on_ready` hook, and accepted close/quit state for
+/// headless [`Runtime<S>`]s.
 pub(crate) struct HeadlessLifecycle<S: 'static> {
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     pub(crate) on_quit_request: Option<QuitRequestHook<S>>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) on_quit: Option<fn(&mut S, &mut Tx)>,
+    pub(crate) on_ready: Option<crate::app::OnWindow>,
     pub(crate) closed: bool,
     pub(crate) quit_reason: Option<QuitReason>,
 }
@@ -32,6 +34,7 @@ impl<S: 'static> Default for HeadlessLifecycle<S> {
             on_quit_request: None,
             on_close: None,
             on_quit: None,
+            on_ready: None,
             closed: false,
             quit_reason: None,
         }
@@ -192,10 +195,52 @@ impl<S: 'static> Runtime<S> {
         self.hooks.headless_lifecycle.get_or_insert_with(Box::default)
     }
 
+    /// Fast inline guard running [`App::on_ready`](crate::App::on_ready) once after the first
+    /// frame on runtimes built with
+    /// [`App::headless_runtime_with_on_ready`](crate::App::headless_runtime_with_on_ready).
+    /// Zero-cost when no `on_ready` hook is pending.
+    #[inline(always)]
+    pub(crate) fn run_headless_on_ready(&mut self) {
+        if self.hooks.headless_lifecycle.as_deref().is_some_and(|l| l.on_ready.is_some()) {
+            self.run_headless_on_ready_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_headless_on_ready_cold(&mut self) {
+        let Some(lifecycle) = self.hooks.headless_lifecycle.as_deref_mut() else {
+            return;
+        };
+        let Some(mut ready) = lifecycle.on_ready.take() else {
+            return;
+        };
+        if lifecycle.closed || lifecycle.quit_reason.is_some() {
+            return;
+        }
+        let handle = crate::WindowHandle::new(self.core().window_key().unwrap_or("main"));
+        if self.core().panic_recovery_enabled() {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ready(&handle);
+            })) {
+                let mut caught = Some(payload);
+                self.with_scoped_driver(|core, app| {
+                    if let Some(payload) = caught.take() {
+                        core.handle_caught_panic(app, crate::PanicPhase::Update, payload);
+                    }
+                });
+            }
+        } else {
+            ready(&handle);
+        }
+        self.drain_headless_shared_windows();
+    }
+
     fn complete_headless_main_close(&mut self) {
         let on_close = {
             let lifecycle = self.headless_lifecycle_mut();
             lifecycle.closed = true;
+            lifecycle.on_ready = None;
             lifecycle.on_close
         };
         if let Some(f) = on_close {
@@ -212,6 +257,9 @@ impl<S: 'static> Runtime<S> {
     }
 }
 
+#[cfg(test)]
+#[path = "headless_on_ready_tests.rs"]
+mod on_ready_tests;
 #[cfg(test)]
 #[path = "headless_lifecycle_tests.rs"]
 mod tests;

@@ -17,14 +17,61 @@ impl<S: 'static> App<S> {
     /// [`Runtime::request_close_window`], and its [`App::playground`] attached, closed, if it's
     /// enabled (by default, in debug builds, so in `cargo test`). Nothing is read from the command
     /// line. Call [`Runtime::frame`] to build the first frame.
-    pub fn headless_runtime(mut self, size: (f32, f32), env: Env) -> Runtime<S> {
+    ///
+    /// [`App::on_ready`] is skipped and dropped so tests do not accidentally start background work.
+    /// Use [`Self::headless_runtime_with_on_ready`] to opt into running `on_ready` once after the
+    /// first frame.
+    pub fn headless_runtime(self, size: (f32, f32), env: Env) -> Runtime<S> {
+        self.build_headless_runtime(size, env, false)
+    }
+
+    /// Same as [`Self::headless_runtime`], but retains [`App::on_ready`] and runs it once
+    /// immediately after the primary runtime's first [`Runtime::frame`] completes.
+    ///
+    /// The first frame builds with the initial state (for example, a loading screen) before
+    /// `on_ready` receives a headless [`WindowHandle`](crate::WindowHandle) whose
+    /// [`key`](crate::WindowHandle::key) matches the primary runtime's window key (`"main"` by
+    /// default). Any updates sent through [`AppHandle`](crate::AppHandle) during `on_ready` (or
+    /// later from work it starts) stay queued and apply on the next [`Runtime::frame`]. Secondary
+    /// shared windows opened through
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) during `on_ready`
+    /// materialize immediately after it returns; per-window
+    /// [`SharedWindowSpec::on_ready`](crate::SharedWindowSpec::on_ready) hooks are not run.
+    ///
+    /// Closing the main window ([`Runtime::request_close`]) or accepting a quit
+    /// ([`Runtime::request_quit`]) before the first frame skips and drops `on_ready`. Honors
+    /// [`App::recover_panics`] ([`PanicPhase::Update`](crate::PanicPhase::Update)), matching the
+    /// desktop runtime, and does not write the process-global `RUNE_READY_DIR` signal file.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, Env, el};
+    ///
+    /// let size = (160.0, 100.0);
+    /// let app = App::new(AppSpec::new("Ready", size, || 0u8, |_, _| el()));
+    /// let handle = app.handle();
+    /// let mut rt = app
+    ///     .on_ready(move |_| handle.update(|count, _| *count += 1))
+    ///     .headless_runtime_with_on_ready(size, Env::default());
+    ///
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, 0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert_eq!(rt.state, 1);
+    /// ```
+    pub fn headless_runtime_with_on_ready(self, size: (f32, f32), env: Env) -> Runtime<S> {
+        self.build_headless_runtime(size, env, true)
+    }
+
+    fn build_headless_runtime(mut self, size: (f32, f32), env: Env, run_on_ready: bool) -> Runtime<S> {
         let playground = self.playground.take();
         let (chrome, titlebar, borderless) = (self.chrome, self.titlebar, self.window_options.borderless);
+        let on_ready = if run_on_ready { self.on_ready.take() } else { None };
         let lifecycle = crate::runtime::HeadlessLifecycle {
             on_close_request: self.on_close_request,
             on_quit_request: self.on_quit_request,
             on_close: self.on_close,
             on_quit: self.on_quit,
+            on_ready,
             closed: false,
             quit_reason: None,
         };
