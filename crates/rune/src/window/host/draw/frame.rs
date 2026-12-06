@@ -159,7 +159,7 @@ impl FrameHost for WindowFrame<'_> {
         let app_wake_pending = self.host.app_woken.is_pending();
         if untouched && app_wake_pending { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
         #[cfg(target_os = "macos")]
-        let native_blocking = self.state.shown.is_some() || l.native.materials.native();
+        let native_blocking = macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
         #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
@@ -187,7 +187,7 @@ impl FrameHost for WindowFrame<'_> {
             && !self.host.app.rt().has_pending_after_presented()
             && renderer.srgb_blend() == self.host.app.rt().srgb_blend();
         #[cfg(target_os = "macos")]
-        let quiet = quiet && self.state.shown.is_none() && !l.native.materials.native();
+        let quiet = quiet && !native_blocking;
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let quiet = quiet && !l.native.materials.native();
         if quiet {

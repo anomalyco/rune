@@ -17,11 +17,13 @@ pub(crate) struct Presented {
     valid: bool,
     instances: Vec<crate::render::Instance>,
     surfaces: Vec<crate::native_surface::SurfaceStamp>,
+    materials: Vec<crate::system_material::MaterialDraw>,
     clear: [f32; 4],
     size: (u32, u32),
     format: wgpu::TextureFormat,
     srgb: bool,
     scale: f32,
+    window_scale: f32,
     transparent: bool,
     composed: bool,
     atlas_rasterized: u64,
@@ -43,6 +45,7 @@ impl Presented {
             p.valid = false;
             p.instances.clear();
             p.surfaces.clear();
+            p.materials.clear();
         }
     }
 
@@ -77,22 +80,26 @@ impl Presented {
     }
 
     pub(crate) fn record_core(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, composed: bool) {
-        let (clear, size, srgb, scale, transparent) = (rt.clear_color(), (config.width, config.height), rt.srgb_blend(), rt.env.scale, rt.transparent);
+        let (clear, size, srgb, scale, window_scale, transparent) =
+            (rt.clear_color(), (config.width, config.height), rt.srgb_blend(), rt.env.scale, rt.window_scale(), rt.transparent);
         let (atlas_rasterized, atlas_resets) = (rt.text.atlas.rasterized(), rt.text.atlas.resets());
         let p = this.get_or_insert_with(|| Self {
-            valid: true, instances: Vec::new(), surfaces: Vec::new(), clear, size, format: config.format, srgb, scale, transparent, composed,
+            valid: true, instances: Vec::new(), surfaces: Vec::new(), materials: Vec::new(),
+            clear, size, format: config.format, srgb, scale, window_scale, transparent, composed,
             atlas_rasterized, atlas_resets,
         });
         p.valid = true;
         p.surfaces.clear();
+        p.materials.clear();
         if composed {
             p.instances.clear();
         } else {
             p.instances.clone_from(&rt.instances);
             p.surfaces.extend(rt.surfaces.iter().map(crate::native_surface::SurfaceDraw::stamp));
+            p.materials.extend_from_slice(rt.paint.materials());
         }
-        (p.clear, p.size, p.format, p.srgb, p.scale, p.transparent, p.composed, p.atlas_rasterized, p.atlas_resets) =
-            (clear, size, config.format, srgb, scale, transparent, composed, atlas_rasterized, atlas_resets);
+        (p.clear, p.size, p.format, p.srgb, p.scale, p.window_scale, p.transparent, p.composed, p.atlas_rasterized, p.atlas_resets) =
+            (clear, size, config.format, srgb, scale, window_scale, transparent, composed, atlas_rasterized, atlas_resets);
     }
 
     /// Whether a timer frame `rt` built before taking a drawable can go without one: nothing
@@ -114,9 +121,9 @@ impl Presented {
             && !super::pacing::timer_wants_frame_core(rt, next_tick) && self.same_core(rt, config)
     }
 
-    /// Whether `rt`'s built frame draws what this one did: the same instances and
-    /// `SurfaceDraw` stamps into the same surface, with no glyph or image upload waiting, and
-    /// nothing drawn outside them (a compositor, native materials).
+    /// Whether `rt`'s built frame draws what this one did: the same instances, `SurfaceDraw`
+    /// stamps, and `MaterialDraw` entries (at the same `window_scale`) into the same surface,
+    /// with no glyph or image upload waiting, and no compositor drawing outside them.
     #[cfg(test)]
     #[inline(always)]
     pub(in crate::window) fn same<S: 'static>(&self, rt: &Runtime<S>, config: &wgpu::SurfaceConfiguration) -> bool {
@@ -126,8 +133,8 @@ impl Presented {
     fn same_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration) -> bool {
         let atlas = &rt.text.atlas;
         self.valid && !self.composed && self.size == (config.width, config.height) && self.format == config.format && self.srgb == rt.srgb_blend()
-            && self.scale == rt.env.scale && self.clear == rt.clear_color() && self.transparent == rt.transparent
-            && rt.paint.materials().is_empty()
+            && self.scale == rt.env.scale && self.window_scale == rt.window_scale() && self.clear == rt.clear_color() && self.transparent == rt.transparent
+            && self.materials.as_slice() == rt.paint.materials()
             && self.surfaces.len() == rt.surfaces.len()
             && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
             && self.atlas_rasterized == atlas.rasterized() && self.atlas_resets == atlas.resets()

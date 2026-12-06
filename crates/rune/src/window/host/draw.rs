@@ -335,6 +335,18 @@ pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|hz| hz as f64 / 1000.0)
 }
 
+/// Whether macOS native window presentation state currently blocks `only_loops` and
+/// `Gate::QuietTimer` (`PresumeShown` launch priming or unsettled/transactional native materials).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[inline]
+pub(super) fn macos_native_blocking(presumed_shown: bool, materials_require_sync: bool) -> bool {
+    presumed_shown || materials_require_sync
+}
+
 #[cfg(test)]
 #[path = "draw_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "draw/material_gate_tests.rs"]
+mod material_gate_tests;
