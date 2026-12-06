@@ -42,10 +42,17 @@ impl LayoutIds {
         self.stamp(address_of(layout))
     }
 
-    /// Removes `layout`'s address stamp when a scratch layout is discarded immediately after
-    /// measurement so throwaway allocations never churn `by_address`.
+    /// Removes `layout`'s address stamp so scratch or unstamped layouts never churn `by_address`
+    /// or inherit a freed layout's stale id when the allocator reuses its slot.
     pub(crate) fn forget(&mut self, layout: &Layout<Ink>) {
-        self.by_address.remove(&address_of(layout));
+        if !self.by_address.is_empty() {
+            self.by_address.remove(&address_of(layout));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_address.len()
     }
 
     /// The id stamped for the layout at `layout`'s address, if the table still keeps it.

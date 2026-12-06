@@ -807,3 +807,56 @@ fn load_installed_caches_named_family_lists_across_rows() {
     }
     assert_eq!(ts.installed_list_parses - base_parses, 1, "repeated Family::Named list must be parsed once");
 }
+
+#[test]
+fn layout_grid_spec_clears_stale_layout_id_on_reused_address() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(18.0);
+    let mut freed_addrs = rune_core::HashSet::default();
+    // Shape and release cached layouts via `drop_shaped()`, mirroring the Linux fallback-load
+    // path that clears `TextSystem::layouts` while leaving stale stamps in `layout_ids`.
+    for round in 0..8 {
+        for i in 0..32 {
+            let text = format!("stamped cached layout round {round} item {i}");
+            let input = TextInput::plain(&text, &[], style);
+            let l = ts.layout_for_spec(&input, 1.0, None, Alignment::Start);
+            assert!(ts.layout_id(&l).is_some());
+            freed_addrs.insert((&*l as *const Layout<Ink>) as usize);
+        }
+        ts.drop_shaped();
+    }
+    // Also exercise freed owned layouts (`layout_live_spec`) whose addresses remain stamped.
+    for i in 0..32 {
+        let text = format!("stamped live layout {i}");
+        let input = TextInput::plain(&text, &[], style);
+        let l = ts.layout_live_spec(&input, 1.0, None, Alignment::Start);
+        assert!(ts.layout_id(&l).is_some());
+        freed_addrs.insert((&*l as *const Layout<Ink>) as usize);
+    }
+
+    let stamps_before = ts.layout_ids.len();
+    assert_eq!(stamps_before, freed_addrs.len());
+    let mut reused = 0usize;
+    let mut kept = Vec::with_capacity(256);
+    for i in 0..256 {
+        let text = format!("grid row {i}");
+        let input = TextInput::plain(&text, &[], style);
+        let actual = ts.layout_grid_spec(&input, 1.0, None, Alignment::Start);
+        let addr = (&*actual as *const Layout<Ink>) as usize;
+        assert!(
+            ts.layout_id(&actual).is_none(),
+            "layout_grid_spec must not inherit a stale layout_id on reused address {addr:#x}",
+        );
+        if freed_addrs.contains(&addr) {
+            reused += 1;
+        }
+        kept.push(actual);
+    }
+    assert!(reused > 0, "expected allocator to reuse at least one freed Layout<Ink> slot");
+    assert_eq!(
+        ts.layout_ids.len(),
+        stamps_before - reused,
+        "layout_grid_spec must evict only reused stale stamps and never insert new ones",
+    );
+    drop(kept);
+}
