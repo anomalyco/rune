@@ -628,7 +628,7 @@ impl FrameHost for WindowFrame<'_> {
                 l.stop_pacing();
                 self.host.meter.set_pacing(l.pacing_state(false));
                 apply_lost_present_core(
-                    &l.surface_retries,
+                    &mut l.surface_retries,
                     crate::render::Gpu::env_fallback_policy(),
                     crate::gpu::fallback::software_fallback_available(),
                     &mut l.surface_ok,

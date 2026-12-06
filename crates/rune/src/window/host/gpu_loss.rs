@@ -529,6 +529,56 @@ pub(in crate::window) const fn decide_handover_failure(
     }
 }
 
+/// Whether a visible `GpuLossPolicy::Recover` window on Wayland paints at the end of an
+/// event-loop turn (`SurfaceRetries::recovery_paint_due`): after a GPU loss following
+/// `Window::pre_present_notify`, winit may withhold `RedrawRequested` while waiting for a
+/// compositor frame callback that the lost present never commits.
+pub(in crate::window) fn recovery_paint_eligible(
+    wayland: bool,
+    life: crate::window::state::Life,
+    recover: bool,
+    cpu_draws: bool,
+    exiting: impl FnOnce() -> bool,
+    due: impl FnOnce() -> bool,
+    minimized: impl FnOnce() -> bool,
+) -> bool {
+    wayland && life.uncovered() && recover && !cpu_draws && !exiting() && due() && !minimized()
+}
+
+impl Host {
+    /// Paints a visible Wayland `GpuLossPolicy::Recover` window at turn end while its device is
+    /// lost or a replacement has not yet presented and no backoff is pending, so recovery does
+    /// not stall behind an unfulfilled `wl_surface.frame` callback armed by `pre_present_notify`.
+    pub(super) fn paint_wayland_recovery_if_due(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        now: crate::time::Instant,
+    ) {
+        let Some(w) = &self.win else { return };
+        #[cfg(target_os = "linux")]
+        let cpu_draws = w.native.mode.cpu_draws();
+        #[cfg(not(target_os = "linux"))]
+        let cpu_draws = false;
+        if recovery_paint_eligible(
+            self.wayland,
+            self.life,
+            !self.is_terminal_gpu_policy(),
+            cpu_draws,
+            || event_loop.exiting(),
+            || {
+                w.surface_retries.recovery_paint_due(
+                    self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.is_lost()),
+                    w.backoff.waiting(now),
+                )
+            },
+            || w.minimized(),
+        ) {
+            self.paint(event_loop);
+            self.publish();
+        }
+    }
+}
+
 impl Drop for Host {
     fn drop(&mut self) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

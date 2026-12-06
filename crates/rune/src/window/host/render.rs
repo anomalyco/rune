@@ -740,13 +740,14 @@ pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
 }
 
 /// Finalizes post-present status after submission, presentation, and any synchronous GPU wait.
-/// Returns `true` when the device stayed alive; returns `false` when the device was lost.
-/// Following Chromium's `GpuProcessHost::IncrementCrashCount`, a single healthy frame never resets
-/// `surface_retries` — earlier losses decay only through `FORGIVE_LOSS` (1 per 5 minutes).
+/// Clears any owed Wayland recovery present on success (`note_presented`) or marks one owed on
+/// loss (`note_lost`). A single healthy frame never resets `surface_retries` — earlier losses
+/// decay only through `FORGIVE_LOSS` (1 per 5 minutes).
 pub(super) fn finalize_present_retries(
     lost: bool,
-    _surface_retries: &mut crate::window::surface::SurfaceRetries,
+    surface_retries: &mut crate::window::surface::SurfaceRetries,
 ) -> bool {
+    if lost { surface_retries.note_lost(); } else { surface_retries.note_presented(); }
     !lost
 }
 

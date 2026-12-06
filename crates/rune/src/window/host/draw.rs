@@ -85,7 +85,7 @@ enum LostPresent {
 /// and either arms a bounded backoff retry or reports `GiveUp` once `SurfaceRetries` is exhausted.
 #[allow(clippy::too_many_arguments)]
 fn apply_lost_present_core(
-    surface_retries: &SurfaceRetries,
+    surface_retries: &mut SurfaceRetries,
     policy: crate::gpu::fallback::Policy,
     software_available: bool,
     surface_ok: &mut bool,
@@ -95,6 +95,7 @@ fn apply_lost_present_core(
     idle: &mut bool,
     now: Instant,
 ) -> LostPresent {
+    surface_retries.note_lost();
     *surface_ok = false;
     *presented = None;
     *idle = true;
