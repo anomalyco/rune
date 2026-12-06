@@ -771,18 +771,26 @@ pub(crate) fn dark() -> Option<bool> {
     )
 }
 
-#[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+#[cfg(target_os = "macos")]
+pub(crate) fn dark() -> Option<bool> { Some(crate::platform::macos::appearance::system_dark()) }
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_arch = "wasm32")))]
 pub(crate) fn dark() -> Option<bool> { None }
+
+/// Re-samples the OS light/dark preference on macOS (`AppleInterfaceStyle`), or returns [`dark`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reread_dark() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    { Some(crate::platform::macos::appearance::reread_system_dark()) }
+    #[cfg(not(target_os = "macos"))]
+    { dark() }
+}
 
 /// Resolves the Linux desktop's dark preference from an optional `--theme` override and the
 /// sampled portal/fallback preference, defaulting to dark (`true`) when unknown.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn resolve_linux_dark(theme_arg: Option<&str>, desktop_dark: Option<bool>) -> bool {
-    match theme_arg {
-        Some("light") => false,
-        Some("dark") => true,
-        _ => desktop_dark.unwrap_or(true),
-    }
+    crate::window::resolve_window_dark(theme_arg, desktop_dark, None)
 }
 
 #[cfg(target_os = "linux")]
@@ -790,46 +798,38 @@ pub(crate) fn resolved_linux_dark(theme_arg: Option<&str>) -> bool {
     resolve_linux_dark(theme_arg, dark())
 }
 
-/// [`dark`] for a window whose platform winit gives no OS theme; None leaves the window's
-/// appearance as it is. On Linux, winit's `Window::theme` on Wayland only echoes the CSD theme
-/// Rune passed to `with_theme` / `set_theme` (and on X11 is always `None`), so `dark()` always
-/// drives `Cx::system_dark()` regardless of `window.theme()`.
+/// [`dark`] for platforms whose OS appearance Rune tracks independently of `Window::theme`
+/// (Linux CSD/X11, and macOS where `Window::theme` echoes `NSWindow`/`NSApplication` overrides).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn desktop_dark(window: &winit::window::Window) -> Option<bool> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let _ = window;
         dark()
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        dark().filter(|_| window.theme().is_none())
-    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    { dark().filter(|_| window.theme().is_none()) }
 }
 
 /// A new window's appearance: `--theme` when given, else the platform's OS theme ([`dark`] on
-/// Linux; winit's `Window::theme` on macOS and Windows), else dark. On Linux a change of the
-/// desktop's preference redraws the window, which rereads it.
+/// Linux and macOS, decoupled from `ColorScheme` overrides; `Window::theme` on Windows), else dark.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme: Option<&str>) -> bool {
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     crate::platform::portal_appearance::follow(window);
     #[cfg(all(target_os = "linux", not(feature = "dbus")))]
     follow_fallback(window);
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::appearance::follow_system_dark(window);
     crate::platform::text_scale::follow(window);
     crate::platform::accent::follow(window);
     crate::platform::scroll_bars::follow(window);
     #[cfg(target_os = "linux")]
-    {
-        let _ = window;
-        resolved_linux_dark(theme)
-    }
-    #[cfg(not(target_os = "linux"))]
-    match theme {
-        Some("light") => false,
-        Some("dark") => true,
-        _ => window.theme().map_or_else(|| desktop_dark(window).unwrap_or(true), |t| t == winit::window::Theme::Dark),
-    }
+    { resolved_linux_dark(theme) }
+    #[cfg(target_os = "macos")]
+    { crate::window::resolve_window_dark(theme, Some(crate::platform::macos::appearance::reread_system_dark()), None) }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    { crate::window::resolve_window_dark(theme, desktop_dark(window), window.theme()) }
 }
 
 /// macOS "Keyboard navigation" (Full Keyboard Access): when off, Tab visits only text fields

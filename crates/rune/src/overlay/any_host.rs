@@ -252,8 +252,19 @@ impl AnyHost for OverlayHost {
         }
         // Hidden too, so the retained surface redraws in the new theme before it's revealed.
         if let WindowEvent::ThemeChanged(theme) = event {
+            #[cfg(target_os = "macos")]
+            let dark = crate::window::resolve_theme_changed_dark(
+                crate::platform::preferences::reread_dark(),
+                theme,
+            );
+            #[cfg(not(target_os = "macos"))]
+            let dark = theme == winit::window::Theme::Dark;
+            #[cfg(target_os = "macos")]
+            if dark == core.dark {
+                return;
+            }
             core.release_frame_hold();
-            return core.theme_changed(app.rt_mut(), theme == winit::window::Theme::Dark);
+            return core.theme_changed(app.rt_mut(), dark);
         }
         // Hidden too: the queued rects are delivered with the next shown frame.
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
@@ -324,6 +335,10 @@ impl AnyHost for OverlayHost {
                 core.accent_changed(app.rt_mut(), crate::system_accent());
                 core.scroll_bars_changed(app.rt_mut(), crate::platform::scroll_bars::current());
                 app.rt_mut().set_system_text_scale(crate::platform::text_scale::cached());
+                #[cfg(target_os = "macos")]
+                if let Some(dark) = crate::platform::preferences::dark() && dark != core.dark {
+                    core.theme_changed(app.rt_mut(), dark);
+                }
                 #[cfg(target_os = "windows")]
                 {
                     let rt = app.rt_mut();

@@ -78,7 +78,9 @@ impl OverlayCore {
     /// hidden (or had no native handle yet) and so missed redraws or `WM_SETTINGCHANGE` broadcasts.
     pub(super) fn refresh_preferences_for_show(&mut self, rt: &mut RuntimeCore) {
         let was_dirty = rt.stale();
-        rt.set_system_dark(crate::platform::preferences::dark().unwrap_or(self.dark));
+        let dark = crate::platform::preferences::reread_dark().unwrap_or(self.dark);
+        self.dark = dark;
+        rt.set_system_dark(dark);
         crate::input::host_events::refresh_accessibility_preferences(rt);
         if !was_dirty && rt.stale() {
             self.dirty = true;
