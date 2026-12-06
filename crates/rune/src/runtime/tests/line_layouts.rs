@@ -239,9 +239,16 @@ fn mixed_wrapped_and_wide_nowrap_line_scrolls_horizontally_paints_and_hits() {
     let max_x = rt.scroll.scrolls[&vp_id].x.max;
     assert!(max_x > 250.0, "wide nowrap line must expand scroll_xy horizontal max (got {max_x})");
 
-    // Move caret to End of wide line: follow_caret scrolls right past the 200pt prose box.
-    rt.key(KeyEvent { key: Key::End, mods: Mods::default() });
+    // Move caret to end of wide line (Cmd+Right on macOS/iOS where plain End jumps to document
+    // end, End elsewhere): follow_caret scrolls right past the 200pt prose box.
+    let line_end = if cfg!(any(target_os = "macos", target_os = "ios")) {
+        KeyEvent { key: Key::Right, mods: Mods { cmd: true, ..Mods::default() } }
+    } else {
+        KeyEvent { key: Key::End, mods: Mods::default() }
+    };
+    rt.key(line_end);
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.focus, wide_start + wide.len(), "line-end key must land at end of wide line");
     let off_x = rt.scroll.scrolls[&vp_id].x.offset;
     assert!(off_x > 220.0, "End on wide nowrap line must scroll horizontally past prose box (got {off_x})");
     let els = rt.elements();
