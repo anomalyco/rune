@@ -12,6 +12,26 @@ fn sib(old_idx: usize, old_start: f32, old_end: f32) -> SurvivingSibling {
     }
 }
 
+fn f32_eq(a: f32, b: f32) -> bool {
+    (a.is_nan() && b.is_nan()) || a == b
+}
+
+fn sib_eq(a: Option<SurvivingSibling>, b: Option<SurvivingSibling>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.old_idx == b.old_idx
+                && a.new_idx == b.new_idx
+                && f32_eq(a.old_start, b.old_start)
+                && f32_eq(a.old_end, b.old_end)
+                && f32_eq(a.new_start, b.new_start)
+                && f32_eq(a.new_end, b.new_end)
+                && f32_eq(a.mid, b.mid)
+        }
+        _ => false,
+    }
+}
+
 fn assert_parity(siblings: &[SurvivingSibling], queries: &[(usize, f32, f32)], label: &str) {
     let idx = SiblingIndex::new(siblings.to_vec());
     assert!(
@@ -27,9 +47,9 @@ fn assert_parity(siblings: &[SurvivingSibling], queries: &[(usize, f32, f32)], l
             for reverse in [false, true] {
                 let got = idx.neighbors(oi, o_start, o_mid, is_exiting, reverse);
                 let want = SiblingIndex::scan(siblings, oi, o_start, o_mid, is_exiting, reverse);
-                assert_eq!(
-                    got, want,
-                    "{label}: mismatch at oi={oi} [{o_start}, {o_end}] exiting={is_exiting} reverse={reverse}",
+                assert!(
+                    sib_eq(got.0, want.0) && sib_eq(got.1, want.1),
+                    "{label}: mismatch at oi={oi} [{o_start}, {o_end}] exiting={is_exiting} reverse={reverse}\n  got:  {got:?}\n  want: {want:?}",
                 );
             }
         }
@@ -161,7 +181,13 @@ fn plan_hold_layout_collapses_matches_with_reentered_tail_sibling_and_many_sibli
             if !s.revive_tail && i == 13 {
                 continue;
             }
-            r = r.child(el().key(format!("c-{i}")).w(20.0).h(20.0).fill(Color::WHITE));
+            r = r.child(
+                el().key(format!("c-{i}"))
+                    .w(20.0)
+                    .h(20.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity().hold_layout()),
+            );
         }
         col().w_full().h_full().child(r)
     }
@@ -172,7 +198,9 @@ fn plan_hold_layout_collapses_matches_with_reentered_tail_sibling_and_many_sibli
     // Start exiting sibling `c-13` so it sits in the `old_nodes[live_end..]` retained-exit tail.
     rt.update(|s, _| s.revive_tail = false);
     rt.frame(1.0 / 120.0);
-    let c13_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-13")).expect("c-13 exiting").id;
+    let c13_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("c-13")).expect("c-13 exiting");
+    assert!(c13_idx >= rt.commit.memo.present_len, "c-13 should sit in retained-exit tail");
+    let c13_id = rt.tree.nodes[c13_idx].id;
     assert!(matches!(rt.scene.phase(c13_id), Some(PresencePhase::Exiting { .. })));
 
     // Revive `c-13` while removing `c-12` in a 23-sibling flex strip (> 16 threshold).
