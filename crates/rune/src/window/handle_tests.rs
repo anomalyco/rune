@@ -699,3 +699,76 @@ fn macos_zoom_action_guards_panels_borderless_fullscreen_and_hidden_traffic_ligh
     assert_eq!(macos_zoom_action(false, true, true, false, true, false), MacZoomAction::Ignore);
     assert_eq!(macos_zoom_action(false, true, true, false, false, false), MacZoomAction::Ignore);
 }
+
+#[test]
+fn closed_window_handle_queries_and_direct_mutations_return_closed_without_panicking() {
+    let handle = WindowHandle::new("closed");
+    handle.native.ready.store(true, Ordering::Release);
+    handle.native.number.store(42, Ordering::Release);
+    handle.native.concealed.store(true, Ordering::Release);
+    #[cfg(not(target_arch = "wasm32"))]
+    handle.set_transient_outcome(Some(crate::TransientOutcome::Applied));
+
+    assert!(!handle.is_ready());
+    assert_eq!(handle.transient_outcome(), None);
+    assert_eq!(handle.window_number(), None);
+    assert_eq!(handle.scale(), None);
+    assert_eq!(handle.display(), None);
+    assert_eq!(handle.placement(), None);
+    assert_eq!(handle.outer_size(), None);
+    assert_eq!(handle.restorable_state(), None);
+    assert!(!handle.is_concealed());
+    assert!(!handle.set_concealed(true));
+    assert!(!handle.set_concealed(false));
+    assert!(!handle.raise());
+    assert_eq!(handle.set_click_through(true), Err("window is closed".into()));
+    assert!(!handle.native.click_through.load(Ordering::Acquire));
+    assert_eq!(handle.set_pointer_position((10.0, 20.0)), Err("window is closed".into()));
+    assert_eq!(handle.with_raw_handle(|_| ()), Err("window is closed".into()));
+    assert_eq!(handle.with_raw_display_handle(|_| ()), Err("window is closed".into()));
+    handle.set_taskbar(crate::Taskbar::default());
+    handle.flash(true);
+    assert!(!handle.headless_pending(), "direct WindowHandle calls must not enqueue wake events");
+}
+
+/// Structural seam guard for #3967: Windows `WindowHandle::window()` must reject destroyed HWNDs,
+/// `sample_native_placement()` must read rects via the fallible Win32 helper rather than winit's
+/// panicking `GetWindowRect`/`ClientToScreen`/`GetClientRect`, and `destroy_window_now()` must
+/// detach `native_handle` immediately so fast-exit hooks never observe a stale `Weak<Window>`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windows_destroyed_hwnd_guards_stay_wired() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
+    let handle_src = std::fs::read_to_string(root.join("handle.rs")).expect("read handle.rs");
+    let window_fn = handle_src
+        .split("pub(super) fn window(&self)")
+        .nth(1)
+        .and_then(|s| s.split("pub(crate) fn native_window").next())
+        .expect("locate WindowHandle::window");
+    assert!(
+        window_fn.contains("crate::platform::win32::is_live_window"),
+        "WindowHandle::window must filter destroyed Win32 HWNDs via is_live_window",
+    );
+
+    let placement_src = std::fs::read_to_string(root.join("placement.rs")).expect("read placement.rs");
+    let sample_fn = placement_src
+        .split("pub(in crate::window) fn sample_native_placement(")
+        .nth(1)
+        .and_then(|s| s.split("fn sample_window_placement(").next())
+        .expect("locate sample_native_placement");
+    assert!(
+        sample_fn.contains("crate::platform::win32::window_placement_rects"),
+        "sample_native_placement must use fallible win32::window_placement_rects on Windows",
+    );
+
+    let close_src = std::fs::read_to_string(root.join("host/lifecycle/close.rs")).expect("read close.rs");
+    let after_destroy = close_src
+        .split("crate::platform::win32::destroy_window_now(&w.window);")
+        .nth(1)
+        .expect("locate destroy_window_now call in close.rs");
+    let next_lines: String = after_destroy.lines().take(5).collect::<Vec<_>>().join("\n");
+    assert!(
+        next_lines.contains("self.clear_native_handle();"),
+        "destroy_window_now must immediately detach native_handle via self.clear_native_handle()",
+    );
+}

@@ -223,7 +223,10 @@ impl WindowHandle {
     /// and pacing: current totals, and per-second rates updated once a second while it draws.
     pub fn surface_stats(&self) -> SurfaceStats { crate::frame::surface_stats::read(&self.native.stats) }
     pub(super) fn window(&self) -> Result<Arc<Window>, String> {
-        crate::sync::lock_unpoisoned(&self.native.window).upgrade().ok_or_else(|| "window is closed".into())
+        let window = crate::sync::lock_unpoisoned(&self.native.window).upgrade();
+        #[cfg(target_os = "windows")]
+        let window = window.filter(|w| crate::platform::win32::is_live_window(w));
+        window.ok_or_else(|| "window is closed".into())
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]

@@ -199,6 +199,7 @@ impl Host {
                 crate::platform::win32::destroy_window_now(&w.window);
                 crate::marks::mark("window.destroyed");
             }
+            self.clear_native_handle();
         }
         self.app.set_live_visible(false);
         // While the window still shows its last frames.
@@ -240,6 +241,17 @@ impl Host {
         self.hide_window(event_loop, true);
     }
 
+    /// Detaches `self.native_handle` from a released or destroyed native window so queries
+    /// (`placement`, `display`, `scale`, `with_raw_handle`, etc.) treat it as closed immediately
+    /// even when `self.win` is intentionally kept alive for fast exit after `destroy_window_now`.
+    fn clear_native_handle(&self) {
+        *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
+        self.native_handle.native.ready.store(false, Ordering::Release);
+        self.native_handle.native.number.store(0, Ordering::Release);
+        self.native_handle.native.concealed.store(false, Ordering::Release);
+        self.native_handle.set_transient_outcome(None);
+    }
+
     /// Whether a close runs `on_close` (`Life::closes`).
     pub(in crate::window) fn closes(&self) -> bool { self.life.closes(self.keep_running, self.win.is_some()) }
 
@@ -273,10 +285,7 @@ impl Host {
             self.notify_window_released();
             self.reset_frame_presented();
             self.win = None;
-            self.native_handle.native.ready.store(false, Ordering::Release);
-            self.native_handle.native.number.store(0, Ordering::Release);
-            self.native_handle.native.concealed.store(false, Ordering::Release);
-            self.native_handle.set_transient_outcome(None);
+            self.clear_native_handle();
             let rt = self.app.rt_mut();
             rt.set_window_backdrop(crate::WindowBackdrop::None);
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -405,10 +414,7 @@ impl Host {
         self.win = None;
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
-        self.native_handle.native.ready.store(false, Ordering::Release);
-        self.native_handle.native.number.store(0, Ordering::Release);
-        self.native_handle.native.concealed.store(false, Ordering::Release);
-        self.native_handle.set_transient_outcome(None);
+        self.clear_native_handle();
         // Release compositor holds before inspecting `self.gpu` so `Arc::strong_count(&gpu)`
         // reflects sibling live windows/overlays rather than this window's own compositor.
         self.app.release_compositor_gpu();
