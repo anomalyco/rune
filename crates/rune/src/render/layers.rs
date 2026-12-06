@@ -16,12 +16,12 @@ use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Poo
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (64 MiB).
 pub const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
-/// What spare layer targets may hold (Layers::spare): a full-window layer at 2880x1800 or two menus' worth.
-const SPARE_BYTES: u64 = 32 * 1024 * 1024;
+/// What spare layer targets may hold (Layers::spare): several menus/dialogs or 512 small targets.
+const SPARE_BYTES: u64 = 16 * 1024 * 1024;
 /// Warm spare layer target pool kept during periodic active soft trims (`Renderer::trim_unused`),
-/// keeping menus and hovers instant without hoarding 32 MiB of old resize/popup targets forever.
+/// keeping menus and hovers instant without hoarding 16 MiB of old resize/popup targets forever.
 #[cfg(not(target_arch = "wasm32"))]
-const WARM_SPARE_BYTES: u64 = 8 * 1024 * 1024;
+const WARM_SPARE_BYTES: u64 = 4 * 1024 * 1024;
 /// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
 #[cfg(not(target_arch = "wasm32"))]
 const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
@@ -420,7 +420,7 @@ impl Renderer {
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
     /// unshown `El::cache` textures untouched for at least [`RETAINED_TRIM_GRACE_FRAMES`] frames
     /// (removing evicted nodes from `resident`), trims spare layer targets down to
-    /// [`WARM_SPARE_BYTES`] (8 MiB instead of draining to 0 mid-animation), prunes GPU textures
+    /// [`WARM_SPARE_BYTES`] (4 MiB instead of draining to 0 mid-animation), prunes GPU textures
     /// for image atlas pages emptied by `ImageAtlas::trim_unused`, clears backdrop copies and
     /// the blur pyramid when the last frame read none, and trims oversized staging chunks.
     #[cfg(not(target_arch = "wasm32"))]
