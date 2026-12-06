@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-title", "web-video", "x11", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
+default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -102,14 +102,23 @@ jxl = ["rune-image/jxl"]
 # dictionary loader are not compiled and `El::spellcheck` falls back to a no-op on Linux and web.
 # No effect on Windows (`ISpellChecker`) or macOS (`NSSpellChecker`).
 hunspell = ["rune-spell/hunspell"]
+# Linux/Wayland: draw Adwaita client-side window frames and buttons on compositors without
+# server-side decorations (such as GNOME), via `winit/wayland-csd-adwaita-notitle` (`sctk-adwaita`
+# and `tiny-skia`). On by default and implied by `wayland-csd-title`. Disable with
+# `default-features = false` to omit `sctk-adwaita` in custom-chrome (`App::titlebar` / borderless)
+# Linux builds, or re-enable without `wayland-csd-title` for size-minimal system-decorated builds
+# that want titleless Adwaita frames without `ab_glyph`. No effect on other platforms or
+# compositors that draw server-side decorations.
+wayland-csd-frame = ["winit/wayland-csd-adwaita-notitle"]
 # Linux/Wayland: render window titles in `sctk-adwaita`'s client-side headerbar on compositors
 # without server-side decorations (such as GNOME), via `winit/wayland-csd-adwaita` (`ab_glyph`,
 # `ttf-parser`, and a 31 KB fallback Cantarell font). On by default so plain system-decorated
-# windows show their `AppSpec` / `Window::set_title` title out of the box. Disable with
-# `default-features = false` (keeping `wayland-csd-adwaita-notitle` frames and buttons without
-# `ab_glyph` or the fallback font) for custom-titlebar or size-minimal Linux builds. No effect on
-# other platforms or compositors that draw server-side decorations.
-wayland-csd-title = ["winit/wayland-csd-adwaita"]
+# windows show their `AppSpec` / `Window::set_title` title out of the box; implies
+# `wayland-csd-frame`. Disable with `default-features = false` (optionally re-enabling
+# `wayland-csd-frame` alone for titleless Adwaita frames without `ab_glyph`) for custom-chrome or
+# size-minimal Linux builds. No effect on other platforms or compositors that draw server-side
+# decorations.
+wayland-csd-title = ["wayland-csd-frame", "winit/wayland-csd-adwaita"]
 # Linux desktop services over D-Bus (zbus over async-io): the desktop's light or dark preference
 # (the Settings portal), the system tray (`Tray`), global shortcuts on Wayland (the
 # GlobalShortcuts portal), the Secret Service (`rune::credentials`) and, with `native-file-dialog`,
@@ -167,9 +176,10 @@ rune-taffy = { workspace = true }
 rune-text = { workspace = true }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
-# Keep Wayland client-side frames/buttons even with `default-features = false`; the default
-# `wayland-csd-title` feature adds `winit/wayland-csd-adwaita` for headerbar title rendering.
-winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+# Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
+# `wayland-csd-title` features so custom-chrome Linux builds with `default-features = false`
+# omit `sctk-adwaita`.
+winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
 taffy = { workspace = true, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
