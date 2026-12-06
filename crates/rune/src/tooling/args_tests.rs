@@ -50,22 +50,31 @@ fn explicit_parse_from_still_parses_flags() {
 }
 
 #[test]
-fn settle_flag_requires_snap_or_tree() {
-    let snap = Args::parse_from(vec_s(&["--snap", "out.png", "--settle"]));
-    assert!(snap.settle && snap.headless());
-    let tree = Args::parse_from(vec_s(&["--tree", "out.json", "--settle"]));
-    assert!(tree.settle && tree.headless());
-    let both = Args::parse_from(vec_s(&["--snap", "out.png", "--tree", "out.json", "--settle"]));
-    assert!(both.settle);
+fn settle_flag_requires_capture_target() {
+    for argv in [
+        &["--snap", "out.png", "--settle"][..],
+        &["--tree", "out.json", "--settle"][..],
+        &["--snap", "out.png", "--tree", "out.json", "--settle"][..],
+        &["--video", "out.mp4", "--settle"][..],
+        &["--video", "out.mp4", "--frames", "4", "--settle"][..],
+        &["--out", "frames", "--settle"][..],
+        &["--out", "frames", "--frames", "4", "--settle"][..],
+        &["--strip", "strip.png", "--settle"][..],
+        &["--frames", "4", "--settle"][..],
+    ] {
+        let parsed = Args::parse_from(vec_s(argv));
+        assert!(parsed.settle && parsed.headless(), "expected valid headless --settle for {argv:?}");
+    }
 
     let default = Args::parse_from(vec_s(&["--snap", "out.png"]));
     assert!(!default.settle);
 
+    let expected = Err("--settle needs --snap, --tree, --video, --out, --strip or --frames");
     let alone = Args { settle: true, ..Args::defaults() };
-    assert_eq!(alone.validate(), Err("--settle needs --snap or --tree"));
+    assert_eq!(alone.validate(), expected);
 
     let with_trace = Args { settle: true, trace: Some(PathBuf::from("t.jsonl")), ..Args::defaults() };
-    assert_eq!(with_trace.validate(), Err("--settle needs --snap or --tree"));
+    assert_eq!(with_trace.validate(), expected);
 
     let raw = vec_s(&["--snap", "out.png", "--settle"]);
     let (off, extra) = Args::parse_process_argv(raw.clone(), false);

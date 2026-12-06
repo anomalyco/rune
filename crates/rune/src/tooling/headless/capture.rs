@@ -149,6 +149,9 @@ pub(super) fn report_run_summary(
         let wall = wall.elapsed().as_secs_f64();
         eprintln!("rune: {} frames in {wall:.2} s wall ({:.1} frames/s)", last_frame + 1, (last_frame + 1) as f64 / wall);
     }
+    if let Some(line) = state.settle_summary.timeout_summary_line() {
+        eprintln!("{line}");
+    }
     let loop_checked = state.loop_check.report();
     let q = |v: &mut Vec<f64>, p: f64| {
         v.sort_by(f64::total_cmp);

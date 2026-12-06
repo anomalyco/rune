@@ -130,7 +130,7 @@ fn invalid_cli_flags_and_scripts_return_err() {
         (&["--keys-theme", "neon"], "--keys-theme"),
         (&["--html-widths", "0,-5"], "--html-widths"),
         (&["--tree-at", "not-a-time", "--tree", tree_s], "--tree-at"),
-        (&["--settle"], "--settle needs --snap or --tree"),
+        (&["--settle"], "--settle needs --snap, --tree, --video, --out, --strip or --frames"),
         (&["--scroll-bars", "never"], "--scroll-bars"),
         (&["--font-smoothing", "invalid"], "--font-smoothing"),
         (&["--script", missing_s, "--tree", tree_s], "missing.json"),

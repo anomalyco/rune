@@ -37,6 +37,97 @@ pub(super) struct SettleReadyOutcome {
     pub(super) wait_ms: f64,
 }
 
+impl SettleReadyOutcome {
+    pub(super) fn to_json(self) -> Value {
+        json!({
+            "ready": self.ready,
+            "timedOut": self.timed_out,
+            "waitMs": round_ms(self.wait_ms),
+        })
+    }
+}
+
+/// Aggregate `App::settle_ready` statistics across settled capture frames in a headless run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct SettleSummary {
+    pub(super) frames: usize,
+    pub(super) timeouts: usize,
+    pub(super) total_wait_ms: f64,
+    pub(super) max_wait_ms: f64,
+}
+
+impl SettleSummary {
+    pub(super) fn record(&mut self, outcome: SettleReadyOutcome) {
+        self.frames += 1;
+        if outcome.timed_out {
+            self.timeouts += 1;
+        }
+        self.total_wait_ms += outcome.wait_ms;
+        self.max_wait_ms = self.max_wait_ms.max(outcome.wait_ms);
+    }
+
+    pub(super) fn timeout_summary_line(&self) -> Option<String> {
+        (self.timeouts > 0).then(|| format!(
+            "rune: --settle timed out on {} of {} frame(s) (total wait {:.1} ms, max {:.1} ms)",
+            self.timeouts, self.frames, self.total_wait_ms, self.max_wait_ms,
+        ))
+    }
+
+    pub(super) fn to_json(&self) -> Option<Value> {
+        (self.frames > 0).then(|| json!({
+            "frames": self.frames,
+            "timeouts": self.timeouts,
+            "totalWaitMs": round_ms(self.total_wait_ms),
+            "maxWaitMs": round_ms(self.max_wait_ms),
+        }))
+    }
+}
+
+#[inline]
+fn round_ms(ms: f64) -> f64 {
+    (ms * 1000.0).round() / 1000.0
+}
+
+pub(super) fn shot_for(
+    k: usize,
+    start_frame: usize,
+    frames: usize,
+    snap_frame: usize,
+    args: &Args,
+    has_video: bool,
+) -> Shot {
+    let in_range = k >= start_frame && k < start_frame.saturating_add(frames);
+    Shot {
+        k,
+        dump: in_range
+            && (args.out.is_some() || args.strip.is_some())
+            && (k - start_frame).is_multiple_of(args.every),
+        video: in_range && has_video,
+        snap: k == snap_frame && args.snap.is_some(),
+    }
+}
+
+pub(super) fn should_settle_frame(
+    k: usize,
+    start_frame: usize,
+    frames: usize,
+    snap_frame: usize,
+    tree_frames: &[(usize, usize)],
+    args: &Args,
+    has_video: bool,
+) -> bool {
+    let shot = shot_for(k, start_frame, frames, snap_frame, args, has_video);
+    let tree_at_snap = k == snap_frame && args.tree.is_some();
+    let tree_extra = tree_frames.iter().any(|&(f, _)| f == k);
+    let in_range = k >= start_frame && k < start_frame.saturating_add(frames);
+    let bare_frames = in_range
+        && args.frames.is_some()
+        && !has_video
+        && args.out.is_none()
+        && args.strip.is_none();
+    shot.snap || shot.video || shot.dump || tree_at_snap || tree_extra || bare_frames
+}
+
 /// A frame readback's destination and, when `--chrome` is active, the resolved macOS chrome on
 /// that frame so asynchronous readbacks paint the traffic lights that frame drew with.
 #[derive(Clone, Copy)]
@@ -92,6 +183,7 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) placed: Option<Value>,
     pub(super) wake: super::HeadlessWake,
     pub(super) settle_outcome: Option<SettleReadyOutcome>,
+    pub(super) settle_summary: SettleSummary,
     pub(super) crop_locked: bool,
     pub(super) clip_crop: &'a Cell<Option<[u32; 4]>>,
     pub(super) snap_crop: &'a Cell<Option<[u32; 4]>>,
@@ -108,6 +200,14 @@ pub(super) struct HeadlessLoop<'a> {
 impl HeadlessLoop<'_> {
     fn record_error(&mut self, err: String) {
         self.error.get_or_insert(err);
+    }
+    #[inline]
+    fn frame_shot(&self, k: usize) -> Shot {
+        shot_for(k, self.start_frame, self.frames, self.snap_frame, self.args, self.has_video)
+    }
+    #[inline]
+    fn is_settle_frame(&self, k: usize) -> bool {
+        should_settle_frame(k, self.start_frame, self.frames, self.snap_frame, &self.tree_frames, self.args, self.has_video)
     }
     #[inline]
     fn reblend_offscreen(&mut self, rt: &mut RuntimeCore) {
@@ -151,6 +251,63 @@ pub(super) struct HeadlessFrame<'a, 'b, F> {
     pub(super) fp_cpu0: Option<crate::frame::profile::ThreadCpuMark>,
     #[cfg(feature = "frame-profile")]
     pub(super) fp_events: usize,
+}
+
+impl<F> HeadlessFrame<'_, '_, F> {
+    fn wait_settle_ready(&mut self, timeout: std::time::Duration, animating: &mut bool) -> SettleReadyOutcome {
+        let start = crate::time::now();
+        if self.app.is_settle_ready() {
+            return SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 };
+        }
+        let deadline = start.checked_add(timeout);
+        loop {
+            let remaining = deadline.map(|d| d.saturating_duration_since(crate::time::now()));
+            match remaining {
+                Some(r) if r.is_zero() => {}
+                Some(r) => { self.state.wake.wait_timeout(r.min(SETTLE_POLL_STEP)); }
+                None => { self.state.wake.wait_timeout(SETTLE_POLL_STEP); }
+            }
+            self.shortcuts.drain();
+            self.menus.drain();
+            self.app.drain_updates(self.menus);
+            let ready_before = self.app.is_settle_ready();
+            *animating = self.app.frame(0.0);
+            if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
+                *animating = settled;
+            }
+            if ready_before {
+                return SettleReadyOutcome {
+                    ready: true,
+                    timed_out: false,
+                    wait_ms: start.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+            if self.app.is_settle_ready() {
+                // Ready flipped during or right before the drain/frame above: run one
+                // final zero-dt pass so any state published alongside readiness is built.
+                self.shortcuts.drain();
+                self.menus.drain();
+                self.app.drain_updates(self.menus);
+                *animating = self.app.frame(0.0);
+                if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
+                    *animating = settled;
+                }
+                return SettleReadyOutcome {
+                    ready: true,
+                    timed_out: false,
+                    wait_ms: start.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+            if deadline.is_some_and(|d| crate::time::now() >= d) {
+                let wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "rune: --settle timed out on frame {} (t={:.3}s) after {wait_ms:.1} ms waiting for settle_ready (capture may be incomplete)",
+                    self.k, self.real_t
+                );
+                return SettleReadyOutcome { ready: false, timed_out: true, wait_ms };
+            }
+        }
+    }
 }
 
 impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessFrame<'_, '_, F> {
@@ -203,74 +360,15 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
         if let Some(asked) = asked {
             s.loop_check.add(self.real_t, self.script_had_events, asked, self.app.rt_mut().loop_checked());
         }
-        let settle_frame = self.k == s.snap_frame || s.tree_frames.iter().any(|&(f, _)| f == self.k);
-        if s.args.settle && settle_frame {
-            s.settle_outcome = None;
+        s.settle_outcome = None;
+        if s.args.settle && s.is_settle_frame(self.k) {
             if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
                 animating = settled;
             }
             if let Some(timeout) = self.app.settle_ready_timeout() {
-                let start = crate::time::now();
-                if self.app.is_settle_ready() {
-                    s.settle_outcome = Some(SettleReadyOutcome {
-                        ready: true,
-                        timed_out: false,
-                        wait_ms: 0.0,
-                    });
-                } else {
-                    let deadline = start + timeout;
-                    loop {
-                        let remaining = deadline.saturating_duration_since(crate::time::now());
-                        if !remaining.is_zero() {
-                            s.wake.wait_timeout(remaining.min(SETTLE_POLL_STEP));
-                        }
-                        self.shortcuts.drain();
-                        self.menus.drain();
-                        self.app.drain_updates(self.menus);
-                        let ready_before = self.app.is_settle_ready();
-                        animating = self.app.frame(0.0);
-                        if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
-                            animating = settled;
-                        }
-                        if ready_before {
-                            s.settle_outcome = Some(SettleReadyOutcome {
-                                ready: true,
-                                timed_out: false,
-                                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-                            });
-                            break;
-                        }
-                        if self.app.is_settle_ready() {
-                            // Ready flipped during or right before the drain/frame above: run one
-                            // final zero-dt pass so any state published alongside readiness is built.
-                            self.shortcuts.drain();
-                            self.menus.drain();
-                            self.app.drain_updates(self.menus);
-                            animating = self.app.frame(0.0);
-                            if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
-                                animating = settled;
-                            }
-                            s.settle_outcome = Some(SettleReadyOutcome {
-                                ready: true,
-                                timed_out: false,
-                                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-                            });
-                            break;
-                        }
-                        if crate::time::now() >= deadline {
-                            let wait_ms = start.elapsed().as_secs_f64() * 1000.0;
-                            eprintln!(
-                                "rune: --settle timed out after {wait_ms:.1} ms waiting for settle_ready (capture may be incomplete)"
-                            );
-                            s.settle_outcome = Some(SettleReadyOutcome {
-                                ready: false,
-                                timed_out: true,
-                                wait_ms,
-                            });
-                            break;
-                        }
-                    }
-                }
+                let outcome = self.wait_settle_ready(timeout, &mut animating);
+                self.state.settle_outcome = Some(outcome);
+                self.state.settle_summary.record(outcome);
             }
         }
         StepInfo {
@@ -340,13 +438,7 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
         let s = &mut *self.state;
         prepare_gpu_resources(&mut s.renderer, s.gpu, self.app.rt_mut(), (s.wp, s.hp), false);
         let encoder = s.gpu.device.create_command_encoder(&Default::default());
-        let in_range = self.k >= s.start_frame && self.k < s.start_frame + s.frames;
-        let shot = Shot {
-            k: self.k,
-            dump: in_range && (s.args.out.is_some() || s.args.strip.is_some()) && (self.k - s.start_frame).is_multiple_of(s.args.every),
-            video: in_range && s.has_video,
-            snap: self.k == s.snap_frame && s.args.snap.is_some(),
-        };
+        let shot = s.frame_shot(self.k);
         let first_pixels = s.args.first_pixels && self.k == 0;
         let want_pixels = shot.dump || shot.video || shot.snap || first_pixels;
         let chrome = (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());
@@ -553,12 +645,7 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
                 let mut tree = tree_json_core(self.app.rt(), self.real_t);
                 if let Some(placed) = &s.placed { tree["placed"] = placed.clone(); }
                 if let Some(outcome) = s.settle_outcome {
-                    let wait_ms = (outcome.wait_ms * 1000.0).round() / 1000.0;
-                    tree["settle"] = json!({
-                        "ready": outcome.ready,
-                        "timedOut": outcome.timed_out,
-                        "waitMs": wait_ms,
-                    });
+                    tree["settle"] = outcome.to_json();
                 }
                 crate::tooling::apply_tree_hook(&mut tree);
                 let text = serde_json::to_string_pretty(&tree).unwrap();

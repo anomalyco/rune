@@ -412,6 +412,7 @@ fn run_headless_pool(
         placed: None,
         wake,
         settle_outcome: None,
+        settle_summary: frame::SettleSummary::default(),
         snap_crop: &snap_crop,
         clip_crop: &clip_crop,
         cpu_boot: &cpu_boot,
