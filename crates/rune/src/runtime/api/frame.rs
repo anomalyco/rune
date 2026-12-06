@@ -13,6 +13,7 @@ impl<S: 'static> Runtime<S> {
         let out = self.with_scoped_driver(|core, app| core.frame(app, dt));
         self.drain_headless_shared_windows();
         self.run_headless_on_ready();
+        self.poll_headless_quit_cleanup();
         out
     }
 
@@ -22,6 +23,7 @@ impl<S: 'static> Runtime<S> {
         let out = self.with_scoped_driver(|core, app| core.frame_split(app, catch_up, dt));
         self.drain_headless_shared_windows();
         self.run_headless_on_ready();
+        self.poll_headless_quit_cleanup();
         out
     }
 
@@ -118,7 +120,13 @@ impl<S: 'static> Runtime<S> {
 
     /// Next requested wake on the unscaled app clock. None lets the shell sleep indefinitely.
     #[inline(always)]
-    pub fn wake_deadline(&self) -> Option<f64> { self.core().wake_deadline() }
+    pub fn wake_deadline(&self) -> Option<f64> {
+        let base = self.core().wake_deadline();
+        match self.headless_quit_cleanup_deadline() {
+            Some(d) => Some(base.map_or(d, |b| b.min(d))),
+            None => base,
+        }
+    }
 
     /// The native window or overlay's frame counts; `None` headless.
     #[inline(always)]

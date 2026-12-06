@@ -29,6 +29,7 @@ pub(crate) mod request;
 mod win32;
 
 pub use cleanup::QuitCleanup;
+pub use cleanup::QuitCleanupStatus;
 
 /// Why the application was asked to quit or is quitting.
 ///
