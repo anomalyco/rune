@@ -381,8 +381,6 @@ const SYNTHETIC_OBLIQUE: u8 = 12;
 pub struct TextSystem {
     font_cx: FontContext,
     layout_cx: LayoutContext<Ink>,
-    /// Largest single text (bytes) shaped into `layout_cx` during the current commit.
-    layout_cx_peak: usize,
     layouts: Cache<Rc<Layout<Ink>>>,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
     /// glyphs a new width re-breaks instead of shaping the text again.

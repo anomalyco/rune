@@ -866,4 +866,24 @@ fn trim_unused_reclaims_empty_and_post_reset_cpu_atlas_pages_with_hysteresis() {
     atlas.dirty = Some((0, 1500));
     atlas.trim_unused();
     assert_eq!(atlas.data.len(), full_bytes, "explicit dirty rows remain intact");
+
+    // External-only direct write on a fresh atlas survives trim_unused even after take_dirty_rect.
+    let mut external = Atlas::new();
+    external.data = vec![0u8; full_bytes];
+    external.data[42 * ATLAS_SIZE as usize + 7] = 205;
+    external.dirty = Some((42, 43));
+    assert_eq!(external.take_dirty_rect(0), Some((0, 42, ATLAS_SIZE, 43)));
+    external.trim_unused();
+    assert_eq!(external.data.len(), full_bytes, "external-only page must not be dropped");
+    assert_eq!(external.data[42 * ATLAS_SIZE as usize + 7], 205);
+
+    // External direct write after evict_page + take_dirty_rect also survives trim_unused.
+    atlas.evict_page(0);
+    atlas.data.resize(full_bytes, 0);
+    atlas.data[10 * ATLAS_SIZE as usize + 3] = 188;
+    atlas.dirty = Some((10, 11));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 10, ATLAS_SIZE, 11)));
+    atlas.trim_unused();
+    assert_eq!(atlas.data.len(), full_bytes, "external write after eviction must stay intact");
+    assert_eq!(atlas.data[10 * ATLAS_SIZE as usize + 3], 188);
 }

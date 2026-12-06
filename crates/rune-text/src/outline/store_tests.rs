@@ -165,4 +165,17 @@ fn trim_unused_shrinks_post_overflow_outline_texels_and_tables() {
         store.texels.capacity(),
     );
     assert_eq!(store.texel(g.record), expected);
+
+    // Lowering max_rows + begin_frame clamps pending dirty rows so take_dirty cannot out-of-bounds.
+    let mut limited = OutlineStore::default();
+    assert!(matches!(
+        limited.glyph(key(200), || Some(Built { texels: big.texels.clone(), ..big })),
+        Found::Outline(_),
+    ));
+    limited.limit_rows(16);
+    assert!(limited.begin_frame(false));
+    if let Some((y0, bytes)) = limited.take_dirty() {
+        assert_eq!(y0, 0);
+        assert!(bytes.len() <= 16 * WIDTH as usize * 16);
+    }
 }

@@ -328,6 +328,29 @@ impl Base {
             dispose_abort,
         })
     }
+
+    /// Aborts this prewarmed base's disposal `AbortSignal` (`task.signal`) when discarded without
+    /// being promoted into a live [`Vm`].
+    pub(crate) fn abort_dispose(&mut self, reason: &str) -> Vec<ScriptError> {
+        abort_dispose_session(&mut self.session, self.dispose_abort, reason)
+    }
+}
+
+fn abort_dispose_session(
+    session: &mut Session,
+    dispose_abort: FnHandle,
+    reason: &str,
+) -> Vec<ScriptError> {
+    session
+        .with_ctx(|ctx| {
+            let f = ctx.get_fn(dispose_abort);
+            let msg = ctx.new_str(reason);
+            ctx.call_fn_val(f, Val::UNDEFINED, &[msg]).ok();
+        })
+        .ok();
+    session
+        .with_user_data_mut::<Sched, _>(|s| std::mem::take(&mut s.errors))
+        .unwrap_or_default()
 }
 
 impl Vm {
@@ -379,17 +402,7 @@ impl Vm {
         let Ok(mut session) = self.session.try_borrow_mut() else {
             return Vec::new();
         };
-        let abort_fn = self.dispose_abort;
-        session
-            .with_ctx(|ctx| {
-                let f = ctx.get_fn(abort_fn);
-                let msg = ctx.new_str(reason);
-                ctx.call_fn_val(f, Val::UNDEFINED, &[msg]).ok();
-            })
-            .ok();
-        session
-            .with_user_data_mut::<Sched, _>(|s| std::mem::take(&mut s.errors))
-            .unwrap_or_default()
+        abort_dispose_session(&mut session, self.dispose_abort, reason)
     }
 
     /// Accepts what `init.js` / `init.ts` returned (inside an active `HostCtx`): an exports object,

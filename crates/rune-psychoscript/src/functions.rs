@@ -283,6 +283,9 @@ impl Script {
     }
 
     /// Pre-builds a spare VM base ahead of an upcoming hot reload.
+    ///
+    /// An idle spare VM is disposed and dropped by [`Script::collect_garbage`] unless a file-watch
+    /// reload is actively compiling or ready to apply.
     pub fn prewarm(&self) {
         self.inner.prewarm();
     }

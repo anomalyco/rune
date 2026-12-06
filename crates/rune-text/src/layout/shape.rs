@@ -354,7 +354,6 @@ impl TextSystem {
                 })
             }).collect()
         } else { Vec::new() };
-        if shared.is_none() { self.layout_cx_peak = self.layout_cx_peak.max(text.len()); }
         let has_emoji_route = routes.iter().any(|(_, r)| *r == Route::Emoji);
         let preferred_emoji = if has_emoji_route {
             self.preferred_emoji_family_names()

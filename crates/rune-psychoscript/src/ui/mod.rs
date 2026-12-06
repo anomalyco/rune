@@ -531,9 +531,10 @@ pub(crate) const ARENA_POOL_MAX_SLOTS: usize = 1024;
 
 pub(crate) fn clear_arena_pool() {
     POOL.try_with(|p| {
-        let mut pool = p.borrow_mut();
-        pool.clear();
-        pool.shrink_to_fit();
+        if let Ok(mut pool) = p.try_borrow_mut() {
+            pool.clear();
+            pool.shrink_to_fit();
+        }
     })
     .ok();
 }

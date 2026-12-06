@@ -442,6 +442,7 @@ impl PointerState {
         use crate::runtime::rest::shrink_vec;
         shrink_vec(&mut self.hover_within, 16);
         shrink_vec(&mut self.hover_gone, 8);
+        shrink_vec(&mut self.link_hover_gone, 8);
         shrink_vec(&mut self.other_buttons_down, 8);
     }
 

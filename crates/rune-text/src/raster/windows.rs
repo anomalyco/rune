@@ -54,9 +54,9 @@ impl Rasterizer {
     pub(crate) fn inks(&self) -> &[u8] { &self.inks }
 
     pub(crate) fn trim(&mut self) {
-        self.inks.clear();
-        if self.inks.capacity() > 16 {
-            self.inks.shrink_to(16);
+        let cap = self.inks.len().saturating_mul(2).max(16);
+        if self.inks.capacity() > cap {
+            self.inks.shrink_to(cap);
         }
         #[cfg(target_os = "windows")]
         if let Some(Some(dw)) = self.direct_write.as_mut() {

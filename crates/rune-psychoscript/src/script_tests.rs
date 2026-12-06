@@ -840,3 +840,44 @@ module.exports = {
     assert_eq!(crate::ui::arena_pool_stats(), (0, 0));
     assert!(!script.inner.has_spare_for_test());
 }
+
+#[test]
+fn collect_garbage_fires_dispose_signal_when_dropping_idle_spare_vm() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let aborts = Rc::new(Cell::new(0u32));
+    let aborts_setup = Rc::clone(&aborts);
+    let opts = crate::ScriptOptions::new().setup(move |host| {
+        let sig = host.dispose_signal();
+        let count = Rc::clone(&aborts_setup);
+        let ctx = host.ctx();
+        let cb = ctx.new_local_fn("onAbort", move |_, _| {
+            count.set(count.get() + 1);
+            Ok(crate::Val::UNDEFINED)
+        });
+        let add = ctx
+            .obj_get_str(sig, "addEventListener")
+            .expect("addEventListener");
+        let name = ctx.new_str("abort");
+        ctx.call_fn_val(add, sig, &[name, cb])
+            .map_err(|e| crate::JsError::runtime(ctx.format_val(e)))?;
+        Ok(())
+    });
+    let script = Script::with_options(
+        "spare_dispose_signal",
+        Sources::single("module.exports = { render() { return null; } };"),
+        opts,
+    );
+    assert!(script.error().is_none(), "{:?}", script.error());
+    assert_eq!(aborts.get(), 0);
+
+    script.prewarm();
+    assert!(script.inner.has_spare_for_test());
+    script.collect_garbage();
+    assert!(!script.inner.has_spare_for_test());
+    assert_eq!(aborts.get(), 1, "dropping spare VM must fire its dispose signal");
+
+    drop(script);
+    assert_eq!(aborts.get(), 2, "dropping live VM still fires its own dispose signal");
+}

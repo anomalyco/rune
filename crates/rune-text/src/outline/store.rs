@@ -188,15 +188,25 @@ impl OutlineStore {
         self.full = false;
         self.used = usize::from(!self.texels.is_empty());
         self.texels.truncate((self.max_rows * WIDTH) as usize);
+        self.clamp_dirty_to_rows();
         self.glyphs.clear();
         self.empty_glyphs = 0;
         self.hints.clear();
         true
     }
 
+    fn clamp_dirty_to_rows(&mut self) {
+        let rows = self.rows();
+        self.dirty = self.dirty.and_then(|(y0, y1)| {
+            let y1 = y1.min(rows);
+            (y1 > y0).then_some((y0, y1))
+        });
+    }
+
     /// Shrinks `texels` and lookup tables after an overflow reset with 2× hysteresis without
     /// discarding any live outline record or pending dirty row.
     pub(crate) fn trim_unused(&mut self) {
+        self.clamp_dirty_to_rows();
         let dirty_end = self.dirty.map_or(0, |(_, y1)| y1);
         if self.used <= 1 && dirty_end == 0 {
             if self.texels.capacity() > 0 {

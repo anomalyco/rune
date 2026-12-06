@@ -319,24 +319,3 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
         text.elisions.total_bytes(),
     );
 }
-
-#[test]
-fn large_text_tracks_and_clears_layout_cx_peak_at_end_commit() {
-    use super::LARGE_LAYOUT_CX_TEXT_BYTES;
-
-    let mut text = TextSystem::default();
-    let style = TextStyle::new(13.0, 400.0);
-
-    let small = "hello world";
-    let _ = text.layout_rich(small, &[], style, 1.0, None);
-    assert_eq!(text.layout_cx_peak, small.len());
-    text.end_commit();
-    assert_eq!(text.layout_cx_peak, 0);
-
-    let big = "a ".repeat(LARGE_LAYOUT_CX_TEXT_BYTES / 2 + 16);
-    assert!(big.len() >= LARGE_LAYOUT_CX_TEXT_BYTES);
-    let _ = text.layout_rich(&big, &[], style, 1.0, Some(600.0));
-    assert_eq!(text.layout_cx_peak, big.len());
-    text.end_commit();
-    assert_eq!(text.layout_cx_peak, 0, "end_commit resets layout_cx and peak after large text");
-}

@@ -176,12 +176,21 @@ impl Script {
     }
 }
 
-pub(crate) fn is_saving(inner: &Inner) -> bool {
+/// Returns `true` while a watched reload is actively compiling or already compiled and waiting
+/// for the next `poll()` to swap it in.
+pub(crate) fn has_pending_reload(inner: &Inner) -> bool {
     inner
         .watch
-        .borrow()
-        .as_ref()
-        .is_some_and(|w| w.ready.lock().is_ok_and(|s| matches!(*s, WatchSlot::Saving)))
+        .try_borrow()
+        .ok()
+        .and_then(|w| {
+            w.as_ref().map(|w| {
+                w.ready
+                    .lock()
+                    .is_ok_and(|s| matches!(*s, WatchSlot::Saving | WatchSlot::Ready(Ok(_))))
+            })
+        })
+        .unwrap_or(false)
 }
 
 pub(crate) fn apply(inner: &Inner) -> bool {
