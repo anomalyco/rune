@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 
 use super::color::{display_p3_to_srgb, rewrite_display_p3};
-use super::imp::{MAX_SUB_SVG_BYTES, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_SIDE, svg_exceeds_depth};
+use super::imp::{
+    MAX_SUB_SVG_BYTES, MAX_SUB_SVG_XML_DEPTH, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_SIDE,
+    svg_exceeds_depth, svg_options,
+};
 use super::{svg_rgba, svg_rgba_cover};
 use crate::gzip;
 
@@ -763,4 +766,184 @@ fn svg_refuses_parameter_entity_and_attribute_expansion_and_sub_svg_entity_bombs
             "sub-SVG entity expansion past MAX_SUB_SVG_BYTES must be refused"
         );
     }
+}
+
+#[test]
+fn svg_handles_three_node_reference_cycles_and_looping_xlink_href_without_overflow() {
+    // Run on a 2 MiB stack thread so any cycle-detection regression aborts instead of passing.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let cases: &[(&str, &str)] = &[
+                (
+                    "3-node clipPath cycle",
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+                        <defs>
+                            <clipPath id="c1" clip-path="url(#c2)"><rect width="16" height="16"/></clipPath>
+                            <clipPath id="c2" clip-path="url(#c3)"><rect width="16" height="16"/></clipPath>
+                            <clipPath id="c3" clip-path="url(#c1)"><rect width="16" height="16"/></clipPath>
+                        </defs>
+                        <rect width="16" height="16" fill="#00ff00"/>
+                        <rect width="16" height="16" fill="#ff0000" clip-path="url(#c1)"/>
+                    </svg>"##,
+                ),
+                (
+                    "3-node mask cycle",
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+                        <defs>
+                            <mask id="m1" mask="url(#m2)"><rect width="16" height="16" fill="#fff"/></mask>
+                            <mask id="m2" mask="url(#m3)"><rect width="16" height="16" fill="#fff"/></mask>
+                            <mask id="m3" mask="url(#m1)"><rect width="16" height="16" fill="#fff"/></mask>
+                        </defs>
+                        <rect width="16" height="16" fill="#00ff00"/>
+                        <rect width="16" height="16" fill="#ff0000" mask="url(#m1)"/>
+                    </svg>"##,
+                ),
+                (
+                    "3-node pattern cycle",
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+                        <defs>
+                            <pattern id="p1" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="url(#p2)"/></pattern>
+                            <pattern id="p2" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="url(#p3)"/></pattern>
+                            <pattern id="p3" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="url(#p1)"/></pattern>
+                        </defs>
+                        <rect width="16" height="16" fill="#00ff00"/>
+                        <rect width="16" height="16" fill="url(#p1)"/>
+                    </svg>"##,
+                ),
+                (
+                    "3-node marker cycle",
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+                        <defs>
+                            <marker id="mk1"><path d="M0 0 L4 4" marker-end="url(#mk2)"/></marker>
+                            <marker id="mk2"><path d="M0 0 L4 4" marker-end="url(#mk3)"/></marker>
+                            <marker id="mk3"><path d="M0 0 L4 4" marker-end="url(#mk1)"/></marker>
+                        </defs>
+                        <rect width="16" height="16" fill="#00ff00"/>
+                        <path d="M2 2 L14 14" stroke="#ff0000" marker-end="url(#mk1)"/>
+                    </svg>"##,
+                ),
+                (
+                    "3-node filter feImage cycle",
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16">
+                        <defs>
+                            <filter id="f1"><feImage xlink:href="#g2"/></filter>
+                            <filter id="f2"><feImage xlink:href="#g3"/></filter>
+                            <filter id="f3"><feImage xlink:href="#g1"/></filter>
+                            <g id="g1" filter="url(#f1)"><rect width="8" height="8" fill="#ff0000"/></g>
+                            <g id="g2" filter="url(#f2)"><rect width="8" height="8" fill="#ff0000"/></g>
+                            <g id="g3" filter="url(#f3)"><rect width="8" height="8" fill="#ff0000"/></g>
+                        </defs>
+                        <rect width="16" height="16" fill="#00ff00"/>
+                        <rect width="16" height="16" fill="#ff0000" filter="url(#f1)"/>
+                    </svg>"##,
+                ),
+                (
+                    "looping linearGradient xlink:href chain",
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16">
+                        <defs>
+                            <linearGradient id="lg1" xlink:href="#lg2"/>
+                            <linearGradient id="lg2" xlink:href="#lg3"/>
+                            <linearGradient id="lg3" xlink:href="#lg1"/>
+                        </defs>
+                        <rect width="16" height="16" fill="#00ff00"/>
+                        <rect width="16" height="16" fill="url(#lg1)"/>
+                    </svg>"##,
+                ),
+                (
+                    "looping pattern xlink:href chain",
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16">
+                        <defs>
+                            <pattern id="px1" xlink:href="#px2"/>
+                            <pattern id="px2" xlink:href="#px3"/>
+                            <pattern id="px3" xlink:href="#px1"/>
+                        </defs>
+                        <rect width="16" height="16" fill="#00ff00"/>
+                        <rect width="16" height="16" fill="url(#px1)"/>
+                    </svg>"##,
+                ),
+                (
+                    "looping use xlink:href chain",
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16">
+                        <defs>
+                            <g id="u1"><use xlink:href="#u2"/></g>
+                            <g id="u2"><use xlink:href="#u3"/></g>
+                            <g id="u3"><use xlink:href="#u1"/></g>
+                        </defs>
+                        <rect width="16" height="16" fill="#00ff00"/>
+                        <use xlink:href="#u1"/>
+                    </svg>"##,
+                ),
+            ];
+
+            for &(name, svg) in cases {
+                let res = svg_rgba(svg.as_bytes(), 16);
+                match res {
+                    Ok((w, h, rgba)) => {
+                        assert_eq!((w, h), (16, 16), "{name}: unexpected raster size");
+                        assert_eq!(rgba.len(), 16 * 16 * 4, "{name}: unexpected buffer len");
+                    }
+                    Err(err) => {
+                        assert!(!err.0.is_empty(), "{name}: error should explain failure");
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn svg_wires_max_xml_depth_to_usvg_options_and_sub_svg_use_budget() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, OnceLock};
+
+    let root_opts = svg_options(Arc::new(OnceLock::new()), 0, Arc::new(AtomicUsize::new(0)), MAX_SVG_DEPTH);
+    let sub_opts = svg_options(Arc::new(OnceLock::new()), 1, Arc::new(AtomicUsize::new(0)), MAX_SUB_SVG_XML_DEPTH);
+    assert_eq!(root_opts.max_depth, MAX_SVG_DEPTH as u32);
+    assert_eq!(sub_opts.max_depth, MAX_SUB_SVG_XML_DEPTH as u32);
+
+    let make_use_chain = |len: usize| -> String {
+        let mut s = String::from(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><rect id="c0" width="8" height="8" fill="#00ff00"/>"##,
+        );
+        for i in 1..=len {
+            s.push_str(&format!(r##"<g id="c{i}"><use href="#c{}"/></g>"##, i - 1));
+        }
+        s.push_str(&format!(r##"</defs><use href="#c{len}"/></svg>"##));
+        s
+    };
+
+    // Depth 140 fits within root MAX_SVG_DEPTH (512) but exceeds MAX_SUB_SVG_XML_DEPTH (128).
+    let chain_140 = make_use_chain(70); // each step adds <g> + <use> = 2 elements -> depth ~142
+    assert!(!svg_exceeds_depth(&chain_140, MAX_SUB_SVG_XML_DEPTH, MAX_SUB_SVG_BYTES));
+    assert!(svg_rgba(chain_140.as_bytes(), 8).is_ok(), "depth ~142 <use> chain stays valid at root");
+
+    let sub_too_deep = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <image width="8" height="8" href="data:image/svg+xml;base64,{}"/>
+        </svg>"#,
+        base64_encode(chain_140.as_bytes())
+    );
+    let err = svg_rgba(sub_too_deep.as_bytes(), 8).expect_err("sub-SVG <use> chain >128 must be refused");
+    assert!(err.0.contains("128"), "expected sub-SVG depth cap error (128), got: {err}");
+
+    // Bypassing check_xml_use_budget, usvg::Options::max_depth enforces the same 128 cap directly.
+    let doc = resvg::usvg::roxmltree::Document::parse(&chain_140).unwrap();
+    assert!(
+        resvg::usvg::Tree::from_xmltree(&doc, &sub_opts).is_err(),
+        "usvg::Options::max_depth must reject depth ~142 when set to 128"
+    );
+
+    // Shallow <use> chain inside a sub-SVG succeeds and renders green.
+    let chain_ok = make_use_chain(10);
+    let sub_ok = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <image width="8" height="8" href="data:image/svg+xml;base64,{}"/>
+        </svg>"#,
+        base64_encode(chain_ok.as_bytes())
+    );
+    let (_, _, rgba) = svg_rgba(sub_ok.as_bytes(), 8).expect("shallow sub-SVG <use> chain must succeed");
+    assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255]);
 }

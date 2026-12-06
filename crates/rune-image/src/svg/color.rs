@@ -1,6 +1,6 @@
 //! CSS Color 4 `color(display-p3 ...)` to sRGB preprocessor for SVG text.
 //!
-//! `usvg` / `svgtypes 0.15` do not parse CSS Color 4 `color(display-p3 r g b [/ a])` values and
+//! `usvg` / `svgtypes 0.16` do not parse CSS Color 4 `color(display-p3 r g b [/ a])` values and
 //! silently fall back to black on `fill` and `stop-color` (and drop `stroke`). This module
 //! rewrites valid `color(display-p3 ...)` functions into `rgb(r,g,b)` / `rgba(r,g,b,a)` sRGB
 //! values before XML parsing, with a zero-allocation fast path when `display-p3` is absent.
