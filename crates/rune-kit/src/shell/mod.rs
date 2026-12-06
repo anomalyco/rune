@@ -7,6 +7,7 @@
 //!
 //! The module uses only rune's and rune-kit's public API.
 
+mod navigation_stack;
 mod pane;
 mod reorder;
 mod sidebar;
@@ -16,6 +17,14 @@ mod tab_strip;
 mod titlebar;
 mod toolbar;
 
+pub use navigation_stack::{
+    DEFAULT_COMMIT_PROGRESS, DEFAULT_COMMIT_VELOCITY, DEFAULT_EDGE_WIDTH,
+    DEFAULT_MAX_SCRIM_OPACITY, DEFAULT_MIN_FLICK_PROGRESS, DEFAULT_TRANSITION_SECS,
+    DEFAULT_UNDERLAY_PARALLAX, NAV_BAR_HEIGHT, NavigationDirection, NavigationEffect,
+    NavigationEvent, NavigationKeyAction, NavigationOffsets, NavigationPage, NavigationPhase,
+    NavigationStack, NavigationStackState, NavigationSwipeConfig, decode_navigation_key,
+    page_offsets,
+};
 pub use pane::{PaneMotion, PaneState, SidebarPeek, is_sidebar_toggle};
 pub use reorder::{Reorder, ReorderLanding};
 pub use sidebar::{INDENT, ROW_HEIGHT, RowStatus, Sidebar, SidebarHeader, SidebarRow, SidebarSection};
