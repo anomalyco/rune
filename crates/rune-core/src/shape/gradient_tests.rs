@@ -161,3 +161,162 @@ fn svg_path_all_commands_and_malformed_resilience_with_gradient() {
     let partial = Shape::new().fill_svg_gradient("M0 0 H20 V20 H0 Z ??? invalid", g);
     assert!(!partial.is_empty());
 }
+
+fn hash_of<T: std::hash::Hash>(value: &T) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+    let mut h = DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+fn reference_normalize(raw: &[(f32, Color)]) -> Vec<(f32, Color)> {
+    let mut stops: Vec<(f32, Color)> = raw
+        .iter()
+        .copied()
+        .filter(|(t, _)| t.is_finite())
+        .map(|(t, c)| (t.clamp(0.0, 1.0), c))
+        .collect();
+    if stops.is_empty() {
+        return stops;
+    }
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stops.truncate(super::MAX_STOPS);
+    if stops.len() == 1 {
+        let c = stops[0].1;
+        stops = vec![(0.0, c), (1.0, c)];
+    }
+    stops
+}
+
+#[test]
+fn gradient_inline_storage_for_zero_one_and_two_stops() {
+    // 0 stops (empty, all-non-finite, invalid geometry) stay inline with zero heap allocation.
+    let empties = [
+        Gradient::linear([0.0, 0.0], [10.0, 0.0], []),
+        Gradient::linear_angle(PI, [(f32::NAN, RED), (f32::INFINITY, BLUE), (f32::NEG_INFINITY, GREEN)]),
+        Gradient::radial([5.0, 5.0], 0.0, [(0.0, RED), (1.0, BLUE)]),
+    ];
+    for g in &empties {
+        assert!(g.is_empty());
+        assert!(g.stops.is_inline());
+        assert!(g.clone().stops.is_inline());
+        assert!(g.with_alpha(0.5).stops.is_inline());
+        assert!(g.rotated(FRAC_PI_2, [0.0, 0.0]).stops.is_inline());
+    }
+
+    // 1 finite stop expands to 2 stops inline.
+    let single = Gradient::linear_angle(PI, [(f32::NAN, BLUE), (0.35, RED)]);
+    assert!(single.stops.is_inline());
+    assert_eq!(single.stops(), &[(0.0, RED), (1.0, RED)]);
+
+    // 2 stops across all constructors stay inline across clone, with_alpha, and rotated.
+    let pair_grads = [
+        Gradient::vertical(RED, BLUE),
+        Gradient::linear([0.0, 0.0], [100.0, 0.0], [(1.5, BLUE), (-0.25, RED)]),
+        Gradient::linear_angle(FRAC_PI_2, [(f32::NAN, GREEN), (0.8, BLUE), (f32::INFINITY, GREEN), (0.2, RED)]),
+        Gradient::radial([20.0, 20.0], [10.0, 12.0], [(0.0, RED), (1.0, BLUE)]),
+    ];
+    for g in &pair_grads {
+        assert!(g.stops.is_inline());
+        assert_eq!(g.stops().len(), 2);
+        let cloned = g.clone();
+        assert!(cloned.stops.is_inline());
+        assert_eq!(&cloned, g);
+        let dimmed = g.with_alpha(0.4);
+        assert!(dimmed.stops.is_inline());
+        let turned = g.rotated(FRAC_PI_2, [10.0, 10.0]);
+        assert!(turned.stops.is_inline());
+    }
+
+    // Equal positions preserve input order (stable sort) and -0.0 sorts before +0.0 per total_cmp.
+    let tied = Gradient::linear_angle(PI, [(0.5, RED), (0.5, BLUE)]);
+    assert!(tied.stops.is_inline());
+    assert_eq!(tied.stops(), &[(0.5, RED), (0.5, BLUE)]);
+
+    let signed_zero = Gradient::linear_angle(PI, [(0.0, BLUE), (-0.0, RED)]);
+    assert!(signed_zero.stops.is_inline());
+    assert_eq!(signed_zero.stops()[0].0.to_bits(), (-0.0f32).to_bits());
+    assert_eq!(signed_zero.stops()[0].1, RED);
+    assert_eq!(signed_zero.stops()[1].0.to_bits(), 0.0f32.to_bits());
+    assert_eq!(signed_zero.stops()[1].1, BLUE);
+
+    // Gradient::vertical matches Gradient::linear_angle(PI, [(0.0, top), (1.0, bottom)]) identically.
+    let v = Gradient::vertical(RED, BLUE);
+    let la = Gradient::linear_angle(PI, [(0.0, RED), (1.0, BLUE)]);
+    assert_eq!(v, la);
+    assert_eq!(format!("{v:?}"), format!("{la:?}"));
+}
+
+#[test]
+fn gradient_heap_promotion_and_trait_parity_across_stop_counts() {
+    let c2 = [(0.0, RED), (1.0, BLUE)];
+    let c3 = [(1.0, BLUE), (0.0, RED), (0.5, GREEN)];
+    let c5 = [
+        (0.9, BLUE),
+        (f32::NAN, RED),
+        (0.25, Color { r: 1.0, g: 0.5, b: 0.0, a: 0.8 }),
+        (0.0, RED),
+        (0.6, GREEN),
+        (1.2, Color::WHITE),
+    ];
+
+    let g2 = Gradient::linear_angle(PI, c2);
+    let g3 = Gradient::linear_angle(PI, c3);
+    let g5 = Gradient::linear_angle(PI, c5);
+    assert!(g2.stops.is_inline());
+    assert!(!g3.stops.is_inline());
+    assert!(!g5.stops.is_inline());
+
+    for (raw, grad) in [(c2.as_slice(), &g2), (c3.as_slice(), &g3), (c5.as_slice(), &g5)] {
+        let expected = reference_normalize(raw);
+        assert_eq!(grad.stops(), expected.as_slice());
+
+        let as_heap = super::Stops::Heap(expected.clone());
+        assert_eq!(grad.stops, as_heap);
+        assert_eq!(format!("{:?}", grad.stops), format!("{expected:?}"));
+        assert_eq!(hash_of(&grad.stops), hash_of(&as_heap));
+
+        let dimmed = grad.with_alpha(0.5);
+        assert_eq!(dimmed.stops.is_inline(), grad.stops.is_inline());
+        let expected_dim: Vec<(f32, Color)> =
+            expected.iter().map(|&(t, c)| (t, Color { a: c.a * 0.5, ..c })).collect();
+        assert_eq!(dimmed.stops(), expected_dim.as_slice());
+
+        let turned = grad.rotated(FRAC_PI_2, [0.0, 0.0]);
+        assert_eq!(turned.stops.is_inline(), grad.stops.is_inline());
+        assert_eq!(turned.stops(), expected.as_slice());
+    }
+
+    // Empty inline and empty heap agree on PartialEq, Debug, and Hash.
+    let empty_heap = super::Stops::Heap(Vec::new());
+    assert_eq!(super::Stops::Empty, empty_heap);
+    assert_eq!(format!("{:?}", super::Stops::Empty), format!("{empty_heap:?}"));
+    assert_eq!(hash_of(&super::Stops::Empty), hash_of(&empty_heap));
+
+    // -0.0 and +0.0 compare equal and hash identically.
+    let neg_zero = super::Stops::Pair([(-0.0, RED), (1.0, BLUE)]);
+    let pos_zero = super::Stops::Pair([(0.0, RED), (1.0, BLUE)]);
+    assert_eq!(neg_zero, pos_zero);
+    assert_eq!(hash_of(&neg_zero), hash_of(&pos_zero));
+
+    // Inputs longer than MAX_STOPS sort all finite stops before truncating.
+    let mut many: Vec<(f32, Color)> = (1..=70)
+        .map(|i| (i as f32 / 70.0, Color { r: i as f32 / 70.0, g: 0.0, b: 1.0, a: 1.0 }))
+        .collect();
+    many.push((0.0, RED));
+    let g_many = Gradient::linear_angle(PI, &many);
+    assert!(!g_many.stops.is_inline());
+    assert_eq!(g_many.stops(), reference_normalize(&many).as_slice());
+    assert_eq!(g_many.stops().len(), super::MAX_STOPS);
+    assert_eq!(g_many.stops()[0], (0.0, RED));
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn gradient_size_invariants() {
+    assert_eq!(std::mem::size_of::<super::Stops>(), 48);
+    assert_eq!(std::mem::size_of::<Gradient>(), 72);
+    assert_eq!(std::mem::size_of::<Op>(), 112);
+    assert_eq!(std::mem::size_of::<Shape>(), 40);
+}

@@ -25,9 +25,38 @@ struct PolyVert {
     edge_aa: bool,
 }
 
+const INLINE_PREMUL_STOPS: usize = 8;
+const _: () = assert!(INLINE_PREMUL_STOPS <= u8::MAX as usize);
+
+/// Stack-backed premultiplied stop buffer: keeps up to [`INLINE_PREMUL_STOPS`] stops on the stack
+/// with zero heap allocation, spilling to a `Vec` only for longer ramps.
+enum PremulStops {
+    Inline { len: u8, data: [(f32, [f32; 4]); INLINE_PREMUL_STOPS] },
+    Heap(Vec<(f32, [f32; 4])>),
+}
+
+impl PremulStops {
+    #[inline]
+    fn as_slice(&self) -> &[(f32, [f32; 4])] {
+        match self {
+            Self::Inline { len, data } => &data[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 /// Premultiplies every gradient stop once for this paint opacity and blending space.
-fn premul_stops(gradient: &Gradient, opacity: f32, srgb: bool) -> Vec<(f32, [f32; 4])> {
-    gradient.stops().iter().map(|&(t, c)| (t, premul(c, opacity, srgb))).collect()
+fn premul_stops(gradient: &Gradient, opacity: f32, srgb: bool) -> PremulStops {
+    let raw = gradient.stops();
+    if raw.len() <= INLINE_PREMUL_STOPS {
+        let mut data = [(0.0f32, [0.0f32; 4]); INLINE_PREMUL_STOPS];
+        for (dst, &(t, c)) in data.iter_mut().zip(raw) {
+            *dst = (t, premul(c, opacity, srgb));
+        }
+        PremulStops::Inline { len: raw.len() as u8, data }
+    } else {
+        PremulStops::Heap(raw.iter().map(|&(t, c)| (t, premul(c, opacity, srgb))).collect())
+    }
 }
 
 fn max_channel_diff(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -130,8 +159,8 @@ pub(super) fn try_push_rect_gradient(
     fade: [f32; 4],
 ) -> bool {
     let [x0, y0, bw, bh] = rect_px;
-    let stops = premul_stops(gradient, opacity, srgb);
-    if stops.len() < 2 {
+    let raw_stops = gradient.stops();
+    if raw_stops.len() < 2 {
         return true;
     }
     let uv = match gradient.kind() {
@@ -150,10 +179,13 @@ pub(super) fn try_push_rect_gradient(
         }
         _ => return false,
     };
-    let segs = stops.len() - 1;
-    for seg in 0..segs {
-        let (t0_val, c0) = stops[seg];
-        let (t1_val, c1) = stops[seg + 1];
+    let packed_fade = crate::render::pack_fade(fade, clip, clip);
+    let segs = raw_stops.len() - 1;
+    let mut prev = (raw_stops[0].0, premul(raw_stops[0].1, opacity, srgb));
+    for (seg, &(t1_val, c1_raw)) in raw_stops[1..].iter().enumerate() {
+        let c1 = premul(c1_raw, opacity, srgb);
+        let (t0_val, c0) = prev;
+        prev = (t1_val, c1);
         if c0[3] <= 0.0005 && c1[3] <= 0.0005 {
             continue;
         }
@@ -167,7 +199,7 @@ pub(super) fn try_push_rect_gradient(
             params: [t0, KIND_RADIAL, 0.0, t1],
             uv,
             clip,
-            fade: crate::render::pack_fade(fade, clip, clip),
+            fade: packed_fade,
         });
     }
     true
@@ -191,7 +223,8 @@ pub(super) fn push_gradient_triangles(
     if tris.is_empty() || verts.is_empty() || gradient.is_empty() {
         return;
     }
-    let stops = premul_stops(gradient, opacity, srgb);
+    let stops_buf = premul_stops(gradient, opacity, srgb);
+    let stops = stops_buf.as_slice();
     if stops.iter().all(|(_, c)| c[3] <= 0.0005) {
         return;
     }
@@ -205,7 +238,7 @@ pub(super) fn push_gradient_triangles(
         GradientKind::Linear { start, end } => {
             let p0 = at(start);
             let p1 = at(end);
-            push_linear(out, &pts_px, tris, p0, p1, &stops, clip, fade);
+            push_linear(out, &pts_px, tris, p0, p1, stops, clip, fade);
         }
         GradientKind::LinearAngle { angle } => {
             let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -233,7 +266,7 @@ pub(super) fn push_gradient_triangles(
                 p0 = rot_px(p0, pivot, ts, tc);
                 p1 = rot_px(p1, pivot, ts, tc);
             }
-            push_linear(out, &pts_px, tris, p0, p1, &stops, clip, fade);
+            push_linear(out, &pts_px, tris, p0, p1, stops, clip, fade);
         }
         GradientKind::Radial { center, radius, rotation } => {
             let (rs, rc) = rotation.sin_cos();
@@ -242,7 +275,7 @@ pub(super) fn push_gradient_triangles(
             let v_end = at([center[0] - radius[1] * rs, center[1] + radius[1] * rc]);
             let u_px = [u_end[0] - center_px[0], u_end[1] - center_px[1]];
             let v_px = [v_end[0] - center_px[0], v_end[1] - center_px[1]];
-            push_radial(out, &pts_px, tris, center_px, u_px, v_px, &stops, clip, fade);
+            push_radial(out, &pts_px, tris, center_px, u_px, v_px, stops, clip, fade);
         }
     }
 }
