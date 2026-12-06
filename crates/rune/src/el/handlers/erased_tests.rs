@@ -380,10 +380,11 @@ fn exercise_surface<S: 'static>(
     assert_eq!(read(&rt.state).fallback_keys, [Key::Text("b".into())]);
 
     // 4. Wheel consume (dy < 0) vs decline (dy > 0 bubbles to outer handler).
-    rt.wheel(60.0, 40.0, -40.0);
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(60.0, 40.0));
     rt.frame(0.0);
     assert_eq!(read(&rt.state).outer_wheels, 0);
-    rt.wheel(60.0, 40.0, 40.0);
+    assert_eq!(read(&rt.state).wheels.len(), 1);
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(60.0, 40.0));
     rt.frame(0.0);
     assert_eq!(read(&rt.state).outer_wheels, 1);
     assert_eq!(read(&rt.state).wheels.len(), 2);
@@ -446,13 +447,15 @@ fn keyboard_secondary_press_reaches_on_secondary_press_local_handler() {
         presses: Vec<PointerEvent>,
     }
     fn view(_: &S, _: &mut Cx<S>) -> El {
-        el().key("target")
-            .absolute(10.0, 20.0)
-            .size(100.0, 40.0)
-            .focusable(true)
-            .on_secondary_press_local_handler(PointerHandler::new(|s: &mut S, p, _| {
-                s.presses.push(p);
-            }))
+        el().size(200.0, 200.0).child(
+            el().key("target")
+                .absolute(10.0, 20.0)
+                .size(100.0, 40.0)
+                .focusable(true)
+                .on_secondary_press_local_handler(PointerHandler::new(|s: &mut S, p, _| {
+                    s.presses.push(p);
+                })),
+        )
     }
     let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
@@ -856,8 +859,8 @@ fn tx_geometry_elements_and_after_presented_erased_completions() {
     assert!(tx.frame_work());
     let cloned = tx.clone();
     let req = tx.take_cold(|cold| &mut cold.after_presented).pop().unwrap();
-    assert!(cloned.cold().unwrap().after_presented[0].take().is_none());
     let cb = req.take().expect("first take succeeds");
+    assert!(cloned.cold().unwrap().after_presented[0].take().is_none());
     let mut s = S::default();
     let mut out_tx = Tx::default();
     cb(States::one(&mut s), PresentedOutcome::Presented(None), &mut out_tx);
