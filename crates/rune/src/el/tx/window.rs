@@ -130,8 +130,11 @@ impl Tx {
     /// its display, which hides a custom titlebar's caption buttons (`Cx::chrome_insets`).
     /// Does nothing for overlays, macOS non-activating panels, and headless runs. When both
     /// `toggle_full_screen` and [`Self::set_full_screen`] run in one turn, the last call wins.
+    /// On web (`wasm32`), calls the browser Fullscreen API synchronously on input commits
+    /// (targeting `document.documentElement` for full-window pages and the canvas container for
+    /// inline `App::canvas_id` embeds); entering requires transient user activation.
     /// Read the current full-screen state with [`crate::Cx::is_full_screen`] (flips at transition
-    /// start on macOS and on OS confirmation on Windows and Linux).
+    /// start on macOS, on OS confirmation on Windows and Linux, and on `fullscreenchange` on web).
     pub fn toggle_full_screen(&mut self) {
         self.cold_mut().full_screen = Some(FullScreenRequest::Toggle);
     }
@@ -141,9 +144,12 @@ impl Tx {
     /// its display, on macOS a native full-screen Space. Does nothing for overlays, macOS
     /// non-activating panels, and headless runs, and is a no-op when the window is already in
     /// the requested state. When multiple calls to `set_full_screen` or
-    /// [`Self::toggle_full_screen`] run in one turn, the last call wins. Read the current
-    /// full-screen state with [`crate::Cx::is_full_screen`] (flips at transition start on macOS
-    /// and on OS confirmation on Windows and Linux).
+    /// [`Self::toggle_full_screen`] run in one turn, the last call wins. On web (`wasm32`),
+    /// calls the browser Fullscreen API synchronously on input commits (targeting
+    /// `document.documentElement` for full-window pages and the canvas container for inline
+    /// `App::canvas_id` embeds); entering requires transient user activation. Read the current
+    /// full-screen state with [`crate::Cx::is_full_screen`] (flips at transition start on macOS,
+    /// on OS confirmation on Windows and Linux, and on `fullscreenchange` on web).
     ///
     /// ```
     /// # use rune::{el, Tx};

@@ -207,8 +207,9 @@ impl<S> Cx<S> {
     ///   `NSWindowDidExitFullScreenNotification`, or a failed transition.
     /// - **Windows and Linux**: updates when the window system confirms the borderless
     ///   full-screen state (on create, resize, scale change, or focus).
-    /// - **Web, overlays, adopted macOS panels, and staged playground subviews**: always
-    ///   `false`.
+    /// - **Web**: updates strictly from the browser's `fullscreenchange` event (never
+    ///   optimistically on request).
+    /// - **Overlays, adopted macOS panels, and staged playground subviews**: always `false`.
     /// - **Headless runs**: `false` unless set with [`Runtime::set_full_screen`].
     ///
     /// The view and any `memo` closures rebuild automatically when this changes, including
