@@ -35,6 +35,8 @@ impl<S: 'static> Runtime<S> {
     /// Used by native window hosts and by headless tests exercising desktop-pixel coordinates
     /// such as [`Drag::screen_point`](crate::Drag::screen_point) and
     /// [`PayloadDragOutcome::ReleasedOutside`](crate::PayloadDragOutcome::ReleasedOutside).
+    /// For global screen-point coordinates reported by
+    /// [`El::on_screen_layout`](crate::El::on_screen_layout), see [`Self::set_window_origin`].
     #[inline(always)]
     pub fn set_window_pixels(&mut self, pixels: Option<(i32, i32)>) { self.core_mut().set_window_pixels(pixels); }
     #[inline(always)]

@@ -1,0 +1,1 @@
+- Headless window screen origin (`rune`): made `Runtime::set_window_origin(&mut self, origin: (f32, f32)) -> bool` public (ignoring non-finite coordinates) and added `Runtime::window_origin(&self) -> (f32, f32)` so headless tests can move a window and trigger `El::on_screen_layout`, alongside `Runtime::set_window_pixels`.

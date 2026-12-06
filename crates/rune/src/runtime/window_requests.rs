@@ -348,7 +348,7 @@ impl HostState {
     /// Updates the cached global screen origin; returns true when it changed.
     #[inline]
     pub(super) fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
-        if self.window_origin == origin { return false; }
+        if !origin.0.is_finite() || !origin.1.is_finite() || self.window_origin == origin { return false; }
         self.window_origin = origin;
         true
     }

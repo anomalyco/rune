@@ -802,3 +802,98 @@ fn coalesced_scale_changes_before_frame_fire_once_or_zero() {
     assert_eq!(rt.state.layout_tx.len(), 2);
     assert_eq!(rt.state.drawn_tx.len(), 2);
 }
+
+#[test]
+fn headless_set_window_origin_fires_on_screen_layout_and_distinguishes_window_drag_from_click() {
+    #[derive(Default)]
+    struct WindowDragApp {
+        origin: [f32; 2],
+        down_origin: Option<[f32; 2]>,
+        clicks: usize,
+        screen_rects: Vec<[f32; 4]>,
+        local_rects: Vec<[f32; 4]>,
+    }
+
+    fn view(_: &WindowDragApp, _: &mut Cx<WindowDragApp>) -> El {
+        col().w_full().h_full()
+            .on_screen_layout(|s: &mut WindowDragApp, r| {
+                s.origin = [r[0], r[1]];
+                s.screen_rects.push(r);
+            })
+            .on_layout(|s: &mut WindowDragApp, r| s.local_rects.push(r))
+            .on_any_press(|s: &mut WindowDragApp, _, _, _| s.down_origin = Some(s.origin))
+            .child(
+                el().key("content").w_full().h_full().on_press(|s: &mut WindowDragApp| {
+                    if s.down_origin == Some(s.origin) {
+                        s.clicks += 1;
+                    }
+                }),
+            )
+    }
+
+    let mut rt = Runtime::new(WindowDragApp::default(), view, (300.0, 200.0), Env::new(true, 2.0));
+    assert_eq!(rt.window_origin(), (0.0, 0.0), "default window origin is (0, 0)");
+    assert!(!rt.set_window_origin((120.0, 80.0)), "nothing laid out yet");
+    assert_eq!(rt.window_origin(), (120.0, 80.0));
+    frames_of(&mut rt, 4);
+    assert_eq!(rt.state.origin, [120.0, 80.0]);
+    assert_eq!(rt.state.screen_rects, [[120.0, 80.0, 300.0, 200.0]]);
+    assert_eq!(rt.state.local_rects, [[0.0, 0.0, 300.0, 200.0]]);
+
+    // Plain click without moving the window increments clicks.
+    rt.pointer_down(40.0, 12.0);
+    rt.frame(1.0 / 120.0);
+    rt.pointer_up(40.0, 12.0);
+    frames_of(&mut rt, 2);
+    assert_eq!(rt.state.clicks, 1);
+
+    // Moving the window between press and release updates on_screen_layout without firing on_layout.
+    rt.pointer_down(40.0, 12.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.set_window_origin((260.0, 140.0)), "queues on_screen_layout for moved elements");
+    assert_eq!(rt.window_origin(), (260.0, 140.0));
+    assert!(rt.has_pending_input());
+    rt.frame(1.0 / 120.0);
+    rt.pointer_up(40.0, 12.0);
+    frames_of(&mut rt, 2);
+    assert_eq!(rt.state.origin, [260.0, 140.0]);
+    assert_eq!(rt.state.clicks, 1, "release after window move is ignored as a window drag");
+    assert_eq!(rt.state.local_rects.len(), 1, "on_layout does not re-fire for a window move");
+
+    // Non-finite coordinates are ignored and preserve the current origin.
+    for bad in [(f32::NAN, 0.0), (0.0, f32::NAN), (f32::INFINITY, 10.0), (10.0, f32::NEG_INFINITY)] {
+        assert!(!rt.set_window_origin(bad));
+        assert_eq!(rt.window_origin(), (260.0, 140.0));
+    }
+    assert!(!rt.has_pending_input());
+}
+
+#[test]
+fn headless_set_window_origin_works_on_secondary_shared_window() {
+    #[derive(Default)]
+    struct SharedOrigin {
+        main_rects: Vec<[f32; 4]>,
+        aux_rects: Vec<[f32; 4]>,
+    }
+
+    let mut app = rune::App::new(rune::AppSpec::new("main", (200.0, 100.0), SharedOrigin::default, |_, _| {
+        el().w_full().h_full().on_screen_layout(|s: &mut SharedOrigin, r| s.main_rects.push(r))
+    }));
+    app.shared_window(rune::SharedWindowSpec::new("aux", "Aux", (160.0, 90.0), |_, _| {
+        el().w_full().h_full().on_screen_layout(|s: &mut SharedOrigin, r| s.aux_rects.push(r))
+    }));
+
+    let mut rt = app.headless_runtime((200.0, 100.0), Env::new(true, 1.0));
+    frames_of(&mut rt, 2);
+    rt.with_window("aux", |w| {
+        assert_eq!(w.window_origin(), (0.0, 0.0));
+        frames_of(w, 2);
+        assert!(w.set_window_origin((500.0, 220.0)));
+        assert_eq!(w.window_origin(), (500.0, 220.0));
+        frames_of(w, 2);
+    })
+    .expect("secondary shared window exists");
+
+    assert_eq!(rt.state.main_rects, [[0.0, 0.0, 200.0, 100.0]]);
+    assert_eq!(rt.state.aux_rects, [[0.0, 0.0, 160.0, 90.0], [500.0, 220.0, 160.0, 90.0]]);
+}
