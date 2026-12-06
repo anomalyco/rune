@@ -4,9 +4,11 @@
 use std::rc::Rc;
 
 use crate::el::{
-    CustomA11yAction, El, InputKeyFn, LayoutTxFn, ModalSpec, PointerFn, PressFn, RoleTag,
-    SwipeEdge, Tx, WindowFocusFn,
+    A11yActionFn, CustomA11yAction, El, InputKeyFn, LayoutTxFn, ModalSpec, PointerFn, PressFn,
+    RoleTag, SwipeEdge, Tx, WindowFocusFn,
 };
+use crate::input::canvas_input::{MagnifyFn, WheelFn};
+use crate::input::physical_input::Handler as PhysicalInputFn;
 
 use super::{
     A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
@@ -81,6 +83,43 @@ fn chain_key_capture_fn(slot: &mut Option<InputKeyFn>, next: InputKeyFn) {
     *slot = Some(match slot.take() {
         Some(prev) => Rc::new(move |mut s, key, tx| {
             Tx::took(next(s.reborrow(), key, tx), tx) || prev(s, key, tx)
+        }),
+        None => next,
+    });
+}
+
+fn chain_physical_fn(slot: &mut Option<PhysicalInputFn>, next: PhysicalInputFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, ev, tx| {
+            Tx::took(prev(s.reborrow(), ev, tx), tx) || Tx::took(next(s, ev, tx), tx)
+        }),
+        None => next,
+    });
+}
+
+fn chain_wheel_fn(slot: &mut Option<WheelFn>, next: WheelFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, ev, tx| {
+            Tx::took(prev(s.reborrow(), ev, tx), tx) || Tx::took(next(s, ev, tx), tx)
+        }),
+        None => next,
+    });
+}
+
+fn chain_magnify_fn(slot: &mut Option<MagnifyFn>, next: MagnifyFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, ev, tx| {
+            Tx::took(prev(s.reborrow(), ev, tx), tx) || Tx::took(next(s, ev, tx), tx)
+        }),
+        None => next,
+    });
+}
+
+fn chain_a11y_action_fn(slot: &mut Option<A11yActionFn>, next: A11yActionFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, key, action, tx| {
+            Tx::took(prev(s.reborrow(), key, action, tx), tx)
+                || Tx::took(next(s, key, action, tx), tx)
         }),
         None => next,
     });
@@ -626,6 +665,20 @@ impl El {
         self
     }
 
+    /// Like [`El::on_pointer_move_local_handler`], preserving any previously installed
+    /// pointer-move handler. Moves `handler`'s `Rc` with zero allocation when empty; otherwise
+    /// runs previous then `handler`, meeting `Tx::live_only` / `Tx::local_only` flags.
+    #[track_caller]
+    pub fn chain_on_pointer_move_local_handler(mut self, handler: PointerHandler) -> Self {
+        let h = &mut *self.handlers;
+        chain_pointer_fn(&mut h.on_pointer_move, handler.0);
+        #[cfg(debug_assertions)]
+        if h.sites.pointer_move.is_none() {
+            h.sites.pointer_move = Some(std::panic::Location::caller());
+        }
+        self
+    }
+
     /// [`El::on_secondary_press_local`] accepting a pre-erased [`PointerHandler`] without an extra
     /// `Rc` allocation. Receives the full [`PointerEvent`](crate::PointerEvent) (local and
     /// `.window()` coordinates).
@@ -672,10 +725,25 @@ impl El {
         self
     }
 
+    /// Composable [`El::on_physical_input_handler`]: zero-allocation move when empty; otherwise
+    /// runs the previous handler first, short-circuiting on `true` (retracting declined flags).
+    pub fn chain_on_physical_input_handler(mut self, handler: PhysicalInputHandler) -> Self {
+        chain_physical_fn(&mut self.cold_mut().focus.physical, handler.0);
+        self
+    }
+
     /// [`El::on_wheel`] accepting a pre-erased [`WheelHandler`] without an extra `Rc` allocation.
     #[inline]
     pub fn on_wheel_handler(mut self, handler: WheelHandler) -> Self {
         self.handlers.gestures.get_or_insert_with(Default::default).wheel = Some(handler.0);
+        self
+    }
+
+    /// Composable [`El::on_wheel_handler`]: zero-allocation move when empty; otherwise runs the
+    /// previous handler first, short-circuiting on `true` (retracting declined flags).
+    pub fn chain_on_wheel_handler(mut self, handler: WheelHandler) -> Self {
+        let g = self.handlers.gestures.get_or_insert_with(Default::default);
+        chain_wheel_fn(&mut g.wheel, handler.0);
         self
     }
 
@@ -687,11 +755,26 @@ impl El {
         self
     }
 
+    /// Composable [`El::on_magnify_handler`]: zero-allocation move when empty; otherwise runs the
+    /// previous handler first, short-circuiting on `true` (retracting declined flags).
+    pub fn chain_on_magnify_handler(mut self, handler: MagnifyHandler) -> Self {
+        let g = self.handlers.gestures.get_or_insert_with(Default::default);
+        chain_magnify_fn(&mut g.magnify, handler.0);
+        self
+    }
+
     /// [`El::on_a11y_action`] accepting a pre-erased [`A11yActionHandler`] without an extra `Rc`
     /// allocation.
     #[inline]
     pub fn on_a11y_action_handler(mut self, handler: A11yActionHandler) -> Self {
         self.handlers.on_a11y_action = Some(handler.0);
+        self
+    }
+
+    /// Composable [`El::on_a11y_action_handler`]: zero-allocation move when empty; otherwise runs
+    /// the previous handler first, short-circuiting on `true` (retracting declined flags).
+    pub fn chain_on_a11y_action_handler(mut self, handler: A11yActionHandler) -> Self {
+        chain_a11y_action_fn(&mut self.handlers.on_a11y_action, handler.0);
         self
     }
 }

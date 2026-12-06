@@ -192,3 +192,158 @@ fn headless_text_field_aria_roles_states_and_handlers() {
     assert_eq!(rt.state.off_field.text, "lock");
     assert_eq!(rt.state.off_changes, 0);
 }
+
+#[test]
+fn return_inserts_newline_survives_with_edits_and_preserves_model_default() {
+    struct App {
+        ordered: TextEdit,
+        model_default: TextEdit,
+        model_override_off: TextEdit,
+        submits: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut e_ordered = EditActs::new();
+        e_ordered.edit(|s: &mut App| &mut s.ordered);
+        e_ordered.submit(|s: &mut App, _| s.submits.push("ordered"));
+
+        let mut e_model = EditActs::new();
+        e_model.edit(|s: &mut App| &mut s.model_default);
+        e_model.submit(|s: &mut App, _| s.submits.push("model"));
+
+        let mut e_off = EditActs::new();
+        e_off.edit(|s: &mut App| &mut s.model_override_off);
+        e_off.submit(|s: &mut App, _| s.submits.push("off"));
+
+        col()
+            .size(300.0, 200.0)
+            .child(
+                TextField::area(&s.ordered, TextStyle::new(14.0, 400.0))
+                    .key("ordered")
+                    .return_inserts_newline(true)
+                    .with_edits(e_ordered)
+                    .build(),
+            )
+            .child(
+                TextField::area(&s.model_default, TextStyle::new(14.0, 400.0))
+                    .key("model")
+                    .with_edits(e_model)
+                    .build(),
+            )
+            .child(
+                TextField::area(&s.model_override_off, TextStyle::new(14.0, 400.0))
+                    .key("off")
+                    .return_inserts_newline(false)
+                    .with_edits(e_off)
+                    .build(),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            ordered: TextEdit::new("a"),
+            model_default: TextEdit::new("b").with_return_inserts_newline(true),
+            model_override_off: TextEdit::new("c").with_return_inserts_newline(true),
+            submits: Vec::new(),
+        },
+        view,
+        (300.0, 200.0),
+        Env { system_dark: true, scale: 1.0 },
+    );
+    rt.frame(0.0);
+
+    // 1. `.return_inserts_newline(true).with_edits(edits)` inserts newline on plain Return and
+    // submits on primary+Return (Cmd+Return on macOS/iOS, Ctrl+Return elsewhere).
+    assert!(rt.accessibility_action("ordered", Action::Focus, None));
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.ordered.text.contains('\n'), "expected newline, got {:?}", rt.state.ordered.text);
+    assert!(rt.state.submits.is_empty());
+    let primary = Mods {
+        cmd: cfg!(any(target_os = "macos", target_os = "ios")),
+        ctrl: !cfg!(any(target_os = "macos", target_os = "ios")),
+        ..Mods::default()
+    };
+    rt.key(KeyEvent { key: Key::Enter, mods: primary });
+    rt.frame(0.0);
+    assert_eq!(rt.state.submits, ["ordered"]);
+    rt.state.submits.clear();
+
+    // 2. Omitting `.return_inserts_newline(...)` preserves model-level `true`.
+    assert!(rt.accessibility_action("model", Action::Focus, None));
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.model_default.text.contains('\n'), "expected newline, got {:?}", rt.state.model_default.text);
+    assert!(rt.state.submits.is_empty());
+
+    // 3. Explicit `.return_inserts_newline(false).with_edits(edits)` overrides model-level `true`.
+    assert!(rt.accessibility_action("off", Action::Focus, None));
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(!rt.state.model_override_off.text.contains('\n'));
+    assert_eq!(rt.state.submits, ["off"]);
+}
+
+#[test]
+fn edit_acts_input_press_handler_fires_when_enabled_and_skips_when_disabled() {
+    struct App {
+        enabled: TextEdit,
+        disabled: TextEdit,
+        hits: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut on_edits = EditActs::new();
+        on_edits.edit_lens(rune::EditLens::new(|s: &mut App| &mut s.enabled));
+        on_edits.input_press_handler(rune::InputPressHandler::new(|s: &mut App, _, _| {
+            s.hits.push("enabled");
+            true
+        }));
+
+        let mut off_edits = EditActs::new();
+        off_edits.edit_lens(rune::EditLens::new(|s: &mut App| &mut s.disabled));
+        off_edits.input_press_handler(rune::InputPressHandler::new(|s: &mut App, _, _| {
+            s.hits.push("disabled");
+            true
+        }));
+
+        col()
+            .size(260.0, 120.0)
+            .child(
+                TextField::input(&s.enabled, TextStyle::new(14.0, 400.0))
+                    .key("enabled")
+                    .with_edits(on_edits)
+                    .build()
+                    .size(200.0, 32.0),
+            )
+            .child(
+                TextField::input(&s.disabled, TextStyle::new(14.0, 400.0))
+                    .key("disabled")
+                    .disabled(true)
+                    .with_edits(off_edits)
+                    .build()
+                    .size(200.0, 32.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App { enabled: TextEdit::new("hello"), disabled: TextEdit::new("locked"), hits: Vec::new() },
+        view,
+        (260.0, 120.0),
+        Env { system_dark: true, scale: 1.0 },
+    );
+    rt.frame(0.0);
+
+    let r_on = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("enabled")).unwrap().rect;
+    rt.pointer_down(r_on[0] + 16.0, r_on[1] + r_on[3] * 0.5);
+    rt.pointer_up(r_on[0] + 16.0, r_on[1] + r_on[3] * 0.5);
+    rt.frame(0.0);
+    assert_eq!(rt.state.hits, ["enabled"]);
+    assert!(!rt.state.enabled.focused, "claimed input_press_handler prevents focus move");
+
+    let r_off = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("disabled")).unwrap().rect;
+    rt.pointer_down(r_off[0] + 16.0, r_off[1] + r_off[3] * 0.5);
+    rt.pointer_up(r_off[0] + 16.0, r_off[1] + r_off[3] * 0.5);
+    rt.frame(0.0);
+    assert_eq!(rt.state.hits, ["enabled"], "disabled TextField drops input_press_handler");
+}

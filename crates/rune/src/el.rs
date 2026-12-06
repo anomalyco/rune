@@ -84,9 +84,10 @@ pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
 pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers};
 pub use grid::{GridRow, grid};
 pub use handlers::{
-    A11yActionHandler, BoolHandler, Drag, DragHandler, EditLens, KeyHandler, LayoutHandler,
-    MagnifyHandler, Phase, PhysicalInputHandler, PointerEvent, PointerHandler, PointerPress,
-    StepHandler, SwipeEdge, TxHandler, ValueHandler, WheelHandler,
+    A11yActionHandler, BoolHandler, Drag, DragHandler, EditLens, InputPressHandler, KeyHandler,
+    LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler, Phase,
+    PhysicalInputHandler, PointerEvent, PointerHandler, PointerPress, StepHandler, SwipeEdge,
+    TxHandler, ValueHandler, WheelHandler,
 };
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
 pub use help::{HelpKey, TextHelp};
@@ -185,8 +186,8 @@ pub use rune_image::Align;
 
 /// [`El::on_link`]'s handler.
 #[derive(Clone)]
-pub(crate) struct LinkFn(pub LinkHandler);
-pub(crate) type LinkHandler = Rc<dyn Fn(crate::states::States<'_>, &str, &mut Tx)>;
+pub(crate) struct LinkFn(pub LinkHandlerFn);
+pub(crate) type LinkHandlerFn = Rc<dyn Fn(crate::states::States<'_>, &str, &mut Tx)>;
 
 impl std::fmt::Debug for LinkFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -195,15 +196,17 @@ impl std::fmt::Debug for LinkFn {
 }
 /// [`El::on_link_secondary`]'s handler.
 #[derive(Clone)]
+pub(crate) struct LinkSecondaryFn(pub LinkSecondaryHandlerFn);
 #[allow(clippy::type_complexity)]
-pub(crate) struct LinkSecondaryFn(pub Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx)>);
+pub(crate) type LinkSecondaryHandlerFn = Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx)>;
 impl std::fmt::Debug for LinkSecondaryFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LinkSecondaryFn") }
 }
 /// [`El::on_link_hover`]'s handler.
 #[derive(Clone)]
+pub(crate) struct LinkHoverFn(pub LinkHoverHandlerFn);
 #[allow(clippy::type_complexity)]
-pub(crate) struct LinkHoverFn(pub Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>);
+pub(crate) type LinkHoverHandlerFn = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
 impl std::fmt::Debug for LinkHoverFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LinkHoverFn") }
 }
