@@ -71,7 +71,7 @@ fn drag_context_stays_inline() {
 #[test]
 fn scroll_flight_growth_appearance_and_drop_requests_box() {
     type Ask = fn(&mut Tx);
-    let frame_work: [(&str, Ask); 18] = [
+    let frame_work: [(&str, Ask); 19] = [
         ("read_highlights_after_layout", |tx| tx.read_highlights_after_layout("list", ["m0"], |_: &mut (), _, _| {})),
         ("scroll_to_bottom", |tx| tx.scroll_to_bottom("list")),
         ("scroll_into_view", |tx| tx.scroll_into_view("row")),
@@ -81,6 +81,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("scroll_center_highlight_unless_visible_in_instant", |tx| tx.scroll_center_highlight_unless_visible_in_instant("list", "row", "mark")),
         ("scroll_to", |tx| tx.scroll_to("list", 0.0, 10.0)),
         ("scroll_to_with_hand", |tx| tx.scroll_to_with_hand("list", 0.0, 10.0, crate::WheelCurve::FAST_START_SPRING)),
+        ("scroll_to_glide", |tx| tx.scroll_to_glide("list", 0.0, 10.0, crate::ScrollGlide::new().pre_jump(false))),
         ("scroll_page", |tx| tx.scroll_page("list", 1)),
         ("stop_scroll", |tx| tx.stop_scroll("list")),
         ("release_stick_bottom", |tx| tx.release_stick_bottom("list")),
