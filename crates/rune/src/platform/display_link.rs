@@ -252,6 +252,7 @@ impl DisplayLink {
         if changed {
             if let Some(display) = display { self.link.set_current_cg_display(display); }
             self.display = display;
+            self.core.reset_display_drain();
         }
         if (changed || !self.core.hardware_running())
             && let Some(ns) = nominal_period_ns(self.link.nominal_output_video_refresh_period())
@@ -375,6 +376,20 @@ impl DisplayLink {
     pub(crate) fn note_input(&mut self, at: Instant) { self.core.note_input(at); }
 
     pub(crate) fn presented(&mut self, at: Instant) { self.core.presented(at); }
+
+    pub(crate) fn note_submitted(&mut self, drawable_seq: u64, target: Instant, cpu_work: Duration) {
+        self.sync_period();
+        self.core.note_submitted(drawable_seq, target, cpu_work);
+    }
+
+    pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
+        self.sync_period();
+        self.core.note_presented(drawable_seq, presented_at);
+    }
+
+    pub(crate) fn note_transactional_frame(&mut self) { self.core.note_transactional_frame(); }
+
+    pub(crate) fn reset_drain(&mut self) { self.core.reset_drain(); }
 
     /// Keeps an active link coasting briefly (~150 ms) with zero draws and zero presents after
     /// a visible window settles idle. A stopped link stays stopped.

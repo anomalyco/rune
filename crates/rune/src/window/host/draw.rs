@@ -239,6 +239,8 @@ struct FrameState {
     materials_checked: bool,
     #[cfg(target_os = "macos")]
     frame_time: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    transactional: bool,
     only_loops: bool,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,

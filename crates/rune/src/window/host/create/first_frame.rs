@@ -187,7 +187,7 @@ impl Host {
     /// first drawable has reached the display and no persistent consumer still needs it.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn maybe_detach_macos_launch_hook(&mut self) {
-        let has_persistent_log = self.present_log.is_some();
+        let has_persistent_log = self.present_log.is_some() || self.vsync;
         let has_pending_after = self.after_presented.has_pending_drawable()
             || self.app.rt().has_pending_after_presented();
         let Some(w) = self.win.as_mut() else { return };

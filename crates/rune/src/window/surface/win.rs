@@ -427,6 +427,38 @@ impl Win {
         self.present_with_transaction(false);
     }
 
+    /// Records a submitted frame for display-link presentation-queue drain tracking, skipping
+    /// transactional, hidden, live-resize, unpaced, and non-vsync frames.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn note_frame_submitted(
+        &mut self,
+        drawable: Option<u64>,
+        target: Option<Instant>,
+        cpu_work: Duration,
+        hidden: bool,
+        live_resize: bool,
+        transactional: bool,
+    ) {
+        let Some(pacing) = self.native.pacing.as_mut() else { return };
+        if transactional || live_resize {
+            pacing.note_transactional_frame();
+            return;
+        }
+        if !hidden
+            && self.config.present_mode == wgpu::PresentMode::Fifo
+            && let (Some(seq), Some(target)) = (drawable, target)
+        {
+            pacing.note_submitted(seq, target, cpu_work);
+        }
+    }
+
+    /// Clears in-flight presentation-queue drain state after replacing the window's Metal surface.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn reset_present_drain(&mut self) {
+        if let Some(log) = self.native.present_log.as_ref() { log.clear_pacing(); }
+        if let Some(pacing) = self.native.pacing.as_mut() { pacing.reset_drain(); }
+    }
+
     /// Presents drawables inside Core Animation transactions, while the frame moves.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn present_with_transaction(&mut self, on: bool) {
