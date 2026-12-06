@@ -194,7 +194,7 @@ pub(crate) enum RunScope {
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct HeadlessScopeGuard {
     _runtime: crate::credentials::HeadlessRuntimeGuard,
-    _run: headless_run::ScopedRunGuard,
+    run: headless_run::ScopedRunGuard,
     _gate: interaction::gate::HeadlessGateGuard,
     _displays: crate::window::displays::DisplaysGuard,
 }
@@ -204,10 +204,14 @@ impl HeadlessScopeGuard {
     pub(crate) fn enter() -> Self {
         Self {
             _runtime: crate::credentials::HeadlessRuntimeGuard::enter(),
-            _run: headless_run::ScopedRunGuard::enter(),
+            run: headless_run::ScopedRunGuard::enter(),
             _gate: interaction::gate::HeadlessGateGuard::enter(),
             _displays: crate::window::displays::DisplaysGuard::enter(),
         }
+    }
+
+    pub(crate) fn report(&self) -> Option<&'static HeadlessRun> {
+        self.run.report()
     }
 }
 
@@ -431,27 +435,42 @@ pub fn run_windows<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(factory: i
 
 /// Run a window factory with process-level options, such as macOS accessory activation.
 pub fn run_windows_with<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, factory: impl FnOnce(&[crate::Display]) -> I + 'static) {
-    finish_start(run_window_factory_args(options, None, RunScope::Process, erase(factory)));
+    finish_start(run_window_factory_args(options, None, RunScope::Process, erase(factory)).map(|_| ()));
 }
 
 /// `run_windows_with`, returning an error instead of exiting when CLI/tooling parsing fails, the
 /// event loop can't start (no display over ssh or in CI, no Wayland or X11 server), fails, or no
 /// initial window can be created. `--help` prints help and returns `Ok(())`.
 pub fn try_run_windows_with<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<(), String> {
-    finish_try_start(run_window_factory_args(options, None, RunScope::Scoped, erase(factory)))
+    try_run_windows_with_report(options, factory).map(|_| ())
+}
+
+/// [`try_run_windows_with`], also returning the completed [`HeadlessRun`] report when this call
+/// ran headlessly and published one (`None` for windowed runs, `--help`, `--html`, or `--list-*`).
+/// Keeps [`headless_run`] scoped to the call and restores the previous slot on return or unwind.
+pub fn try_run_windows_with_report<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<Option<&'static HeadlessRun>, String> {
+    finish_try_start_report(run_window_factory_args(options, None, RunScope::Scoped, erase(factory)))
 }
 
 /// Run a window factory with explicit Rune arguments, without reading the host CLI.
 /// Pass `[]` to isolate an embedding application's flags before display discovery.
 pub fn run_windows_with_args<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, args: impl IntoIterator<Item = String>, factory: impl FnOnce(&[crate::Display]) -> I + 'static) {
-    finish_start(run_window_factory_args(options, Some(args.into_iter().collect()), RunScope::Process, erase(factory)));
+    finish_start(run_window_factory_args(options, Some(args.into_iter().collect()), RunScope::Process, erase(factory)).map(|_| ()));
 }
 
 /// `run_windows_with_args`, returning an error instead of exiting when CLI/tooling parsing fails,
 /// the event loop can't start, fails, or no initial window can be created. `--help` prints help
 /// and returns `Ok(())`.
 pub fn try_run_windows_with_args<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, args: impl IntoIterator<Item = String>, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<(), String> {
-    finish_try_start(run_window_factory_args(options, Some(args.into_iter().collect()), RunScope::Scoped, erase(factory)))
+    try_run_windows_with_args_report(options, args, factory).map(|_| ())
+}
+
+/// [`try_run_windows_with_args`], also returning the completed [`HeadlessRun`] report when this
+/// call ran headlessly and published one (`None` for windowed runs, `--help`, `--html`, or
+/// `--list-*`). Keeps [`headless_run`] scoped to the call and restores the previous slot on return
+/// or unwind.
+pub fn try_run_windows_with_args_report<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, args: impl IntoIterator<Item = String>, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<Option<&'static HeadlessRun>, String> {
+    finish_try_start_report(run_window_factory_args(options, Some(args.into_iter().collect()), RunScope::Scoped, erase(factory)))
 }
 
 /// What `run` says to a release build without the `tooling` feature asked for a headless run.
@@ -521,12 +540,19 @@ pub(crate) fn finish_start(result: Result<(), StartError>) {
 }
 
 /// Resolves a fallible `try_run*` outcome without exiting the process.
+#[cfg(test)]
 pub(crate) fn finish_try_start(result: Result<(), StartError>) -> Result<(), String> {
+    finish_try_start_report(result.map(|()| None)).map(|_| ())
+}
+
+/// Resolves a fallible `try_run*_report` outcome without exiting the process, returning `Ok(None)`
+/// for `--help`.
+pub(crate) fn finish_try_start_report(result: Result<Option<&'static HeadlessRun>, StartError>) -> Result<Option<&'static HeadlessRun>, String> {
     match result {
-        Ok(()) => Ok(()),
+        Ok(report) => Ok(report),
         Err(StartError::Help) => {
             eprintln!("{}", *args::HELP);
-            Ok(())
+            Ok(None)
         }
         Err(error) => Err(error.message()),
     }
@@ -543,7 +569,7 @@ pub(crate) fn window_args(args: Option<Vec<String>>, process: impl FnOnce() -> A
     args.map_or_else(process, Args::parse_from)
 }
 
-fn run_window_factory_args(options: crate::RunOptions, argv: Option<Vec<String>>, scope: RunScope, factory: Factory) -> Result<(), StartError> {
+fn run_window_factory_args(options: crate::RunOptions, argv: Option<Vec<String>>, scope: RunScope, factory: Factory) -> Result<Option<&'static HeadlessRun>, StartError> {
     let (args, extra) = match argv {
         Some(argv) => Args::try_parse_from(argv)?,
         None => Args::try_parse_process_split()?,
@@ -558,11 +584,11 @@ fn run_window_factory_args(options: crate::RunOptions, argv: Option<Vec<String>>
     run_window_factory(options, args, scope, factory)
 }
 
-fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, factory: Factory) -> Result<(), StartError> {
+fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, factory: Factory) -> Result<Option<&'static HeadlessRun>, StartError> {
     if args.headless() {
         #[cfg(any(feature = "tooling", debug_assertions))]
         {
-            let _headless = match scope {
+            let headless = match scope {
                 RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
                 RunScope::Process => {
                     #[cfg(not(test))]
@@ -578,7 +604,8 @@ fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, f
             let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();
             crate::window::displays::reset();
             crate::window::displays::remember(&displays);
-            headless_window(factory(&displays), &displays, args, options)
+            headless_window(factory(&displays), &displays, args, options)?;
+            Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
         }
         #[cfg(not(any(feature = "tooling", debug_assertions)))]
         {
@@ -586,7 +613,8 @@ fn run_window_factory(options: crate::RunOptions, args: Args, scope: RunScope, f
             Err(StartError::Window(WITHOUT_TOOLING.into()))
         }
     } else {
-        crate::window::run_windows(factory, args, options).map_err(StartError::Window)
+        crate::window::run_windows(factory, args, options).map_err(StartError::Window)?;
+        Ok(None)
     }
 }
 
