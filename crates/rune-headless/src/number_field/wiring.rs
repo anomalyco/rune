@@ -1,108 +1,33 @@
-//! Type-erased handler handles and slot-binding helper ([`NumberFieldWiring`]) for
-//! [`super::NumberField`], built on `rune`'s single-`Rc` handler handles (`EditLens`, `TxHandler`,
-//! `BoolHandler`, `KeyHandler`, `DragHandler`, `PointerHandler`, `StepHandler`, `ValueHandler`,
-//! `StateAccess`).
+//! Slot-binding helper ([`NumberFieldWiring`]) for [`super::NumberField`], built on `rune`'s
+//! single-`Rc` handler handles.
 
 use std::rc::Rc;
 
 use rune::machine::Effects;
 use rune::{
-    BoolHandler, Cursor, DragHandler, EditLens, El, KeyHandler, Phase, PointerHandler, StateAccess,
-    StepHandler, TextEdit, Tx, TxHandler, ValueHandler,
+    BoolHandler, Cursor, DragHandler, El, Key, KeyHandler, Mods, Phase, PointerHandler,
+    StateAccess, StepHandler, Tx, TxHandler, ValueHandler,
 };
 
 use super::NumberFieldState;
-use super::scrub::{self, ScrubContext, ScrubEffect, ScrubEvent, ScrubPhase};
+use super::codec::{self, NumberFieldCodec};
+use super::handles::{
+    Callbacks, NumberFieldLens, NumberFieldScrubHandler, NumberFieldScrubTextHandler,
+    NumberFieldTextHandler, NumberFieldValueHandler,
+};
+use super::scrub::{
+    self, CodecScrubContext, CodecScrubEffect, ScrubContext, ScrubEffect, ScrubEvent, ScrubPhase,
+};
 use super::spec::NumberFieldSpec;
-
-fn lens_access<F: for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState + 'static>(f: F) -> F {
-    f
-}
-
-fn edit_access<F: for<'a> Fn(StateAccess<'a>) -> &'a mut TextEdit + 'static>(f: F) -> F {
-    f
-}
-
-/// Type-erased mutable projection from application state to [`NumberFieldState`].
-#[derive(Clone)]
-pub struct NumberFieldLens {
-    access: Rc<dyn for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState>,
-}
-
-impl NumberFieldLens {
-    /// Creates a lens projecting `&mut S` to `&mut NumberFieldState`.
-    pub fn new<S: 'static>(
-        f: impl for<'a> Fn(&'a mut S) -> &'a mut NumberFieldState + 'static,
-    ) -> Self {
-        Self { access: Rc::new(lens_access(move |s| f(s.downcast::<S>()))) }
-    }
-
-    /// Creates a lens directly over [`StateAccess`].
-    pub fn from_erased(
-        f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState + 'static,
-    ) -> Self {
-        Self { access: Rc::new(lens_access(f)) }
-    }
-
-    fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut NumberFieldState {
-        (self.access)(state)
-    }
-
-    fn to_edit_lens(&self) -> EditLens {
-        let access = Rc::clone(&self.access);
-        EditLens::from_erased(edit_access(move |s| &mut access(s).edit))
-    }
-}
-
-/// Type-erased `on_change` / `on_commit` callback handle for [`super::NumberField`].
-#[derive(Clone)]
-pub struct NumberFieldValueHandler {
-    access: Rc<dyn Fn(StateAccess<'_>, Option<f64>, &mut Tx)>,
-}
-
-impl NumberFieldValueHandler {
-    /// Wraps a typed value callback `(&mut S, Option<f64>, &mut Tx)`.
-    pub fn new<S: 'static>(f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static) -> Self {
-        Self { access: Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)) }
-    }
-
-    /// Creates a handler directly over [`StateAccess`].
-    pub fn from_erased(f: impl Fn(StateAccess<'_>, Option<f64>, &mut Tx) + 'static) -> Self {
-        Self { access: Rc::new(f) }
-    }
-
-    fn call(&self, state: StateAccess<'_>, value: Option<f64>, tx: &mut Tx) {
-        (self.access)(state, value, tx);
-    }
-}
-
-/// Type-erased `on_scrub` callback handle for [`super::NumberField`].
-#[derive(Clone)]
-pub struct NumberFieldScrubHandler {
-    access: Rc<dyn Fn(StateAccess<'_>, f64, ScrubPhase, &mut Tx)>,
-}
-
-impl NumberFieldScrubHandler {
-    /// Wraps a typed scrub lifecycle callback `(&mut S, f64, ScrubPhase, &mut Tx)`.
-    pub fn new<S: 'static>(f: impl Fn(&mut S, f64, ScrubPhase, &mut Tx) + 'static) -> Self {
-        Self { access: Rc::new(move |s, v, phase, tx| f(s.downcast::<S>(), v, phase, tx)) }
-    }
-
-    /// Creates a handler directly over [`StateAccess`].
-    pub fn from_erased(f: impl Fn(StateAccess<'_>, f64, ScrubPhase, &mut Tx) + 'static) -> Self {
-        Self { access: Rc::new(f) }
-    }
-
-    fn call(&self, state: StateAccess<'_>, value: f64, phase: ScrubPhase, tx: &mut Tx) {
-        (self.access)(state, value, phase, tx);
-    }
-}
 
 /// Resolved headless wiring for attaching `role="spinbutton"` semantics, stepping, commit, and
 /// pointer-scrub handlers onto caller-arranged [`El`] slots.
 pub struct NumberFieldWiring {
     pub(super) spec: NumberFieldSpec,
+    pub(super) codec: Option<Rc<dyn NumberFieldCodec>>,
     pub(super) value: Option<f64>,
+    pub(super) a11y_bounds: Option<(f64, f64)>,
+    pub(super) a11y_step: Option<f64>,
     pub(super) at_min: bool,
     pub(super) at_max: bool,
     pub(super) invalid: bool,
@@ -115,16 +40,35 @@ pub struct NumberFieldWiring {
     pub(super) description: Option<String>,
     pub(super) lens: Option<NumberFieldLens>,
     pub(super) on_change: Option<NumberFieldValueHandler>,
+    pub(super) on_change_text: Option<NumberFieldTextHandler>,
     pub(super) on_commit: Option<NumberFieldValueHandler>,
+    pub(super) on_commit_text: Option<NumberFieldTextHandler>,
     pub(super) on_scrub: Option<NumberFieldScrubHandler>,
+    pub(super) on_scrub_text: Option<NumberFieldScrubTextHandler>,
     pub(super) on_focus_change: Option<BoolHandler>,
     pub(super) on_key: Option<KeyHandler>,
 }
 
 impl NumberFieldWiring {
+    fn callbacks(&self) -> Callbacks {
+        Callbacks {
+            on_change: self.on_change.clone(),
+            on_change_text: self.on_change_text.clone(),
+            on_commit: self.on_commit.clone(),
+            on_commit_text: self.on_commit_text.clone(),
+            on_scrub: self.on_scrub.clone(),
+            on_scrub_text: self.on_scrub_text.clone(),
+        }
+    }
+
     /// Returns the normalized [`NumberFieldSpec`].
     pub fn spec(&self) -> NumberFieldSpec {
         self.spec
+    }
+
+    /// Returns whether a custom [`NumberFieldCodec`] is active on this field.
+    pub fn has_codec(&self) -> bool {
+        self.codec.is_some()
     }
 
     /// Returns whether the field is disabled.
@@ -179,8 +123,11 @@ impl NumberFieldWiring {
             e = e.description(desc.clone());
         }
         e = e.disabled(self.disabled).invalid(self.invalid).read_only(self.read_only);
-        if let (Some(v), Some((min, max))) = (self.value, self.spec.finite_bounds()) {
-            e = e.range_value(v, min, max).range_step(self.spec.step);
+        if let (Some(v), Some((min, max))) = (self.value, self.a11y_bounds) {
+            e = e.range_value(v, min, max);
+            if let Some(step) = self.a11y_step {
+                e = e.range_step(step);
+            }
         }
         if self.disabled {
             return e;
@@ -198,68 +145,11 @@ impl NumberFieldWiring {
         if self.read_only {
             return e;
         }
-        let spec = self.spec;
-        {
-            let (lens, on_change) = (lens.clone(), self.on_change.clone());
-            e = e.on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
-                if let Some(next) = spec.apply_input_change(lens.call(s.reborrow()))
-                    && let Some(cb) = &on_change
-                {
-                    cb.call(s, next, tx);
-                }
-            }));
+        let cbs = self.callbacks();
+        if let Some(codec) = &self.codec {
+            return bind_codec_input(e, lens, codec, &cbs);
         }
-        for (force, is_submit) in [(true, true), (false, false)] {
-            let (lens, on_change, on_commit) =
-                (lens.clone(), self.on_change.clone(), self.on_commit.clone());
-            let h = TxHandler::from_erased(move |mut s, tx| {
-                let out = spec.commit(lens.call(s.reborrow()), force);
-                if let Some(v) = out.changed
-                    && let Some(cb) = &on_change
-                {
-                    cb.call(s.reborrow(), v, tx);
-                }
-                if let Some(v) = out.committed
-                    && let Some(cb) = &on_commit
-                {
-                    cb.call(s, v, tx);
-                }
-            });
-            e = if is_submit { e.on_submit_handler(h) } else { e.on_focus_lost_handler(h) };
-        }
-        {
-            let (lens, on_change, on_commit) =
-                (lens.clone(), self.on_change.clone(), self.on_commit.clone());
-            e = e.on_step_handler(StepHandler::from_erased(move |mut s, delta, tx| {
-                let (changed, committed) = spec.step_by(lens.call(s.reborrow()), delta);
-                if let Some(v) = changed
-                    && let Some(cb) = &on_change
-                {
-                    cb.call(s.reborrow(), v, tx);
-                }
-                if let Some(cb) = &on_commit {
-                    cb.call(s, committed, tx);
-                }
-            }));
-        }
-        {
-            let (lens, on_change, on_commit) =
-                (lens.clone(), self.on_change.clone(), self.on_commit.clone());
-            e = e.on_set_value_handler(ValueHandler::from_erased(move |mut s, target, tx| {
-                if let Some((changed, committed)) = spec.set_numeric(lens.call(s.reborrow()), target)
-                {
-                    if let Some(v) = changed
-                        && let Some(cb) = &on_change
-                    {
-                        cb.call(s.reborrow(), v, tx);
-                    }
-                    if let Some(cb) = &on_commit {
-                        cb.call(s, committed, tx);
-                    }
-                }
-            }));
-        }
-        e
+        bind_f64_input(e, lens, self.spec, &cbs)
     }
 
     /// Decorates a decrement stepper button (`delta = -1`, accessible label `"Decrement"`).
@@ -284,22 +174,33 @@ impl NumberFieldWiring {
         if disabled {
             return e;
         }
-        if let Some(lens) = &self.lens {
-            let (lens, on_change, on_commit, spec) =
-                (lens.clone(), self.on_change.clone(), self.on_commit.clone(), self.spec);
-            e = e.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
-                let (changed, committed) = spec.step_by(lens.call(s.reborrow()), delta);
-                if let Some(v) = changed
-                    && let Some(cb) = &on_change
-                {
-                    cb.call(s.reborrow(), v, tx);
+        let Some(lens) = &self.lens else {
+            return e;
+        };
+        let cbs = self.callbacks();
+        if let Some(codec) = &self.codec {
+            let (lens, codec) = (lens.clone(), Rc::clone(codec));
+            return e.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+                let (changed, committed, approx) =
+                    codec::step_codec_by(codec.as_ref(), lens.call(s.reborrow()), delta);
+                if let Some(t) = changed {
+                    cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx);
                 }
-                if let Some(cb) = &on_commit {
-                    cb.call(s, committed, tx);
-                }
+                cbs.emit_commit(s, approx, committed.as_deref(), tx);
             }));
         }
-        e
+        let (lens, spec) = (lens.clone(), self.spec);
+        e.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
+            let (changed, committed, text) = {
+                let nf = lens.call(s.reborrow());
+                let (ch, com) = spec.step_by(nf, delta);
+                (ch, com, nf.committed_text.clone())
+            };
+            if let Some(v) = changed {
+                cbs.emit_change(s.reborrow(), v, text.as_deref(), tx);
+            }
+            cbs.emit_commit(s, committed, text.as_deref(), tx);
+        }))
     }
 
     /// Decorates a scrub handle (prefix, overlay cover, or suffix) with `Cursor::ResizeEw`,
@@ -312,49 +213,46 @@ impl NumberFieldWiring {
         let Some(lens) = &self.lens else {
             return e;
         };
-        let (lens, on_change, on_commit, on_scrub, spec, rate) = (
-            lens.clone(),
-            self.on_change.clone(),
-            self.on_commit.clone(),
-            self.on_scrub.clone(),
-            self.spec,
-            self.scrub_rate,
-        );
-        e.focusable(false)
+        let cbs = self.callbacks();
+        let rate = self.scrub_rate;
+        let base = e
+            .focusable(false)
             .preserve_focus_on_press(true)
             .cursor(Cursor::ResizeEw)
-            .touch_drag_axis(true)
-            .on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
-                let point = d.window_point();
-                let mods = tx.mods();
-                let event = match d.phase {
-                    Phase::Down => ScrubEvent::Down { point },
-                    Phase::Move => ScrubEvent::Move { point, shift: mods.shift, alt: mods.alt },
-                    Phase::Up => {
-                        ScrubEvent::Up { point, cancelled: d.cancelled(), escaped: d.escaped() }
-                    }
-                };
+            .touch_drag_axis(true);
+        if let Some(codec) = &self.codec {
+            let (lens, codec) = (lens.clone(), Rc::clone(codec));
+            return base.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
+                let event = drag_to_scrub_event(&d, tx);
                 let effects = {
                     let nf = lens.call(s.reborrow());
-                    let ctx = ScrubContext {
-                        spec,
+                    let ctx = CodecScrubContext {
+                        codec: codec.as_ref(),
                         rate,
+                        committed_text: nf.committed_text.as_deref(),
                         current_value: nf.value,
                         current_text: &nf.edit.text,
                     };
-                    scrub::step(&mut nf.scrub, event, ctx)
+                    scrub::step_codec(&mut nf.codec_scrub, event, ctx)
                 };
-                apply_scrub_effects(
-                    s,
-                    tx,
-                    &lens,
+                apply_codec_scrub_effects(s, tx, &lens, codec.as_ref(), &cbs, effects);
+            }));
+        }
+        let (lens, spec) = (lens.clone(), self.spec);
+        base.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
+            let event = drag_to_scrub_event(&d, tx);
+            let effects = {
+                let nf = lens.call(s.reborrow());
+                let ctx = ScrubContext {
                     spec,
-                    on_change.as_ref(),
-                    on_commit.as_ref(),
-                    on_scrub.as_ref(),
-                    effects,
-                );
-            }))
+                    rate,
+                    current_value: nf.value,
+                    current_text: &nf.edit.text,
+                };
+                scrub::step(&mut nf.scrub, event, ctx)
+            };
+            apply_scrub_effects(s, tx, &lens, spec, &cbs, effects);
+        }))
     }
 
     /// Attaches passive pointer-move observation to `e` so lost scrub releases finalize cleanly
@@ -366,14 +264,32 @@ impl NumberFieldWiring {
         let Some(lens) = &self.lens else {
             return e;
         };
-        let (lens, on_change, on_commit, on_scrub, spec, rate) = (
-            lens.clone(),
-            self.on_change.clone(),
-            self.on_commit.clone(),
-            self.on_scrub.clone(),
-            self.spec,
-            self.scrub_rate,
-        );
+        let cbs = self.callbacks();
+        let rate = self.scrub_rate;
+        if let Some(codec) = &self.codec {
+            let (lens, codec) = (lens.clone(), Rc::clone(codec));
+            return e.on_pointer_move_local_handler(PointerHandler::from_erased(
+                move |mut s, p, tx| {
+                    let effects = {
+                        let nf = lens.call(s.reborrow());
+                        let ctx = CodecScrubContext {
+                            codec: codec.as_ref(),
+                            rate,
+                            committed_text: nf.committed_text.as_deref(),
+                            current_value: nf.value,
+                            current_text: &nf.edit.text,
+                        };
+                        scrub::step_codec(
+                            &mut nf.codec_scrub,
+                            ScrubEvent::PointerMoved { point: [p.window_x, p.window_y] },
+                            ctx,
+                        )
+                    };
+                    apply_codec_scrub_effects(s, tx, &lens, codec.as_ref(), &cbs, effects);
+                },
+            ));
+        }
+        let (lens, spec) = (lens.clone(), self.spec);
         e.on_pointer_move_local_handler(PointerHandler::from_erased(move |mut s, p, tx| {
             let effects = {
                 let nf = lens.call(s.reborrow());
@@ -389,29 +305,170 @@ impl NumberFieldWiring {
                     ctx,
                 )
             };
-            apply_scrub_effects(
-                s,
-                tx,
-                &lens,
-                spec,
-                on_change.as_ref(),
-                on_commit.as_ref(),
-                on_scrub.as_ref(),
-                effects,
-            );
+            apply_scrub_effects(s, tx, &lens, spec, &cbs, effects);
         }))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn drag_to_scrub_event(d: &rune::Drag, tx: &Tx) -> ScrubEvent {
+    let point = d.window_point();
+    let mods = tx.mods();
+    match d.phase {
+        Phase::Down => ScrubEvent::Down { point },
+        Phase::Move => ScrubEvent::Move { point, shift: mods.shift, alt: mods.alt },
+        Phase::Up => ScrubEvent::Up { point, cancelled: d.cancelled(), escaped: d.escaped() },
+    }
+}
+
+fn bind_f64_input(
+    mut e: El,
+    lens: &NumberFieldLens,
+    spec: NumberFieldSpec,
+    cbs: &Callbacks,
+) -> El {
+    {
+        let (lens, cbs) = (lens.clone(), cbs.clone());
+        e = e.on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
+            let changed = {
+                let nf = lens.call(s.reborrow());
+                spec.apply_input_change(nf).map(|next| (next, nf.committed_text.clone()))
+            };
+            if let Some((next, text)) = changed {
+                cbs.emit_change(s, next, text.as_deref(), tx);
+            }
+        }));
+    }
+    for (force, is_submit) in [(true, true), (false, false)] {
+        let (lens, cbs) = (lens.clone(), cbs.clone());
+        let h = TxHandler::from_erased(move |mut s, tx| {
+            let (out, text) = {
+                let nf = lens.call(s.reborrow());
+                let out = spec.commit(nf, force);
+                (out, nf.committed_text.clone())
+            };
+            if let Some(v) = out.changed {
+                cbs.emit_change(s.reborrow(), v, text.as_deref(), tx);
+            }
+            if let Some(v) = out.committed {
+                cbs.emit_commit(s, v, text.as_deref(), tx);
+            }
+        });
+        e = if is_submit { e.on_submit_handler(h) } else { e.on_focus_lost_handler(h) };
+    }
+    {
+        let (lens, cbs) = (lens.clone(), cbs.clone());
+        e = e.on_step_handler(StepHandler::from_erased(move |mut s, delta, tx| {
+            let (changed, committed, text) = {
+                let nf = lens.call(s.reborrow());
+                let (ch, com) = spec.step_by(nf, delta);
+                (ch, com, nf.committed_text.clone())
+            };
+            if let Some(v) = changed {
+                cbs.emit_change(s.reborrow(), v, text.as_deref(), tx);
+            }
+            cbs.emit_commit(s, committed, text.as_deref(), tx);
+        }));
+    }
+    {
+        let (lens, cbs) = (lens.clone(), cbs.clone());
+        e = e.on_set_value_handler(ValueHandler::from_erased(move |mut s, target, tx| {
+            let applied = {
+                let nf = lens.call(s.reborrow());
+                spec.set_numeric(nf, target).map(|(ch, com)| (ch, com, nf.committed_text.clone()))
+            };
+            if let Some((changed, committed, text)) = applied {
+                if let Some(v) = changed {
+                    cbs.emit_change(s.reborrow(), v, text.as_deref(), tx);
+                }
+                cbs.emit_commit(s, committed, text.as_deref(), tx);
+            }
+        }));
+    }
+    e
+}
+
+fn bind_codec_input(
+    mut e: El,
+    lens: &NumberFieldLens,
+    codec: &Rc<dyn NumberFieldCodec>,
+    cbs: &Callbacks,
+) -> El {
+    // Plain Escape reverts any uncommitted/invalid draft directly to the authoritative
+    // committed canonical text before the runtime blurs the editor (so blur doesn't clamp or
+    // commit the cancelled draft).
+    {
+        let lens = lens.clone();
+        e = e.chain_on_input_key_handler(KeyHandler::from_erased(move |s, ev, _| {
+            if ev.key == Key::Escape && ev.mods == Mods::default() {
+                codec::cancel_codec_draft(lens.call(s));
+            }
+            false
+        }));
+    }
+    {
+        let (lens, codec, cbs) = (lens.clone(), Rc::clone(codec), cbs.clone());
+        e = e.on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
+            if let Some((next_text, approx)) =
+                codec::apply_codec_input_change(codec.as_ref(), lens.call(s.reborrow()))
+            {
+                cbs.emit_change(s, approx, next_text.as_deref(), tx);
+            }
+        }));
+    }
+    for (force, is_submit) in [(true, true), (false, false)] {
+        let (lens, codec, cbs) = (lens.clone(), Rc::clone(codec), cbs.clone());
+        let h = TxHandler::from_erased(move |mut s, tx| {
+            let out = codec::commit_codec(codec.as_ref(), lens.call(s.reborrow()), force);
+            if let Some(t) = out.changed_text {
+                cbs.emit_change(s.reborrow(), out.approx_value, t.as_deref(), tx);
+            }
+            if let Some(t) = out.committed_text {
+                cbs.emit_commit(s, out.approx_value, t.as_deref(), tx);
+            }
+        });
+        e = if is_submit { e.on_submit_handler(h) } else { e.on_focus_lost_handler(h) };
+    }
+    {
+        let (lens, codec, cbs) = (lens.clone(), Rc::clone(codec), cbs.clone());
+        e = e.on_step_handler(StepHandler::from_erased(move |mut s, delta, tx| {
+            let (changed, committed, approx) =
+                codec::step_codec_by(codec.as_ref(), lens.call(s.reborrow()), delta);
+            if let Some(t) = changed {
+                cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx);
+            }
+            cbs.emit_commit(s, approx, committed.as_deref(), tx);
+        }));
+    }
+    {
+        let (lens, codec, cbs) = (lens.clone(), Rc::clone(codec), cbs.clone());
+        e = e.on_set_value_handler(ValueHandler::from_erased(move |mut s, target, tx| {
+            if let Some((changed, committed, approx)) =
+                codec::set_codec_numeric(codec.as_ref(), lens.call(s.reborrow()), target)
+            {
+                if let Some(t) = changed {
+                    cbs.emit_change(s.reborrow(), approx, t.as_deref(), tx);
+                }
+                cbs.emit_commit(s, approx, committed.as_deref(), tx);
+            }
+        }));
+    }
+    e
+}
+
+fn focus_input_end(nf: &mut NumberFieldState) {
+    if !nf.edit.focused {
+        nf.edit.focused = true;
+        let end = nf.edit.text.len();
+        nf.edit.set_caret(end);
+    }
+}
+
 fn apply_scrub_effects(
     mut state: StateAccess<'_>,
     tx: &mut Tx,
     lens: &NumberFieldLens,
     spec: NumberFieldSpec,
-    on_change: Option<&NumberFieldValueHandler>,
-    on_commit: Option<&NumberFieldValueHandler>,
-    on_scrub: Option<&NumberFieldScrubHandler>,
+    cbs: &Callbacks,
     effects: Effects<ScrubEffect>,
 ) {
     if effects.is_empty() {
@@ -421,44 +478,170 @@ fn apply_scrub_effects(
     for effect in effects {
         match effect {
             ScrubEffect::Began(start) => {
-                if let Some(cb) = on_scrub {
-                    cb.call(state.reborrow(), start, ScrubPhase::Began, tx);
+                if cbs.has_scrub() {
+                    let start_text = spec.format(start);
+                    cbs.emit_scrub(
+                        state.reborrow(),
+                        Some(start),
+                        Some(start_text.as_str()),
+                        ScrubPhase::Began,
+                        tx,
+                    );
                 }
             }
             ScrubEffect::Changed(value) => {
-                spec.apply_scrub(lens.call(state.reborrow()), value);
-                if let Some(cb) = on_scrub {
-                    cb.call(state.reborrow(), value, ScrubPhase::Changed, tx);
-                } else if let Some(cb) = on_change {
-                    cb.call(state.reborrow(), Some(value), tx);
+                let text = {
+                    let nf = lens.call(state.reborrow());
+                    spec.apply_scrub(nf, value);
+                    nf.committed_text.clone()
+                };
+                if cbs.has_scrub() {
+                    cbs.emit_scrub(
+                        state.reborrow(),
+                        Some(value),
+                        text.as_deref(),
+                        ScrubPhase::Changed,
+                        tx,
+                    );
+                } else {
+                    cbs.emit_change(state.reborrow(), Some(value), text.as_deref(), tx);
                 }
             }
             ScrubEffect::Ended(value) => {
-                if let Some(cb) = on_scrub {
-                    cb.call(state.reborrow(), value, ScrubPhase::Ended, tx);
-                } else if let Some(cb) = on_commit {
-                    let committed = lens.call(state.reborrow()).value;
-                    cb.call(state.reborrow(), committed, tx);
+                let (committed, text) = {
+                    let nf = lens.call(state.reborrow());
+                    (nf.value, nf.committed_text.clone())
+                };
+                if cbs.has_scrub() {
+                    let fallback;
+                    let t = match text.as_deref() {
+                        Some(s) => Some(s),
+                        None => {
+                            fallback = spec.format(value);
+                            Some(fallback.as_str())
+                        }
+                    };
+                    cbs.emit_scrub(state.reborrow(), Some(value), t, ScrubPhase::Ended, tx);
+                } else {
+                    cbs.emit_commit(state.reborrow(), committed, text.as_deref(), tx);
                 }
             }
             ScrubEffect::Cancelled { start_numeric, restore_value, restore_text, changed } => {
-                spec.restore_scrub(lens.call(state.reborrow()), restore_value, restore_text);
-                if let Some(cb) = on_scrub {
-                    cb.call(state.reborrow(), start_numeric, ScrubPhase::Cancelled, tx);
-                } else if changed
-                    && let Some(cb) = on_change
-                {
-                    cb.call(state.reborrow(), restore_value, tx);
+                let restored_text = {
+                    let nf = lens.call(state.reborrow());
+                    spec.restore_scrub(nf, restore_value, restore_text);
+                    nf.committed_text.clone()
+                };
+                if cbs.has_scrub() {
+                    cbs.emit_scrub(
+                        state.reborrow(),
+                        Some(start_numeric),
+                        restored_text.as_deref(),
+                        ScrubPhase::Cancelled,
+                        tx,
+                    );
+                } else if changed {
+                    cbs.emit_change(
+                        state.reborrow(),
+                        restore_value,
+                        restored_text.as_deref(),
+                        tx,
+                    );
                 }
             }
-            ScrubEffect::FocusInput => {
-                let nf = lens.call(state.reborrow());
-                if !nf.edit.focused {
-                    nf.edit.focused = true;
-                    let end = nf.edit.text.len();
-                    nf.edit.set_caret(end);
+            ScrubEffect::FocusInput => focus_input_end(lens.call(state.reborrow())),
+        }
+    }
+}
+
+fn apply_codec_scrub_effects(
+    mut state: StateAccess<'_>,
+    tx: &mut Tx,
+    lens: &NumberFieldLens,
+    codec: &dyn NumberFieldCodec,
+    cbs: &Callbacks,
+    effects: Effects<CodecScrubEffect>,
+) {
+    if effects.is_empty() {
+        tx.live_only();
+        return;
+    }
+    for effect in effects {
+        match effect {
+            CodecScrubEffect::Began(start_text) => {
+                if cbs.has_scrub() {
+                    let approx = codec::project_f64(codec, start_text.as_deref());
+                    cbs.emit_scrub(
+                        state.reborrow(),
+                        approx,
+                        start_text.as_deref(),
+                        ScrubPhase::Began,
+                        tx,
+                    );
                 }
             }
+            CodecScrubEffect::Changed(text) => {
+                let approx =
+                    codec::apply_codec_scrub(codec, lens.call(state.reborrow()), text.clone());
+                if cbs.has_scrub() {
+                    cbs.emit_scrub(
+                        state.reborrow(),
+                        approx,
+                        text.as_deref(),
+                        ScrubPhase::Changed,
+                        tx,
+                    );
+                } else {
+                    cbs.emit_change(state.reborrow(), approx, text.as_deref(), tx);
+                }
+            }
+            CodecScrubEffect::Ended(text) => {
+                let approx = codec::project_f64(codec, text.as_deref());
+                if cbs.has_scrub() {
+                    cbs.emit_scrub(
+                        state.reborrow(),
+                        approx,
+                        text.as_deref(),
+                        ScrubPhase::Ended,
+                        tx,
+                    );
+                } else {
+                    let (committed_val, committed_text) = {
+                        let nf = lens.call(state.reborrow());
+                        (nf.value, nf.committed_text.clone())
+                    };
+                    cbs.emit_commit(
+                        state.reborrow(),
+                        committed_val,
+                        committed_text.as_deref(),
+                        tx,
+                    );
+                }
+            }
+            CodecScrubEffect::Cancelled { restore_committed, restore_value, changed } => {
+                codec::restore_codec_scrub(
+                    lens.call(state.reborrow()),
+                    restore_committed.clone(),
+                    restore_value,
+                );
+                if cbs.has_scrub() {
+                    cbs.emit_scrub(
+                        state.reborrow(),
+                        restore_value,
+                        restore_committed.as_deref(),
+                        ScrubPhase::Cancelled,
+                        tx,
+                    );
+                } else if changed {
+                    cbs.emit_change(
+                        state.reborrow(),
+                        restore_value,
+                        restore_committed.as_deref(),
+                        tx,
+                    );
+                }
+            }
+            CodecScrubEffect::FocusInput => focus_input_end(lens.call(state.reborrow())),
         }
     }
 }

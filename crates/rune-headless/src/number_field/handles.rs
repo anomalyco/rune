@@ -1,0 +1,204 @@
+//! Type-erased lens and callback handles for [`super::NumberField`], built on `rune`'s
+//! single-`Rc` [`StateAccess`] / [`EditLens`] handle convention.
+
+use std::rc::Rc;
+
+use rune::{EditLens, StateAccess, TextEdit, Tx};
+
+use super::NumberFieldState;
+use super::scrub::ScrubPhase;
+
+fn lens_access<F: for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState + 'static>(f: F) -> F {
+    f
+}
+
+fn edit_access<F: for<'a> Fn(StateAccess<'a>) -> &'a mut TextEdit + 'static>(f: F) -> F {
+    f
+}
+
+/// Type-erased mutable projection from application state to [`NumberFieldState`].
+#[derive(Clone)]
+pub struct NumberFieldLens {
+    access: Rc<dyn for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState>,
+}
+
+impl NumberFieldLens {
+    /// Creates a lens projecting `&mut S` to `&mut NumberFieldState`.
+    pub fn new<S: 'static>(
+        f: impl for<'a> Fn(&'a mut S) -> &'a mut NumberFieldState + 'static,
+    ) -> Self {
+        Self { access: Rc::new(lens_access(move |s| f(s.downcast::<S>()))) }
+    }
+
+    /// Creates a lens directly over [`StateAccess`].
+    pub fn from_erased(
+        f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState + 'static,
+    ) -> Self {
+        Self { access: Rc::new(lens_access(f)) }
+    }
+
+    pub(super) fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut NumberFieldState {
+        (self.access)(state)
+    }
+
+    pub(super) fn to_edit_lens(&self) -> EditLens {
+        let access = Rc::clone(&self.access);
+        EditLens::from_erased(edit_access(move |s| &mut access(s).edit))
+    }
+}
+
+/// Type-erased `on_change` / `on_commit` callback handle for [`super::NumberField`].
+#[derive(Clone)]
+pub struct NumberFieldValueHandler {
+    access: Rc<dyn Fn(StateAccess<'_>, Option<f64>, &mut Tx)>,
+}
+
+impl NumberFieldValueHandler {
+    /// Wraps a typed value callback `(&mut S, Option<f64>, &mut Tx)`.
+    pub fn new<S: 'static>(f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static) -> Self {
+        Self { access: Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)) }
+    }
+
+    /// Creates a handler directly over [`StateAccess`].
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, Option<f64>, &mut Tx) + 'static) -> Self {
+        Self { access: Rc::new(f) }
+    }
+
+    fn call(&self, state: StateAccess<'_>, value: Option<f64>, tx: &mut Tx) {
+        (self.access)(state, value, tx);
+    }
+}
+
+/// Type-erased `on_change_text` / `on_commit_text` callback handle carrying the authoritative
+/// committed canonical text (`None` when empty, distinct from `Some("0")`).
+#[derive(Clone)]
+pub struct NumberFieldTextHandler {
+    access: Rc<dyn Fn(StateAccess<'_>, Option<&str>, &mut Tx)>,
+}
+
+impl NumberFieldTextHandler {
+    /// Wraps a typed canonical-text callback `(&mut S, Option<&str>, &mut Tx)`.
+    pub fn new<S: 'static>(f: impl Fn(&mut S, Option<&str>, &mut Tx) + 'static) -> Self {
+        Self { access: Rc::new(move |s, t, tx| f(s.downcast::<S>(), t, tx)) }
+    }
+
+    /// Creates a handler directly over [`StateAccess`].
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, Option<&str>, &mut Tx) + 'static) -> Self {
+        Self { access: Rc::new(f) }
+    }
+
+    fn call(&self, state: StateAccess<'_>, text: Option<&str>, tx: &mut Tx) {
+        (self.access)(state, text, tx);
+    }
+}
+
+/// Type-erased `on_scrub` callback handle for [`super::NumberField`].
+#[derive(Clone)]
+pub struct NumberFieldScrubHandler {
+    access: Rc<dyn Fn(StateAccess<'_>, f64, ScrubPhase, &mut Tx)>,
+}
+
+impl NumberFieldScrubHandler {
+    /// Wraps a typed scrub lifecycle callback `(&mut S, f64, ScrubPhase, &mut Tx)`.
+    pub fn new<S: 'static>(f: impl Fn(&mut S, f64, ScrubPhase, &mut Tx) + 'static) -> Self {
+        Self { access: Rc::new(move |s, v, phase, tx| f(s.downcast::<S>(), v, phase, tx)) }
+    }
+
+    /// Creates a handler directly over [`StateAccess`].
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, f64, ScrubPhase, &mut Tx) + 'static) -> Self {
+        Self { access: Rc::new(f) }
+    }
+
+    fn call(&self, state: StateAccess<'_>, value: f64, phase: ScrubPhase, tx: &mut Tx) {
+        (self.access)(state, value, phase, tx);
+    }
+}
+
+/// Type-erased `on_scrub_text` callback handle carrying the authoritative canonical text and
+/// [`ScrubPhase`] (`None` when scrubbing starts on or cancels back to an empty field).
+#[derive(Clone)]
+pub struct NumberFieldScrubTextHandler {
+    access: Rc<dyn Fn(StateAccess<'_>, Option<&str>, ScrubPhase, &mut Tx)>,
+}
+
+impl NumberFieldScrubTextHandler {
+    /// Wraps a typed scrub canonical-text lifecycle callback.
+    pub fn new<S: 'static>(
+        f: impl Fn(&mut S, Option<&str>, ScrubPhase, &mut Tx) + 'static,
+    ) -> Self {
+        Self { access: Rc::new(move |s, t, phase, tx| f(s.downcast::<S>(), t, phase, tx)) }
+    }
+
+    /// Creates a handler directly over [`StateAccess`].
+    pub fn from_erased(
+        f: impl Fn(StateAccess<'_>, Option<&str>, ScrubPhase, &mut Tx) + 'static,
+    ) -> Self {
+        Self { access: Rc::new(f) }
+    }
+
+    fn call(&self, state: StateAccess<'_>, text: Option<&str>, phase: ScrubPhase, tx: &mut Tx) {
+        (self.access)(state, text, phase, tx);
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Callbacks {
+    pub(super) on_change: Option<NumberFieldValueHandler>,
+    pub(super) on_change_text: Option<NumberFieldTextHandler>,
+    pub(super) on_commit: Option<NumberFieldValueHandler>,
+    pub(super) on_commit_text: Option<NumberFieldTextHandler>,
+    pub(super) on_scrub: Option<NumberFieldScrubHandler>,
+    pub(super) on_scrub_text: Option<NumberFieldScrubTextHandler>,
+}
+
+impl Callbacks {
+    pub(super) fn emit_change(
+        &self,
+        mut state: StateAccess<'_>,
+        value: Option<f64>,
+        text: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        if let Some(cb) = &self.on_change {
+            cb.call(state.reborrow(), value, tx);
+        }
+        if let Some(cb) = &self.on_change_text {
+            cb.call(state, text, tx);
+        }
+    }
+
+    pub(super) fn emit_commit(
+        &self,
+        mut state: StateAccess<'_>,
+        value: Option<f64>,
+        text: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        if let Some(cb) = &self.on_commit {
+            cb.call(state.reborrow(), value, tx);
+        }
+        if let Some(cb) = &self.on_commit_text {
+            cb.call(state, text, tx);
+        }
+    }
+
+    pub(super) fn has_scrub(&self) -> bool {
+        self.on_scrub.is_some() || self.on_scrub_text.is_some()
+    }
+
+    pub(super) fn emit_scrub(
+        &self,
+        mut state: StateAccess<'_>,
+        value: Option<f64>,
+        text: Option<&str>,
+        phase: ScrubPhase,
+        tx: &mut Tx,
+    ) {
+        if let (Some(cb), Some(v)) = (&self.on_scrub, value) {
+            cb.call(state.reborrow(), v, phase, tx);
+        }
+        if let Some(cb) = &self.on_scrub_text {
+            cb.call(state, text, phase, tx);
+        }
+    }
+}

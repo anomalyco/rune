@@ -267,3 +267,273 @@ impl ScrubState {
         step(self, event, ctx)
     }
 }
+
+/// Explicit state of a codec-backed discrete pointer-scrub gesture on [`super::NumberField`].
+///
+/// Accumulates signed fractional pointer travel into whole integer step counts passed to
+/// [`super::NumberFieldCodec::step`]: `Alt` slows pointer travel (`10×` points per step), `Shift`
+/// multiplies emitted step counts (`10×`), and clamping at a bound resets the remainder so
+/// reversing direction never hits a dead zone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CodecScrubState {
+    /// No scrub press is active.
+    #[default]
+    Idle,
+    /// Pointer is pressed inside the dead zone waiting for click release or horizontal drag.
+    Pending {
+        /// Window-space point where the press started.
+        press: [f32; 2],
+        /// Lost-release detector for the press.
+        grip: Grip<()>,
+    },
+    /// Active sideways scrub accumulating weighted horizontal travel into discrete steps.
+    Active {
+        /// Last observed window-space `x` coordinate.
+        last_x: f32,
+        /// Captured pre-scrub authoritative committed text restored verbatim on Escape cancel.
+        restore_committed: Option<String>,
+        /// Captured pre-scrub lossy `f64` projection restored on Escape cancel.
+        restore_value: Option<f64>,
+        /// Signed fractional travel stored in tenths of a window point (`threshold = rate * 10`)
+        /// so `Alt` (`1×` per pt) and normal (`10×` per pt) accumulate without binary `0.1` drift.
+        remainder_tenths: f64,
+        /// Last emitted canonical text.
+        current: Option<String>,
+        /// Lost-release detector for the active drag.
+        grip: Grip<()>,
+    },
+}
+
+/// Codec and live field snapshot passed into [`step_codec`] / [`CodecScrubState::step`].
+#[derive(Clone, Copy)]
+pub struct CodecScrubContext<'a> {
+    /// Active value codec owning stepping and bounds checks.
+    pub codec: &'a dyn super::codec::NumberFieldCodec,
+    /// Horizontal window points per single discrete step.
+    pub rate: f32,
+    /// Authoritative committed canonical text before the event.
+    pub committed_text: Option<&'a str>,
+    /// Last lossy `f64` projection before the event.
+    pub current_value: Option<f64>,
+    /// Live text currently displayed in the editor.
+    pub current_text: &'a str,
+}
+
+/// Side effects returned by [`step_codec`] / [`CodecScrubState::step`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum CodecScrubEffect {
+    /// Scrubbing crossed the dead zone with starting canonical text.
+    Began(Option<String>),
+    /// Apply canonical `text` to the field and emit `ScrubPhase::Changed` (or fallback `on_change`).
+    Changed(Option<String>),
+    /// Finish scrubbing and emit `ScrubPhase::Ended` (or fallback `on_commit`).
+    Ended(Option<String>),
+    /// Restore the captured pre-scrub committed text verbatim and emit `ScrubPhase::Cancelled`
+    /// (or fallback `on_change` when the committed text reverted).
+    Cancelled {
+        /// Captured pre-scrub authoritative committed text to restore verbatim.
+        restore_committed: Option<String>,
+        /// Captured pre-scrub lossy `f64` projection to restore.
+        restore_value: Option<f64>,
+        /// Whether the restored committed text differs from the last scrubbed text.
+        changed: bool,
+    },
+    /// Press released within the dead zone without scrubbing: focus the inner editor.
+    FocusInput,
+}
+
+fn advance_discrete_scrub(
+    codec: &dyn super::codec::NumberFieldCodec,
+    current: Option<&str>,
+    remainder_tenths: f64,
+    dx: f32,
+    rate: f32,
+    shift: bool,
+    alt: bool,
+) -> (Option<String>, f64, bool) {
+    if dx == 0.0 || !dx.is_finite() {
+        return (current.map(str::to_owned), remainder_tenths, false);
+    }
+    let (weight, step_mult): (f64, i64) = match (shift, alt) {
+        (true, false) => (10.0, 10),
+        (false, true) => (1.0, 1),
+        _ => (10.0, 1),
+    };
+    let threshold = f64::from(rate) * 10.0;
+    let delta_tenths = f64::from(dx) * weight;
+    if !threshold.is_finite() || threshold <= 0.0 || !delta_tenths.is_finite() {
+        return (current.map(str::to_owned), remainder_tenths, false);
+    }
+    if (delta_tenths > 0.0 && codec.at_max(current))
+        || (delta_tenths < 0.0 && codec.at_min(current))
+    {
+        return (current.map(str::to_owned), 0.0, false);
+    }
+    let acc = remainder_tenths + delta_tenths;
+    let whole_f = (acc / threshold).trunc();
+    let whole = if whole_f >= i64::MAX as f64 {
+        i64::MAX
+    } else if whole_f <= i64::MIN as f64 {
+        i64::MIN
+    } else {
+        whole_f as i64
+    };
+    if whole == 0 {
+        return (current.map(str::to_owned), acc, false);
+    }
+    let mut next_rem = acc - whole_f * threshold;
+    let steps = whole.saturating_mul(step_mult);
+    let next = codec.step(current, steps);
+    let clamped = next.is_none()
+        || next.as_deref() == current
+        || (steps > 0 && codec.at_max(next.as_deref()))
+        || (steps < 0 && codec.at_min(next.as_deref()));
+    if clamped {
+        next_rem = 0.0;
+    }
+    match next {
+        Some(text) => {
+            let changed = current != Some(text.as_str());
+            (Some(text), next_rem, changed)
+        }
+        None => (current.map(str::to_owned), 0.0, false),
+    }
+}
+
+/// Advances [`CodecScrubState`] on `event` and returns the ordered [`CodecScrubEffect`]s to
+/// perform.
+pub fn step_codec(
+    state: &mut CodecScrubState,
+    event: ScrubEvent,
+    ctx: CodecScrubContext<'_>,
+) -> Effects<CodecScrubEffect> {
+    let rate = normalize_scrub_rate(ctx.rate);
+    match event {
+        ScrubEvent::Down { point } => {
+            let mut effects = Effects::none();
+            if let CodecScrubState::Active { current, .. } = std::mem::take(state) {
+                effects.push(CodecScrubEffect::Ended(current));
+            }
+            let mut grip = Grip::Idle;
+            grip.press((), Some(point));
+            *state = CodecScrubState::Pending { press: point, grip };
+            effects
+        }
+        ScrubEvent::Move { point, shift, alt } => match state {
+            CodecScrubState::Idle => Effects::none(),
+            CodecScrubState::Pending { press, grip } => {
+                grip.moved(point);
+                let dx = point[0] - press[0];
+                if !dx.is_finite() || dx.abs() <= SCRUB_DEAD_ZONE {
+                    return Effects::none();
+                }
+                let start_text = super::codec::effective_codec_text_raw(
+                    ctx.codec,
+                    ctx.current_text,
+                    ctx.committed_text,
+                );
+                let restore_committed = ctx.committed_text.map(str::to_owned);
+                let restore_value = ctx.current_value;
+                let (next, remainder_tenths, changed) = advance_discrete_scrub(
+                    ctx.codec,
+                    start_text.as_deref(),
+                    0.0,
+                    dx,
+                    rate,
+                    shift,
+                    alt,
+                );
+                let grip = *grip;
+                let emitted = next.clone();
+                *state = CodecScrubState::Active {
+                    last_x: point[0],
+                    restore_committed,
+                    restore_value,
+                    remainder_tenths,
+                    current: next,
+                    grip,
+                };
+                let began = start_text;
+                if changed {
+                    Effects::two(CodecScrubEffect::Began(began), CodecScrubEffect::Changed(emitted))
+                } else {
+                    Effects::one(CodecScrubEffect::Began(began))
+                }
+            }
+            CodecScrubState::Active { last_x, remainder_tenths, current, grip, .. } => {
+                grip.moved(point);
+                let dx = point[0] - *last_x;
+                *last_x = point[0];
+                let (next, next_rem, changed) = advance_discrete_scrub(
+                    ctx.codec,
+                    current.as_deref(),
+                    *remainder_tenths,
+                    dx,
+                    rate,
+                    shift,
+                    alt,
+                );
+                *remainder_tenths = next_rem;
+                if changed {
+                    *current = next.clone();
+                    Effects::one(CodecScrubEffect::Changed(next))
+                } else {
+                    Effects::none()
+                }
+            }
+        },
+        ScrubEvent::Up { point, cancelled, escaped } => match std::mem::take(state) {
+            CodecScrubState::Idle => Effects::none(),
+            CodecScrubState::Pending { press, .. } => {
+                if !cancelled
+                    && (point[0] - press[0]).hypot(point[1] - press[1]) <= SCRUB_DEAD_ZONE
+                {
+                    Effects::one(CodecScrubEffect::FocusInput)
+                } else {
+                    Effects::none()
+                }
+            }
+            CodecScrubState::Active { restore_committed, restore_value, current, .. } => {
+                if escaped {
+                    let changed = restore_committed != current;
+                    Effects::one(CodecScrubEffect::Cancelled {
+                        restore_committed,
+                        restore_value,
+                        changed,
+                    })
+                } else {
+                    Effects::one(CodecScrubEffect::Ended(current))
+                }
+            }
+        },
+        ScrubEvent::PointerMoved { point } => match state {
+            CodecScrubState::Idle => Effects::none(),
+            CodecScrubState::Pending { grip, .. } => {
+                if grip.pointer(point).is_some() {
+                    *state = CodecScrubState::Idle;
+                }
+                Effects::none()
+            }
+            CodecScrubState::Active { current, grip, .. } => {
+                if grip.pointer(point).is_some() {
+                    let final_text = current.clone();
+                    *state = CodecScrubState::Idle;
+                    Effects::one(CodecScrubEffect::Ended(final_text))
+                } else {
+                    Effects::none()
+                }
+            }
+        },
+    }
+}
+
+impl CodecScrubState {
+    /// Advances this codec scrub state machine on `event`.
+    pub fn step(
+        &mut self,
+        event: ScrubEvent,
+        ctx: CodecScrubContext<'_>,
+    ) -> Effects<CodecScrubEffect> {
+        step_codec(self, event, ctx)
+    }
+}
