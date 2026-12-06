@@ -133,7 +133,10 @@ impl NumberFieldSpec {
     /// Returns `Some(next)` when the accepted typed value changed.
     pub fn apply_input_change(&self, state: &mut NumberFieldState) -> Option<Option<f64>> {
         let (invalid, changed) = match parse_draft(&state.edit.text, self.decimals) {
-            Draft::Empty if self.allow_empty => (false, state.value.take().map(|_| None)),
+            Draft::Empty if self.allow_empty => {
+                state.committed_text = None;
+                (false, state.value.take().map(|_| None))
+            }
             Draft::Empty => (true, None),
             Draft::Intermediate => (false, None),
             Draft::Number(v) => {
@@ -141,6 +144,7 @@ impl NumberFieldSpec {
                 if self.in_bounds(v) && fits_decimals(&state.edit.text, self.decimals) {
                     let changed = state.value != Some(v);
                     state.value = Some(v);
+                    state.committed_text = Some(self.format(v));
                     (false, changed.then_some(Some(v)))
                 } else {
                     (true, None)
@@ -174,10 +178,11 @@ impl NumberFieldSpec {
 
         let formatted = next.map(|v| self.format(v)).unwrap_or_default();
         if state.edit.text != formatted {
-            state.edit.replace_text(formatted);
+            state.edit.replace_text(formatted.clone());
         }
         let changed = (state.value != next).then_some(next);
         state.value = next;
+        state.committed_text = next.map(|_| formatted);
         draft::step(&mut state.draft, DraftEvent::Settled);
         CommitOutcome { changed, committed: Some(next) }
     }
@@ -205,10 +210,11 @@ impl NumberFieldSpec {
         };
         let formatted = self.format(next);
         if state.edit.text != formatted {
-            state.edit.replace_text(formatted);
+            state.edit.replace_text(formatted.clone());
         }
         let changed = (state.value != Some(next)).then_some(Some(next));
         state.value = Some(next);
+        state.committed_text = Some(formatted);
         draft::step(&mut state.draft, DraftEvent::Settled);
         (changed, Some(next))
     }
@@ -225,10 +231,11 @@ impl NumberFieldSpec {
         let next = self.finalize(target);
         let formatted = self.format(next);
         if state.edit.text != formatted {
-            state.edit.replace_text(formatted);
+            state.edit.replace_text(formatted.clone());
         }
         let changed = (state.value != Some(next)).then_some(Some(next));
         state.value = Some(next);
+        state.committed_text = Some(formatted);
         draft::step(&mut state.draft, DraftEvent::Settled);
         Some((changed, Some(next)))
     }
@@ -239,9 +246,10 @@ impl NumberFieldSpec {
         let value = normalize_zero(value);
         let formatted = self.format(value);
         if state.edit.text != formatted {
-            state.edit.replace_text(formatted);
+            state.edit.replace_text(formatted.clone());
         }
         state.value = Some(value);
+        state.committed_text = Some(formatted);
         draft::step(&mut state.draft, DraftEvent::Settled);
     }
 
@@ -252,10 +260,13 @@ impl NumberFieldSpec {
         value: Option<f64>,
         text: String,
     ) {
+        let value = value.filter(|v| v.is_finite()).map(normalize_zero);
+        state.committed_text =
+            value.map(|v| if text.is_empty() { self.format(v) } else { text.clone() });
         if state.edit.text != text {
             state.edit.replace_text(text);
         }
-        state.value = value.filter(|v| v.is_finite()).map(normalize_zero);
+        state.value = value;
         draft::step(&mut state.draft, DraftEvent::Settled);
     }
 

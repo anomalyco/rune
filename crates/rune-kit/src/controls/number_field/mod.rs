@@ -7,6 +7,7 @@
 //! delegated to [`crate::headless::NumberField`] as the single source of truth.
 
 use std::ops::RangeInclusive;
+use std::rc::Rc;
 
 use rune::{
     BoolHandler, CaretStyle, Color, El, Icon, KeyEvent, KeyHandler, SelectionStyle, TextStyle, Tx,
@@ -19,7 +20,10 @@ use crate::headless::number_field::{
     DEFAULT_SCRUB_RATE, NumberFieldLens, NumberFieldScrubHandler, NumberFieldValueHandler,
     NumberFieldWiring,
 };
-pub use crate::headless::{NumberFieldState, ScrubPhase};
+pub use crate::headless::{
+    CodecDraft, FixedDecimalCodec, Int64Codec, NumberFieldCodec, NumberFieldScrubTextHandler,
+    NumberFieldState, NumberFieldTextHandler, ScrubPhase, Uint64Codec,
+};
 use crate::{Kit, State, glyphs, headless};
 
 /// An editable numeric input (`role="spinbutton"`) styled with `Kit::field_metrics`.
@@ -82,10 +86,14 @@ pub struct NumberField {
     selection_color: Option<Color>,
     selection_style: Option<SelectionStyle>,
     visual_state: State,
+    codec: Option<Rc<dyn NumberFieldCodec>>,
     lens: Option<NumberFieldLens>,
     on_change: Option<NumberFieldValueHandler>,
+    on_change_text: Option<NumberFieldTextHandler>,
     on_commit: Option<NumberFieldValueHandler>,
+    on_commit_text: Option<NumberFieldTextHandler>,
     on_scrub: Option<NumberFieldScrubHandler>,
+    on_scrub_text: Option<NumberFieldScrubTextHandler>,
     on_focus_change: Option<BoolHandler>,
     on_key: Option<KeyHandler>,
 }
@@ -126,13 +134,30 @@ impl NumberField {
             selection_color: None,
             selection_style: None,
             visual_state: State::Rest,
+            codec: None,
             lens: None,
             on_change: None,
+            on_change_text: None,
             on_commit: None,
+            on_commit_text: None,
             on_scrub: None,
+            on_scrub_text: None,
             on_focus_change: None,
             on_key: None,
         }
+    }
+
+    /// Installs a non-generic [`NumberFieldCodec`] for exact (non-`f64`) values. Takes precedence
+    /// over `min`, `max`, `step`, `page_step`, `decimals`, `fixed_decimals`, and `allow_empty`.
+    pub fn codec(mut self, codec: impl NumberFieldCodec + 'static) -> Self {
+        self.codec = Some(Rc::new(codec));
+        self
+    }
+
+    /// Installs a pre-boxed shared [`NumberFieldCodec`] without extra `Rc` wrapping.
+    pub fn codec_shared(mut self, codec: Rc<dyn NumberFieldCodec>) -> Self {
+        self.codec = Some(codec);
+        self
     }
 
     /// Sets the inclusive minimum value. Values below `min` stay editable while typing and clamp on
@@ -356,6 +381,47 @@ impl NumberField {
         self
     }
 
+    /// Called whenever the authoritative committed canonical text changes (`None` when empty).
+    pub fn on_change_text<S: 'static>(self, f: impl Fn(&mut S, Option<&str>) + 'static) -> Self {
+        self.on_change_text_tx(move |s: &mut S, t, _| f(s, t))
+    }
+
+    /// [`Self::on_change_text`] with access to [`Tx`].
+    pub fn on_change_text_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<&str>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_change_text = Some(NumberFieldTextHandler::new(f));
+        self
+    }
+
+    /// Called when the user commits a value via Enter, blur after editing, stepping, or assistive
+    /// `SetValue`, passing the authoritative committed canonical text (`None` when empty).
+    pub fn on_commit_text<S: 'static>(self, f: impl Fn(&mut S, Option<&str>) + 'static) -> Self {
+        self.on_commit_text_tx(move |s: &mut S, t, _| f(s, t))
+    }
+
+    /// [`Self::on_commit_text`] with access to [`Tx`].
+    pub fn on_commit_text_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<&str>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_commit_text = Some(NumberFieldTextHandler::new(f));
+        self
+    }
+
+    /// Called during pointer scrubbing with the authoritative canonical text (`None` when empty)
+    /// and [`ScrubPhase`]. When neither `on_scrub` nor `on_scrub_text` is set, scrubbing falls
+    /// back to `on_change` / `on_change_text` during the drag and `on_commit` / `on_commit_text`
+    /// once on release.
+    pub fn on_scrub_text<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, Option<&str>, ScrubPhase, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_scrub_text = Some(NumberFieldScrubTextHandler::new(f));
+        self
+    }
+
     /// Called with `true` when the editor gains in-window focus and `false` when it loses it.
     pub fn on_focus_change<S: 'static>(
         mut self,
@@ -399,17 +465,29 @@ impl NumberField {
         if let Some(d) = self.decimals {
             h = h.decimals(d);
         }
+        if let Some(codec) = self.codec {
+            h = h.codec_shared(codec);
+        }
         if let Some(lens) = self.lens {
             h = h.on_edit_lens(lens);
         }
         if let Some(cb) = self.on_change {
             h = h.on_change_handler(cb);
         }
+        if let Some(cb) = self.on_change_text {
+            h = h.on_change_text_handler(cb);
+        }
         if let Some(cb) = self.on_commit {
             h = h.on_commit_handler(cb);
         }
+        if let Some(cb) = self.on_commit_text {
+            h = h.on_commit_text_handler(cb);
+        }
         if let Some(cb) = self.on_scrub {
             h = h.on_scrub_handler(cb);
+        }
+        if let Some(cb) = self.on_scrub_text {
+            h = h.on_scrub_text_handler(cb);
         }
         if let Some(cb) = self.on_focus_change {
             h = h.on_focus_change_handler(cb);
@@ -606,3 +684,7 @@ mod draft_tests;
 #[cfg(test)]
 #[path = "scrub_tests.rs"]
 mod scrub_tests;
+
+#[cfg(test)]
+#[path = "codec_tests.rs"]
+mod codec_tests;
