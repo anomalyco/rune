@@ -165,6 +165,7 @@ impl Host {
         // A device that died while this window was closed draws nothing: release it and any
         // compositor resources on it before making another (D3D12 keeps a removed device alive per
         // adapter until every resource made on it is dropped).
+        self.recover_wake.disconnect();
         if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.is_lost()) {
             let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
                 drop(renderer);

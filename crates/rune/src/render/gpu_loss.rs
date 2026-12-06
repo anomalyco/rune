@@ -23,6 +23,95 @@ const PRINTED: usize = 16;
 #[cfg(not(target_arch = "wasm32"))]
 type TerminalLatches = Arc<Mutex<Vec<Arc<super::loss_latch::GpuLossLatch>>>>;
 
+/// One-shot wake hooks registered by `GpuLossPolicy::Recover` hosts on a [`Gpu`]'s shared
+/// [`GpuCallbacks`]. Drained once when the device is reported lost unintentionally, so idle
+/// `Recover` windows wake promptly to recreate their device and surface.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct RecoverWakes {
+    next_id: u64,
+    fired: bool,
+    hooks: Vec<(u64, crate::runtime::Waker)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type RecoverHooks = Arc<Mutex<RecoverWakes>>;
+
+/// Drop guard that unregisters one `GpuLossPolicy::Recover` wake hook from [`GpuCallbacks`].
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use = "dropping a RecoverWake unregisters its wake hook"]
+pub(crate) struct RecoverWake {
+    hooks: std::sync::Weak<Mutex<RecoverWakes>>,
+    id: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RecoverWake {
+    fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
+        let Some(hooks) = self.hooks.upgrade() else { return };
+        let removed = {
+            let mut wakes = hooks.lock().unwrap_or_else(|e| e.into_inner());
+            wakes
+                .hooks
+                .iter()
+                .position(|(id, _)| *id == self.id)
+                .map(|idx| wakes.hooks.remove(idx))
+        };
+        drop(removed);
+    }
+}
+
+/// Registers `wake` on `recover` until the returned [`RecoverWake`] drops, or invokes `wake`
+/// immediately once outside the lock if an unintentional loss has already fired.
+#[cfg(not(target_arch = "wasm32"))]
+fn register_recover_wake(recover: &RecoverHooks, wake: crate::runtime::Waker) -> RecoverWake {
+    let registered = {
+        let mut wakes = recover.lock().unwrap_or_else(|e| e.into_inner());
+        if wakes.fired {
+            None
+        } else {
+            let id = wakes.next_id.wrapping_add(1).max(1);
+            wakes.next_id = id;
+            wakes.hooks.push((id, Arc::clone(&wake)));
+            Some(id)
+        }
+    };
+    match registered {
+        Some(id) => RecoverWake {
+            hooks: Arc::downgrade(recover),
+            id,
+        },
+        None => {
+            wake();
+            RecoverWake {
+                hooks: std::sync::Weak::new(),
+                id: 0,
+            }
+        }
+    }
+}
+
+/// Marks `recover` as fired and invokes every registered wake hook once outside the lock.
+/// Repeated loss notifications (such as `mark_lost`/`notify_removed` followed by wgpu's
+/// device-lost callback) are no-ops.
+#[cfg(not(target_arch = "wasm32"))]
+fn fire_recover_wakes(recover: &RecoverHooks) {
+    let wakes = {
+        let mut wakes = recover.lock().unwrap_or_else(|e| e.into_inner());
+        if wakes.fired {
+            return;
+        }
+        wakes.fired = true;
+        std::mem::take(&mut wakes.hooks)
+    };
+    for (_, wake) in wakes {
+        wake();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct GpuCallbacks {
     lost: Arc<AtomicBool>,
@@ -37,6 +126,8 @@ pub(crate) struct GpuCallbacks {
     terminal: TerminalLatches,
     #[cfg(not(target_arch = "wasm32"))]
     clean_drop: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    recover: RecoverHooks,
     #[cfg(target_arch = "wasm32")]
     web: Arc<Mutex<Option<crate::platform::web::health::WebRestore>>>,
 }
@@ -77,7 +168,16 @@ impl GpuCallbacks {
         #[cfg(not(target_arch = "wasm32"))]
         let clean_drop = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_arch = "wasm32"))]
-        install_lost_callback(device, &lost, pipelines.clone(), Arc::clone(&terminal), Arc::clone(&clean_drop));
+        let recover = RecoverHooks::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        install_lost_callback(
+            device,
+            &lost,
+            pipelines.clone(),
+            Arc::clone(&terminal),
+            Arc::clone(&clean_drop),
+            Arc::clone(&recover),
+        );
         #[cfg(target_arch = "wasm32")]
         install_lost_callback_web(device, &lost, pipeline_id);
         let callbacks = Self {
@@ -93,6 +193,8 @@ impl GpuCallbacks {
             terminal,
             #[cfg(not(target_arch = "wasm32"))]
             clean_drop,
+            #[cfg(not(target_arch = "wasm32"))]
+            recover,
             #[cfg(target_arch = "wasm32")]
             web: Arc::default(),
         };
@@ -118,7 +220,14 @@ impl GpuCallbacks {
             list.push(latch);
         }
         self.uncaptured_logged.store(true, Ordering::Release);
-        install_lost_callback(device, &self.lost, self.pipelines.clone(), Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
+        install_lost_callback(
+            device,
+            &self.lost,
+            self.pipelines.clone(),
+            Arc::clone(&self.terminal),
+            Arc::clone(&self.clean_drop),
+            Arc::clone(&self.recover),
+        );
         install_uncaptured_terminal(
             device,
             Arc::clone(&self.printed),
@@ -153,11 +262,22 @@ impl GpuCallbacks {
         if let Some(cache) = self.pipelines.upgrade() {
             cache.evict();
         }
+        fire_recover_wakes(&self.recover);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn mark_clean_drop(&self) {
         self.clean_drop.store(true, Ordering::Release);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn add_recover_wake(&self, wake: crate::runtime::Waker) -> RecoverWake {
+        register_recover_wake(&self.recover, wake)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn recover_wake_count(&self) -> usize {
+        self.recover.lock().unwrap_or_else(|e| e.into_inner()).hooks.len()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -173,6 +293,7 @@ impl GpuCallbacks {
                 "the GPU device was removed (D3D12)",
             );
         }
+        fire_recover_wakes(&self.recover);
     }
 
     pub(crate) fn install_surface_error_policy(&self, device: &wgpu::Device) {
@@ -212,7 +333,14 @@ impl GpuCallbacks {
     pub(crate) fn restore(&self, device: &wgpu::Device) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            install_lost_callback(device, &self.lost, self.pipelines.clone(), Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
+            install_lost_callback(
+                device,
+                &self.lost,
+                self.pipelines.clone(),
+                Arc::clone(&self.terminal),
+                Arc::clone(&self.clean_drop),
+                Arc::clone(&self.recover),
+            );
             let has_terminal = !self.terminal.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             if has_terminal {
                 install_uncaptured_terminal(
@@ -245,6 +373,7 @@ fn install_lost_callback(
     pipelines: super::pipelines::cache::WeakCache,
     terminal: TerminalLatches,
     clean_drop: Arc<AtomicBool>,
+    recover: RecoverHooks,
 ) {
     let lost_by_callback = Arc::clone(lost);
     device.set_device_lost_callback(move |reason, message| {
@@ -268,6 +397,7 @@ fn install_lost_callback(
                     let _ = latch.record_device_lost(destroyed, text.clone());
                 }
             }
+            fire_recover_wakes(&recover);
         }
         // No panic here, in tests either: wgpu calls this inside its own work (a submission,
         // a queue's drop) and a panic there could abort the process. A test fails at its
@@ -426,6 +556,19 @@ impl Gpu {
             return true;
         }
         false
+    }
+
+    /// Registers a one-shot wake hook for an active `GpuLossPolicy::Recover` host until the
+    /// returned [`RecoverWake`] drops. Invokes `wake` immediately if an unintentional loss already
+    /// fired on this device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn add_recover_wake(&self, wake: crate::runtime::Waker) -> RecoverWake {
+        self.callbacks.add_recover_wake(wake)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn recover_wake_count(&self) -> usize {
+        self.callbacks.recover_wake_count()
     }
 
     /// Attaches a `GpuLossPolicy::Terminal` latch onto this GPU's shared `GpuCallbacks`.

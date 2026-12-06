@@ -222,6 +222,7 @@ impl Host {
         // warm worker, and while the GPU finishes that frame nothing is prepared: a frame it is
         // slow to finish would read to the worker as a window at rest.
         if !matches!(w.native.mode, SurfaceMode::HandingOver { .. }) { renderer.set_prewarm_effects(self.prewarm_effects); }
+        self.recover_wake.bind(self.life.shown(), &self.terminal_loss, &gpu);
         self.gpu = Some((gpu, renderer));
         w.request_redraw();
     }
@@ -423,6 +424,7 @@ impl Host {
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!("only a CPU window hands over") };
         w.native.mode = SurfaceMode::Cpu { cpu, job };
         self.frame_presented.reset();
+        self.recover_wake.disconnect();
         let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
             drop(renderer);
             gpu

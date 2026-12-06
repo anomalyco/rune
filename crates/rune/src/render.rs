@@ -153,6 +153,8 @@ pub use first_use::builtin_wgsl_hash;
 pub use first_use::make_layer_blur;
 pub use first_use::make_straight_alpha;
 pub use first_use::precompiled_misses;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use gpu_loss::RecoverWake;
 pub use instance::Instance;
 pub use instance::KIND_BACKDROP_BLUR;
 pub use instance::KIND_DASHED;

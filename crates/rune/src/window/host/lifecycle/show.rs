@@ -118,6 +118,7 @@ impl Host {
                 }
                 RevealEffect::Shown { live } => {
                     self.life.show();
+                    self.sync_recover_wake();
                     self.app.set_live_visible(live);
                     self.placement_watch.mark_dirty();
                     self.sync_keep_awake();

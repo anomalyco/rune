@@ -487,6 +487,7 @@ impl Host {
         app.set_live_visible(false);
         let mut terminal_loss = crate::render::loss_latch::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
         terminal_loss.connect_wake(gpu_loss::publish_and_wake(shared.clone(), waker.clone()));
+        let recover_wake = gpu_loss::RecoverLossWake::new(&shared);
         let mut clipboard = crate::clipboard::Client::default();
         clipboard.connect(waker.clone());
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
@@ -559,6 +560,7 @@ impl Host {
             #[cfg(target_os = "windows")]
             resize_sync,
             terminal_loss,
+            recover_wake,
             prewarm_effects,
             open_at_start,
             float_on_open,

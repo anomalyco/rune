@@ -408,3 +408,229 @@ mod macos {
         );
     }
 }
+
+#[test]
+fn recover_wakes_one_shot_no_storm_and_guard_drop() {
+    let hooks = super::RecoverHooks::default();
+    let count_a = Arc::new(AtomicUsize::new(0));
+    let count_b = Arc::new(AtomicUsize::new(0));
+    let count_c = Arc::new(AtomicUsize::new(0));
+    let a = Arc::clone(&count_a);
+    let b = Arc::clone(&count_b);
+    let c = Arc::clone(&count_c);
+
+    let guard_a = super::register_recover_wake(&hooks, Arc::new(move || { a.fetch_add(1, Ordering::SeqCst); }));
+    let guard_b = super::register_recover_wake(&hooks, Arc::new(move || { b.fetch_add(1, Ordering::SeqCst); }));
+    let guard_c = super::register_recover_wake(&hooks, Arc::new(move || { c.fetch_add(1, Ordering::SeqCst); }));
+    assert_eq!(hooks.lock().unwrap().hooks.len(), 3);
+
+    // Dropping one guard unregisters only that hook.
+    drop(guard_b);
+    assert_eq!(hooks.lock().unwrap().hooks.len(), 2);
+
+    // Repeated loss notifications fire each live hook strictly once (no wake storm).
+    super::fire_recover_wakes(&hooks);
+    super::fire_recover_wakes(&hooks);
+    super::fire_recover_wakes(&hooks);
+    assert_eq!(count_a.load(Ordering::SeqCst), 1);
+    assert_eq!(count_b.load(Ordering::SeqCst), 0);
+    assert_eq!(count_c.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.lock().unwrap().hooks.len(), 0);
+
+    // Late registration after loss invokes immediately once and retains nothing.
+    let late = Arc::new(AtomicUsize::new(0));
+    let late_cb = Arc::clone(&late);
+    let late_guard = super::register_recover_wake(&hooks, Arc::new(move || { late_cb.fetch_add(1, Ordering::SeqCst); }));
+    assert_eq!(late.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.lock().unwrap().hooks.len(), 0);
+    drop(late_guard);
+    drop((guard_a, guard_c));
+}
+
+#[test]
+fn recover_wakes_reentrant_guard_drop_does_not_deadlock() {
+    let hooks = super::RecoverHooks::default();
+    let slot: Arc<std::sync::Mutex<Option<super::RecoverWake>>> = Arc::default();
+    let slot_cb = Arc::clone(&slot);
+    let fired = Arc::new(AtomicUsize::new(0));
+    let fired_cb = Arc::clone(&fired);
+    let guard = super::register_recover_wake(
+        &hooks,
+        Arc::new(move || {
+            fired_cb.fetch_add(1, Ordering::SeqCst);
+            drop(slot_cb.lock().unwrap().take());
+        }),
+    );
+    *slot.lock().unwrap() = Some(guard);
+
+    super::fire_recover_wakes(&hooks);
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert!(slot.lock().unwrap().is_none());
+}
+
+#[test]
+fn recover_wake_fires_once_on_async_destroy_and_sees_gpu_handle_lost() {
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let gpu = Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        .expect("display wgpu device");
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let handle = renderer.gpu_handle().expect("attached renderer exposes GpuHandle");
+    assert!(!handle.is_lost());
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let handle_cb = handle.clone();
+    let saw_lost = Arc::new(AtomicBool::new(false));
+    let saw_lost_cb = Arc::clone(&saw_lost);
+    let _guard = gpu.add_recover_wake(Arc::new(move || {
+        saw_lost_cb.store(handle_cb.is_lost(), Ordering::SeqCst);
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(gpu.recover_wake_count(), 1);
+
+    gpu.device.destroy();
+    let _poll = rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll);
+    assert!(gpu.is_lost());
+    assert!(handle.is_lost());
+    assert!(saw_lost.load(Ordering::SeqCst), "GpuHandle::is_lost must already be true inside wake");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(gpu.recover_wake_count(), 0);
+
+    // Subsequent loss notifications must not cause a wake storm.
+    gpu.mark_lost();
+    gpu.callbacks.notify_removed();
+    gpu.device.destroy();
+    let _poll = rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn recover_wake_survives_restore_device_callbacks() {
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let gpu = Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        .expect("display wgpu device");
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let handle = renderer.gpu_handle().expect("attached renderer exposes GpuHandle");
+
+    // Register after renderer.attach_gpu (same order as Host::create / Host::reattach).
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let _guard = gpu.add_recover_wake(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let foreign = Arc::new(AtomicBool::new(false));
+    let foreign_cb = Arc::clone(&foreign);
+    gpu.device.set_device_lost_callback(move |_, _| {
+        foreign_cb.store(true, Ordering::SeqCst);
+    });
+    renderer.restore_device_callbacks(&gpu.device);
+
+    gpu.device.destroy();
+    let _poll = rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll);
+    assert!(gpu.is_lost());
+    assert!(handle.is_lost());
+    assert!(!foreign.load(Ordering::SeqCst), "foreign callback must be replaced by restore");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "RecoverWake must survive restore_device_callbacks");
+}
+
+#[test]
+fn recover_wake_suppressed_on_clean_drop() {
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let gpu = Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        .expect("display wgpu device");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let guard = gpu.add_recover_wake(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    gpu.callbacks.mark_clean_drop();
+    gpu.device.destroy();
+    let _poll = rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0, "clean drop must not fire a spurious recovery wake");
+
+    // Even a late registration after clean drop does not spuriously wake.
+    let late = Arc::new(AtomicUsize::new(0));
+    let late_cb = Arc::clone(&late);
+    let late_guard = gpu.add_recover_wake(Arc::new(move || {
+        late_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(late.load(Ordering::SeqCst), 0);
+    drop((late_guard, guard));
+    assert_eq!(gpu.recover_wake_count(), 0);
+}
+
+#[test]
+fn recover_wake_shared_gpu_with_sibling_terminal_latch_and_independent_unregister() {
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let gpu = Arc::new(
+        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+            .expect("display wgpu device"),
+    );
+    let win_a = Arc::new(AtomicUsize::new(0));
+    let win_b = Arc::new(AtomicUsize::new(0));
+    let win_c = Arc::new(AtomicUsize::new(0));
+    let (a, b, c) = (Arc::clone(&win_a), Arc::clone(&win_b), Arc::clone(&win_c));
+    let _guard_a = gpu.add_recover_wake(Arc::new(move || { a.fetch_add(1, Ordering::SeqCst); }));
+    let guard_b = gpu.add_recover_wake(Arc::new(move || { b.fetch_add(1, Ordering::SeqCst); }));
+    let _guard_c = gpu.add_recover_wake(Arc::new(move || { c.fetch_add(1, Ordering::SeqCst); }));
+
+    // Sibling Terminal latch reinstalls the device-lost callback; Recover wakes must stay intact.
+    let latch = super::super::loss_latch::GpuLossLatch::new();
+    gpu.attach_terminal_latch(Arc::clone(&latch));
+    assert_eq!(gpu.recover_wake_count(), 3);
+
+    // An uncaptured validation error trips only the Terminal latch; Recover windows stay asleep.
+    let _err = trigger_validation_error(&gpu.device);
+    let _poll = rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll);
+    assert!(latch.is_failed());
+    assert!(!gpu.is_lost());
+    assert_eq!((win_a.load(Ordering::SeqCst), win_b.load(Ordering::SeqCst), win_c.load(Ordering::SeqCst)), (0, 0, 0));
+
+    // Closing window B unregisters only B.
+    drop(guard_b);
+    assert_eq!(gpu.recover_wake_count(), 2);
+
+    gpu.device.destroy();
+    let _poll = rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll);
+    assert_eq!(win_a.load(Ordering::SeqCst), 1);
+    assert_eq!(win_b.load(Ordering::SeqCst), 0);
+    assert_eq!(win_c.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn recover_wake_fires_once_across_mark_lost_notify_removed_and_destroy() {
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let gpu1 = Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        .expect("display wgpu device");
+    let wakes1 = Arc::new(AtomicUsize::new(0));
+    let w1 = Arc::clone(&wakes1);
+    let _g1 = gpu1.add_recover_wake(Arc::new(move || { w1.fetch_add(1, Ordering::SeqCst); }));
+    gpu1.mark_lost();
+    gpu1.device.destroy();
+    let _poll = rune_gpu::health::poll(&gpu1.device, wgpu::PollType::Poll);
+    assert_eq!(wakes1.load(Ordering::SeqCst), 1);
+
+    let gpu2 = Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        .expect("display wgpu device");
+    let wakes2 = Arc::new(AtomicUsize::new(0));
+    let w2 = Arc::clone(&wakes2);
+    let _g2 = gpu2.add_recover_wake(Arc::new(move || { w2.fetch_add(1, Ordering::SeqCst); }));
+    gpu2.callbacks.notify_removed();
+    gpu2.device.destroy();
+    let _poll = rune_gpu::health::poll(&gpu2.device, wgpu::PollType::Poll);
+    assert_eq!(wakes2.load(Ordering::SeqCst), 1);
+}
