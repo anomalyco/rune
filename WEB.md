@@ -189,7 +189,7 @@ a scroll moves only that band and rebuilds nothing.
 
 Above the canvas Rune keeps a DOM mirror of the scene: landmarks and semantic containers
 (`main`, `region`, `navigation`, `banner`, `contentinfo`, `complementary`, `article`,
-`figure`, `list`, `listitem`, `listbox`, `dialog`, `alertdialog`, `tablist`, `tabpanel`,
+`figure`, `list`, `listitem`, `description-list`, `term`, `definition`, `listbox`, `dialog`, `alertdialog`, `tablist`, `tabpanel`,
 `radiogroup`, `menu`, `menubar`, `tree`, `treegrid`, `toolbar`, `table`, `grid`,
 `rowgroup`, `row`, `cell`, `gridcell`, `columnheader`, `rowheader`, `form`, `search`,
 `status`, `alert`, `log`), headings with their level, paragraphs, links, images, and controls

@@ -5,6 +5,7 @@ pub(crate) mod badge;
 pub(crate) mod callout;
 pub(crate) mod card;
 pub(crate) mod collapsible;
+pub(crate) mod description_list;
 pub(crate) mod keybind;
 pub(crate) mod list;
 pub(crate) mod list_row;

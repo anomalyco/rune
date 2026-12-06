@@ -105,6 +105,17 @@ fn canonical_table_preserves_web_and_warning_projections() {
     assert_eq!(container_tag("complementary"), Some("aside"));
     assert_eq!(container_tag("list"), Some("ul"));
     assert_eq!(container_tag("listitem"), Some("li"));
+    assert_eq!(container_tag("description-list"), Some("dl"));
+    assert_eq!(container_aria("description-list"), None);
+    assert_eq!(map("description-list", &cx()), Some(Role::DescriptionList));
+    assert_eq!(container_tag("term"), Some("dt"));
+    assert_eq!(container_aria("term"), None);
+    assert_eq!(map("term", &cx()), Some(Role::Term));
+    assert_eq!(focus_role(Role::Term), "term");
+    assert_eq!(container_tag("definition"), Some("dd"));
+    assert_eq!(container_aria("definition"), None);
+    assert_eq!(map("definition", &cx()), Some(Role::Definition));
+    assert_eq!(focus_role(Role::Definition), "definition");
     assert_eq!(container_tag("dialog"), Some("div"));
     assert_eq!(container_aria("dialog"), Some("dialog"));
     assert_eq!(container_tag("menu"), Some("div"));

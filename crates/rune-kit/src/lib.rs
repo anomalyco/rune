@@ -57,6 +57,8 @@ pub use containers::callout::Callout;
 pub use containers::callout::CalloutVariant;
 pub use containers::card::Card;
 pub use containers::collapsible::Collapsible;
+pub use containers::description_list::DescriptionList;
+pub use containers::description_list::DescriptionListLayout;
 pub use containers::keybind::Keybind;
 pub use containers::keybind::KeybindVariant;
 pub use containers::list::List;
