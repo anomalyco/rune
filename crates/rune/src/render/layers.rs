@@ -14,8 +14,8 @@ use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Poo
 // Linear premultiplied intermediates preserve HDR colours and avoid accumulating 8-bit
 // quantization through nested layers. The destination format is applied only at composition.
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (64 MiB).
-pub const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
+/// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (32 MiB).
+pub const DEFAULT_CACHE_BUDGET: u64 = 32 * 1024 * 1024;
 /// What spare layer targets may hold (Layers::spare): several menus/dialogs or 512 small targets.
 const SPARE_BYTES: u64 = 16 * 1024 * 1024;
 /// Warm spare layer target pool kept during periodic active soft trims (`Renderer::trim_unused`),
@@ -310,7 +310,7 @@ impl Renderer {
     }
 
     /// Maximum bytes of offscreen textures retained for [`El::cache`](crate::El::cache) subtrees
-    /// before least-recently-used entries are evicted. Defaults to 64 MiB.
+    /// before least-recently-used entries are evicted. Defaults to 32 MiB.
     pub fn set_cache_budget(&mut self, bytes: u64) {
         self.layers.cache_budget = bytes;
         self.layers.trim_retained(0);

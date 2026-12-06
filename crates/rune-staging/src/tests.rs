@@ -222,74 +222,74 @@ fn recurring_oversized_1080x2400_reuses_10mib_chunks_serial_and_pipelined() {
     assert!(count >= 1 && bytes <= 20 << 20, "pipelined 1080x2400 holds at most 2x10 MiB = 20 MiB (got {count}, {bytes})");
 }
 
-/// Oversized pool enforces (2 chunks, 32 MiB) bounds, never keeps > 32 MiB chunks, never lets
+/// Oversized pool enforces (2 chunks, 20 MiB) bounds, never keeps > 20 MiB chunks, never lets
 /// <= 4 MiB writes steal oversized chunks, and refuses reuse beyond 2x slack.
 #[test]
 fn oversized_pool_bounds_and_2x_slack_limit() {
     let Some((device, queue)) = gpu() else { return };
 
-    // > 32 MiB is never kept even when repeated.
-    let buf_36m = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("staging test 36m"),
-        size: 36 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let data_36m = vec![0x11u8; 36 << 20];
-    let st_36m = Staging::new(&device, &queue);
-    for _ in 0..3 {
-        st_36m.write_buffer(&buf_36m, 0, &data_36m);
-        flush_and_wait(&device, &queue, &st_36m);
-    }
-    assert_eq!(st_36m.stats().chunks, 3, "> 32 MiB writes are always one-shot");
-    assert_eq!(kept_oversized(&st_36m), (0, 0));
-
-    // Byte cap: two 20 MiB chunks cannot both stay under 32 MiB, so oldest is evicted.
+    // > 20 MiB is never kept even when repeated (e.g. 24 MiB / 32 MiB 4K uploads stay one-shot).
     let buf_24m = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("staging test 24m"),
         size: 24 << 20,
         usage: wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let data_24m = vec![0x11u8; 24 << 20];
+    let st_24m = Staging::new(&device, &queue);
+    for _ in 0..3 {
+        st_24m.write_buffer(&buf_24m, 0, &data_24m);
+        flush_and_wait(&device, &queue, &st_24m);
+    }
+    assert_eq!(st_24m.stats().chunks, 3, "> 20 MiB writes are always one-shot");
+    assert_eq!(kept_oversized(&st_24m), (0, 0));
+
+    // Byte cap: two 12 MiB chunks cannot both stay under 20 MiB, so oldest is evicted.
+    let buf_16m = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging test 16m"),
+        size: 16 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let st = Staging::new(&device, &queue);
-    let data_20m = vec![0x22u8; 20 << 20];
-    let data_8m = vec![0x33u8; 8 << 20];
+    let data_12m = vec![0x22u8; 12 << 20];
+    let data_5m = vec![0x33u8; 5 << 20];
     let small = vec![0x44u8; 4096];
 
-    // Arm pool with one-shot + first recyclable 20 MiB chunk.
-    st.write_buffer(&buf_24m, 0, &data_20m);
+    // Arm pool with one-shot + first recyclable 12 MiB chunk.
+    st.write_buffer(&buf_16m, 0, &data_12m);
     flush_and_wait(&device, &queue, &st);
-    st.write_buffer(&buf_24m, 0, &data_20m);
+    st.write_buffer(&buf_16m, 0, &data_12m);
     flush_and_wait(&device, &queue, &st);
-    assert_eq!(kept_oversized(&st), (1, 20 << 20));
+    assert_eq!(kept_oversized(&st), (1, 12 << 20));
 
-    // Submit two 20 MiB chunks concurrently (both recyclable): when both return, total 40 MiB > 32 MiB
-    // so only 1 chunk (20 MiB) stays kept.
+    // Submit two 12 MiB chunks concurrently (both recyclable): when both return, total 24 MiB > 20 MiB
+    // so only 1 chunk (12 MiB) stays kept.
     let mut enc1 = device.create_command_encoder(&Default::default());
-    st.write_buffer(&buf_24m, 0, &data_20m);
+    st.write_buffer(&buf_16m, 0, &data_12m);
     st.flush(&mut enc1);
     let mut enc2 = device.create_command_encoder(&Default::default());
-    st.write_buffer(&buf_24m, 0, &data_20m);
+    st.write_buffer(&buf_16m, 0, &data_12m);
     st.flush(&mut enc2);
     queue.submit([enc1.finish(), enc2.finish()]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let (count, bytes) = kept_oversized(&st);
-    assert_eq!((count, bytes), (1, 20 << 20), "32 MiB byte cap evicts oldest 20 MiB chunk");
+    assert_eq!((count, bytes), (1, 12 << 20), "20 MiB byte cap evicts oldest 12 MiB chunk");
 
-    // Small <= 4 MiB write must NOT steal the 20 MiB oversized chunk.
+    // Small <= 4 MiB write must NOT steal the 12 MiB oversized chunk.
     let chunks_before = st.stats().chunks;
-    st.write_buffer(&buf_24m, 0, &small);
+    st.write_buffer(&buf_16m, 0, &small);
     flush_and_wait(&device, &queue, &st);
     assert_eq!(st.stats().chunks, chunks_before + 1, "small write allocates normal chunk, not oversized");
-    assert_eq!(kept_oversized(&st), (1, 20 << 20), "oversized chunk remains untouched by small write");
+    assert_eq!(kept_oversized(&st), (1, 12 << 20), "oversized chunk remains untouched by small write");
 
-    // Shrinking stream: 8 MiB write must NOT reuse a 20 MiB chunk (20 > 2 * 8); it allocates an
-    // 8 MiB chunk instead, and both (20 + 8 = 28 MiB <= 32 MiB) fit in the pool.
+    // Shrinking stream: 5 MiB write must NOT reuse a 12 MiB chunk (12 > 2 * 5); it allocates a
+    // 5 MiB chunk instead, and both (12 + 5 = 17 MiB <= 20 MiB) fit in the pool.
     let chunks_before = st.stats().chunks;
-    st.write_buffer(&buf_24m, 0, &data_8m);
+    st.write_buffer(&buf_16m, 0, &data_5m);
     flush_and_wait(&device, &queue, &st);
-    assert_eq!(st.stats().chunks, chunks_before + 1, "8 MiB write must not pin 20 MiB chunk (> 2x slack)");
-    assert_eq!(kept_oversized(&st), (2, 28 << 20));
+    assert_eq!(st.stats().chunks, chunks_before + 1, "5 MiB write must not pin 12 MiB chunk (> 2x slack)");
+    assert_eq!(kept_oversized(&st), (2, 17 << 20));
 }
 
 /// Oversized chunks evict after `OVERSIZED_IDLE_FLUSHES` (60) non-oversized flushes and on
@@ -329,16 +329,25 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     assert_eq!(kept_oversized(&st), (0, 0), "evicted after OVERSIZED_IDLE_FLUSHES non-oversized flushes");
     assert_eq!(kept_normal_bytes(&st), CHUNK, "normal <= 4 MiB chunk stays kept");
 
-    // Even empty flushes (e.g. Metal Direct path where staging is not busy) age out the pool.
+    // Even empty flushes (e.g. Direct path where staging is not busy) age out the pool AND drain
+    // returned oversized chunks immediately without waiting for a later `stage()` miss.
     for _ in 0..2 {
         st.write_buffer(&buf, 0, &big);
         flush_and_wait(&device, &queue, &st);
     }
-    assert_eq!(kept_oversized(&st), (1, 8 << 20));
+    // Intentionally do NOT call `kept_oversized(&st)` here so the 8 MiB chunk remains in `returned`.
     for _ in 0..oversized::OVERSIZED_IDLE_FLUSHES {
         let mut enc = device.create_command_encoder(&Default::default());
         st.flush(&mut enc);
         drop(enc);
+    }
+    {
+        let s = st.lock();
+        assert!(s.oversized_free.is_empty(), "empty flushes clear oversized_free");
+        assert!(
+            matches!(s.returned.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "empty-flush eviction drains already-returned oversized chunks immediately",
+        );
     }
     assert_eq!(kept_oversized(&st), (0, 0), "empty flushes also age out oversized chunks");
 
@@ -360,6 +369,65 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     st2.trim_oversized();
     assert_eq!(kept_oversized(&st2), (0, 0), "trim_oversized drops returned and free oversized chunks");
     assert_eq!(kept_normal_bytes(&st2), CHUNK, "trim_oversized keeps normal <= 4 MiB chunks");
+
+    // 3. Late-returned oversized buffer completing AFTER idle-flush eviction drops immediately
+    // without queuing in `returned` or falsely incrementing `lost()`.
+    let st3 = Staging::new(&device, &queue);
+    st3.write_buffer(&buf, 0, &big);
+    flush_and_wait(&device, &queue, &st3);
+    st3.write_buffer(&buf, 0, &big);
+    let mut late_enc = device.create_command_encoder(&Default::default());
+    st3.flush(&mut late_enc);
+    assert!(st3.has_oversized_in_flight());
+
+    // Evict the pool to `Cold` with 60 empty flushes before submitting `late_enc`.
+    for _ in 0..oversized::OVERSIZED_IDLE_FLUSHES {
+        let mut empty_enc = device.create_command_encoder(&Default::default());
+        st3.flush(&mut empty_enc);
+        drop(empty_enc);
+    }
+    let sub = queue.submit([late_enc.finish()]);
+    device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
+    assert_eq!(st3.lost(), 0, "late return after eviction must not increment lost()");
+    assert!(!st3.has_oversized_in_flight(), "in-flight clears after late completion");
+    {
+        let s = st3.lock();
+        assert!(s.oversized_free.is_empty());
+        assert!(
+            matches!(s.returned.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "late-returned oversized chunk drops inside callback instead of queuing in returned",
+        );
+    }
+
+    // 4. Non-poolable (> OVERSIZED_KEEP_BYTES) one-shot uploads do NOT keep an older pool warm.
+    let buf_big = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging non-poolable test"),
+        size: 24 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let huge = vec![0x99u8; 24 << 20];
+    let st4 = Staging::new(&device, &queue);
+    for _ in 0..2 {
+        st4.write_buffer(&buf_big, 0, &big);
+        flush_and_wait(&device, &queue, &st4);
+    }
+    assert_eq!(kept_oversized(&st4), (1, 8 << 20));
+    for expected_idle in 1..=2 {
+        st4.write_buffer(&buf_big, 0, &huge);
+        flush_and_wait(&device, &queue, &st4);
+        assert_eq!(
+            st4.lock().oversized,
+            oversized::State::IdleCounting { idle_flushes: expected_idle },
+            "non-poolable one-shot upload must advance idle_flushes instead of refreshing pool",
+        );
+    }
+    for _ in 2..oversized::OVERSIZED_IDLE_FLUSHES {
+        let mut empty_enc = device.create_command_encoder(&Default::default());
+        st4.flush(&mut empty_enc);
+        drop(empty_enc);
+    }
+    assert_eq!(kept_oversized(&st4), (0, 0), "older 8 MiB chunk ages out under non-poolable uploads");
 }
 
 #[test]

@@ -138,6 +138,10 @@ struct Inner {
     free: Vec<Chunk>,
     oversized_free: VecDeque<Chunk>,
     oversized: oversized::State,
+    /// Generation-scoped flag shared with in-flight recyclable oversized `Return` callbacks;
+    /// cleared and replaced on `Effect::Evict` / trim so late GPU completions drop immediately
+    /// instead of queuing in `returned`.
+    oversized_keep: Arc<AtomicBool>,
     recycle: mpsc::Sender<Chunk>,
     returned: mpsc::Receiver<Chunk>,
     pending: Vec<Pending>,
@@ -152,6 +156,8 @@ struct Return {
     recycle: mpsc::Sender<Chunk>,
     lost: Arc<AtomicU64>,
     in_flight: Option<Arc<AtomicUsize>>,
+    /// For recyclable oversized chunks, the generation flag at encode time (`false` once evicted).
+    keep: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for Return {
@@ -188,7 +194,8 @@ impl Staging {
         Staging {
             inner: Arc::new(Mutex::new(Inner {
                 device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
-                oversized_free: VecDeque::new(), oversized: oversized::State::Cold, recycle, returned,
+                oversized_free: VecDeque::new(), oversized: oversized::State::Cold,
+                oversized_keep: Arc::new(AtomicBool::new(true)), recycle, returned,
                 pending: Vec::new(), pending_bytes: 0, stats: Stats::default(),
             })),
             lost: Arc::default(),
@@ -387,7 +394,15 @@ impl Inner {
         let effect = oversized::step(&mut self.oversized, event);
         staging.oversized_active.store(self.oversized.is_active(), Ordering::Release);
         if matches!(effect, Some(oversized::Effect::Evict)) {
+            // Invalidate in-flight recyclable oversized callbacks for this generation so late GPU
+            // completions drop their buffers directly instead of queuing them into `returned`.
+            self.oversized_keep.store(false, Ordering::Release);
+            self.oversized_keep = Arc::new(AtomicBool::new(true));
             self.oversized_free.clear();
+            // Drain already-returned chunks now that `oversized` is `Cold`: normal <= 4 MiB
+            // chunks move into `free`, while returned oversized buffers drop immediately instead
+            // of staying queued in `returned` across empty flushes until the next `stage` miss.
+            self.receive();
         }
         effect
     }
@@ -506,8 +521,12 @@ impl Inner {
         self.copy(encoder);
         let mut had_oversized = false;
         for mut chunk in self.active.drain(..) {
-            let is_oversized = chunk.buffer.size() > KEEP_CHUNK_MAX;
-            had_oversized |= is_oversized;
+            let size = chunk.buffer.size();
+            let is_oversized = size > KEEP_CHUNK_MAX;
+            // Only poolable oversized chunks (<= OVERSIZED_KEEP_BYTES) keep the oversized pool
+            // warm; switching to exclusively one-shot > 20 MiB uploads lets older pooled chunks
+            // age out normally.
+            had_oversized |= is_oversized && size <= oversized::OVERSIZED_KEEP_BYTES;
             chunk.view = None;
             chunk.buffer.unmap();
             if !chunk.recyclable {
@@ -520,10 +539,17 @@ impl Inner {
                 staging.oversized_in_flight.fetch_add(1, Ordering::AcqRel);
                 staging.oversized_in_flight.clone()
             });
+            let keep = is_oversized.then(|| Arc::clone(&self.oversized_keep));
             let buffer = chunk.buffer.clone();
-            let mut back = Return { chunk: Some(chunk), recycle: self.recycle.clone(), lost: staging.lost.clone(), in_flight };
+            let mut back = Return { chunk: Some(chunk), recycle: self.recycle.clone(), lost: staging.lost.clone(), in_flight, keep };
             encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Write, .., move |mapped| {
-                if mapped.is_ok() && let Some(chunk) = back.chunk.take() { back.recycle.send(chunk).ok(); }
+                if mapped.is_ok() && let Some(chunk) = back.chunk.take() {
+                    if back.keep.as_ref().is_none_or(|k| k.load(Ordering::Acquire)) {
+                        back.recycle.send(chunk).ok();
+                    }
+                    // Evicted/trimmed while in flight: `chunk` is already taken (so `Drop` does
+                    // not record a lost write) and drops here instead of queuing in `returned`.
+                }
             });
         }
         staging.busy.store(false, Ordering::Release);

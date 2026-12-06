@@ -10,8 +10,10 @@
 pub(crate) const OVERSIZED_ALIGN: u64 = 64 << 10;
 /// Maximum retained oversized chunks (covers `IN_FLIGHT = 2` pipelining).
 pub(crate) const OVERSIZED_KEEP_CHUNKS: usize = 2;
-/// Maximum total bytes retained across oversized free chunks (32 MiB).
-pub(crate) const OVERSIZED_KEEP_BYTES: u64 = 32 << 20;
+/// Maximum total bytes retained across oversized free chunks (20 MiB: fits two 10 MiB
+/// `1080×2400` RGBA8 pipelined frames or two 8 MiB 1080p frames without pooling 32 MiB 4K
+/// host-visible upload buffers).
+pub(crate) const OVERSIZED_KEEP_BYTES: u64 = 20 << 20;
 /// Consecutive flushes without an oversized write before evicting the oversized pool.
 pub(crate) const OVERSIZED_IDLE_FLUSHES: u32 = 60;
 
@@ -46,7 +48,7 @@ pub(crate) enum Event {
     /// An oversized write (`size > KEEP_CHUNK_MAX`) is being staged.
     /// `poolable` is true iff its aligned allocation fits within `OVERSIZED_KEEP_BYTES`.
     OversizedWrite { poolable: bool },
-    /// A flush/submit completed; `had_oversized` is true iff it encoded an oversized chunk.
+    /// A flush/submit completed; `had_oversized` is true iff it encoded a poolable oversized chunk.
     Flush { had_oversized: bool },
     /// Explicit trim (`Staging::trim` or `Staging::trim_oversized`, e.g. at window rest).
     Trim,
