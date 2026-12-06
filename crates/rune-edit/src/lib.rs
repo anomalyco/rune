@@ -154,6 +154,8 @@ pub struct TextEdit {
     /// Opt-in macOS code-editor mode: plain `Home`/`End` move to the current visual line's edges
     /// instead of the document's ends. Off by default.
     line_home_end: bool,
+    /// Multi-line document-editor mode: plain `Return` inserts a newline and primary+`Return` submits.
+    return_inserts_newline: bool,
     /// Formatting keys and rich paste are on (see [`TextEdit::rich`]).
     rich: bool,
     /// The mark kinds this field keeps, one bit per [`Mark::kind_order`]; `None` keeps
@@ -342,6 +344,7 @@ impl TextEdit {
             line_mode: LineMode::Default,
             input_budget: None,
             line_home_end: false,
+            return_inserts_newline: false,
             rich: false,
             allowed_marks: None,
             allowed_blocks: None,

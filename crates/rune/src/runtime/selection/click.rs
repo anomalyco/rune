@@ -159,6 +159,7 @@ pub(in crate::runtime) struct ViewEditOverrides {
     pub(in crate::runtime) replacements: Option<Vec<(std::ops::Range<usize>, String)>>,
     pub(in crate::runtime) byte_order: Option<bool>,
     pub(in crate::runtime) input_budget: Option<crate::edit::InputBudget>,
+    pub(in crate::runtime) return_inserts_newline: Option<bool>,
 }
 
 impl ViewEditOverrides {
@@ -168,6 +169,7 @@ impl ViewEditOverrides {
             replacements: inp.replacements_override.clone(),
             byte_order: inp.byte_order_override,
             input_budget: inp.input_budget,
+            return_inserts_newline: inp.return_inserts_newline_override,
         }
     }
 }
@@ -177,6 +179,7 @@ pub(in crate::runtime) struct SavedEditOverrides {
     replacements: Option<Vec<(std::ops::Range<usize>, String)>>,
     byte_order: Option<bool>,
     input_budget: Option<Option<crate::edit::InputBudget>>,
+    return_inserts_newline: Option<bool>,
 }
 
 impl SavedEditOverrides {
@@ -201,7 +204,12 @@ impl SavedEditOverrides {
             edit.set_input_budget(Some(budget));
             prev
         });
-        Self { concealed, replacements, byte_order, input_budget }
+        let return_inserts_newline = overrides.return_inserts_newline.map(|on| {
+            let prev = edit.return_inserts_newline();
+            edit.set_return_inserts_newline(on);
+            prev
+        });
+        Self { concealed, replacements, byte_order, input_budget, return_inserts_newline }
     }
 
     pub(in crate::runtime) fn is_empty(&self) -> bool {
@@ -209,6 +217,7 @@ impl SavedEditOverrides {
             && self.replacements.is_none()
             && self.byte_order.is_none()
             && self.input_budget.is_none()
+            && self.return_inserts_newline.is_none()
     }
 
     pub(in crate::runtime) fn restore(&mut self, edit: &mut crate::edit::TextEdit) {
@@ -223,6 +232,9 @@ impl SavedEditOverrides {
         }
         if let Some(prev) = self.input_budget.take() {
             edit.set_input_budget(prev);
+        }
+        if let Some(prev) = self.return_inserts_newline.take() {
+            edit.set_return_inserts_newline(prev);
         }
     }
 }
