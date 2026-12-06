@@ -170,8 +170,10 @@ pub use select::step_select_option;
 pub use shortcut::ErasedShortcutRecorder;
 pub use shortcut::ShortcutRecorder;
 pub use shortcut::ShortcutRecorderState;
+pub use shortcut::ShortcutRejection;
 pub use shortcut::ShortcutStep;
 pub use shortcut::shortcut_error_message;
+pub use shortcut::shortcut_rejection_message;
 pub use slider::RangeHandle;
 pub use slider::RangeSlider;
 pub use slider::RangeSliderChangeHandler;
@@ -255,6 +257,10 @@ pub type OptionalLens<T> = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut 
 /// Type-erased shortcut change/validation callback for [`ErasedShortcutRecorder`].
 pub type ShortcutChangeHandler =
     Rc<dyn Fn(StateAccess<'_>, Option<&rune::Shortcut>, &mut Tx) -> Result<(), rune::ShortcutError>>;
+/// Type-erased shortcut validation/registration callback returning [`ShortcutRejection`] for
+/// [`ErasedShortcutRecorder`].
+pub type ShortcutValidateHandler =
+    Rc<dyn Fn(StateAccess<'_>, Option<&rune::Shortcut>, &mut Tx) -> Result<(), ShortcutRejection>>;
 
 pub(crate) fn pin_lens<T, F: for<'a> Fn(StateAccess<'a>) -> &'a mut T + 'static>(f: F) -> F {
     f
