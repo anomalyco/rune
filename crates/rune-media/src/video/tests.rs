@@ -476,6 +476,111 @@ fn a_warm_parking_pass_keeps_its_buffers_capacity() {
     assert_eq!(macos::held_capacity(), warm, "a warm redraw of parked clips allocates nothing");
 }
 
+/// Starting a second video releases other parked, paused video players (both ready and paused
+/// while loading) so AVFoundation never holds a stale paused video pipeline alongside the new one,
+/// while preserving the starting clip itself, simultaneously playing videos, pending seeks/steps,
+/// and parked audio clips.
+#[cfg(target_os = "macos")]
+#[test]
+fn starting_second_video_drains_other_parked_videos_only() {
+    let _only = PARKED_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = rune_core::time::now();
+    let ready_paused = Video::file(fixture());
+    {
+        let mut c = ready_paused.shared.ctl.lock().unwrap();
+        c.open(Ok(meta()));
+        step(&mut c, Event::PlayerMade { created: now });
+        step(&mut c, Event::Item { item: super::phases::Item::Ready, now });
+        step(&mut c, Event::Framed { shown: 0.5 });
+        c.time = 0.5;
+    }
+    let loading_paused = Video::file(fixture());
+    {
+        let mut c = loading_paused.shared.ctl.lock().unwrap();
+        step(&mut c, Event::PlayerMade { created: now });
+    }
+    let seeking_paused = Video::file(fixture());
+    {
+        let mut c = seeking_paused.shared.ctl.lock().unwrap();
+        c.open(Ok(meta()));
+        step(&mut c, Event::PlayerMade { created: now });
+        step(&mut c, Event::Item { item: super::phases::Item::Ready, now });
+        step(&mut c, Event::Seek { to: 0.5, exact: true });
+    }
+    let playing_other = Video::file(fixture());
+    {
+        let mut c = playing_other.shared.ctl.lock().unwrap();
+        c.open(Ok(meta()));
+        step(&mut c, Event::PlayerMade { created: now });
+        step(&mut c, Event::Item { item: super::phases::Item::Ready, now });
+        step(&mut c, Event::Play);
+    }
+    let audio_paused = bare_audio();
+    let starting = Video::file(fixture());
+    {
+        let mut c = starting.shared.ctl.lock().unwrap();
+        c.open(Ok(meta()));
+        step(&mut c, Event::PlayerMade { created: now });
+        step(&mut c, Event::Item { item: super::phases::Item::Ready, now });
+        step(&mut c, Event::Play);
+    }
+
+    // Resuming a single parked video keeps its own warm player.
+    assert!(backend::parked_with(&ready_paused.shared).is_empty());
+    assert!(macos::take_other_parked_videos(&ready_paused.shared).is_empty());
+
+    // Park a mix of clips, then start `starting`.
+    assert!(backend::parked_with(&ready_paused.shared).is_empty());
+    assert!(backend::parked_with(&loading_paused.shared).is_empty());
+    assert!(backend::parked_with(&seeking_paused.shared).is_empty());
+    assert!(backend::parked_with(&audio_paused).is_empty());
+    let mut released = macos::take_other_parked_videos(&starting.shared);
+    assert_eq!(released.len(), 2, "only ready-paused and loading-paused videos drain");
+    assert!(released.iter().any(|r| Arc::ptr_eq(r, &ready_paused.shared)));
+    assert!(released.iter().any(|r| Arc::ptr_eq(r, &loading_paused.shared)));
+    assert!(!released.iter().any(|r| Arc::ptr_eq(r, &seeking_paused.shared)));
+    assert!(!released.iter().any(|r| Arc::ptr_eq(r, &audio_paused)));
+    assert!(!released.iter().any(|r| Arc::ptr_eq(r, &starting.shared)));
+
+    // A clip parked before `play()` is dropped from PARKED without being returned for release.
+    {
+        let mut c = playing_other.shared.ctl.lock().unwrap();
+        step(&mut c, Event::Pause);
+    }
+    assert!(backend::parked_with(&playing_other.shared).is_empty());
+    playing_other.play();
+    assert!(macos::take_other_parked_videos(&starting.shared).is_empty());
+
+    // Stepping Event::Parked preserves paused video metadata, time, presented_time, and Ready state.
+    for clip in released.drain(..) {
+        step(&mut clip.ctl.lock().unwrap(), Event::Parked);
+    }
+    assert_eq!(ready_paused.state(), PlayerState::Ready);
+    assert!((ready_paused.time() - 0.5).abs() < 1e-6);
+    assert_eq!(ready_paused.presented_time(), Some(0.5));
+    assert_eq!(ready_paused.duration(), Some(1.0));
+    assert_eq!(ready_paused.natural_size(), Some((64, 36)));
+
+    // Clear earlier parked entries so `doomed` is the first live entry visited during the pass.
+    drop(seeking_paused);
+    drop(audio_paused);
+    DROPPED.with(|flag| flag.set(None));
+    // Dropping the last owner of a parked clip inside take_other_parked_videos must not deadlock.
+    let doomed = bare_audio();
+    let probe = DroppedDuringParking;
+    doomed.waker.set(Arc::new(move || {
+        let _ = &probe;
+    }));
+    assert!(backend::parked_with(&doomed).is_empty());
+    macos::on_kept(move || drop(doomed));
+    assert!(macos::take_other_parked_videos(&starting.shared).is_empty());
+    assert_eq!(
+        DROPPED.with(|flag| flag.take()),
+        Some(true),
+        "clip destructor must run after releasing PARKED"
+    );
+}
+
 /// Only formats that no build reads fail at once; with `ogg-audio`, Ogg audio opens later.
 #[cfg(target_os = "macos")]
 #[test]

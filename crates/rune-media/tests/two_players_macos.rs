@@ -1,0 +1,152 @@
+//! Off-screen AVFoundation verification of issue #4008: a second video `Player` told to `play()`
+//! advances past frame 0 while a previously played `Player` stays paused and kept alive (both
+//! pulled while paused and paused off-screen without further pulls), in both looping and
+//! non-looping modes, and from both `Loading` and preloaded `Ready` states.
+//!
+//! Runs on the main thread without opening a window, activating AppKit, or touching a GPU.
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn main() {
+    use rune_media::video::{Clock, enable_playback};
+    use rune_media::{Player, PlayerState};
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source_handled: u8) -> i32;
+    }
+
+    fn pump(secs: f64) {
+        // SAFETY: called on the main thread; `kCFRunLoopDefaultMode` is a static CoreFoundation constant.
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, secs, 0) };
+    }
+
+    fn pull(v: &Player, wake: &Arc<rune_core::live::Wake>) {
+        v.surface().pull_video(Clock::Display(rune_core::time::now()), wake);
+    }
+
+    fn wait_until(what: &str, v: &Player, wake: &Arc<rune_core::live::Wake>, limit: Duration, mut pred: impl FnMut() -> bool) {
+        let start = rune_core::time::now();
+        while !pred() {
+            assert!(
+                start.elapsed() < limit,
+                "timed out waiting for {what}: state={:?}, time={:.4}, presented={:?}, rev={}",
+                v.state(),
+                v.time(),
+                v.presented_time(),
+                v.surface().revision(),
+            );
+            pump(0.005);
+            pull(v, wake);
+        }
+    }
+
+    enable_playback();
+
+    let clip_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
+    assert!(clip_path.is_file(), "missing fixture: {}", clip_path.display());
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_ref = Arc::clone(&wakes);
+    let wake = rune_core::live::Wake::new(Arc::new(move || {
+        wakes_ref.fetch_add(1, Ordering::Relaxed);
+    }));
+    let limit = Duration::from_secs(5);
+
+    // 1. Play player 1, pause it and keep a clone alive (pulled while paused -> parked via finish).
+    let p1 = Player::file(&clip_path);
+    let p1_keep = p1.clone();
+    p1.set_looping(true);
+    p1.play();
+    wait_until("p1 advances", &p1, &wake, limit, || {
+        p1.state() == PlayerState::Playing && p1.presented_time().is_some_and(|t| t >= 0.25)
+    });
+    p1.pause();
+    pull(&p1, &wake);
+    let p1_time = p1.time();
+    let p1_presented = p1.presented_time();
+    assert_eq!(p1.state(), PlayerState::Ready);
+    assert!(p1.surface().latest().is_some(), "paused player keeps its presented frame");
+
+    // 2. Non-looping player 2 starts while p1 stays paused and kept alive: must advance and end.
+    let p2 = Player::file(&clip_path);
+    p2.play();
+    wait_until("p2 advances past frame 0", &p2, &wake, limit, || {
+        p2.state() == PlayerState::Playing && p2.presented_time().is_some_and(|t| t > 0.0) && p2.time() > 0.2
+    });
+    wait_until("p2 ends", &p2, &wake, limit, || p2.state() == PlayerState::Ended);
+
+    // Paused player 1 kept its state, position, presented timestamp, and last frame intact.
+    assert_eq!(p1.state(), PlayerState::Ready);
+    assert!((p1.time() - p1_time).abs() < 1e-6);
+    assert_eq!(p1.presented_time(), p1_presented);
+    assert!(p1.surface().latest().is_some());
+
+    // 3. Repeated feed-style handoffs (off-screen pause via apply(), no pull after pause, looping).
+    let mut kept_paused = vec![p1_keep];
+    for round in 0..6 {
+        let next = Player::file(&clip_path);
+        next.set_looping(true);
+        if round % 2 == 1 {
+            // Exercise starting from preloaded Ready as well as Loading.
+            next.preload();
+            wait_until(&format!("round {round} preload"), &next, &wake, limit, || {
+                next.state() == PlayerState::Ready && next.presented_time().is_some()
+            });
+        }
+        next.play();
+        let start_rev = next.surface().revision();
+        wait_until(&format!("round {round} advances past frame 0"), &next, &wake, limit, || {
+            next.state() == PlayerState::Playing
+                && next.time() > 0.25
+                && next.presented_time().is_some_and(|t| t > 0.0)
+                && next.surface().revision() > start_rev
+        });
+        // Pause without pulling again (mimics scrolling off-screen in a virtualized feed).
+        next.pause();
+        kept_paused.push(next);
+    }
+
+    // 4. Previously parked player 1 resumes cleanly after its native player was evicted.
+    p1.play();
+    let rev_before = p1.surface().revision();
+    wait_until("p1 resumes and presents new frame", &p1, &wake, limit, || {
+        p1.state() == PlayerState::Playing && p1.surface().revision() > rev_before
+    });
+    p1.pause();
+
+    // 5. Two simultaneously playing players both advance.
+    let sim_a = Player::file(&clip_path);
+    let sim_b = Player::file(&clip_path);
+    sim_a.set_looping(true);
+    sim_b.set_looping(true);
+    sim_a.play();
+    sim_b.play();
+    let start = rune_core::time::now();
+    while !(sim_a.presented_time().is_some_and(|t| t >= 0.25) && sim_b.presented_time().is_some_and(|t| t >= 0.25)) {
+        assert!(
+            start.elapsed() < limit,
+            "timed out waiting for simultaneous playback: a=({:?},{:?}) b=({:?},{:?})",
+            sim_a.state(),
+            sim_a.presented_time(),
+            sim_b.state(),
+            sim_b.presented_time(),
+        );
+        pump(0.005);
+        pull(&sim_a, &wake);
+        pull(&sim_b, &wake);
+    }
+    sim_a.pause();
+    sim_b.pause();
+    drop(kept_paused);
+    println!("two_players_macos: ok");
+}

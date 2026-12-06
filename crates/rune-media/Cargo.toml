@@ -100,5 +100,9 @@ wgpu = { workspace = true, features = ["vulkan"] }
 name = "step_after_seek_macos"
 harness = false
 
+[[test]]
+name = "two_players_macos"
+harness = false
+
 [lints]
 workspace = true

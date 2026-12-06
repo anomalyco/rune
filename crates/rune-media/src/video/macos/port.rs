@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+use super::playback::{self, PlaybackCheck};
 use super::{Decoded, Native, Objects, Player, asset, park};
 use crate::lock::lock;
 use crate::native_surface::macos::PixelBuffer;
@@ -11,10 +12,13 @@ use crate::video::turn::Port;
 use crate::video::{Kind, MediaSource, Meta, Shared};
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{AnyThread, MainThreadMarker, msg_send};
+use objc2_av_foundation::{
+    AVPlayer, AVPlayerActionAtItemEnd, AVPlayerItem, AVPlayerItemDidPlayToEndTimeNotification,
+    AVPlayerItemStatus, AVPlayerItemVideoOutput, AVPlayerTimeControlStatus,
+};
 use rune_core::main_queue::on_main;
-use objc2_av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemStatus, AVPlayerItemVideoOutput};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_video::{
     CVGetCurrentHostTime, CVGetHostClockFrequency, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
@@ -24,6 +28,7 @@ use objc2_foundation::{NSDictionary, NSString};
 use rune_core::machine::Attempt;
 use rune_core::time::Instant;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn create_player(source: &MediaSource, headers: &[(String, String)], kind: Kind, decoded: &Decoded, mtm: MainThreadMarker) -> Result<Objects, String> {
     let asset = asset::player_asset(source, headers, decoded)?;
@@ -51,7 +56,59 @@ fn create_player(source: &MediaSource, headers: &[(String, String)], kind: Kind,
     });
     // SAFETY: `item` is a live `AVPlayerItem` and `mtm` proves we are on the main thread.
     let player = unsafe { AVPlayer::playerWithPlayerItem(Some(&item), mtm) };
-    Ok(Objects { player, item, output })
+    // SAFETY: `player` is a live `AVPlayer` on the main thread; `Pause` is valid for `AVPlayer`.
+    unsafe { player.setActionAtItemEnd(AVPlayerActionAtItemEnd::Pause) };
+    let ended = Arc::new(AtomicBool::new(false));
+    let end_observer = observe_end(&item, Arc::clone(&ended));
+    Ok(Objects { player, item, output, end_observer, ended })
+}
+
+fn observe_end(item: &AVPlayerItem, ended: Arc<AtomicBool>) -> Option<Retained<AnyObject>> {
+    let center_cls = AnyClass::get(c"NSNotificationCenter")?;
+    let block = RcBlock::new(move |_: *mut AnyObject| {
+        ended.store(true, Ordering::Release);
+    });
+    // SAFETY: `NSNotificationCenter.defaultCenter` is a process-lifetime singleton,
+    // `AVPlayerItemDidPlayToEndTimeNotification` is an immutable static `NSString` constant,
+    // `item` is a live `AVPlayerItem`, and `block` is copied by Foundation until `release_objects`
+    // removes the returned token via `removeObserver:`.
+    unsafe {
+        let center: Retained<AnyObject> = msg_send![center_cls, defaultCenter];
+        let name: &NSString = AVPlayerItemDidPlayToEndTimeNotification;
+        let object: *const AnyObject = (item as *const AVPlayerItem).cast();
+        msg_send![
+            &*center,
+            addObserverForName: name,
+            object: object,
+            queue: std::ptr::null::<AnyObject>(),
+            usingBlock: &*block
+        ]
+    }
+}
+
+/// Pauses `AVPlayer`, unregisters its end-of-item observer, detaches its video output and current
+/// item so AVFoundation immediately releases decoder/audio resources, and drops `objects`.
+/// Main thread only.
+pub(super) fn release_objects(objects: Objects) {
+    if let Some(token) = &objects.end_observer
+        && let Some(center_cls) = AnyClass::get(c"NSNotificationCenter")
+    {
+        // SAFETY: `NSNotificationCenter.defaultCenter` is a process-lifetime singleton and `token`
+        // came from `observe_end`'s `addObserverForName:object:queue:usingBlock:`.
+        unsafe {
+            let center: Retained<AnyObject> = msg_send![center_cls, defaultCenter];
+            let _: () = msg_send![&*center, removeObserver: &**token];
+        }
+    }
+    // SAFETY: called on the main thread; `player`, `item`, and `output` are live AVFoundation objects.
+    unsafe {
+        objects.player.pause();
+        if let Some(output) = &objects.output {
+            objects.item.removeOutput(output);
+        }
+        objects.player.replaceCurrentItemWithPlayerItem(None);
+    }
+    drop(objects);
 }
 
 fn can_step(item: &AVPlayerItem, frames: i32) -> bool {
@@ -200,9 +257,11 @@ impl Port for Av<'_> {
 
     fn seek_to(&mut self, at: f64, exact: bool) {
         self.player().suppress_cm = None;
+        let o = self.objects();
+        o.ended.store(false, Ordering::Release);
         let tolerance = if exact { asset::zero() } else { asset::positive_infinity() };
-        // SAFETY: `player` is a live `AVPlayer` accessed on the main thread with valid `CMTime` values.
-        unsafe { self.objects().player.seekToTime_toleranceBefore_toleranceAfter(asset::cm(at), tolerance, tolerance) };
+        // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread with valid `CMTime` values.
+        unsafe { o.player.seekToTime_toleranceBefore_toleranceAfter(asset::cm(at), tolerance, tolerance) };
     }
 
     fn snap_for_step(&mut self, attempt: Attempt, frames: i32) -> bool {
@@ -213,6 +272,7 @@ impl Port for Av<'_> {
             return false;
         }
         self.player().suppress_cm = Some(target);
+        self.objects().ended.store(false, Ordering::Release);
         let clip = Arc::downgrade(self.shared);
         let done = RcBlock::new(move |finished: Bool| {
             let finished = finished.as_bool();
@@ -244,31 +304,42 @@ impl Port for Av<'_> {
         if frames == 0 {
             return true;
         }
-        let item = &self.objects().item;
-        if !can_step(item, frames) {
+        let o = self.objects();
+        if !can_step(&o.item, frames) {
             return false;
         }
-        // SAFETY: `item` is a live `AVPlayerItem` accessed on the main thread and `canStep*` returned true.
-        unsafe { item.stepByCount(frames as isize) };
+        o.ended.store(false, Ordering::Release);
+        // SAFETY: `o.item` is a live `AVPlayerItem` accessed on the main thread and `canStep*` returned true.
+        unsafe { o.item.stepByCount(frames as isize) };
         true
     }
 
     fn set_rate(&mut self, rate: f32) {
+        let p = self.player();
+        p.desired_rate = rate.max(0.0);
+        p.last_resume = (rate > 0.0).then(rune_core::time::now);
         if rate > 0.0 {
-            self.player().suppress_cm = None;
+            p.suppress_cm = None;
         }
-        let player = &self.objects().player;
-        // SAFETY: `player` is a live `AVPlayer` accessed on the main thread.
-        unsafe { if rate > 0.0 { player.setRate(rate) } else { player.pause() } };
+        let o = self.objects();
+        if rate > 0.0 {
+            o.ended.store(false, Ordering::Release);
+        }
+        // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread.
+        unsafe { if rate > 0.0 { o.player.setRate(rate) } else { o.player.pause() } };
     }
 
     fn restart(&mut self, rate: f32) {
-        self.player().suppress_cm = None;
-        let player = &self.objects().player;
-        // SAFETY: `player` is a live `AVPlayer` accessed on the main thread with valid `CMTime` values.
+        let p = self.player();
+        p.desired_rate = rate.max(0.0);
+        p.last_resume = (rate > 0.0).then(rune_core::time::now);
+        p.suppress_cm = None;
+        let o = self.objects();
+        o.ended.store(false, Ordering::Release);
+        // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread with valid `CMTime` values.
         unsafe {
-            player.seekToTime_toleranceBefore_toleranceAfter(asset::zero(), asset::zero(), asset::zero());
-            player.setRate(rate);
+            o.player.seekToTime_toleranceBefore_toleranceAfter(asset::zero(), asset::zero(), asset::zero());
+            o.player.setRate(rate);
         }
     }
 
@@ -308,7 +379,54 @@ impl Port for Av<'_> {
     }
 
     fn stopped(&mut self) -> bool {
-        // SAFETY: `player` is a live `AVPlayer` accessed on the main thread.
-        unsafe { self.objects().player.rate() == 0.0 }
+        let now = rune_core::time::now();
+        let (waiting, paused, rate, ended, current, duration) = {
+            let o = self.objects();
+            // SAFETY: `o.player` and `o.item` are live AVFoundation objects accessed on the main thread.
+            let (status, rate, current, duration) = unsafe {
+                (
+                    o.player.timeControlStatus(),
+                    o.player.rate(),
+                    asset::seconds(o.player.currentTime()),
+                    asset::seconds(o.item.duration()),
+                )
+            };
+            (
+                status == AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate,
+                status == AVPlayerTimeControlStatus::Paused,
+                rate,
+                o.ended.load(Ordering::Acquire),
+                current,
+                duration,
+            )
+        };
+        match playback::classify_playback(waiting, paused, rate, ended, current, duration) {
+            PlaybackCheck::Running => {
+                if ended && !waiting && !paused && rate > 0.0 {
+                    self.objects().ended.store(false, Ordering::Release);
+                }
+                false
+            }
+            PlaybackCheck::Ended => true,
+            PlaybackCheck::Resume => {
+                if ended {
+                    self.objects().ended.store(false, Ordering::Release);
+                }
+                let retry_rate = {
+                    let p = self.player();
+                    if p.desired_rate > 0.0 && playback::resume_due(p.last_resume, now) {
+                        p.last_resume = Some(now);
+                        Some(p.desired_rate)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(want) = retry_rate {
+                    // SAFETY: `player` is a live `AVPlayer` accessed on the main thread.
+                    unsafe { self.objects().player.setRate(want) };
+                }
+                false
+            }
+        }
     }
 }

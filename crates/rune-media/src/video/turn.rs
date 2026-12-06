@@ -46,7 +46,7 @@ pub(super) trait Port {
     fn frame(&mut self, next_id: &mut dyn FnMut() -> u64) -> (f64, Result<Option<f64>, String>);
     /// The player's position.
     fn current(&self) -> f64;
-    /// Whether the player has stopped. Asked only of one told to run.
+    /// Whether the player has stopped at the end of its item. Asked only of one told to run.
     fn stopped(&mut self) -> bool;
 }
 
