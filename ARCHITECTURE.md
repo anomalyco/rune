@@ -13,38 +13,38 @@ All workspace members live in the root [`Cargo.toml`](Cargo.toml). Apps depend o
 - `crates/rune-motion`: analytic springs, tweens, decay, presence transitions, and `Scene`.
 - `crates/rune-staging`: reused per-frame GPU upload staging chunks and GPU health polling.
 - `crates/rune-taffy`: compact retained layout store (`CompactStyle`, `LayoutStore`) driving Taffy's Flexbox, Grid, and Block solvers.
+- `crates/rune-justify`: total-fit (Knuth–Plass style) paragraph line breaking and per-line word spacing from measured widths.
 - `crates/procwatch`: process footprint, per-thread CPU, counting allocator, byte gauges, and loopback JSON (depends on `libc` only).
 - `crates/rune-highlights`: build-time-translated syntax highlighters (80 languages).
-- `crates/rune-i18n`: compile-time-checked message catalogs, CLDR plurals/numbers/lists, and system locale discovery (excluded from default workspace members).
 - `crates/rune-notify`: OS notifications (macOS `UNUserNotificationCenter`, Windows toast notifications, Linux `org.freedesktop.Notifications`; excluded from default workspace members).
 - `crates/rune-register`: self-registration macros built on `linkme`.
 
 ### Core stack beneath `rune`
 
 ```text
-rune-motion   rune-staging   rune-taffy
-    │              │              │
-    ▼              │              │
-rune-core ─────────┼──► rune-gpu (also depends on rune-motion, rune-staging)
-  │   │   │        │       │
-  │   │   ▼        │       │
-  │   │ rune-image │       │
-  │   │     │      │       │
-  │   ▼     ▼      │       │
-  │  rune-text ◄───┘ (also depends on rune-motion)
-  │     │
+rune-motion   rune-staging   rune-taffy   rune-justify
+    │              │              │            │
+    ▼              ▼              │            │
+rune-core ───► rune-gpu           │            │
+  │   │   │    (also rune-motion) │            │
+  │   │   ▼                       │            │
+  │   │ rune-image                │            │
+  │   │     │                     │            │
+  │   ▼     ▼                     │            │
+  │  rune-text ◄──────────────────┼────────────┘ (also depends on rune-motion)
+  │     │                         │
   ├──► rune-edit (depends on rune-core, rune-text)
   ├──► rune-spell (depends on rune-core)
   └──► rune-media (depends on rune-core, rune-gpu, rune-image, rune-staging)
-                   │
-                   ▼
-             crates/rune (depends on all core crates above, plus optional procwatch)
+                                  │
+                                  ▼
+            crates/rune (depends on all core crates above, plus optional procwatch)
 ```
 
 - `crates/rune-core`: foundation primitives with no GPU or windowing dependencies—colours, design tokens, themes, vector shapes, state machines (`machine`), clocks, off-UI tasks (`task`), tracked reads, growth curves, live values (`Live`), latest-wins requests (`Latest`), launch marks, app directories, and preferences.
 - `crates/rune-gpu`: GPU adapter selection, backend dispatch, device error logging, analytic GPU springs (`springs.rs`), and Rune's native Apple Metal backend (`metal-backend`).
-- `crates/rune-image`: content-addressed image decoding, linear-light mip generation, shelf pixel atlas, optional SVG/AVIF codecs, and OS app icon rasterization.
-- `crates/rune-spell`: platform spellchecking (Windows `ISpellChecker`, macOS `NSSpellChecker`, web Hunspell).
+- `crates/rune-image`: content-addressed image decoding, linear-light mip generation, shelf pixel atlas, optional SVG/AVIF/JXL codecs (`jxl` via `jxl-oxide`), and OS app icon rasterization.
+- `crates/rune-spell`: platform spellchecking (Windows `ISpellChecker`, macOS `NSSpellChecker`, Linux system Hunspell, and web Hunspell).
 - `crates/rune-text`: text shaping and layout (Parley), font discovery, glyph rasterization (including CoreGraphics-matched font smoothing, DirectWrite on Windows, and Windfoil outlines), and icon rendering.
 - `crates/rune-edit`: single-line and rich text editing (`TextEdit`), undo history, IME composition, key events, and HTML import/export.
 - `crates/rune-media`: video and audio playback, zero-copy native surfaces (macOS `IOSurface`, Windows D3D shared textures, Linux dmabufs), and audio recording.
@@ -52,9 +52,9 @@ rune-core ─────────┼──► rune-gpu (also depends on rune
 
 ### Crates above and beside `rune`
 
-- Above `rune`: `crates/rune-kit` (themable components, optional `markdown`, `mermaid`, `math`, and `syntax` features), `crates/rune-mermaid` (native Mermaid flowcharts, sequence, and state diagrams), `crates/rune-knobs` (live tuning knobs and panel), `crates/rune-perf-monitor` (opt-in per-window live performance monitor and demand-driven process memory sampler; depends on `rune`, `rune-perf`, and `procwatch`), `crates/rune-psychoscript` (pure-Rust sandboxed JavaScript UI scripting via `psychoscript`; excluded from default workspace members), `themes/opencode` (`rune-theme-opencode`), and `crates/rune-ref` (scalar CPU reference renderer for differential testing; optional `gpu` feature, excluded from default workspace members).
-- Beside `rune`: `crates/rune-fx` (special-effects passes; depends on `rune-motion`, `rune-staging`), `crates/rune-light` (real-time SDF lighting and glass; depends on `rune-staging`), `crates/rune-mac` (macOS window-frame helpers; depends on `rune-notify`), and `crates/rune-perf` (bounded local performance recording and portable `live` reducers; depends on `procwatch`).
-- Vendored patched crates under `vendor/`: `wgpu-hal`, `naga`, `winit`, `sctk-adwaita`, `parley_engine`, `accesskit_windows`, `accesskit_macos`, and `accesskit_atspi_common` are patched via `[patch.crates-io]` in the root `Cargo.toml`; `tiny-skia-path` is a direct path dependency of `crates/rune-text`.
+- Above `rune`: `crates/rune-headless` (design-system-agnostic WAI-ARIA behavioural primitives; depends on `rune`), `crates/rune-kit` (themable components; depends on `rune`, `rune-headless`, and `rune-motion`, with optional `markdown`, `mermaid`, `math`, and `syntax` features), `crates/rune-mermaid` (17 native Mermaid diagram types: flowchart, sequence, state, class, ER, gantt, pie, mindmap, timeline, user journey, git graph, quadrant, XY chart, sankey, block, requirement, and C4), `crates/rune-knobs` (live tuning knobs and panel), `crates/rune-perf-monitor` (opt-in per-window live performance monitor and demand-driven process memory sampler; depends on `rune`, `rune-perf`, and `procwatch`), `crates/rune-psychoscript` (pure-Rust sandboxed JavaScript UI scripting via `psychoscript`; excluded from default workspace members), `themes/opencode` (`rune-theme-opencode`), and `crates/rune-ref` (scalar CPU reference renderer for differential testing; optional `gpu` feature, excluded from default workspace members).
+- Beside `rune`: `crates/rune-cli` (workspace CLI binary `rune` for scaffolding, pin checks, diagnostics, and guarded hot reload; zero Rune crate dependencies), `crates/rune-i18n` (compile-time-checked message catalogs, CLDR plurals/numbers/lists, and system locale discovery; depends on `rune-core`, excluded from default workspace members), `crates/rune-fx` (special-effects passes; depends on `rune-motion`, `rune-staging`), `crates/rune-light` (real-time SDF lighting and glass; depends on `rune-staging`), `crates/rune-mac` (macOS window-frame helpers; depends on `rune-notify`, excluded from default workspace members), and `crates/rune-perf` (bounded local performance recording and portable `live` reducers; depends on `procwatch`).
+- Vendored patched crates under `vendor/`: `wgpu-hal`, `naga`, `winit`, `sctk-adwaita`, `parley_engine`, `accesskit_windows`, `accesskit_macos`, `accesskit_atspi_common`, and `accesskit_unix` are patched via `[patch.crates-io]` in the root `Cargo.toml`; `tiny-skia-path` is a direct path dependency of `crates/rune-text`.
 
 ## Single-thread frame model and background work
 
@@ -114,7 +114,9 @@ Every host drives a `Runtime<S>` (or multiple runtimes) through the same commit/
 
 - **Native windows** (`crates/rune/src/window/`, `crates/rune/src/platform/`): `winit` windows with platform shells for IME (`platform/ime/`), AccessKit accessibility (`crates/rune/src/a11y/`, enabled by default via the `accessibility` feature), native menus (`native_menu/`, `popup_menu/`), system tray (`tray/`), global shortcuts (`shortcuts/`), clipboard/drag-and-drop (`clipboard/`, `drag_out/`), and macOS system backdrop materials (`system_material/`, backed by `NSGlassEffectView` on macOS 26+ and `NSVisualEffectView` earlier, synchronized with Core Animation transactions).
 - **Overlays and panels** (`crates/rune/src/overlay.rs`, `crates/rune/src/overlay/`): transparent always-on-top surfaces with their own state and `Runtime`, updated from any thread via `OverlayHandle`. Backed by non-activating `NSPanel` on macOS, `wlr-layer-shell` on Wayland (with an XWayland fallback where layer-shell is absent), override-redirect windows on X11, and `WS_EX_NOACTIVATE` topmost tool windows on Windows.
-- **Embedded Apple layers** (`crates/rune/src/platform/embed.rs`, `embed_frame.rs`): `LayerHost<S>` attaches a `Runtime` directly to a caller-supplied `CAMetalLayer` (used for iOS and embedded Apple views).
+- **Embedded layers** (`crates/rune/src/platform/embed.rs`, `embed_frame.rs`): `LayerHost<S>` attaches a `Runtime` directly to a caller-supplied Apple `CAMetalLayer` or Android `ANativeWindow` (preserving runtime state and GPU device across surface detach/reattach).
+- **iOS UIKit host** (`crates/rune/src/platform/ios/`, `ios/RuneView/`, [`IOS.md`](IOS.md)): standalone (`RuneIosAppDelegate` / `RuneIosSceneDelegate`) and embedded UIKit/SwiftUI `RuneView` over `LayerHost` (`CAMetalLayer`) and `CADisplayLink`, with `UITextInput` IME, native selection handles and edit menu, `UIPasteboard` clipboard, `UIFeedbackGenerator` haptics, document pickers, and VoiceOver / Switch Control / Voice Control via `UIAccessibilityElement`.
+- **Android host** (`crates/rune/src/platform/android/`, `crates/rune/android/`, [`ANDROID.md`](ANDROID.md)): Kotlin `RuneActivity` / `RuneView` over `SurfaceView`, `Choreographer`, JNI, and `LayerHost` (`ANativeWindow`), with `InputConnection` IME, native selection handles/toolbar/magnifier, `ClipboardManager` clipboard, haptics, an in-activity `open_window` page stack, Storage Access Framework document pickers, and TalkBack via `accesskit_android`.
 - **Custom `Compositor`** (`crates/rune/src/compose.rs`): apps attach a `Compositor<S>` via `App::compositor` or `rune::run_with` to take over frame encoding (for example, drawing `rune-fx` or `rune-light` passes and custom `El::effect` slots) while keeping Rune's layout, animation, input, windows, and headless tooling.
 - **Web canvas** (`crates/rune/src/platform/web.rs`, `crates/rune/src/runtime/web/`): `wasm32` host drawing to an HTML `<canvas>` via WebGPU (or WebGL2 with the `webgl` feature), with a DOM accessibility mirror (`web/a11y`), a sliding-window hidden `<textarea>` IME bridge (`web/runtime.rs`), and static `--html` first-frame export (`web/export`).
 - **Headless tooling** (`crates/rune/src/tooling.rs`, `crates/rune/src/tooling/`): drives the same `Runtime` and `Renderer` offscreen on a fixed virtual clock for `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`, `--html`, and `--desktop`. Always compiled in debug builds; opt-in via the `tooling` feature in release builds.
@@ -125,7 +127,7 @@ Every host drives a `Runtime<S>` (or multiple runtimes) through the same commit/
 
 `crates/rune-gpu` dispatches GPU work across platforms:
 
-- **wgpu**: D3D12 on Windows (with WARP software fallback), Vulkan on Linux, Metal on Apple, and WebGPU (or optional WebGL2) on `wasm32`.
+- **wgpu**: D3D12 on Windows (with WARP software fallback), Vulkan on Linux, Metal on Apple, Vulkan and GLES on Android, and WebGPU (or optional WebGL2) on `wasm32`.
 - **Native Apple Metal backend** (`metal-backend` feature, default on in `rune` and `rune-gpu`): plugs Rune's native `objc2-metal` implementation into wgpu's `custom` backend on Apple targets. macOS apps use it by default (opt out with `App::gpu_backend(GpuBackend::Wgpu)` or `RUNE_GPU_BACKEND=wgpu`); iOS apps default to wgpu unless they choose `GpuBackend::Metal`.
 - **Analytic GPU springs** (`crates/rune-gpu/src/springs.rs`): opt-in retained translation/opacity tracks evaluated on the GPU while layout, hit testing, and presence stay CPU-owned.
 
@@ -135,9 +137,9 @@ Most UI elements draw through one instanced uber-quad pipeline consuming 128-byt
 
 `crates/rune/src/render/variant.rs` manages uber-shader selection as an explicit state machine (`Uber`, plus `Lcd`):
 
-- **`Classic`**: `crates/rune/src/shaders/shader.wgsl` alone (glyphs sampled from the R8 glyph atlas). Ships precompiled bytecode (`uber.metallib`, `uber_native.metallib` on macOS; DXBC on Windows).
-- **`Windfoil`**: `shader.wgsl` joined with `crates/rune/src/shaders/outline.wgsl` (plus binding 4 outline texture), evaluating glyph coverage directly from banded quadratic outlines. Ships precompiled bytecode (`uber_windfoil.metallib`, `uber_windfoil_native.metallib`, DXBC) where supported.
-- **`Lcd`**: a dual-source-blending subpixel variant of `Windfoil` (`dual_wgsl()`), built on demand when subpixel text (`FontSmoothing::WindfoilRgb` or `ClearType`) is drawn on a supporting device.
+- **`Classic`**: `crates/rune/src/shaders/shader.wgsl` alone (glyphs sampled from the R8 glyph atlas). Ships precompiled bytecode on macOS (`uber.metallib`, `uber_native.metallib`; on iOS, Rune's native Metal backend loads precompiled built-in pipelines including the uber shader from `crates/rune-gpu/src/shaders/builtin_native_ios*.metallib`). On Windows, `Classic` compiles its WGSL at runtime (`crates/rune/src/render/metallib.rs`).
+- **`Windfoil`**: `shader.wgsl` joined with `crates/rune/src/shaders/outline.wgsl` (plus binding 4 outline texture), evaluating glyph coverage directly from banded quadratic outlines. Ships precompiled bytecode on macOS (`uber_windfoil.metallib`, `uber_windfoil_native.metallib`) and Windows (`uber.vs.dxbc`, `uber.fs.dxbc`, plus kind-pinned fragments `uber.fs-k0/k1/k2.dxbc` in `crates/rune/src/render/dxbc.rs`, alongside built-in pass shaders).
+- **`Lcd`**: a dual-source-blending subpixel variant of `Windfoil` (`dual_wgsl()`), built on demand when subpixel text (`FontSmoothing::WindfoilRgb` or `ClearType`) is drawn on a supporting device; loads precompiled DXBC on Windows (`uber.vs-dual.dxbc`, `uber.fs-dual.dxbc`) when fresh and compiles WGSL otherwise.
 
 Companion shaders in `crates/rune/src/shaders/`:
 

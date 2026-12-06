@@ -6,7 +6,7 @@ Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) t
 
 - **`RuneView` (`crates/rune/src/platform/ios/view.rs`)**:
   - Dynamically registered `UIView` subclass whose `+layerClass` returns `CAMetalLayer`.
-  - Paced by a main-run-loop `CADisplayLink` (requesting 120 Hz on ProMotion via `CAFrameRateRange` on iOS 15+).
+  - Paced by a main-run-loop `CADisplayLink` (requesting 120 Hz on ProMotion via `CAFrameRateRange` on iOS 15+), converting `CADisplayLink.targetTimestamp` into monotonic presentation targets via `TargetPacer` (`display_link.rs`, `pacing.rs`) and passing them to `LayerHost::frame_at` (`view/step.rs`).
   - Forwards multi-touch `UITouch` streams (`touchesBegan` / `Moved` / `Ended` / `Cancelled`) into `Runtime::touch`.
   - Forwards `safeAreaInsetsDidChange` (`UIEdgeInsets` `top, left, bottom, right` mapped to Rune's `[top, right, bottom, left]`) into `Cx::safe_area()`.
   - Follows `traitCollectionDidChange:` (`UIUserInterfaceStyle` and `preferredContentSizeCategory`) and `tintColorDidChange` (`UIView.tintColor`) into `Cx::system_dark()`, `Cx::system_text_scale()`, and `Cx::accent()`.
@@ -19,6 +19,13 @@ Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) t
 - **Entry points**:
   - **Standalone (`rune::run` / `App::run`)**: `crates/rune/src/platform/ios/host.rs` registers `RuneIosAppDelegate` and `RuneIosSceneDelegate` and launches `UIApplicationMain` with a full-screen `UIWindow` hosting `RuneView`.
   - **Embedded UIKit / SwiftUI (`rune::ios::view` / `rune::ios::view_app`)**: returns an owned `UIView *` (`RuneView *`) plus C FFI helpers (`rune_ios_view_wake`, `rune_ios_view_pause`, `rune_ios_view_resume`, `rune_ios_view_set_keyboard_inset`, `rune_ios_view_destroy`, `rune_ios_open_url`), wrapped by the Swift package at `ios/RuneView/`.
+- **Text input, selection handles, and edit menu (`crates/rune/src/platform/ios/text/`, `field_touch.rs`, `edit_menu.rs`, `view/selection.rs`)**:
+  - Hidden `RuneTextInput` (`UIView` conforming to `UITextInput`, `UIKeyInput`, and `UITextInputTraits`) backed by a synchronous UTF-16/UTF-8 shadow document (`text/doc.rs`) handling `insertText:`, `deleteBackward`, `setMarkedText:`, `unmarkText`, and `replaceRange:withText:` for soft keyboards, autocorrect, predictive bar, and dictation.
+  - Per-target session lifecycle (`text/session.rs`), `UITextInputTraits` mapping (`text/traits.rs`), caret/selection geometry and point hit-testing (`text/geometry.rs`), spacebar floating cursor (`text/input/navigation.rs`), and shake-to-undo / three-finger swipe and tap undo/redo gestures (`text/undo.rs`).
+  - Lightweight native selection handle overlays (`SelectionHandlesOverlay`) and native edit menu (`UIEditMenuInteraction` on iOS 16+ with `UIMenuController` fallback on iOS 15).
+- **Clipboard and haptics (`crates/rune/src/clipboard/ios.rs`, `crates/rune/src/platform/ios/haptics.rs`)**:
+  - `UIPasteboard.generalPasteboard` wired via `LayerHost::with_system_clipboard` (`driver.rs`), using metadata-only `changeCount` and `pasteboardTypes` queries to avoid triggering unnecessary iOS 16+ paste banners, and marking secrets with `UIPasteboardOptionLocalOnly` and `UIPasteboardOptionExpirationDate`.
+  - `UIFeedbackGenerator` dispatch (`UIImpactFeedbackGenerator`, `UISelectionFeedbackGenerator`, and `UINotificationFeedbackGenerator`), drained and flushed on drawn frames in `view/step.rs`.
 - **Links, URL schemes, and document pickers**:
   - **Outgoing links**: `Tx::open_url` / `Tx::open_url_then` validate `http:`, `https:`, and `mailto:` URLs and open them via `UIApplication.sharedApplication.openURL:options:completionHandler:`.
   - **Incoming URL schemes & universal links**: `RuneIosAppDelegate` (`application:openURL:options:`, `application:continueUserActivity:restorationHandler:`), `RuneIosSceneDelegate` (`scene:willConnectToSession:options:`, `scene:openURLContexts:`, `scene:continueUserActivity:`), `[RuneView handleOpenURL:]`, `rune::ios::handle_open_url`, `rune_ios_open_url`, and `RuneViewHandle.openURL(_:)` all deliver into `App::on_open_url`.
@@ -180,8 +187,8 @@ let controller = RuneViewController(factory: { my_app_create_view() })
 - Builds `RuneView.xcframework` for `aarch64-apple-ios-sim` via `scripts/ios-lib` and builds `ios/RuneView` for `generic/platform=iOS Simulator` with `xcodebuild`.
 - Bundles `ios-hello.app` and `ios-hello.ipa` for `aarch64-apple-ios-sim` via `scripts/ios-app`.
 
-## Follow-up slices
+## Remaining gaps
 
-- `UITextInput` / soft keyboard integration on Rune's `Ime` seam.
-- `UIPasteboard` clipboard integration and `UIFeedbackGenerator` haptics dispatch.
-- Display-link target timestamp pacing in `LayerHost::frame`.
+- Rendered magnifying loupe view (`FieldTouchState::loupe_point()` / `HandleOverlayPose::loupe` in `field_touch.rs` already track the focal point, while `SelectionHandlesOverlay::apply` currently renders only the `start` and `end` handle indicators).
+- Apple Intelligence Writing Tools / `UITextInteraction`.
+- Split-process iPhone dev mode (app side hot-patched on Mac driving `LayerHost` over USB; see [`PLAN.md`](PLAN.md) §5).

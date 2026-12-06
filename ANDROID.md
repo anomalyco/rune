@@ -2,11 +2,16 @@
 
 Rune runs natively on Android without `winit`'s event loop at runtime: a small Kotlin host (`dev.rune.RuneActivity` and `dev.rune.RuneView`) owns an Android `SurfaceView` and `Choreographer`, and drives Rune's `LayerHost` directly over an `ANativeWindow` via JNI.
 
-## Architecture (S1)
+## Architecture
 
 - **Rust host (`crates/rune/src/platform/android/`)**:
   - `machine.rs`: pure lifecycle state machine covering surface creation, resize/rotation, `surfaceDestroyed`/`surfaceCreated` trips, `onPause`/`onResume`, Choreographer scheduling deduplication, insets, dark mode, and Back navigation.
-  - `host.rs`: JNI bridge bound in `JNI_OnLoad` via `RegisterNatives`, type-erasing `App<S>` into `LayerHost<S>` when `App::try_run` runs.
+  - `host/` (`mod.rs`, `jni.rs`, `emit.rs`, `selection.rs`): JNI bridge bound in `JNI_OnLoad` via `RegisterNatives`, connecting `dev.rune.RuneView` to the shared `AndroidSurface` and in-activity `PageStack` when `App::try_run` or `run_windows` runs.
+  - `input.rs`, `ime_window.rs`, `editor.rs`: pure-Rust Android key/editor-action translation, `InputConnection` UTF-16/UTF-8 paragraph window cache (`setComposingRegion`, `setSelection`, `deleteSurroundingText`, `updateSelection`, `restartInput`), and `EditorInfo` (`inputType` / `imeOptions`) mapping.
+  - `selection.rs`, `selection_jni.rs`: native text-selection overlay state machine (handles, floating `ActionMode` toolbar avoidance, `Magnifier`, and 4-second caret timeout) and JNI entry points.
+  - `a11y.rs` (with `crates/rune/src/a11y/android/`): TalkBack `AccessibilityNodeProvider` bridge over `accesskit_android`, touch-exploration hover, and scroll throttling.
+  - `haptics.rs`: semantic `Haptic` to `HapticFeedbackConstants` mapping dispatched via `View.performHapticFeedback(int)` on drawn frames.
+  - `stack.rs`, `page.rs` (`page/entry.rs`): in-activity full-screen page stack for `open_window`, `App::window`, `WindowHandle` routing, Escape-first Back navigation, `on_close_request`, and `on_close`.
   - `logcat.rs`: forwards `stdout`, `stderr`, and Rust panics to Android logcat under tag `Rune`.
 - **Embedded surface (`rune::embed::LayerHost`)**:
   - Accepts an `ANativeWindow *` via `LayerHost::from_native_window`.
@@ -14,7 +19,9 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - Uses `wgpu::Limits::downlevel_defaults()` automatically on adapters with 16 KiB uniform buffer limits (Android GLES) while supporting Vulkan and GLES.
 - **Kotlin host (`crates/rune/android/src/main/java/dev/rune/`)**:
   - `RuneActivity`: full-screen edge-to-edge `Activity` requesting `Window.FEATURE_NO_TITLE` and `SOFT_INPUT_ADJUST_NOTHING`, reading the shared library name from manifest meta-data `dev.rune.lib_name`, moving task-root activities to the back on unhandled Back so state survives launcher re-entry, and launching Storage Access Framework document pickers for `RuneView`.
-  - `RuneView`: `SurfaceView` + `Choreographer.FrameCallback` forwarding surface lifecycle, display density, system bars/display cutout, soft keyboard inset, dark mode, Back presses, `Intent.ACTION_VIEW` link launches, and Storage Access Framework document picks (`onDocumentPick`, `onDocumentPickActivityResult`, `deliverDocumentPick`, `openDocumentFd`).
+  - `RuneView`: `SurfaceView` + `Choreographer.FrameCallback` forwarding surface lifecycle, display density, system bars/display cutout, soft keyboard inset, dark mode, Back presses, `Intent.ACTION_VIEW` link launches, and Storage Access Framework document picks (`onDocumentPick`, `onDocumentPickActivityResult`, `deliverDocumentPick`, `openDocumentFd`), creating `RuneInputConnection`, owning `RuneSelectionOverlay`, and exposing `getAccessibilityNodeProvider()` for TalkBack.
+  - `RuneInputConnection`: direct `InputConnection` implementation bridging Android soft keyboards (IME) and composing text to `RuneView`.
+  - `RuneSelectionOverlay`: native selection drag handles, floating `ActionMode` (`ActionMode.TYPE_FLOATING`) Cut/Copy/Paste toolbar, and `Magnifier` (API 28+).
   - `RuneClipboard` / `RuneClipboardProvider`: wraps Android's `ClipboardManager` for plain text, HTML, sensitive secrets (`ClipDescription.EXTRA_IS_SENSITIVE`), change revisions (`OnPrimaryClipChangedListener`), image paste via `ContentResolver`, and image copy via an unexported `ContentProvider`.
 - **Document picker (`Tx::pick_file`, `Tx::pick_files`, `Tx::pick_save_file`)**:
   - Handle-based dialogs launch `ACTION_OPEN_DOCUMENT` (single or multi-select with filter extensions mapped to MIME types) or `ACTION_CREATE_DOCUMENT` (with the suggested file name).
