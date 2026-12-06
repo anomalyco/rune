@@ -2,8 +2,8 @@
 //! and evicts the oldest without dropping clip owners while holding the pool lock.
 
 use crate::lock::lock;
-use crate::video::Shared;
 use crate::video::phases::{Event, step};
+use crate::video::{Control, Kind, Shared};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Paused players that keep a native player (and its decoder) for a quick resume. Older paused
@@ -13,21 +13,118 @@ const PARKED_PLAYERS: usize = 4;
 /// Paused players holding a native player, oldest first.
 static PARKED: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
+/// Whether a clip holds a paused native player that can be parked or evicted without interrupting
+/// playback, an active seek/step, or a pending position edit.
+pub(super) fn evictable(c: &Control) -> bool {
+    if c.pending.is_some() {
+        return false;
+    }
+    c.parkable() || (c.kind == Kind::Video && c.stage.has_player() && !c.stage.ready() && !c.playing())
+}
+
 pub(super) fn unpark(shared: &Arc<Shared>) {
     lock(&PARKED).retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(shared)));
 }
 
 /// Keep at most `PARKED_PLAYERS` paused players; release the oldest. Main thread only.
 pub(super) fn park(shared: &Arc<Shared>) {
-    for clip in parked_with(shared) {
-        // A video's last frame stays on its surface; resuming recreates the player.
+    release_clips(parked_with(shared));
+}
+
+/// Releases every parked, paused video player other than `active` before `active` creates or
+/// starts its native player. Main thread only; call with no clip locks held.
+///
+/// Keeping another paused `AVPlayer` + `AVPlayerItemVideoOutput` live on macOS can leave a newly
+/// started video player stuck at frame 0. Each released clip retains its last presented frame on
+/// its `NativeSurface`, its position, and its metadata, and recreates its `AVPlayer` on resume.
+/// Actively playing clips, clips with an in-flight seek/step, audio clips, and `active` itself are
+/// left untouched.
+pub(super) fn release_other_videos(active: &Arc<Shared>) {
+    release_clips(take_other_parked_videos(active));
+}
+
+fn release_clips(clips: Vec<Arc<Shared>>) {
+    for clip in clips {
+        // A video's last frame stays on its surface; resuming recreates the player. Re-check
+        // `evictable` under the clip's own locks so a concurrent `play()` or `seek()` is never
+        // torn down mid-flight.
         let player = {
             let mut native = lock(&clip.native);
-            step(&mut lock(&clip.ctl), Event::Parked);
+            let mut ctl = lock(&clip.ctl);
+            if !evictable(&ctl) {
+                continue;
+            }
+            step(&mut ctl, Event::Parked);
             native.player.take()
         };
         drop(player);
     }
+}
+
+/// Removes `active` from `PARKED` and drains every other parked, currently evictable video clip
+/// for release outside the pool lock. Never drops an upgraded clip owner while `PARKED` is held.
+pub(in crate::video) fn take_other_parked_videos(active: &Arc<Shared>) -> Vec<Arc<Shared>> {
+    let mut parked = lock(&PARKED);
+    if parked.is_empty() {
+        return Vec::new();
+    }
+    let mut held = HELD.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    let mut released = Vec::new();
+    parked.retain(|w| match w.upgrade() {
+        Some(clip) => {
+            if Arc::ptr_eq(&clip, active) {
+                held.push(clip);
+                #[cfg(test)]
+                kept();
+                return false;
+            }
+            if clip.kind != Kind::Video {
+                let keep = match clip.ctl.try_lock() {
+                    Ok(c) => !c.playing(),
+                    Err(_) => true,
+                };
+                held.push(clip);
+                #[cfg(test)]
+                kept();
+                return keep;
+            }
+            enum Action {
+                Release,
+                DropFromList,
+                Keep,
+            }
+            let action = match clip.ctl.try_lock() {
+                Ok(c) if evictable(&c) => Action::Release,
+                Ok(c) if c.playing() => Action::DropFromList,
+                // Seeking/stepping (`!evictable && !playing`) or currently locked higher up on
+                // this stack / on another thread: leave parked so it is neither torn down
+                // mid-turn nor forgotten.
+                Ok(_) | Err(_) => Action::Keep,
+            };
+            let keep = match action {
+                Action::Release => {
+                    released.push(clip);
+                    false
+                }
+                Action::DropFromList => {
+                    held.push(clip);
+                    false
+                }
+                Action::Keep => {
+                    held.push(clip);
+                    true
+                }
+            };
+            #[cfg(test)]
+            kept();
+            keep
+        }
+        None => false,
+    });
+    drop(parked);
+    held.clear();
+    HELD.with(|slot| *slot.borrow_mut() = held);
+    released
 }
 
 /// Parks `shared` and returns the clips to release: the oldest past `PARKED_PLAYERS`. A clip

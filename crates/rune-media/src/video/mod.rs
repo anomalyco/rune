@@ -228,6 +228,11 @@ mod tests;
 #[cfg(test)]
 mod thumbnails_tests;
 #[cfg(test)]
+#[cfg(not(target_os = "macos"))]
+#[path = "macos/playback.rs"]
+#[allow(dead_code)]
+mod mac_playback;
+#[cfg(test)]
 #[cfg(not(target_os = "windows"))]
 #[path = "windows/machine.rs"]
 #[allow(dead_code)]
