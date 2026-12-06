@@ -60,7 +60,7 @@ pub(crate) use frame::window_menu;
 pub(crate) use hide_now::hide_now;
 pub(crate) use placement::{
     apply_window_frame, is_minimized_from_maximized, outer_size, restore_frame, restore_minimized,
-    set_outer_frame,
+    set_outer_frame, window_placement_rects,
 };
 pub(crate) use window_options::{
     apply_hwnd_skip_taskbar, apply_hwnd_styles, apply_window_skip_taskbar, apply_window_styles,
@@ -95,6 +95,19 @@ pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMO
 pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {
     let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else { return None };
     Some(h.hwnd.get() as HWND)
+}
+
+/// Whether `hwnd` currently identifies an existing Win32 window (`IsWindow != 0`).
+#[allow(unsafe_code)]
+pub(crate) fn is_live_hwnd(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` is a read-only Win32 query that safely accepts any `HWND` (including
+    // null or already-destroyed handles) without sending messages or dereferencing pointers.
+    !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
+}
+
+/// Whether `window`'s native Win32 handle still identifies a live window (`IsWindow != 0`).
+pub(crate) fn is_live_window(window: &winit::window::Window) -> bool {
+    hwnd(window).is_some_and(is_live_hwnd)
 }
 
 /// Whether `window`'s native Win32 handle currently has `WS_VISIBLE` set.

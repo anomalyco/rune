@@ -407,8 +407,13 @@ pub(in crate::window) fn sample_native_placement(
     panel: bool,
     live_flags: Option<(bool, bool, bool)>,
 ) -> Option<WindowPlacement> {
-    let (outer, inner) = (window.outer_position().ok()?, window.inner_position().ok()?);
-    let size = window.inner_size();
+    #[cfg(target_os = "windows")]
+    let (position, content_position, content_size) = crate::platform::win32::window_placement_rects(window)?;
+    #[cfg(not(target_os = "windows"))]
+    let (position, content_position, content_size) = {
+        let (o, i, s) = (window.outer_position().ok()?, window.inner_position().ok()?, window.inner_size());
+        ((o.x, o.y), (i.x, i.y), (s.width, s.height))
+    };
     let (maximized, minimized, full_screen) = if panel {
         (false, false, false)
     } else if let Some(flags) = live_flags {
@@ -444,9 +449,9 @@ pub(in crate::window) fn sample_native_placement(
         .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height)));
     let work_area = monitor.as_ref().map(|m| monitor_work_area(window, m));
     Some(WindowPlacement {
-        position: (outer.x, outer.y),
-        content_position: (inner.x, inner.y),
-        content_size: (size.width, size.height),
+        position,
+        content_position,
+        content_size,
         scale: window.scale_factor(),
         maximized,
         minimized,

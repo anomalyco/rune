@@ -6,12 +6,15 @@
 
 #![allow(unsafe_code)]
 
-use windows_sys::Win32::Foundation::RECT;
-use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    MonitorFromWindow,
+};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed,
-    SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
+    IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     WS_EX_TOOLWINDOW,
 };
@@ -154,6 +157,39 @@ pub(crate) fn restore_frame(window: &winit::window::Window) -> Option<((i32, i32
     }
 }
 
+/// Outer top-left, client top-left in screen coordinates, and client pixel size for `hwnd`,
+/// returning `None` instead of panicking when `hwnd` is null or has already been destroyed
+/// (`IsWindow`, `GetWindowRect`, `ClientToScreen`, or `GetClientRect` returns `0`).
+pub(crate) fn hwnd_placement_rects(hwnd: HWND) -> Option<((i32, i32), (i32, i32), (u32, u32))> {
+    if !super::is_live_hwnd(hwnd) {
+        return None;
+    }
+    let mut outer = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut inner = POINT { x: 0, y: 0 };
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: `hwnd` passed `IsWindow`; each Win32 query writes only to its local stack
+    // out-parameter and returns `0` if the handle is no longer valid.
+    unsafe {
+        if GetWindowRect(hwnd, &mut outer) == 0
+            || ClientToScreen(hwnd, &mut inner) == 0
+            || GetClientRect(hwnd, &mut client) == 0
+        {
+            return None;
+        }
+    }
+    let width = (client.right - client.left).max(0) as u32;
+    let height = (client.bottom - client.top).max(0) as u32;
+    Some(((outer.left, outer.top), (inner.x, inner.y), (width, height)))
+}
+
+/// Fallible Win32 wrapper for `sample_native_placement`; avoids `winit`'s panicking
+/// `GetWindowRect` / `ClientToScreen` / `GetClientRect` assertions after window destruction.
+pub(crate) fn window_placement_rects(
+    window: &winit::window::Window,
+) -> Option<((i32, i32), (i32, i32), (u32, u32))> {
+    super::hwnd(window).and_then(hwnd_placement_rects)
+}
+
 /// The window's current outer frame size in logical points (`GetWindowRect / scale_factor`),
 /// matching the outer-frame coordinate space of `WindowHandle::placement` and `set_outer_frame`.
 pub(crate) fn outer_size(window: &winit::window::Window) -> Option<(f32, f32)> {
@@ -218,12 +254,16 @@ pub(crate) fn set_outer_frame(
             SetWindowPos(hwnd, std::ptr::null_mut(), plan.x, plan.y, plan.cx, plan.cy, plan.flags);
         }
         let new_scale = crate::window::handle::sanitize_scale(window.scale_factor());
-        let inner = window.inner_size();
-        if inner.width > 0 && inner.height > 0 {
-            plan.content_size = Some((
-                (f64::from(inner.width) / new_scale) as f32,
-                (f64::from(inner.height) / new_scale) as f32,
-            ));
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(hwnd, &mut client) != 0 {
+            let width = (client.right - client.left).max(0) as u32;
+            let height = (client.bottom - client.top).max(0) as u32;
+            if width > 0 && height > 0 {
+                plan.content_size = Some((
+                    (f64::from(width) / new_scale) as f32,
+                    (f64::from(height) / new_scale) as f32,
+                ));
+            }
         }
         plan.resized |= was_zoomed;
         Some(plan)
