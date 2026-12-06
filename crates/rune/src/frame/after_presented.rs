@@ -149,6 +149,22 @@ impl Tx {
         });
         self.cold_mut().after_presented.push(AfterPresentedRequest::new(f));
     }
+
+    /// [`Self::after_presented`] delivering the active state via
+    /// [`StateAccess`](crate::StateAccess) so non-generic handlers can observe frame presentation
+    /// without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`](crate::StateAccess::cast) inside `on_presented` to skip cleanly
+    /// if a playground stage was dropped.
+    pub fn after_presented_erased(
+        &mut self,
+        on_presented: impl FnOnce(crate::states::StateAccess<'_>, PresentedOutcome, &mut Tx) + 'static,
+    ) {
+        let f: AfterPresentedFn = Box::new(move |states, outcome, tx| {
+            on_presented(crate::states::StateAccess::new(states), outcome, tx);
+        });
+        self.cold_mut().after_presented.push(AfterPresentedRequest::new(f));
+    }
 }
 
 /// Per-runtime queue of pending and in-flight `after_presented` callbacks owned by `HostState`.

@@ -1,13 +1,13 @@
 //! Type-erased handler handles and slot-binding helper ([`NumberFieldWiring`]) for
 //! [`super::NumberField`], built on `rune`'s single-`Rc` handler handles (`EditLens`, `TxHandler`,
-//! `BoolHandler`, `KeyHandler`, `DragHandler`, `StepHandler`, `ValueHandler`, `StateAccess`).
+//! `BoolHandler`, `KeyHandler`, `DragHandler`, `PointerHandler`, `StepHandler`, `ValueHandler`,
+//! `StateAccess`).
 
-use std::any::Any;
 use std::rc::Rc;
 
 use rune::machine::Effects;
 use rune::{
-    BoolHandler, Cursor, DragHandler, EditLens, El, KeyHandler, Phase, PointerEvent, StateAccess,
+    BoolHandler, Cursor, DragHandler, EditLens, El, KeyHandler, Phase, PointerHandler, StateAccess,
     StepHandler, TextEdit, Tx, TxHandler, ValueHandler,
 };
 
@@ -15,20 +15,7 @@ use super::NumberFieldState;
 use super::scrub::{self, ScrubContext, ScrubEffect, ScrubEvent, ScrubPhase};
 use super::spec::NumberFieldSpec;
 
-const MIXED_STATE: &str = "NumberField: on_edit and callbacks must take the same state type";
-
-type PointerMoveFn = Rc<dyn Fn(&mut dyn Any, PointerEvent, &mut Tx)>;
-
-#[allow(clippy::expect_used)]
-fn downcast_any<S: 'static>(s: &mut dyn Any) -> &mut S {
-    s.downcast_mut::<S>().expect(MIXED_STATE)
-}
-
 fn lens_access<F: for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState + 'static>(f: F) -> F {
-    f
-}
-
-fn lens_any<F: for<'a> Fn(&'a mut dyn Any) -> &'a mut NumberFieldState + 'static>(f: F) -> F {
     f
 }
 
@@ -36,26 +23,10 @@ fn edit_access<F: for<'a> Fn(StateAccess<'a>) -> &'a mut TextEdit + 'static>(f: 
     f
 }
 
-enum Slot<'a> {
-    Access(StateAccess<'a>),
-    Any(&'a mut dyn Any),
-}
-
-impl Slot<'_> {
-    fn reborrow(&mut self) -> Slot<'_> {
-        match self {
-            Slot::Access(s) => Slot::Access(s.reborrow()),
-            Slot::Any(s) => Slot::Any(&mut **s),
-        }
-    }
-}
-
 /// Type-erased mutable projection from application state to [`NumberFieldState`].
 #[derive(Clone)]
 pub struct NumberFieldLens {
     access: Rc<dyn for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState>,
-    any: Rc<dyn for<'a> Fn(&'a mut dyn Any) -> &'a mut NumberFieldState>,
-    bind_pointer_move: Rc<dyn Fn(El, PointerMoveFn) -> El>,
 }
 
 impl NumberFieldLens {
@@ -63,28 +34,11 @@ impl NumberFieldLens {
     pub fn new<S: 'static>(
         f: impl for<'a> Fn(&'a mut S) -> &'a mut NumberFieldState + 'static,
     ) -> Self {
-        let f = Rc::new(f);
-        let f_any = Rc::clone(&f);
-        Self {
-            access: Rc::new(lens_access(move |s| f(s.downcast::<S>()))),
-            any: Rc::new(lens_any(move |s| f_any(downcast_any::<S>(s)))),
-            bind_pointer_move: Rc::new(|e, h| {
-                e.on_pointer_move_local(move |s: &mut S, p: PointerEvent, tx: &mut Tx| {
-                    h(s, p, tx);
-                })
-            }),
-        }
+        Self { access: Rc::new(lens_access(move |s| f(s.downcast::<S>()))) }
     }
 
     fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut NumberFieldState {
         (self.access)(state)
-    }
-
-    fn call_slot<'a>(&self, slot: Slot<'a>) -> &'a mut NumberFieldState {
-        match slot {
-            Slot::Access(s) => (self.access)(s),
-            Slot::Any(s) => (self.any)(s),
-        }
     }
 
     fn to_edit_lens(&self) -> EditLens {
@@ -97,29 +51,16 @@ impl NumberFieldLens {
 #[derive(Clone)]
 pub struct NumberFieldValueHandler {
     access: Rc<dyn Fn(StateAccess<'_>, Option<f64>, &mut Tx)>,
-    any: Rc<dyn Fn(&mut dyn Any, Option<f64>, &mut Tx)>,
 }
 
 impl NumberFieldValueHandler {
     /// Wraps a typed value callback `(&mut S, Option<f64>, &mut Tx)`.
     pub fn new<S: 'static>(f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static) -> Self {
-        let f = Rc::new(f);
-        let f_any = Rc::clone(&f);
-        Self {
-            access: Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)),
-            any: Rc::new(move |s, v, tx| f_any(downcast_any::<S>(s), v, tx)),
-        }
+        Self { access: Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)) }
     }
 
     fn call(&self, state: StateAccess<'_>, value: Option<f64>, tx: &mut Tx) {
         (self.access)(state, value, tx);
-    }
-
-    fn call_slot(&self, slot: Slot<'_>, value: Option<f64>, tx: &mut Tx) {
-        match slot {
-            Slot::Access(s) => (self.access)(s, value, tx),
-            Slot::Any(s) => (self.any)(s, value, tx),
-        }
     }
 }
 
@@ -127,25 +68,16 @@ impl NumberFieldValueHandler {
 #[derive(Clone)]
 pub struct NumberFieldScrubHandler {
     access: Rc<dyn Fn(StateAccess<'_>, f64, ScrubPhase, &mut Tx)>,
-    any: Rc<dyn Fn(&mut dyn Any, f64, ScrubPhase, &mut Tx)>,
 }
 
 impl NumberFieldScrubHandler {
     /// Wraps a typed scrub lifecycle callback `(&mut S, f64, ScrubPhase, &mut Tx)`.
     pub fn new<S: 'static>(f: impl Fn(&mut S, f64, ScrubPhase, &mut Tx) + 'static) -> Self {
-        let f = Rc::new(f);
-        let f_any = Rc::clone(&f);
-        Self {
-            access: Rc::new(move |s, v, phase, tx| f(s.downcast::<S>(), v, phase, tx)),
-            any: Rc::new(move |s, v, phase, tx| f_any(downcast_any::<S>(s), v, phase, tx)),
-        }
+        Self { access: Rc::new(move |s, v, phase, tx| f(s.downcast::<S>(), v, phase, tx)) }
     }
 
-    fn call_slot(&self, slot: Slot<'_>, value: f64, phase: ScrubPhase, tx: &mut Tx) {
-        match slot {
-            Slot::Access(s) => (self.access)(s, value, phase, tx),
-            Slot::Any(s) => (self.any)(s, value, phase, tx),
-        }
+    fn call(&self, state: StateAccess<'_>, value: f64, phase: ScrubPhase, tx: &mut Tx) {
+        (self.access)(state, value, phase, tx);
     }
 }
 
@@ -375,7 +307,7 @@ impl NumberFieldWiring {
             .preserve_focus_on_press(true)
             .cursor(Cursor::ResizeEw)
             .touch_drag_axis(true)
-            .on_drag_handler(DragHandler::from_erased(move |s, d, tx| {
+            .on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
                 let point = d.window_point();
                 let mods = tx.mods();
                 let event = match d.phase {
@@ -385,9 +317,8 @@ impl NumberFieldWiring {
                         ScrubEvent::Up { point, cancelled: d.cancelled(), escaped: d.escaped() }
                     }
                 };
-                let mut slot = Slot::Access(s);
                 let effects = {
-                    let nf = lens.call_slot(slot.reborrow());
+                    let nf = lens.call(s.reborrow());
                     let ctx = ScrubContext {
                         spec,
                         rate,
@@ -397,7 +328,7 @@ impl NumberFieldWiring {
                     scrub::step(&mut nf.scrub, event, ctx)
                 };
                 apply_scrub_effects(
-                    slot,
+                    s,
                     tx,
                     &lens,
                     spec,
@@ -418,7 +349,7 @@ impl NumberFieldWiring {
         let Some(lens) = &self.lens else {
             return e;
         };
-        let (lens_cb, on_change, on_commit, on_scrub, spec, rate) = (
+        let (lens, on_change, on_commit, on_scrub, spec, rate) = (
             lens.clone(),
             self.on_change.clone(),
             self.on_commit.clone(),
@@ -426,42 +357,38 @@ impl NumberFieldWiring {
             self.spec,
             self.scrub_rate,
         );
-        (lens.bind_pointer_move)(
-            e,
-            Rc::new(move |s, p, tx| {
-                let mut slot = Slot::Any(s);
-                let effects = {
-                    let nf = lens_cb.call_slot(slot.reborrow());
-                    let ctx = ScrubContext {
-                        spec,
-                        rate,
-                        current_value: nf.value,
-                        current_text: &nf.edit.text,
-                    };
-                    scrub::step(
-                        &mut nf.scrub,
-                        ScrubEvent::PointerMoved { point: [p.window_x, p.window_y] },
-                        ctx,
-                    )
-                };
-                apply_scrub_effects(
-                    slot,
-                    tx,
-                    &lens_cb,
+        e.on_pointer_move_local_handler(PointerHandler::from_erased(move |mut s, p, tx| {
+            let effects = {
+                let nf = lens.call(s.reborrow());
+                let ctx = ScrubContext {
                     spec,
-                    on_change.as_ref(),
-                    on_commit.as_ref(),
-                    on_scrub.as_ref(),
-                    effects,
-                );
-            }),
-        )
+                    rate,
+                    current_value: nf.value,
+                    current_text: &nf.edit.text,
+                };
+                scrub::step(
+                    &mut nf.scrub,
+                    ScrubEvent::PointerMoved { point: [p.window_x, p.window_y] },
+                    ctx,
+                )
+            };
+            apply_scrub_effects(
+                s,
+                tx,
+                &lens,
+                spec,
+                on_change.as_ref(),
+                on_commit.as_ref(),
+                on_scrub.as_ref(),
+                effects,
+            );
+        }))
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_scrub_effects(
-    mut slot: Slot<'_>,
+    mut state: StateAccess<'_>,
     tx: &mut Tx,
     lens: &NumberFieldLens,
     spec: NumberFieldSpec,
@@ -478,37 +405,37 @@ fn apply_scrub_effects(
         match effect {
             ScrubEffect::Began(start) => {
                 if let Some(cb) = on_scrub {
-                    cb.call_slot(slot.reborrow(), start, ScrubPhase::Began, tx);
+                    cb.call(state.reborrow(), start, ScrubPhase::Began, tx);
                 }
             }
             ScrubEffect::Changed(value) => {
-                spec.apply_scrub(lens.call_slot(slot.reborrow()), value);
+                spec.apply_scrub(lens.call(state.reborrow()), value);
                 if let Some(cb) = on_scrub {
-                    cb.call_slot(slot.reborrow(), value, ScrubPhase::Changed, tx);
+                    cb.call(state.reborrow(), value, ScrubPhase::Changed, tx);
                 } else if let Some(cb) = on_change {
-                    cb.call_slot(slot.reborrow(), Some(value), tx);
+                    cb.call(state.reborrow(), Some(value), tx);
                 }
             }
             ScrubEffect::Ended(value) => {
                 if let Some(cb) = on_scrub {
-                    cb.call_slot(slot.reborrow(), value, ScrubPhase::Ended, tx);
+                    cb.call(state.reborrow(), value, ScrubPhase::Ended, tx);
                 } else if let Some(cb) = on_commit {
-                    let committed = lens.call_slot(slot.reborrow()).value;
-                    cb.call_slot(slot.reborrow(), committed, tx);
+                    let committed = lens.call(state.reborrow()).value;
+                    cb.call(state.reborrow(), committed, tx);
                 }
             }
             ScrubEffect::Cancelled { start_numeric, restore_value, restore_text, changed } => {
-                spec.restore_scrub(lens.call_slot(slot.reborrow()), restore_value, restore_text);
+                spec.restore_scrub(lens.call(state.reborrow()), restore_value, restore_text);
                 if let Some(cb) = on_scrub {
-                    cb.call_slot(slot.reborrow(), start_numeric, ScrubPhase::Cancelled, tx);
+                    cb.call(state.reborrow(), start_numeric, ScrubPhase::Cancelled, tx);
                 } else if changed
                     && let Some(cb) = on_change
                 {
-                    cb.call_slot(slot.reborrow(), restore_value, tx);
+                    cb.call(state.reborrow(), restore_value, tx);
                 }
             }
             ScrubEffect::FocusInput => {
-                let nf = lens.call_slot(slot.reborrow());
+                let nf = lens.call(state.reborrow());
                 if !nf.edit.focused {
                     nf.edit.focused = true;
                     let end = nf.edit.text.len();

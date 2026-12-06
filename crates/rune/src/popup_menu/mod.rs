@@ -465,6 +465,26 @@ impl Tx {
         self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
     }
 
+    /// [`Self::popup_menu`] delivering the active state via [`StateAccess`](crate::StateAccess)
+    /// so non-generic handlers can open native pop-up menus without naming `S`.
+    ///
+    /// Preserves the exact take-once request cell semantics of [`Self::popup_menu`]: `on_pick`
+    /// runs at most once per request, receiving `Some(id)` on pick or `None` on dismissal or when
+    /// the menu cannot open. Call [`StateAccess::cast`](crate::StateAccess::cast) inside
+    /// `on_pick` to skip cleanly if a playground stage has been dropped.
+    pub fn popup_menu_erased(
+        &mut self,
+        menu: PopupMenu,
+        anchor: impl Into<PopupAnchor>,
+        on_pick: impl FnOnce(crate::states::StateAccess<'_>, Option<&str>, &mut Tx) + 'static,
+    ) {
+        let on_pick: PickFn = Box::new(move |s, picked, tx| {
+            on_pick(crate::states::StateAccess::new(s), picked, tx);
+        });
+        let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
+        self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
+    }
+
     /// Answers the pending text-field menu delivered to
     /// [`App::on_field_menu`](crate::App::on_field_menu).
     ///
