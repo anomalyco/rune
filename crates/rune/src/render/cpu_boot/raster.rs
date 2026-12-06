@@ -220,6 +220,11 @@ impl Surface {
     }
 
     #[inline]
+    fn lerp(&mut self, x: u32, y: u32, col: [f32; 4], cov: f32) {
+        blend::lerp_rgba(self.row(x, y, 1), col, cov);
+    }
+
+    #[inline]
     fn blend_lcd(&mut self, x: u32, y: u32, c: [f32; 4], k: [f32; 3]) {
         blend::over_lcd(self.row(x, y, 1), c, k);
     }
@@ -283,6 +288,19 @@ impl Painter<'_, '_> {
         let c = f16x4(c);
         let k = if top.additive { 1.0 } else { 1.0 - c[3] };
         *d = f16x4(std::array::from_fn(|ch| c[ch] + d[ch] * k));
+    }
+
+    fn put_lerp(&mut self, x: u32, y: u32, col: [f32; 4], cov: f32) {
+        if self.depth == 0 {
+            if cov * 255.0 <= 0.5 { return; }
+            return self.surface.lerp(x, y, col, cov);
+        }
+        let s = self.slot(x, y);
+        let top = &mut self.layers[self.depth - 1];
+        let d = &mut top.px[s];
+        let src = f16x4(col.map(|v| v * cov));
+        let keep = 1.0 - cov;
+        *d = f16x4(std::array::from_fn(|ch| src[ch] + d[ch] * keep));
     }
 
     fn put_span(&mut self, x0: u32, x1: u32, y: u32, c: [f32; 4]) {
@@ -495,8 +513,8 @@ impl Painter<'_, '_> {
         let Some(Some(b)) = self.blurred.get(at) else { return };
         for y in r[1]..r[3] {
             for x in r[0]..r[2] {
-                let c = backdrop::composite(b, i, clip, [x as f32 + 0.5, y as f32 + 0.5]);
-                if c != [0.0; 4] { self.put(x, y, c); }
+                let (col, cov) = backdrop::composite(b, i, clip, [x as f32 + 0.5, y as f32 + 0.5]);
+                if cov > 0.0 { self.put_lerp(x, y, col, cov); }
             }
         }
     }

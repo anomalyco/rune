@@ -175,6 +175,16 @@ pub(super) fn over_lcd(p: &mut [u8], c: [f32; 4], k: [f32; 3]) {
     for ch in 0..4 { p[ch] = q(s[ch] + p[ch] as f32 * keep[ch]); }
 }
 
+/// Interpolates B, G, R, A pixel `p` toward premultiplied RGBA `col` by coverage `cov`
+/// (`col * cov + dst * (1 - cov)`) in 8-bit steps. Matches `over_rgba` byte-for-byte when
+/// `col[3] == 1.0`, without leaking sharp destination pixels when `col[3] < 1.0`.
+#[inline]
+pub(super) fn lerp_rgba(p: &mut [u8], col: [f32; 4], cov: f32) {
+    let s = [steps(col[2] * cov), steps(col[1] * cov), steps(col[0] * cov), steps(col[3] * cov)];
+    let keep = 1.0 - steps(cov) / 255.0;
+    for ch in 0..4 { p[ch] = q(s[ch] + p[ch] as f32 * keep); }
+}
+
 /// Writes pixel `px` over every pixel of `row`, as words when the row is word aligned.
 #[inline]
 pub(super) fn fill_row(row: &mut [u8], px: [u8; 4]) {

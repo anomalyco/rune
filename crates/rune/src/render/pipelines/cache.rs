@@ -245,6 +245,17 @@ pub(crate) struct BackdropCompositeBase {
     pub composite_precompiled: bool,
 }
 
+/// Composite render pipelines for [`super::super::backdrop_blur`] on one target format.
+#[derive(Clone)]
+pub(crate) struct BackdropCompositePipelines {
+    /// Single-pass `SourceOver` composite for targets whose pixels are guaranteed opaque (`a == 1`).
+    pub source_over: wgpu::RenderPipeline,
+    /// Pass 1 for translucent targets: scales destination RGBA by `1 - cov` using a 1x1 white mask.
+    pub erase: wgpu::RenderPipeline,
+    /// Pass 2 for translucent targets: adds premultiplied `col * cov` onto the attenuated target.
+    pub add: wgpu::RenderPipeline,
+}
+
 /// Immutable bind-group layout, pipeline layout, and shader for `damaged::Blit`.
 #[derive(Clone)]
 pub(crate) struct DamageBlitBase {
@@ -309,7 +320,7 @@ struct Store {
     layer_blur: BoundedList<(wgpu::TextureFormat, bool), layer_blur::Pipeline>,
     backdrop_blur_base: BoundedList<bool, BackdropBlurBase>,
     backdrop_composite_base: BoundedList<(UberKey, bool), BackdropCompositeBase>,
-    backdrop_composite_pipelines: BoundedList<(UberKey, wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
+    backdrop_composite_pipelines: BoundedList<(UberKey, wgpu::TextureFormat, bool), BackdropCompositePipelines>,
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners_shader: Option<wgpu::ShaderModule>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -397,7 +408,7 @@ cached_pipelines! {
     layer_blur: get_layer_blur / put_layer_blur (format: wgpu::TextureFormat, precompiled: bool) -> layer_blur::Pipeline;
     backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (precompiled: bool) -> BackdropBlurBase;
     backdrop_composite_base: get_backdrop_composite_base / put_backdrop_composite_base (uber: UberKey, precompiled: bool) -> BackdropCompositeBase;
-    backdrop_composite_pipelines: get_backdrop_composite_pipeline / put_backdrop_composite_pipeline (uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> wgpu::RenderPipeline;
+    backdrop_composite_pipelines: get_backdrop_composite_pipeline / put_backdrop_composite_pipeline (uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> BackdropCompositePipelines;
     #[cfg(not(target_arch = "wasm32"))]
     csd_corners: get_csd_corners / put_csd_corners (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
     damage_blit: get_damage_blit / put_damage_blit (format: wgpu::TextureFormat) -> wgpu::RenderPipeline;
