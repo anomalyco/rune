@@ -329,6 +329,146 @@ fn a_slow_launch_names_its_slowest_part_and_rune_s_own_time_stays_quiet() {
 }
 
 #[test]
+fn linux_process_age_excludes_inherited_pre_execve_time() {
+    // Repro from #4079: cargo forked at 1000.00 s, built for ~110.8 s, then execvp'd the binary.
+    // `.init_array` ran 2 ms after execvp, and `App::run` ran 1.5 ms after `.init_array`.
+    let start_ticks = 100_000.0; // 1000.00 s at 100 Hz
+    let ticks = 100.0;
+    let image_start_ns = 1_110_822_000_000;
+    let now_ns = 1_110_823_500_000;
+    let age = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        Some(42.0),
+        false,
+        now_ns,
+        Some(image_start_ns),
+    )
+    .expect("age from image entry");
+    assert_eq!(age, Duration::from_micros(1_500));
+    let setup_ms = age.as_secs_f64() * 1000.0;
+    assert_eq!(launch::report(setup_ms, 0.0, 5.0, setup_ms + 415.0), None);
+
+    // Real slow setup inside `main` after `cargo run` execve is still reported accurately.
+    let slow_main_now_ns = image_start_ns + 250_000_000;
+    let slow_age = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        Some(42.0),
+        false,
+        slow_main_now_ns,
+        Some(image_start_ns),
+    )
+    .expect("age includes slow main setup");
+    assert_eq!(slow_age, Duration::from_millis(250));
+    assert!(launch::report(250.0, 0.0, 5.0, 400.0)
+        .expect("slow main warns")
+        .contains("setup in `main` before `run`"));
+
+    // Fast no-op `cargo run` (120 ms before execve) also switches to image entry time.
+    let noop_init_ns = 1_000_120_000_000;
+    let noop_age = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        Some(0.08),
+        false,
+        noop_init_ns + 3_000_000,
+        Some(noop_init_ns),
+    )
+    .expect("age from fast execve");
+    assert_eq!(noop_age, Duration::from_millis(3));
+}
+
+#[test]
+fn linux_process_age_preserves_sub_ms_proc_estimate_on_direct_launch() {
+    // Direct fork+execve at 1000.00 s: `.init_array` ran 1.2 ms later, `main` 0.3 ms after that.
+    let start_ticks = 100_000.0;
+    let ticks = 100.0;
+    let image_start_ns = 1_000_001_200_000;
+    let now_ns = 1_000_001_500_000;
+    let age = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        Some(0.001_43),
+        true,
+        now_ns,
+        Some(image_start_ns),
+    )
+    .expect("sub-ms schedstat age");
+    assert!((age.as_secs_f64() - 0.001_43).abs() < 1e-9, "got {age:?}");
+
+    // Cold direct launch still below MAX_DIRECT_PRE_INIT_SECS keeps /proc loader time.
+    let cold_init_ns = 1_000_040_000_000; // tick end is 1000.01 s -> earliest gap 30 ms < 50 ms
+    let cold_now_ns = 1_000_042_000_000;
+    let cold_age = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        None,
+        false,
+        cold_now_ns,
+        Some(cold_init_ns),
+    )
+    .expect("midpoint age within tick");
+    assert!((cold_age.as_secs_f64() - 0.037).abs() < 1e-9, "got {cold_age:?}");
+
+    // Without `.init_array` timestamp, falls back to the /proc estimate unchanged.
+    let fallback = launch::linux_process_age(Some((start_ticks, ticks)), Some(0.001_43), true, now_ns, None)
+        .expect("fallback proc age");
+    assert!((fallback.as_secs_f64() - 0.001_43).abs() < 1e-9, "got {fallback:?}");
+}
+
+#[test]
+fn linux_process_age_handles_missing_stat_boundary_and_edge_inputs() {
+    let start_ticks = 100_000.0; // tick end = 1000.01 s
+    let ticks = 100.0;
+
+    // Missing or invalid /proc/self/stat falls back to image_start_ns when available.
+    assert_eq!(
+        launch::linux_process_age(None, None, false, 5_000_000, Some(2_000_000)),
+        Some(Duration::from_millis(3))
+    );
+    assert_eq!(
+        launch::linux_process_age(Some((start_ticks, 0.0)), None, false, 5_000_000, Some(2_000_000)),
+        Some(Duration::from_millis(3))
+    );
+    assert_eq!(launch::linux_process_age(None, None, false, 5_000_000, None), None);
+
+    // Non-monotonic clock / image_start after now saturates cleanly at zero.
+    assert_eq!(
+        launch::linux_process_age(None, None, false, 1_000_000, Some(2_000_000)),
+        Some(Duration::ZERO)
+    );
+
+    // Just below vs just above MAX_DIRECT_PRE_INIT_SECS past the tick end (1000.01 s).
+    let tick_end_ns = 1_000_010_000_000u64;
+    let threshold_ns = (launch::MAX_DIRECT_PRE_INIT_SECS * 1e9) as u64;
+    let below_init = tick_end_ns + threshold_ns - 1_000_000;
+    let below = launch::linux_process_age(Some((start_ticks, ticks)), None, false, below_init + 2_000_000, Some(below_init))
+        .expect("below threshold uses /proc");
+    assert!(below > Duration::from_millis(50), "expected /proc age, got {below:?}");
+
+    let above_init = tick_end_ns + threshold_ns + 1_000_000;
+    let above = launch::linux_process_age(Some((start_ticks, ticks)), None, false, above_init + 2_000_000, Some(above_init))
+        .expect("above threshold uses image start");
+    assert_eq!(above, Duration::from_millis(2));
+
+    // Non-finite schedstat is ignored safely; parser tolerates spaces and `)` inside comm.
+    let stat_line = "1234 (my (app) name) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20";
+    assert_eq!(launch::parse_linux_stat_start_ticks(stat_line), Some(987_654.0));
+    assert_eq!(launch::parse_linux_stat_start_ticks("1234 (short) R 1 2"), None);
+    let with_nan_ran = launch::linux_process_age(
+        Some((start_ticks, ticks)),
+        Some(f64::NAN),
+        true,
+        1_000_004_000_000,
+        Some(1_000_001_000_000),
+    );
+    assert_eq!(with_nan_ran, Some(Duration::from_millis(2)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_init_array_records_image_start_boottime() {
+    assert!(launch::image_start_boottime_ns().is_some(), ".init_array constructor should record CLOCK_BOOTTIME");
+    assert!(launch::process_age().is_some(), "process_age should return Some on Linux");
+}
+
+#[test]
 fn a_memo_over_a_differently_keyed_root_warns_once_per_site() {
     let _clock = FakeStallClock::new();
     take_log();
