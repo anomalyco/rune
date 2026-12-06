@@ -29,7 +29,7 @@ pub struct GridRow {
     pub(crate) cells: Vec<GridCell>,
     pub(crate) fills: Vec<GridFill>,
     pub(crate) over: Option<Shape>,
-    /// The row's shaped line and cells at the scale and width they were shaped for.
+    /// The row's shaped line and cells at the scale, width, and text epoch they were shaped for.
     pub(crate) laid: RefCell<Option<LaidRow>>,
     /// What the row drew last, to draw again while nothing it depends on changed.
     pub(crate) drawn: RefCell<Option<DrawnRow>>,
@@ -63,6 +63,7 @@ pub(crate) struct DrawnRow {
 pub(crate) struct LaidRow {
     pub(crate) scale: u32,
     pub(crate) width: u32,
+    pub(crate) epoch: u64,
     pub(crate) line: Rc<Layout<Ink>>,
     pub(crate) cells: Vec<Rc<Layout<Ink>>>,
 }
