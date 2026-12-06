@@ -1,5 +1,6 @@
 //! Handlers: queued, run between frames with `&mut S`.
 
+mod drag_drop;
 mod handles;
 mod setters;
 mod text;
@@ -15,6 +16,7 @@ pub use handles::{
     MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
     WheelHandler,
 };
+pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
 pub use text::{InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler};
 
 use super::*;
