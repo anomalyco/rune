@@ -4,10 +4,13 @@ mod handles;
 mod setters;
 #[cfg(test)]
 mod handles_tests;
+#[cfg(test)]
+mod erased_tests;
 
 pub use handles::{
-    BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, StepHandler, TxHandler,
-    ValueHandler,
+    A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
+    MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
+    WheelHandler,
 };
 
 use super::*;

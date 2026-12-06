@@ -1,7 +1,8 @@
 //! Public type-erased, single-`Rc` handler handles.
 //!
 //! Component libraries can accept concrete handle types (`TxHandler`, `BoolHandler`, `KeyHandler`,
-//! `DragHandler`, `LayoutHandler`, `StepHandler`, `ValueHandler`, `EditLens`) instead of
+//! `DragHandler`, `LayoutHandler`, `StepHandler`, `ValueHandler`, `EditLens`, `PointerHandler`,
+//! `PhysicalInputHandler`, `WheelHandler`, `MagnifyHandler`, `A11yActionHandler`) instead of
 //! monomorphizing widget builders over an application state type `S` or double-wrapping closures
 //! in a second `Rc`. Each handle stores the exact `Rc<dyn Fn(...)>` representation that `El`
 //! already keeps internally, so installing a handle moves or clones that single `Rc` directly into
@@ -10,12 +11,15 @@
 use std::fmt;
 use std::rc::Rc;
 
-use crate::KeyEvent;
 use crate::edit::TextEdit;
 use crate::el::{
-    Drag, DragFn, EditFn, InputKeyFn, LayoutTxFn, PressFn, SetValueFn, StepFn, Tx, WindowFocusFn,
+    A11yActionFn, Drag, DragFn, EditFn, InputKeyFn, LayoutTxFn, PointerEvent, PointerFn, PressFn,
+    SetValueFn, StepFn, Tx, WindowFocusFn,
 };
+use crate::input::canvas_input::{MagnifyFn, WheelFn};
+use crate::input::physical_input::Handler as PhysicalInputFn;
 use crate::states::{StateAccess, downcast, edit_fn};
+use crate::{KeyEvent, MagnifyEvent, PhysicalInput, WheelEvent};
 
 /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Tx)`.
 ///
@@ -23,8 +27,9 @@ use crate::states::{StateAccess, downcast, edit_fn};
 /// `on_background_press_handler`, `on_double_press_handler`, `on_middle_press_handler`,
 /// `on_hover_handler`, `on_drag_start_handler`, `on_escape_handler`, `on_mount_handler`,
 /// `on_growth_settled_handler`, `on_focus_lost_handler`, `on_submit_handler`,
-/// `on_input_change_handler`, `on_input_selection_handler`, `modal_handler`, and
-/// `a11y_action_handler`).
+/// `chain_on_submit_handler`, `on_input_change_handler`, `chain_on_input_change_handler`,
+/// `on_input_selection_handler`, `chain_on_input_selection_handler`, `chain_on_escape_handler`,
+/// `modal_handler`, and `a11y_action_handler`).
 ///
 /// ```
 /// use rune::{El, Tx, TxHandler, el};
@@ -81,8 +86,9 @@ impl fmt::Debug for TxHandler {
 ///
 /// Fits `on_focus_change_handler`, `chain_on_focus_change_handler`,
 /// `on_focus_within_change_handler`, `chain_on_focus_within_change_handler`,
-/// `on_hover_change_handler`, `on_visible_handler`, `on_window_focus_handler`,
-/// `on_step_limit_handler`, and `on_spellcheck_handler`.
+/// `on_hover_change_handler`, `chain_on_hover_change_handler`, `on_visible_handler`,
+/// `on_window_focus_handler`, `on_step_limit_handler`, `on_spellcheck_handler`,
+/// `on_drop_hover_handler`, `on_drop_rejected_hover_handler`, and `on_drop_hover_within_handler`.
 #[derive(Clone)]
 pub struct BoolHandler(pub(crate) WindowFocusFn);
 
@@ -395,5 +401,248 @@ impl EditLens {
 impl fmt::Debug for EditLens {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EditLens").finish_non_exhaustive()
+    }
+}
+
+/// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, PointerEvent, &mut Tx)`.
+///
+/// Fits `on_pointer_move_local_handler`, `on_secondary_press_local_handler`,
+/// `chain_on_secondary_press_local_handler`, `on_drop_move_handler`, and
+/// `on_drop_move_within_handler`.
+#[derive(Clone)]
+pub struct PointerHandler(pub(crate) PointerFn);
+
+impl PointerHandler {
+    /// Creates a `PointerHandler` that downcasts the active state to `&mut S`.
+    #[inline]
+    pub fn new<S: 'static>(f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
+        Self(Rc::new(move |s, event, tx| f(downcast::<S>(s), event, tx)))
+    }
+
+    /// Creates a state-independent `PointerHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(PointerEvent, &mut Tx) + 'static) -> Self {
+        Self(Rc::new(move |_, event, tx| f(event, tx)))
+    }
+
+    /// Creates a `PointerHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, PointerEvent, &mut Tx) + 'static) -> Self {
+        Self(Rc::new(move |s, event, tx| f(StateAccess::new(s), event, tx)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
+    #[inline]
+    pub fn call(&self, state: StateAccess<'_>, event: PointerEvent, tx: &mut Tx) {
+        (self.0)(state.into_inner(), event, tx);
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for PointerHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PointerHandler").finish_non_exhaustive()
+    }
+}
+
+/// Opaque, cheaply cloneable single-`Rc` handler with signature
+/// `(&mut S, &PhysicalInput, &mut Tx) -> bool`.
+///
+/// Fits `on_physical_input_handler`. Matching [`El::on_physical_input`](crate::El::on_physical_input),
+/// [`Self::new`] uses a checked state cast and declines (`false`) when no reachable state slot
+/// holds an `S`.
+#[derive(Clone)]
+pub struct PhysicalInputHandler(pub(crate) PhysicalInputFn);
+
+impl PhysicalInputHandler {
+    /// Creates a `PhysicalInputHandler` using a checked cast to `&mut S`, declining (`false`) on a
+    /// state type mismatch (matching [`El::on_physical_input`](crate::El::on_physical_input)).
+    #[inline]
+    pub fn new<S: 'static>(f: impl Fn(&mut S, &PhysicalInput, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, event, tx| s.cast::<S>().is_some_and(|s| f(s, event, tx))))
+    }
+
+    /// Creates a state-independent `PhysicalInputHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(&PhysicalInput, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |_, event, tx| f(event, tx)))
+    }
+
+    /// Creates a `PhysicalInputHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(
+        f: impl Fn(StateAccess<'_>, &PhysicalInput, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        Self(Rc::new(move |s, event, tx| f(StateAccess::new(s), event, tx)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
+    #[inline]
+    pub fn call(&self, state: StateAccess<'_>, event: &PhysicalInput, tx: &mut Tx) -> bool {
+        (self.0)(state.into_inner(), event, tx)
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for PhysicalInputHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhysicalInputHandler").finish_non_exhaustive()
+    }
+}
+
+/// Opaque, cheaply cloneable single-`Rc` handler with signature
+/// `(&mut S, WheelEvent, &mut Tx) -> bool`.
+///
+/// Fits `on_wheel_handler`.
+#[derive(Clone)]
+pub struct WheelHandler(pub(crate) WheelFn);
+
+impl WheelHandler {
+    /// Creates a `WheelHandler` that downcasts the active state to `&mut S`.
+    #[inline]
+    pub fn new<S: 'static>(f: impl Fn(&mut S, WheelEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, event, tx| f(downcast::<S>(s), event, tx)))
+    }
+
+    /// Creates a state-independent `WheelHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(WheelEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |_, event, tx| f(event, tx)))
+    }
+
+    /// Creates a `WheelHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, WheelEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, event, tx| f(StateAccess::new(s), event, tx)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
+    #[inline]
+    pub fn call(&self, state: StateAccess<'_>, event: WheelEvent, tx: &mut Tx) -> bool {
+        (self.0)(state.into_inner(), event, tx)
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for WheelHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WheelHandler").finish_non_exhaustive()
+    }
+}
+
+/// Opaque, cheaply cloneable single-`Rc` handler with signature
+/// `(&mut S, MagnifyEvent, &mut Tx) -> bool`.
+///
+/// Fits `on_magnify_handler`.
+#[derive(Clone)]
+pub struct MagnifyHandler(pub(crate) MagnifyFn);
+
+impl MagnifyHandler {
+    /// Creates a `MagnifyHandler` that downcasts the active state to `&mut S`.
+    #[inline]
+    pub fn new<S: 'static>(f: impl Fn(&mut S, MagnifyEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, event, tx| f(downcast::<S>(s), event, tx)))
+    }
+
+    /// Creates a state-independent `MagnifyHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(MagnifyEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |_, event, tx| f(event, tx)))
+    }
+
+    /// Creates a `MagnifyHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(
+        f: impl Fn(StateAccess<'_>, MagnifyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        Self(Rc::new(move |s, event, tx| f(StateAccess::new(s), event, tx)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
+    #[inline]
+    pub fn call(&self, state: StateAccess<'_>, event: MagnifyEvent, tx: &mut Tx) -> bool {
+        (self.0)(state.into_inner(), event, tx)
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for MagnifyHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MagnifyHandler").finish_non_exhaustive()
+    }
+}
+
+/// Opaque, cheaply cloneable single-`Rc` handler with signature
+/// `(&mut S, &str, accesskit::Action, &mut Tx) -> bool`.
+///
+/// Fits `on_a11y_action_handler`.
+#[derive(Clone)]
+pub struct A11yActionHandler(pub(crate) A11yActionFn);
+
+impl A11yActionHandler {
+    /// Creates an `A11yActionHandler` that downcasts the active state to `&mut S`.
+    #[inline]
+    pub fn new<S: 'static>(
+        f: impl Fn(&mut S, &str, accesskit::Action, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        Self(Rc::new(move |s, key, action, tx| f(downcast::<S>(s), key, action, tx)))
+    }
+
+    /// Creates a state-independent `A11yActionHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(&str, accesskit::Action, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |_, key, action, tx| f(key, action, tx)))
+    }
+
+    /// Creates an `A11yActionHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(
+        f: impl Fn(StateAccess<'_>, &str, accesskit::Action, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        Self(Rc::new(move |s, key, action, tx| f(StateAccess::new(s), key, action, tx)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
+    #[inline]
+    pub fn call(
+        &self,
+        state: StateAccess<'_>,
+        key: &str,
+        action: accesskit::Action,
+        tx: &mut Tx,
+    ) -> bool {
+        (self.0)(state.into_inner(), key, action, tx)
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for A11yActionHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("A11yActionHandler").finish_non_exhaustive()
     }
 }
