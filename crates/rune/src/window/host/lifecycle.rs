@@ -746,8 +746,9 @@ impl Host {
     }
 
     fn trim_unused(&mut self) {
+        self.app.rt_mut().trim_unused();
         if let Some((gpu, renderer)) = &mut self.gpu {
-            self.retire.give_back(gpu, renderer, self.app.rt_mut(), false, crate::time::now());
+            self.retire.trim_unused(gpu, renderer, self.app.rt_mut());
         }
         crate::window::rest::maybe_trim_heap();
     }

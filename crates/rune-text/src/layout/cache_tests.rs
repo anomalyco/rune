@@ -256,3 +256,34 @@ fn layout_live_never_leaves_dangling_shape_after_inplace_rebreak() {
     text.end_commit();
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
 }
+
+#[test]
+fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_commit() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Commit 0: keep one mounted layout Rc alive and drop 300 others.
+    let held = text.layout_rich("Mounted memoized label from earlier commit", &[], style, 1.0, Some(400.0));
+    for i in 0..300 {
+        let s = format!("Stale paragraph {i} from an unmounted view");
+        drop(text.layout_rich(&s, &[], style, 1.0, Some(400.0)));
+    }
+    text.end_commit();
+    assert_eq!(text.cached_layout_count(), 301);
+
+    // Commit 1: small active view label (does not re-touch `held`).
+    drop(text.layout_rich("Current spinner caption", &[], style, 1.0, Some(400.0)));
+    text.end_commit();
+    assert_eq!(text.cached_layout_count(), 302);
+
+    // Soft active trim keeps both the held Rc layout and commit 1's label, dropping the 300 stale ones.
+    text.trim_unused();
+    assert_eq!(text.cached_layout_count(), 2, "trim_unused keeps held and last-commit layouts");
+    assert!(text.layouts.capacity() <= 128, "layouts bucket table shrank: {}", text.layouts.capacity());
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+
+    // Dropping the external Rc lets the next trim_unused reclaim it too.
+    drop(held);
+    text.trim_unused();
+    assert_eq!(text.cached_layout_count(), 1);
+}

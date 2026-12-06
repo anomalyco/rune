@@ -121,6 +121,19 @@ impl Slots {
         self.map.clear();
     }
 
+    /// Releases excess bucket capacity after a burst of evicted slots while keeping 2x headroom.
+    pub(crate) fn shrink_sparse(&mut self) {
+        let cap = (self.map.len().saturating_mul(2)).max(64);
+        if self.map.capacity() > cap {
+            self.map.shrink_to(cap);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
+
     /// Per page in `..limit`: the area of slots drawn this frame or the last, which an eviction
     /// can't free, and whether a shelf page there holds a slot drawn in neither.
     pub(crate) fn page_stats(&self, pages: &[ImagePage], limit: usize) -> (Vec<u64>, bool) {

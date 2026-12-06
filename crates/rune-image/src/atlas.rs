@@ -463,6 +463,21 @@ impl ImageAtlas {
         }
         let keep = self.pages.iter().rposition(|page| page.live_slots > 0).map_or(0, |i| i + 1);
         self.pages.truncate(keep);
+        let pages_cap = (self.pages.len().saturating_mul(2)).max(4);
+        if self.pages.capacity() > pages_cap {
+            self.pages.shrink_to(pages_cap);
+        }
+        self.slots.shrink_sparse();
+        let starts_cap = (self.starts.len().saturating_mul(2)).max(16);
+        if self.starts.capacity() > starts_cap {
+            self.starts.shrink_to(starts_cap);
+        }
+        if self.deferred_prev_frame.capacity() > 32 {
+            self.deferred_prev_frame.shrink_to(32);
+        }
+        if self.deferred_this_frame.capacity() > 32 {
+            self.deferred_this_frame.shrink_to(32);
+        }
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
     }

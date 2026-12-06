@@ -188,21 +188,7 @@ impl RuntimeCore {
         self.paint.gradient_glyphs.clear();
     }
 
-    /// Releases cached layouts, dormant scene slots, spare node/paint/memo capacity and companion
-    /// thread-local caches not needed to redraw the current view. Called once when a window or
-    /// overlay rests (`window::rest`). Callers resting an unseen/hidden surface call
-    /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
-    pub(crate) fn rest(&mut self) {
-        self.text.rest();
-        self.images.rest();
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(rewind) = self.motion.rewind() {
-            rewind.rest();
-        }
-        self.prune_path_ids();
-        self.tree.rest();
-        self.commit.rest();
-        self.motion.rest(&self.tree.node_index);
+    fn shrink_frame_tables(&mut self) {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
         shrink_vec(&mut self.instances, live_inst.max(128));
@@ -215,6 +201,45 @@ impl RuntimeCore {
         if let Some(a11y) = self.host.a11y_mut() {
             a11y.rest();
         }
+    }
+
+    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): releases
+    /// stale text layouts (keeping the last commit and every layout still held by a live node),
+    /// unshown image atlas slots and trailing shelf rows, orphaned path IDs, cold memos, oversized
+    /// node/paint/motion/a11y scratch capacity (with 2x live headroom), dormant scene slots (when
+    /// no spring, exit, or travel is running), and companion thread-local caches not used by the
+    /// last commit. Skips rewind-tape compaction and `App::on_rest`, never disturbs active loops
+    /// or springs, and never marks the view dirty.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trim_unused(&mut self) {
+        // Release `spare_nodes` and cold memos before trimming text/images so stale `Rc<Layout>`
+        // and `Pixels` handles from prior commits drop their strong counts on this pass.
+        self.prune_path_ids();
+        self.tree.rest();
+        self.commit.rest();
+        self.text.trim_unused();
+        self.images.rest();
+        self.motion.rest(&self.tree.node_index);
+        self.shrink_frame_tables();
+        run_thread_rest_hooks();
+    }
+
+    /// Releases cached layouts, dormant scene slots, spare node/paint/memo capacity and companion
+    /// thread-local caches not needed to redraw the current view. Called once when a window or
+    /// overlay rests (`window::rest`). Callers resting an unseen/hidden surface call
+    /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
+    pub(crate) fn rest(&mut self) {
+        self.prune_path_ids();
+        self.tree.rest();
+        self.commit.rest();
+        self.text.rest();
+        self.images.rest();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rewind) = self.motion.rewind() {
+            rewind.rest();
+        }
+        self.motion.rest(&self.tree.node_index);
+        self.shrink_frame_tables();
         run_thread_rest_hooks();
     }
 }

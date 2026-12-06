@@ -18,6 +18,13 @@ pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
 /// What spare layer targets may hold (Layers::spare): a full-window layer at 2880x1800 or two menus' worth.
 const SPARE_BYTES: u64 = 32 * 1024 * 1024;
+/// Warm spare layer target pool kept during periodic active soft trims (`Renderer::trim_unused`),
+/// keeping menus and hovers instant without hoarding 32 MiB of old resize/popup targets forever.
+#[cfg(not(target_arch = "wasm32"))]
+const WARM_SPARE_BYTES: u64 = 8 * 1024 * 1024;
+/// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
+#[cfg(not(target_arch = "wasm32"))]
+const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
 pub(crate) const MAX_CACHE_DIM: u32 = 4096;
 
@@ -85,6 +92,15 @@ impl Layers {
     #[inline]
     pub(super) fn has_targets(&self) -> bool {
         !self.retained.is_empty() || self.targets.iter().any(Option::is_some)
+    }
+
+    /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
+    /// `El::cache` targets in `retained` still age out during sustained animation.
+    #[inline]
+    pub(super) fn tick_retained_age(&mut self) {
+        if !self.retained.is_empty() {
+            self.frame_stamp += 1;
+        }
     }
 
     /// Whether every group of the frame lands where its instances say: drawn straight into its
@@ -393,6 +409,31 @@ impl Renderer {
         if !all {
             self.uploads.trim_oversized();
         }
+        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
+        self.report_pools();
+    }
+
+    /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
+    /// unshown `El::cache` textures untouched for at least [`RETAINED_TRIM_GRACE_FRAMES`] frames
+    /// (removing evicted nodes from `resident`), trims spare layer targets down to
+    /// [`WARM_SPARE_BYTES`] (8 MiB instead of draining to 0 mid-animation), prunes GPU textures
+    /// for image atlas pages emptied or shrunk by `ImageAtlas::rest`, clears backdrop copies and
+    /// the blur pyramid when the last frame read none, and trims oversized staging chunks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
+        let stamp = self.layers.frame_stamp;
+        self.layers.retained.retain(|t| {
+            let keep = stamp.saturating_sub(t.last_used) < RETAINED_TRIM_GRACE_FRAMES;
+            if !keep && let Some((node, _)) = t.cache { resident.remove(&node); }
+            keep
+        });
+        self.layers.trim_spare(WARM_SPARE_BYTES);
+        self.prune_images(images);
+        if !self.backdrop_used {
+            self.backdrops.clear();
+            if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
+        }
+        self.uploads.trim_oversized();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }
