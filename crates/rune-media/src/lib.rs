@@ -37,6 +37,7 @@ pub use audio::SampleFormat;
 pub use audio::list_audio_input_devices;
 pub use native_surface::NativeSurface;
 pub use native_surface::SurfaceFit;
+pub use native_surface::SurfacePlace;
 pub use recorder::FakeMicrophone;
 pub use recorder::Level;
 pub use recorder::MicPermission;

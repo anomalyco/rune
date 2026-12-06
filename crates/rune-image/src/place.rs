@@ -9,11 +9,196 @@ pub enum Align {
     End,
 }
 
+/// How an aspect-ratio-preserving image or surface fits inside its element rectangle
+/// (`El::pixels_fit`, `El::native_surface`, `El::video`, `El::web_image_fit`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SurfaceFit {
+    /// Scales uniformly so the whole image is visible, letterboxing or pillarboxing any spare
+    /// space (`object-fit: contain`).
     #[default]
     Fit,
+    /// Scales uniformly so the entire element is covered, cropping any overflow
+    /// (`object-fit: cover`).
     Fill,
+}
+
+impl SurfaceFit {
+    /// Computes the drawn rectangle `[x, y, w, h]` (in element-local device pixels relative to
+    /// the element's top-left `[0.0, 0.0]`) and visible source crop fractions `[x0, y0, x1, y1]`
+    /// (in `0.0..=1.0`) for an image of `image_size` inside `element_size` at rest (whole-pixel
+    /// snapping enabled, `scale = 1.0`).
+    ///
+    /// Shares the exact `fit_in` helper used when painting `El::pixels_fit`. Returns `None` when
+    /// `image_size` has a zero side, `element_size` is non-positive or non-finite, or the visible
+    /// crop span collapses to zero.
+    ///
+    /// ```
+    /// use rune_image::{SurfaceFit, SurfacePlace};
+    ///
+    /// let (rect, crop) = SurfaceFit::Fit
+    ///     .placement(SurfacePlace::CENTRED, [100.0, 100.0], (300, 100))
+    ///     .unwrap();
+    /// assert_eq!(rect, [0.0, 34.0, 100.0, 33.0]);
+    /// assert_eq!(crop, [0.0, 0.0, 1.0, 1.0]);
+    /// ```
+    pub fn placement(
+        self,
+        place: SurfacePlace,
+        element_size: [f32; 2],
+        image_size: (u32, u32),
+    ) -> Option<([f32; 4], [f32; 4])> {
+        placement_px(Some(self), place, element_size, image_size, 1.0, 1.0)
+    }
+
+    /// HiDPI counterpart to [`Self::placement`]: accepts `element_size` in logical layout points
+    /// together with the display scale factor `scale` (`Env::scale`, device pixels per logical
+    /// point), snaps on the device-pixel grid, and returns the drawn rectangle in element-local
+    /// logical points alongside the visible source crop fractions `[x0, y0, x1, y1]`.
+    ///
+    /// Returns `None` when `scale` is non-positive or non-finite, or under the same conditions as
+    /// [`Self::placement`].
+    ///
+    /// ```
+    /// use rune_image::{SurfaceFit, SurfacePlace};
+    ///
+    /// let (rect, crop) = SurfaceFit::Fit
+    ///     .placement_scaled(SurfacePlace::CENTRED, [100.0, 100.0], (300, 100), 2.0)
+    ///     .unwrap();
+    /// assert_eq!(rect, [0.0, 33.5, 100.0, 33.5]);
+    /// assert_eq!(crop, [0.0, 0.0, 1.0, 1.0]);
+    /// ```
+    pub fn placement_scaled(
+        self,
+        place: SurfacePlace,
+        element_size: [f32; 2],
+        image_size: (u32, u32),
+        scale: f32,
+    ) -> Option<([f32; 4], [f32; 4])> {
+        let (rect, crop) = placement_px(Some(self), place, element_size, image_size, scale, 1.0)?;
+        let logical = [rect[0] / scale, rect[1] / scale, rect[2] / scale, rect[3] / scale];
+        if !logical.iter().all(|v| v.is_finite()) || !(logical[2] > 0.0 && logical[3] > 0.0) {
+            return None;
+        }
+        Some((logical, crop))
+    }
+
+    /// Maps an element-local `point` (`[x, y]` in device pixels at rest, `scale = 1.0`) to
+    /// continuous source pixel coordinates `[sx, sy]` in `[0.0, image_size.0] × [0.0, image_size.1]`,
+    /// inverting the exact whole-pixel-snapped placement drawn by `El::pixels_fit`.
+    ///
+    /// Source texel `(ix, iy)` covers `[ix, ix + 1) × [iy, iy + 1)` with centre `(ix + 0.5, iy + 0.5)`.
+    /// To convert `[sx, sy]` to a clamped integer texel index, use
+    /// `[(sx.floor() as u32).min(w - 1), (sy.floor() as u32).min(h - 1)]`.
+    ///
+    /// Returns `None` when `point` lies outside the drawn image rectangle (such as in a
+    /// letterbox/pillarbox band or outside the element), when `image_size` has a zero side, when
+    /// `element_size` is non-positive or non-finite, or when `point` is non-finite.
+    ///
+    /// Note: when a `Pixels` image is cropped (`SurfaceFit::Fill` or oversized
+    /// `SurfacePlace::unscaled`), the renderer starts atlas sampling at the nearest whole texel of
+    /// the active mip level, while this function inverts the continuous crop window `[x0, y0, x1, y1]`
+    /// produced by `fit_in`.
+    ///
+    /// For logical layout coordinates (`PointerEvent`, `Drag`) on HiDPI displays (`Env::scale != 1.0`),
+    /// use [`Self::source_point_scaled`]. For drags that leave the image, use
+    /// [`Self::source_point_clamped`].
+    ///
+    /// ```
+    /// use rune_image::{SurfaceFit, SurfacePlace};
+    ///
+    /// // 300x100 in 100x100 snaps to y = 34..67 at rest (naive unsnapped math starts at 33.33).
+    /// assert_eq!(
+    ///     SurfaceFit::Fit.source_point(SurfacePlace::CENTRED, [100.0, 100.0], (300, 100), [50.0, 33.5]),
+    ///     None,
+    /// );
+    /// assert_eq!(
+    ///     SurfaceFit::Fit.source_point(SurfacePlace::CENTRED, [100.0, 100.0], (300, 100), [50.0, 34.0]),
+    ///     Some([150.0, 0.0]),
+    /// );
+    /// ```
+    pub fn source_point(
+        self,
+        place: SurfacePlace,
+        element_size: [f32; 2],
+        image_size: (u32, u32),
+        point: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        source_point_for_fit(Some(self), place, element_size, image_size, point, 1.0, 1.0, false)
+    }
+
+    /// Like [`Self::source_point`], clamping `point` onto the drawn visible image rectangle so
+    /// pointer drags that leave the image (into a letterbox band or past an element edge) stay on
+    /// the nearest visible source edge.
+    ///
+    /// Still returns `None` when `image_size` has a zero side, `element_size` is non-positive or
+    /// non-finite, or `point` is non-finite.
+    ///
+    /// ```
+    /// use rune_image::{SurfaceFit, SurfacePlace};
+    ///
+    /// assert_eq!(
+    ///     SurfaceFit::Fit.source_point_clamped(SurfacePlace::CENTRED, [100.0, 100.0], (300, 100), [50.0, 10.0]),
+    ///     Some([150.0, 0.0]),
+    /// );
+    /// ```
+    pub fn source_point_clamped(
+        self,
+        place: SurfacePlace,
+        element_size: [f32; 2],
+        image_size: (u32, u32),
+        point: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        source_point_for_fit(Some(self), place, element_size, image_size, point, 1.0, 1.0, true)
+    }
+
+    /// HiDPI counterpart to [`Self::source_point`]: accepts `element_size` and `point` in logical
+    /// layout points (as reported by `PointerEvent` and `Drag`) together with `scale`
+    /// (`Env::scale`, device pixels per logical point), applies whole-pixel snapping on the
+    /// device-pixel grid (and one texel per device pixel when `place.unscaled` is `true`), and
+    /// returns continuous source pixel coordinates `[sx, sy]`.
+    ///
+    /// Returns `None` when `scale` is non-positive or non-finite, or under the same conditions as
+    /// [`Self::source_point`].
+    ///
+    /// ```
+    /// use rune_image::{SurfaceFit, SurfacePlace};
+    ///
+    /// // At 2x scale, 100x100 pt is 200x200 device px -> 300x100 snaps to y = 67..134 px (33.5..67.0 pt).
+    /// assert_eq!(
+    ///     SurfaceFit::Fit.source_point_scaled(SurfacePlace::CENTRED, [100.0, 100.0], (300, 100), [50.0, 33.5], 2.0),
+    ///     Some([150.0, 0.0]),
+    /// );
+    /// assert_eq!(
+    ///     SurfaceFit::Fit.source_point_scaled(SurfacePlace::CENTRED, [100.0, 100.0], (300, 100), [50.0, 33.25], 2.0),
+    ///     None,
+    /// );
+    /// ```
+    pub fn source_point_scaled(
+        self,
+        place: SurfacePlace,
+        element_size: [f32; 2],
+        image_size: (u32, u32),
+        point: [f32; 2],
+        scale: f32,
+    ) -> Option<[f32; 2]> {
+        source_point_for_fit(Some(self), place, element_size, image_size, point, scale, 1.0, false)
+    }
+
+    /// Clamped HiDPI counterpart to [`Self::source_point_scaled`] for drags in logical layout
+    /// points that leave the drawn image.
+    ///
+    /// Returns `None` when `scale` is non-positive or non-finite, or when `image_size`,
+    /// `element_size`, or `point` is empty or non-finite.
+    pub fn source_point_clamped_scaled(
+        self,
+        place: SurfacePlace,
+        element_size: [f32; 2],
+        image_size: (u32, u32),
+        point: [f32; 2],
+        scale: f32,
+    ) -> Option<[f32; 2]> {
+        source_point_for_fit(Some(self), place, element_size, image_size, point, scale, 1.0, true)
+    }
 }
 
 /// How an image scales when its drawn size differs from its source texels (`El::image_filter`).
@@ -63,15 +248,33 @@ pub enum PixelsWrap {
     Extend,
 }
 
-/// `El::surface_anchor` and `El::surface_unscaled`. The default centres and scales by `SurfaceFit`.
+/// Anchor and 1:1 scaling options for a surface or `pixels_fit` element, matching
+/// `El::surface_anchor` and `El::surface_unscaled`. The default centres and scales by
+/// [`SurfaceFit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurfacePlace {
+    /// `[horizontal, vertical]` anchor controlling which edge spare space (`Fit`) or cropped
+    /// overflow (`Fill` / oversized `unscaled`) sticks to.
     pub anchor: [Align; 2],
+    /// When `true`, draw one texel per device pixel and ignore [`SurfaceFit`].
     pub unscaled: bool,
 }
 
 impl SurfacePlace {
+    /// Centred on both axes and scaled by [`SurfaceFit`] (the default).
     pub const CENTRED: SurfacePlace = SurfacePlace { anchor: [Align::Center; 2], unscaled: false };
+
+    /// Creates a scaled placement anchored at `(horizontal, vertical)`.
+    #[inline]
+    pub const fn anchored(horizontal: Align, vertical: Align) -> Self {
+        Self { anchor: [horizontal, vertical], unscaled: false }
+    }
+
+    /// Sets whether the image draws at one texel per device pixel (`El::surface_unscaled`).
+    #[inline]
+    pub const fn with_unscaled(self, unscaled: bool) -> Self {
+        Self { unscaled, ..self }
+    }
 }
 
 impl Default for SurfacePlace {
@@ -86,6 +289,166 @@ impl SurfacePlace {
             Align::Center => 0.5,
             Align::End => 1.0,
         })
+    }
+}
+
+/// Where an image of `size` texels draws in `rect` ([x, y, w, h], device pixels) and which window
+/// of it shows, as fractions [x0, y0, x1, y1]. `None` stretches; `Fit` letterboxes (on whole
+/// pixels at unscaled rest, continuous while scaled); `Fill` keeps the rect and crops the
+/// overflow. Spare space and overflow split by `place`'s anchor (centred by default); an unscaled
+/// place draws one texel per pixel and crops or leaves the rest empty.
+#[doc(hidden)]
+pub fn fit(
+    fit: Option<SurfaceFit>,
+    place: SurfacePlace,
+    rect: [f32; 4],
+    size: (u32, u32),
+) -> ([f32; 4], [f32; 4]) {
+    fit_in(fit, place, rect, size, 1.0)
+}
+
+#[doc(hidden)]
+pub fn fit_in(
+    fit: Option<SurfaceFit>,
+    place: SurfacePlace,
+    rect: [f32; 4],
+    size: (u32, u32),
+    snap_weight: f32,
+) -> ([f32; 4], [f32; 4]) {
+    let whole = [0.0, 0.0, 1.0, 1.0];
+    let [x, y, w, h] = rect;
+    let (iw, ih) = (size.0 as f32, size.1 as f32);
+    if fit.is_none() || iw <= 0.0 || ih <= 0.0 || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return (rect, whole);
+    }
+    let [kx, ky] = place.share();
+    let u = if (w - w.round()).abs() < 1.0 / 512.0 && (h - h.round()).abs() < 1.0 / 512.0 && !snap_weight.is_nan() {
+        snap_weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let blend = |exact: [f32; 4], snapped: [f32; 4]| {
+        if u <= 0.0 {
+            exact
+        } else if u >= 1.0 {
+            snapped
+        } else {
+            std::array::from_fn(|i| exact[i] + (snapped[i] - exact[i]) * u)
+        }
+    };
+    if place.unscaled {
+        let (dw, dh) = (iw.min(w), ih.min(h));
+        let (sx, sy) = (dw / iw, dh / ih);
+        let ((x0, x1), (y0, y1)) = (window(sx, kx), window(sy, ky));
+        let exact = [x + (w - dw) * kx, y + (h - dh) * ky, dw, dh];
+        let snapped = [x + ((w - dw) * kx).round(), y + ((h - dh) * ky).round(), dw, dh];
+        return (blend(exact, snapped), [x0, y0, x1, y1]);
+    }
+    if fit == Some(SurfaceFit::Fit) {
+        let k = (w / iw).min(h / ih);
+        let (min_w, min_h) = (w.min(1.0), h.min(1.0));
+        let (dw, dh) = ((iw * k).clamp(min_w, w), (ih * k).clamp(min_h, h));
+        let exact = [x + (w - dw) * kx, y + (h - dh) * ky, dw, dh];
+        if u <= 0.0 {
+            return (exact, whole);
+        }
+        let (sw, sh) = ((iw * k).round().clamp(min_w, w), (ih * k).round().clamp(min_h, h));
+        let snapped = [x + ((w - sw) * kx).round(), y + ((h - sh) * ky).round(), sw, sh];
+        return (blend(exact, snapped), whole);
+    }
+    let k = (w / iw).max(h / ih);
+    if !(k > 0.0 && k.is_finite()) { return (rect, whole); }
+    let (sx, sy) = ((w / (iw * k)).clamp(0.0, 1.0), (h / (ih * k)).clamp(0.0, 1.0));
+    let ((x0, x1), (y0, y1)) = (window(sx, kx), window(sy, ky));
+    (rect, [x0, y0, x1, y1])
+}
+
+/// The visible fraction `[a, b]` of an axis when `span` of it shows and `share` of the hidden part lies before.
+fn window(span: f32, share: f32) -> (f32, f32) {
+    if share == 0.5 { return ((1.0 - span) * 0.5, (1.0 + span) * 0.5); }
+    let a = (1.0 - span) * share;
+    (a, a + span)
+}
+
+/// Device-pixel placement `(rect, crop)` for `element_size` logical points at display scale
+/// `scale`, sharing [`fit_in`] directly with `El::pixels_fit` rendering.
+pub(crate) fn placement_px(
+    fit: Option<SurfaceFit>,
+    place: SurfacePlace,
+    element_size: [f32; 2],
+    image_size: (u32, u32),
+    scale: f32,
+    snap_weight: f32,
+) -> Option<([f32; 4], [f32; 4])> {
+    if image_size.0 == 0 || image_size.1 == 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let [ew, eh] = element_size;
+    if !ew.is_finite() || !eh.is_finite() || ew <= 0.0 || eh <= 0.0 {
+        return None;
+    }
+    let (w, h) = (ew * scale, eh * scale);
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let (rect, crop) = fit_in(fit, place, [0.0, 0.0, w, h], image_size, snap_weight);
+    if !rect.iter().all(|v| v.is_finite()) || !(rect[2] > 0.0 && rect[3] > 0.0) {
+        return None;
+    }
+    if !crop.iter().all(|v| v.is_finite()) || !(crop[2] > crop[0] && crop[3] > crop[1]) {
+        return None;
+    }
+    Some((rect, crop))
+}
+
+/// Maps `point` (element-local logical points at display scale `scale`) onto continuous source
+/// pixel coordinates `[sx, sy]` in `[0.0, image_size.0] × [0.0, image_size.1]`, inverting
+/// [`fit_in`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn source_point_for_fit(
+    fit: Option<SurfaceFit>,
+    place: SurfacePlace,
+    element_size: [f32; 2],
+    image_size: (u32, u32),
+    point: [f32; 2],
+    scale: f32,
+    snap_weight: f32,
+    clamp: bool,
+) -> Option<[f32; 2]> {
+    if !point[0].is_finite() || !point[1].is_finite() {
+        return None;
+    }
+    let (rect, crop) = placement_px(fit, place, element_size, image_size, scale, snap_weight)?;
+    let [px, py] = [point[0] * scale, point[1] * scale];
+    if px.is_nan() || py.is_nan() {
+        return None;
+    }
+    let [dx, dy, dw, dh] = rect;
+    let (rx, ry) = (dx + dw, dy + dh);
+    if !rx.is_finite() || !ry.is_finite() {
+        return None;
+    }
+    if !clamp && (px < dx || px > rx || py < dy || py > ry) {
+        return None;
+    }
+    let tx = axis_fraction(px, dx, dw, rx);
+    let ty = axis_fraction(py, dy, dh, ry);
+    let (iw, ih) = (image_size.0 as f32, image_size.1 as f32);
+    let (lo_x, hi_x) = (crop[0] * iw, crop[2] * iw);
+    let (lo_y, hi_y) = (crop[1] * ih, crop[3] * ih);
+    let sx = (lo_x + (hi_x - lo_x) * tx).clamp(lo_x, hi_x);
+    let sy = (lo_y + (hi_y - lo_y) * ty).clamp(lo_y, hi_y);
+    (sx.is_finite() && sy.is_finite()).then_some([sx, sy])
+}
+
+#[inline]
+fn axis_fraction(p: f32, start: f32, len: f32, end: f32) -> f32 {
+    if p <= start {
+        0.0
+    } else if p >= end {
+        1.0
+    } else {
+        ((p - start) / len).clamp(0.0, 1.0)
     }
 }
 
@@ -109,3 +472,7 @@ pub fn image_rect(node: [f32; 4], source: [u32; 2], fit: SurfaceFit, place: Surf
     // At unit scale favour sharp shared text over a subpixel translation of its image.
     if (scale - 1.0).abs() < 1e-6 { [x.round(), y.round(), w, h] } else { [x, y, w, h] }
 }
+
+#[cfg(test)]
+#[path = "place_tests.rs"]
+mod tests;
