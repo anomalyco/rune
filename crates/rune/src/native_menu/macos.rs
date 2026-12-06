@@ -141,14 +141,16 @@ pub(super) struct Native {
     /// Top-level menus it made, in their menu bars.
     tops: Vec<(Retained<NSMenu>, Retained<NSMenuItem>)>,
     targets: Vec<Retained<MenuTarget>>,
+    repeats: Option<super::repeat_macos::Monitor>,
 }
 impl Native {
     pub(super) fn new() -> Result<Self, MenuError> {
         let mtm = MainThreadMarker::new().ok_or_else(|| MenuError::Backend("menus require the main thread".into()))?;
         if OWNED.with(|owned| owned.replace(true)) { return Err(MenuError::InUse); }
-        Ok(Self { mtm, entries: Vec::new(), tops: Vec::new(), targets: Vec::new() })
+        Ok(Self { mtm, entries: Vec::new(), tops: Vec::new(), targets: Vec::new(), repeats: None })
     }
     fn clear(&mut self) {
+        self.repeats = None;
         for (menu, item) in self.entries.drain(..) {
             // SAFETY: AppKit's target is non-retaining. Clear targets recursively through any
             // nested submenus before releasing our targets, even if a currently tracking menu
@@ -179,6 +181,7 @@ impl Native {
         if descriptions.iter().any(|d| d.meta.location != Location::Dock) {
             let _ = super::ensure_default_menu(&app);
         }
+        let mut repeated = Vec::new();
         super::default_macos::adding(&app, || {
             let mut last_app_item: Option<Retained<NSMenuItem>> = None;
             let mut custom_about = false;
@@ -232,10 +235,12 @@ impl Native {
                     menu.addItem(&item);
                 }
                 if !matches!(d.kind, EntryKind::Separator) { placed.push((&d.meta.id, item.clone())); }
+                if *location != Location::Dock { collect_repeats(&item, &mut repeated); }
                 self.entries.push((menu, item));
             }
         });
         self.targets = new_targets;
+        self.repeats = super::repeat_macos::Monitor::new(repeated);
         // Each menu reads the app's way; the bar keeps the system's order of its menus.
         if let Some(root) = app.mainMenu() {
             for top in (0..root.numberOfItems()).filter_map(|i| root.itemAtIndex(i)).filter_map(|i| i.submenu()) {
@@ -371,5 +376,20 @@ impl Drop for Native {
     fn drop(&mut self) {
         self.clear();
         OWNED.with(|owned| owned.set(false));
+    }
+}
+
+fn collect_repeats(item: &Retained<NSMenuItem>, out: &mut Vec<super::repeat_macos::Item>) {
+    if !super::repeat_macos::available(item) { return; }
+    if let Some(menu) = item.submenu() {
+        for i in 0..menu.numberOfItems() {
+            if let Some(child) = menu.itemAtIndex(i) { collect_repeats(&child, out); }
+        }
+    } else if let Some(target) = item.target().and_then(|target| target.downcast::<MenuTarget>().ok()) {
+        let Action { id, enabled, keys_first, sink } = target.ivars();
+        if *enabled && *keys_first {
+            let (id, sink) = (id.clone(), sink.clone());
+            out.push((item.clone(), Arc::new(move || sink(&id))));
+        }
     }
 }

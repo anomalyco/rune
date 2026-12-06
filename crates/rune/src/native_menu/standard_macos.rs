@@ -67,18 +67,36 @@ pub(crate) fn take_unhandled(key: &crate::KeyEvent) -> Option<Unhandled> {
 /// happens only if none takes it. False when a click picked the item, or the keyboard is
 /// elsewhere (another view, an overlay panel): the caller runs it.
 pub(super) fn defer_key(run: Arc<dyn Fn() + Send + Sync>) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(event) = app.currentEvent().filter(|e| e.r#type() == NSEventType::KeyDown) else { return false };
+    defer_event(&event, run)
+}
+
+/// A forwarding callback must not leave a fallback for an unrelated key if it unwinds.
+struct UnhandledGuard;
+
+impl Drop for UnhandledGuard {
+    fn drop(&mut self) {
+        UNHANDLED.with(|u| u.set(None));
+    }
+}
+
+/// The same keys-first route, before NSMenu handles a repeated key equivalent.
+pub(super) fn defer_event(event: &NSEvent, run: Arc<dyn Fn() + Send + Sync>) -> bool {
     let (Some(mtm), Some(class)) = (MainThreadMarker::new(), AnyClass::get(c"WinitView")) else { return false };
-    // SAFETY: main thread (a menu action); the event, window and view are retained.
+    // SAFETY: main thread; the event, window and view are retained.
     unsafe {
         let app = NSApplication::sharedApplication(mtm);
-        let Some(event) = app.currentEvent().filter(|e| e.r#type() == NSEventType::KeyDown) else { return false };
         let Some(window) = app.keyWindow().filter(|w| !w.isKindOfClass(NSPanel::class())) else { return false };
+        let number = event.windowNumber();
+        if number != 0 && number != window.windowNumber() { return false; }
         let Some(responder) = window.firstResponder().filter(|r| r.isKindOfClass(class)) else { return false };
         let view: Retained<NSView> = Retained::cast_unchecked(responder);
+        let _unhandled = UnhandledGuard;
         UNHANDLED.with(|u| u.set(Some((None, Unhandled::Menu(run.clone())))));
         commit_composition(&view);
-        view.keyDown(&event);
-        // Nothing took the press (winit made no logical key of it): the item runs as before.
+        view.keyDown(event);
         if UNHANDLED.with(Cell::take).is_some() { run(); }
     }
     true
