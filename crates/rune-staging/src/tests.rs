@@ -369,6 +369,65 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     st2.trim_oversized();
     assert_eq!(kept_oversized(&st2), (0, 0), "trim_oversized drops returned and free oversized chunks");
     assert_eq!(kept_normal_bytes(&st2), CHUNK, "trim_oversized keeps normal <= 4 MiB chunks");
+
+    // 3. Late-returned oversized buffer completing AFTER idle-flush eviction drops immediately
+    // without queuing in `returned` or falsely incrementing `lost()`.
+    let st3 = Staging::new(&device, &queue);
+    st3.write_buffer(&buf, 0, &big);
+    flush_and_wait(&device, &queue, &st3);
+    st3.write_buffer(&buf, 0, &big);
+    let mut late_enc = device.create_command_encoder(&Default::default());
+    st3.flush(&mut late_enc);
+    assert!(st3.has_oversized_in_flight());
+
+    // Evict the pool to `Cold` with 60 empty flushes before submitting `late_enc`.
+    for _ in 0..oversized::OVERSIZED_IDLE_FLUSHES {
+        let mut empty_enc = device.create_command_encoder(&Default::default());
+        st3.flush(&mut empty_enc);
+        drop(empty_enc);
+    }
+    let sub = queue.submit([late_enc.finish()]);
+    device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
+    assert_eq!(st3.lost(), 0, "late return after eviction must not increment lost()");
+    assert!(!st3.has_oversized_in_flight(), "in-flight clears after late completion");
+    {
+        let s = st3.lock();
+        assert!(s.oversized_free.is_empty());
+        assert!(
+            matches!(s.returned.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "late-returned oversized chunk drops inside callback instead of queuing in returned",
+        );
+    }
+
+    // 4. Non-poolable (> OVERSIZED_KEEP_BYTES) one-shot uploads do NOT keep an older pool warm.
+    let buf_big = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging non-poolable test"),
+        size: 24 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let huge = vec![0x99u8; 24 << 20];
+    let st4 = Staging::new(&device, &queue);
+    for _ in 0..2 {
+        st4.write_buffer(&buf_big, 0, &big);
+        flush_and_wait(&device, &queue, &st4);
+    }
+    assert_eq!(kept_oversized(&st4), (1, 8 << 20));
+    for expected_idle in 1..=2 {
+        st4.write_buffer(&buf_big, 0, &huge);
+        flush_and_wait(&device, &queue, &st4);
+        assert_eq!(
+            st4.lock().oversized,
+            oversized::State::IdleCounting { idle_flushes: expected_idle },
+            "non-poolable one-shot upload must advance idle_flushes instead of refreshing pool",
+        );
+    }
+    for _ in 2..oversized::OVERSIZED_IDLE_FLUSHES {
+        let mut empty_enc = device.create_command_encoder(&Default::default());
+        st4.flush(&mut empty_enc);
+        drop(empty_enc);
+    }
+    assert_eq!(kept_oversized(&st4), (0, 0), "older 8 MiB chunk ages out under non-poolable uploads");
 }
 
 #[test]

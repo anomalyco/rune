@@ -30,7 +30,7 @@ const _: () = assert!(size_of::<ProcessMemoryCountersEx>() == 44);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ProcessMemoryCountersEx>() == 80);
 
-/// Win32 `PROCESS_MEMORY_COUNTERS_EX2` (`psapi.h`, Windows 10 1903+ / Windows 11).
+/// Win32 `PROCESS_MEMORY_COUNTERS_EX2` (`psapi.h`, Windows 10 22H2 / Windows 11 22H2 (September 2023 CU)).
 ///
 /// Extends [`ProcessMemoryCountersEx`] with `PrivateWorkingSetSize` (`SIZE_T`, matching Windows
 /// Task Manager's Memory column) and `SharedCommitUsage` (`ULONG64`).

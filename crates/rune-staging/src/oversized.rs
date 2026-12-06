@@ -48,7 +48,7 @@ pub(crate) enum Event {
     /// An oversized write (`size > KEEP_CHUNK_MAX`) is being staged.
     /// `poolable` is true iff its aligned allocation fits within `OVERSIZED_KEEP_BYTES`.
     OversizedWrite { poolable: bool },
-    /// A flush/submit completed; `had_oversized` is true iff it encoded an oversized chunk.
+    /// A flush/submit completed; `had_oversized` is true iff it encoded a poolable oversized chunk.
     Flush { had_oversized: bool },
     /// Explicit trim (`Staging::trim` or `Staging::trim_oversized`, e.g. at window rest).
     Trim,

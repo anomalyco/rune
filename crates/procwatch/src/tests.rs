@@ -173,11 +173,12 @@ fn usage_reads_windows_memory_counters() {
     let resident = u.resident.unwrap();
     let peak = u.resident_peak.unwrap();
     let private = u.private_commit.unwrap();
-    let pws = u.anonymous_resident.unwrap();
     assert!(resident > 0, "{u:?}");
     assert!(peak >= resident, "{u:?}");
     assert!(private > 0, "{u:?}");
-    assert!(pws > 0 && pws <= resident, "{u:?}");
+    if let Some(pws) = u.anonymous_resident {
+        assert!(pws > 0 && pws <= resident, "{u:?}");
+    }
     let cpu_before = u.cpu_time.unwrap();
     assert_cpu_time_advances(cpu_before);
     assert_eq!(u.footprint, None);
@@ -377,6 +378,7 @@ fn windows_cpu_time_conversion_and_failure_isolation() {
     // CPU time read failure preserves memory counters.
     let mem_only = usage::windows::read_usage_with(
         |ptr, cb| {
+            assert_eq!(cb as usize, std::mem::size_of::<usage::windows::ProcessMemoryCountersEx2>());
             let p = ptr.cast::<usage::windows::ProcessMemoryCountersEx2>();
             // SAFETY: `read_with` first passes a zero-initialized `ProcessMemoryCountersEx2` buffer.
             unsafe {

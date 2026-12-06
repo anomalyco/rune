@@ -21,13 +21,14 @@ pub struct Usage {
     pub resident_peak: Option<u64>,
     /// Committed private memory in bytes (Windows `PrivateUsage`).
     pub private_commit: Option<u64>,
-    /// Private/anonymous resident memory in bytes: resident pages not shared with other processes.
+    /// Private/anonymous resident memory in bytes.
     ///
     /// - Windows: `PrivateWorkingSetSize` from `PROCESS_MEMORY_COUNTERS_EX2` (matches Task
-    ///   Manager's Memory column; includes private copy-on-write dirtied pages in addition to
-    ///   private anonymous allocations). `None` on older Windows builds without `EX2`.
+    ///   Manager's Memory column; resident pages private to the process, including private
+    ///   copy-on-write dirtied pages in addition to private anonymous allocations). `None` on
+    ///   older Windows builds without `EX2`.
     /// - Linux: `RssAnon` from `/proc/self/status` (anonymous resident pages, excluding
-    ///   file-backed mappings).
+    ///   file-backed mappings; may still include fork-shared copy-on-write anonymous pages).
     /// - macOS: `None` (use [`Self::footprint`]).
     pub anonymous_resident: Option<u64>,
     /// Open file descriptors, when available without walking threads.
