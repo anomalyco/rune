@@ -105,10 +105,9 @@ pub(super) fn key_modifier_state(
     state: &xkb::State,
     masks: ResolvedModMasks,
 ) -> crate::KeyModifierState {
-    let effective = xkb::STATE_MODS_EFFECTIVE;
-    let eff = state.serialize_mods(effective);
-    let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, effective);
-    let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, effective);
+    let eff = state.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
+    let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_EFFECTIVE);
+    let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, xkb::STATE_MODS_EFFECTIVE);
     let scroll_led = state.keymap().led_get_index(xkb::LED_NAME_SCROLL);
     let scroll_lock = masks.scroll_lock_active(eff)
         || (scroll_led != xkb::LED_INVALID && state.led_index_is_active(scroll_led));
