@@ -35,7 +35,8 @@ pub(crate) struct Store {
 
 #[derive(Debug)]
 struct Slots {
-    current: Arc<BufferRaw>,
+    /// `None` when the initial Metal buffer allocation failed inside an error scope.
+    current: Option<Arc<BufferRaw>>,
     /// Writes made so far, which numbers them.
     writes: u64,
     /// The latest writes' numbers and ranges.
@@ -54,7 +55,8 @@ fn idle(raw: &Arc<BufferRaw>) -> bool { Arc::strong_count(raw) == 1 }
 
 impl Slots {
     fn write(&mut self, offset: u64, data: &[u8]) {
-        self.current.write(offset, data);
+        let Some(current) = &self.current else { return };
+        current.write(offset, data);
         self.writes += 1;
         self.log.push_back((self.writes, offset..offset + data.len() as u64));
         if self.log.len() > LOG { self.log.pop_front(); }
@@ -62,8 +64,8 @@ impl Slots {
 
     /// The span written since a storage holding `held` writes: everything if the log has lost
     /// some of them.
-    fn missed(&self, held: u64) -> Range<u64> {
-        if self.log.front().is_none_or(|(at, _)| *at > held + 1) && held < self.writes { return 0..self.current.size }
+    fn missed(&self, held: u64, size: u64) -> Range<u64> {
+        if self.log.front().is_none_or(|(at, _)| *at > held + 1) && held < self.writes { return 0..size }
         self.log.iter().filter(|(at, _)| *at > held).fold(0..0, |hull, (_, r)| {
             if hull.is_empty() { r.clone() } else { hull.start.min(r.start)..hull.end.max(r.end) }
         })
@@ -74,21 +76,34 @@ impl Store {
     pub(super) fn new(raw: BufferRaw) -> Self {
         let size = raw.size;
         let slots = Slots {
-            current: Arc::new(raw), writes: 0, log: VecDeque::new(), spares: VecDeque::new(), swaps: 0,
+            current: Some(Arc::new(raw)), writes: 0, log: VecDeque::new(), spares: VecDeque::new(), swaps: 0,
             #[cfg(test)]
             copied: 0,
         };
         Store { slots: Mutex::new(slots), pinned: AtomicBool::new(false), size }
     }
 
-    /// The storage commands recorded now read and write.
-    pub(super) fn current(&self) -> Arc<BufferRaw> { self.slots.lock().current.clone() }
+    /// An invalid store for a buffer whose Metal allocation returned `nil`.
+    pub(super) fn invalid(size: u64) -> Self {
+        let slots = Slots {
+            current: None, writes: 0, log: VecDeque::new(), spares: VecDeque::new(), swaps: 0,
+            #[cfg(test)]
+            copied: 0,
+        };
+        Store { slots: Mutex::new(slots), pinned: AtomicBool::new(false), size }
+    }
+
+    /// Whether this store holds a live Metal buffer.
+    pub(super) fn is_valid(&self) -> bool { self.slots.lock().current.is_some() }
+
+    /// The storage commands recorded now read and write, or `None` if allocation failed.
+    pub(super) fn current(&self) -> Option<Arc<BufferRaw>> { self.slots.lock().current.clone() }
 
     /// Every storage's size in bytes.
     pub(super) fn size(&self) -> u64 { self.size }
 
     /// Notes that the GPU writes this buffer, which pins its storage.
-    pub(super) fn gpu_write(&self) -> Arc<BufferRaw> {
+    pub(super) fn gpu_write(&self) -> Option<Arc<BufferRaw>> {
         self.pinned.store(true, Ordering::Relaxed);
         self.current()
     }
@@ -103,7 +118,7 @@ impl Store {
             // Buffers that completed since the last submit still hold their keep lists.
             if retired { shared.reap(); }
             let mut slots = self.slots.lock();
-            if idle(&slots.current) {
+            if slots.current.as_ref().is_some_and(idle) {
                 slots.write(offset, data);
                 return true;
             }
@@ -112,33 +127,40 @@ impl Store {
     }
 
     /// Writes `data` at `offset` for the commands recorded from now on; those recorded before
-    /// keep reading the old bytes. False if the buffer is pinned, or if `may_swap`, asked under
-    /// the store's lock, says the old storage must take the write too, so it must be staged.
+    /// keep reading the old bytes. False if the buffer is invalid, pinned, spare allocation
+    /// returns `nil`, or `may_swap`, asked under the store's lock, says the old storage must take
+    /// the write too, so it must be staged.
     pub(super) fn write_ahead(&self, shared: &Shared, offset: u64, data: &[u8], may_swap: impl FnOnce() -> bool) -> bool {
         assert!(offset.checked_add(data.len() as u64).is_some_and(|end| end <= self.size), "a write past the end of a buffer");
         if self.pinned() { return false }
         if self.write_idle(shared, offset, data) { return true }
         let mut slots = self.slots.lock();
-        if !may_swap() { return false }
+        if slots.current.is_none() || !may_swap() { return false }
         let size = self.size;
         let (next, held) = match slots.spares.iter().position(|(raw, _)| idle(raw)) {
             Some(i) => slots.spares.remove(i).expect("a spare"),
             None => {
-                let fresh = BufferRaw::new(shared, size, None);
+                let Some(fresh) = BufferRaw::new(shared, size, None) else { return false };
                 #[cfg(debug_assertions)]
-                if let Some(label) = slots.current.raw.label() { fresh.raw.setLabel(Some(&label)); }
+                if let Some(current) = &slots.current
+                    && let Some(label) = current.raw.label()
+                {
+                    fresh.raw.setLabel(Some(&label));
+                }
                 (Arc::new(fresh), u64::MAX)
             }
         };
-        let missed = if held == u64::MAX { 0..size } else { slots.missed(held) };
+        let missed = if held == u64::MAX { 0..size } else { slots.missed(held, size) };
         let end = offset + data.len() as u64; // in bounds, checked on entry
         // Only what the write leaves: a write over everything it missed copies nothing.
         let (before, after) = (missed.start..missed.end.min(offset), missed.start.max(end)..missed.end);
         #[cfg(test)] { slots.copied += before.end.saturating_sub(before.start) + after.end.saturating_sub(after.start); }
-        next.copy_from(&slots.current, before);
-        next.copy_from(&slots.current, after);
+        if let Some(current) = &slots.current {
+            next.copy_from(current, before);
+            next.copy_from(current, after);
+        }
         let held = slots.writes;
-        let old = std::mem::replace(&mut slots.current, next);
+        let Some(old) = slots.current.replace(next) else { unreachable!("checked above") };
         slots.spares.push_back((old, held));
         if slots.spares.len() > SPARES { slots.spares.pop_front(); }
         slots.write(offset, data);

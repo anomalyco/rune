@@ -14,7 +14,7 @@ use wgpu::naga::{self, back::msl};
 use crate::lazy_init::SubresourceRange;
 use super::resource::{Live, MetalBuffer, MetalSampler, MetalView, TextureRaw};
 use super::store::Store;
-use super::{Obj, send_sync};
+use super::{Obj, Shared, send_sync};
 
 /// The stages a pipeline binds resources for: vertex and fragment for render pipelines, then compute.
 pub(super) const STAGES: [wgpu::ShaderStages; 3] = [wgpu::ShaderStages::VERTEX, wgpu::ShaderStages::FRAGMENT, wgpu::ShaderStages::COMPUTE];
@@ -34,6 +34,8 @@ pub(super) struct Counts {
 pub(crate) struct BindGroupLayout {
     /// Sorted by binding.
     entries: Arc<[wgpu::BindGroupLayoutEntry]>,
+    /// `false` when returned from an out-of-bounds `get_bind_group_layout` inside an error scope.
+    valid: bool,
 }
 
 #[derive(Debug)]
@@ -52,10 +54,17 @@ pub(crate) struct LayoutRaw {
 }
 
 impl LayoutRaw {
-    /// Group `index`'s layout, as a pipeline made with this layout hands it out.
-    pub(super) fn group(&self, index: u32) -> DispatchBindGroupLayout {
-        let entries = self.groups.get(index as usize).unwrap_or_else(|| panic!("no bind group {index} in the pipeline's layout")).clone();
-        DispatchBindGroupLayout::custom(BindGroupLayout { entries })
+    /// Group `index`'s layout, as a pipeline made with this layout hands it out. Reports a
+    /// validation error and returns an invalid empty layout if `index` is out of bounds.
+    pub(super) fn group(&self, shared: &Shared, index: u32) -> DispatchBindGroupLayout {
+        let (entries, valid) = match self.groups.get(index as usize) {
+            Some(entries) => (entries.clone(), true),
+            None => {
+                shared.report(wgpu::ErrorFilter::Validation, format!("no bind group {index} in the pipeline's layout"));
+                (Arc::from([]), false)
+            }
+        };
+        DispatchBindGroupLayout::custom(BindGroupLayout { entries, valid })
     }
 }
 
@@ -66,6 +75,8 @@ pub(crate) struct BindGroup {
 
 #[derive(Debug, Default)]
 pub(crate) struct GroupRaw {
+    /// `true` when created from an invalid layout or referencing any failed buffer, view, or sampler.
+    pub(super) invalid: bool,
     pub(super) stages: [StageBinds; 3],
     /// Storage buffers' bound lengths by binding, which the sizes buffer reports.
     pub(super) sizes: Vec<(u32, u32)>,
@@ -131,7 +142,7 @@ impl BindGroupLayout {
         let mut entries = desc.entries.to_vec();
         entries.sort_by_key(|e| e.binding);
         if entries.iter().any(|e| e.count.is_some()) { super::unsupported!("binding arrays") }
-        BindGroupLayout { entries: entries.into() }
+        BindGroupLayout { entries: entries.into(), valid: true }
     }
 }
 
@@ -188,6 +199,9 @@ impl PipelineLayoutInterface for PipelineLayout {}
 impl BindGroup {
     pub(crate) fn new(desc: &wgpu::BindGroupDescriptor<'_>, live: Live) -> Self {
         let layout = desc.layout.as_custom::<BindGroupLayout>().expect("a Metal bind group layout");
+        if !layout.valid {
+            return BindGroup { raw: Arc::new(GroupRaw { invalid: true, live: Some(live), ..GroupRaw::default() }) };
+        }
         let mut group = GroupRaw { live: Some(live), ..GroupRaw::default() };
         let mut counts = [Counts::default(); 3];
         let mut dynamic = 0;
@@ -208,12 +222,20 @@ impl BindGroup {
                 match resource {
                     wgpu::BindingResource::Buffer(b) => {
                         let store = b.buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").store.clone();
-                        if slot.mutable { store.gpu_write(); }
+                        if !store.is_valid() {
+                            group.invalid = true;
+                            continue;
+                        }
+                        if slot.mutable { drop(store.gpu_write()); }
                         binds.buffers.push(BufferBind { slot: slot.buffer.unwrap(), store, offset: b.offset, dynamic: dynamic_index });
                     }
                     wgpu::BindingResource::TextureView(v) => {
                         let view = &v.as_custom::<MetalView>().expect("a Metal texture view").raw;
-                        binds.textures.push((slot.texture.unwrap(), view.raw.clone()));
+                        let Some(raw) = &view.raw else {
+                            group.invalid = true;
+                            continue;
+                        };
+                        binds.textures.push((slot.texture.unwrap(), raw.clone()));
                         if let Some(uses) = &view.uses && !group.texture_uses.iter().any(|u| Arc::ptr_eq(u, uses)) {
                             group.texture_uses.push(uses.clone());
                         }
@@ -226,7 +248,11 @@ impl BindGroup {
                     }
                     wgpu::BindingResource::Sampler(sampler) => {
                         let Some(msl::BindSamplerTarget::Resource(at)) = slot.sampler else { unreachable!() };
-                        binds.samplers.push((at, sampler.as_custom::<MetalSampler>().expect("a Metal sampler").raw.0.clone()));
+                        let Some(raw) = &sampler.as_custom::<MetalSampler>().expect("a Metal sampler").raw.0 else {
+                            group.invalid = true;
+                            continue;
+                        };
+                        binds.samplers.push((at, raw.clone()));
                     }
                     other => super::unsupported!("bind group resource {other:?}"),
                 }

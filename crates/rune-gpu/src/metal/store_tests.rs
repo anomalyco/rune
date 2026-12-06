@@ -191,7 +191,7 @@ fn a_queue_write_behind_submitted_work_swaps_rather_than_stages() {
     let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
     // Holds the GPU until the end, so the first copy is still waiting when the write comes.
     let gate = shared.device.newSharedEvent().unwrap();
-    let wait = shared.command_buffer();
+    let wait = shared.command_buffer().unwrap();
     wait.encodeWaitForEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*gate), 1);
     wait.commit();
     let source = buffer(&device, 16, B::COPY_SRC | B::COPY_DST);
@@ -230,7 +230,7 @@ fn a_mapped_range_keeps_its_storage_in_use() {
         assert!(!store.write_idle(shared, 0, &[2; 16]), "no write in place under a mapping");
         assert!(store.write_ahead(shared, 0, &[3; 16], || true), "a write ahead swaps storage instead");
         // Holds the new storage as a recorded command would, so the next write swaps again.
-        let busy = metal.raw();
+        let busy = metal.raw().unwrap();
         assert!(store.write_ahead(shared, 0, &[4; 8], || true));
         assert_eq!(store.swaps().1, 2);
         drop(busy);
@@ -249,7 +249,7 @@ fn a_mapped_range_keeps_its_storage_in_use() {
 fn a_range_is_checked_without_overflow() {
     let (device, _queue) = gpu();
     let source = buffer(&device, 16, wgpu::BufferUsages::COPY_DST);
-    let raw = source.as_custom::<MetalBuffer>().unwrap().raw();
+    let raw = source.as_custom::<MetalBuffer>().unwrap().raw().unwrap();
     assert!(raw.fits(0, 16) && raw.fits(16, 0) && raw.fits(15, 1));
     assert!(!raw.fits(0, 17) && !raw.fits(16, 1) && !raw.fits(u64::MAX, 1) && !raw.fits(u64::MAX, 0));
 }
@@ -259,7 +259,7 @@ fn a_range_is_checked_without_overflow() {
 fn a_write_whose_end_overflows_is_refused() {
     let (device, _queue) = gpu();
     let source = buffer(&device, 16, wgpu::BufferUsages::COPY_DST);
-    source.as_custom::<MetalBuffer>().unwrap().raw().write(u64::MAX, &[1]);
+    source.as_custom::<MetalBuffer>().unwrap().raw().unwrap().write(u64::MAX, &[1]);
 }
 
 #[test]

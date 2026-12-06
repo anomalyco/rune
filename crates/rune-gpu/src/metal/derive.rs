@@ -20,12 +20,14 @@ pub(super) struct Use<'a> {
     pub(super) kind: naga::ShaderStage,
 }
 
-pub(super) fn layout(label: &str, uses: &[Use<'_>]) -> Result<Arc<LayoutRaw>, String> {
+pub(super) fn layout(uses: &[Use<'_>]) -> Result<Arc<LayoutRaw>, String> {
     let mut groups: BTreeMap<u32, BTreeMap<u32, wgpu::BindGroupLayoutEntry>> = BTreeMap::new();
     let mut immediates = 0;
     for point in uses {
         let Some(ShaderModule::Naga(ir)) = point.module.as_custom::<ShaderModule>() else {
-            super::unsupported!("{label}: a layout derived from a precompiled library's entry points")
+            return Err(super::unsupported_message(format_args!(
+                "a layout derived from a precompiled library's entry points"
+            )));
         };
         let (module, info) = ir.try_parsed()?;
         let index = entry(module, point)?;
@@ -34,7 +36,7 @@ pub(super) fn layout(label: &str, uses: &[Use<'_>]) -> Result<Arc<LayoutRaw>, St
             naga::ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
             naga::ShaderStage::Fragment => wgpu::ShaderStages::FRAGMENT,
             naga::ShaderStage::Compute => wgpu::ShaderStages::COMPUTE,
-            other => super::unsupported!("{other:?} shaders"),
+            other => return Err(super::unsupported_message(format_args!("{other:?} shaders"))),
         };
         for (handle, var) in module.global_variables.iter() {
             if used[handle].is_empty() { continue }
@@ -46,7 +48,7 @@ pub(super) fn layout(label: &str, uses: &[Use<'_>]) -> Result<Arc<LayoutRaw>, St
             if binding.group >= 8 {
                 return Err(format!("bind group {} exceeds maximum (8)", binding.group));
             }
-            let ty = binding_type(module, var).unwrap_or_else(|what| super::unsupported!("{label}: {what}"));
+            let ty = binding_type(module, var).map_err(|what| super::unsupported_message(format_args!("{what}")))?;
             match groups.entry(binding.group).or_default().entry(binding.binding) {
                 std::collections::btree_map::Entry::Occupied(mut existing) => {
                     if existing.get().ty != ty {
