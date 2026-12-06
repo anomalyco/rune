@@ -156,6 +156,7 @@ impl Host {
             w.native.present = present;
             w.native.prime.stop();
             w.reset_launch_display();
+            w.reset_present_drain();
             w.note_surface_configured();
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);

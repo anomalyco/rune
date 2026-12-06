@@ -339,6 +339,8 @@ pub(crate) mod metal_log {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+    use crate::platform::present_drain::{PACING_RING_CAP, PacingRing};
+
     /// Bounded completion buffer and wake flag for `App::on_frame_presented` and
     /// `Tx::after_presented`, synchronized under one mutex so turning the watch off once drained
     /// never races a Metal presented handler.
@@ -374,6 +376,8 @@ pub(crate) mod metal_log {
         /// Wake the main run loop when a drawable is reported skipped during launch
         /// (`LaunchDisplay`).
         watch_skip: AtomicBool,
+        /// Recent `(seq, presentedTime)` completions for display-link queue draining.
+        pacing: Mutex<PacingRing>,
     }
 
     impl Default for Log {
@@ -398,6 +402,7 @@ pub(crate) mod metal_log {
                 skipped: AtomicU64::new(0),
                 watch: AtomicBool::new(false),
                 watch_skip: AtomicBool::new(false),
+                pacing: Mutex::new(PacingRing::default()),
             }
         }
 
@@ -422,6 +427,7 @@ pub(crate) mod metal_log {
             clock: impl FnOnce() -> (Instant, f64),
         ) -> bool {
             if self.traced { crate::sync::lock_unpoisoned(&self.presented).push((seq, at)); }
+            crate::sync::lock_unpoisoned(&self.pacing).push(seq, at);
             let mut wake = false;
             if self.callbacks.load(Ordering::Acquire) {
                 let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
@@ -478,6 +484,27 @@ pub(crate) mod metal_log {
                     .drain(..)
                     .map(|(seq, at)| (seq, metal_presented_instant(now, media_now, at))),
             );
+        }
+
+        /// Drains recent `(drawable_seq, presented_at)` completions for display-link queue
+        /// draining without heap allocation or run-loop wakes.
+        pub(crate) fn poll_pacing_with(
+            &self,
+            mut on_entry: impl FnMut(u64, Option<Instant>),
+            clock: impl FnOnce() -> (Instant, f64),
+        ) {
+            let mut raw = [(0u64, 0.0f64); PACING_RING_CAP];
+            let count = crate::sync::lock_unpoisoned(&self.pacing).drain_into(&mut raw);
+            if count == 0 { return; }
+            let (now, media_now) = clock();
+            for &(seq, at) in &raw[..count] {
+                on_entry(seq, metal_presented_instant(now, media_now, at));
+            }
+        }
+
+        /// Discards unconsumed display-link pacing completions (e.g. after surface replacement).
+        pub(crate) fn clear_pacing(&self) {
+            crate::sync::lock_unpoisoned(&self.pacing).clear();
         }
 
         /// Updates the callback watch flag directly.
@@ -588,6 +615,11 @@ pub(crate) mod metal {
         /// Drains callback completions into `out` and updates `watch`.
         pub(crate) fn poll_callbacks(&self, out: &mut Vec<(u64, Option<Instant>)>, watch: bool) {
             self.poll_and_watch_with(out, watch, media_clock);
+        }
+
+        /// Drains recent `(drawable_seq, presented_at)` completions for display-link queue draining.
+        pub(crate) fn poll_pacing(&self, on_entry: impl FnMut(u64, Option<Instant>)) {
+            self.poll_pacing_with(on_entry, media_clock);
         }
     }
 

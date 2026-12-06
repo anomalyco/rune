@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use super::present_drain::{PresentDrain, TickDecision};
 use crate::frame::surface_stats::Pacing;
 use crate::machine::Effects;
 use crate::time::Instant;
@@ -521,6 +522,7 @@ pub(crate) struct DisplayLinkCore {
     focused: bool,
     steering: Steering,
     urgent: UrgentAdmission,
+    drain: PresentDrain,
 }
 
 impl DisplayLinkCore {
@@ -537,6 +539,7 @@ impl DisplayLinkCore {
             focused: true,
             steering: Steering::Ambient,
             urgent: UrgentAdmission::Idle,
+            drain: PresentDrain::new(),
         }
     }
 
@@ -582,7 +585,12 @@ impl DisplayLinkCore {
     pub(crate) fn refresh_hz(&self) -> f64 { 1.0 / self.frame_period().as_secs_f64() }
 
     pub(crate) fn set_period(&mut self, period: Duration) {
-        if !period.is_zero() { self.period = period; }
+        if !period.is_zero() {
+            if self.period.abs_diff(period) > Duration::from_millis(1) {
+                self.drain.reset_for_display();
+            }
+            self.period = period;
+        }
     }
 
     pub(crate) fn set_capped(&mut self, capped: bool) { self.capped = capped; }
@@ -669,13 +677,54 @@ impl DisplayLinkCore {
 
     pub(crate) fn stop(&mut self) -> Effects<LinkEffect> {
         let _ = self.take_urgent();
+        self.drain.reset_queue();
         step(&mut self.state, LinkEvent::Stop)
     }
+
+    pub(crate) fn note_submitted(&mut self, drawable_seq: u64, target: Instant, cpu_work: Duration) {
+        self.drain.record_submitted(drawable_seq, target, cpu_work, self.period);
+    }
+
+    pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
+        self.drain.record_presented(drawable_seq, presented_at, self.period);
+    }
+
+    pub(crate) fn note_transactional_frame(&mut self) {
+        self.drain.cancel_pending_skip();
+    }
+
+    pub(crate) fn reset_drain(&mut self) {
+        self.drain.reset_queue();
+    }
+
+    pub(crate) fn reset_display_drain(&mut self) {
+        self.drain.reset_for_display();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain(&self) -> &PresentDrain { &self.drain }
 
     pub(crate) fn claim(&mut self, tick: Option<Instant>, now: Instant) -> Opportunity {
         let period = self.frame_period_at(now);
         let urgent = self.take_urgent();
         let next = match opportunity_paced(tick, self.last_present, self.last_target, now, period, self.period) {
+            Opportunity::Tick(target) => {
+                let was_rested = rested(self.last_present, self.last_target, now, self.period);
+                match self.drain.on_tick_opportunity(self.last_target, target, self.period, was_rested, urgent) {
+                    TickDecision::Draw => Opportunity::Tick(target),
+                    TickDecision::Skip => {
+                        // Reserve this skipped vsync slot for the queued drawable draining out of
+                        // CAMetalLayer's FIFO so a mid-refresh wake cannot slip Opportunity::Now
+                        // into the gap before the next tick.
+                        self.last_target = Some(target);
+                        return Opportunity::Wait;
+                    }
+                }
+            }
+            Opportunity::Now => {
+                self.drain.on_gap();
+                Opportunity::Now
+            }
             Opportunity::Wait if urgent => Opportunity::UrgentNow,
             other => other,
         };
@@ -695,6 +744,13 @@ impl DisplayLinkCore {
 
     pub(crate) fn presented(&mut self, at: Instant) {
         self.last_present = Some(at);
+        // A frame submitted after its target cannot scan out before `at`; advance `last_target`
+        // so a stale tick cannot immediately stack a second drawable behind a late frame.
+        if let Some(target) = &mut self.last_target
+            && at > *target
+        {
+            *target = at;
+        }
         let _ = step_steering(&mut self.steering, SteeringEvent::Presented { at });
     }
 }

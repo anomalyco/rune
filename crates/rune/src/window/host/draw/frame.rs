@@ -101,6 +101,7 @@ impl FrameHost for WindowFrame<'_> {
             } else {
                 let opp = {
                     let _dl = StageGuard::enter(FrameStage::DisplayLink);
+                    if let Some(log) = l.native.present_log.as_ref() { log.poll_pacing(|seq, at| pacing.note_presented(seq, at)); }
                     pacing.next_frame()
                 };
                 let Some(target) = opp.target() else { return Gate::Skip };
@@ -579,12 +580,10 @@ impl FrameHost for WindowFrame<'_> {
         let menu_scheme = self.host.effective_menu_scheme();
         let Some(l) = self.host.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
-        if !self.state.hidden
-            && self.host.app.rt().has_pending_after_presented()
-            && l.native.present.is_some()
-            && let Some(log) = l.native.present_log.as_ref()
         {
-            log.set_after_presented_active(true);
+            self.state.transactional = l.native.materials.presents_with_transaction();
+            if !self.state.hidden && self.host.app.rt().has_pending_after_presented() && l.native.present.is_some()
+                && let Some(log) = l.native.present_log.as_ref() { log.set_after_presented_active(true); }
         }
         l.backoff_step(BackoffEvent::Presented);
         if self.state.hidden { l.hidden_pace.rendered(now); }
@@ -655,6 +654,7 @@ impl FrameHost for WindowFrame<'_> {
         if let Some(l) = self.host.win.as_mut() {
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
             if let Some(pacing) = &mut l.native.pacing { pacing.presented(submitted); }
+            l.note_frame_submitted(self.state.drawable, self.state.target, submitted.saturating_duration_since(self.state.report_started.unwrap_or(now)), self.state.hidden, self.state.live_resize, self.state.transactional);
             // A display link that couldn't be made while the displays slept: they're back.
             if !self.state.hidden && l.native.pacing.is_none() && !self.host.pacing_waits {
                 l.native.pacing = crate::platform::display_link::DisplayLink::retry(&l.window, self.host.frame_wake.clone())

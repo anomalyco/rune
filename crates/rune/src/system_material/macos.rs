@@ -132,6 +132,10 @@ impl Materials {
         )
     }
 
+    /// Whether the Metal layer currently presents inside Core Animation transactions
+    /// (`presentsWithTransaction = YES`).
+    pub(crate) fn presents_with_transaction(&self) -> bool { self.flag.get().written() }
+
     /// Whether `present` would only present: no material views to move with the drawable, and
     /// the layer presents without transactions, so the present can happen on another thread.
     pub(crate) fn presents_plainly(&self) -> bool {
