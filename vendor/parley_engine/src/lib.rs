@@ -130,6 +130,7 @@ pub use shape::shaper::{FontInstance, FontInstanceRef, FontSelector, ShapeOption
 #[cfg(feature = "std")]
 std::thread_local! {
     static BYTE_ORDER_LTR: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static NO_WRAP_ANALYSIS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// Runs `f` with UAX #9 bidirectional resolution bypassed inside [`Analyzer::analyze`]
@@ -163,6 +164,45 @@ pub(crate) fn is_byte_order_ltr() -> bool {
     #[cfg(feature = "std")]
     {
         BYTE_ORDER_LTR.with(core::cell::Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
+/// Runs `f` with line, word, and dictionary boundary segmentation bypassed inside
+/// [`Analyzer::analyze`] (Rune: vendor/parley_engine.patch) for non-wrapping single-line display
+/// layouts such as terminal `GridRow`s. Grapheme boundaries are preserved (computed directly for
+/// ASCII and via ICU4X `GraphemeClusterSegmenter` for non-ASCII) so font selection and shaping
+/// match full analysis identically. Needs `std`.
+pub fn with_no_wrap_analysis<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    if !enabled {
+        return f();
+    }
+    #[cfg(feature = "std")]
+    {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                NO_WRAP_ANALYSIS.with(|c| c.set(self.0));
+            }
+        }
+        let prev = NO_WRAP_ANALYSIS.with(|c| c.replace(true));
+        let _reset = Reset(prev);
+        f()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        f()
+    }
+}
+
+#[inline]
+pub(crate) fn is_no_wrap_analysis() -> bool {
+    #[cfg(feature = "std")]
+    {
+        NO_WRAP_ANALYSIS.with(core::cell::Cell::get)
     }
     #[cfg(not(feature = "std"))]
     {
