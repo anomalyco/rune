@@ -1,11 +1,12 @@
-//! Windows process memory counters via `K32GetProcessMemoryInfo`.
+//! Windows process memory and CPU counters via `K32GetProcessMemoryInfo` and `GetProcessTimes`.
 
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
 use std::mem::{MaybeUninit, size_of};
+use std::time::Duration;
 
-use super::Usage;
+use super::{Usage, filetimes_100ns_to_duration};
 
 /// Win32 `PROCESS_MEMORY_COUNTERS_EX` (`psapi.h`).
 #[repr(C)]
@@ -29,6 +30,16 @@ const _: () = assert!(size_of::<ProcessMemoryCountersEx>() == 44);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ProcessMemoryCountersEx>() == 80);
 
+/// Win32 `FILETIME` (`minwindef.h`): 100-nanosecond intervals split into low/high 32-bit halves.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FileTime {
+    pub dw_low_date_time: u32,
+    pub dw_high_date_time: u32,
+}
+
+const _: () = assert!(size_of::<FileTime>() == 8);
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
@@ -37,14 +48,27 @@ unsafe extern "system" {
         ppsmem_counters: *mut ProcessMemoryCountersEx,
         cb: u32,
     ) -> i32;
+    fn GetProcessTimes(
+        process: *mut c_void,
+        creation_time: *mut FileTime,
+        exit_time: *mut FileTime,
+        kernel_time: *mut FileTime,
+        user_time: *mut FileTime,
+    ) -> i32;
 }
 
 pub(crate) fn usage() -> Usage {
-    read_with(|ptr, cb| {
+    let mut out = read_with(|ptr, cb| {
         // SAFETY: `GetCurrentProcess` returns a pseudo-handle that must not be closed.
         // `ptr` points to a valid `ProcessMemoryCountersEx` buffer of `cb` bytes.
         unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), ptr, cb) }
-    })
+    });
+    out.cpu_time = read_cpu_time_with(|creation, exit, kernel, user| {
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that must not be closed.
+        // All four pointers refer to distinct, valid `FileTime` stack buffers.
+        unsafe { GetProcessTimes(GetCurrentProcess(), creation, exit, kernel, user) }
+    });
+    out
 }
 
 pub(crate) fn read_with(
@@ -67,4 +91,30 @@ pub(crate) fn read_with(
         private_commit: (counters.cb >= cb).then_some(counters.private_usage as u64),
         ..Usage::default()
     }
+}
+
+pub(crate) fn read_cpu_time_with(
+    call: impl FnOnce(*mut FileTime, *mut FileTime, *mut FileTime, *mut FileTime) -> i32,
+) -> Option<Duration> {
+    let mut creation = MaybeUninit::<FileTime>::zeroed();
+    let mut exit = MaybeUninit::<FileTime>::zeroed();
+    let mut kernel = MaybeUninit::<FileTime>::zeroed();
+    let mut user = MaybeUninit::<FileTime>::zeroed();
+    if call(
+        creation.as_mut_ptr(),
+        exit.as_mut_ptr(),
+        kernel.as_mut_ptr(),
+        user.as_mut_ptr(),
+    ) == 0
+    {
+        return None;
+    }
+    // SAFETY: buffers were zero-initialized before the call and `call` reported success.
+    let (kernel, user) = unsafe { (kernel.assume_init(), user.assume_init()) };
+    Some(filetimes_100ns_to_duration(
+        kernel.dw_low_date_time,
+        kernel.dw_high_date_time,
+        user.dw_low_date_time,
+        user.dw_high_date_time,
+    ))
 }

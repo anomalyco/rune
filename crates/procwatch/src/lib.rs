@@ -4,8 +4,9 @@
 //!   peak, resident size, total CPU including threads that have exited, open file descriptors,
 //!   and each live thread's name and CPU. [`snapshot_of`] reads the same of another process of
 //!   this user, with no task port, so it works on a hardened release build.
-//! - [`usage`]: just the footprint, its peak, resident size and open files, without walking
-//!   threads or touching the heap counters: cheap enough for a recorder to sample every second.
+//! - [`usage`]: process memory, cumulative CPU time, and (on macOS) open files without walking
+//!   threads or touching the heap counters: cheap enough for a recorder or panel to sample every
+//!   second. [`CpuMeter`] turns consecutive samples into `%` of available cores.
 //! - [`alloc::Counting`]: an optional counting global allocator for dev builds and tests.
 //! - [`Gauge`]: named byte counts for memory the allocator never sees (pixel buffers,
 //!   IOSurfaces, GPU textures). With both, [`Snapshot::unaccounted`] is the footprint nothing
@@ -16,8 +17,8 @@
 //!   hands each warning to a callback.
 //! - [`serve`]: a fresh snapshot as JSON on a loopback port, for a dev panel or `curl`.
 //!
-//! [`usage`] reads process memory on macOS, Windows, and Linux; [`snapshot`] and [`watch`]
-//! are macOS-only for now and return `None` / no-op elsewhere.
+//! [`usage`] reads process memory and CPU time on macOS, Windows, and Linux; [`snapshot`] and
+//! [`watch`] are macOS-only for now and return `None` / no-op elsewhere.
 
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
@@ -28,6 +29,7 @@ mod usage;
 pub use gauge::Gauge;
 pub use gauge::Lease;
 pub use gauge::gauges;
+pub use usage::CpuMeter;
 pub use usage::Usage;
 pub use usage::usage;
 
@@ -197,9 +199,15 @@ pub(crate) fn macos_usage() -> Usage {
     let pid = std::process::id() as i32;
     let mut out = Usage { fds: open_fds(pid), ..Usage::default() };
     if let Some(u) = rusage(pid) {
+        let (numer, denom) = mach_timebase();
         out.footprint = Some(u.ri_phys_footprint);
         out.footprint_peak = Some(u.ri_lifetime_max_phys_footprint);
         out.resident = Some(u.ri_resident_size);
+        out.cpu_time = Some(usage::mach_ticks_to_duration(
+            u128::from(u.ri_user_time) + u128::from(u.ri_system_time),
+            numer,
+            denom,
+        ));
     }
     out
 }
@@ -240,7 +248,7 @@ fn open_fds(pid: i32) -> Option<u32> {
 /// `rusage_info` times are mach ticks (nanoseconds on Intel, 125/3 ns on Apple silicon).
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn ticks_to_seconds() -> f64 {
+fn mach_timebase() -> (u32, u32) {
     #[repr(C)]
     struct Timebase {
         numer: u32,
@@ -249,10 +257,23 @@ fn ticks_to_seconds() -> f64 {
     unsafe extern "C" {
         fn mach_timebase_info(info: *mut Timebase) -> i32;
     }
-    let mut base = Timebase { numer: 0, denom: 0 };
-    // SAFETY: fills `base`.
-    unsafe { mach_timebase_info(&mut base) };
-    if base.denom == 0 { 1e-9 } else { base.numer as f64 / base.denom as f64 / 1e9 }
+    static BASE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| {
+        let mut base = Timebase { numer: 0, denom: 0 };
+        // SAFETY: fills `base`.
+        let status = unsafe { mach_timebase_info(&mut base) };
+        if status == 0 && base.numer > 0 && base.denom > 0 {
+            (base.numer, base.denom)
+        } else {
+            (1, 1)
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn ticks_to_seconds() -> f64 {
+    let (numer, denom) = mach_timebase();
+    f64::from(numer) / f64::from(denom) / 1e9
 }
 
 #[derive(Clone, Debug)]

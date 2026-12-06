@@ -1,6 +1,8 @@
-//! Linux `/proc/self/status` memory counter parser.
+//! Linux `/proc/self/status` memory counter parser and process CPU time reader.
 
 use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use super::Usage;
 
@@ -9,10 +11,26 @@ const READ_BUF: usize = 4096;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn usage() -> Usage {
-    match std::fs::File::open("/proc/self/status") {
+    let mut out = match std::fs::File::open("/proc/self/status") {
         Ok(file) => parse_proc_status_reader(file),
         Err(_) => Usage::default(),
+    };
+    out.cpu_time = read_cpu_time();
+    out
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn read_cpu_time() -> Option<Duration> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a live, writable `timespec` and `CLOCK_PROCESS_CPUTIME_ID` needs no handle.
+    let ok = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+    if ok != 0 {
+        return None;
     }
+    // `time_t` / `c_long` are `i32` on 32-bit Linux and `i64` on 64-bit Linux.
+    #[allow(clippy::useless_conversion)]
+    super::timespec_to_duration(i64::from(ts.tv_sec), i64::from(ts.tv_nsec))
 }
 
 /// Parses `VmRSS`, `VmHWM`, and `RssAnon` from a `/proc/self/status` byte stream.

@@ -64,6 +64,8 @@ fn usage_reads_memory_and_files_without_threads() {
     let footprint = u.footprint.unwrap();
     assert!(footprint > 0 && peak_keeps_up(footprint, u.footprint_peak.unwrap()), "{u:?}");
     assert!(u.resident.unwrap() > 0 && u.fds.unwrap() >= 3, "{u:?}");
+    assert!(u.cpu_time.is_some(), "{u:?}");
+    assert_eq!(u.native_memory(), Some(footprint));
     let opened: Vec<_> = (0..8).map(|_| std::fs::File::open("Cargo.toml").unwrap()).collect();
     assert!(usage().fds.unwrap() >= u.fds.unwrap() + 4);
     drop(opened);
@@ -79,6 +81,8 @@ fn usage_reads_windows_memory_counters() {
     assert!(resident > 0, "{u:?}");
     assert!(peak >= resident, "{u:?}");
     assert!(private > 0, "{u:?}");
+    assert!(u.cpu_time.is_some(), "{u:?}");
+    assert_eq!(u.native_memory(), Some(private));
     assert_eq!(u.footprint, None);
     assert_eq!(u.footprint_peak, None);
     assert_eq!(u.anonymous_resident, None);
@@ -103,6 +107,31 @@ fn windows_failed_call_never_reads_output() {
     assert_eq!(u, Usage::default());
 }
 
+#[cfg(windows)]
+#[test]
+#[allow(unsafe_code)]
+fn windows_failed_cpu_times_call_never_reads_output() {
+    let failed = usage::windows::read_cpu_time_with(|_c, _e, kernel, user| {
+        // SAFETY: `read_cpu_time_with` allocates and zero-initializes all four buffers.
+        unsafe {
+            (*kernel).dw_low_date_time = 10_000_000;
+            (*user).dw_low_date_time = 20_000_000;
+        }
+        0
+    });
+    assert_eq!(failed, None);
+
+    let ok = usage::windows::read_cpu_time_with(|_c, _e, kernel, user| {
+        // SAFETY: `read_cpu_time_with` allocates and zero-initializes all four buffers.
+        unsafe {
+            (*kernel).dw_low_date_time = 2_500_000; // 0.25s
+            (*user).dw_low_date_time = 15_000_000; // 1.50s
+        }
+        1
+    });
+    assert_eq!(ok, Some(Duration::from_millis(1750)));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn usage_reads_linux_proc_status_counters() {
@@ -112,10 +141,139 @@ fn usage_reads_linux_proc_status_counters() {
     assert!(resident > 0, "{u:?}");
     assert!(peak >= resident, "{u:?}");
     assert!(u.anonymous_resident.is_some(), "{u:?}");
+    assert!(u.cpu_time.is_some(), "{u:?}");
+    assert_eq!(u.native_memory(), Some(resident));
     assert_eq!(u.footprint, None);
     assert_eq!(u.footprint_peak, None);
     assert_eq!(u.private_commit, None);
     assert_eq!(u.fds, None);
+}
+
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+#[test]
+fn usage_cpu_time_advances_with_work_and_exited_threads() {
+    let before = usage().cpu_time.unwrap();
+    let mut meter = CpuMeter::new();
+    assert_eq!(meter.sample(usage()), None);
+
+    // Burn CPU on a worker thread that exits before the next sample so exited-thread accounting
+    // is covered too. Spin until at least 20 ms of process CPU time accumulates (exceeding
+    // Windows' 15.6 ms clock tick), with a wall-time cap so a stalled host never hangs.
+    let target = before + Duration::from_millis(20);
+    std::thread::spawn(move || {
+        let start = now();
+        let mut acc = 0u64;
+        while usage().cpu_time.is_some_and(|t| t < target) && start.elapsed() < Duration::from_secs(5) {
+            for _ in 0..50_000 {
+                acc = std::hint::black_box(acc.wrapping_add(1));
+            }
+        }
+        std::hint::black_box(acc)
+    })
+    .join()
+    .unwrap();
+
+    let after = usage();
+    let cpu_after = after.cpu_time.unwrap();
+    assert!(cpu_after > before, "expected cpu_time to advance: before={before:?} after={cpu_after:?}");
+    let pct = meter.sample(after).unwrap();
+    assert!((0.0..=100.0).contains(&pct) && pct > 0.0, "unexpected cpu percent: {pct}");
+}
+
+#[test]
+fn usage_native_memory_picks_platform_priority() {
+    let empty = Usage::default();
+    assert_eq!(empty.native_memory(), None);
+    assert_eq!(empty.cpu_time, None);
+
+    let linux_like = Usage { resident: Some(100), ..Usage::default() };
+    assert_eq!(linux_like.native_memory(), Some(100));
+
+    let windows_like = Usage { resident: Some(100), private_commit: Some(200), ..Usage::default() };
+    assert_eq!(windows_like.native_memory(), Some(200));
+
+    let macos_like = Usage {
+        resident: Some(100),
+        private_commit: Some(200),
+        footprint: Some(300),
+        ..Usage::default()
+    };
+    assert_eq!(macos_like.native_memory(), Some(300));
+}
+
+#[test]
+fn cpu_meter_computes_percent_of_available_cores_and_handles_edge_cases() {
+    assert_eq!(CpuMeter::with_cores(0).cores(), 1);
+    assert!(CpuMeter::new().cores() >= 1);
+    assert_eq!(CpuMeter::default().cores(), CpuMeter::new().cores());
+
+    let t0 = now();
+    let mut m = CpuMeter::with_cores(4);
+    assert_eq!(m.observe(t0, Duration::from_secs(10)), None);
+
+    // Duplicate or backwards timestamps return None and preserve the baseline.
+    assert_eq!(m.observe(t0, Duration::from_secs(11)), None);
+    if let Some(earlier) = t0.checked_sub(Duration::from_millis(1)) {
+        assert_eq!(m.observe(earlier, Duration::from_secs(12)), None);
+    }
+
+    // 2s CPU over 1s wall across 4 cores = 50%.
+    let pct = m.observe(t0 + Duration::from_secs(1), Duration::from_secs(12)).unwrap();
+    assert!((pct - 50.0).abs() < 1e-6, "got {pct}");
+
+    // Idle interval = 0%.
+    let idle = m.observe(t0 + Duration::from_secs(2), Duration::from_secs(12)).unwrap();
+    assert_eq!(idle, 0.0);
+
+    // Accounting overshoot (> 4s CPU in 1s on 4 cores) clamps to 100%.
+    let clamped = m.observe(t0 + Duration::from_secs(3), Duration::from_secs(17)).unwrap();
+    assert_eq!(clamped, 100.0);
+
+    // Backwards CPU reading saturates to 0% rather than underflowing.
+    let jitter = m.observe(t0 + Duration::from_secs(4), Duration::from_secs(16)).unwrap();
+    assert_eq!(jitter, 0.0);
+
+    // Missing cpu_time in Usage::default() returns None and does not disturb the baseline.
+    assert_eq!(m.sample(Usage::default()), None);
+    let after_missing = m.observe(t0 + Duration::from_secs(5), Duration::from_secs(18)).unwrap();
+    assert!((after_missing - 50.0).abs() < 1e-6, "got {after_missing}");
+
+    // Reset requires a fresh baseline.
+    m.reset();
+    assert_eq!(m.observe(t0 + Duration::from_secs(6), Duration::from_secs(20)), None);
+    let after_reset = m.observe(t0 + Duration::from_secs(7), Duration::from_secs(21)).unwrap();
+    assert!((after_reset - 25.0).abs() < 1e-6, "got {after_reset}");
+}
+
+#[test]
+fn cpu_time_conversions_are_exact() {
+    // macOS Mach ticks: Intel (1/1) and Apple silicon (125/3 -> 24 MHz).
+    assert_eq!(usage::mach_ticks_to_duration(1_500_000_000, 1, 1), Duration::from_millis(1500));
+    assert_eq!(usage::mach_ticks_to_duration(24_000_000, 125, 3), Duration::from_secs(1));
+    assert_eq!(usage::mach_ticks_to_duration(1_000, 0, 0), Duration::from_nanos(1_000));
+    let two_u64_max = u128::from(u64::MAX) + u128::from(u64::MAX);
+    assert!(usage::mach_ticks_to_duration(two_u64_max, 125, 3) > Duration::from_secs(1));
+
+    // Windows FILETIME (100 ns intervals): low/high carry and kernel + user sum.
+    assert_eq!(usage::filetimes_100ns_to_duration(0, 0, 0, 0), Duration::ZERO);
+    assert_eq!(usage::filetimes_100ns_to_duration(5_000_000, 0, 7_500_000, 0), Duration::from_millis(1250));
+    // 1 << 32 ticks of 100ns = 429_496_729_600 ns = 429.4967296s.
+    assert_eq!(
+        usage::filetimes_100ns_to_duration(0, 1, 0, 0),
+        Duration::new(429, 496_729_600),
+    );
+    // Low overflow across 32-bit boundary: u32::MAX + 1 = 1 << 32.
+    assert_eq!(
+        usage::filetimes_100ns_to_duration(u32::MAX, 0, 1, 0),
+        Duration::new(429, 496_729_600),
+    );
+
+    // Linux timespec validation.
+    assert_eq!(usage::timespec_to_duration(0, 0), Some(Duration::ZERO));
+    assert_eq!(usage::timespec_to_duration(3, 500_000_000), Some(Duration::from_millis(3500)));
+    assert_eq!(usage::timespec_to_duration(-1, 0), None);
+    assert_eq!(usage::timespec_to_duration(0, -1), None);
+    assert_eq!(usage::timespec_to_duration(0, 1_000_000_000), None);
 }
 
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
