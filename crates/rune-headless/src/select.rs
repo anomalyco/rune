@@ -9,9 +9,104 @@ use std::rc::Rc;
 use rune::{El, HasPopup, Key, KeyHandler, Mods, Tx, TxHandler, col, row, text};
 
 use crate::{
-    Dismiss, FloatingPlacement, ListboxItem, Placement, Popover, StrHandler, content_key, nonblank,
-    scrim_key, trigger_key,
+    Dismiss, FloatingPlacement, Lens, ListboxItem, Placement, Popover, StrHandler, content_key,
+    nonblank, pin_lens, scrim_key, trigger_key,
 };
+
+/// Phase of a [`SelectState`] open/close machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SelectPhase {
+    #[default]
+    Closed,
+    Open,
+}
+
+/// Events accepted by [`SelectState::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SelectEvent {
+    /// Open the listbox if closed.
+    Open,
+    /// Flip between closed and open (trigger press).
+    Toggle,
+    /// Close the listbox (Escape, press outside, or choosing an option).
+    Close,
+}
+
+/// App-owned open state for a [`Select`] (`SelectState::default()`), following
+/// [`crate::ComboboxState`].
+///
+/// Pass a snapshot reference and a mutable lens to [`Select::open_state`] (or
+/// [`Select::open_state_lens`]) so trigger presses toggle the listbox, `Escape` and outside
+/// presses dismiss it, and choosing an enabled option closes it automatically before any
+/// [`Select::on_choose`] callback runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SelectState {
+    phase: SelectPhase,
+}
+
+impl SelectState {
+    /// Creates a select state starting closed.
+    pub const fn new() -> Self {
+        Self { phase: SelectPhase::Closed }
+    }
+
+    /// Creates a select state starting in `open`.
+    pub const fn with_open(open: bool) -> Self {
+        Self { phase: if open { SelectPhase::Open } else { SelectPhase::Closed } }
+    }
+
+    /// Returns whether the select listbox is currently open.
+    pub const fn is_open(&self) -> bool {
+        matches!(self.phase, SelectPhase::Open)
+    }
+
+    /// Returns the current [`SelectPhase`].
+    pub const fn phase(&self) -> SelectPhase {
+        self.phase
+    }
+
+    /// Transitions to [`SelectPhase::Open`].
+    pub fn open(&mut self) {
+        self.step(SelectEvent::Open);
+    }
+
+    /// Transitions to [`SelectPhase::Closed`].
+    pub fn close(&mut self) {
+        self.step(SelectEvent::Close);
+    }
+
+    /// Flips between [`SelectPhase::Closed`] and [`SelectPhase::Open`].
+    pub fn toggle(&mut self) {
+        self.step(SelectEvent::Toggle);
+    }
+
+    /// Advances the select state machine.
+    pub fn step(&mut self, event: SelectEvent) {
+        self.phase = match (self.phase, event) {
+            (_, SelectEvent::Open) | (SelectPhase::Closed, SelectEvent::Toggle) => {
+                SelectPhase::Open
+            }
+            (_, SelectEvent::Close) | (SelectPhase::Open, SelectEvent::Toggle) => {
+                SelectPhase::Closed
+            }
+        };
+    }
+}
+
+fn compose_state_tx(
+    lens: Option<Lens<SelectState>>,
+    user: Option<TxHandler>,
+    event: SelectEvent,
+) -> Option<TxHandler> {
+    match (lens, user) {
+        (Some(lens), Some(cb)) => Some(TxHandler::from_erased(move |mut s, tx| {
+            lens(s.reborrow()).step(event);
+            cb.call(s, tx);
+        })),
+        (Some(lens), None) => Some(TxHandler::from_erased(move |s, _tx| lens(s).step(event))),
+        (None, cb) => cb,
+    }
+}
 
 /// One option in a [`Select`] with a stable identifier distinct from its display label.
 ///
@@ -147,6 +242,7 @@ pub struct Select {
     label: Option<String>,
     placeholder: String,
     open: bool,
+    state_lens: Option<Lens<SelectState>>,
     disabled: bool,
     step_closed: bool,
     has_popup: bool,
@@ -162,6 +258,7 @@ pub struct Select {
     render_option: Option<RenderOptionFn>,
     render_group: Option<RenderGroupFn>,
     toggle: Option<TxHandler>,
+    close: Option<TxHandler>,
     dismiss: Option<Dismiss>,
     choose: Option<StrHandler>,
 }
@@ -182,6 +279,7 @@ impl Select {
             label: None,
             placeholder: String::new(),
             open: false,
+            state_lens: None,
             disabled: false,
             step_closed: false,
             has_popup: true,
@@ -197,6 +295,7 @@ impl Select {
             render_option: None,
             render_group: None,
             toggle: None,
+            close: None,
             dismiss: None,
             choose: None,
         }
@@ -264,7 +363,40 @@ impl Select {
     /// Fallback accessible name when [`Self::label`] is unset.
     pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self { self.placeholder = placeholder.into(); self }
     /// Controls whether the listbox overlay is mounted and `aria-expanded` is true.
-    pub fn open(mut self, open: bool) -> Self { self.open = open; self }
+    ///
+    /// Clears any prior [`Self::open_state`] / [`Self::open_state_lens`] binding so the caller
+    /// drives open state manually (last call between `open` and `open_state` wins).
+    pub fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self.state_lens = None;
+        self
+    }
+
+    /// Binds this select's open state to an app-owned [`SelectState`] reached through `access`
+    /// (matching [`crate::Combobox`]).
+    ///
+    /// Reads `state.is_open()` and automatically toggles on trigger press, closes on `Escape`
+    /// and outside press, and closes before invoking [`Self::on_choose`] when an enabled option
+    /// is picked. Any explicit [`Self::on_toggle`] or [`Self::on_close`] callback still runs
+    /// afterwards as a post-transition observer regardless of builder call order (unless an
+    /// explicit custom [`Self::dismiss`] replaces default modal dismissal). Calling
+    /// [`Self::open`] afterwards switches back to manual control.
+    pub fn open_state<S: 'static>(
+        self,
+        state: &SelectState,
+        access: impl for<'a> Fn(&'a mut S) -> &'a mut SelectState + 'static,
+    ) -> Self {
+        let lens = Rc::new(pin_lens(move |s| access(s.downcast::<S>())));
+        self.open_state_lens(state, lens)
+    }
+
+    /// Like [`Self::open_state`], accepting a pre-erased [`Lens<SelectState>`] without threading
+    /// `<S: 'static>` through caller signatures.
+    pub fn open_state_lens(mut self, state: &SelectState, lens: Lens<SelectState>) -> Self {
+        self.open = state.is_open();
+        self.state_lens = Some(lens);
+        self
+    }
     /// Disables the select: suppresses trigger handlers and omits the overlay.
     pub fn disabled(mut self, disabled: bool) -> Self { self.disabled = disabled; self }
     /// When `true`, bare `Up` and `Down` while closed call [`Self::on_choose`] with the adjacent
@@ -292,8 +424,8 @@ impl Select {
     /// Full [`FloatingPlacement`] configuration for the open listbox overlay.
     pub fn floating(mut self, floating: FloatingPlacement) -> Self { self.floating = floating; self }
     /// Dismisses the open listbox on a non-momentum wheel event outside its surface and forwards
-    /// that wheel to what lies beneath. Requires [`Self::on_close`], [`Self::on_close_tx`], or
-    /// [`Self::dismiss`] (in any order).
+    /// that wheel to what lies beneath. Requires [`Self::open_state`], [`Self::open_state_lens`],
+    /// [`Self::on_close`], [`Self::on_close_tx`], or [`Self::dismiss`] (in any order).
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self { self.modal_wheel_outside = enabled; self }
     /// Supplies the custom trigger visual [`El`].
     pub fn trigger(mut self, trigger: El) -> Self { self.trigger = Some(trigger); self }
@@ -317,13 +449,25 @@ impl Select {
     /// Installs a pre-erased [`TxHandler`] for trigger toggle presses.
     pub fn on_toggle_handler(mut self, handler: TxHandler) -> Self { self.toggle = Some(handler); self }
     /// Supplies a custom [`Dismiss`] strategy for the open listbox.
-    pub fn dismiss(mut self, dismiss: Dismiss) -> Self { self.dismiss = Some(dismiss); self }
+    pub fn dismiss(mut self, dismiss: Dismiss) -> Self {
+        self.dismiss = Some(dismiss);
+        self.close = None;
+        self
+    }
     /// Registers a modal close callback for outside presses and `Escape`.
-    pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self { self.dismiss = Some(Dismiss::modal(scrim_key(&self.key), f)); self }
+    pub fn on_close<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_close_handler(TxHandler::new(move |s: &mut S, _: &mut Tx| f(s)))
+    }
     /// [`Self::on_close`] receiving [`Tx`].
-    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.dismiss = Some(Dismiss::modal_tx(scrim_key(&self.key), f)); self }
+    pub fn on_close_tx<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_close_handler(TxHandler::new(f))
+    }
     /// Installs a pre-erased [`TxHandler`] for modal outside-press and `Escape` dismissal.
-    pub fn on_close_handler(mut self, handler: TxHandler) -> Self { self.dismiss = Some(Dismiss::modal_handler(scrim_key(&self.key), handler)); self }
+    pub fn on_close_handler(mut self, handler: TxHandler) -> Self {
+        self.close = Some(handler);
+        self.dismiss = None;
+        self
+    }
 
     /// Registers the selection callback invoked when an enabled option is chosen (via click,
     /// `Enter`/`Space` inside the open listbox, or closed arrow stepping when
@@ -377,7 +521,9 @@ impl Select {
             trigger = trigger.has_popup(HasPopup::Listbox).controls(content_key(&self.key));
         }
         if !self.disabled {
-            if let Some(toggle) = self.toggle.take() {
+            if let Some(toggle) =
+                compose_state_tx(self.state_lens.clone(), self.toggle.take(), SelectEvent::Toggle)
+            {
                 trigger = trigger.on_press_handler(toggle);
             }
             if self.step_closed
@@ -469,13 +615,34 @@ impl Select {
                 .build_virtual_option(i, count, selected)
                 .key(row_key)
                 .focusable(!opt.disabled);
-            if !opt.disabled
-                && let Some(choose) = &self.choose
-            {
-                let (cb, id) = (Rc::clone(choose), opt.id.clone());
-                item = item.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
-                    cb(s, &id, tx);
-                }));
+            if !opt.disabled {
+                match (self.state_lens.as_ref(), self.choose.as_ref()) {
+                    (Some(lens), Some(choose)) => {
+                        let (lens, cb, id) =
+                            (Rc::clone(lens), Rc::clone(choose), opt.id.clone());
+                        item = item.chain_on_press_handler(TxHandler::from_erased(
+                            move |mut s, tx| {
+                                lens(s.reborrow()).close();
+                                cb(s, &id, tx);
+                            },
+                        ));
+                    }
+                    (Some(lens), None) => {
+                        let lens = Rc::clone(lens);
+                        item = item.chain_on_press_handler(TxHandler::from_erased(
+                            move |s, _tx| {
+                                lens(s).close();
+                            },
+                        ));
+                    }
+                    (None, Some(choose)) => {
+                        let (cb, id) = (Rc::clone(choose), opt.id.clone());
+                        item = item.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                            cb(s, &id, tx);
+                        }));
+                    }
+                    (None, None) => {}
+                }
             }
             rows = rows.child(item);
         }
@@ -498,7 +665,11 @@ impl Select {
             .modal(true)
             .modal_wheel_outside(self.modal_wheel_outside)
             .content(surface);
-        if let Some(dismiss) = self.dismiss {
+        let dismiss = self.dismiss.or_else(|| {
+            compose_state_tx(self.state_lens, self.close, SelectEvent::Close)
+                .map(|handler| Dismiss::modal_handler(scrim_key(&self.key), handler))
+        });
+        if let Some(dismiss) = dismiss {
             pop = pop.dismiss(dismiss);
         }
         let _anchor = pop.build(layer);

@@ -1,7 +1,8 @@
 //! Select (`@opencode/ui` forms/select): an inline trigger and a listbox of menu items with a
 //! check on the selected option, optionally grouped.
 //!
-//! Whether it's open is the app's (`open`, `on_close`); how it opens and closes is Rune's
+//! Whether it's open is the app's (either via `open_state` + [`SelectState`] or manually via
+//! `open`, `on_toggle`, and `on_close`); how it opens and closes is Rune's
 //! modal stack (`runtime/input/modal_focus.rs`): it takes focus, Escape and a press outside
 //! close it, and focus goes back to the trigger, without a ring when the pointer opened it, as
 //! Desktop's menu machine has it (`ui/src/navigation/menu/machine.ts`).
@@ -12,7 +13,7 @@
 use rune::{Color, El, Icon, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_motion::{Effect, Spring, SpringPair, tokens};
 
-pub use rune_headless::SelectOption;
+pub use rune_headless::{SelectEvent, SelectOption, SelectPhase, SelectState};
 #[cfg(test)]
 use rune_headless::step_select_option as step_option;
 
@@ -252,8 +253,42 @@ impl Select {
         self
     }
 
+    /// Controls whether the listbox overlay is mounted manually (clears any prior
+    /// [`Self::open_state`] binding; last call wins).
     pub fn open(mut self, o: bool) -> Self {
         self.headless = self.headless.open(o);
+        self
+    }
+
+    /// Binds this select's open state to an app-owned [`SelectState`] reached through `access`
+    /// (following [`crate::Combobox`] and [`crate::ComboboxState`]).
+    ///
+    /// Automatically toggles on trigger press, closes on `Escape` and outside press, and closes
+    /// before invoking [`Self::on_choose`] when an enabled option is picked. Works with
+    /// [`Self::new`], [`Self::options`], and [`Self::grouped`], as well as split
+    /// [`Self::build_trigger`] / [`Self::build_overlay`] and standalone [`Self::trigger`]. Any
+    /// explicit [`Self::on_toggle`] or [`Self::on_close`] callback still runs afterwards as an
+    /// observer hook regardless of call order.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Select, SelectOption, SelectState};
+    /// # struct App { theme: String, theme_picker: SelectState }
+    /// # let s = App { theme: "system".into(), theme_picker: SelectState::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// let themes = [SelectOption::new("system", "System"), SelectOption::new("dark", "Dark")];
+    /// let _trigger = Select::options("theme", &themes)
+    ///     .current(Some(&s.theme))
+    ///     .open_state(&s.theme_picker, |s: &mut App| &mut s.theme_picker)
+    ///     .on_choose(|s: &mut App, id, _| s.theme = id.into())
+    ///     .build(&k, &mut layer);
+    /// ```
+    pub fn open_state<S: 'static>(
+        mut self,
+        state: &SelectState,
+        access: impl for<'a> Fn(&'a mut S) -> &'a mut SelectState + 'static,
+    ) -> Self {
+        self.headless = self.headless.open_state(state, access);
         self
     }
 
@@ -338,7 +373,8 @@ impl Select {
     /// Dismisses the open listbox on a non-momentum wheel event outside its surface and forwards
     /// that wheel to what lies beneath ([`El::modal_wheel_outside`](rune::El::modal_wheel_outside)).
     ///
-    /// Off by default (`false`). Requires [`Self::on_close`] or [`Self::on_close_tx`] (in any order).
+    /// Off by default (`false`). Requires [`Self::open_state`], [`Self::on_close`], or
+    /// [`Self::on_close_tx`] (in any order).
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
         self.headless = self.headless.modal_wheel_outside(enabled);
         self
@@ -603,3 +639,7 @@ impl Select {
 #[cfg(test)]
 #[path = "select_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "select_state_tests.rs"]
+mod state_tests;
