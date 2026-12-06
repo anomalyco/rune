@@ -137,6 +137,7 @@ struct FakeSample {
     wall_ms: f64,
     cpu_ms: Option<f64>,
     wait_ms: Option<f64>,
+    major_faults: Option<u64>,
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -144,8 +145,8 @@ thread_local! {
     static FAKE_STALL: std::cell::Cell<Option<FakeSample>> = const { std::cell::Cell::new(None) };
 }
 
-/// Replaces `Stall`'s wall, CPU and run-queue readings on this thread with synthetic counters
-/// until dropped, so tests do not depend on OS scheduling or host load.
+/// Replaces `Stall`'s wall, CPU, run-queue and major page-fault readings on this thread with
+/// synthetic counters until dropped, so tests do not depend on OS scheduling or host load.
 #[cfg(all(test, debug_assertions))]
 pub(super) struct FakeStallClock {
     previous: Option<FakeSample>,
@@ -154,11 +155,25 @@ pub(super) struct FakeStallClock {
 #[cfg(all(test, debug_assertions))]
 impl FakeStallClock {
     pub(super) fn new() -> Self {
-        let previous = FAKE_STALL.replace(Some(FakeSample { wall_ms: 0.0, cpu_ms: Some(0.0), wait_ms: Some(0.0) }));
+        let previous = FAKE_STALL.replace(Some(FakeSample {
+            wall_ms: 0.0,
+            cpu_ms: Some(0.0),
+            wait_ms: Some(0.0),
+            major_faults: Some(0),
+        }));
         Self { previous }
     }
 
     pub(super) fn advance(wall_ms: f64, cpu_ms: f64, wait_ms: Option<f64>) {
+        Self::advance_with_major_faults(wall_ms, cpu_ms, wait_ms, 0);
+    }
+
+    pub(super) fn advance_with_major_faults(
+        wall_ms: f64,
+        cpu_ms: f64,
+        wait_ms: Option<f64>,
+        major_faults: u64,
+    ) {
         FAKE_STALL.with(|cell| {
             if let Some(mut sample) = cell.get() {
                 sample.wall_ms += wall_ms;
@@ -167,6 +182,22 @@ impl FakeStallClock {
                     (Some(a), Some(b)) => Some(a + b),
                     _ => None,
                 };
+                sample.major_faults = sample.major_faults.map(|n| n.saturating_add(major_faults));
+                cell.set(Some(sample));
+            }
+        });
+    }
+
+    pub(super) fn advance_without_major_faults(wall_ms: f64, cpu_ms: f64, wait_ms: Option<f64>) {
+        FAKE_STALL.with(|cell| {
+            if let Some(mut sample) = cell.get() {
+                sample.wall_ms += wall_ms;
+                sample.cpu_ms = sample.cpu_ms.map(|a| a + cpu_ms);
+                sample.wait_ms = match (sample.wait_ms, wait_ms) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    _ => None,
+                };
+                sample.major_faults = None;
                 cell.set(Some(sample));
             }
         });
@@ -282,7 +313,7 @@ pub(crate) fn live_text_ignored(site: Option<&std::panic::Location>, reason: &st
 
 #[cfg(debug_assertions)]
 enum Stamp {
-    Real(Instant, crate::frame::profile::ThreadCpuMark),
+    Real(Instant, crate::frame::profile::ThreadCpuMark, Option<u64>),
     #[cfg(test)]
     Fake(FakeSample),
 }
@@ -304,10 +335,14 @@ impl Stall {
                 if let Some(sample) = FAKE_STALL.get() {
                     return Stall { start: Some(Stamp::Fake(sample)) };
                 }
+                // Sample major page faults before the wall clock so any fault incurred while
+                // reading the clocks falls inside the measured window.
+                let major_faults = runq::major_page_faults();
                 // Record the raw cycle/nanosecond mark rather than converted milliseconds: on
                 // Windows the cycle rate is unknown for the first 20 ms, and a mark taken then
                 // still converts at the end once the rate is known.
-                crate::frame::profile::thread_cpu_mark().map(|mark| Stamp::Real(crate::time::now(), mark))
+                crate::frame::profile::thread_cpu_mark()
+                    .map(|mark| Stamp::Real(crate::time::now(), mark, major_faults))
             } else {
                 None
             },
@@ -321,11 +356,11 @@ impl Stall {
     pub(crate) fn end(self, what: impl FnOnce() -> (String, String)) {
         #[cfg(debug_assertions)]
         match self.start {
-            Some(Stamp::Real(wall, mark)) => {
+            Some(Stamp::Real(wall, mark, start_faults)) => {
                 let wall = wall.elapsed().as_secs_f64() * 1000.0;
                 if wall > STALL_MS {
                     let mut what = Some(what);
-                    end_slow(wall, mark, &mut || what.take().expect("stall description runs once")());
+                    end_slow(wall, mark, start_faults, &mut || what.take().expect("stall description runs once")());
                 }
             }
             #[cfg(test)]
@@ -344,10 +379,10 @@ impl Stall {
         let _ = name;
         #[cfg(debug_assertions)]
         match self.start {
-            Some(Stamp::Real(wall, mark)) => {
+            Some(Stamp::Real(wall, mark, start_faults)) => {
                 let wall = wall.elapsed().as_secs_f64() * 1000.0;
                 if wall > STALL_MS {
-                    end_slow(wall, mark, &mut || {
+                    end_slow(wall, mark, start_faults, &mut || {
                         (name.to_owned(), if name.contains(' ') { name.to_owned() } else { format!("`{name}`") })
                     });
                 }
@@ -370,26 +405,41 @@ fn end_fake(before: FakeSample, what: &mut dyn FnMut() -> (String, String)) {
     if wall > STALL_MS {
         let cpu = before.cpu_ms.zip(after.cpu_ms).map(|(a, b)| b - a);
         let waited = before.wait_ms.zip(after.wait_ms).map(|(a, b)| b - a);
-        end_slow_measured(wall, cpu, waited, false, what);
+        let major_faults = runq::major_page_faults_delta(before.major_faults, after.major_faults);
+        end_slow_measured(wall, cpu, waited, false, major_faults, what);
     }
 }
 
 #[cfg(debug_assertions)]
 #[cold]
 #[inline(never)]
-fn end_slow(wall: f64, mark: crate::frame::profile::ThreadCpuMark, what: &mut dyn FnMut() -> (String, String)) {
+fn end_slow(
+    wall: f64,
+    mark: crate::frame::profile::ThreadCpuMark,
+    start_faults: Option<u64>,
+    what: &mut dyn FnMut() -> (String, String),
+) {
     let cpu = crate::frame::profile::thread_cpu_since(mark).map(|ns| ns / 1e6);
-    end_slow_measured(wall, cpu, None, runq::overloaded(), what);
+    let end_faults = start_faults.and_then(|_| runq::major_page_faults());
+    let major_faults = runq::major_page_faults_delta(start_faults, end_faults);
+    end_slow_measured(wall, cpu, None, runq::overloaded(), major_faults, what);
 }
 
 #[cfg(debug_assertions)]
 #[cold]
 #[inline(never)]
-fn end_slow_measured(wall: f64, cpu: Option<f64>, waited: Option<f64>, loaded: bool, what: &mut dyn FnMut() -> (String, String)) {
+fn end_slow_measured(
+    wall: f64,
+    cpu: Option<f64>,
+    waited: Option<f64>,
+    loaded: bool,
+    major_faults: u64,
+    what: &mut dyn FnMut() -> (String, String),
+) {
     // Without a thread CPU reading (Windows before its 20 ms cycle-rate window, Windows on ARM,
     // or a failed OS call), computing cannot be told from blocking: stay quiet.
     let Some(cpu) = cpu else { return };
-    let Some(blocked) = runq::blocked_ms(wall, cpu, waited, loaded) else { return };
+    let Some(blocked) = runq::blocked_ms(wall, cpu, waited, loaded, major_faults) else { return };
     let (site, name) = what();
     warn_once(format!("stall {site}"), || {
         let queued = waited.filter(|w| *w >= 1.0).map_or_else(String::new, |w| format!(", waited {w:.0} ms for a core"));
