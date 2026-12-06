@@ -553,7 +553,9 @@ impl<S: 'static> App<S> {
     /// frame. A window that isn't on screen (covered, occluded, hidden or on another Space)
     /// doesn't wait to draw: this runs at its first frame skipped for that, or a second after it
     /// opens with no frame at all. Headless tooling skips this unless `--realtime` is passed,
-    /// which runs it after the first frame. May queue a show through the supplied handle.
+    /// which runs it after the first frame; [`App::headless_runtime`] likewise skips it unless
+    /// opted in with [`App::headless_runtime_with_on_ready`]. May queue a show through the
+    /// supplied handle.
     pub fn on_ready(mut self, f: impl FnMut(&crate::WindowHandle) + 'static) -> Self {
         self.on_ready = Some(Box::new(f));
         self

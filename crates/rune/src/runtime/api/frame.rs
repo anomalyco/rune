@@ -12,6 +12,7 @@ impl<S: 'static> Runtime<S> {
         self.drain_headless_handle_updates();
         let out = self.with_scoped_driver(|core, app| core.frame(app, dt));
         self.drain_headless_shared_windows();
+        self.run_headless_on_ready();
         out
     }
 
@@ -20,6 +21,7 @@ impl<S: 'static> Runtime<S> {
         self.drain_headless_handle_updates();
         let out = self.with_scoped_driver(|core, app| core.frame_split(app, catch_up, dt));
         self.drain_headless_shared_windows();
+        self.run_headless_on_ready();
         out
     }
 
