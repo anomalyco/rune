@@ -561,3 +561,130 @@ fn pictures_in_an_exit_wake_until_it_ends() {
     assert_eq!(wakes.load(Relaxed), 2, "gone pictures stay asleep");
     assert!(!rt.live_pending());
 }
+
+#[test]
+fn pixels_fit_source_point_matches_emitted_instances_and_cpu_rasterizer() {
+    use crate::render::KIND_IMAGE;
+    use crate::render::cpu_boot::{Scene, Target, paint};
+    use crate::{Align, ImageFilter, Pixels, SurfaceFit, SurfacePlace, Tx};
+
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<Tx>() <= 400);
+
+    // 1. Emitted KIND_IMAGE rect matches placement_scaled across scales, modes, anchors, and unscaled.
+    let wide = Pixels::new();
+    wide.set(15, 5, [200, 100, 50, 255].repeat(15 * 5));
+    const ORIGIN: [f32; 2] = [8.0, 12.0];
+    const ELEM: [f32; 2] = [20.0, 20.0];
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        for fit in [SurfaceFit::Fit, SurfaceFit::Fill] {
+            for place in [
+                SurfacePlace::CENTRED,
+                SurfacePlace::anchored(Align::Start, Align::End),
+                SurfacePlace::anchored(Align::End, Align::Start),
+                SurfacePlace::CENTRED.with_unscaled(true),
+            ] {
+                let mut rt = Runtime::new(
+                    (wide.clone(), fit, place),
+                    |(px, fit, place), _| {
+                        el().size(64.0, 64.0).child(
+                            el().absolute(ORIGIN[0], ORIGIN[1])
+                                .size(ELEM[0], ELEM[1])
+                                .pixels_fit(px, *fit)
+                                .surface_anchor(place.anchor[0], place.anchor[1])
+                                .surface_unscaled(place.unscaled)
+                                .image_filter(ImageFilter::Nearest),
+                        )
+                    },
+                    (64.0, 64.0),
+                    Env::new(true, scale),
+                );
+                rt.frame(0.0);
+                let inst = rt
+                    .instances
+                    .iter()
+                    .find(|q| q.params[1] == KIND_IMAGE)
+                    .expect("expected KIND_IMAGE instance");
+                let (want_rect, _) = fit
+                    .placement_scaled(place, ELEM, wide.size(), scale)
+                    .expect("valid placement");
+                let got_local = [
+                    inst.rect[0] / scale - ORIGIN[0],
+                    inst.rect[1] / scale - ORIGIN[1],
+                    inst.rect[2] / scale,
+                    inst.rect[3] / scale,
+                ];
+                for k in 0..4 {
+                    assert!(
+                        (got_local[k] - want_rect[k]).abs() < 1e-4,
+                        "scale={scale} fit={fit:?} place={place:?} rect[{k}]: got {}, want {}",
+                        got_local[k],
+                        want_rect[k],
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Per-pixel CPU rasterizer parity on odd-ratio snapped Fit (letterbox & pillarbox) and unscaled.
+    let cases = [
+        (SurfaceFit::Fit, SurfacePlace::CENTRED, (9u32, 3u32), [10.0f32, 10.0], 1.0f32),
+        (SurfaceFit::Fit, SurfacePlace::CENTRED, (9, 3), [10.0, 10.0], 2.0),
+        (SurfaceFit::Fit, SurfacePlace::anchored(Align::Start, Align::End), (3, 9), [10.0, 10.0], 1.0),
+        (SurfaceFit::Fit, SurfacePlace::CENTRED.with_unscaled(true), (5, 3), [10.0, 10.0], 1.0),
+        (SurfaceFit::Fit, SurfacePlace::CENTRED.with_unscaled(true), (5, 3), [8.0, 8.0], 2.0),
+    ];
+    let bg = [0u8, 0, 0, 255];
+    for (fit, place, (iw, ih), size_pt, scale) in cases {
+        let mut rgba = Vec::with_capacity((iw * ih * 4) as usize);
+        for y in 0..ih {
+            for x in 0..iw {
+                rgba.extend_from_slice(&[(x * 23 + 17) as u8, (y * 29 + 31) as u8, 211, 255]);
+            }
+        }
+        let px = Pixels::from_rgba(iw, ih, rgba);
+        let mut rt = Runtime::new(
+            (px, fit, place, size_pt),
+            |(px, fit, place, size_pt), _| {
+                el().size(size_pt[0], size_pt[1])
+                    .pixels_fit(px, *fit)
+                    .surface_anchor(place.anchor[0], place.anchor[1])
+                    .surface_unscaled(place.unscaled)
+                    .image_filter(ImageFilter::Nearest)
+            },
+            (size_pt[0], size_pt[1]),
+            Env::new(true, scale),
+        );
+        rt.set_srgb_blend(true);
+        rt.frame(0.0);
+        let (pw, ph) = ((size_pt[0] * scale).round() as u32, (size_pt[1] * scale).round() as u32);
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (pw, ph), [0.0, 0.0, 0.0, 1.0])
+            .srgb_blend(true);
+        let mut buf = vec![0u8; (pw * ph * 4) as usize];
+        paint(&scene, &mut Target::new(&mut buf, pw, ph), 1).expect("cpu_boot paint succeeds");
+
+        for py in 0..ph {
+            for px_i in 0..pw {
+                let off = ((py * pw + px_i) * 4) as usize;
+                // cpu_boot::Target stores pixels in BGRA byte order.
+                let drawn = [buf[off + 2], buf[off + 1], buf[off], buf[off + 3]];
+                let logical_pt = [(px_i as f32 + 0.5) / scale, (py as f32 + 0.5) / scale];
+                match fit.source_point_scaled(place, size_pt, (iw, ih), logical_pt, scale) {
+                    None => assert_eq!(
+                        drawn, bg,
+                        "expected letterbox bg at ({px_i},{py}) scale={scale} place={place:?} img=({iw},{ih})",
+                    ),
+                    Some([sx, sy]) => {
+                        let tx = (sx.floor() as u32).min(iw - 1);
+                        let ty = (sy.floor() as u32).min(ih - 1);
+                        let want = [(tx * 23 + 17) as u8, (ty * 29 + 31) as u8, 211, 255];
+                        assert_eq!(
+                            drawn, want,
+                            "texel mismatch at ({px_i},{py}) -> ({sx},{sy}) = ({tx},{ty}) scale={scale} place={place:?}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

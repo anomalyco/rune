@@ -19,6 +19,11 @@ impl El {
 
     /// Shows `pixels` at its own aspect ratio, centred: `Fit` letterboxes the whole image inside
     /// the rect (the corner radius rounds the image), `Fill` covers the rect and crops the overflow.
+    ///
+    /// Use [`SurfaceFit::source_point`](crate::SurfaceFit::source_point) (or
+    /// [`source_point_scaled`](crate::SurfaceFit::source_point_scaled) for logical points at
+    /// `Env::scale`, and the `_clamped` variants for drags) with [`SurfacePlace`](crate::SurfacePlace)
+    /// to map element-local pointer coordinates back to source pixels with the same snapping.
     pub fn pixels_fit(mut self, pixels: &crate::pixels::Pixels, fit: crate::SurfaceFit) -> Self {
         let cold = self.vis.cold_mut();
         cold.pixels = Some(pixels.clone());

@@ -39,6 +39,7 @@ pub use rune_image::ColorGamut;
 pub use rune_image::place;
 pub use rune_image::place::ImageFilter;
 pub use rune_image::place::SurfaceFit;
+pub use rune_image::place::SurfacePlace;
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

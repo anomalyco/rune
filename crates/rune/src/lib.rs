@@ -375,6 +375,7 @@ pub use native_menu::MenuError;
 pub use native_menu::MenuItem;
 pub use native_surface::NativeSurface;
 pub use native_surface::SurfaceFit;
+pub use native_surface::SurfacePlace;
 pub use open_path::OpenPathError;
 pub use open_path::PathAction;
 pub use open_path::PathRequest;

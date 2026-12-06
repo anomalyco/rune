@@ -70,6 +70,7 @@ pub use place::Align;
 pub use place::ImageFilter;
 pub use place::PixelsWrap;
 pub use place::SurfaceFit;
+pub use place::SurfacePlace;
 #[doc(hidden)]
 pub use readback::CopyPixels;
 pub use readback::FrameRgba;
