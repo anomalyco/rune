@@ -1,5 +1,5 @@
-//! Moving-layout hover hold state and scratch buffers for `hover.rs`.
-use rune_motion::{Anim, NodeId};
+//! Moving-layout hover hold state, scratch buffers, and track helpers for `hover.rs`.
+use super::*;
 
 /// Hover under a pointer that hasn't moved while layout carries content under it: a row
 /// expanding and the rows below sliding, a growth stack, a flight, a glide the app asked for.
@@ -21,6 +21,11 @@ pub(in crate::runtime) struct HoverHold {
     /// Nodes whose hover or press track target is currently non-rest, kept so an element that
     /// scrolls offscreen still visits `update_interaction` to untint back to rest.
     pub(super) active_tracks: Vec<NodeId>,
+    /// Innermost `El::hover_alone` node actively shadowing ancestors (including paintless nodes
+    /// with no `P_HOVER` track), kept across capture while the pointer stays over it.
+    pub(super) active_alone: Option<NodeId>,
+    /// `active_alone` candidate precomputed alongside `flips` during `refresh_hover_for_build`.
+    pub(super) pending_alone: Option<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,4 +83,29 @@ pub(super) struct Flip {
 pub(super) struct Within {
     pub(super) inside: Vec<usize>,
     pub(super) entering: Vec<usize>,
+}
+
+/// Viewport `s` moves content under a still pointer on its own at `now`: a glide, an app's
+/// instant scrolls frame after frame (a glide it steps itself), or slack letting rows down.
+pub(super) fn scroll_carries(s: &ScrollState, now: f64) -> bool {
+    s.glide().is_some() || s.mode.wheel().is_some() || s.x.carried() || s.hold_at(now) || s.slack.moving()
+}
+
+pub(super) fn retain_active_track(scene: &mut Scene, n: &Node, exiting: bool, id: NodeId, changed: &mut bool) -> bool {
+    let (ps, po) = n.handlers.get().map_or((false, false), |h| (h.press_scale.is_some(), h.press_offset.is_some()));
+    let mut keep = false;
+    for (prop, rest, cap) in [
+        (P_HOVER, 0.0, n.vis.tracks_hover_paint() || n.vis_flags.hover_group()),
+        (P_GROUP_LIT, 0.0, n.vis.cold.get().is_some_and(|c| c.group_motion.is_some())),
+        (P_PRESS, 0.0, n.vis.tracks_press()), (P_PRESS_SCALE, 1.0, ps), (P_PRESS_OX, 0.0, po), (P_PRESS_OY, 0.0, po),
+    ] {
+        if scene.store().target(id, prop).unwrap_or(rest) != rest {
+            if cap || exiting { keep = true; } else { scene.set(id, prop, rest); *changed = true; }
+        }
+    }
+    keep
+}
+
+pub(super) fn track_active_id(active: &mut Vec<NodeId>, id: NodeId) {
+    if !active.contains(&id) { active.push(id); }
 }

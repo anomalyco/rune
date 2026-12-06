@@ -325,6 +325,16 @@ impl RuntimeCore {
 
     /// Releases the held press at (x, y), returning whether the press travelled past `CLICK_SLOP`.
     pub(in crate::runtime) fn release(&mut self, app: &dyn ViewDriver, x: f32, y: f32) -> bool {
+        self.release_inner(app, x, y, true)
+    }
+
+    /// Like [`Self::release`], deferring the post-release hover refresh to a caller (such as
+    /// `secondary_up`) that clears additional capture state before syncing hover once.
+    pub(in crate::runtime) fn release_without_hover_sync(&mut self, app: &dyn ViewDriver, x: f32, y: f32) -> bool {
+        self.release_inner(app, x, y, false)
+    }
+
+    fn release_inner(&mut self, app: &dyn ViewDriver, x: f32, y: f32, sync_hover: bool) -> bool {
         // A release never starts a drag-out or a new ancestor drag claim.
         if let Some(held) = self.pointer.press.held_mut() {
             held.drag_out = None;
@@ -361,7 +371,7 @@ impl RuntimeCore {
             {
                 self.link_up(&path, k, x, y, button, activation);
             }
-            if !left { self.refresh_hover(x, y); }
+            if sync_hover && !left { self.refresh_hover(x, y); }
             return moved;
         }
         let Some(i) = self.live_index(&path) else {
@@ -380,7 +390,7 @@ impl RuntimeCore {
                     activation,
                 );
             }
-            if !left { self.refresh_hover(x, y); }
+            if sync_hover && !left { self.refresh_hover(x, y); }
             return moved;
         };
         let n = &self.tree.nodes[i];
@@ -417,7 +427,7 @@ impl RuntimeCore {
         if double_press {
             self.frame.queue.push_press(Action::DoublePress(path, held.touch, point), activation);
         }
-        if !left { self.refresh_hover(x, y); }
+        if sync_hover && !left { self.refresh_hover(x, y); }
         moved
     }
 }

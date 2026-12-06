@@ -342,9 +342,10 @@ impl RuntimeCore {
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(crate::PointerButton::Secondary);
         let mut drag_left = false;
-        let dragged = if self.pointer.press.held().is_some_and(|h| h.button == crate::PointerButton::Secondary) {
+        let had_secondary_drag = self.pointer.press.held().is_some_and(|h| h.button == crate::PointerButton::Secondary);
+        let dragged = if had_secondary_drag {
             drag_left = self.pointer.press.held().is_some_and(|h| h.left);
-            self.release(app, x, y)
+            self.release_without_hover_sync(app, x, y)
         } else {
             false
         };
@@ -362,7 +363,11 @@ impl RuntimeCore {
                 } else if self.repost_allowed(&modal, outer.as_deref()) {
                     self.queue_secondary_repost(app, down, (x, y), activation);
                 }
-                self.leave_after_release(left || drag_left);
+                let was_left = left || drag_left;
+                if had_secondary_drag && !was_left {
+                    self.refresh_hover(x, y);
+                }
+                self.leave_after_release(was_left);
                 return;
             }
         };
@@ -395,10 +400,11 @@ impl RuntimeCore {
                 _ => {}
             }
         }
-        if !(left || drag_left) {
+        let was_left = left || drag_left;
+        if !was_left && (self.in_viewport(x, y) || self.pointer_captured()) {
             self.refresh_hover(x, y);
         }
-        self.leave_after_release(left || drag_left);
+        self.leave_after_release(was_left);
     }
 
     /// Resolves a reposted secondary click (`down` -> `up`) on the live, post-dismiss tree.

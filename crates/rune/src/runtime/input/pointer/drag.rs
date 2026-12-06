@@ -31,9 +31,14 @@ impl RuntimeCore {
     /// [`Self::cancel_drag`] triggered by Escape: marks any queued cancelled `Phase::Up` with
     /// [`Drag::escaped`] as well as [`Drag::cancelled`].
     pub(in crate::runtime) fn escape_drag(&mut self) -> bool {
+        let was_left = self.pointer.left() || self.pointer.app_drag.preview.pointer_left();
         let cancelled = self.cancel_drag_with(true);
-        if cancelled && !self.pointer.left() && let Some((x, y)) = self.pointer.pos {
-            self.refresh_hover(x, y);
+        if cancelled {
+            if was_left || self.pointer.pos.is_some_and(|(x, y)| !self.in_viewport(x, y)) {
+                self.leave_after_release(was_left);
+            } else if let Some((x, y)) = self.pointer.pos {
+                self.refresh_hover(x, y);
+            }
         }
         cancelled
     }
