@@ -159,6 +159,10 @@ pub(crate) struct HeightsCache {
     restored_check_cross: Option<u32>,
     /// `true` from `RecentVirtuals::take` until `commit_mounted()` runs inside `apply()`.
     restored_pending: bool,
+    /// `true` when the last `sync_known_heights_checked` received an `El::virtual_row_heights`
+    /// callback (even if every row returned `None`, leaving `known` empty, or if a subsequent
+    /// cross-axis change cleared `stamp`).
+    has_callback: bool,
 }
 
 impl HeightsCache {
@@ -196,6 +200,55 @@ impl VirtualList {
     #[inline]
     pub(crate) fn has_heights_stamp(&self) -> bool {
         self.heights_cache.stamp.is_some()
+    }
+
+    /// Whether a nested list's known per-row heights (`El::virtual_row_heights`) are guaranteed
+    /// unchanged without re-running `sync_known_heights_checked`. Returns `false` conservatively
+    /// when a callback was present on the last window pass and its stamp is absent, expired, or
+    /// unversioned while app state changed.
+    pub(crate) fn nested_heights_hold(
+        &self,
+        env: VirtualParkEnv,
+        committed_cross: Option<f32>,
+        state_unchanged: bool,
+    ) -> bool {
+        if !self.heights_cache.has_callback {
+            return self.known.is_empty() && self.heights_cache.stamp.is_none();
+        }
+        let Some(stamp) = self.heights_cache.stamp.as_ref() else {
+            return false;
+        };
+        let cross_bits = committed_cross
+            .filter(|&c| c > 0.0 && c.is_finite())
+            .map(norm_f32_bits);
+        let viewport_match = if self.horizontal {
+            stamp.bound_bits.1 == env.viewport_bits.1
+        } else {
+            stamp.bound_bits.2 == env.viewport_bits.0
+        };
+        stamp.item_count == self.keys.len()
+            && stamp.grid_cols == self.grid_cols
+            && stamp.scale_bits == env.scale_bits
+            && stamp.zoom_bits == env.zoom_bits
+            && stamp.text_scale_bits == env.text_scale_bits
+            && stamp.languages_gen == env.languages_gen
+            && stamp.icon_swap == env.icon_swap
+            && stamp.text_epoch == env.text_epoch
+            && viewport_match
+            && cross_bits.is_some()
+            && stamp.committed_cross_bits == cross_bits
+            && (stamp.version.is_some() || state_unchanged)
+            && !stamp.reads.changed()
+            && stamp.suffix_reads.iter().all(|r| !r.changed())
+    }
+
+    /// Replays the `Tracked` reads recorded by this list's cached `virtual_row_heights` stamp,
+    /// if any, into the active read scope.
+    #[inline]
+    pub(crate) fn replay_heights_reads(&self) {
+        if let Some(stamp) = self.heights_cache.stamp.as_ref() {
+            stamp.replay_reads();
+        }
     }
 
     /// The uniform environment under which every currently recorded `measured` row height was
@@ -427,6 +480,7 @@ impl VirtualList {
     /// while preserving measured layout heights.
     pub(crate) fn clear_known_heights(&mut self) -> bool {
         self.heights_cache.stamp = None;
+        self.heights_cache.has_callback = false;
         if self.known.is_empty() {
             return false;
         }
@@ -490,6 +544,7 @@ impl VirtualList {
         let Some(heights) = heights else {
             return self.clear_known_heights();
         };
+        self.heights_cache.has_callback = true;
         let len = self.keys.len();
         let grid_cols = self.grid_cols;
         let heights_id = heights.id();
