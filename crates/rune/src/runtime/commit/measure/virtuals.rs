@@ -213,6 +213,7 @@ impl Measurement<'_> {
         } else {
             sticky && (tx.commit.pins_bottom() || (!kept && old_scroll.map_or(true, |s| s.pinned())))
         };
+        let has_old_scroll = old_scroll.is_some();
         let mut offset = if horizontal {
             old_scroll.map_or(0.0, |s| s.x.offset as f32)
         } else {
@@ -344,7 +345,7 @@ impl Measurement<'_> {
             .and_then(|rows| v.try_append_rows(path, rows.count, self.commits, (!pinned && !v.passed()).then_some(offset), |i| (rows.key)(state, i)));
         let appended_from = appended.as_ref().map(|_| prev_len);
         let anchor = if same {
-            if pinned || v.passed() || v.no_anchor || (restored && old_scroll.is_none()) { None } else { v.first_visible(offset, |_| true) }
+            if pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
         } else if let Some(anchor) = appended {
             anchor
         } else {

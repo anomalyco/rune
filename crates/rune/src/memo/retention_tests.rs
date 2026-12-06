@@ -309,7 +309,7 @@ fn native_surface_memos_evict_immediately_on_unmount_without_marking_has_pixels(
                 memo("surf-outer", 0u32, move || {
                     let inner = s2.clone();
                     col().child(memo("surf-inner", 0u32, move || {
-                        el().size(16.0, 16.0).native_surface(&inner, SurfaceFit::Contain)
+                        el().size(16.0, 16.0).native_surface(&inner, SurfaceFit::Fit)
                     }))
                 }),
                 memo("surf-wrap-direct", 0u32, move || {
