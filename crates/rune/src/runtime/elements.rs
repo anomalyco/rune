@@ -128,6 +128,8 @@ pub struct ElementInfo {
     pub expanded: Option<bool>,
     /// A selected item of a list, tree, table or group ([`El::focus_selected`]).
     pub item_selected: bool,
+    /// Whether the element is still changing ([`El::busy`], ARIA `aria-busy`).
+    pub busy: bool,
     /// How far [`El::sticky_top`], [`El::sticky_bottom`] or [`El::sticky_left`] moved it from
     /// where scrolling put it this frame, in points: down for a stuck header, up for a stuck
     /// footer, right for a stuck left element, 0 when it isn't stuck. `rect` already includes it.
@@ -525,6 +527,7 @@ impl RuntimeCore {
                     level: n.a11y.level,
                     expanded: n.a11y.expanded,
                     item_selected: n.focus.selected,
+                    busy: n.a11y.more.as_deref().is_some_and(|m| m.busy),
                     stuck: self.scroll.stuck.get(i).copied().unwrap_or(0.0),
                     material_fallback: self.paint.material_fallback(n.id),
                     virtual_extent: self.commit.virtuals.contains_key(&n.path) && n.vis.fill.a == 0.0
@@ -550,7 +553,7 @@ impl RuntimeCore {
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
                     (r.edges()[3].min(c[3]) - r.y.max(c[1])).max(0.0)],
                 revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, drag_out: false,
-                help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, stuck: 0.0, material_fallback: false,
+                help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, busy: false, stuck: 0.0, material_fallback: false,
             });
         }
         self.link_elements(&mut elements);

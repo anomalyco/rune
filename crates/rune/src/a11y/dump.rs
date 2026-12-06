@@ -148,6 +148,7 @@ impl Tree<'_> {
         if n.is_multiselectable() { states.push("multiselectable"); }
         if n.invalid().is_some() { states.push("invalid"); }
         if n.is_modal() { states.push("modal"); }
+        if n.is_busy() { states.push("busy"); }
         match n.toggled() {
             Some(Toggled::True) => states.push("checked"),
             Some(Toggled::False) => states.push("unchecked"),

@@ -580,6 +580,9 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             if e.item_selected {
                 v["itemSelected"] = true.into();
             }
+            if e.busy {
+                v["busy"] = true.into();
+            }
             let secure = rt.tree.element_is_secure(&e.path);
             if secure {
                 v["secure"] = true.into();
