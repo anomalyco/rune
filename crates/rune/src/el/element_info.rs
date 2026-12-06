@@ -61,6 +61,7 @@ impl Default for ElementInfo {
             level: None,
             expanded: None,
             item_selected: false,
+            busy: false,
             stuck: 0.0,
             material_fallback: false,
         }

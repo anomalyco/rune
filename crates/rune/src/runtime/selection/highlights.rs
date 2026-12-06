@@ -261,6 +261,7 @@ impl RuntimeCore {
                     level: None,
                     expanded: None,
                     item_selected: false,
+                    busy: false,
                     ..text.clone()
                 });
             }

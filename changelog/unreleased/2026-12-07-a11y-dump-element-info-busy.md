@@ -1,0 +1,1 @@
+- `rune`: exposed `El::busy` in `Runtime::accessibility_json` (as `"busy"` inside `states` when true), on `ElementInfo::busy` (`false` by default and omitted from inline links/highlights), and in `--tree` JSON element entries (`"busy": true` when set, omitted when false) (#4116, reported by @KAYOKG).

@@ -243,3 +243,54 @@ fn non_finite_range_value_omits_numeric_value_while_keeping_bounds_step_and_text
     let dumped = find(&json, "opacity").expect("dumped opacity node");
     assert_eq!(dumped["range"], serde_json::json!([45.0, 0.0, 100.0, 5.0]));
 }
+#[test]
+fn busy_state_appears_in_accessibility_json_only_when_true() {
+    fn busy_scene(busy: &bool, _: &mut Cx<bool>) -> El {
+        col().w_full().size(200.0, 160.0)
+            .child(
+                el().key("list").role("list").label("Items").busy(*busy)
+                    .size(100.0, 40.0)
+                    .child(text("x")),
+            )
+            .child(
+                col().key("clip-list").role("list").label("Clipped").busy(*busy)
+                    .size(100.0, 40.0).scroll_xy()
+                    .child(col().size(100.0, 120.0).child(text("y"))),
+            )
+            .child(
+                el().key("plain").role("list").label("Plain")
+                    .size(100.0, 40.0)
+                    .child(text("p")),
+            )
+            .child(
+                el().key("explicit-false").role("list").label("Plain").busy(false)
+                    .size(100.0, 40.0)
+                    .child(text("p")),
+            )
+    }
+
+    let mut rt = Runtime::new(true, busy_scene, (200.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let json = rt.accessibility_json();
+    let list = find(&json, "list").expect("list node");
+    assert_eq!(list["states"], serde_json::json!(["busy"]));
+
+    let clip_list = find(&json, "clip-list").expect("clip-list node");
+    assert_eq!(clip_list["states"], serde_json::json!(["busy", "clips"]));
+
+    let plain = find(&json, "plain").expect("plain node");
+    let explicit_false = find(&json, "explicit-false").expect("explicit-false node");
+    assert!(plain.get("states").is_none(), "unset busy must omit states: {plain}");
+    assert!(explicit_false.get("states").is_none(), "busy(false) must omit states: {explicit_false}");
+
+    // Clearing busy removes "busy" from states and omits states when empty.
+    rt.update(|busy, _| *busy = false);
+    rt.frame(1.0 / 60.0);
+
+    let json = rt.accessibility_json();
+    let list = find(&json, "list").expect("list node after clear");
+    assert!(list.get("states").is_none(), "cleared busy must omit empty states: {list}");
+    let clip_list = find(&json, "clip-list").expect("clip-list node after clear");
+    assert_eq!(clip_list["states"], serde_json::json!(["clips"]));
+}

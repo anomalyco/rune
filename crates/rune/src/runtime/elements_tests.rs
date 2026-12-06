@@ -734,3 +734,38 @@ fn presented_pose_includes_active_stuck_shadows_at_current_fade() {
     let combo_pose = rt.presented_pose("combo").unwrap();
     assert_eq!(combo_pose.shadows(), &[BASE, DROP, HAIRLINE]);
 }
+#[test]
+fn element_info_reports_busy_and_clears_when_false() {
+    let view = |busy: &bool, _: &mut Cx<bool>| {
+        col().key("root").size(300.0, 200.0)
+            .child(el().key("plain").size(40.0, 20.0))
+            .child(el().key("explicit-false").size(40.0, 20.0).busy(false))
+            .child(el().key("loading").role("list").label("Items").size(40.0, 20.0).busy(*busy))
+            .child(
+                text("Click docs or mark")
+                    .key("busy-text")
+                    .busy(*busy)
+                    .link(Link::new(6..10, "docs"))
+                    .text_highlight(TextHighlight::new(14..18, HL_YELLOW).key("mk")),
+            )
+    };
+
+    let mut rt = Runtime::new(true, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+
+    assert!(!info(&els, "plain").busy);
+    assert!(!info(&els, "explicit-false").busy);
+    assert!(info(&els, "loading").busy);
+    assert!(info(&els, "busy-text").busy);
+    assert!(!info(&els, "docs").busy, "inline link must not inherit parent busy");
+    assert!(!info(&els, "mk").busy, "inline mark must not inherit parent busy");
+    assert!(!ElementInfo::stub("stub").busy);
+    assert!(!ElementInfo::default().busy);
+
+    rt.update(|busy, _| *busy = false);
+    rt.frame(1.0 / 60.0);
+    let els = rt.elements();
+    assert!(!info(&els, "loading").busy);
+    assert!(!info(&els, "busy-text").busy);
+}

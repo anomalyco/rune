@@ -755,3 +755,39 @@ fn tree_json_emits_text_size_truncation_and_clips_matching_element_info() {
         }
     }
 }
+#[test]
+fn tree_json_emits_busy_only_when_true() {
+    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if v["key"] == key { return Some(v); }
+        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+    }
+
+    let view = |busy: &bool, _: &mut Cx<bool>| {
+        crate::col().key("root").size(240.0, 120.0)
+            .child(crate::el().key("plain").role("list").label("Plain").size(40.0, 20.0).child(crate::text("a")))
+            .child(crate::el().key("not-busy").role("list").label("Idle").busy(false).size(40.0, 20.0).child(crate::text("b")))
+            .child(crate::el().key("busy-list").role("list").label("Items").busy(*busy).size(40.0, 20.0).child(crate::text("c")))
+    };
+
+    let mut rt = Runtime::new(true, view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = tree_json(&rt, 0.0);
+    let tree_els = tree["elements"].as_array().unwrap();
+    let find_el = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap();
+
+    assert!(find_el("plain").get("busy").is_none());
+    assert!(find_el("not-busy").get("busy").is_none());
+    assert_eq!(find_el("busy-list")["busy"], serde_json::json!(true));
+
+    assert!(find_a11y(&tree["accessibility"], "plain").unwrap().get("states").is_none());
+    assert!(find_a11y(&tree["accessibility"], "not-busy").unwrap().get("states").is_none());
+    assert_eq!(find_a11y(&tree["accessibility"], "busy-list").unwrap()["states"], serde_json::json!(["busy"]));
+
+    rt.update(|busy, _| *busy = false);
+    rt.frame(1.0 / 60.0);
+    let tree = tree_json(&rt, 1.0 / 60.0);
+    let tree_els = tree["elements"].as_array().unwrap();
+    let cleared = tree_els.iter().find(|e| e["key"].as_str() == Some("busy-list")).unwrap();
+    assert!(cleared.get("busy").is_none(), "cleared busy must omit busy in --tree elements: {cleared}");
+    assert!(find_a11y(&tree["accessibility"], "busy-list").unwrap().get("states").is_none());
+}

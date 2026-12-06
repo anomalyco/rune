@@ -757,6 +757,7 @@ impl RuntimeCore {
                     level: None,
                     expanded: None,
                     item_selected: false,
+                    busy: false,
                     help: l.help.clone(),
                     ..text.clone()
                 });
