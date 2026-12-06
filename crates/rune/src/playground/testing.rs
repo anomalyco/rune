@@ -11,7 +11,9 @@ impl<S: 'static> App<S> {
     /// and `on_key`, its [`AppHandle`](crate::AppHandle) update queue drained at the start of
     /// [`Runtime::frame`], its main-window close/quit hooks ([`App::on_close_request`],
     /// [`App::on_quit_request`], [`App::on_quit_request_with_reason`], [`App::on_close`],
-    /// [`App::on_quit`]) for [`Runtime::request_close`] / [`Runtime::request_quit`], any startup
+    /// [`App::on_quit`], [`App::on_quit_cleanup`], [`App::keep_visible_during_quit_cleanup`]) for
+    /// [`Runtime::request_close`] / [`Runtime::request_quit`] / [`Runtime::quit_cleanup_status`],
+    /// any startup
     /// [`App::shared_window`] or [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window)
     /// specs materialized for [`Runtime::with_window`] / [`Runtime::shared_window_keys`] /
     /// [`Runtime::request_close_window`], and its [`App::playground`] attached, closed, if it's
@@ -66,14 +68,18 @@ impl<S: 'static> App<S> {
         let playground = self.playground.take();
         let (chrome, titlebar, borderless) = (self.chrome, self.titlebar, self.window_options.borderless);
         let on_ready = if run_on_ready { self.on_ready.take() } else { None };
-        let lifecycle = crate::runtime::HeadlessLifecycle {
+        let mut lifecycle = crate::runtime::HeadlessLifecycle {
             on_close_request: self.on_close_request,
             on_quit_request: self.on_quit_request,
             on_close: self.on_close,
             on_quit: self.on_quit,
+            on_quit_cleanup: self.on_quit_cleanup,
+            keep_visible_during_quit_cleanup: self.keep_visible_during_quit_cleanup,
+            cleanup_wake: None,
             on_ready,
             closed: false,
             quit_reason: None,
+            quit_cleanup: Default::default(),
         };
         let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&self);
         let startup_shared: Vec<_> = std::mem::take(&mut self.windows)
@@ -90,10 +96,11 @@ impl<S: 'static> App<S> {
                 flag.store(true, std::sync::atomic::Ordering::Release);
             }));
         }
-        let setup_waker = {
+        let setup_waker: std::sync::Arc<dyn Fn() + Send + Sync> = {
             let core = std::sync::Arc::clone(&shared.core);
             std::sync::Arc::new(move || core.wake_app())
         };
+        lifecycle.cleanup_wake = Some(std::sync::Arc::clone(&setup_waker));
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, env, setup_waker, Some(runtime));
         // Keep Live updates on their own `live_pending()` lane (matching desktop hosts) so they do
         // not trip `AppHandle::wake`'s `woken` flag.

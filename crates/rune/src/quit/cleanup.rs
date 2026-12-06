@@ -119,6 +119,31 @@ impl fmt::Debug for QuitCleanup {
     }
 }
 
+/// Phase of [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) observed on a headless
+/// [`Runtime`](crate::Runtime) via
+/// [`Runtime::quit_cleanup_status`](crate::Runtime::quit_cleanup_status).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum QuitCleanupStatus {
+    /// No quit cleanup phase has started (the app is still running, quit was deferred, no
+    /// `on_quit_cleanup` hook was registered, or
+    /// [`QuitReason::SessionEnd`](crate::QuitReason::SessionEnd) skipped cleanup up front).
+    #[default]
+    Idle,
+    /// `on_quit_cleanup` ran and its [`QuitCleanup`] token is still outstanding before the
+    /// configured timeout expires on the runtime clock.
+    Waiting,
+    /// The [`QuitCleanup`] token finished (via [`QuitCleanup::finish`] or `Drop`) before the
+    /// timeout expired.
+    Completed,
+    /// The configured `on_quit_cleanup` timeout expired on the runtime clock before the
+    /// [`QuitCleanup`] token completed.
+    TimedOut,
+    /// An in-progress interactive cleanup phase was cut short by
+    /// [`QuitReason::SessionEnd`](crate::QuitReason::SessionEnd).
+    SessionEnd,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop {
     use std::sync::{Arc, Mutex};

@@ -169,8 +169,12 @@ impl<S: 'static> App<S> {
     /// Windows hide by default when cleanup starts; call
     /// [`Self::keep_visible_during_quit_cleanup`] to keep an existing window on screen so it can
     /// render cleanup progress. Apps without any registered `on_quit_cleanup` hook exit
-    /// synchronously with zero delay. Replaces any earlier `on_quit_cleanup` on this app. Compiles
-    /// as a no-op on the web.
+    /// synchronously with zero delay. In headless tests ([`App::headless_runtime`]), accepted
+    /// non-`SessionEnd` [`Runtime::request_quit`](crate::Runtime::request_quit) calls run this
+    /// hook once and advance its timeout on the virtual runtime clock across
+    /// [`Runtime::frame`](crate::Runtime::frame) steps (inspect with
+    /// [`Runtime::quit_cleanup_status`](crate::Runtime::quit_cleanup_status)). Replaces any
+    /// earlier `on_quit_cleanup` on this app. Compiles as a no-op on the web.
     ///
     /// ```no_run
     /// use std::time::Duration;
