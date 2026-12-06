@@ -433,7 +433,7 @@ fn run_headless_pool(
             w.app.frame(0.0);
             w.app.open_popup_headless();
         }
-        pool.drain_opened(&args, &desktop, None, false)?;
+        pool.drain_opened(&args, &desktop, Some(0), false)?;
     }
 
     let mut stop = clip::IdleStop::default();

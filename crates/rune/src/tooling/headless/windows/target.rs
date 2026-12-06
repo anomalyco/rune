@@ -38,26 +38,51 @@ impl WindowPool {
         self.active.or(self.capture).unwrap_or(0)
     }
 
+    /// Whether window `i` is the explicitly requested `--window KEY` target and still live.
+    pub(super) fn is_selected_target(&self, i: usize) -> bool {
+        self.target_key.is_some() && self.capture == Some(i) && !self.windows[i].finished()
+    }
+
+    /// Whether window `i` can hold script focus and pointer capture. An explicit `--window KEY`
+    /// capture target stays scriptable even when registered `visible: false` or
+    /// `click_through: true`, matching single-window headless runs where `--snap`, `--tree`, and
+    /// `--script` always drive the captured window.
+    pub(super) fn can_script_window(&self, i: usize) -> bool {
+        self.windows[i].can_key() || self.is_selected_target(i)
+    }
+
+    /// Single window index that element key lookups are scoped to once `--window KEY` is live,
+    /// so missing or clipped keys never fall through to another window (such as the primary one).
+    fn scoped_key_window(&self) -> Option<usize> {
+        if self.target_key.is_none() || !self.capture.is_some_and(|i| !self.windows[i].finished()) {
+            return None;
+        }
+        let idx = self.default_target();
+        self.windows.get(idx).filter(|w| !w.finished()).map(|_| idx)
+    }
+
+    fn find_key_window(&self, key: &str) -> usize {
+        if let Some(idx) = self.scoped_key_window() {
+            return idx;
+        }
+        self.probe_order()
+            .into_iter()
+            .find(|&i| self.windows[i].visible() && self.windows[i].app.rt().find_shown(key).is_ok())
+            .unwrap_or_else(|| self.default_target())
+    }
+
     /// Resolves which window and view point a script event targets.
     pub(in crate::tooling::headless) fn resolve_script_target(&mut self, e: &Ev) -> Result<(usize, (f32, f32)), String> {
         if e.kind.is_down() {
             self.pointer_captured = None;
         }
         let target_idx = match &e.pos {
-            Pos::Key(key) => {
-                self.probe_order()
-                    .into_iter()
-                    .find(|&i| self.windows[i].visible() && self.windows[i].app.rt().find_shown(key).is_ok())
-                    .unwrap_or_else(|| self.default_target())
-            }
+            Pos::Key(key) => self.find_key_window(key),
             Pos::Toward(key, _) => {
                 if let Some(cap) = self.pointer_captured && self.windows[cap].drag_target.is_some() {
                     cap
                 } else {
-                    self.probe_order()
-                        .into_iter()
-                        .find(|&i| self.windows[i].visible() && self.windows[i].app.rt().find_shown(key).is_ok())
-                        .unwrap_or_else(|| self.default_target())
+                    self.find_key_window(key)
                 }
             }
             _ if matches!(e.kind, Kind::Move) || e.kind.is_up() => {
@@ -65,8 +90,10 @@ impl WindowPool {
             }
             _ => self.default_target(),
         };
-        if e.kind.is_down() && self.active != Some(target_idx) && self.windows[target_idx].can_key() {
-            self.bring_to_front(target_idx);
+        if e.kind.is_down() && self.active != Some(target_idx) && self.can_script_window(target_idx) {
+            if self.windows[target_idx].visible() {
+                self.bring_to_front(target_idx);
+            }
             self.focus(Some(target_idx));
         }
         let win = &mut self.windows[target_idx];
@@ -86,6 +113,9 @@ impl WindowPool {
     }
 
     pub(in crate::tooling::headless) fn any_has_key(&self, key: &str) -> bool {
+        if let Some(idx) = self.scoped_key_window() {
+            return self.windows[idx].app.rt().find(key).is_some();
+        }
         self.probe_order()
             .into_iter()
             .any(|i| self.windows[i].visible() && self.windows[i].app.rt().find(key).is_some())

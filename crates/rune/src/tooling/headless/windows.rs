@@ -16,6 +16,9 @@ use crate::{WindowHandle, WindowSpec};
 // rather than `headless/windows/`; name the file so it is found beside this one.
 #[path = "windows/target.rs"]
 mod target;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "windows/target_tests.rs"]
+mod target_tests;
 
 use super::HeadlessWake;
 use super::app::{HeadlessApp, TypedHeadlessApp};
@@ -508,7 +511,7 @@ impl WindowPool {
         let mut z: Vec<usize> = (0..windows.len()).collect();
         z.sort_by_key(|&i| windows[i].on_top);
         let active = capture
-            .filter(|&i| windows[i].can_key())
+            .filter(|&i| windows[i].can_key() || target_key.is_some())
             .or_else(|| z.iter().rev().copied().find(|&i| windows[i].can_key()));
         let mut pool = WindowPool {
             windows,
@@ -523,9 +526,12 @@ impl WindowPool {
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
         pool.drain_opened(args, desktop, None, true)?;
-        // When `--window KEY` matched a window opened during startup, ensure it starts active.
-        if let Some(cap) = pool.capture && pool.windows[cap].can_key() {
-            pool.bring_to_front(cap);
+        // When `--window KEY` matched a window (initial or opened during startup), ensure it
+        // starts active even if registered hidden or click-through.
+        if let Some(cap) = pool.capture && pool.can_script_window(cap) {
+            if pool.windows[cap].visible() {
+                pool.bring_to_front(cap);
+            }
             pool.active = Some(cap);
         }
         Ok(pool)
@@ -567,13 +573,13 @@ impl WindowPool {
     }
 
     pub(super) fn settle_active(&mut self) {
-        if self.pointer_captured.is_some_and(|i| !self.windows[i].visible()) {
+        if self.pointer_captured.is_some_and(|i| !self.can_script_window(i)) {
             self.pointer_captured = None;
         }
-        if self.active.is_some_and(|i| self.windows[i].can_key()) {
+        if self.active.is_some_and(|i| self.can_script_window(i)) {
             return;
         }
-        let next = self.topmost_visible();
+        let next = self.topmost_visible().or_else(|| self.capture.filter(|&i| self.can_script_window(i)));
         if next != self.active {
             self.focus(next);
         }
@@ -594,6 +600,8 @@ impl WindowPool {
         startup: bool,
     ) -> Result<bool, crate::tooling::StartError> {
         let mut added = false;
+        let mut opened_target = None;
+        let mut last_focusable = None;
         while self.has_pending_opens() {
             let mut raw = crate::windows::take_opened();
             for w in &mut self.windows {
@@ -625,13 +633,12 @@ impl WindowPool {
                 self.z.sort_by_key(|&j| windows[j].on_top);
                 if is_target {
                     self.capture = Some(idx);
+                    opened_target = Some(idx);
                 }
                 if visible {
                     self.bring_to_front(idx);
                     if !startup && can_key {
-                        self.focus(Some(idx));
-                    } else if startup && is_target && can_key {
-                        self.active = Some(idx);
+                        last_focusable = Some(idx);
                     }
                 }
                 if current_frame.is_some() {
@@ -640,6 +647,18 @@ impl WindowPool {
                 }
                 added = true;
             }
+        }
+        if let Some(target) = opened_target.filter(|&i| !self.windows[i].finished()) {
+            if self.windows[target].visible() {
+                self.bring_to_front(target);
+            }
+            if startup {
+                self.active = Some(target);
+            } else {
+                self.focus(Some(target));
+            }
+        } else if let Some(idx) = last_focusable.filter(|&i| self.windows[i].can_key()) {
+            self.focus(Some(idx));
         }
         Ok(added)
     }
@@ -657,7 +676,11 @@ impl WindowPool {
             let mut i = 0;
             while i < self.windows.len() {
                 let is_capture = self.capture == Some(i);
+                let was_visible = self.windows[i].visible();
                 let changes = self.windows[i].drain_requests(desktop, t, is_capture);
+                if was_visible && !self.windows[i].visible() && self.pointer_captured == Some(i) {
+                    self.pointer_captured = None;
+                }
                 if is_capture && let Some(p) = changes.place {
                     capture_place = Some(p);
                 }
