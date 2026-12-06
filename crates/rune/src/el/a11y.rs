@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use crate::El;
 
 mod actions;
+mod describe;
 mod table;
 
 /// How assistive technology announces changes to an element's text ([`El::live_region`]), as ARIA's
