@@ -112,17 +112,19 @@ impl SurfaceInterface for MetalSurface {
 
     fn configure(&self, device: &DispatchDevice, config: &wgpu::SurfaceConfiguration) {
         let device = device.as_custom::<MetalDevice>().expect("a Metal device");
-        assert!(
-            matches!(
-                config.color_space,
-                wgpu::SurfaceColorSpace::Auto
-                    | wgpu::SurfaceColorSpace::Srgb
-                    | wgpu::SurfaceColorSpace::ExtendedSrgbLinear
-                    | wgpu::SurfaceColorSpace::ExtendedSrgb
-            ),
-            "RUNE_GPU_BACKEND=metal: surface color space {:?}",
-            config.color_space
-        );
+        if !matches!(
+            config.color_space,
+            wgpu::SurfaceColorSpace::Auto
+                | wgpu::SurfaceColorSpace::Srgb
+                | wgpu::SurfaceColorSpace::ExtendedSrgbLinear
+                | wgpu::SurfaceColorSpace::ExtendedSrgb
+        ) {
+            device.shared.report(
+                wgpu::ErrorFilter::Validation,
+                format!("RUNE_GPU_BACKEND=metal: surface color space {:?}", config.color_space),
+            );
+            return;
+        }
         *self.configured.lock() = Some((device.shared.clone(), config.format));
         let layer = &self.layer;
         layer.setDevice(Some(&device.shared.device));

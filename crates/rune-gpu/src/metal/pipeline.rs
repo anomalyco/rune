@@ -29,6 +29,7 @@ const MAX_BUFFERS: usize = 31;
 
 #[derive(Debug)]
 pub(crate) struct RenderPipeline {
+    shared: Arc<Shared>,
     pub(super) raw: Arc<PipelineRaw>,
 }
 
@@ -209,7 +210,7 @@ fn depth_stencil_descriptor(state: &wgpu::DepthStencilState) -> Retained<MTLDept
     d
 }
 
-pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>) -> RenderPipeline {
+pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor<'_>) -> RenderPipeline {
     let label = desc.label.unwrap_or("pipeline");
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
@@ -217,9 +218,10 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         None => {
             let vertex = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
             let fragment = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
-            derive::layout(label, &[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>())
+            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>())
         }
     };
+    let layout_err = layout.is_err();
     let (class, primitive) = topology(desc.primitive.topology);
     let points = class == MTLPrimitiveTopologyClass::Point;
     let d = MTLRenderPipelineDescriptor::new();
@@ -293,7 +295,7 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         Ok(((state, depth_stencil, sized), layout)) => ((Some(state), depth_stencil, sized), layout),
         Err(error) => {
             let msg = format!("{label}: {error}");
-            if too_many_targets || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
+            if too_many_targets || layout_err || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
                 shared.report(wgpu::ErrorFilter::Validation, msg);
             }
             ((None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())
@@ -326,11 +328,11 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         sized,
         _live,
     };
-    RenderPipeline { raw: Arc::new(raw) }
+    RenderPipeline { shared: shared.clone(), raw: Arc::new(raw) }
 }
 
 impl RenderPipelineInterface for RenderPipeline {
     fn get_bind_group_layout(&self, index: u32) -> DispatchBindGroupLayout {
-        self.raw.layout.group(index)
+        self.raw.layout.group(&self.shared, index)
     }
 }

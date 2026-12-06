@@ -105,17 +105,25 @@ pub(crate) struct MetalBuffer {
 }
 
 #[derive(Debug)]
-pub(crate) struct MappedRange {
-    at: NonNull<u8>,
-    len: usize,
-    /// The storage `at` points into, held so it outlives the mapping and so its store sees it
-    /// in use: no in-place write lands in it and it is never taken as a spare while mapped.
-    _raw: Arc<BufferRaw>,
+pub(crate) enum MappedRange {
+    Live {
+        at: NonNull<u8>,
+        len: usize,
+        /// The storage `at` points into, held so it outlives the mapping and so its store sees it
+        /// in use: no in-place write lands in it and it is never taken as a spare while mapped.
+        _raw: Arc<BufferRaw>,
+    },
+    /// Fallback when `get_mapped_range` is called on an invalid buffer whose Metal allocation
+    /// failed (`wgpu::MapRangeError` has no public constructor for custom backends).
+    Invalid(Box<[u8]>),
 }
 
 #[derive(Debug)]
 pub(crate) struct TextureRaw {
-    pub(super) raw: Obj<dyn MTLTexture>,
+    /// `None` when `newTextureWithDescriptor` returned `nil` inside an error scope.
+    pub(super) raw: Option<Obj<dyn MTLTexture>>,
+    /// Mip-0 extent (`depth_or_array_layers` is depth for 3D textures, else array layers).
+    pub(super) size: wgpu::Extent3d,
     pub(super) format: wgpu::TextureFormat,
     pub(super) dimension: wgpu::TextureDimension,
     pub(super) raw_type: MTLTextureType,
@@ -144,7 +152,8 @@ pub(crate) struct MetalTexture {
 
 #[derive(Debug)]
 pub(crate) struct ViewRaw {
-    pub(super) raw: Obj<dyn MTLTexture>,
+    /// `None` when the parent texture failed to allocate or `newTextureView` returned `nil`.
+    pub(super) raw: Option<Obj<dyn MTLTexture>>,
     pub(super) format: wgpu::TextureFormat,
     pub(super) aspect: wgpu::TextureAspect,
     pub(super) drawable: bool,
@@ -164,7 +173,7 @@ pub(crate) struct MetalView {
 }
 
 #[derive(Debug)]
-pub(crate) struct SamplerRaw(pub(super) Obj<dyn MTLSamplerState>);
+pub(crate) struct SamplerRaw(pub(super) Option<Obj<dyn MTLSamplerState>>);
 
 #[derive(Debug)]
 pub(crate) struct MetalSampler {
@@ -199,27 +208,36 @@ impl BufferRaw {
         BufferRaw { raw, contents, size, live: shared.buffers.clone() }
     }
 
-    /// A shared buffer of `size` zeroed bytes.
-    pub(super) fn new(shared: &Shared, size: u64, label: Option<&str>) -> Self {
-        let raw = shared.device.newBufferWithLength_options(size.max(4) as usize, MTLResourceOptions::StorageModeShared).expect("a Metal buffer");
+    /// A shared buffer of `size` zeroed bytes, or `None` if Metal refuses allocation.
+    pub(super) fn new(shared: &Shared, size: u64, label: Option<&str>) -> Option<Self> {
+        #[cfg(test)]
+        if shared.take_fault(super::device::fault::BUFFER) {
+            return None;
+        }
+        let len = usize::try_from(size.max(4)).ok()?;
+        let raw = shared.device.newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)?;
         #[cfg(debug_assertions)]
         if let Some(label) = label { raw.setLabel(Some(&NSString::from_str(label))); }
         #[cfg(not(debug_assertions))]
         let _ = label;
-        Self::from(shared, raw, size)
+        Some(Self::from(shared, raw, size))
     }
 
-    /// A shared buffer holding a copy of `data`, which is not empty.
-    pub(super) fn with_bytes(shared: &Shared, data: &[u8], label: Option<&str>) -> Self {
+    /// A shared buffer holding a copy of `data` (non-empty), or `None` if Metal refuses allocation.
+    pub(super) fn with_bytes(shared: &Shared, data: &[u8], label: Option<&str>) -> Option<Self> {
+        #[cfg(test)]
+        if shared.take_fault(super::device::fault::BUFFER_BYTES) {
+            return None;
+        }
         // SAFETY: `data` is valid for its length, which is nonzero.
         let raw = unsafe {
             shared.device.newBufferWithBytes_length_options(NonNull::from(data).cast(), data.len(), MTLResourceOptions::StorageModeShared)
-        }.expect("a Metal buffer");
+        }?;
         #[cfg(debug_assertions)]
         if let Some(label) = label { raw.setLabel(Some(&NSString::from_str(label))); }
         #[cfg(not(debug_assertions))]
         let _ = label;
-        Self::from(shared, raw, data.len() as u64)
+        Some(Self::from(shared, raw, data.len() as u64))
     }
 
     /// Whether `len` bytes at `offset` lie within the buffer, without overflowing.
@@ -249,41 +267,71 @@ impl BufferRaw {
         assert!(range.start <= range.end && range.end <= self.size, "a mapped range past the end of a buffer");
         // SAFETY: in bounds, checked above.
         let at = unsafe { self.contents.add(range.start as usize) };
-        MappedRange { at, len: (range.end - range.start) as usize, _raw: self }
+        MappedRange::Live { at, len: (range.end - range.start) as usize, _raw: self }
     }
 }
 
 impl MetalBuffer {
     pub(crate) fn new(shared: &Arc<Shared>, size: u64, usage: wgpu::BufferUsages, label: Option<&str>) -> Self {
-        MetalBuffer { store: Arc::new(Store::new(BufferRaw::new(shared, size, label))), shared: shared.clone(), usage }
+        let store = match BufferRaw::new(shared, size, label) {
+            Some(raw) => Store::new(raw),
+            None => {
+                let name = label.unwrap_or("buffer");
+                shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{name}: Metal could not allocate {size}-byte buffer"));
+                Store::invalid(size)
+            }
+        };
+        MetalBuffer { store: Arc::new(store), shared: shared.clone(), usage }
     }
 
-    /// The storage commands recorded now read.
-    pub(super) fn raw(&self) -> Arc<BufferRaw> { self.store.current() }
+    /// The storage commands recorded now read, or `None` if allocation failed.
+    pub(super) fn raw(&self) -> Option<Arc<BufferRaw>> { self.store.current() }
 }
 
 impl BufferInterface for MetalBuffer {
     fn map_async(&self, _: wgpu::MapMode, _: Range<wgpu::BufferAddress>, callback: BufferMapCallback) {
+        if !self.store.is_valid() {
+            callback(Err(wgpu::BufferAsyncError));
+            return;
+        }
         self.shared.map_after_work(callback);
     }
     fn get_mapped_range(&self, range: Range<wgpu::BufferAddress>) -> Result<DispatchBufferMappedRange, wgpu::MapRangeError> {
-        Ok(DispatchBufferMappedRange::custom(self.store.current().range(range)))
+        let Some(raw) = self.store.current() else {
+            self.shared.report(
+                wgpu::ErrorFilter::Validation,
+                "Buffer::get_mapped_range: buffer allocation failed".to_owned(),
+            );
+            return Ok(DispatchBufferMappedRange::custom(MappedRange::Invalid(Box::default())));
+        };
+        Ok(DispatchBufferMappedRange::custom(raw.range(range)))
     }
     fn unmap(&self) {}
     fn destroy(&self) {}
 }
 
 impl BufferMappedRangeInterface for MappedRange {
-    fn len(&self) -> usize { self.len }
+    fn len(&self) -> usize {
+        match self {
+            Self::Live { len, .. } => *len,
+            Self::Invalid(bytes) => bytes.len(),
+        }
+    }
     unsafe fn read_slice(&self) -> &[u8] {
-        // SAFETY: `self.at..self.at + self.len` was bounds-checked in `BufferRaw::range` against
-        // the storage `_raw` keeps alive, and the caller guarantees no concurrent writes.
-        unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.len) }
+        match self {
+            // SAFETY: `at..at + len` was bounds-checked in `BufferRaw::range` against the
+            // storage `_raw` keeps alive, and the caller guarantees no concurrent writes.
+            Self::Live { at, len, .. } => unsafe { std::slice::from_raw_parts(at.as_ptr(), *len) },
+            Self::Invalid(bytes) => bytes,
+        }
     }
     unsafe fn write_slice(&mut self) -> wgpu::WriteOnly<'_, [u8]> {
-        // SAFETY: `self.at..self.at + self.len` was bounds-checked in `BufferRaw::range` against
-        // the storage `_raw` keeps alive, and the caller guarantees exclusive access while mapped.
-        unsafe { std::slice::from_raw_parts_mut(self.at.as_ptr(), self.len) }.into()
+        match self {
+            // SAFETY: `at..at + len` was bounds-checked in `BufferRaw::range` against the
+            // storage `_raw` keeps alive, and the caller guarantees exclusive access while mapped.
+            Self::Live { at, len, .. } => unsafe { std::slice::from_raw_parts_mut(at.as_ptr(), *len) }.into(),
+            Self::Invalid(bytes) => bytes.as_mut().into(),
+        }
     }
 }
 
@@ -317,12 +365,24 @@ fn descriptor_texture_type(dimension: wgpu::TextureDimension, layers: u32, sampl
     }
 }
 
+fn texture_extent(raw: &Obj<dyn MTLTexture>, dimension: wgpu::TextureDimension, layers: u32) -> wgpu::Extent3d {
+    let clamp = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    wgpu::Extent3d {
+        width: clamp(raw.width()),
+        height: clamp(raw.height()),
+        depth_or_array_layers: if dimension == wgpu::TextureDimension::D3 { clamp(raw.depth()) } else { layers },
+    }
+}
+
 impl TextureRaw {
     /// A drawable's texture, which a surface hands out for one frame.
     pub(super) fn drawable(raw: Obj<dyn MTLTexture>, format: wgpu::TextureFormat) -> Self {
-        TextureRaw { raw, format, dimension: wgpu::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
+        let size = texture_extent(&raw, wgpu::TextureDimension::D2, 1);
+        TextureRaw { raw: Some(raw), size, format, dimension: wgpu::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
             layers: 1, mips: 1, drawable: true, shared_storage: false, uses: None, lazy_init: None, owner: None, live: None }
     }
+
+    pub(super) fn is_valid(&self) -> bool { self.raw.is_some() }
 
     pub(super) fn is_shared(&self) -> bool { self.shared_storage }
 
@@ -349,7 +409,7 @@ impl TextureRaw {
 }
 
 impl MetalTexture {
-    pub(crate) fn new(shared: &Arc<Shared>, desc: &wgpu::TextureDescriptor<'_>, live: Live) -> Self {
+    pub(crate) fn new(shared: &Arc<Shared>, desc: &wgpu::TextureDescriptor<'_>) -> Self {
         let sample_count = desc.sample_count.max(1);
         if sample_count > 1 {
             if desc.dimension != wgpu::TextureDimension::D2 {
@@ -361,11 +421,34 @@ impl MetalTexture {
         }
         let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
-        let (mtl, is_shared) = device_texture(&shared.device, shared.shared_textures(), desc, layers, raw_type, sample_count);
+        let Some((mtl, is_shared)) = device_texture(shared, desc, layers, raw_type, sample_count) else {
+            let name = desc.label.unwrap_or("texture");
+            shared.report(
+                wgpu::ErrorFilter::OutOfMemory,
+                format!(
+                    "{name}: Metal could not allocate {}x{}x{} {:?} texture",
+                    desc.size.width, desc.size.height, desc.size.depth_or_array_layers, desc.format,
+                ),
+            );
+            return Self::invalid(shared, desc);
+        };
+        let size = texture_extent(&mtl, desc.dimension, layers);
         let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(AtomicUsize::new(0)));
         let lazy_init = lazy_clear_texture(desc, is_shared).then(|| LazyInit::new(desc.mip_level_count, layers));
-        let raw = TextureRaw { raw: mtl, format: desc.format, dimension: desc.dimension, raw_type, sample_count, layers,
-            mips: desc.mip_level_count, drawable: false, shared_storage: is_shared, uses, lazy_init, owner: None, live: Some(live) };
+        let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, dimension: desc.dimension, raw_type, sample_count, layers,
+            mips: desc.mip_level_count, drawable: false, shared_storage: is_shared, uses, lazy_init, owner: None, live: Some(Live::new(&shared.textures)) };
+        MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) }
+    }
+
+    /// An invalid texture placeholder when Metal refused allocation (or zero-fill buffer creation).
+    pub(super) fn invalid(shared: &Arc<Shared>, desc: &wgpu::TextureDescriptor<'_>) -> Self {
+        let sample_count = desc.sample_count.max(1);
+        let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
+        let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
+        let raw = TextureRaw {
+            raw: None, size: desc.size, format: desc.format, dimension: desc.dimension, raw_type, sample_count, layers,
+            mips: desc.mip_level_count, drawable: false, shared_storage: false, uses: None, lazy_init: None, owner: None, live: None,
+        };
         MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) }
     }
 
@@ -374,9 +457,11 @@ impl MetalTexture {
         let sample_count = desc.sample_count.max(1);
         let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
+        let stored_layers = desc.size.depth_or_array_layers.max(1);
+        let size = texture_extent(&raw, desc.dimension, stored_layers);
         // At least one of each, as Metal's textures have: views count down from these.
-        let raw = TextureRaw { raw, format: desc.format, dimension: desc.dimension, raw_type, sample_count,
-            layers: desc.size.depth_or_array_layers.max(1), mips: desc.mip_level_count.max(1), drawable: false, shared_storage: false,
+        let raw = TextureRaw { raw: Some(raw), size, format: desc.format, dimension: desc.dimension, raw_type, sample_count,
+            layers: stored_layers, mips: desc.mip_level_count.max(1), drawable: false, shared_storage: false,
             uses: None, lazy_init: None, owner: Some(owner), live: None };
         MetalTexture { raw: Arc::new(raw), shared: None }
     }
@@ -394,26 +479,29 @@ fn lazy_clear_texture(desc: &wgpu::TextureDescriptor<'_>, is_shared: bool) -> bo
 }
 
 fn device_texture(
-    device: &Obj<dyn MTLDevice>,
-    shared_textures: bool,
+    shared: &Shared,
     desc: &wgpu::TextureDescriptor<'_>,
     layers: u32,
     kind: MTLTextureType,
     sample_count: u32,
-) -> (Obj<dyn MTLTexture>, bool) {
+) -> Option<(Obj<dyn MTLTexture>, bool)> {
     use wgpu::TextureUsages as U;
+    #[cfg(test)]
+    if shared.take_fault(super::device::fault::TEXTURE) {
+        return None;
+    }
     let d = MTLTextureDescriptor::new();
     d.setTextureType(kind);
     d.setPixelFormat(pixel_format(desc.format));
     // SAFETY: nonzero sizes and validated sample count, within the device's limits.
     unsafe {
-        d.setWidth(desc.size.width.max(1) as usize);
-        d.setHeight(desc.size.height.max(1) as usize);
-        d.setDepth(if kind == MTLTextureType::Type3D { desc.size.depth_or_array_layers.max(1) as usize } else { 1 });
-        d.setArrayLength(layers.max(1) as usize);
-        d.setMipmapLevelCount(desc.mip_level_count.max(1) as usize);
+        d.setWidth(usize::try_from(desc.size.width.max(1)).ok()?);
+        d.setHeight(usize::try_from(desc.size.height.max(1)).ok()?);
+        d.setDepth(if kind == MTLTextureType::Type3D { usize::try_from(desc.size.depth_or_array_layers.max(1)).ok()? } else { 1 });
+        d.setArrayLength(usize::try_from(layers.max(1)).ok()?);
+        d.setMipmapLevelCount(usize::try_from(desc.mip_level_count.max(1)).ok()?);
         if sample_count > 1 {
-            d.setSampleCount(sample_count as usize);
+            d.setSampleCount(usize::try_from(sample_count).ok()?);
         }
     }
     let mut usage = MTLTextureUsage::Unknown;
@@ -424,12 +512,12 @@ fn device_texture(
         usage |= MTLTextureUsage::PixelFormatView;
     }
     d.setUsage(usage);
-    let shared = crate::shared_texture::use_shared_texture(shared_textures, desc);
-    d.setStorageMode(if shared { MTLStorageMode::Shared } else { MTLStorageMode::Private });
-    let raw = device.newTextureWithDescriptor(&d).expect("a Metal texture");
+    let is_shared = crate::shared_texture::use_shared_texture(shared.shared_textures(), desc);
+    d.setStorageMode(if is_shared { MTLStorageMode::Shared } else { MTLStorageMode::Private });
+    let raw = shared.device.newTextureWithDescriptor(&d)?;
     #[cfg(debug_assertions)]
     if let Some(label) = desc.label { raw.setLabel(Some(&NSString::from_str(label))); }
-    (raw, shared)
+    Some((raw, is_shared))
 }
 
 impl TextureInterface for MetalTexture {
@@ -443,21 +531,52 @@ impl TextureInterface for MetalTexture {
         let raw_type = texture_type(dimension, t.sample_count);
         let whole = raw_format == pixel_format(t.format) && raw_type == t.raw_type && desc.base_mip_level == 0 && mips == t.mips
             && desc.base_array_layer == 0 && layers == t.layers;
-        let raw = if whole {
-            t.raw.clone()
-        } else {
-            let levels = NSRange::new(desc.base_mip_level as usize, mips as usize);
-            let slices = NSRange::new(desc.base_array_layer as usize, layers as usize);
-            // SAFETY: the ranges are within the texture, as wgpu's validation would require.
-            let view = unsafe { t.raw.newTextureViewWithPixelFormat_textureType_levels_slices(raw_format, raw_type, levels, slices) }
-                .expect("a Metal texture view");
-            #[cfg(debug_assertions)]
-            if let Some(label) = desc.label {
-                view.setLabel(Some(&NSString::from_str(label)));
-            } else if let Some(label) = t.raw.label() {
-                view.setLabel(Some(&label));
+        let raw = match &t.raw {
+            None => None,
+            Some(tex) if whole => Some(tex.clone()),
+            Some(tex) => {
+                let in_bounds = desc.base_mip_level.checked_add(mips).is_some_and(|e| e <= t.mips)
+                    && desc.base_array_layer.checked_add(layers).is_some_and(|e| e <= t.layers);
+                if !in_bounds {
+                    if let Some(shared) = &self.shared {
+                        let name = desc.label.unwrap_or("texture view");
+                        shared.report(wgpu::ErrorFilter::Validation, format!("{name}: texture view range out of bounds"));
+                    }
+                    None
+                } else {
+                    #[cfg(test)]
+                    let injected = self.shared.as_ref().is_some_and(|s| s.take_fault(super::device::fault::TEXTURE_VIEW));
+                    #[cfg(not(test))]
+                    let injected = false;
+                    let levels = NSRange::new(desc.base_mip_level as usize, mips as usize);
+                    let slices = NSRange::new(desc.base_array_layer as usize, layers as usize);
+                    // SAFETY: `in_bounds` verified the mip and slice ranges lie within `tex`.
+                    let view = (!injected)
+                        .then(|| unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices(raw_format, raw_type, levels, slices) })
+                        .flatten();
+                    match view {
+                        Some(view) => {
+                            #[cfg(debug_assertions)]
+                            if let Some(label) = desc.label {
+                                view.setLabel(Some(&NSString::from_str(label)));
+                            } else if let Some(label) = tex.label() {
+                                view.setLabel(Some(&label));
+                            }
+                            Some(view)
+                        }
+                        None => {
+                            if let Some(shared) = &self.shared {
+                                let name = desc.label.unwrap_or("texture view");
+                                let undeclared = raw_format != pixel_format(t.format)
+                                    && !tex.usage().contains(MTLTextureUsage::PixelFormatView);
+                                let filter = if undeclared { wgpu::ErrorFilter::Validation } else { wgpu::ErrorFilter::OutOfMemory };
+                                shared.report(filter, format!("{name}: Metal could not create {format:?} texture view"));
+                            }
+                            None
+                        }
+                    }
+                }
             }
-            view
         };
         let texture = t.is_lazy().then(|| self.raw.clone());
         let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
@@ -501,7 +620,7 @@ pub(super) fn compare(function: wgpu::CompareFunction) -> MTLCompareFunction {
 }
 
 impl MetalSampler {
-    pub(crate) fn new(device: &Obj<dyn MTLDevice>, desc: &wgpu::SamplerDescriptor<'_>) -> Self {
+    pub(crate) fn new(shared: &Shared, desc: &wgpu::SamplerDescriptor<'_>) -> Self {
         let d = MTLSamplerDescriptor::new();
         d.setSAddressMode(address(desc.address_mode_u));
         d.setTAddressMode(address(desc.address_mode_v));
@@ -523,7 +642,16 @@ impl MetalSampler {
         });
         #[cfg(debug_assertions)]
         if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
-        MetalSampler { raw: Arc::new(SamplerRaw(device.newSamplerStateWithDescriptor(&d).expect("a Metal sampler"))) }
+        #[cfg(test)]
+        let injected = shared.take_fault(super::device::fault::SAMPLER);
+        #[cfg(not(test))]
+        let injected = false;
+        let raw = (!injected).then(|| shared.device.newSamplerStateWithDescriptor(&d)).flatten();
+        if raw.is_none() {
+            let name = desc.label.unwrap_or("sampler");
+            shared.report(wgpu::ErrorFilter::OutOfMemory, format!("{name}: Metal could not create sampler state"));
+        }
+        MetalSampler { raw: Arc::new(SamplerRaw(raw)) }
     }
 }
 

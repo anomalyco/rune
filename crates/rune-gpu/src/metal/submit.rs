@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDrawable, MTLEvent, MTLSharedEvent,
+    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLComputePassDescriptor, MTLDrawable, MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLSharedEvent,
 };
 use objc2_quartz_core::CAMetalDrawable;
 use objc2::rc::autoreleasepool;
@@ -23,7 +24,7 @@ use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, clear_subresource, is_full_mip, place, replace_texture};
 use super::resource::{BufferRaw, MetalBuffer, MetalTexture, TextureRaw};
 use super::surface::MetalOutput;
-use super::write_check::check_write;
+use super::write_check::{BufferSide, check_write, check_write_buffer};
 use super::{Obj, Shared};
 
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
@@ -184,10 +185,37 @@ impl std::fmt::Debug for State {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> { self.state.lock() }
 
-    /// A command buffer that doesn't retain what it uses. Made in a pool of its own, so the
-    /// buffer is freed when its last owner here drops it rather than when the thread's pool drains.
-    pub(super) fn command_buffer(&self) -> Obj<dyn MTLCommandBuffer> {
-        autoreleasepool(|_| self.queue.commandBufferWithUnretainedReferences()).expect("a Metal command buffer")
+    /// A command buffer that doesn't retain what it uses, or `None` when Metal refuses to create
+    /// one. Made in a pool of its own, so the buffer is freed when its last owner here drops it
+    /// rather than when the thread's pool drains.
+    pub(super) fn command_buffer(&self) -> Option<Obj<dyn MTLCommandBuffer>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::COMMAND_BUFFER) { return None }
+        autoreleasepool(|_| self.queue.commandBufferWithUnretainedReferences())
+    }
+
+    pub(super) fn blit_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<Obj<dyn MTLBlitCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::BLIT_ENCODER) { return None }
+        autoreleasepool(|_| cb.blitCommandEncoder())
+    }
+
+    pub(super) fn clear_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, d: &MTLRenderPassDescriptor) -> Option<Obj<dyn MTLRenderCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::CLEAR_ENCODER) { return None }
+        autoreleasepool(|_| cb.renderCommandEncoderWithDescriptor(d))
+    }
+
+    pub(super) fn render_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, d: &MTLRenderPassDescriptor) -> Option<Obj<dyn MTLRenderCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::RENDER_ENCODER) { return None }
+        autoreleasepool(|_| cb.renderCommandEncoderWithDescriptor(d))
+    }
+
+    pub(super) fn compute_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, d: &MTLComputePassDescriptor) -> Option<Obj<dyn MTLComputeCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::COMPUTE_ENCODER) { return None }
+        autoreleasepool(|_| cb.computeCommandEncoderWithDescriptor(d))
     }
 
     /// An empty keep list, reusing one a retired command buffer emptied.
@@ -256,21 +284,46 @@ impl Shared {
 
     /// Encodes clear-only render passes for `subresources` into the pre-submit clears command buffer.
     pub(super) fn clear_subresources(&self, texture: &Arc<TextureRaw>, subresources: impl IntoIterator<Item = Subresource>) {
+        if !texture.is_valid() { return }
         let mut iter = subresources.into_iter().peekable();
         if iter.peek().is_none() { return }
-        let mut st = self.lock();
-        let State { clears, spare, .. } = &mut *st;
-        let clears = clears.get_or_insert_with(|| {
-            let cb = self.command_buffer();
-            #[cfg(debug_assertions)]
-            cb.setLabel(Some(&NSString::from_str("rune metal lazy clears")));
-            let keep = spare.pop().unwrap_or_else(|| Keep::with_capacity(8));
-            Clears { cb, keep }
-        });
-        for sub in iter {
-            clear_subresource(&clears.cb, texture, sub.mip, sub.layer);
-        }
-        clears.keep.push(texture.clone());
+        let dispatch = {
+            let mut st = self.lock();
+            if st.clears.is_none() {
+                let Some(cb) = self.command_buffer() else {
+                    let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
+                    drop(st);
+                    if lost { self.dispatch(); }
+                    return;
+                };
+                #[cfg(debug_assertions)]
+                cb.setLabel(Some(&NSString::from_str("rune metal lazy clears")));
+                let keep = st.spare.pop().unwrap_or_else(|| Keep::with_capacity(8));
+                st.clears = Some(Clears { cb, keep });
+            }
+            let mut failed = false;
+            if let Some(clears) = st.clears.as_mut() {
+                for sub in iter {
+                    if !clear_subresource(self, &clears.cb, texture, sub.mip, sub.layer) {
+                        failed = true;
+                        break;
+                    }
+                }
+                if !failed {
+                    clears.keep.push(texture.clone());
+                }
+            }
+            if failed {
+                if let Some(Clears { cb, mut keep }) = st.clears.take() {
+                    drop(cb);
+                    keep.clear();
+                }
+                self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a clear render encoder".to_owned())
+            } else {
+                false
+            }
+        };
+        if dispatch { self.dispatch(); }
     }
 
     /// Encodes a staged write into the blit buffer the next submit commits first.
@@ -280,22 +333,38 @@ impl Shared {
         keep: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>,
         texture_use: Option<&Arc<AtomicUsize>>,
     ) {
-        let mut st = self.lock();
-        let State { uploads, spare, .. } = &mut *st;
-        let uploads = uploads.get_or_insert_with(|| {
-            let cb = self.command_buffer();
-            let blit = autoreleasepool(|_| cb.blitCommandEncoder()).expect("a Metal blit encoder");
-            #[cfg(debug_assertions)]
-            {
-                cb.setLabel(Some(&NSString::from_str("rune metal uploads")));
-                blit.setLabel(Some(&NSString::from_str("rune metal uploads blit")));
+        let dispatch = {
+            let mut st = self.lock();
+            if st.uploads.is_none() {
+                let Some(cb) = self.command_buffer() else {
+                    let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
+                    drop(st);
+                    if lost { self.dispatch(); }
+                    return;
+                };
+                let Some(blit) = self.blit_encoder(&cb) else {
+                    drop(cb);
+                    let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a blit encoder".to_owned());
+                    drop(st);
+                    if lost { self.dispatch(); }
+                    return;
+                };
+                #[cfg(debug_assertions)]
+                {
+                    cb.setLabel(Some(&NSString::from_str("rune metal uploads")));
+                    blit.setLabel(Some(&NSString::from_str("rune metal uploads blit")));
+                }
+                let keep = st.spare.pop().unwrap_or_else(|| Keep::with_capacity(8));
+                st.uploads = Some(Uploads { blit, cb, keep });
             }
-            let keep = spare.pop().unwrap_or_else(|| Keep::with_capacity(8));
-            Uploads { blit, cb, keep }
-        });
-        encode(&uploads.blit);
-        uploads.keep.extend(keep);
-        if let Some(uses) = texture_use { uploads.keep.use_texture(uses); }
+            if let Some(uploads) = st.uploads.as_mut() {
+                encode(&uploads.blit);
+                uploads.keep.extend(keep);
+                if let Some(uses) = texture_use { uploads.keep.use_texture(uses); }
+            }
+            false
+        };
+        if dispatch { self.dispatch(); }
     }
 
     /// `callback` once the work submitted so far finished; at once (in order) on a lost device.
@@ -515,8 +584,17 @@ pub(crate) struct MetalQueue(pub(super) Arc<Shared>);
 impl QueueInterface for MetalQueue {
     #[allow(unsafe_code)]
     fn write_buffer(&self, buffer: &DispatchBuffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        let metal = buffer.as_custom::<MetalBuffer>().expect("a Metal buffer");
+        let store = &metal.store;
+        if !store.is_valid() { return }
+        if let Err(err) = check_write_buffer(BufferSide { size: store.size(), usage: metal.usage }, offset, data.len() as u64) {
+            self.0.report(
+                wgpu::ErrorFilter::Validation,
+                format!("Queue::write_buffer: invalid write ({err:?}), which wgpu reports as a validation error"),
+            );
+            return;
+        }
         if data.is_empty() { return }
-        let store = &buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").store;
         // Written now if nothing recorded uses the storage, or into a spare if only submitted
         // work does: an encoder recorded earlier and submitted later must read these bytes too.
         // Staged, it pins the storage, since a later swap would copy the rest without this write.
@@ -524,10 +602,17 @@ impl QueueInterface for MetalQueue {
         // store's lock, the one `may_swap` is asked under.
         let idle = || self.0.recording.load(Ordering::Acquire) == 0;
         if store.write_ahead(&self.0, offset, data, idle) { return }
-        let target = store.gpu_write();
-        let staging = Arc::new(BufferRaw::with_bytes(&self.0, data, Some("rune metal write_buffer")));
+        let Some(staging) = BufferRaw::with_bytes(&self.0, data, Some("rune metal write_buffer")) else {
+            self.0.report(
+                wgpu::ErrorFilter::OutOfMemory,
+                format!("Queue::write_buffer: Metal could not allocate {}-byte staging buffer", data.len()),
+            );
+            return;
+        };
+        let Some(target) = store.gpu_write() else { return };
+        let staging = Arc::new(staging);
         self.0.upload(|blit| {
-            // SAFETY: both ranges are in bounds; wgpu checked the target's.
+            // SAFETY: both ranges are in bounds, checked by `check_write_buffer` above.
             unsafe { blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&staging.raw, 0, &target.raw, offset as usize, data.len()) }
         }, [staging.clone() as _, target.clone() as _], None);
     }
@@ -538,10 +623,17 @@ impl QueueInterface for MetalQueue {
     }
     fn write_texture(&self, dst: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
         let texture = dst.texture.as_custom::<MetalTexture>().expect("a Metal texture").raw.clone();
+        if !texture.is_valid() { return }
         let span = match check_write(place(&dst, &texture), size, layout, data.len()) {
             Ok(Some(span)) => span,
             Ok(None) => return,
-            Err(err) => panic!("Queue::write_texture: invalid write ({err:?}), which wgpu reports as a validation error"),
+            Err(err) => {
+                self.0.report(
+                    wgpu::ErrorFilter::Validation,
+                    format!("Queue::write_texture: invalid write ({err:?}), which wgpu reports as a validation error"),
+                );
+                return;
+            }
         };
         if dst.aspect == wgpu::TextureAspect::All
             && self.0.recording.load(Ordering::Acquire) == 0
@@ -566,7 +658,14 @@ impl QueueInterface for MetalQueue {
             };
             self.0.clear_effects(&texture, lazy.step(event));
         }
-        let staging = Arc::new(BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")));
+        let Some(staging) = BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")) else {
+            self.0.report(
+                wgpu::ErrorFilter::OutOfMemory,
+                format!("Queue::write_texture: Metal could not allocate {}-byte staging buffer", data.len()),
+            );
+            return;
+        };
+        let staging = Arc::new(staging);
         let uses = texture.uses.clone();
         self.0.upload(
             |blit| buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
@@ -610,7 +709,12 @@ impl QueueInterface for MetalQueue {
             let Held { cb, value, keep } = match st.held.take() {
                 Some(held) => held,
                 None => {
-                    let cb = self.0.command_buffer();
+                    let Some(cb) = self.0.command_buffer() else {
+                        let lost = self.0.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
+                        drop(st);
+                        if lost { self.0.dispatch(); }
+                        return;
+                    };
                     #[cfg(debug_assertions)]
                     cb.setLabel(Some(&NSString::from_str("rune metal present")));
                     st.last += 1;

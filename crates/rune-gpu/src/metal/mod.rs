@@ -183,7 +183,10 @@ pub(crate) fn owns(queue: &wgpu::Queue) -> bool { queue.as_custom::<submit::Meta
 
 /// Staging's in-place writer: a Metal buffer the GPU only reads takes writes into its storage.
 fn write_in_place(buffer: &wgpu::Buffer, offset: u64, data: &[u8]) -> bool {
-    buffer.as_custom::<resource::MetalBuffer>().is_some_and(|b| b.store.write_ahead(&b.shared, offset, data, || true))
+    let Some(b) = buffer.as_custom::<resource::MetalBuffer>() else { return false };
+    if !b.store.is_valid() { return true }
+    if offset.checked_add(data.len() as u64).is_none_or(|end| end > b.store.size()) { return false }
+    b.store.write_ahead(&b.shared, offset, data, || true)
 }
 
 /// Staging's in-place texture rectangle writer: an idle Apple Silicon shared texture takes an

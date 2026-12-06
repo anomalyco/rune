@@ -343,7 +343,7 @@ fn resources_stay_alive_until_command_buffer_completes() {
     // Gate the queue so both the zeroing upload CB and the render CB stay in flight while we
     // grab handles to them and drop the caller's own texture and view handles.
     let gate = sh.device.newSharedEvent().unwrap();
-    let wait = sh.command_buffer();
+    let wait = sh.command_buffer().unwrap();
     wait.encodeWaitForEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*gate), 1);
     wait.commit();
 
@@ -608,7 +608,7 @@ fn an_encoder_waits_for_and_signals_events_across_queues() {
     cb.encodeSignalEvent_value(event(&seen), 1);
     cb.commit();
     assert!(seen.waitUntilSignaledValue_timeoutMS(1, 2000), "the encoder's signal came");
-    let raw = dst.as_custom::<MetalBuffer>().unwrap().store.current();
+    let raw = dst.as_custom::<MetalBuffer>().unwrap().store.current().unwrap();
     // SAFETY: shared storage of 16 bytes, which the GPU finished writing (`read` reached 1).
     let bytes = unsafe { std::slice::from_raw_parts(raw.raw.contents().as_ptr() as *const u8, 16) };
     assert_eq!(bytes, [7; 16], "the signal came after the copy");
@@ -641,7 +641,7 @@ fn failed_command_buffer_orders_loss_mappings_and_work_done() {
     let (before, after) = (buffer("before"), buffer("after"));
     // A wait for an event nothing signals: Metal times it out after about 5 s, an error.
     let never = sh.device.newSharedEvent().unwrap();
-    let cb = sh.command_buffer();
+    let cb = sh.command_buffer().unwrap();
     cb.encodeWaitForEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*never), 1);
     sh.commit(cb);
     let map = |b: &wgpu::Buffer, name: &'static str| {
