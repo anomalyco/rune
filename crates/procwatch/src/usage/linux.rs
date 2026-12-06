@@ -1,6 +1,7 @@
-//! Linux `/proc/self/status` memory counter parser.
+//! Linux `/proc/self/status` memory counters and `getrusage(RUSAGE_SELF)` CPU time.
 
 use std::io::Read;
+use std::time::Duration;
 
 use super::Usage;
 
@@ -9,10 +10,63 @@ const READ_BUF: usize = 4096;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn usage() -> Usage {
-    match std::fs::File::open("/proc/self/status") {
+    let mut out = match std::fs::File::open("/proc/self/status") {
         Ok(file) => parse_proc_status_reader(file),
         Err(_) => Usage::default(),
+    };
+    out.cpu_time = read_cpu_time();
+    out
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn read_cpu_time() -> Option<Duration> {
+    read_cpu_time_with(|ptr| {
+        // SAFETY: `ptr` points to a valid writable `libc::rusage` buffer.
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, ptr) }
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) fn read_cpu_time_with(
+    call: impl FnOnce(*mut libc::rusage) -> libc::c_int,
+) -> Option<Duration> {
+    let mut raw = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    if call(raw.as_mut_ptr()) != 0 {
+        return None;
     }
+    // SAFETY: `raw` was zero-initialized before the call and `call` returned 0 (success).
+    let ru = unsafe { raw.assume_init() };
+    duration_from_timevals(
+        i128::from(ru.ru_utime.tv_sec),
+        i128::from(ru.ru_utime.tv_usec),
+        i128::from(ru.ru_stime.tv_sec),
+        i128::from(ru.ru_stime.tv_usec),
+    )
+}
+
+/// Sums user and system `timeval` components into a [`Duration`], rejecting negative values
+/// or totals that overflow [`Duration`].
+pub(crate) fn duration_from_timevals(
+    user_sec: i128,
+    user_usec: i128,
+    sys_sec: i128,
+    sys_usec: i128,
+) -> Option<Duration> {
+    const USEC_PER_SEC: u128 = 1_000_000;
+    let user_sec = u128::try_from(user_sec).ok()?;
+    let user_usec = u128::try_from(user_usec).ok()?;
+    let sys_sec = u128::try_from(sys_sec).ok()?;
+    let sys_usec = u128::try_from(sys_usec).ok()?;
+    let total_usec = user_sec
+        .checked_mul(USEC_PER_SEC)?
+        .checked_add(user_usec)?
+        .checked_add(sys_sec.checked_mul(USEC_PER_SEC)?)?
+        .checked_add(sys_usec)?;
+    let secs = u64::try_from(total_usec / USEC_PER_SEC).ok()?;
+    let subsec_nanos = ((total_usec % USEC_PER_SEC) * 1_000) as u32;
+    Some(Duration::new(secs, subsec_nanos))
 }
 
 /// Parses `VmRSS`, `VmHWM`, and `RssAnon` from a `/proc/self/status` byte stream.
