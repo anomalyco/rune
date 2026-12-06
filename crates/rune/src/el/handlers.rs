@@ -17,7 +17,7 @@ pub use handles::{
     WheelHandler,
 };
 pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
-pub use text::{InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler};
+pub use text::{FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler, PasteHandler, PillPressHandler};
 
 use super::*;
 

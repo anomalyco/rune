@@ -4,8 +4,9 @@
 //! [`rune::text_input`] with zero visual chrome.
 
 use rune::{
-    AutoComplete, BoolHandler, Color, EditLens, El, InputPressHandler, KeyHandler, LiveRegion,
-    TextEdit, TextStyle, Tx, TxHandler, text_input,
+    AutoComplete, BoolHandler, Color, EditLens, El, FieldMenuBuildHandler, FieldMenuPickHandler,
+    InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler, LiveRegion,
+    PillPressHandler, PointerHandler, TextEdit, TextStyle, Tx, TxHandler, text_input,
 };
 
 type ElOp = Box<dyn FnOnce(El) -> El>;
@@ -99,12 +100,22 @@ impl EditActs {
         self.handlers.push(Box::new(move |e: El| e.on_input_paste(f)));
     }
 
+    /// Queues [`El::on_input_paste_handler`].
+    pub fn paste_handler(&mut self, handler: InputPasteHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_input_paste_handler(handler)));
+    }
+
     /// Queues [`El::on_input_copy`].
     pub fn copy<S: 'static>(
         &mut self,
         f: impl Fn(&mut S, bool, &mut Tx) -> Option<rune::ClipboardContent> + 'static,
     ) {
         self.handlers.push(Box::new(move |e: El| e.on_input_copy(f)));
+    }
+
+    /// Queues [`El::on_input_copy_handler`].
+    pub fn copy_handler(&mut self, handler: InputCopyHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_input_copy_handler(handler)));
     }
 
     /// Queues [`El::on_input_press`].
@@ -128,12 +139,22 @@ impl EditActs {
         self.handlers.push(Box::new(move |e: El| e.on_pill_press(f)));
     }
 
+    /// Queues [`El::on_pill_press_handler`].
+    pub fn pill_press_handler(&mut self, handler: PillPressHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_pill_press_handler(handler)));
+    }
+
     /// Queues [`El::on_pill_secondary`].
     pub fn pill_secondary<S: 'static>(
         &mut self,
         f: impl Fn(&mut S, &str, rune::PointerPress, &mut Tx) -> bool + 'static,
     ) {
         self.handlers.push(Box::new(move |e: El| e.on_pill_secondary(f)));
+    }
+
+    /// Queues [`El::on_pill_secondary_handler`].
+    pub fn pill_secondary_handler(&mut self, handler: PillPressHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_pill_secondary_handler(handler)));
     }
 
     /// Queues [`El::field_menu`].
@@ -143,6 +164,15 @@ impl EditActs {
         on_pick: impl Fn(&mut S, &str, &rune::FieldMenuContext, &mut Tx) + 'static,
     ) {
         self.handlers.push(Box::new(move |e: El| e.field_menu(build, on_pick)));
+    }
+
+    /// Queues [`El::field_menu_handler`].
+    pub fn field_menu_handler(
+        &mut self,
+        build: FieldMenuBuildHandler,
+        on_pick: FieldMenuPickHandler,
+    ) {
+        self.handlers.push(Box::new(move |e: El| e.field_menu_handler(build, on_pick)));
     }
 
     /// Queues [`El::without_field_menu`].
@@ -176,6 +206,11 @@ impl EditActs {
         f: impl Fn(&mut S, rune::PointerPress, &mut Tx) + 'static,
     ) {
         self.handlers.push(Box::new(move |e: El| e.on_secondary_press(f)));
+    }
+
+    /// Queues [`El::on_secondary_press_local_handler`].
+    pub fn secondary_press_handler(&mut self, handler: PointerHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_secondary_press_local_handler(handler)));
     }
 
     /// Queues [`El::animate_edit_layout`] (skipped when disabled).
@@ -536,6 +571,10 @@ impl TextField {
     pub fn on_focus_change_handler(mut self, handler: BoolHandler) -> Self { self.edits.focus_change_handler(handler); self }
     /// Installs a pre-erased selection-change [`TxHandler`] (skipped when disabled).
     pub fn on_selection_handler(mut self, handler: TxHandler) -> Self { self.edits.selection_handler(handler); self }
+    /// Installs a pre-erased paste [`InputPasteHandler`] (skipped when disabled).
+    pub fn on_paste_handler(mut self, handler: InputPasteHandler) -> Self { self.edits.paste_handler(handler); self }
+    /// Installs a pre-erased copy/cut [`InputCopyHandler`] (skipped when disabled).
+    pub fn on_copy_handler(mut self, handler: InputCopyHandler) -> Self { self.edits.copy_handler(handler); self }
 
     /// Marks an outer visual field box with `role="textbox"` so pointer presses route to the inner
     /// editor.

@@ -347,3 +347,325 @@ fn edit_acts_input_press_handler_fires_when_enabled_and_skips_when_disabled() {
     rt.frame(0.0);
     assert_eq!(rt.state.hits, ["enabled"], "disabled TextField drops input_press_handler");
 }
+
+#[test]
+fn edit_acts_and_text_field_paste_and_copy_handlers_respect_disabled() {
+    use rune::{ClipboardContent, EditLens, InputCopyHandler, InputPasteHandler};
+
+    struct App {
+        via_acts: TextEdit,
+        via_field: TextEdit,
+        disabled: TextEdit,
+        events: Vec<String>,
+    }
+
+    let make_edit = |s: &str| {
+        let mut e = TextEdit::new(s);
+        e.set_selection(0, s.len());
+        e
+    };
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        let mut acts = EditActs::new();
+        acts.edit_lens(EditLens::new(|s: &mut App| &mut s.via_acts));
+        acts.paste_handler(InputPasteHandler::new(|s: &mut App, c, _| {
+            s.events.push(format!("acts:paste:{}", c.text()));
+            s.via_acts.paste("[acts]");
+            true
+        }));
+        acts.copy_handler(InputCopyHandler::new(|s: &mut App, cut, _| {
+            s.events.push(format!("acts:copy:{cut}"));
+            Some(ClipboardContent::new("ACTS_COPY"))
+        }));
+
+        let mut off = EditActs::new();
+        off.edit_lens(EditLens::new(|s: &mut App| &mut s.disabled));
+        off.paste_handler(InputPasteHandler::new(|s: &mut App, _, _| {
+            s.events.push("disabled:paste".to_owned());
+            true
+        }));
+        off.copy_handler(InputCopyHandler::new(|s: &mut App, _, _| {
+            s.events.push("disabled:copy".to_owned());
+            Some(ClipboardContent::new("NOPE"))
+        }));
+
+        col()
+            .size(280.0, 140.0)
+            .child(
+                TextField::input(&s.via_acts, st)
+                    .key("acts")
+                    .with_edits(acts)
+                    .build()
+                    .size(220.0, 32.0),
+            )
+            .child(
+                TextField::input(&s.via_field, st)
+                    .key("field")
+                    .on_edit_lens(EditLens::new(|s: &mut App| &mut s.via_field))
+                    .on_paste_handler(InputPasteHandler::new(|s: &mut App, c, _| {
+                        s.events.push(format!("field:paste:{}", c.text()));
+                        s.via_field.paste("[field]");
+                        true
+                    }))
+                    .on_copy_handler(InputCopyHandler::new(|s: &mut App, cut, _| {
+                        s.events.push(format!("field:copy:{cut}"));
+                        Some(ClipboardContent::new("FIELD_COPY"))
+                    }))
+                    .build()
+                    .size(220.0, 32.0),
+            )
+            .child(
+                TextField::input(&s.disabled, st)
+                    .key("disabled")
+                    .disabled(true)
+                    .with_edits(off)
+                    .build()
+                    .size(220.0, 32.0),
+            )
+    }
+
+    let board = rune::clipboard::memory();
+    let mut rt = Runtime::new(
+        App {
+            via_acts: make_edit("alpha"),
+            via_field: make_edit("beta"),
+            disabled: make_edit("locked"),
+            events: Vec::new(),
+        },
+        view,
+        (280.0, 140.0),
+        Env { system_dark: true, scale: 1.0 },
+    );
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    let cmd = |c: char| KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, ..Mods::default() } };
+
+    // 1. `EditActs::copy_handler` and `EditActs::paste_handler`.
+    rt.update(|s, _| s.via_acts.focused = true);
+    rt.frame(0.0);
+    rt.key(cmd('c'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "ACTS_COPY");
+    board.set_content(ClipboardContent::new("in1"));
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+    assert_eq!(rt.state.via_acts.text, "[acts]");
+
+    // 2. `TextField::on_copy_handler` and `TextField::on_paste_handler`.
+    rt.update(|s, _| {
+        s.via_acts.focused = false;
+        s.via_field.focused = true;
+    });
+    rt.frame(0.0);
+    rt.key(cmd('x'));
+    rt.frame(0.0);
+    assert_eq!(board.content().unwrap().text(), "FIELD_COPY");
+    assert!(rt.state.via_field.text.is_empty());
+    board.set_content(ClipboardContent::new("in2"));
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+    assert_eq!(rt.state.via_field.text, "[field]");
+
+    // 3. Disabled `TextField` drops both `paste_handler` and `copy_handler`.
+    rt.update(|s, _| {
+        s.via_field.focused = false;
+        s.disabled.focused = true;
+    });
+    rt.frame(0.0);
+    rt.key(cmd('c'));
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+    assert_eq!(rt.state.disabled.text, "locked");
+    assert_eq!(
+        rt.state.events,
+        ["acts:copy:false", "acts:paste:in1", "field:copy:true", "field:paste:in2"]
+    );
+}
+
+#[test]
+fn edit_acts_pill_field_menu_and_secondary_press_handlers_respect_disabled() {
+    use rune::{
+        App, AppSpec, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, FieldMenuRequest,
+        PillPressHandler, PointerHandler, PopupEntry, PopupItem,
+    };
+
+    struct State {
+        enabled_pill: TextEdit,
+        disabled_pill: TextEdit,
+        enabled_sec: TextEdit,
+        disabled_sec: TextEdit,
+        events: Vec<String>,
+        menus: Vec<FieldMenuRequest>,
+    }
+
+    fn make_pill() -> TextEdit {
+        let mut e = TextEdit::new("").rich();
+        e.insert_pill("tag:rust", "@rust");
+        e.insert(" body");
+        e
+    }
+
+    let app = App::new(AppSpec::new(
+        "headless-edit-acts-erased",
+        (320.0, 200.0),
+        || State {
+            enabled_pill: make_pill(),
+            disabled_pill: make_pill(),
+            enabled_sec: TextEdit::new("sec"),
+            disabled_sec: TextEdit::new("sec-off"),
+            events: Vec::new(),
+            menus: Vec::new(),
+        },
+        |s: &State, _| {
+            let st = TextStyle::new(14.0, 400.0).lh(20.0);
+            let mut on_pill = EditActs::new();
+            on_pill.edit_lens(EditLens::new(|s: &mut State| &mut s.enabled_pill));
+            on_pill.pill_press_handler(PillPressHandler::new(|s: &mut State, id, _, _| {
+                s.events.push(format!("pill:on:{id}"));
+                true
+            }));
+            on_pill.pill_secondary_handler(PillPressHandler::new(|s: &mut State, id, _, _| {
+                s.events.push(format!("pill_sec:on:{id}"));
+                true
+            }));
+            on_pill.field_menu_handler(
+                FieldMenuBuildHandler::new(|_: &mut State, _, m| m.item(PopupItem::new("custom-op", "Custom"))),
+                FieldMenuPickHandler::new(|s: &mut State, id, _, _| {
+                    s.events.push(format!("menu:on:{id}"));
+                }),
+            );
+
+            let mut off_pill = EditActs::new();
+            off_pill.edit_lens(EditLens::new(|s: &mut State| &mut s.disabled_pill));
+            off_pill.pill_press_handler(PillPressHandler::new(|s: &mut State, id, _, _| {
+                s.events.push(format!("pill:off:{id}"));
+                true
+            }));
+            off_pill.pill_secondary_handler(PillPressHandler::new(|s: &mut State, id, _, _| {
+                s.events.push(format!("pill_sec:off:{id}"));
+                true
+            }));
+            off_pill.field_menu_handler(
+                FieldMenuBuildHandler::new(|s: &mut State, _, m| {
+                    s.events.push("menu_build:off".to_owned());
+                    m
+                }),
+                FieldMenuPickHandler::new(|s: &mut State, id, _, _| {
+                    s.events.push(format!("menu:off:{id}"));
+                }),
+            );
+
+            let mut on_sec = EditActs::new();
+            on_sec.edit_lens(EditLens::new(|s: &mut State| &mut s.enabled_sec));
+            on_sec.secondary_press_handler(PointerHandler::new(|s: &mut State, ev, _| {
+                assert!(ev.w > 0.0 && ev.h > 0.0);
+                let _win = ev.window();
+                s.events.push("sec:on".to_owned());
+            }));
+
+            let mut off_sec = EditActs::new();
+            off_sec.edit_lens(EditLens::new(|s: &mut State| &mut s.disabled_sec));
+            off_sec.secondary_press_handler(PointerHandler::new(|s: &mut State, _, _| {
+                s.events.push("sec:off".to_owned());
+            }));
+
+            col()
+                .size(320.0, 200.0)
+                .child(
+                    TextField::input(&s.enabled_pill, st)
+                        .key("pill-on")
+                        .with_edits(on_pill)
+                        .build()
+                        .size(280.0, 36.0),
+                )
+                .child(
+                    TextField::input(&s.disabled_pill, st)
+                        .key("pill-off")
+                        .disabled(true)
+                        .with_edits(off_pill)
+                        .build()
+                        .size(280.0, 36.0),
+                )
+                .child(
+                    TextField::input(&s.enabled_sec, st)
+                        .key("sec-on")
+                        .with_edits(on_sec)
+                        .build()
+                        .size(280.0, 36.0),
+                )
+                .child(
+                    TextField::input(&s.disabled_sec, st)
+                        .key("sec-off")
+                        .disabled(true)
+                        .with_edits(off_sec)
+                        .build()
+                        .size(280.0, 36.0),
+                )
+        },
+    ))
+    .in_window_popup_menus(true)
+    .on_field_menu(|s: &mut State, req, _| s.menus.push(req));
+
+    let mut rt = app.headless_runtime((320.0, 200.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+
+    let rect_of = |rt: &Runtime<State>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect
+    };
+
+    // 1. Enabled pill primary + secondary press (near left edge where `@rust` chip starts).
+    let r_on = rect_of(&rt, "pill-on");
+    let (px, py) = (r_on[0] + 16.0, r_on[1] + r_on[3] * 0.5);
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.secondary_down(px, py);
+    rt.secondary_up(px, py);
+    rt.frame(0.0);
+
+    // 2. Enabled `field_menu_handler` to the right of the pill.
+    let mx = r_on[0] + 160.0;
+    rt.secondary_down(mx, py);
+    rt.secondary_up(mx, py);
+    rt.frame(0.0);
+    assert_eq!(rt.state.menus.len(), 1);
+    assert!(
+        rt.state.menus[0]
+            .menu()
+            .entries()
+            .iter()
+            .any(|e| matches!(e, PopupEntry::Item(it) if it.id() == "custom-op"))
+    );
+    rt.update(|_, tx| tx.resolve_field_menu(Some("custom-op")));
+    rt.frame(0.0);
+
+    // 3. Disabled pill & field_menu drop all interactive hooks.
+    let r_off = rect_of(&rt, "pill-off");
+    let (dx, dy) = (r_off[0] + 16.0, r_off[1] + r_off[3] * 0.5);
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.secondary_down(dx, dy);
+    rt.secondary_up(dx, dy);
+    rt.secondary_down(r_off[0] + 160.0, dy);
+    rt.secondary_up(r_off[0] + 160.0, dy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.menus.len(), 1);
+
+    // 4. `EditActs::secondary_press_handler` fires when enabled (and replaces field menu), drops when disabled.
+    let s_on = rect_of(&rt, "sec-on");
+    rt.secondary_down(s_on[0] + 24.0, s_on[1] + s_on[3] * 0.5);
+    rt.secondary_up(s_on[0] + 24.0, s_on[1] + s_on[3] * 0.5);
+    rt.frame(0.0);
+    assert_eq!(rt.state.menus.len(), 1, "secondary_press_handler replaces built-in field menu");
+
+    let s_off = rect_of(&rt, "sec-off");
+    rt.secondary_down(s_off[0] + 24.0, s_off[1] + s_off[3] * 0.5);
+    rt.secondary_up(s_off[0] + 24.0, s_off[1] + s_off[3] * 0.5);
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.events,
+        ["pill:on:tag:rust", "pill_sec:on:tag:rust", "menu:on:custom-op", "sec:on"]
+    );
+}
