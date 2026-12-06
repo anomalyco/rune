@@ -824,7 +824,7 @@ fn watchdog_stall_release_destroys_shortcuts_inhibitor_and_recovers_on_request_k
     let w = wakes.clone();
     layer.watch_exclusive_keys_with_stall(
         Arc::new(move || {
-            w.fetch_add(1, Ordering::Relaxed);
+            w.fetch_add(1, Ordering::Release);
         }),
         true,
         Duration::from_millis(60),
@@ -833,19 +833,19 @@ fn watchdog_stall_release_destroys_shortcuts_inhibitor_and_recovers_on_request_k
     layer.state.keyboard_focus = super::keyboard::FocusState::Focused;
 
     let mut released = false;
-    for _ in 0..100 {
+    for _ in 0..200 {
         if layer
             .key_watchdog
             .as_ref()
             .is_some_and(super::key_watchdog::KeyWatchdog::is_released_pending)
+            && wakes.load(Ordering::Acquire) >= 1
         {
             released = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(released, "watchdog must release exclusive keys after stall timeout");
-    assert!(wakes.load(Ordering::Relaxed) >= 1, "watchdog must probe idle loop before releasing");
+    assert!(released, "watchdog must release exclusive keys and wake loop after stall timeout");
 
     // While the loop is still stalled (before dispatch), the watchdog must already have sent
     // zwp_keyboard_shortcuts_inhibitor_v1.destroy and set_keyboard_interactivity(None).

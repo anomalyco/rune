@@ -542,7 +542,10 @@ impl KeyWatchdog {
         self.shared.secure_focus.store(secure, Ordering::Release);
     }
 
-    /// Non-destructive check used by tests to wait until a stall release has completed.
+    /// Non-destructive check used by tests to observe that the state machine entered
+    /// `State::Released`. Set under the watchdog mutex before `release()` runs and before the
+    /// event-loop waker fires outside the mutex, so tests asserting a wakeup must poll both this
+    /// flag and their wake counter.
     #[cfg(test)]
     pub(crate) fn is_released_pending(&self) -> bool {
         self.shared.released_pending.load(Ordering::Acquire)
