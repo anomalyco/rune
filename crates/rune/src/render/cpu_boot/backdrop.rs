@@ -234,12 +234,13 @@ fn down13(s: impl Fn([f32; 2]) -> [f32; 4]) -> [f32; 4] {
     })
 }
 
-/// The composite at pixel centre `p`: the blur inside the rounded rect, cut by the clip, at the
-/// record's opacity.
-pub(super) fn composite(b: &Blurred, i: &Instance, clip: &Clip, p: [f32; 2]) -> [f32; 4] {
+/// The composite at pixel centre `p`: the blurred premultiplied sample and the rounded-rect,
+/// clip, and opacity coverage in `0..=1`.
+pub(super) fn composite(b: &Blurred, i: &Instance, clip: &Clip, p: [f32; 2]) -> ([f32; 4], f32) {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
     let d = sd_rounded([p[0] - i.rect[0] - half[0], p[1] - i.rect[1] - half[1]], half, i.radii);
     let cov = (0.5 - d).clamp(0.0, 1.0) * clip.alpha(p) * i.fill[3];
+    if cov <= 0.0 { return ([0.0; 4], 0.0); }
     let col = b.up.sample([(p[0] - b.place[0]) / b.place[2], (p[1] - b.place[1]) / b.place[3]]);
-    col.map(|v| v * cov)
+    (col, cov)
 }

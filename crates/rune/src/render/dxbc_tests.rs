@@ -167,12 +167,14 @@ fn pass_dxbc_is_fresh() {
     super::with_dxbc_enabled(false, || renderer.make_backdrop_blur(&gpu.device));
     let logged = logged_here();
     let (vertices, down, up, fragments) = (stages(&logged[start..], "vs"), stages(&logged[start..], "fs_down"), stages(&logged[start..], "fs_up"), stages(&logged[start..], "fs"));
-    assert!(vertices.len() >= 2 && down.len() == 1 && up.len() == 1 && fragments.len() == 1);
+    assert!(vertices.len() >= 2 && down.len() == 1 && up.len() == 1 && !fragments.is_empty());
     assert!(fxc(&vertices[0], "vs", "vs_5_1") == super::BACKDROP_BLUR[0], "backdrop_blur.vs.dxbc: {STALE}");
     assert!(fxc(&down[0], "fs_down", "ps_5_1") == super::BACKDROP_BLUR[1], "backdrop_blur.fs_down.dxbc: {STALE}");
     assert!(fxc(&up[0], "fs_up", "ps_5_1") == super::BACKDROP_BLUR[2], "backdrop_blur.fs_up.dxbc: {STALE}");
     assert!(fxc(vertices.last().unwrap(), "vs", "vs_5_1") == super::BACKDROP_COMPOSITE[0], "backdrop_composite.vs.dxbc: {STALE}");
-    assert!(fxc(&fragments[0], "fs", "ps_5_1") == super::BACKDROP_COMPOSITE[1], "backdrop_composite.fs.dxbc: {STALE}");
+    for hlsl in &fragments {
+        assert!(fxc(hlsl, "fs", "ps_5_1") == super::BACKDROP_COMPOSITE[1], "backdrop_composite.fs.dxbc: {STALE}");
+    }
 }
 
 /// rune-media's video pass (native surfaces): its two stages and the hash of the WGSL they came

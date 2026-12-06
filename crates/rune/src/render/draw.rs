@@ -91,7 +91,7 @@ impl Renderer {
             multiview_mask: None,
         }).forget_lifetime();
         pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
-        let mut active = ActivePass::owned(pass, encoder, view);
+        let mut active = ActivePass::owned(pass, encoder, view).with_opaque(load_is_opaque(&load));
         self.draw_layer_range(&mut active, format, range, None, hook);
     }
 
@@ -137,6 +137,7 @@ impl Renderer {
             pass.set_scissor(Some(scissor), size);
             hook(EffectPhase::Draw(pass), &EffectSite { index: *at, instance, mark: effect_mark(instance), data: instance.uv, scale: instance.params[3],
                 opacity: instance.fill[3], slant: instance.border[2], format, origin, size, scissor, in_layer: target.is_some(), srgb_blend: self.srgb_blend, backdrop, fade_stops: self.fade_stops });
+            pass.mark_translucent();
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.set_scissor(outer, size);
         }
@@ -294,7 +295,12 @@ impl Renderer {
         }
         // Backdrop blurs split the frame pass, which needs it owned along with the encoder.
         let pass = pass.forget_lifetime();
-        let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps);
+        let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps).with_opaque(load_is_opaque(&load));
         self.draw_layer_range(&mut active, self.format, 0..self.count, None, &mut |_, _| {});
     }
+}
+
+/// Whether `load` initializes every destination pixel with opaque alpha (`>= 1.0`).
+fn load_is_opaque(load: &wgpu::LoadOp<wgpu::Color>) -> bool {
+    matches!(load, wgpu::LoadOp::Clear(c) if c.a >= 1.0)
 }

@@ -124,7 +124,7 @@ fn main() {
     let logged = HLSL.lock().unwrap();
     let named = |name: &str| logged[start..].iter().filter(|text| text.starts_with(&format!("Naga generated shader for \"{name}\""))).map(|text| text.split_once(":\n").unwrap().1.to_owned()).collect::<Vec<_>>();
     let (vertices, down, up, fragments) = (named("vs"), named("fs_down"), named("fs_up"), named("fs"));
-    assert!(vertices.len() >= 2 && down.len() == 1 && up.len() == 1 && fragments.len() == 1, "the backdrop blur logged {} vs, {} fs_down, {} fs_up, {} fs", vertices.len(), down.len(), up.len(), fragments.len());
+    assert!(vertices.len() >= 2 && down.len() == 1 && up.len() == 1 && !fragments.is_empty(), "the backdrop blur logged {} vs, {} fs_down, {} fs_up, {} fs", vertices.len(), down.len(), up.len(), fragments.len());
     let backdrop = [("backdrop_blur.vs", fxc(&vertices[0], "vs", "vs_5_1")), ("backdrop_blur.fs_down", fxc(&down[0], "fs_down", "ps_5_1")),
         ("backdrop_blur.fs_up", fxc(&up[0], "fs_up", "ps_5_1")), ("backdrop_composite.vs", fxc(vertices.last().unwrap(), "vs", "vs_5_1")),
         ("backdrop_composite.fs", fxc(&fragments[0], "fs", "ps_5_1"))];
