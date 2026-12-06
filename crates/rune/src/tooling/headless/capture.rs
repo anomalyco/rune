@@ -17,6 +17,8 @@ pub(super) struct OutputSink<'a> {
     pub(super) gap: u32,
     pub(super) writer: crate::tooling::record::Writer,
     pub(super) strip: Vec<Vec<u8>>,
+    pub(super) strip_size: Option<(u32, u32)>,
+    pub(super) video_size: Option<(u32, u32)>,
     pub(super) crops_px: Vec<[u32; 4]>,
     pub(super) frames_written: usize,
     pub(super) clip_crop: &'a std::cell::Cell<Option<[u32; 4]>>,
@@ -44,11 +46,14 @@ impl OutputSink<'_> {
             px = crate::tooling::crop::padded(&px, (wp, hp), r);
             (r[2], r[3])
         } else { (wp, hp) };
-        self.writer.set_size((wp, hp));
-        self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, (wp, hp))?;
         if shot.dump {
             if self.args.strip.is_some() {
-                self.strip.push(crate::tooling::tile(&px, wp, hp, &self.crops_px, self.gap));
+                let (sw, sh) = *self.strip_size.get_or_insert((wp, hp));
+                if self.strip.is_empty() {
+                    self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, (sw, sh))?;
+                }
+                let strip_px = fit_frame_size(&px, (wp, hp), (sw, sh));
+                self.strip.push(crate::tooling::tile(&strip_px, sw, sh, &self.crops_px, self.gap));
             }
             if let Some(dir) = &self.args.out {
                 self.writer.set_size((wp, hp));
@@ -57,19 +62,76 @@ impl OutputSink<'_> {
         }
         if shot.dump || shot.video { self.frames_written += 1; }
         if shot.video {
+            let (vw, vh) = *self.video_size.get_or_insert((wp, hp));
             if !self.writer.has_video() && let Some(path) = &self.args.video {
+                self.writer.set_size((vw, vh));
                 self.writer.video(path, self.args.video_rate(), self.args.seekable)?;
             }
-            self.writer.frame(px)?;
+            let frame_px = if (wp, hp) == (vw, vh) {
+                px
+            } else {
+                crate::tooling::crop::padded(&px, (wp, hp), [0, 0, vw, vh])
+            };
+            self.writer.frame(frame_px)?;
         }
         Ok(())
     }
 
     pub(super) fn rebind(&mut self, px: (u32, u32)) -> Result<bool, String> {
-        self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, px)?;
+        if self.strip_size.is_none() {
+            self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, px)?;
+        }
         self.writer.set_size(px);
         Ok(self.args.video.is_some())
     }
+}
+
+/// Computes physical pixel dimensions for `size` at `scale`, clamped to `1..=max_dim`.
+pub(super) fn clamped_dims_px(size: (f32, f32), scale: f32, max_dim: u32) -> (u32, u32) {
+    let max = max_dim.max(1);
+    let (w, h) = dims_px(size, scale);
+    (w.min(max), h.min(max))
+}
+
+/// Keeps fixed-dimension sinks (`--strip` tiles and `--video` frames) aligned after a mid-run
+/// resize by cropping overflow and zero-padding shortfall from the top-left corner.
+fn fit_frame_size<'a>(
+    px: &'a [u8],
+    actual: (u32, u32),
+    fixed: (u32, u32),
+) -> std::borrow::Cow<'a, [u8]> {
+    if actual == fixed {
+        std::borrow::Cow::Borrowed(px)
+    } else {
+        std::borrow::Cow::Owned(crate::tooling::crop::padded(px, actual, [0, 0, fixed.0, fixed.1]))
+    }
+}
+
+/// Resizes offscreen GPU capture resources when the capture window changes size from a script
+/// `resize` event, draining in-flight readbacks at the previous dimensions first.
+pub(super) fn resize_capture_target(
+    state: &mut HeadlessLoop<'_>,
+    sink: &mut OutputSink<'_>,
+    win: &HostedWindow,
+    scale: f32,
+) -> Result<(), String> {
+    let max_dim = state.gpu.device.limits().max_texture_dimension_2d;
+    let (new_wp, new_hp) = clamped_dims_px(win.size, scale, max_dim);
+    state.size = win.size;
+    if (new_wp, new_hp) == (state.wp, state.hp) {
+        return Ok(());
+    }
+    for (shot, px) in state.readback.try_finish(&state.gpu.device)? {
+        sink.deliver(shot, px)?;
+    }
+    state.wp = new_wp;
+    state.hp = new_hp;
+    state.target = Offscreen::with_format(&state.gpu.device, new_wp, new_hp, state.target_format);
+    state.readback = crate::tooling::record::Readback::new(&state.gpu.device, &state.target, crate::tooling::record::DEPTH);
+    state.alpha = win.transparent.then(|| {
+        crate::render::surface_alpha::AlphaSurface::new(&state.gpu.device, state.target_format, (new_wp, new_hp))
+    });
+    Ok(())
 }
 
 /// Rebinds offscreen GPU capture resources to `win` when a dynamically opened `--window KEY`
@@ -87,7 +149,8 @@ pub(super) fn rebind_capture_target(
     gate_out: Option<&std::path::PathBuf>,
 ) -> Result<(), String> {
     for (shot, px) in state.readback.try_finish(&state.gpu.device)? { sink.deliver(shot, px)?; }
-    let (new_wp, new_hp) = dims_px(win.size, scale);
+    let max_dim = state.gpu.device.limits().max_texture_dimension_2d;
+    let (new_wp, new_hp) = clamped_dims_px(win.size, scale, max_dim);
     let new_srgb = win.app.rt().srgb_blend();
     let new_format = if new_srgb { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
     state.size = win.size;
@@ -204,3 +267,7 @@ pub(super) fn report_run_summary(
     }
     loop_checked
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "capture_tests.rs"]
+mod tests;
