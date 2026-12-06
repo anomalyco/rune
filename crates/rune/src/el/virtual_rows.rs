@@ -340,6 +340,19 @@ impl El {
         self
     }
 
+    /// Tells [`El::virtual_row_heights`] its per-row extents are unchanged while `version`
+    /// (together with row count, keys, grid column count, display/text scale, zoom, languages,
+    /// icon swap size, cross-axis size and any `Tracked` values read by the callback) matches
+    /// the last scan, so steady frames skip the `0..count` scan. Hash every input the height
+    /// callback depends on (such as height-mark/recall generation, width bucket, zoom or row
+    /// expansion state); bump it whenever any existing row's known height changes. On non-grid
+    /// [`El::virtual_rows_append_only`] growth with an unchanged `version`, only the appended
+    /// suffix is queried.
+    pub fn virtual_row_heights_version(mut self, version: impl std::hash::Hash) -> Self {
+        self.cold_mut().virtual_row_heights_version = Some(crate::memo::hash_of(&version));
+        self
+    }
+
     /// Supplies each mounted virtual row's accessibility set position without attaching
     /// [`El::position_in_set`] to the row element itself, so [`memo`](crate::memo()) rows do not
     /// invalidate when rows are prepended or inserted above them.
@@ -450,26 +463,40 @@ impl El {
 
 type RowHeightFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> Option<f32>;
 
+static NEXT_ROW_HEIGHTS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Callback from [`El::virtual_row_heights`](crate::El::virtual_row_heights), supplying an
 /// optional known main-axis extent per item index from window state.
 #[derive(Clone)]
-pub(crate) struct RowHeights(pub(crate) Rc<RowHeightFn>);
+pub(crate) struct RowHeights {
+    id: std::num::NonZeroU64,
+    func: Rc<RowHeightFn>,
+}
 
 impl RowHeights {
     pub(crate) fn new<S: 'static, H: Into<Option<f32>>>(
         f: impl Fn(&S, usize) -> H + 'static,
     ) -> Self {
-        RowHeights(Rc::new(move |s, i| f(state::<S>(s), i).into()))
+        let id = std::num::NonZeroU64::new(
+            NEXT_ROW_HEIGHTS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+        .expect("row heights id counter");
+        RowHeights { id, func: Rc::new(move |s, i| f(state::<S>(s), i).into()) }
+    }
+
+    #[inline]
+    pub(crate) fn id(&self) -> std::num::NonZeroU64 {
+        self.id
     }
 
     #[inline]
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        self.id == other.id && Rc::ptr_eq(&self.func, &other.func)
     }
 
     #[inline]
     pub(crate) fn get(&self, state: crate::states::StatesRef<'_>, index: usize) -> Option<f32> {
-        (self.0)(state, index)
+        (self.func)(state, index)
     }
 }
 

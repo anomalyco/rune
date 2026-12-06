@@ -14,6 +14,7 @@ mod heights;
 mod mounted;
 mod places;
 pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
+pub(crate) use heights::{KnownHeightsKey, norm_f32_bits};
 use places::Places;
 
 #[derive(Debug, Default)]
@@ -26,6 +27,7 @@ pub(crate) struct VirtualList {
     /// Each row's app-supplied known height (`El::virtual_row_heights`), in `keys` order; stays
     /// empty (zero allocations) when no known heights are supplied.
     known: Vec<Option<f32>>,
+    heights_cache: heights::HeightsCache,
     /// Rows excluded from scroll anchoring (`El::no_scroll_anchor`), in `keys` order; stays empty
     /// (zero allocations) until a row opts out.
     row_no_anchor: Vec<bool>,
@@ -355,7 +357,7 @@ impl VirtualList {
     fn finish_rekey(&mut self, keys: Vec<String>, places: Places, measured: Vec<Option<f32>>, known: Vec<Option<f32>>, row_no_anchor: Vec<bool>, born: Vec<u64>, heights: Vec<f32>) {
         self.places = places; self.measured = measured; self.known = known; self.row_no_anchor = row_no_anchor; self.born = born;
         self.keys = keys; self.row_heights = heights;
-        self.sums_stale.set(true); self.reported_visible = None;
+        self.heights_cache.clear_stamp(); self.sums_stale.set(true); self.reported_visible = None;
         #[cfg(debug_assertions)]
         { self.append_only_fast = false; }
     }

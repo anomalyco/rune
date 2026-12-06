@@ -66,6 +66,9 @@ mod regression_tests;
 mod derived_tests;
 mod reads;
 mod region;
+mod retention;
+#[cfg(test)]
+mod retention_tests;
 pub(crate) mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -116,6 +119,8 @@ struct Entry {
     nested: Vec<Rc<str>>,
     /// The view build that last used it.
     pass: u64,
+    /// `0` while live; otherwise the `keep_epoch` when this entry first went unmounted.
+    cold_since: u64,
     /// `0` when built in `view`, else [`virtual_row_tag`] of the `virtual_rows` row that built it.
     virtual_row: u64,
 }
@@ -137,8 +142,12 @@ pub(crate) struct MemoCache {
     id_scratch: String,
     pure_counts: HashMap<(u64, u64, u64), u32>,
     nested_scratch: Vec<(Rc<str>, u64)>,
+    live_ids_scratch: crate::runtime::HashSet<u64>,
+    cold_evict_scratch: Vec<(u64, u64, Rc<str>)>,
     pub(crate) present_len: usize,
     pass: u64,
+    last_since: u64,
+    keep_epoch: u64,
     pub(crate) hits: u64,
     pub(crate) misses: u64,
     #[cfg(test)]
@@ -151,51 +160,18 @@ impl MemoCache {
         self.flattened.clear();
         self.flattened_lists.clear();
         self.present_len = 0;
+        self.last_since = 0;
     }
 
     pub(crate) fn has_pixels(&self) -> bool {
         self.entries.values().any(|e| e.built.has_pixels)
     }
 
-    pub(crate) fn rest(&mut self) {
-        fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
-            let cap = (v.len().saturating_mul(2)).max(floor);
-            if v.capacity() > cap { v.shrink_to(cap); }
-        }
-        fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
-            let cap = (m.len().saturating_mul(2)).max(floor);
-            if m.capacity() > cap { m.shrink_to(cap); }
-        }
-        shrink_map(&mut self.entries, 64);
-        shrink_map(&mut self.flattened, 64);
-        shrink_map(&mut self.flattened_lists, 32);
-        self.pending_scratch.clear();
-        self.reused_scratch.clear();
-        self.skip_scratch.clear();
-        self.split_scratch.clear();
-        self.remount_spine.clear();
-        self.remount_old_to_new.clear();
-        self.taken_paths_scratch.clear();
-        self.path_scratch.clear();
-        self.id_scratch.clear();
-        self.pure_counts.clear();
-        self.nested_scratch.clear();
-        shrink_vec(&mut self.pending_scratch, 32);
-        shrink_vec(&mut self.reused_scratch, 32);
-        shrink_vec(&mut self.skip_scratch, 32);
-        shrink_vec(&mut self.split_scratch, 64);
-        shrink_vec(&mut self.remount_spine, 64);
-        shrink_vec(&mut self.remount_old_to_new, 64);
-        shrink_vec(&mut self.taken_paths_scratch, 32);
-        if self.path_scratch.capacity() > 256 { self.path_scratch.shrink_to(256); }
-        if self.id_scratch.capacity() > 256 { self.id_scratch.shrink_to(256); }
-        shrink_map(&mut self.pure_counts, 32);
-        shrink_vec(&mut self.nested_scratch, 32);
-    }
+
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
     pub(crate) fn emptied(&self) -> MemoCache {
-        MemoCache { pass: self.pass, hits: self.hits, misses: self.misses, ..MemoCache::default() }
+        MemoCache { pass: self.pass, keep_epoch: self.keep_epoch, hits: self.hits, misses: self.misses, ..MemoCache::default() }
     }
 
     #[cfg(test)]
@@ -209,27 +185,13 @@ impl MemoCache {
     }
 
     /// Drops the memos whose own id starts with `prefix`, wherever they nest, and those built
-    /// inside them.
+    /// inside them (live and cold entries alike).
     pub(crate) fn evict_prefix(&mut self, prefix: &str) {
         let before = self.entries.len();
         self.entries.retain(|id, _| !(id.starts_with(prefix) || id.match_indices('/').any(|(i, _)| id[i + 1..].starts_with(prefix))));
         if self.entries.len() < before {
-            let live: crate::runtime::HashSet<u64> = self.entries.values().map(|e| e.built.id).collect();
-            self.flattened.retain(|id, _| live.contains(id));
+            self.prune_flattened();
             self.flattened_lists.clear();
-        }
-    }
-
-    /// Drops the memos no build since pass `since` (a [`MemoCache::next_pass`]) used: a commit
-    /// keeps what any of its view builds used.
-    pub(crate) fn keep_since(&mut self, since: u64) {
-        // A commit that didn't build the view used no memos, and drops none.
-        if self.pass < since { return; }
-        let before = self.entries.len();
-        self.entries.retain(|_, e| e.pass >= since);
-        if self.entries.len() < before && !self.flattened.is_empty() {
-            let live: crate::runtime::HashSet<u64> = self.entries.values().map(|e| e.built.id).collect();
-            self.flattened.retain(|id, _| live.contains(id));
         }
     }
 }
@@ -355,9 +317,11 @@ pub(crate) fn enter_partial(
     let next = cache.pass + 1;
     let mut nested = std::mem::take(&mut cache.nested_scratch);
     nested.clear();
+    let live_since = cache.last_since;
     for e in cache.entries.values_mut() {
-        if e.virtual_row == 0 || kept_rows.contains(&e.virtual_row) {
+        if e.pass >= live_since && (e.virtual_row == 0 || kept_rows.contains(&e.virtual_row)) {
             e.pass = next;
+            e.cold_since = 0;
             nested.extend(e.nested.iter().map(|id| (id.clone(), e.virtual_row)));
         }
     }
@@ -504,6 +468,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
                     && e.reads.holds(Some(&s.seen));
                 if hit {
                     e.pass = pass;
+                    e.cold_since = 0;
                     e.virtual_row = s.virtual_row;
                     e.reads.replay_cx(&mut s.replayed);
                     note_reads(&mut s.reads, &e.reads.cx, &e.reads.states, &e.reads.deferred);
@@ -576,7 +541,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         let pass = s.cache.pass;
         let virtual_row = s.virtual_row;
         let entry_id = id.clone();
-        s.cache.entries.insert(id, Entry { id: entry_id, version, built, key, reads, nested, pass, virtual_row });
+        s.cache.entries.insert(id, Entry { id: entry_id, version, built, key, reads, nested, pass, cold_since: 0, virtual_row });
         el
     })
 }
@@ -695,6 +660,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
             && e.reads.holds(Some(&s.seen))
         {
             e.pass = pass;
+            e.cold_since = 0;
             e.virtual_row = s.virtual_row;
             e.reads.replay_cx(&mut s.replayed);
             note_reads(&mut s.reads, &e.reads.cx, &e.reads.states, &e.reads.deferred);
@@ -747,7 +713,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         let pass = s.cache.pass;
         let virtual_row = s.virtual_row;
         let entry_id = id.clone();
-        s.cache.entries.insert(id, Entry { id: entry_id, version, built, key, reads, nested, pass, virtual_row });
+        s.cache.entries.insert(id, Entry { id: entry_id, version, built, key, reads, nested, pass, cold_since: 0, virtual_row });
         el
     })
 }
@@ -759,6 +725,7 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(Rc<str>, u64)>, pass: 
             && e.pass != pass
         {
             e.pass = pass;
+            e.cold_since = 0;
             e.virtual_row = virtual_row;
             ids.extend(e.nested.iter().map(|nested| (nested.clone(), virtual_row)));
         }
@@ -783,8 +750,10 @@ pub(crate) fn keep_rows(tags: impl Iterator<Item = u64>) {
         let pass = s.cache.pass;
         let mut nested = std::mem::take(&mut s.cache.nested_scratch);
         nested.clear();
-        for e in s.cache.entries.values_mut().filter(|e| tags.contains(&e.virtual_row)) {
+        let live_since = s.cache.last_since;
+        for e in s.cache.entries.values_mut().filter(|e| e.pass >= live_since && tags.contains(&e.virtual_row)) {
             e.pass = pass;
+            e.cold_since = 0;
             nested.extend(e.nested.iter().map(|id| (id.clone(), e.virtual_row)));
         }
         keep_nested_rows(&mut s.cache, &mut nested, pass);

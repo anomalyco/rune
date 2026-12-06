@@ -54,6 +54,7 @@ pub(in crate::runtime) mod inline;
 pub(super) mod layout_diagnostics;
 pub(super) mod measure;
 pub(crate) mod memo_reuse;
+pub(super) mod parked_virtuals;
 pub(crate) mod path;
 pub(super) mod prune;
 #[cfg(test)]
@@ -174,6 +175,7 @@ pub(crate) struct CommitState {
     /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.
     key_warnings: Option<Vec<String>>,
     pub(crate) virtuals: HashMap<String, crate::el::virtual_list::VirtualList>,
+    pub(crate) recent_virtuals: parked_virtuals::RecentVirtuals,
     pub(crate) virtual_items: virtual_items::VirtualItemsState,
     virtual_culled: HashSet<String>,
     /// Fresh view accessors for focused text fields omitted by virtualization.
@@ -231,7 +233,7 @@ impl CommitState {
             watch: Default::default(),
             key_warnings: None,
             defaults: Default::default(),
-            virtuals: HashMap::default(),
+            virtuals: HashMap::default(), recent_virtuals: Default::default(),
             virtual_items: virtual_items::VirtualItemsState::default(),
             virtual_culled: HashSet::default(),
             virtual_inputs: HashMap::default(),
@@ -350,7 +352,7 @@ impl CommitState {
         *self.ring_owners.get_mut() = RingOwners::default();
         shrink_set(&mut self.mounted_seen, 64);
         shrink_set(&mut self.mounted_seen_spare, 64);
-        shrink_map(&mut self.virtuals, 16);
+        shrink_map(&mut self.virtuals, 16); self.recent_virtuals.clear();
         self.virtual_items.rest();
         shrink_set(&mut self.virtual_culled, 16);
         shrink_map(&mut self.virtual_inputs, 16);
@@ -387,37 +389,13 @@ impl CommitState {
         self.reuse.scale = scale;
     }
 
-    #[inline]
-    pub(crate) fn clear_memo(&mut self) {
-        self.memo.clear();
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn memo_counts(&self) -> (u64, u64) {
-        (self.memo.hits, self.memo.misses)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn memo_has_pixels(&self) -> bool {
-        self.memo.has_pixels()
-    }
-
-    #[inline]
-    pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) {
-        self.memo.evict_prefix(prefix);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn memo_builds(&self) -> usize {
-        self.memo.builds
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn memo_len(&self) -> usize {
-        self.memo.len()
-    }
+    #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); }
+    #[inline] pub(in crate::runtime) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
+    #[inline] pub(in crate::runtime) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
+    #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
+    #[cfg(test)] #[inline] pub(in crate::runtime) fn memo_builds(&self) -> usize { self.memo.builds }
+    #[cfg(test)] #[inline] pub(crate) fn memo_len(&self) -> usize { self.memo.len() }
+    #[cfg(test)] #[inline] pub(crate) fn memo_live_len(&self) -> usize { self.memo.live_len() }
 
     #[inline]
     pub(crate) fn enable_key_warnings(&mut self) {
@@ -628,6 +606,7 @@ pub(super) struct Measurement<'a> {
     pub(super) resize_proportions: &'a mut measure::ResizeProportions,
     pub(super) touch_scroll: &'a mut Option<scroll_touch::TouchScroll>,
     pub(super) virtuals: &'a mut HashMap<String, crate::el::virtual_list::VirtualList>,
+    pub(super) recent_virtuals: &'a mut parked_virtuals::RecentVirtuals,
     pub(super) virtual_items: &'a mut virtual_items::VirtualItemsState,
     pub(super) virtual_culled: &'a mut HashSet<String>,
     pub(super) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,

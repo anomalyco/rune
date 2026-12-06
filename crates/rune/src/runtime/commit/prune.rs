@@ -122,12 +122,41 @@ impl RuntimeCore {
             self.scroll.scrolls.retain(|id, _| self.scene.contains(*id));
         }
         if !self.commit.virtuals.is_empty() {
+            let mut detached = Vec::new();
+            for path in self.commit.virtuals.keys() {
+                let node = self.tree.path_ids.get(path)
+                    .and_then(|id| self.tree.node_index.get(id))
+                    .and_then(|&i| self.tree.nodes.get(i));
+                if !node.is_some_and(|n| n.virtual_list) {
+                    detached.push((path.clone(), node.is_some()));
+                }
+            }
+            if !detached.is_empty() {
+                let icon_swap = crate::memo::hash_of(&crate::text::icon::swap_state());
+                let park_env = parked_virtuals::VirtualParkEnv::new(
+                    self.env.scale,
+                    self.host.zoom.k,
+                    self.host.system_text_scale,
+                    self.host.languages_gen,
+                    icon_swap,
+                    self.viewport,
+                );
+                for (path, reused_non_virtual) in detached {
+                    if let Some(list) = self.commit.virtuals.remove(&path)
+                        && !reused_non_virtual
+                    {
+                        self.commit.recent_virtuals.park(path, list, park_env);
+                    }
+                }
+            }
+        }
+        {
             let Self { commit, tree, .. } = self;
-            commit.virtuals.retain(|path, _| {
+            commit.recent_virtuals.drop_matching(|path| {
                 tree.path_ids.get(path)
                     .and_then(|id| tree.node_index.get(id))
                     .and_then(|&i| tree.nodes.get(i))
-                    .is_some_and(|n| n.virtual_list)
+                    .is_some_and(|n| !n.virtual_list)
             });
         }
         if !self.commit.virtual_items.is_empty() {
