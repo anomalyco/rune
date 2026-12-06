@@ -415,3 +415,298 @@ fn select_groups_emit_one_header_per_consecutive_group_and_flag_after_header() {
     assert!(keys.iter().any(|k| k == "group3"));
     assert_eq!(*flags.borrow(), vec![(0, true), (1, false), (2, false), (3, true)]);
 }
+
+#[test]
+fn select_state_machine_transitions() {
+    let mut s = SelectState::default();
+    assert_eq!(s, SelectState::new());
+    assert!(!s.is_open());
+    assert_eq!(s.phase(), SelectPhase::Closed);
+
+    s.close();
+    assert!(!s.is_open());
+    s.open();
+    assert!(s.is_open());
+    assert_eq!(s.phase(), SelectPhase::Open);
+    s.open();
+    assert!(s.is_open());
+
+    s.toggle();
+    assert!(!s.is_open());
+    s.toggle();
+    assert!(s.is_open());
+
+    s.step(SelectEvent::Close);
+    assert_eq!(s.phase(), SelectPhase::Closed);
+    s.step(SelectEvent::Open);
+    assert_eq!(s.phase(), SelectPhase::Open);
+    s.step(SelectEvent::Toggle);
+    assert_eq!(s.phase(), SelectPhase::Closed);
+
+    assert!(SelectState::with_open(true).is_open());
+    assert!(!SelectState::with_open(false).is_open());
+}
+
+#[test]
+fn select_open_state_lifecycle_and_a11y_parity() {
+    #[derive(Default)]
+    struct App {
+        picker: SelectState,
+        current: Option<String>,
+        open_during_choose: Vec<bool>,
+        reopen_on_choose: bool,
+        with_choose: bool,
+        split: bool,
+        wheel_dismiss: bool,
+    }
+
+    fn make(s: &App) -> Select {
+        let opts = [
+            SelectOption::new("apple", "Apple").detail("Crisp"),
+            SelectOption::new("banana", "Banana").disabled(true),
+            SelectOption::new("cherry", "Cherry").detail("Sweet"),
+        ];
+        let mut sel = Select::new("fruit")
+            .label("Fruit")
+            .options(&opts)
+            .current(s.current.as_deref())
+            .open_state(&s.picker, |a: &mut App| &mut a.picker)
+            .modal_wheel_outside(s.wheel_dismiss)
+            .trigger(row().size(140.0, 28.0))
+            .render_option(|opt| row().size(140.0, 24.0).child(text(opt.label).a11y_hidden()));
+        if s.with_choose {
+            sel = sel.on_choose(|a: &mut App, id, _| {
+                a.open_during_choose.push(a.picker.is_open());
+                a.current = Some(id.to_owned());
+                if a.reopen_on_choose {
+                    a.picker.open();
+                }
+            });
+        }
+        sel
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let trigger = if s.split {
+            let t = make(s).build_trigger();
+            make(s).build_overlay(&mut layer);
+            t
+        } else {
+            make(s).build(&mut layer)
+        };
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+
+    let mut rt = Runtime::new(
+        App { current: Some("apple".into()), with_choose: true, ..App::default() },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.state.picker.is_open());
+
+    // Click trigger to open; compare a11y JSON byte-for-byte with manual `.open(true)`.
+    click_el(&mut rt, "fruit-trigger");
+    assert!(rt.state.picker.is_open());
+
+    let mut manual = Runtime::new(
+        (),
+        |_, _: &mut Cx<()>| {
+            let opts = [
+                SelectOption::new("apple", "Apple").detail("Crisp"),
+                SelectOption::new("banana", "Banana").disabled(true),
+                SelectOption::new("cherry", "Cherry").detail("Sweet"),
+            ];
+            let mut layer = Vec::new();
+            let t = Select::new("fruit")
+                .label("Fruit")
+                .options(&opts)
+                .current(Some("apple"))
+                .open(true)
+                .trigger(row().size(140.0, 28.0))
+                .render_option(|opt| row().size(140.0, 24.0).child(text(opt.label).a11y_hidden()))
+                .on_toggle(|_: &mut ()| {})
+                .on_close(|_: &mut ()| {})
+                .on_choose(|_: &mut (), _, _| {})
+                .build(&mut layer);
+            root(col().w_full().h_full().child(t), layer)
+        },
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    manual.frame(0.0);
+    assert_eq!(rt.accessibility_json(), manual.accessibility_json());
+
+    // Clicking disabled option neither closes nor calls on_choose.
+    click_el(&mut rt, "fruit-option-banana");
+    assert!(rt.state.picker.is_open());
+    assert_eq!(rt.state.current.as_deref(), Some("apple"));
+
+    // Escape closes and returns focus to trigger.
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.picker.is_open());
+    assert_eq!(rt.state.current.as_deref(), Some("apple"));
+    assert_eq!(focused_key(&rt).as_deref(), Some("fruit-trigger"));
+
+    // Down opens, skips disabled "banana", Enter closes BEFORE invoking on_choose.
+    press(&mut rt, Key::Down, Mods::default());
+    assert!(rt.state.picker.is_open());
+    press(&mut rt, Key::Down, Mods::default());
+    press(&mut rt, Key::Enter, Mods::default());
+    assert!(!rt.state.picker.is_open());
+    assert_eq!(rt.state.current.as_deref(), Some("cherry"));
+    assert_eq!(rt.state.open_during_choose, vec![false]);
+    assert_eq!(focused_key(&rt).as_deref(), Some("fruit-trigger"));
+
+    // Reopening inside on_choose is preserved because close() ran first.
+    rt.update(|s, _| {
+        s.reopen_on_choose = true;
+        s.picker.open();
+    });
+    rt.frame(0.0);
+    click_el(&mut rt, "fruit-option-apple");
+    assert!(rt.state.picker.is_open());
+    assert_eq!(rt.state.current.as_deref(), Some("apple"));
+
+    // Outside pointer press dismisses.
+    rt.pointer_down(390.0, 290.0);
+    rt.pointer_up(390.0, 290.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.picker.is_open());
+
+    // Without on_choose, picking an enabled option still closes SelectState.
+    rt.update(|s, _| {
+        s.with_choose = false;
+        s.reopen_on_choose = false;
+        s.picker.open();
+    });
+    rt.frame(0.0);
+    click_el(&mut rt, "fruit-option-cherry");
+    assert!(!rt.state.picker.is_open());
+
+    // Split build_trigger + build_overlay with modal_wheel_outside works without on_close.
+    rt.update(|s, _| {
+        s.split = true;
+        s.wheel_dismiss = true;
+    });
+    rt.frame(0.0);
+    click_el(&mut rt, "fruit-trigger");
+    assert!(rt.state.picker.is_open());
+    rt.wheel_event(rune::WheelEvent::new(0.0, -24.0).at(390.0, 290.0));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.picker.is_open());
+}
+
+#[test]
+fn select_open_state_observers_order_erased_lens_step_closed_and_precedence() {
+    #[derive(Default)]
+    struct App {
+        picker: SelectState,
+        current: Option<String>,
+        mode: u8,
+        log: Vec<&'static str>,
+        step_closed: bool,
+        disabled: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let opts = [
+            SelectOption::new("a", "Alpha"),
+            SelectOption::new("b", "Beta"),
+        ];
+        let mut sel = Select::new("sel")
+            .options(&opts)
+            .current(s.current.as_deref())
+            .step_closed(s.step_closed)
+            .disabled(s.disabled)
+            .trigger(row().size(120.0, 24.0))
+            .render_option(|opt| row().size(120.0, 22.0).child(text(opt.label).a11y_hidden()))
+            .on_choose(|a: &mut App, id, _| {
+                a.current = Some(id.to_owned());
+                a.log.push(if a.picker.is_open() { "choose-open" } else { "choose-closed" });
+            });
+        sel = match s.mode {
+            // Observers registered BEFORE open_state.
+            0 => sel
+                .on_toggle(|a: &mut App| {
+                    a.log.push(if a.picker.is_open() { "tog-open" } else { "tog-closed" });
+                })
+                .on_close(|a: &mut App| {
+                    a.log.push(if a.picker.is_open() { "cls-open" } else { "cls-closed" });
+                })
+                .open_state(&s.picker, |a: &mut App| &mut a.picker),
+            // Observers registered AFTER open_state.
+            1 => sel
+                .open_state(&s.picker, |a: &mut App| &mut a.picker)
+                .on_toggle_tx(|a: &mut App, _| {
+                    a.log.push(if a.picker.is_open() { "tog-open" } else { "tog-closed" });
+                })
+                .on_close_tx(|a: &mut App, _| {
+                    a.log.push(if a.picker.is_open() { "cls-open" } else { "cls-closed" });
+                }),
+            // Pre-erased Lens<SelectState>.
+            2 => {
+                let lens: crate::Lens<SelectState> =
+                    Rc::new(crate::pin_lens(|sa| &mut sa.downcast::<App>().picker));
+                sel.open(true).open_state_lens(&s.picker, lens)
+            }
+            // `.open(false)` after `.open_state(...)` clears lens (last call wins).
+            _ => sel.open_state(&s.picker, |a: &mut App| &mut a.picker).open(false),
+        };
+        let mut layer = Vec::new();
+        let t = sel.build(&mut layer);
+        root(col().w_full().h_full().child(t), layer)
+    }
+
+    for mode in [0u8, 1] {
+        let mut rt = Runtime::new(App { mode, ..App::default() }, view, (300.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click_el(&mut rt, "sel-trigger");
+        assert!(rt.state.picker.is_open(), "mode {mode}");
+        press(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.picker.is_open(), "mode {mode}");
+        assert_eq!(rt.state.log, vec!["tog-open", "cls-closed"], "mode {mode}");
+    }
+
+    // Mode 2: pre-erased lens + `.open(true).open_state_lens(&closed, lens)` starts closed.
+    let mut rt = Runtime::new(
+        App { mode: 2, current: Some("a".into()), step_closed: true, ..App::default() },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(find_a11y(&rt.accessibility_json(), "sel-content").is_none());
+    press(&mut rt, Key::Tab, Mods::default());
+    press(&mut rt, Key::Down, Mods::default());
+    assert!(!rt.state.picker.is_open());
+    assert_eq!(rt.state.current.as_deref(), Some("b"));
+    press(&mut rt, Key::Down, Mods { alt: true, ..Mods::default() });
+    assert!(rt.state.picker.is_open());
+    click_el(&mut rt, "sel-option-a");
+    assert!(!rt.state.picker.is_open());
+    assert_eq!(rt.state.current.as_deref(), Some("a"));
+
+    // Disabled open SelectState omits overlay and ignores click.
+    rt.update(|s, _| {
+        s.disabled = true;
+        s.picker.open();
+    });
+    rt.frame(0.0);
+    assert!(find_a11y(&rt.accessibility_json(), "sel-content").is_none());
+    click_el(&mut rt, "sel-trigger");
+    assert!(rt.state.picker.is_open());
+
+    // Mode 3: `.open(false)` after `.open_state(...)` clears state lens.
+    rt.update(|s, _| {
+        s.disabled = false;
+        s.mode = 3;
+        s.picker.open();
+    });
+    rt.frame(0.0);
+    assert!(find_a11y(&rt.accessibility_json(), "sel-content").is_none());
+    click_el(&mut rt, "sel-trigger");
+    assert!(rt.state.picker.is_open(), "manual .open(false) must not toggle SelectState");
+}
