@@ -40,7 +40,7 @@ Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) t
 
 ## Bundling a standalone app (`scripts/ios-app`)
 
-`scripts/ios-app` builds a Rune binary for iOS, assembles an `.app` bundle with `Info.plist` (including `CADisableMinimumFrameDurationOnPhone` for 120 Hz ProMotion) and `PrivacyInfo.xcprivacy`, optionally compiles or scales an app icon (`--icon`), signs the bundle (`--sign`), and optionally packages a `.ipa` (`--ipa`).
+`scripts/ios-app` builds a Rune binary for iOS, assembles an `.app` bundle with `Info.plist` (including `CADisableMinimumFrameDurationOnPhone` for 120 Hz ProMotion and `UIApplicationSceneManifest` referencing `RuneIosSceneDelegate` for the UIKit scene lifecycle) and `PrivacyInfo.xcprivacy`, optionally compiles or scales an app icon (`--icon`), signs the bundle (`--sign`), and optionally packages a `.ipa` (`--ipa`).
 
 Build and launch `examples/ios-hello` on the booted iOS Simulator:
 
