@@ -25,7 +25,7 @@ mod timeline;
 mod windows;
 #[cfg(test)]
 use app::HeadlessApp;
-use capture::{OutputSink, rebind_capture_target, report_run_summary};
+use capture::{OutputSink, rebind_capture_target, report_run_summary, resize_capture_target};
 pub(super) use chrome::paint_traffic_lights;
 #[cfg(test)]
 pub(super) use chrome::traffic_light_overlaps;
@@ -367,6 +367,8 @@ fn run_headless_pool(
         gap,
         writer,
         strip: Vec::new(),
+        strip_size: None,
+        video_size: None,
         crops_px,
         frames_written: 0,
         snap_crop: &snap_crop,
@@ -532,6 +534,7 @@ fn run_headless_pool(
                 &Kind::Resize(dw, dh) => {
                     let w = &mut pool.windows[target_idx];
                     eased_input::step_resize(w.app.rt_mut(), &mut w.resize_from, (dw, dh), scale);
+                    w.size = w.app.rt().window_viewport();
                 }
                 kind => {
                     pool.windows[target_idx].app.script_input(kind, (x, y));
@@ -572,12 +575,15 @@ fn run_headless_pool(
             requested_place = Some(p);
         }
 
-        if bound_capture != pool.capture
-            && let Some(cap) = pool.capture
-        {
-            rebind_capture_target(&mut state, &mut sink, &mut pool.windows[cap], &args, &script, &timeline, scale, fps, gate_out.as_ref())
-                .map_err(StartError::Headless)?;
-            bound_capture = Some(cap);
+        if let Some(cap) = pool.capture {
+            if bound_capture != Some(cap) {
+                rebind_capture_target(&mut state, &mut sink, &mut pool.windows[cap], &args, &script, &timeline, scale, fps, gate_out.as_ref())
+                    .map_err(StartError::Headless)?;
+                bound_capture = Some(cap);
+            } else if pool.windows[cap].size != state.size {
+                resize_capture_target(&mut state, &mut sink, &pool.windows[cap], scale)
+                    .map_err(StartError::Headless)?;
+            }
         }
 
         if let Some(cap) = pool.capture {
@@ -685,9 +691,9 @@ fn run_headless_pool(
     }
     rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
 
-    let pixel_size = clip_crop.get().map_or((state.wp, state.hp), |r| (r[2], r[3]));
+    let pixel_size = clip_crop.get().map(|r| (r[2], r[3])).or(sink.video_size).or(sink.strip_size).unwrap_or((state.wp, state.hp));
     if let Some(p) = &args.strip {
-        write_strip(p, &sink.strip, pixel_size, &sink.crops_px, gap, args.cols).map_err(StartError::Headless)?;
+        write_strip(p, &sink.strip, sink.strip_size.unwrap_or(pixel_size), &sink.crops_px, gap, args.cols).map_err(StartError::Headless)?;
     }
     clip::write(&args, &state, &script[..next_ev], pixel_size, written, stop.idle_at()).map_err(StartError::Headless)?;
     if let (Some(g), Some(p)) = (state.gate.take(), &gate_out) {

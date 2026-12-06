@@ -1,0 +1,327 @@
+//! Unit and end-to-end headless tests for script `resize` capture-target resizing across
+//! `--snap`, `--out`, `--strip`, `--scale`, `--until-idle`, multi-resize, and transparent alpha
+//! surfaces.
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+
+use serde_json::Value;
+
+use super::{OutputSink, clamped_dims_px, fit_frame_size};
+use crate::tooling::{Args, Shot, headless, headless_run, record};
+use crate::{App, AppSpec, Color, Cx, El, el};
+
+const TEAL: Color = Color { r: 0.0, g: 0.75, b: 0.6, a: 1.0 };
+const SEMI_BLUE: Color = Color { r: 0.2, g: 0.4, b: 1.0, a: 0.5 };
+
+fn tmp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("rune-headless-resize-{tag}-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn fill_app(size: (f32, f32), color: Color) -> App<Color> {
+    let spec = AppSpec::new("resize-snap", size, || TEAL, |c: &Color, _: &mut Cx<Color>| -> El {
+        el().key("root").w_full().h_full().fill(*c)
+    });
+    App::new(spec).init(move || color)
+}
+
+fn parse_args(v: &[&str]) -> Args {
+    Args::parse_from(v.iter().map(|s| (*s).to_owned()).collect())
+}
+
+#[test]
+fn clamped_dims_px_scales_rounds_and_clamps_bounds() {
+    assert_eq!(clamped_dims_px((100.0, 80.0), 1.0, 8192), (100, 80));
+    assert_eq!(clamped_dims_px((100.0, 80.0), 2.0, 8192), (200, 160));
+    assert_eq!(clamped_dims_px((121.0, 61.0), 1.5, 8192), (182, 92));
+    assert_eq!(clamped_dims_px((1.0, 1.0), 0.25, 8192), (1, 1));
+    assert_eq!(clamped_dims_px((0.0, -50.0), 2.0, 8192), (1, 1));
+    assert_eq!(clamped_dims_px((f32::NAN, f32::NEG_INFINITY), 2.0, 8192), (1, 1));
+    assert_eq!(clamped_dims_px((f32::INFINITY, 5000.0), 2.0, 4096), (4096, 4096));
+    assert_eq!(clamped_dims_px((10.0, 10.0), 1.0, 0), (1, 1));
+}
+
+#[test]
+fn fit_frame_size_borrows_matching_and_crops_or_pads_mismatches() {
+    let px = vec![
+        1, 2, 3, 255, 4, 5, 6, 255,
+        7, 8, 9, 255, 10, 11, 12, 255,
+    ];
+    let same = fit_frame_size(&px, (2, 2), (2, 2));
+    assert!(matches!(same, Cow::Borrowed(_)));
+    assert_eq!(same.as_ref(), px.as_slice());
+
+    // Shrinking fixed size crops top-left without skewing row stride.
+    let cropped = fit_frame_size(&px, (2, 2), (1, 2));
+    assert_eq!(cropped.as_ref(), &[1, 2, 3, 255, 7, 8, 9, 255]);
+
+    // Growing fixed size preserves pixels top-left and zero-pads new columns/rows.
+    let padded = fit_frame_size(&px, (2, 2), (3, 2));
+    assert_eq!(
+        padded.as_ref(),
+        &[
+            1, 2, 3, 255, 4, 5, 6, 255, 0, 0, 0, 0,
+            7, 8, 9, 255, 10, 11, 12, 255, 0, 0, 0, 0,
+        ]
+    );
+}
+
+#[test]
+fn output_sink_locks_strip_and_allows_resized_snap_and_out() {
+    let dir = tmp_dir("sink-lock");
+    let snap = dir.join("snap.png");
+    let out = dir.join("frames");
+    let strip = dir.join("strip.png");
+    let args = parse_args(&[
+        "--scale", "1",
+        "--snap", snap.to_str().unwrap(),
+        "--out", out.to_str().unwrap(),
+        "--strip", strip.to_str().unwrap(),
+    ]);
+    let clip_crop = Cell::new(None);
+    let snap_crop = Cell::new(None);
+    let cpu_boot = RefCell::new(None);
+    let mut sink = OutputSink {
+        args: &args,
+        scale: 1.0,
+        start_frame: 0,
+        gap: 4,
+        writer: record::Writer::new((2, 2)),
+        strip: Vec::new(),
+        strip_size: None,
+        video_size: None,
+        crops_px: Vec::new(),
+        frames_written: 0,
+        clip_crop: &clip_crop,
+        snap_crop: &snap_crop,
+        cpu_boot: &cpu_boot,
+    };
+    let frame0 = super::super::frame::FrameShot {
+        shot: Shot { k: 0, dump: true, video: false, snap: false },
+        chrome: None,
+        size: (2.0, 2.0),
+        wp: 2,
+        hp: 2,
+    };
+    sink.deliver(frame0, vec![200; 2 * 2 * 4]).unwrap();
+    let frame1 = super::super::frame::FrameShot {
+        shot: Shot { k: 1, dump: true, video: false, snap: true },
+        chrome: None,
+        size: (4.0, 3.0),
+        wp: 4,
+        hp: 3,
+    };
+    sink.deliver(frame1, vec![100; 4 * 3 * 4]).unwrap();
+    let strip_tiles = std::mem::take(&mut sink.strip);
+    let strip_size = sink.strip_size;
+    let crops_px = std::mem::take(&mut sink.crops_px);
+    sink.writer.finish().unwrap();
+
+    assert_eq!(strip_size, Some((2, 2)));
+    assert_eq!(strip_tiles.len(), 2);
+    assert_eq!(strip_tiles[0].len(), 2 * 2 * 4);
+    assert_eq!(strip_tiles[1].len(), 2 * 2 * 4);
+    crate::tooling::write_strip(&strip, &strip_tiles, strip_size.unwrap(), &crops_px, 4, 2).unwrap();
+    assert_eq!(::image::open(&strip).unwrap().into_rgba8().dimensions(), (8, 2));
+    assert_eq!(::image::open(&snap).unwrap().into_rgba8().dimensions(), (4, 3));
+    assert_eq!(::image::open(out.join("frame_0000.png")).unwrap().into_rgba8().dimensions(), (2, 2));
+    assert_eq!(::image::open(out.join("frame_0001.png")).unwrap().into_rgba8().dimensions(), (4, 3));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn script_resize_updates_snap_dimensions_for_explicit_at_and_until_idle() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
+    let dir = tmp_dir("grow");
+    let script = dir.join("script.json");
+    std::fs::write(&script, r#"[{"t": 0.02, "type": "resize", "dw": 60, "dh": 40, "dur": 0.05}]"#).unwrap();
+
+    // Explicit --at exercises the async readback -> OutputSink::deliver path.
+    let snap_at = dir.join("at.png");
+    let clip_at = dir.join("at.json");
+    headless(
+        fill_app((100.0, 80.0), TEAL),
+        parse_args(&[
+            "--script", script.to_str().unwrap(),
+            "--size", "100x80",
+            "--scale", "1",
+            "--fps", "60",
+            "--at", "0.15",
+            "--snap", snap_at.to_str().unwrap(),
+            "--clip-out", clip_at.to_str().unwrap(),
+        ]),
+    );
+    let img = ::image::open(&snap_at).unwrap().into_rgba8();
+    assert_eq!(img.dimensions(), (160, 120));
+    let corner = img.get_pixel(150, 110).0;
+    assert!(corner[1] > 170 && corner[2] > 130 && corner[0] < 10 && corner[3] == 255, "expanded pixel should be painted teal: {corner:?}");
+    let clip: Value = serde_json::from_str(&std::fs::read_to_string(&clip_at).unwrap()).unwrap();
+    assert_eq!(clip["sizePt"], serde_json::json!([160.0, 120.0]));
+    assert_eq!(clip["pixelSize"], serde_json::json!([160, 120]));
+
+    // Early stop via --until-idle exercises clip::finish_snapshot against state.target.
+    let snap_idle = dir.join("idle.png");
+    headless(
+        fill_app((100.0, 80.0), TEAL),
+        parse_args(&[
+            "--script", script.to_str().unwrap(),
+            "--size", "100x80",
+            "--scale", "1",
+            "--fps", "60",
+            "--until-idle", "0.05",
+            "--max-duration", "2",
+            "--snap", snap_idle.to_str().unwrap(),
+        ]),
+    );
+    let idle_img = ::image::open(&snap_idle).unwrap().into_rgba8();
+    assert_eq!(idle_img.dimensions(), (160, 120));
+    let idle_corner = idle_img.get_pixel(150, 110).0;
+    assert!(idle_corner[1] > 170 && idle_corner[2] > 130 && idle_corner[3] == 255, "finish_snapshot expanded pixel: {idle_corner:?}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn script_resize_handles_multi_resize_scale_factor_and_min_clamp() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
+    let dir = tmp_dir("multi-scale");
+    let script = dir.join("multi.json");
+    std::fs::write(
+        &script,
+        r#"[
+            {"t": 0.02, "type": "resize", "dw": 60, "dh": 40, "dur": 0.04},
+            {"t": 0.12, "type": "resize", "dw": -80, "dh": -30, "dur": 0.04}
+        ]"#,
+    ).unwrap();
+
+    let mid = dir.join("mid.png");
+    headless(
+        fill_app((100.0, 80.0), TEAL),
+        parse_args(&[
+            "--script", script.to_str().unwrap(),
+            "--scale", "2",
+            "--fps", "60",
+            "--at", "0.09",
+            "--snap", mid.to_str().unwrap(),
+        ]),
+    );
+    assert_eq!(::image::open(&mid).unwrap().into_rgba8().dimensions(), (320, 240));
+
+    let end = dir.join("end.png");
+    headless(
+        fill_app((100.0, 80.0), TEAL),
+        parse_args(&[
+            "--script", script.to_str().unwrap(),
+            "--scale", "2",
+            "--fps", "60",
+            "--at", "0.22",
+            "--snap", end.to_str().unwrap(),
+        ]),
+    );
+    assert_eq!(::image::open(&end).unwrap().into_rgba8().dimensions(), (160, 180));
+
+    // Fractional scale factor rounding: (100+21)*1.5 = 181.5 -> 182, (80-19)*1.5 = 91.5 -> 92.
+    let frac_script = dir.join("frac.json");
+    std::fs::write(&frac_script, r#"[{"t": 0.02, "type": "resize", "dw": 21, "dh": -19, "dur": 0.03}]"#).unwrap();
+    let frac = dir.join("frac.png");
+    headless(
+        fill_app((100.0, 80.0), TEAL),
+        parse_args(&[
+            "--script", frac_script.to_str().unwrap(),
+            "--scale", "1.5",
+            "--fps", "60",
+            "--at", "0.10",
+            "--snap", frac.to_str().unwrap(),
+        ]),
+    );
+    assert_eq!(::image::open(&frac).unwrap().into_rgba8().dimensions(), (182, 92));
+
+    // Oversized negative delta at sub-unit scale clamps cleanly to 1x1 physical pixel.
+    let tiny_script = dir.join("tiny.json");
+    std::fs::write(&tiny_script, r#"[{"t": 0.02, "type": "resize", "dw": -9999, "dh": -9999, "dur": 0.02}]"#).unwrap();
+    let tiny = dir.join("tiny.png");
+    headless(
+        fill_app((40.0, 40.0), TEAL),
+        parse_args(&[
+            "--script", tiny_script.to_str().unwrap(),
+            "--scale", "0.25",
+            "--fps", "60",
+            "--at", "0.08",
+            "--snap", tiny.to_str().unwrap(),
+        ]),
+    );
+    assert_eq!(::image::open(&tiny).unwrap().into_rgba8().dimensions(), (1, 1));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn script_resize_recreates_transparent_alpha_surface() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
+    let dir = tmp_dir("transparent");
+    let script = dir.join("script.json");
+    std::fs::write(&script, r#"[{"t": 0.02, "type": "resize", "dw": 50, "dh": 30, "dur": 0.04}]"#).unwrap();
+    let snap = dir.join("alpha.png");
+    super::super::headless_configured(
+        fill_app((60.0, 40.0), SEMI_BLUE),
+        parse_args(&[
+            "--script", script.to_str().unwrap(),
+            "--scale", "1",
+            "--fps", "60",
+            "--at", "0.12",
+            "--snap", snap.to_str().unwrap(),
+        ]),
+        true,
+    );
+    let img = ::image::open(&snap).unwrap().into_rgba8();
+    assert_eq!(img.dimensions(), (110, 70));
+    let px = img.get_pixel(100, 60).0;
+    assert!(px[2] > 200 && px[3] > 100 && px[3] < 160, "expanded transparent pixel keeps semi-alpha blue: {px:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn script_resize_preserves_strip_and_resizes_out_and_snap_frames() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = headless_run::test_turn();
+    let dir = tmp_dir("strip-out");
+    let script = dir.join("script.json");
+    std::fs::write(
+        &script,
+        r#"[
+            {"t": 0.05, "type": "resize", "dw": 40, "dh": 30, "dur": 0.02},
+            {"t": 0.15, "type": "resize", "dw": -50, "dh": -40, "dur": 0.02}
+        ]"#,
+    ).unwrap();
+    let out = dir.join("frames");
+    let strip = dir.join("strip.png");
+    let snap = dir.join("end.png");
+    headless(
+        fill_app((80.0, 60.0), TEAL),
+        parse_args(&[
+            "--script", script.to_str().unwrap(),
+            "--scale", "1",
+            "--fps", "20",
+            "--frames", "6",
+            "--every", "2",
+            "--cols", "3",
+            "--out", out.to_str().unwrap(),
+            "--strip", strip.to_str().unwrap(),
+            "--snap", snap.to_str().unwrap(),
+        ]),
+    );
+    // Frames 0 (t=0.00), 2 (t=0.10), 4 (t=0.20) dumped; snap at end frame 5 (t=0.25).
+    assert_eq!(::image::open(out.join("frame_0000.png")).unwrap().into_rgba8().dimensions(), (80, 60));
+    assert_eq!(::image::open(out.join("frame_0002.png")).unwrap().into_rgba8().dimensions(), (120, 90));
+    assert_eq!(::image::open(out.join("frame_0004.png")).unwrap().into_rgba8().dimensions(), (70, 50));
+    assert_eq!(::image::open(&snap).unwrap().into_rgba8().dimensions(), (70, 50));
+    // Strip locked to first dumped frame (80x60), 3 columns with 4px gap at scale 1.
+    assert_eq!(::image::open(&strip).unwrap().into_rgba8().dimensions(), (80 * 3 + 4 * 2, 60));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
