@@ -124,8 +124,8 @@ fn truncate_and_truncate_fade_never_clip_ascenders_or_descenders_vertically_acro
     }
 
     let (vp_w, vp_h) = (320.0, 120.0);
+    let outer_y = [crate::render::NO_CLIP[1], crate::render::NO_CLIP[3]];
     for &scale in &FRACTIONAL_SCALES {
-        let outer_y = [0.0, vp_h * scale];
         for &y_px in &FRACTIONAL_Y_PX {
             // Exact opencode-rune#2537 geometry (13/16 inside a 28 pt centered button -> 7.5 px at
             // 1.25×), tight 11/11 badge, and padded text leaf with py(2.0).
@@ -144,7 +144,7 @@ fn truncate_and_truncate_fade_never_clip_ascenders_or_descenders_vertically_acro
                         if fade && !expect_overflow {
                             assert_eq!(fade_right(&rt), 0.0, "{tag}: fitting truncate_fade must not fade");
                             for g in rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH) {
-                                assert_eq!(g.clip, [0.0, 0.0, vp_w * scale, vp_h * scale], "{tag}: fitting truncate_fade keeps outer clip");
+                                assert_eq!(g.clip, crate::render::NO_CLIP, "{tag}: fitting truncate_fade keeps outer clip");
                             }
                         } else if fade && expect_overflow {
                             assert!(fade_right(&rt) > 0.0, "{tag}: overflowing truncate_fade must still fade");
@@ -214,7 +214,30 @@ fn truncate_fade_still_respects_explicit_ancestor_vertical_clip_and_rtl_fade() {
         .map(|i| crate::render::unpack_fade(i.fade).0[0])
         .fold(0.0f32, f32::max);
     assert!(left_fade > 0.0, "RTL overflowing truncate_fade must fade on the left");
-    assert_glyphs_unclipped_vertically(&rtl, [0.0, 80.0 * 1.25], "RTL overflowing truncate_fade");
+    assert_glyphs_unclipped_vertically(&rtl, [crate::render::NO_CLIP[1], crate::render::NO_CLIP[3]], "RTL overflowing truncate_fade");
+
+    // Zero-height truncate_fade hides its glyphs (matching live_text for h(0) collapsing boxes).
+    let mut zero_h = Runtime::new(
+        (),
+        |_, _| {
+            col().size(240.0, 80.0).child(
+                text("hidden")
+                    .font(TextStyle::new(13.0, 400.0).lh(16.0))
+                    .color(Color::WHITE)
+                    .w(120.0)
+                    .h(0.0)
+                    .truncate_fade(),
+            )
+        },
+        (240.0, 80.0),
+        Env::new(true, 1.25),
+    );
+    zero_h.frame(0.0);
+    assert_eq!(
+        zero_h.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH).count(),
+        0,
+        "zero-height truncate_fade must emit no glyphs",
+    );
 }
 
 #[test]
@@ -239,7 +262,7 @@ fn live_text_skips_vertical_clip_when_fitting_and_clips_multiline_overflow() {
     }
 
     let scale = 1.25;
-    let outer_y = [0.0, 260.0 * scale];
+    let outer_y = [crate::render::NO_CLIP[1], crate::render::NO_CLIP[3]];
     let state = S {
         single: LiveText::new("gyqpj ÅÉÎ overflowing horizontally"),
         fade: LiveText::new("gyqpj ÅÉÎ overflowing horizontally"),
@@ -332,8 +355,8 @@ fn single_line_text_input_and_placeholder_never_shave_descenders_and_ignore_trun
         )
     }
 
+    let outer_y = [crate::render::NO_CLIP[1], crate::render::NO_CLIP[3]];
     for &scale in &[1.0, 1.1, 1.25, 1.5] {
-        let outer_y = [0.0, 120.0 * scale];
         for &y_px in &FRACTIONAL_Y_PX {
             for (entered, placeholder, box_w, expect_x_clip) in [
                 ("", "Ask anything gyqpj ÅÉÎ", 260.0, false),
@@ -386,7 +409,7 @@ fn max_lines_2_hides_line_3_without_shaving_line_2_descenders() {
             let layout = node.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
             assert_eq!(layout.len(), 2, "scale={scale} y_px={y_px}: line 3+ must be elided");
             assert!(node.elided.is_some(), "scale={scale} y_px={y_px}: expected elision");
-            assert_glyphs_unclipped_vertically(&rt, [0.0, 160.0 * scale], &format!("max_lines(2) scale={scale} y_px={y_px}"));
+            assert_glyphs_unclipped_vertically(&rt, [crate::render::NO_CLIP[1], crate::render::NO_CLIP[3]], &format!("max_lines(2) scale={scale} y_px={y_px}"));
         }
     }
 }
@@ -409,7 +432,7 @@ fn grid_row_text_leaves_vertical_bounds_on_outer_clip() {
             Env::new(true, scale),
         );
         rt.frame(0.0);
-        assert_glyphs_unclipped_vertically(&rt, [0.0, 120.0 * scale], &format!("grid scale={scale}"));
+        assert_glyphs_unclipped_vertically(&rt, [crate::render::NO_CLIP[1], crate::render::NO_CLIP[3]], &format!("grid scale={scale}"));
         let clipped_x = rt.instances.iter()
             .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
             .any(|i| i.clip[2] <= 80.0 * scale + 0.5);

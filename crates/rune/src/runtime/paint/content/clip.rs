@@ -111,14 +111,13 @@ impl RuntimeCore {
         let ins = n.inset.map(|v| v * sc * s);
         let x_cut = text_overflow_x(n, spec, layout, (r, r_exact), ins, sc, s);
         let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
-        let overflows_y = if is_live {
+        let laid_out_h = (n.local.h - n.inset[1] - n.inset[3]).max(0.0) * s;
+        let overflows_y = if laid_out_h <= 0.0 {
+            text_height(spec, TextFlow::Single(layout), s) > 0.0
+        } else if is_live && layout.len() > 1 {
             let content_h = text_height(spec, TextFlow::Single(layout), s);
-            let laid_out_h = (n.local.h - n.inset[1] - n.inset[3]).max(0.0) * s;
             let exact_h = r_exact[3] - r_exact[1] - ins[1] - ins[3];
-            (laid_out_h <= 0.0 && content_h > 0.0)
-                || (layout.len() > 1
-                    && content_h > laid_out_h + 0.5
-                    && content_h * sc > (y1 - y0).max(exact_h) + 0.5 * sc)
+            content_h > laid_out_h + 0.5 && content_h * sc > (y1 - y0).max(exact_h) + 0.5 * sc
         } else {
             false
         };
@@ -142,8 +141,9 @@ impl RuntimeCore {
         };
         let ins = n.inset.map(|v| v * sc * s);
         let fx_bleed = if spec.has_glyph_effects() { spec.effect_bleed_pt() * s * sc } else { 0.0 };
-        // 2 px covers ±0.5 px baseline pixel-snapping, AA skirts, and ClearType filter aprons.
-        let pad = 2.0 + fx_bleed;
+        // Covers ±0.5 px baseline pixel-snapping, AA skirts, ClearType aprons, and stacked diacritics/emoji.
+        let font_size_px = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size, f32::max) * s * sc;
+        let pad = 2.0_f32.max(0.25 * font_size_px) + fx_bleed;
         let flow = TextFlow::Single(layout);
         let w = text_width(layout.full_width() * sc);
         let h = text_height(spec, flow, s) * sc;
