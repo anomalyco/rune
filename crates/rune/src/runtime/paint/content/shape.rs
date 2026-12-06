@@ -3,6 +3,81 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Runs `f` on `host` with its runtime's [`crate::el::PassiveShapeMode`] set to `mode`,
+    /// restoring the previous mode even if `f` unwinds.
+    #[inline]
+    pub(crate) fn with_passive_shape_mode_in<H: ?Sized, R>(
+        host: &mut H,
+        rt_mut: fn(&mut H) -> &mut Self,
+        mode: crate::el::PassiveShapeMode,
+        f: impl FnOnce(&mut H) -> R,
+    ) -> R {
+        struct Guard<'a, H: ?Sized> {
+            host: &'a mut H,
+            rt_mut: fn(&mut H) -> &mut RuntimeCore,
+            prev: crate::el::PassiveShapeMode,
+        }
+        impl<H: ?Sized> Drop for Guard<'_, H> {
+            fn drop(&mut self) {
+                (self.rt_mut)(self.host).paint.passive_shape_mode = self.prev;
+            }
+        }
+        let prev = std::mem::replace(&mut rt_mut(host).paint.passive_shape_mode, mode);
+        let guard = Guard { host, rt_mut, prev };
+        f(guard.host)
+    }
+
+    /// Whether any mounted `El::shape_with_rev` node has a passive revision newer than its last
+    /// `Live` paint pass. O(1) when the tree has no versioned shapes.
+    #[inline]
+    pub(crate) fn has_dirty_versioned_shape(&self) -> bool {
+        self.tree.versioned_shape_nodes.iter().any(|&i| {
+            self.tree
+                .nodes
+                .get(i)
+                .and_then(|n| n.vis.cold.get())
+                .and_then(|vc| vc.shape_builder.as_ref())
+                .is_some_and(|sb| sb.is_dirty())
+        })
+    }
+
+    /// Repaints in [`crate::el::PassiveShapeMode::Live`] when a quiet/speculative step decided it
+    /// must draw while a passive shape revision was held back.
+    ///
+    /// Preserves single-frame `PaintKeep` hit/miss totals, replays active text flights at the same
+    /// `self.t`, resizes `marks` when tracked, and re-arms paced animated SVG icon wakes cleared
+    /// by `begin_paint_frame`.
+    pub(crate) fn repaint_dirty_versioned_shapes(&mut self) -> bool {
+        if !self.has_dirty_versioned_shape() {
+            return false;
+        }
+        self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
+        self.paint.keep.frame_hits = 0;
+        self.paint.keep.frame_misses = 0;
+        self.build();
+        if !self.motion.flights().is_empty() {
+            let _ = self.paint.draw_text_flights(
+                self.motion.flights_mut(),
+                &self.tree.nodes,
+                &self.scene,
+                &mut self.text,
+                &mut self.images,
+                &mut self.instances,
+                self.env.scale,
+                self.t,
+                self.reduced_motion,
+                self.viewport,
+            );
+            if self.track_marks {
+                self.marks.resize(self.instances.len(), 0);
+            }
+        }
+        if let Some(at) = self.paint.icon_anim_wake() {
+            self.wake_for_icon_anim(at);
+        }
+        true
+    }
+
     pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend;
@@ -34,7 +109,7 @@ impl RuntimeCore {
         let k_px = sc * s;
         let n = &self.tree.nodes[i];
         let node_id = n.id;
-        if let Some(shape) = n.vis.resolve_shape(shape_size, s) {
+        if let Some(shape) = n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode) {
             // At rest a shape draws from its exact box's origin rounded to the device grid against
             // its rigid translation (paint containment and scroll), at its exact scale, as Chromium
             // draws a canvas or an inline SVG: what it holds keeps its geometry against the grid,

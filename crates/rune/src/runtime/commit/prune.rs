@@ -29,8 +29,10 @@ impl RuntimeCore {
         let (mut ordered, mut above, mut link_help, mut icon_help, mut text_help, mut hover_alone, mut hover_share, mut hover_change, mut group_motion, mut hover_or_press, mut live_pixels, mut disabled) =
             (false, false, false, false, false, false, false, false, false, false, false, false);
         let mut explicit_cursor = false;
+        let mut versioned_shape_nodes = std::mem::take(&mut self.tree.versioned_shape_nodes);
+        versioned_shape_nodes.clear();
         let mut fade_stops: Option<[f32; 2]> = None;
-        for n in &self.tree.nodes {
+        for (node_idx, n) in self.tree.nodes.iter().enumerate() {
             dissolve |= n.vis_flags.blend() == crate::render::Blend::PlusLighter;
             cache |= n.vis_flags.cache();
             if let Some(c) = n.cold.get() {
@@ -64,6 +66,9 @@ impl RuntimeCore {
                 vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some() || vc.hover_brightness.is_some();
                 vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some() || vc.press_brightness.is_some();
                 live_pixels |= vc.pixels.is_some();
+                if vc.shape_builder.as_ref().is_some_and(|sb| sb.is_versioned()) {
+                    versioned_shape_nodes.push(node_idx);
+                }
             }
             hover_or_press |= n.vis.hover().a > 0.0 || vc_hover_paint || n.vis_flags.hover_group() || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion;
             if let Some(tc) = n.text.as_deref().and_then(|t| t.cold.get()) {
@@ -102,6 +107,7 @@ impl RuntimeCore {
         self.tree.has_group_motion = group_motion;
         self.tree.has_hover_or_press_visuals = hover_or_press;
         self.tree.has_live_pixels = live_pixels;
+        self.tree.versioned_shape_nodes = versioned_shape_nodes;
         self.tree.has_disabled = disabled;
         self.tree.has_explicit_cursor = explicit_cursor;
         self.tree.has_sticky = self.holding() || sticky;

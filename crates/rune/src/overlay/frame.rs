@@ -348,8 +348,17 @@ pub(super) fn timer_deadline(rt: &RuntimeCore, awaiting_frame: bool) -> Option<I
 #[cfg(test)]
 pub(super) fn quiet_step(app: &mut dyn OverlayApp, clock: &mut FrameClock, presented: &Presented,
     config: &wgpu::SurfaceConfiguration, now: Instant, next_tick: Option<Instant>) -> Option<(bool, f64)> {
-    let (animating, dt) = app.clock_advance(clock, now, false);
-    (!presented.unchanged_core(app.rt(), config, animating, next_tick)).then_some((animating, dt))
+    let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
+        app,
+        OverlayApp::rt_mut,
+        crate::el::PassiveShapeMode::Hold,
+        |a| a.clock_advance(clock, now, false),
+    );
+    if presented.unchanged_core(app.rt(), config, animating, next_tick) {
+        return None;
+    }
+    app.rt_mut().repaint_dirty_versioned_shapes();
+    Some((animating, dt))
 }
 
 /// Whether a frame can leave the runtime as it is, drawing its last build again: after the

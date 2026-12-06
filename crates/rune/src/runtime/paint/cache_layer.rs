@@ -273,14 +273,23 @@ impl RuntimeCore {
                 // Hover, press and link paint land without a commit (an instant track or a
                 // pointer move inside one text), so hash what this frame samples.
                 let links = n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty());
-                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links {
+                let shape_rev = if self.tree.has_versioned_shapes() {
+                    n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).filter(|sb| sb.is_versioned()).map(|sb| sb.effective_rev(self.paint.passive_shape_mode))
+                } else {
+                    None
+                };
+                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
                     let mut ph = rune_motion::Fx::default();
                     ph.write_u64(n.id.0);
                     for prop in [P_HOVER, P_GROUP_LIT, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS] {
                         ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
                     }
                     if links { self.link_states(i).hash(&mut ph); }
-                    self.paint.cache_paint_scratch[i] = self.paint.cache_paint_scratch[i].wrapping_add(ph.finish());
+                    if let Some(rev) = shape_rev {
+                        ph.write_u64(splitmix64(rev ^ n.id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                    }
+                    // Avalanche before additive sibling folding so shared revisions/high bits cannot cancel.
+                    self.paint.cache_paint_scratch[i] = self.paint.cache_paint_scratch[i].wrapping_add(splitmix64(ph.finish()));
                 }
                 if let Some(p) = n.parent {
                     self.paint.cache_paint_scratch[p] = self.paint.cache_paint_scratch[p].wrapping_add(self.paint.cache_paint_scratch[i]);
@@ -292,6 +301,15 @@ impl RuntimeCore {
         }
         paint_state_hash
     }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 /// The device-pixel bounds a cached layer's contents `insts` need, grown from `bounds` (its

@@ -42,6 +42,8 @@ pub(crate) struct PaintState {
     /// freezing its quad across frames while active, without blocking sibling subtrees.
     pub(super) node_animated_icon: bool,
     pub(super) node_image: paint_keep::NodeImage,
+    /// How `El::shape_with_rev` nodes sample their passive revision cell during this paint pass.
+    pub(crate) passive_shape_mode: crate::el::PassiveShapeMode,
     /// This paint pass observed a blinking-eligible caret; clears `edit.caret_blink` otherwise.
     pub(in crate::runtime) caret_blink_seen: bool,
     /// Last `step_motion` wrote a changed rect to a bound `El::drawn_rect_into` live value.
@@ -184,6 +186,7 @@ impl PaintState {
             animated_icons_shown: false,
             node_animated_icon: false,
             node_image: paint_keep::NodeImage::None,
+            passive_shape_mode: crate::el::PassiveShapeMode::Live,
             caret_blink_seen: false,
             drawn_rect_wrote: false,
             icon_anim_wake: None,

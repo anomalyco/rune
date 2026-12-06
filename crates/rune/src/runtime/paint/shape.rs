@@ -328,3 +328,6 @@ fn push_triangles(
 #[cfg(test)]
 #[path = "shape_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "shape_rev_tests.rs"]
+mod rev_tests;

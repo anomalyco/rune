@@ -76,6 +76,8 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) hit_geom_meta: (u32, u8),
     /// The nodes each frame's scans visit (`node_lists.rs`).
     pub(in crate::runtime) lists: super::super::node_lists::KeptLists,
+    /// Indices of mounted nodes carrying a passive revisioned shape builder (`El::shape_with_rev`).
+    pub(in crate::runtime) versioned_shape_nodes: Vec<usize>,
 }
 
 impl TreeState {
@@ -129,6 +131,7 @@ impl TreeState {
             drag_hit_gen: 0,
             hit_geom_meta: (0, 0),
             lists: Default::default(),
+            versioned_shape_nodes: Vec::new(),
         }
     }
 
@@ -137,6 +140,8 @@ impl TreeState {
     pub(crate) fn has_sticky(&self) -> bool { self.has_sticky }
     #[inline]
     pub(in crate::runtime) fn has_drawn_layout(&self) -> bool { self.has_drawn_layout }
+    #[inline]
+    pub(in crate::runtime) fn has_versioned_shapes(&self) -> bool { !self.versioned_shape_nodes.is_empty() }
     #[inline]
     pub(in crate::runtime) fn is_built(&self) -> bool { self.built }
     /// Marks this tree as hosting a live playground so [`Self::app_root`] tracks the story root.

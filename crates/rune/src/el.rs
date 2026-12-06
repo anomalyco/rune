@@ -121,7 +121,9 @@ pub use text_spec::TextSpec;
 pub use text_spec::TextStroke;
 pub(crate) use tx::{Commit, FocusAsk, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
 pub use tx::{PressActivation, Shell, Tx, WakeKey};
-pub(crate) use visual::{PaintContain, VisualFlags};
+#[cfg(test)]
+pub(crate) use visual::ShapeBuilder;
+pub(crate) use visual::{PaintContain, PassiveShapeMode, VisualFlags};
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, RadialGradient};
 pub use visuals::{Outline, RadialRadius, Shadow};

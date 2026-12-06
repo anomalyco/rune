@@ -47,7 +47,7 @@ impl RuntimeCore {
 
     /// Wakes for a paced animated SVG icon without marking `cycles.mixed`, so icon-only wakes take
     /// the zero-paint-walk `loop_step` / `arm_loop` fast path.
-    fn wake_for_icon_anim(&mut self, at: f64) {
+    pub(in crate::runtime) fn wake_for_icon_anim(&mut self, at: f64) {
         if !self.frame.live.visible() || self.time_scale <= 0.0 { return; }
         let wake = self.clock + (at - self.t).max(0.0) / self.time_scale as f64;
         self.motion.arm_loop_wake(wake, at);

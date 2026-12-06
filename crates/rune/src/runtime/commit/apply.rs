@@ -717,6 +717,17 @@ impl RuntimeCore {
         let mut old_nodes = std::mem::take(&mut self.tree.nodes);
         self.tree.nodes_changed();
         exits::carry_live_bindings(&self.tree.node_index, &mut self.scene, &mut nodes, &old_nodes, tx);
+        if !self.tree.versioned_shape_nodes.is_empty() {
+            for &old_i in &self.tree.versioned_shape_nodes {
+                if let Some(old) = old_nodes.get(old_i)
+                    && let Some(old_sb) = old.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
+                    && let Some(&new_i) = self.tree.node_index.get(&old.id)
+                    && let Some(new_sb) = nodes[new_i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
+                {
+                    new_sb.carry_last_painted_from(old_sb);
+                }
+            }
+        }
         let old_present_len = self.commit.memo.present_len.min(old_nodes.len());
         if !first && self.commit.reuse.scale == self.env.scale && self.commit.reuse.window_size == self.cx_window_size() && self.commit.reuse.srgb == Some(self.paint.srgb_blend()) {
             keep_epoch::preserve_unchanged_epochs(&old_nodes[..old_present_len], &mut nodes[..present_len], &self.tree.node_index, &scratch.released_layouts, &self.text);

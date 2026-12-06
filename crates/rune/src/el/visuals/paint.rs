@@ -333,6 +333,31 @@ impl El {
         self
     }
 
+    /// Like [`Self::shape_with`], re-building whenever `(size, scale)` **or** the passive `rev`
+    /// counter changes, and handing back the previously cached, cleared [`Shape`] buffer so
+    /// steady-state updates reuse its operation storage without allocating.
+    ///
+    /// Mutating `rev` is strictly passive: it carries no waker, never schedules a frame, never
+    /// sets `animating`, never dirties the view, and never triggers layout. Quiet/speculative
+    /// idle frame comparisons hold the last painted revision so a pending `rev` bump alone never
+    /// turns an `Unchanged` frame into `Drawn`. On the next real drawn frame, only this leaf
+    /// (its ancestor path and any enclosing [`El::cache`] layer) repaints while sibling subtrees
+    /// stay reused.
+    ///
+    /// Callers must advance `rev` monotonically whenever the underlying data changes (never reuse
+    /// an earlier revision number for different geometry) and must not mutate `rev` from inside
+    /// `build`.
+    pub fn shape_with_rev(
+        mut self,
+        rev: Rc<std::cell::Cell<u64>>,
+        build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static,
+    ) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.shape = None;
+        cold.shape_builder = Some(Rc::new(crate::el::visual::ShapeBuilder::new_rev(rev, build)));
+        self
+    }
+
     /// A ring `offset` points outside the border box (CSS `outline` + `outline-offset`). Width
     /// and offset snap to device pixels as [`Self::border`]'s width does.
     pub fn outline(mut self, width: f32, offset: f32, color: Color) -> Self {

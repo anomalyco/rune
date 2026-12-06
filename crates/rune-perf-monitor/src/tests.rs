@@ -473,3 +473,37 @@ fn record_cache_is_noop_while_hidden() {
     mon.record_cache(0, CacheCounts::new(50, 5));
     assert_eq!(mon.snapshot(now).app_cache(0), CacheCounts::new(50, 5));
 }
+
+#[test]
+fn latest_frame_tracks_drawn_samples_wraps_and_clears() {
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+    assert_eq!(mon.latest_frame(), None);
+
+    // Non-drawn outcomes do not push into the live plot ring.
+    mon.observe_encoded_parts(t(base, 1_000), 1, FrameOutcome::Unchanged, None, None, None, None);
+    assert_eq!(mon.latest_frame(), None);
+
+    // Push past PLOT_CAPACITY (180) to verify ring wraparound.
+    for seq in 0u64..185 {
+        mon.observe_encoded_parts(
+            t(base, (seq + 2) * 1_000),
+            seq,
+            FrameOutcome::Drawn,
+            Some(1.0 + seq as f64 * 0.01),
+            Some(0.5),
+            None,
+            None,
+        );
+        let latest = mon.latest_frame().expect("latest drawn sample");
+        assert_eq!(latest.seq, seq);
+    }
+    // Non-drawn outcome leaves latest_frame pointing to the last Drawn sample.
+    mon.observe_encoded_parts(t(base, 200_000), 999, FrameOutcome::Skipped, None, None, None, None);
+    assert_eq!(mon.latest_frame().map(|s| s.seq), Some(184));
+
+    // Control::Clear resets latest_frame to None.
+    mon.control(Control::Clear, t(base, 201_000));
+    assert_eq!(mon.latest_frame(), None);
+}

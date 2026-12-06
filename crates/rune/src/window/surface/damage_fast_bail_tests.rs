@@ -104,7 +104,7 @@ fn complete_pane_swap_bails_early_and_matches_middle_union() {
     assert_eq!(s.old.len(), MANY + 1);
     assert_eq!(s.new.len(), MANY);
 
-    // Interleaved identical chrome dividers inside the first 260 slots still bail early.
+    // Interleaved identical chrome dividers inside the first `MANY` slots still bail early.
     let mut old_div = old_local.clone();
     let mut new_div = new_local.clone();
     for k in 0..5usize {
@@ -117,9 +117,9 @@ fn complete_pane_swap_bails_early_and_matches_middle_union() {
     assert!(s.old.len() <= MANY + 6, "expected early old bail, got {}", s.old.len());
     assert!(s.new.len() <= MANY + 5, "expected early new bail, got {}", s.new.len());
 
-    // Conservation bound: old=400, new=200 (abs_diff=200 <= MANY, max_added=56) bails on 57th miss.
-    let old_400 = &old_local[..400];
-    let new_200 = &new_local[..200];
+    // Conservation bound: abs_diff=200 <= MANY (max_added = MANY - 200) bails on the next miss.
+    let old_400 = &old_local[..MANY + 200];
+    let new_200 = &new_local[..MANY];
     let expected_400 = middle_union(old_400, new_200, 0, 0, size, &mut clip, Area::Many);
     assert_eq!(changed(old_400, new_200, size, &mut s), expected_400);
     assert_eq!(s.new.len(), MANY - 200);
@@ -159,8 +159,8 @@ fn small_shifted_insert_and_boundary_many_preserve_tight_damage() {
     let total_area: u64 = rects.iter().map(|&r| area_u64(r)).sum();
     assert!(total_area < 4000, "middle instances must not be damaged, area={total_area}, rects={rects:?}");
 
-    // Exact boundary: MANY removed (255 front + tail_old) + MANY added (dup + 254 front + tail_new),
-    // with tail_old != tail_new so suffix trimming keeps middle[..100] and dup (at old_b[355], past
+    // Exact boundary: MANY removed ((MANY - 1) front + tail_old) + MANY added (dup + (MANY - 2) front + tail_new),
+    // with tail_old != tail_new so suffix trimming keeps middle[..100] and dup (at old_b[MANY + 99], past
     // the initial MANY + 1 window) inside the active slice.
     let dup = mk_rect(10.0, 950.0, 8.0, 8.0, 7777.0);
     let mut old_b: Vec<Instance> = (0..MANY - 1)
@@ -180,7 +180,7 @@ fn small_shifted_insert_and_boundary_many_preserve_tight_damage() {
     assert_eq!(s.old.len(), old_b.len(), "tail must not be trimmed or early-bailed");
     assert!(!b_rects.iter().any(|r| r[0] <= 400 && r[2] >= 890), "untouched middle span must remain excluded: {b_rects:?}");
 
-    // Exact removed == MANY boundary with abs_diff == MANY - 1 (max_added == 1): 255 removed at front + 1 tail edit.
+    // Exact removed == MANY boundary with abs_diff == MANY - 1 (max_added == 1): (MANY - 1) removed at front + 1 tail edit.
     let mut old_r: Vec<Instance> = (0..MANY - 1)
         .map(|i| mk_glyph(10.0 + (i % 16) as f32 * 6.0, 10.0 + (i / 16) as f32 * 6.0, 8000.0 + i as f32))
         .collect();
@@ -197,9 +197,9 @@ fn small_shifted_insert_and_boundary_many_preserve_tight_damage() {
     let mover = mk_rect(0.0, 0.0, 10.0, 10.0, 42.0);
     let far = mk_rect(1580.0, 980.0, 10.0, 10.0, 43.0);
     let mut old_re = vec![mover];
-    old_re.extend_from_slice(&middle[..400]);
+    old_re.extend_from_slice(&middle[..MANY + 100]);
     old_re.push(far);
-    let mut new_re = middle[..400].to_vec();
+    let mut new_re = middle[..MANY + 100].to_vec();
     new_re.push(far);
     new_re.push(mover);
     let (out, why, _) = classify_changed(&old_re, &new_re, size, GlyphAtlas::default(), 0, &mut s);
@@ -279,4 +279,48 @@ fn scratch_capacity_shrinks_after_hysteresis_and_stays_steady() {
     assert!(matches!(changed(&med_old, &med_new, size, &mut s), Area::Rects(_)));
     assert_eq!(s.small_frames, 0, "settled medium frames must not re-arm shrink hysteresis");
     assert_eq!(s.counts.capacity(), settled_cap);
+}
+
+#[test]
+fn sliding_bottom_chart_with_distant_caret_produces_disjoint_partial_damage() {
+    let size = (1600u32, 1000u32);
+    // 540 stacked chart bars in a narrow bottom strip (~540 changed instances per side, > 256 and <= MANY)
+    // paired with a distant 1 px blinking caret at the top-left of the window.
+    let build = |shift: f32, caret_on: bool| -> Vec<Instance> {
+        let mut v = Vec::with_capacity(700);
+        if caret_on {
+            v.push(mk_rect(80.0, 48.0, 1.0, 16.0, 0.99));
+        } else {
+            v.push(mk_rect(80.0, 48.0, 1.0, 16.0, 0.01));
+        }
+        // Untouched middle content spanning the window.
+        for i in 0..120usize {
+            v.push(mk_glyph(60.0 + (i % 20) as f32 * 40.0, 140.0 + (i / 20) as f32 * 90.0, 10.0 + i as f32));
+        }
+        // 540 changed chart bar segments in bottom strip y = [920..984].
+        for i in 0..180usize {
+            let x = 20.0 + i as f32 * 8.0;
+            for seg in 0..3usize {
+                let y = 920.0 + seg as f32 * 20.0;
+                let h = 10.0 + ((i + seg) as f32 + shift) % 9.0;
+                v.push(mk_rect(x, y, 6.0, h, 1000.0 + shift * 100.0 + seg as f32));
+            }
+        }
+        v
+    };
+    let old = build(0.0, true);
+    let new = build(1.0, false);
+    let mut s = Scratch::default();
+    let Area::Rects(rects) = changed(&old, &new, size, &mut s) else {
+        panic!("expected tight disjoint partial damage, got full/many redraw");
+    };
+    assert_eq!(rects.len(), 2, "expected 1 caret rect + 1 bottom chart strip rect, got {rects:?}");
+    let total_area: u64 = rects.iter().map(|&r| area_u64(r)).sum();
+    let window_area = u64::from(size.0) * u64::from(size.1);
+    assert!(
+        total_area * 10 < window_area,
+        "disjoint damage should stay well under 10% of window (got {total_area}/{window_area}, rects={rects:?})"
+    );
+    let (out, _, _) = classify_changed(&old, &new, size, GlyphAtlas::default(), 0, &mut s);
+    assert!(matches!(out, Area::Rects(ref r) if r.len() == 2), "classify_changed must stay partial: {out:?}");
 }

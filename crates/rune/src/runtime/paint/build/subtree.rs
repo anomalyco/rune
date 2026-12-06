@@ -128,7 +128,14 @@ impl RuntimeCore {
         // end of this statement. The captured instances are swapped out of the live frame below, so
         // their element shaders, compositor markers, shader-clock wake and icon aprons come back
         // with the live frame's own.
-        let result = self.carry_paint(false).paint_isolated_subtree(key, root_idx, &order, root_pinh, root_pcold);
+        let off_mode = if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold {
+            crate::el::PassiveShapeMode::Hold
+        } else {
+            crate::el::PassiveShapeMode::Peek
+        };
+        let result = RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
+            rt.carry_paint(false).paint_isolated_subtree(key, root_idx, &order, root_pinh, root_pcold)
+        });
 
         let captured_instances = std::mem::replace(&mut self.instances, saved_instances);
         let has_surfaces = !self.surfaces.is_empty();
@@ -363,7 +370,7 @@ impl RuntimeCore {
                     || (paint_own > 0.001
                         && paint_own < 1.0
                         && (next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
-                            || n.vis.resolve_shape(shape_size, s).is_some_and(|sh| sh.overlaps())
+                            || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                             || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
             let (mut clip, mut fade) = (pinh.paint_clip, pcold.paint_fade);
             let mut fade_origin = pcold.paint_fade_origin;
