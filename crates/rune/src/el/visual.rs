@@ -24,12 +24,17 @@ pub(crate) enum PaintContain {
 /// How passive revisioned shapes (`El::shape_with_rev`) sample their revision cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PassiveShapeMode {
-    /// Sample the current revision cell and advance `last_painted_rev` when painted.
+    /// Main window paint pass: sample the current revision cell and recycle `cached` in place;
+    /// `finish_paint_frame` advances `last_painted_rev`.
     #[default]
     Live,
-    /// Hold the last live-painted revision (falling back to the current cell if never painted)
-    /// so speculative/quiet idle comparisons never turn an `Unchanged` frame into `Drawn`.
+    /// Quiet/speculative idle comparison: hold the last live-painted revision (falling back to the
+    /// current cell if never painted) so a pending bump never turns an `Unchanged` frame into `Drawn`.
     Hold,
+    /// Off-screen pass (HTML export, subtree capture, drag preview): sample the current revision
+    /// cell (reusing `cached` on hit) without evicting a cached `last_painted_rev` entry or
+    /// advancing `last_painted_rev`.
+    Peek,
 }
 
 /// Paint-time [`Shape`] builder (`El::shape_with`, `El::shape_with_rev`, `canvas_with`), cached
@@ -81,7 +86,7 @@ impl ShapeBuilder {
     pub(crate) fn effective_rev(&self, mode: PassiveShapeMode) -> u64 {
         let Some(cell) = &self.rev else { return 0 };
         match mode {
-            PassiveShapeMode::Live => cell.get(),
+            PassiveShapeMode::Live | PassiveShapeMode::Peek => cell.get(),
             PassiveShapeMode::Hold => self.last_painted_rev.get().unwrap_or_else(|| cell.get()),
         }
     }
@@ -98,35 +103,58 @@ impl ShapeBuilder {
         }
     }
 
+    /// Carries `last_painted_rev` from `old` when a view rebuild swaps in a fresh builder bound
+    /// to the same `Rc<Cell<u64>>`, so a quiet no-op rebuild does not drop the held revision.
+    #[inline]
+    pub(crate) fn carry_last_painted_from(&self, old: &Self) {
+        if self.last_painted_rev.get().is_none()
+            && let (Some(new_rev), Some(old_rev)) = (&self.rev, &old.rev)
+            && Rc::ptr_eq(new_rev, old_rev)
+        {
+            self.last_painted_rev.set(old.last_painted_rev.get());
+        }
+    }
+
+    /// Resolves the cached shape for `(size, scale, rev)`. Intentionally does **not** update
+    /// `last_painted_rev` so off-screen passes (HTML export, drag preview, subtree snapshots)
+    /// never clear the window's pending passive revision; `finish_paint_frame` is the sole writer.
     pub(crate) fn resolve(&self, size: [f32; 2], scale: f32, mode: PassiveShapeMode) -> Option<Rc<Shape>> {
         let rev = self.effective_rev(mode);
         let key = ([size[0].to_bits(), size[1].to_bits(), scale.to_bits()], rev);
-        let mut cache = self.cached.borrow_mut();
-        if let Some((k, sh)) = cache.as_ref()
-            && *k == key
-        {
-            if mode == PassiveShapeMode::Live && self.rev.is_some() {
-                self.last_painted_rev.set(Some(rev));
+        let (prev, preserve_cached) = {
+            let mut cache = self.cached.borrow_mut();
+            if let Some((k, sh)) = cache.as_ref()
+                && *k == key
+            {
+                return (!sh.is_empty()).then(|| Rc::clone(sh));
             }
-            return (!sh.is_empty()).then(|| Rc::clone(sh));
-        }
-        let prev = cache.take();
-        // Recycle both the `Rc` box and `Vec<Op>` allocation when uniquely owned.
-        let rc = if let Some((_, mut prev_rc)) = prev
-            && let Some(sh_mut) = Rc::get_mut(&mut prev_rc)
-        {
-            sh_mut.clear();
-            let recycled = std::mem::take(sh_mut);
-            *sh_mut = (self.build)(size, scale, recycled);
-            prev_rc
-        } else {
-            Rc::new((self.build)(size, scale, Shape::new()))
+            // Off-screen Peek must not evict the cached last_painted_rev entry so a subsequent
+            // quiet Hold comparison still hits rev's frozen geometry instead of rebuilding live data.
+            let preserve = mode == PassiveShapeMode::Peek
+                && cache.as_ref().is_some_and(|((_, cached_rev), _)| self.last_painted_rev.get() == Some(*cached_rev));
+            if preserve { (None, true) } else { (cache.take(), false) }
         };
-        if mode == PassiveShapeMode::Live && self.rev.is_some() {
-            self.last_painted_rev.set(Some(rev));
-        }
+        // Borrow is dropped before invoking `self.build` (re-entrancy and unwind safe).
+        // Recycle both the `Rc` box and `Vec<Op>` allocation when uniquely owned.
+        let rc = match prev {
+            Some((_, mut prev_rc)) => match Rc::get_mut(&mut prev_rc) {
+                Some(sh_mut) => {
+                    sh_mut.clear();
+                    let recycled = std::mem::take(sh_mut);
+                    *sh_mut = (self.build)(size, scale, recycled);
+                    prev_rc
+                }
+                None => {
+                    drop(prev_rc);
+                    Rc::new((self.build)(size, scale, Shape::new()))
+                }
+            },
+            None => Rc::new((self.build)(size, scale, Shape::new())),
+        };
         let out = (!rc.is_empty()).then(|| Rc::clone(&rc));
-        *cache = Some((key, rc));
+        if !preserve_cached {
+            *self.cached.borrow_mut() = Some((key, rc));
+        }
         out
     }
 }

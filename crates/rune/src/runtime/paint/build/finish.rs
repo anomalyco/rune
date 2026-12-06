@@ -470,11 +470,11 @@ impl RuntimeCore {
         }
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
-        if self.tree.has_versioned_shape
-            && self.paint.passive_shape_mode == crate::el::visual::PassiveShapeMode::Live
+        if self.tree.has_versioned_shapes()
+            && self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live
         {
-            for n in &self.tree.nodes {
-                if let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) {
+            for &i in &self.tree.versioned_shape_nodes {
+                if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
                     sb.mark_live_painted();
                 }
             }

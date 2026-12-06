@@ -288,9 +288,12 @@ fn step_quiet(overlay: &mut OverlayFrame<'_>) -> StepInfo {
     if let Some(live) = overlay.core.surface.live() {
         overlay.app.rt_mut().paint.set_windows_acrylic_materials(live.materials.native());
     }
-    overlay.app.rt_mut().paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Hold;
-    let (animating, dt) = overlay.app.clock_advance(&mut overlay.core.clock, now, false);
-    overlay.app.rt_mut().paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Live;
+    let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
+        overlay,
+        |o| o.app.rt_mut(),
+        crate::el::PassiveShapeMode::Hold,
+        |o| o.app.clock_advance(&mut o.core.clock, now, false),
+    );
     StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
 }
 

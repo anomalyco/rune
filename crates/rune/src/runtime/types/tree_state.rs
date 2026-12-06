@@ -35,8 +35,6 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_group_motion: bool,
     pub(in crate::runtime) has_hover_or_press_visuals: bool,
     pub(in crate::runtime) has_live_pixels: bool,
-    /// Some element carries a passive revisioned shape builder (`El::shape_with_rev`).
-    pub(in crate::runtime) has_versioned_shape: bool,
     /// Some element is marked `El::disabled` or `El::aria_disabled`.
     pub(in crate::runtime) has_disabled: bool,
     /// Some handler-less element (or link-only text) carries an explicit `El::cursor`.
@@ -78,6 +76,8 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) hit_geom_meta: (u32, u8),
     /// The nodes each frame's scans visit (`node_lists.rs`).
     pub(in crate::runtime) lists: super::super::node_lists::KeptLists,
+    /// Indices of mounted nodes carrying a passive revisioned shape builder (`El::shape_with_rev`).
+    pub(in crate::runtime) versioned_shape_nodes: Vec<usize>,
 }
 
 impl TreeState {
@@ -109,7 +109,6 @@ impl TreeState {
             has_group_motion: false,
             has_hover_or_press_visuals: false,
             has_live_pixels: false,
-            has_versioned_shape: false,
             has_disabled: false,
             has_explicit_cursor: false,
             built: false,
@@ -132,6 +131,7 @@ impl TreeState {
             drag_hit_gen: 0,
             hit_geom_meta: (0, 0),
             lists: Default::default(),
+            versioned_shape_nodes: Vec::new(),
         }
     }
 
@@ -140,6 +140,8 @@ impl TreeState {
     pub(crate) fn has_sticky(&self) -> bool { self.has_sticky }
     #[inline]
     pub(in crate::runtime) fn has_drawn_layout(&self) -> bool { self.has_drawn_layout }
+    #[inline]
+    pub(in crate::runtime) fn has_versioned_shapes(&self) -> bool { !self.versioned_shape_nodes.is_empty() }
     #[inline]
     pub(in crate::runtime) fn is_built(&self) -> bool { self.built }
     /// Marks this tree as hosting a live playground so [`Self::app_root`] tracks the story root.

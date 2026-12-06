@@ -243,22 +243,28 @@ impl FrameHost for WindowFrame<'_> {
         let at = self.state.target.unwrap_or(now);
         #[cfg(target_os = "macos")]
         { self.state.frame_time = Some(at); }
-        self.host.app.rt_mut().paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Hold;
-        let step = if self.state.only_loops { loop_step(&mut self.host.clock, self.host.app.rt_mut(), at) } else { Err("") };
-        let (animating, dt) = match step {
-            Ok((patched, dt)) => {
-                self.state.ran_loop_step = true;
-                if !patched.is_empty() {
-                    self.state.looped = Some(patched);
+        let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
+            self,
+            |h| h.host.app.rt_mut(),
+            crate::el::PassiveShapeMode::Hold,
+            |h| {
+                // Skip loop_step when a passive shape is dirty so clock_advance updates scene loop
+                // poses before on_quiet_will_draw repaints in Live mode (avoids 1-frame stale pose).
+                let use_loop = h.state.only_loops && !h.host.app.rt().has_dirty_versioned_shape();
+                let step = if use_loop { loop_step(&mut h.host.clock, h.host.app.rt_mut(), at) } else { Err("") };
+                match step {
+                    Ok((patched, dt)) => {
+                        h.state.ran_loop_step = true;
+                        if !patched.is_empty() { h.state.looped = Some(patched); }
+                        (h.host.app.rt().animating, dt)
+                    }
+                    Err(why) => {
+                        if !why.is_empty() { h.state.profile.set_loop_why(why); }
+                        h.host.app.clock_advance(&mut h.host.clock, at, false)
+                    }
                 }
-                (self.host.app.rt().animating, dt)
-            }
-            Err(why) => {
-                if !why.is_empty() { self.state.profile.set_loop_why(why); }
-                self.host.app.clock_advance(&mut self.host.clock, at, false)
-            }
-        };
-        self.host.app.rt_mut().paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Live;
+            },
+        );
         self.state.profile.take_loop_check(self.host.app.rt_mut());
         let _ = self.host.poll_gpu_loss();
         self.state.quiet_step = Some(now.elapsed());
@@ -301,9 +307,16 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn on_quiet_will_draw(&mut self) {
-        if self.host.app.rt_mut().repaint_dirty_versioned_shapes() {
-            self.state.looped = None;
-            self.state.ran_loop_step = false;
+        if self.host.app.rt().has_dirty_versioned_shape() {
+            let _runtime = StageGuard::enter(FrameStage::Runtime);
+            let started = crate::time::now();
+            if self.host.app.rt_mut().repaint_dirty_versioned_shapes() {
+                self.state.looped = None;
+                self.state.ran_loop_step = false;
+            }
+            if let Some(prev) = self.state.quiet_step.as_mut() {
+                *prev = prev.saturating_add(started.elapsed());
+            }
         }
         // Clear pre-acquire timestamp so `acquire()` stamps a post-acquire `now` without leaking
         // `DisplayLink` or `Acquire` waits into `update_ms` / `encode_ms`.

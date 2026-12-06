@@ -104,7 +104,7 @@ fn complete_pane_swap_bails_early_and_matches_middle_union() {
     assert_eq!(s.old.len(), MANY + 1);
     assert_eq!(s.new.len(), MANY);
 
-    // Interleaved identical chrome dividers inside the first 260 slots still bail early.
+    // Interleaved identical chrome dividers inside the first `MANY` slots still bail early.
     let mut old_div = old_local.clone();
     let mut new_div = new_local.clone();
     for k in 0..5usize {
@@ -159,8 +159,8 @@ fn small_shifted_insert_and_boundary_many_preserve_tight_damage() {
     let total_area: u64 = rects.iter().map(|&r| area_u64(r)).sum();
     assert!(total_area < 4000, "middle instances must not be damaged, area={total_area}, rects={rects:?}");
 
-    // Exact boundary: MANY removed (255 front + tail_old) + MANY added (dup + 254 front + tail_new),
-    // with tail_old != tail_new so suffix trimming keeps middle[..100] and dup (at old_b[355], past
+    // Exact boundary: MANY removed ((MANY - 1) front + tail_old) + MANY added (dup + (MANY - 2) front + tail_new),
+    // with tail_old != tail_new so suffix trimming keeps middle[..100] and dup (at old_b[MANY + 99], past
     // the initial MANY + 1 window) inside the active slice.
     let dup = mk_rect(10.0, 950.0, 8.0, 8.0, 7777.0);
     let mut old_b: Vec<Instance> = (0..MANY - 1)
@@ -180,7 +180,7 @@ fn small_shifted_insert_and_boundary_many_preserve_tight_damage() {
     assert_eq!(s.old.len(), old_b.len(), "tail must not be trimmed or early-bailed");
     assert!(!b_rects.iter().any(|r| r[0] <= 400 && r[2] >= 890), "untouched middle span must remain excluded: {b_rects:?}");
 
-    // Exact removed == MANY boundary with abs_diff == MANY - 1 (max_added == 1): 255 removed at front + 1 tail edit.
+    // Exact removed == MANY boundary with abs_diff == MANY - 1 (max_added == 1): (MANY - 1) removed at front + 1 tail edit.
     let mut old_r: Vec<Instance> = (0..MANY - 1)
         .map(|i| mk_glyph(10.0 + (i % 16) as f32 * 6.0, 10.0 + (i / 16) as f32 * 6.0, 8000.0 + i as f32))
         .collect();

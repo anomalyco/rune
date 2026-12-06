@@ -454,7 +454,14 @@ impl RuntimeCore {
         // statement, so a preview with material content can't leak draws into the live window frame.
         // The preview's layers stay in `instances`, so its element shaders, shader-clock wake, icon
         // aprons and compositor markers stay paired with them.
-        self.carry_paint(true).paint_preview_nodes(origin, s);
+        let off_mode = if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold {
+            crate::el::PassiveShapeMode::Hold
+        } else {
+            crate::el::PassiveShapeMode::Peek
+        };
+        RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
+            rt.carry_paint(true).paint_preview_nodes(origin, s);
+        });
 
         if wrap_layer {
             crate::render::end_layer(&mut self.instances, &mut self.surfaces, &mut self.marks, outer_start, outer_surfaces);

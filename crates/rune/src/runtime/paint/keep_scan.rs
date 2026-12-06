@@ -234,7 +234,7 @@ pub(super) struct ScanCtx {
     has_dissolve: bool,
     has_modal: bool,
     has_versioned_shape: bool,
-    passive_shape_mode: crate::el::visual::PassiveShapeMode,
+    passive_shape_mode: crate::el::PassiveShapeMode,
     has_reveals: bool,
     has_loops: bool,
     has_static_scales: bool,
@@ -257,7 +257,7 @@ impl ScanCtx {
         Self {
             has_dissolve: rt.tree.has_dissolve,
             has_modal: rt.active_modal().is_some(),
-            has_versioned_shape: rt.tree.has_versioned_shape,
+            has_versioned_shape: rt.tree.has_versioned_shapes(),
             passive_shape_mode: rt.paint.passive_shape_mode,
             has_reveals: !rt.motion.reveals_is_empty(),
             has_loops: !rt.motion.loops_is_empty(),
@@ -297,7 +297,7 @@ fn own_key_with(
     has_dissolve: bool,
     has_modal: bool,
     has_versioned_shape: bool,
-    passive_shape_mode: crate::el::visual::PassiveShapeMode,
+    passive_shape_mode: crate::el::PassiveShapeMode,
     i: usize,
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
@@ -391,7 +391,7 @@ pub(super) fn own_key(rt: &RuntimeCore, i: usize) -> u64 {
         rt,
         rt.tree.has_dissolve,
         rt.active_modal().is_some(),
-        rt.tree.has_versioned_shape,
+        rt.tree.has_versioned_shapes(),
         rt.paint.passive_shape_mode,
         i,
     )

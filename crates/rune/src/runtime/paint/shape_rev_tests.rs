@@ -1,8 +1,9 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::el::visual::{PassiveShapeMode, ShapeBuilder};
-use crate::render::KIND_RECT;
+use crate::el::{PassiveShapeMode, ShapeBuilder};
+use crate::render::{KIND_GLYPH, KIND_RECT};
+use crate::runtime::RuntimeCore;
 use crate::window::Presented;
 use crate::{Color, Cx, El, Env, Runtime, Shape, col, el, icon, row};
 
@@ -39,10 +40,10 @@ fn rect_widths<S: 'static>(rt: &Runtime<S>) -> Vec<f32> {
 }
 
 #[test]
-fn shape_builder_rev_caches_recycles_and_holds_during_quiet_mode() {
+fn shape_builder_rev_caches_recycles_holds_and_defers_dirty_clear_to_mark_live_painted() {
     let rev = Rc::new(Cell::new(0u64));
     let calls = Rc::new(Cell::new(0usize));
-    let seen_caps = Rc::new(std::cell::RefCell::new(Vec::<usize>::new()));
+    let seen_caps = Rc::new(RefCell::new(Vec::<usize>::new()));
 
     let rev_c = Rc::clone(&rev);
     let calls_c = Rc::clone(&calls);
@@ -63,13 +64,16 @@ fn shape_builder_rev_caches_recycles_and_holds_during_quiet_mode() {
     assert!(sb.is_versioned());
     assert!(sb.is_dirty(), "unpainted versioned builder starts dirty");
 
-    // First Live resolve builds at rev 0 and allocates >= 32 op slots.
+    // Live resolve builds at rev 0, allocates >= 32 op slots, and does NOT clear is_dirty()
+    // (only `mark_live_painted` from the main window `finish_paint_frame` clears it).
     let s0 = sb.resolve([100.0, 20.0], 1.0, PassiveShapeMode::Live).unwrap();
     let ptr0 = Rc::as_ptr(&s0);
     let cap0 = s0.ops.capacity();
     assert_eq!(s0.ops.len(), 1);
     assert!(cap0 >= 32);
     assert_eq!(calls.get(), 1);
+    assert!(sb.is_dirty(), "off-screen resolve must not mark builder live-painted");
+    sb.mark_live_painted();
     assert!(!sb.is_dirty());
 
     // Equal (size, scale, rev) hits cache without calling builder.
@@ -96,6 +100,8 @@ fn shape_builder_rev_caches_recycles_and_holds_during_quiet_mode() {
     assert_eq!(s1.ops.len(), 2);
     assert_eq!(Rc::as_ptr(&s1), ptr0, "uniquely owned Rc<Shape> should be reused in place");
     assert_eq!(seen_caps.borrow()[1], cap0, "Vec<Op> capacity should be recycled into builder");
+    assert!(sb.is_dirty(), "resolve alone must not clear dirty before mark_live_painted");
+    sb.mark_live_painted();
     assert!(!sb.is_dirty());
 
     // Holding an external clone of s1 prevents in-place mutation and allocates safely.
@@ -106,6 +112,79 @@ fn shape_builder_rev_caches_recycles_and_holds_during_quiet_mode() {
     assert_eq!(s2.ops.len(), 3);
     assert_ne!(Rc::as_ptr(&s2), Rc::as_ptr(&s1));
     assert_eq!(seen_caps.borrow()[2], 0, "shared cache entry must pass fresh empty Shape");
+}
+
+#[test]
+fn shape_builder_drops_cache_borrow_before_invoking_closure() {
+    let slot: Rc<RefCell<Option<Rc<ShapeBuilder>>>> = Rc::new(RefCell::new(None));
+    let depth = Rc::new(Cell::new(0usize));
+    let rev = Rc::new(Cell::new(0u64));
+
+    let slot_c = Rc::clone(&slot);
+    let depth_c = Rc::clone(&depth);
+    let sb = Rc::new(ShapeBuilder::new_rev(Rc::clone(&rev), move |[w, h], scale, sh| {
+        let d = depth_c.get();
+        depth_c.set(d + 1);
+        if d == 0 {
+            // Re-entrant resolve on the same ShapeBuilder must not panic with BorrowMutError.
+            let inner = slot_c.borrow().as_ref().unwrap().resolve([w * 0.5, h], scale, PassiveShapeMode::Live);
+            assert!(inner.is_some());
+        }
+        sh.rect([0.0, 0.0, w, h], BAR_A)
+    }));
+    *slot.borrow_mut() = Some(Rc::clone(&sb));
+
+    let out = sb.resolve([80.0, 20.0], 1.0, PassiveShapeMode::Live).unwrap();
+    assert_eq!(out.ops.len(), 1);
+    assert_eq!(depth.get(), 2);
+}
+
+#[test]
+fn offscreen_resolve_does_not_clear_window_dirty_flag_or_break_quiet_hold() {
+    struct St {
+        rev: Rc<Cell<u64>>,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let rev = Rc::clone(&st.rev);
+        crate::memo::memo("chart-offscreen", 0u8, move || {
+            let r = Rc::clone(&rev);
+            el().w(100.0).h(20.0).shape_with_rev(rev, move |[_w, h], _, sh| {
+                sh.rect([0.0, 0.0, 12.0 + r.get() as f32 * 8.0, h], BAR_A)
+            })
+        })
+    }
+
+    let rev = Rc::new(Cell::new(0));
+    let cfg = surface_config(160, 60);
+    let mut rt = Runtime::new(St { rev: Rc::clone(&rev) }, view, (160.0, 60.0), Env::new(true, 1.0));
+    assert!(!rt.frame(0.0));
+    let mut presented = None;
+    Presented::record(&mut presented, &rt, &cfg, false);
+
+    // Bump rev, then run an off-screen Peek resolve (as HTML export / drag preview / subtree capture do).
+    rev.set(1);
+    let idx = rt.core().tree.versioned_shape_nodes[0];
+    let exported = rt.core().tree.nodes[idx]
+        .vis
+        .resolve_shape([100.0, 20.0], 1.0, PassiveShapeMode::Peek)
+        .unwrap();
+    assert!(matches!(exported.ops[0], crate::shape::Op::Rect { rect, .. } if rect[2] == 20.0));
+    assert!(
+        rt.core().has_dirty_versioned_shape(),
+        "off-screen Peek resolve must leave the window's dirty passive rev intact"
+    );
+
+    // A quiet Hold frame after the off-screen Peek must still hit cached rev 0 -> Unchanged with 0 PaintKeep mismatches!
+    let animating = RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| r.frame(1.0 / 60.0),
+    );
+    assert!(presented.as_ref().unwrap().unchanged(&rt, &cfg, animating, None));
+    assert!(rect_widths(&rt).contains(&12.0));
+    assert!(rt.core().has_dirty_versioned_shape());
 }
 
 #[test]
@@ -159,6 +238,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     rt.frame(0.0);
     let total_nodes = rt.core().tree.nodes.len();
     assert_eq!(total_nodes, 7);
+    assert_eq!(rt.core().tree.versioned_shape_nodes.len(), 1);
     assert_eq!(calls.get(), 1);
     assert!(rect_widths(&rt).contains(&10.0));
 
@@ -210,14 +290,19 @@ fn quiet_hold_keeps_idle_frame_unchanged_and_preserves_pending_rev_for_next_draw
     fn view(st: &St, _: &mut Cx<St>) -> El {
         let rev = Rc::clone(&st.rev);
         let calls = Rc::clone(&st.calls);
+        // Memoize the chart so updating `label_w` reuses the existing ShapeBuilder and Hold hits cache.
+        let chart = crate::memo::memo("memo-chart", 0u8, move || {
+            let r = Rc::clone(&rev);
+            el().w(100.0).h(20.0).shape_with_rev(rev, move |[_w, h], _, sh| {
+                calls.set(calls.get() + 1);
+                sh.rect([0.0, 0.0, 12.0 + r.get() as f32 * 8.0, h], BAR_A)
+            })
+        });
         col()
             .w_full()
             .h_full()
             .child(el().w(st.label_w).h(12.0).fill(SIBLING))
-            .child(el().w(100.0).h(20.0).shape_with_rev(Rc::clone(&rev), move |[_w, h], _, sh| {
-                calls.set(calls.get() + 1);
-                sh.rect([0.0, 0.0, 12.0 + rev.get() as f32 * 8.0, h], BAR_A)
-            }))
+            .child(chart)
     }
 
     let rev = Rc::new(Cell::new(0));
@@ -240,10 +325,13 @@ fn quiet_hold_keeps_idle_frame_unchanged_and_preserves_pending_rev_for_next_draw
     rev.set(1);
     assert!(rt.core().has_dirty_versioned_shape());
 
-    // Simulated quiet/speculative comparison step (Hold mode): must stay Unchanged!
-    rt.core_mut().paint.passive_shape_mode = PassiveShapeMode::Hold;
-    let animating = rt.frame(1.0 / 60.0);
-    rt.core_mut().paint.passive_shape_mode = PassiveShapeMode::Live;
+    // Quiet/speculative comparison step (Hold mode): must stay Unchanged without invoking builder.
+    let animating = RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| r.frame(1.0 / 60.0),
+    );
     assert!(
         presented.as_ref().unwrap().unchanged(&rt, &cfg, animating, None),
         "pending passive rev alone must not turn an Unchanged quiet frame into Drawn"
@@ -252,21 +340,63 @@ fn quiet_hold_keeps_idle_frame_unchanged_and_preserves_pending_rev_for_next_draw
     assert!(rt.core().has_dirty_versioned_shape(), "pending rev must survive skipped quiet frame");
     assert!(rect_widths(&rt).contains(&12.0));
 
-    // A quiet frame where app state actually changes returns !unchanged, then on_quiet_will_draw
-    // calls repaint_dirty_versioned_shapes() so the drawn frame includes the pending rev immediately.
+    // A quiet frame where app state actually changes returns !unchanged without invoking the
+    // memoized chart builder during Hold, then repaint_dirty_versioned_shapes() draws rev 1.
     rt.update(|st, _| st.label_w = 50.0);
-    rt.core_mut().paint.passive_shape_mode = PassiveShapeMode::Hold;
-    let animating = rt.frame(1.0 / 60.0);
-    rt.core_mut().paint.passive_shape_mode = PassiveShapeMode::Live;
+    let animating = RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| r.frame(1.0 / 60.0),
+    );
     assert!(!presented.as_ref().unwrap().unchanged(&rt, &cfg, animating, None));
+    assert_eq!(calls.get(), 1, "Hold step must still reuse cached rev 0 even when sibling changed");
+    assert!(rect_widths(&rt).contains(&12.0));
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
     assert!(!rt.core().has_dirty_versioned_shape());
-    assert_eq!(calls.get(), 2);
+    assert_eq!(calls.get(), 2, "Live repaint must build rev 1 exactly once");
     assert!(rect_widths(&rt).contains(&20.0));
+    // Single-frame PaintKeep counts must not double-count both builds.
+    let total_nodes = rt.core().tree.nodes.len() as u32;
+    let k = &rt.core().paint.keep;
+    assert_eq!(k.frame_hits + k.frame_misses, total_nodes);
 }
 
 #[test]
-fn loop_step_declines_when_versioned_shape_rev_changes_and_runs_when_clean() {
+fn unmemoized_view_rebuild_carries_last_painted_rev_for_same_rc_cell() {
+    struct St {
+        rev: Rc<Cell<u64>>,
+        tick: u32,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let rev = Rc::clone(&st.rev);
+        let _ = st.tick;
+        el().key("chart").w(100.0).h(20.0).shape_with_rev(Rc::clone(&rev), move |[_w, h], _, sh| {
+            sh.rect([0.0, 0.0, 12.0 + rev.get() as f32 * 8.0, h], BAR_A)
+        })
+    }
+
+    let rev = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(St { rev: Rc::clone(&rev), tick: 0 }, view, (120.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.core().has_dirty_versioned_shape());
+
+    // Bump rev and force an unmemoized view rebuild under Hold mode: new ShapeBuilder shares the
+    // same Rc<Cell<u64>>, so commit must carry last_painted_rev == Some(0) across the swap!
+    rev.set(1);
+    rt.update(|st, _| st.tick += 1);
+    RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
+        r.frame(1.0 / 60.0);
+    });
+    let idx = rt.core().tree.versioned_shape_nodes[0];
+    let sb = rt.core().tree.nodes[idx].vis.cold.get().unwrap().shape_builder.as_ref().unwrap();
+    assert_eq!(sb.effective_rev(PassiveShapeMode::Hold), 0, "carried last_painted_rev must stay 0");
+    assert!(rt.core().has_dirty_versioned_shape());
+}
+
+#[test]
+fn loop_step_declines_when_versioned_shape_rev_changes_and_quiet_repaint_keeps_loop_pose() {
     struct St {
         rev: Rc<Cell<u64>>,
     }
@@ -289,10 +419,19 @@ fn loop_step_declines_when_versioned_shape_rev_changes_and_runs_when_clean() {
             ))
     }
 
+    let glyph_turn = |rt: &Runtime<St>| {
+        rt.instances
+            .iter()
+            .find(|q| q.params[1] == KIND_GLYPH)
+            .expect("spinner glyph")
+            .params[0]
+    };
+
     let rev = Rc::new(Cell::new(0));
     let mut rt = Runtime::new(St { rev: Rc::clone(&rev) }, view, (160.0, 100.0), Env::new(true, 1.0));
     rt.wall_start = Some(crate::time::now());
     assert!(rt.frame(0.0));
+    let turn0 = glyph_turn(&rt);
 
     // Clean versioned shape: loop_step succeeds normally.
     assert!(rt.core_mut().loop_step(1.0 / 60.0).is_ok());
@@ -301,93 +440,201 @@ fn loop_step_declines_when_versioned_shape_rev_changes_and_runs_when_clean() {
     rev.set(1);
     assert_eq!(rt.core_mut().loop_step(1.0 / 60.0), Err("versioned shape changed"));
 
-    // After an ordinary frame paints rev 1, loop_step resumes immediately.
-    rt.frame(1.0 / 60.0);
-    assert!(rect_widths(&rt).contains(&15.0));
+    // Simulate WindowFrame::step_quiet when dirty: skip loop_step, run clock_advance/frame in Hold
+    // (advancing scene loop poses), then on_quiet_will_draw runs repaint_dirty_versioned_shapes().
+    RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
+        r.frame(0.1);
+    });
+    let turn_after_hold = glyph_turn(&rt);
+    assert_ne!(turn_after_hold, turn0, "Hold clock_advance must advance spinner rotation");
+    assert!(rect_widths(&rt).contains(&10.0), "Hold step holds old chart rev 0");
+
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
+    assert_eq!(glyph_turn(&rt), turn_after_hold, "Live repaint must preserve the updated spinner pose");
+    assert!(rect_widths(&rt).contains(&15.0), "Live repaint must draw new chart rev 1");
     assert!(rt.core_mut().loop_step(1.0 / 60.0).is_ok());
 }
 
 #[test]
-fn enclosing_cache_layer_invalidates_only_when_versioned_shape_rev_changes() {
+fn enclosing_cache_layer_invalidates_for_single_and_shared_rev_sibling_charts() {
     struct St {
         rev: Rc<Cell<u64>>,
-        calls: Rc<Cell<usize>>,
+        calls_a: Rc<Cell<usize>>,
+        calls_b: Rc<Cell<usize>>,
     }
 
     fn view(st: &St, _: &mut Cx<St>) -> El {
-        let rev = Rc::clone(&st.rev);
-        let calls = Rc::clone(&st.calls);
-        col().w(120.0).h(40.0).cache().child(el().w(100.0).h(20.0).shape_with_rev(
-            Rc::clone(&rev),
-            move |[_w, h], _, sh| {
-                calls.set(calls.get() + 1);
-                sh.rect([0.0, 0.0, 14.0 + rev.get() as f32 * 10.0, h], BAR_A)
-            },
-        ))
+        let rev_a = Rc::clone(&st.rev);
+        let rev_b = Rc::clone(&st.rev);
+        let calls_a = Rc::clone(&st.calls_a);
+        let calls_b = Rc::clone(&st.calls_b);
+        // Layout produces cache node + two sibling versioned charts with default paint props
+        // sharing one Rc<Cell<u64>> (including node IDs 3 & 4 inside a wrapper row).
+        col()
+            .w(200.0)
+            .h(60.0)
+            .cache()
+            .child(
+                row()
+                    .w(200.0)
+                    .h(40.0)
+                    .child(el().w(80.0).h(20.0).shape_with_rev(Rc::clone(&rev_a), move |[_w, h], _, sh| {
+                        calls_a.set(calls_a.get() + 1);
+                        let w = 14.0 + ((rev_a.get() ^ (rev_a.get() >> 60)) & 0x1f) as f32;
+                        sh.rect([0.0, 0.0, w, h], BAR_A)
+                    }))
+                    .child(el().w(80.0).h(20.0).shape_with_rev(Rc::clone(&rev_b), move |[_w, h], _, sh| {
+                        calls_b.set(calls_b.get() + 1);
+                        let w = 18.0 + ((rev_b.get() ^ (rev_b.get() >> 60)) & 0x1f) as f32;
+                        sh.rect([0.0, 0.0, w, h], BAR_B)
+                    })),
+            )
     }
 
-    let rev = Rc::new(Cell::new(0));
-    let calls = Rc::new(Cell::new(0));
+    let rev = Rc::new(Cell::new(0u64));
+    let calls_a = Rc::new(Cell::new(0));
+    let calls_b = Rc::new(Cell::new(0));
     let mut rt = Runtime::new(
-        St { rev: Rc::clone(&rev), calls: Rc::clone(&calls) },
+        St { rev: Rc::clone(&rev), calls_a: Rc::clone(&calls_a), calls_b: Rc::clone(&calls_b) },
         view,
-        (160.0, 80.0),
+        (220.0, 80.0),
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert_eq!(calls.get(), 1);
+    assert_eq!((calls_a.get(), calls_b.get()), (1, 1));
+    // Verify the two sibling charts actually occupy node IDs 3 and 4 (the FxHash additive cancellation pair).
+    let ids: Vec<u64> = rt
+        .core()
+        .tree
+        .versioned_shape_nodes
+        .iter()
+        .map(|&i| rt.core().tree.nodes[i].id.0)
+        .collect();
+    assert_eq!(ids, vec![3, 4]);
+
     let cache_id = rt.core().tree.nodes[0].id;
     let sig0 = rt.core().paint.node_caches[&cache_id].signature;
-    // Mark cache resident as the GPU renderer would after rasterizing frame 0.
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig0);
 
     // Unchanged rev: enclosing El::cache elides painting cleanly.
     rt.frame(1.0 / 60.0);
-    assert_eq!(calls.get(), 1);
+    assert_eq!((calls_a.get(), calls_b.get()), (1, 1));
     assert_eq!(rt.core().paint.node_caches[&cache_id].signature, sig0);
 
-    // Bumping rev changes cache paint_hash -> cache repaints and produces a new signature.
+    // rev 0 -> 1 must NOT cancel between sibling node IDs 3 and 4!
     rev.set(1);
     rt.frame(1.0 / 60.0);
-    assert_eq!(calls.get(), 2);
+    assert_eq!((calls_a.get(), calls_b.get()), (2, 2));
     let sig1 = rt.core().paint.node_caches[&cache_id].signature;
-    assert_ne!(sig1, sig0, "enclosing El::cache must re-rasterize when passive rev changes");
+    assert_ne!(sig1, sig0, "sibling shared-rev 0 -> 1 must invalidate enclosing El::cache");
+    rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig1);
+
+    // Flipping bit 63 (0 -> 1 << 63) must NOT cancel in additive sibling folding either!
+    rev.set(0);
+    rt.frame(1.0 / 60.0);
+    let sig_zero = rt.core().paint.node_caches[&cache_id].signature;
+    rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig_zero);
+    rev.set(1u64 << 63);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((calls_a.get(), calls_b.get()), (4, 4));
+    let sig_hi = rt.core().paint.node_caches[&cache_id].signature;
+    assert_ne!(sig_hi, sig_zero, "sibling shared-rev 0 -> (1 << 63) must invalidate enclosing El::cache");
 }
 
 #[test]
-fn culled_versioned_shape_does_not_keep_declining_loop_step() {
+fn versioned_shape_nodes_tracks_mount_and_unmount_and_culled_loop_step() {
     struct St {
+        show: bool,
+        hidden: bool,
         rev: Rc<Cell<u64>>,
     }
 
     fn view(st: &St, _: &mut Cx<St>) -> El {
-        let rev = Rc::clone(&st.rev);
-        col()
-            .w_full()
-            .h_full()
-            .child(
-                icon(&SPINNER_ARC, 16.0)
-                    .key("spin")
-                    .color(Color::WHITE)
-                    .looping(rune_motion::LoopSpec::rotation(1.0)),
-            )
-            // Zero-opacity container skips painting the versioned shape leaf.
-            .child(el().w(80.0).h(20.0).opacity(0.0).child(
-                el().w(80.0).h(20.0).shape_with_rev(Rc::clone(&rev), move |[_w, h], _, sh| {
-                    sh.rect([0.0, 0.0, 10.0 + rev.get() as f32 * 5.0, h], BAR_A)
-                }),
-            ))
+        let mut root = col().w_full().h_full().child(
+            icon(&SPINNER_ARC, 16.0)
+                .key("spin")
+                .color(Color::WHITE)
+                .looping(rune_motion::LoopSpec::rotation(1.0)),
+        );
+        if st.show {
+            let rev = Rc::clone(&st.rev);
+            let chart = el().key("chart").w(80.0).h(20.0).shape_with_rev(
+                Rc::clone(&rev),
+                move |[_w, h], _, sh| sh.rect([0.0, 0.0, 10.0 + rev.get() as f32 * 5.0, h], BAR_A),
+            );
+            root = root.child(if st.hidden { el().opacity(0.0).child(chart) } else { chart });
+        }
+        root
     }
 
     let rev = Rc::new(Cell::new(0));
-    let mut rt = Runtime::new(St { rev: Rc::clone(&rev) }, view, (160.0, 100.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        St { show: false, hidden: true, rev: Rc::clone(&rev) },
+        view,
+        (160.0, 100.0),
+        Env::new(true, 1.0),
+    );
     rt.wall_start = Some(crate::time::now());
     rt.frame(0.0);
+    assert!(rt.core().tree.versioned_shape_nodes.is_empty());
+
+    // Mount hidden (zero-opacity) versioned shape: tracked in versioned_shape_nodes.
+    rt.update(|st, tx| {
+        tx.instant();
+        st.show = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().tree.versioned_shape_nodes.len(), 1);
     assert!(rt.core_mut().loop_step(1.0 / 60.0).is_ok());
 
+    // Bumping rev declines once; after a Live frame observes rev 1, loop_step resumes even while culled.
     rev.set(1);
     assert_eq!(rt.core_mut().loop_step(1.0 / 60.0), Err("versioned shape changed"));
-    // Live frame observes rev 1 even though leaf is hidden -> loop_step resumes.
     rt.frame(1.0 / 60.0);
     assert!(rt.core_mut().loop_step(1.0 / 60.0).is_ok());
+
+    // Unmount with instant exit: versioned_shape_nodes returns to empty.
+    rt.update(|st, tx| {
+        tx.instant();
+        st.show = false;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().tree.versioned_shape_nodes.is_empty());
+    assert!(!rt.core().has_dirty_versioned_shape());
+
+    // Re-mount visible with an exit fade, then unmount without tx.instant() so prune_exited runs.
+    rt.update(|st, tx| {
+        tx.instant();
+        st.hidden = false;
+        st.show = true;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().tree.versioned_shape_nodes.len(), 1);
+    rt.update(|st, _| st.show = false);
+    for _ in 0..120 {
+        rt.frame(1.0 / 30.0);
+        if rt.core().tree.versioned_shape_nodes.is_empty() {
+            break;
+        }
+    }
+    assert!(rt.core().tree.versioned_shape_nodes.is_empty(), "prune_exited must clear unmounted versioned shape");
+    assert!(!rt.core().has_dirty_versioned_shape());
+}
+
+#[test]
+fn with_passive_shape_mode_restores_live_after_panic() {
+    let mut rt = Runtime::new((), |_, _| el().size(10.0, 10.0), (40.0, 40.0), Env::new(true, 1.0));
+    assert_eq!(rt.core().paint.passive_shape_mode, PassiveShapeMode::Live);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
+            assert_eq!(r.core().paint.passive_shape_mode, PassiveShapeMode::Hold);
+            panic!("simulated panic in quiet step");
+        });
+    }));
+    assert!(res.is_err());
+    assert_eq!(
+        rt.core().paint.passive_shape_mode,
+        PassiveShapeMode::Live,
+        "drop guard must restore PassiveShapeMode::Live after unwind"
+    );
 }

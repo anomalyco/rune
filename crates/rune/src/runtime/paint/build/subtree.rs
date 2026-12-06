@@ -128,7 +128,14 @@ impl RuntimeCore {
         // end of this statement. The captured instances are swapped out of the live frame below, so
         // their element shaders, compositor markers, shader-clock wake and icon aprons come back
         // with the live frame's own.
-        let result = self.carry_paint(false).paint_isolated_subtree(key, root_idx, &order, root_pinh, root_pcold);
+        let off_mode = if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold {
+            crate::el::PassiveShapeMode::Hold
+        } else {
+            crate::el::PassiveShapeMode::Peek
+        };
+        let result = RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
+            rt.carry_paint(false).paint_isolated_subtree(key, root_idx, &order, root_pinh, root_pcold)
+        });
 
         let captured_instances = std::mem::replace(&mut self.instances, saved_instances);
         let has_surfaces = !self.surfaces.is_empty();

@@ -270,16 +270,8 @@ impl FrameHost for WebFrameHost<'_> {
         true
     }
 
-    fn step_quiet(&mut self) -> StepInfo {
-        self.r.app.rt_mut().paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Hold;
-        let info = self.step_runtime();
-        self.r.app.rt_mut().paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Live;
-        info
-    }
-
-    fn on_quiet_will_draw(&mut self) {
-        self.r.app.rt_mut().repaint_dirty_versioned_shapes();
-    }
+    fn step_quiet(&mut self) -> StepInfo { crate::runtime::RuntimeCore::with_passive_shape_mode_in(self, |h| h.r.app.rt_mut(), crate::el::PassiveShapeMode::Hold, Self::step_runtime) }
+    fn on_quiet_will_draw(&mut self) { if self.r.app.rt_mut().repaint_dirty_versioned_shapes() { self.tick = false; } }
 
     fn is_unchanged(&mut self, info: &StepInfo) -> bool {
         let Draw::Gpu(side) = &self.r.draw else { return false };

@@ -273,7 +273,7 @@ impl RuntimeCore {
                 // Hover, press and link paint land without a commit (an instant track or a
                 // pointer move inside one text), so hash what this frame samples.
                 let links = n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty());
-                let shape_rev = if self.tree.has_versioned_shape {
+                let shape_rev = if self.tree.has_versioned_shapes() {
                     n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).filter(|sb| sb.is_versioned()).map(|sb| sb.effective_rev(self.paint.passive_shape_mode))
                 } else {
                     None
@@ -285,8 +285,11 @@ impl RuntimeCore {
                         ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
                     }
                     if links { self.link_states(i).hash(&mut ph); }
-                    if let Some(rev) = shape_rev { ph.write_u64(rev); }
-                    self.paint.cache_paint_scratch[i] = self.paint.cache_paint_scratch[i].wrapping_add(ph.finish());
+                    if let Some(rev) = shape_rev {
+                        ph.write_u64(splitmix64(rev ^ n.id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                    }
+                    // Avalanche before additive sibling folding so shared revisions/high bits cannot cancel.
+                    self.paint.cache_paint_scratch[i] = self.paint.cache_paint_scratch[i].wrapping_add(splitmix64(ph.finish()));
                 }
                 if let Some(p) = n.parent {
                     self.paint.cache_paint_scratch[p] = self.paint.cache_paint_scratch[p].wrapping_add(self.paint.cache_paint_scratch[i]);
@@ -298,6 +301,15 @@ impl RuntimeCore {
         }
         paint_state_hash
     }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 /// The device-pixel bounds a cached layer's contents `insts` need, grown from `bounds` (its

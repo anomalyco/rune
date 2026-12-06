@@ -348,9 +348,12 @@ pub(super) fn timer_deadline(rt: &RuntimeCore, awaiting_frame: bool) -> Option<I
 #[cfg(test)]
 pub(super) fn quiet_step(app: &mut dyn OverlayApp, clock: &mut FrameClock, presented: &Presented,
     config: &wgpu::SurfaceConfiguration, now: Instant, next_tick: Option<Instant>) -> Option<(bool, f64)> {
-    app.rt_mut().paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Hold;
-    let (animating, dt) = app.clock_advance(clock, now, false);
-    app.rt_mut().paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Live;
+    let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
+        app,
+        OverlayApp::rt_mut,
+        crate::el::PassiveShapeMode::Hold,
+        |a| a.clock_advance(clock, now, false),
+    );
     if presented.unchanged_core(app.rt(), config, animating, next_tick) {
         return None;
     }

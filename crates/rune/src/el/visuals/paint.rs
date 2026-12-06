@@ -343,6 +343,10 @@ impl El {
     /// turns an `Unchanged` frame into `Drawn`. On the next real drawn frame, only this leaf
     /// (its ancestor path and any enclosing [`El::cache`] layer) repaints while sibling subtrees
     /// stay reused.
+    ///
+    /// Callers must advance `rev` monotonically whenever the underlying data changes (never reuse
+    /// an earlier revision number for different geometry) and must not mutate `rev` from inside
+    /// `build`.
     pub fn shape_with_rev(
         mut self,
         rev: Rc<std::cell::Cell<u64>>,
