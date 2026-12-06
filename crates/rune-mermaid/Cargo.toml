@@ -3,7 +3,7 @@ name = "rune-mermaid"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Native Mermaid diagrams for Rune: flowcharts, sequence diagrams and state diagrams, drawn with Rune shapes and text."
+description = "Native Mermaid diagrams for Rune (17 diagram types), drawn with Rune shapes and text."
 
 [dependencies]
 rune = { workspace = true }

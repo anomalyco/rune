@@ -40,7 +40,7 @@ syntax = ["dep:rune-highlights"]
 # draw as plain monospace text unless a custom highlighter is passed. Add `"syntax"` to keep
 # the built-in `rune-highlights` lexers.
 markdown = ["dep:pulldown-cmark"]
-# Native ```mermaid diagrams in `Markdown` (flowcharts, sequence and state diagrams), and `mermaid`.
+# Native ```mermaid diagrams in `Markdown` (17 diagram types), and `mermaid`.
 mermaid = ["markdown", "dep:rune-mermaid"]
 # Sandboxed LaTeX display math for closed ```latex and ```math fences in `Markdown`, and `math`:
 # runs `ratex-math.wasm` inside `wasmi` with hard fuel and 16 MiB linear-memory caps on a lazy
