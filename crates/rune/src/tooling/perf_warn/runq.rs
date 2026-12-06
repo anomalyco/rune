@@ -1,7 +1,10 @@
-//! Scheduler load and run-queue accounting for stall warnings. A callback that was descheduled
-//! on a busy machine isn't blocked, so `Stall` queries [`overloaded`] only on the cold path when
-//! a callback exceeds `STALL_MS`, never on fast updates or during frames. Interaction timing
-//! (`tooling::interaction`) also asks [`overloaded`] in any build.
+//! Scheduler load, run-queue and major page-fault accounting for stall warnings. A callback that
+//! was descheduled on a busy machine isn't blocked, so `Stall` queries [`overloaded`] only on the
+//! cold path when a callback exceeds `STALL_MS`, never on fast updates or during frames.
+//! On Linux, FreeBSD and OpenBSD debug builds, `Stall` also compares per-thread major page faults
+//! (`getrusage(RUSAGE_THREAD).ru_majflt`) across the callback so cold code pages or swap-in under
+//! memory pressure (uninterruptible `D`-state sleep, outside run-queue wait) are not misattributed
+//! to app I/O. Interaction timing (`tooling::interaction`) also asks [`overloaded`] in any build.
 
 #[cfg(debug_assertions)]
 use super::{STALL_CPU_RATIO, STALL_MS};
@@ -40,12 +43,69 @@ pub(crate) fn overloaded() -> bool {
     { false }
 }
 
-/// The wall ms a callback was blocked, or `None` when it wasn't. `wait` is the run-queue time
-/// it spent when known; without it, a `loaded` machine gets the benefit of the doubt.
+/// Cumulative major (disk/swap-backed) page faults incurred by the calling thread, or `None`
+/// where the OS exposes no per-thread `RUSAGE_THREAD` counter. Unlike `/proc` reads, `getrusage`
+/// performs no file I/O and allocates nothing.
 #[cfg(debug_assertions)]
-pub(crate) fn blocked_ms(wall: f64, cpu: f64, wait: Option<f64>, loaded: bool) -> Option<f64> {
+#[allow(unsafe_code)]
+pub(crate) fn major_page_faults() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        major_page_faults_with(|ptr| {
+            // SAFETY: `ptr` points to a valid writable `libc::rusage` buffer.
+            unsafe { libc::getrusage(libc::RUSAGE_THREAD, ptr) }
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+    {
+        None
+    }
+}
+
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+#[allow(unsafe_code)]
+fn major_page_faults_with(
+    call: impl FnOnce(*mut libc::rusage) -> libc::c_int,
+) -> Option<u64> {
+    let mut raw = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    if call(raw.as_mut_ptr()) != 0 {
+        return None;
+    }
+    // SAFETY: `raw` was zero-initialized before `call` and `call` returned 0 (success).
+    let ru = unsafe { raw.assume_init() };
+    u64::try_from(ru.ru_majflt).ok()
+}
+
+/// Major page faults taken between two [`major_page_faults`] readings. Returns `0` when either
+/// sample is unavailable (so genuine blocking still warns on platforms without `RUSAGE_THREAD`)
+/// or if the counter went backwards.
+#[cfg(debug_assertions)]
+pub(crate) fn major_page_faults_delta(before: Option<u64>, after: Option<u64>) -> u64 {
+    before.zip(after).map_or(0, |(start, end)| end.saturating_sub(start))
+}
+
+/// The wall ms a callback was blocked, or `None` when it wasn't. `wait` is the run-queue time
+/// it spent when known; without it, a `loaded` machine gets the benefit of the doubt. Any
+/// per-thread major page faults (`major_faults > 0`) sleep the thread in uninterruptible `D`
+/// state outside run-queue wait without reporting fault duration, so the stall is not attributed
+/// to app I/O.
+#[cfg(debug_assertions)]
+pub(crate) fn blocked_ms(
+    wall: f64,
+    cpu: f64,
+    wait: Option<f64>,
+    loaded: bool,
+    major_faults: u64,
+) -> Option<f64> {
+    if major_faults > 0 { return None }
     if wait.is_none() && loaded { return None }
-    let blocked = wall - wait.unwrap_or(0.0).clamp(0.0, wall);
+    if !wall.is_finite() || !cpu.is_finite() || wall <= STALL_MS { return None }
+    let wait = match wait {
+        Some(w) if w.is_finite() => w.clamp(0.0, wall),
+        Some(_) => return None,
+        None => 0.0,
+    };
+    let blocked = wall - wait;
     (blocked > STALL_MS && blocked > STALL_CPU_RATIO * cpu).then_some(blocked)
 }
 
@@ -55,30 +115,101 @@ mod tests {
 
     #[test]
     fn a_wait_for_a_core_is_not_blocking() {
-        assert_eq!(blocked_ms(36.0, 0.5, Some(35.0), false), None);
-        assert_eq!(blocked_ms(36.0, 0.5, Some(10.0), false), Some(26.0));
+        assert_eq!(blocked_ms(36.0, 0.5, Some(35.0), false, 0), None);
+        assert_eq!(blocked_ms(36.0, 0.5, Some(10.0), false, 0), Some(26.0));
     }
 
     #[test]
     fn real_blocking_still_warns() {
-        assert_eq!(blocked_ms(30.0, 0.0, Some(0.0), false), Some(30.0));
-        assert_eq!(blocked_ms(30.0, 0.0, None, false), Some(30.0));
+        assert_eq!(blocked_ms(30.0, 0.0, Some(0.0), false, 0), Some(30.0));
+        assert_eq!(blocked_ms(30.0, 0.0, None, false, 0), Some(30.0));
     }
 
     #[test]
     fn computing_is_not_blocking() {
-        assert_eq!(blocked_ms(50.0, 40.0, Some(0.0), false), None);
+        assert_eq!(blocked_ms(50.0, 40.0, Some(0.0), false, 0), None);
     }
 
     #[test]
     fn without_a_wait_a_loaded_machine_is_forgiven() {
-        assert_eq!(blocked_ms(36.0, 0.5, None, true), None);
-        assert_eq!(blocked_ms(36.0, 0.5, Some(0.0), true), Some(36.0));
+        assert_eq!(blocked_ms(36.0, 0.5, None, true, 0), None);
+        assert_eq!(blocked_ms(36.0, 0.5, Some(0.0), true, 0), Some(36.0));
     }
 
     #[test]
     fn the_wait_never_exceeds_the_wall() {
-        assert_eq!(blocked_ms(20.0, 0.0, Some(99.0), false), None);
+        assert_eq!(blocked_ms(20.0, 0.0, Some(99.0), false, 0), None);
+    }
+
+    #[test]
+    fn major_page_faults_suppress_blocking_attribution() {
+        // Repro shape from #4133: 9-20 ms wall, 0-4 ms CPU, unloaded host, cold debug-binary
+        // pages faulted in from disk or swap.
+        assert_eq!(blocked_ms(15.0, 1.0, None, false, 1), None);
+        assert_eq!(blocked_ms(20.0, 4.0, Some(0.0), false, 1), None);
+        assert_eq!(blocked_ms(50.0, 0.0, Some(0.0), true, 12), None);
+        assert_eq!(blocked_ms(100.0, 0.0, None, false, u64::MAX), None);
+
+        // Identical timings with zero major faults still report blocking.
+        assert_eq!(blocked_ms(15.0, 1.0, None, false, 0), Some(15.0));
+        assert_eq!(blocked_ms(15.0, 1.0, Some(0.0), false, 0), Some(15.0));
+
+        // Strict boundary checks stay intact.
+        assert_eq!(blocked_ms(STALL_MS, 0.0, Some(0.0), false, 0), None);
+        assert_eq!(blocked_ms(STALL_MS * STALL_CPU_RATIO, STALL_MS, Some(0.0), false, 0), None);
+        assert_eq!(blocked_ms(f64::NAN, 0.0, Some(0.0), false, 0), None);
+    }
+
+    #[test]
+    fn major_page_faults_delta_handles_growth_missing_and_non_monotonic() {
+        assert_eq!(major_page_faults_delta(Some(10), Some(10)), 0);
+        assert_eq!(major_page_faults_delta(Some(10), Some(11)), 1);
+        assert_eq!(major_page_faults_delta(Some(10), Some(27)), 17);
+        assert_eq!(major_page_faults_delta(Some(10), Some(9)), 0);
+        assert_eq!(major_page_faults_delta(None, Some(10)), 0);
+        assert_eq!(major_page_faults_delta(Some(10), None), 0);
+        assert_eq!(major_page_faults_delta(None, None), 0);
+        assert_eq!(major_page_faults_delta(Some(0), Some(u64::MAX)), u64::MAX);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn major_page_faults_with_handles_success_failure_and_negative() {
+        let ok = major_page_faults_with(|ptr| {
+            // SAFETY: `major_page_faults_with` passes a valid, zeroed `libc::rusage` pointer.
+            unsafe { (*ptr).ru_majflt = 42 };
+            0
+        });
+        assert_eq!(ok, Some(42));
+
+        let failed = major_page_faults_with(|ptr| {
+            // SAFETY: `major_page_faults_with` passes a valid, zeroed `libc::rusage` pointer.
+            unsafe { (*ptr).ru_majflt = 99 };
+            -1
+        });
+        assert_eq!(failed, None);
+
+        let negative = major_page_faults_with(|ptr| {
+            // SAFETY: `major_page_faults_with` passes a valid, zeroed `libc::rusage` pointer.
+            unsafe { (*ptr).ru_majflt = -1 };
+            0
+        });
+        assert_eq!(negative, None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    #[test]
+    fn major_page_faults_succeeds_and_is_non_decreasing_on_thread() {
+        let first = major_page_faults().expect("RUSAGE_THREAD major page faults available");
+        let second = major_page_faults().expect("RUSAGE_THREAD major page faults available");
+        assert!(second >= first, "expected monotonic ru_majflt: {first} -> {second}");
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+    #[test]
+    fn major_page_faults_is_none_without_rusage_thread() {
+        assert_eq!(major_page_faults(), None);
     }
 
     #[cfg(not(all(unix, not(target_os = "android"))))]

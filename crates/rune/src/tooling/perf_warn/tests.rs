@@ -175,9 +175,109 @@ fn fast_updates_do_not_probe_the_run_queue() {
     assert!(runq::take_probe_calls() <= slow, "updates within STALL_MS must not probe the run queue");
 
     if let Some(mark) = crate::frame::profile::thread_cpu_mark() {
-        end_slow(STALL_MS, mark, &mut || ("test-slow-probe".into(), "`update`".into()));
+        end_slow(STALL_MS, mark, None, &mut || ("test-slow-probe".into(), "`update`".into()));
         assert_eq!(runq::take_probe_calls(), 1, "judging a slow callback consults the load probe");
     }
+}
+
+#[test]
+fn a_callback_delayed_by_major_page_faults_does_not_warn_as_app_io() {
+    let _clock = FakeStallClock::new();
+    take_log();
+    for (site, name, wall, cpu, faults) in [
+        ("test-majflt-key", "`on_key`", 12.0, 1.0, 1),
+        ("test-majflt-press", "`on_press` on \"#0/btn\"", 18.0, 2.0, 3),
+        ("test-majflt-wheel", "`on_wheel`", 9.5, 0.5, 1),
+    ] {
+        let stall = Stall::start();
+        FakeStallClock::advance_with_major_faults(wall, cpu, Some(0.0), faults);
+        stall.end(|| (site.into(), name.into()));
+    }
+    assert_eq!(take_log(), Vec::<String>::new());
+
+    fn view(_: &u32, _: &mut Cx<u32>) -> El { col() }
+    let mut rt = Runtime::new(0u32, view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.poll = Some(|n, _, _| {
+        *n += 1;
+        if *n == 1 {
+            FakeStallClock::advance_with_major_faults(16.0, 1.0, Some(0.0), 2);
+        } else {
+            FakeStallClock::advance(25.0, 0.0, Some(0.0));
+        }
+        false
+    });
+    rt.frame(0.0);
+    assert_eq!(take_log(), Vec::<String>::new(), "poll delayed by major page faults must stay quiet");
+    rt.frame(1.0 / 60.0);
+    let log = take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(
+        log[0].starts_with("rune: `poll` blocked 25 ms (CPU 0 ms) on the main thread: move IO off it"),
+        "{}",
+        log[0]
+    );
+}
+
+#[test]
+fn major_page_fault_suppression_does_not_silence_later_real_blocking_at_same_site() {
+    let _clock = FakeStallClock::new();
+    take_log();
+    let faulted = Stall::start();
+    FakeStallClock::advance_with_major_faults(15.0, 1.0, Some(0.0), 2);
+    faulted.end(|| ("test-fault-then-io".into(), "`on_press` on \"#0/save\"".into()));
+    assert_eq!(take_log(), Vec::<String>::new());
+
+    // Once code pages are resident, genuine blocking at the same site still warns once.
+    for _ in 0..2 {
+        let blocked = Stall::start();
+        FakeStallClock::advance(30.0, 0.0, Some(0.0));
+        blocked.end(|| ("test-fault-then-io".into(), "`on_press` on \"#0/save\"".into()));
+    }
+    let log = take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(
+        log[0].starts_with("rune: `on_press` on \"#0/save\" blocked 30 ms (CPU 0 ms) on the main thread: move IO off it with `rune::Latest` or a thread"),
+        "{}",
+        log[0]
+    );
+}
+
+#[test]
+fn prior_major_page_faults_and_missing_counters_still_warn_on_real_blocking() {
+    let _clock = FakeStallClock::new();
+    take_log();
+    // Faults accumulated before the callback starts must not suppress a fault-free stall.
+    FakeStallClock::advance_with_major_faults(2.0, 0.5, Some(0.0), 10);
+    let after_prior = Stall::start();
+    FakeStallClock::advance(25.0, 0.0, Some(0.0));
+    after_prior.end(|| ("test-prior-majflt".into(), "`on_drag`".into()));
+    let log = take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("rune: `on_drag` blocked 25 ms"), "{}", log[0]);
+
+    // Missing major-fault reading (e.g. failed getrusage or unsupported OS) preserves warnings.
+    let unmeasured = Stall::start();
+    FakeStallClock::advance_without_major_faults(28.0, 0.0, Some(0.0));
+    unmeasured.end(|| ("test-no-majflt-counter".into(), "`on_press`".into()));
+    let log = take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("rune: `on_press` blocked 28 ms"), "{}", log[0]);
+}
+
+#[test]
+fn nested_stalls_track_independent_major_page_fault_windows() {
+    let _clock = FakeStallClock::new();
+    take_log();
+    let outer = Stall::start();
+    FakeStallClock::advance_with_major_faults(12.0, 1.0, Some(0.0), 1);
+    let inner = Stall::start();
+    FakeStallClock::advance(24.0, 0.0, Some(0.0));
+    inner.end(|| ("test-nested-inner".into(), "`on_key`".into()));
+    outer.end(|| ("test-nested-outer".into(), "`update`".into()));
+
+    let log = take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("rune: `on_key` blocked 24 ms"), "{}", log[0]);
 }
 
 #[test]
