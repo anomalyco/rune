@@ -266,6 +266,14 @@ impl FieldGroup {
         self
     }
 
+    /// Appends a validation `error` to a built control's accessible description via
+    /// [`El::append_control_description`], routing through `role("textbox")` / `role("searchbox")`
+    /// wrappers to their single inner editor and through plain unlabelled anchor wrappers to their
+    /// single control child.
+    pub fn attach_error(control: El, error: &str) -> El {
+        control.append_control_description(error)
+    }
+
     /// Returns `content` decorated with `role="group"`, its joined description, and optional label.
     pub fn build(self) -> El {
         let mut root = self.content.role("group").description(self.descriptions.join(". "));
