@@ -53,7 +53,26 @@ impl ModuleLoader {
     /// Evaluates the script's entry module and returns its exports.
     pub(crate) fn load_entry(self: &Rc<Self>, ctx: &mut HostCtx<'_>) -> Result<Val, Val> {
         let entry = self.compiled.entry.clone();
-        self.load_file(ctx, &entry)
+        let res = self.load_file(ctx, &entry);
+        self.shrink_after_load();
+        res
+    }
+
+    fn shrink_after_load(&self) {
+        let mut loading = self.loading.borrow_mut();
+        if loading.is_empty() && loading.capacity() > 0 {
+            loading.shrink_to_fit();
+        }
+        let mut cache = self.cache.borrow_mut();
+        let cap = cache.len().saturating_mul(2).max(8);
+        if cache.capacity() > cap {
+            cache.shrink_to(cap);
+        }
+        let mut builtins = self.builtins.borrow_mut();
+        let bcap = builtins.len().saturating_mul(2).max(8);
+        if builtins.capacity() > bcap {
+            builtins.shrink_to(bcap);
+        }
     }
 
     fn resolve_and_load(

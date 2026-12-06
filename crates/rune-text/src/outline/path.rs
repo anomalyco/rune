@@ -83,6 +83,15 @@ impl Paths {
         self.now.clear();
     }
 
+    pub(crate) fn trim(&mut self) {
+        for map in [&mut self.now, &mut self.last] {
+            let cap = map.len().saturating_mul(2).max(32);
+            if map.capacity() > cap {
+                map.shrink_to(cap);
+            }
+        }
+    }
+
     /// Steps `node`'s path once a frame; later asks in the same frame get the same path and no
     /// effects.
     pub(crate) fn step(&mut self, node: u64, frame: Frame) -> (RasterPath, Effects<PathEffect>) {

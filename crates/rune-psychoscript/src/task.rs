@@ -152,6 +152,35 @@ impl Sched {
         }
     }
 
+    pub(crate) fn trim(&mut self) {
+        let parked = &self.parked;
+        self.timers.retain(|Reverse(Due(_, id))| parked.contains_key(id));
+        let tcap = self.timers.len().saturating_mul(2).max(8);
+        if self.timers.capacity() > tcap {
+            self.timers.shrink_to(tcap);
+        }
+        let pcap = self.parked.len().saturating_mul(2).max(8);
+        if self.parked.capacity() > pcap {
+            self.parked.shrink_to(pcap);
+        }
+        let dcap = self.defers.len().saturating_mul(2).max(8);
+        if self.defers.capacity() > dcap {
+            self.defers.shrink_to(dcap);
+        }
+        let pdcap = self.pending_defers.len().saturating_mul(2).max(8);
+        if self.pending_defers.capacity() > pdcap {
+            self.pending_defers.shrink_to(pdcap);
+        }
+        let jcap = self.jobs.len().saturating_mul(2).max(8);
+        if self.jobs.capacity() > jcap {
+            self.jobs.shrink_to(jcap);
+        }
+        let ecap = self.errors.len().saturating_mul(2).max(4);
+        if self.errors.capacity() > ecap {
+            self.errors.shrink_to(ecap);
+        }
+    }
+
     pub(crate) fn next_deadline(&mut self) -> Option<f64> {
         while let Some(Reverse(Due(at, id))) = self.timers.peek().copied() {
             if self.parked.contains_key(&id) {

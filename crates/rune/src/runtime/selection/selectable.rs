@@ -70,6 +70,10 @@ pub(in crate::runtime) struct Heard {
     by_path: HashMap<String, HeardSelection>,
 }
 
+impl Heard {
+    pub(in crate::runtime) fn rest(&mut self) { crate::runtime::rest::shrink_map(&mut self.by_path, 16); }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Unit {
     #[default]

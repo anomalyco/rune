@@ -176,6 +176,14 @@ impl Script {
     }
 }
 
+pub(crate) fn is_saving(inner: &Inner) -> bool {
+    inner
+        .watch
+        .borrow()
+        .as_ref()
+        .is_some_and(|w| w.ready.lock().is_ok_and(|s| matches!(*s, WatchSlot::Saving)))
+}
+
 pub(crate) fn apply(inner: &Inner) -> bool {
     let effect = inner
         .watch
@@ -190,6 +198,7 @@ pub(crate) fn apply(inner: &Inner) -> bool {
             false
         }
         WatchEffect::Apply(Err(err)) => {
+            inner.drop_spare();
             inner.log(LogLevel::Error, &err.message);
             false
         }

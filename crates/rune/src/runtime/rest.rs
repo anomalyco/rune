@@ -77,6 +77,8 @@ impl types::TreeState {
         shrink_vec(&mut self.built_ids, 64);
         shrink_map(&mut self.path_ids, 64);
         shrink_vec(&mut self.aspect_snap, 16);
+        self.exit_mask.rest(live);
+        shrink_vec(&mut self.versioned_shape_nodes, 16);
         self.key_index.rest();
         self.lists.rest();
     }
@@ -90,6 +92,7 @@ impl hit::HitState {
         shrink_vec(&mut self.overlay_hits, 32);
         shrink_vec(&mut self.help_hits, 32);
         shrink_vec(&mut self.drop_hits, 32);
+        self.clear_disabled_cursor_cache();
     }
 }
 
@@ -98,7 +101,9 @@ impl requests::ScrollTables {
         shrink_vec(&mut self.stuck, 32);
         shrink_vec(&mut self.sticky_frame, 32);
         shrink_vec(&mut self.sticky_bands, 32);
+        shrink_map(&mut self.fold_sections, 16);
         shrink_map(&mut self.scrolls, 16);
+        self.requests.rest();
     }
 }
 
@@ -197,6 +202,10 @@ impl RuntimeCore {
         self.hit.rest(live_nodes);
         self.scroll.rest();
         self.paint.rest(live_nodes, live_inst, &self.tree);
+        self.pointer.rest();
+        self.edit.rest();
+        self.frame.rest();
+        shrink_vec(&mut self.events, 32);
         self.scene.shrink_to_live();
         if let Some(a11y) = self.host.a11y_mut() {
             a11y.rest();

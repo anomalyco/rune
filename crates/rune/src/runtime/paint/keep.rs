@@ -864,6 +864,7 @@ impl PaintKeep {
         shrink_map(&mut self.by_id, nf);
         shrink_clear(&mut self.verify, nf);
         shrink_clear(&mut self.verify_shift, nf);
+        self.cycles.rest();
     }
 }
 

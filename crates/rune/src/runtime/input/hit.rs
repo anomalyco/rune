@@ -52,6 +52,12 @@ impl HitState {
         }
     }
 
+    pub(in crate::runtime) fn clear_disabled_cursor_cache(&mut self) {
+        let cache = self.disabled_cursor_cache.get_mut();
+        cache.stamp = None;
+        crate::runtime::rest::shrink_clear(&mut cache.entries, 32);
+    }
+
     #[inline]
     pub(in crate::runtime) fn overlay_hits(&self) -> &[[f32; 4]] { &self.overlay_hits }
 

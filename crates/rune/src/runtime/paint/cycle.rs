@@ -312,6 +312,17 @@ pub(in crate::runtime) struct IconSlot {
 }
 
 impl CyclePaint {
+    pub(in crate::runtime) fn rest(&mut self) {
+        use crate::runtime::rest::shrink_vec;
+        shrink_vec(&mut self.slots, 16);
+        shrink_vec(&mut self.rotations, 16);
+        shrink_vec(&mut self.slides, 16);
+        shrink_vec(&mut self.icons, 16);
+        shrink_vec(&mut self.anchors, 16);
+        shrink_vec(&mut self.next_anchors, 16);
+        if let Some(check) = self.check.as_mut() { shrink_vec(check, 64); }
+    }
+
     pub(in crate::runtime) fn begin(&mut self, generation: u64) {
         self.paint += 1;
         self.generation = generation;

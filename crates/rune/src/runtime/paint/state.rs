@@ -318,6 +318,7 @@ impl PaintState {
             self.unresolved_anchor_warnings.remove(&victim);
         }
         shrink_set(&mut self.unresolved_anchor_warnings, 16);
+        self.pixel_snap.rest(&tree.node_index);
         self.text_quads.rest(|id| tree.node_index.contains_key(&id));
         self.gradient_glyphs.rest();
         self.keep.rest(live_nodes, live_inst);

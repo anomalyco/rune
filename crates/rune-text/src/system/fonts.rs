@@ -150,6 +150,7 @@ impl TextSystem {
         TextSystem {
             font_cx: FontContext { collection, source_cache: SourceCache::default() },
             layout_cx: LayoutContext::new(),
+            layout_cx_peak: 0,
             layouts: Default::default(),
             shapes: Default::default(),
             superseded: Default::default(),

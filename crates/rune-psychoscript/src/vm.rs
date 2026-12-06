@@ -278,7 +278,7 @@ impl Base {
                         None
                     };
 
-                    if let Some(host_setup) = host_setup {
+                    let setup_res = if let Some(host_setup) = host_setup {
                         let mut host = Host {
                             ctx: ctx.reborrow(),
                             modules: &modules,
@@ -287,8 +287,15 @@ impl Base {
                             prelude_script_signal: script_sig_fn,
                             dispose_signal,
                         };
-                        host_setup(&mut host)?;
-                    }
+                        host_setup(&mut host)
+                    } else {
+                        Ok(())
+                    };
+                    // Release bootstrap-only roots; `signal_mod` and `task.signal` keep live refs.
+                    ctx.unpin_fn(sig_fn);
+                    ctx.unpin_fn(script_sig_fn);
+                    ctx.unpin_val(dispose_signal);
+                    setup_res?;
 
                     if ui_enabled && let Some(active_ui) = modules.borrow().get("@rune/ui").copied()
                     {
@@ -460,6 +467,19 @@ impl Vm {
 
     pub(crate) fn module_handle(&self) -> Option<ValHandle> {
         *self.module.borrow()
+    }
+
+    /// Shrinks host-side per-VM caches and lookup tables with 2× hysteresis.
+    pub(crate) fn trim_host_tables(&self, dark: bool, reduced_motion: bool) {
+        if let Ok(mut templates) = self.templates.try_borrow_mut() {
+            templates.trim(dark, reduced_motion);
+        }
+        if let Ok(mut signals) = self.signals.try_borrow_mut() {
+            let cap = signals.len().saturating_mul(2).max(8);
+            if signals.capacity() > cap {
+                signals.shrink_to(cap);
+            }
+        }
     }
 
     pub(crate) fn module_obj(&self) -> Option<JsObj> {

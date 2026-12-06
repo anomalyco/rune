@@ -176,6 +176,9 @@ pub(crate) const STALE_PARAGRAPH_BYTES: usize = 4 << 20;
 pub(crate) const STALE_ELISION_BYTES: usize = 2 << 20;
 /// Stale byte budget for inline `RunLayout` entries (`TextSystem::runs`).
 pub(crate) const STALE_RUN_BYTES: usize = 2 << 20;
+/// Single-text byte threshold above which `end_commit` resets `parley::LayoutContext` so a giant
+/// paste, log, or code block does not pin multi-MiB Parley scratch buffers across idle commits.
+pub(crate) const LARGE_LAYOUT_CX_TEXT_BYTES: usize = 16 * 1024;
 
 /// Drops what `cache` hasn't used in the last two commits once it outgrows `budget` bytes,
 /// least recently used first. A view's layouts all share the commit it was last shown in, so
@@ -251,6 +254,10 @@ impl TextSystem {
         }
         evict_to(&mut self.elisions, g, STALE_ELISION_BYTES);
         evict_to(&mut self.runs, g, STALE_RUN_BYTES);
+        if self.layout_cx_peak >= LARGE_LAYOUT_CX_TEXT_BYTES {
+            self.layout_cx = parley::LayoutContext::new();
+        }
+        self.layout_cx_peak = 0;
         self.generation = g.wrapping_add(1);
     }
 
@@ -325,12 +332,20 @@ impl TextSystem {
             self.superseded.shrink_to(0);
         }
         self.layout_cx = parley::LayoutContext::new();
+        self.layout_cx_peak = 0;
         self.cluster_scratch.clear();
         self.ink_spans.clear();
         self.coords_scratch.clear();
         shrink_vec(&mut self.cluster_scratch, 64);
         shrink_vec(&mut self.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
+        self.atlas.trim_unused();
+        self.paths.trim();
+        self.windows.trim();
+        self.apple.trim();
+        shrink_map(&mut self.color_glyphs, 16);
+        shrink_vec(&mut self.color_pixels, 16);
+        self.color_icons.trim();
         self.glyph_cache.drop_orphans();
         crate::measure::rest();
     }

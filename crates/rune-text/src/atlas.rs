@@ -7,6 +7,7 @@ pub mod fill_bench;
 pub(crate) mod glyph_cache;
 pub(crate) mod glyph_emit;
 pub mod mask_cache;
+mod trim;
 #[cfg(test)]
 mod tests;
 

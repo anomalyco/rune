@@ -118,3 +118,51 @@ fn total_glyph_entry_cap_stops_unbounded_growth_and_resets_cleanly() {
     assert!(store.begin_frame(false), "next unpinned frame resets full store");
     assert_eq!(store.glyphs.len(), 0);
 }
+
+#[test]
+fn trim_unused_shrinks_post_overflow_outline_texels_and_tables() {
+    let mut store = OutlineStore::default();
+    let big = Built {
+        texels: vec![[1, 0, 0, 0]; WIDTH as usize * 64],
+        bbox: [0.0, 0.0, 10.0, 10.0],
+        upem: 1000.0,
+    };
+    for i in 0..4u32 {
+        assert!(matches!(
+            store.glyph(key(i), || Some(Built { texels: big.texels.clone(), ..big })),
+            Found::Outline(_),
+        ));
+    }
+    let peak_cap = store.texels.capacity();
+    assert!(peak_cap >= WIDTH as usize * 256);
+
+    // Simulate overflow reset leaving texels allocated at peak capacity with used == 1.
+    store.full = true;
+    assert!(store.begin_frame(false));
+    store.dirty = None;
+    store.trim_unused();
+    assert_eq!(store.texels.capacity(), 0, "empty post-reset outline store frees texels");
+    assert_eq!(store.used, 0);
+
+    // Re-grow, reset, add one tiny glyph, and verify 2x-hysteresis shrink preserves the glyph.
+    for i in 0..4u32 {
+        assert!(matches!(
+            store.glyph(key(10 + i), || Some(Built { texels: big.texels.clone(), ..big })),
+            Found::Outline(_),
+        ));
+    }
+    store.full = true;
+    assert!(store.begin_frame(false));
+    store.dirty = None;
+    let Found::Outline(g) = store.glyph(key(99), || Some(built_dummy(7))) else {
+        panic!("small glyph must fit after reset");
+    };
+    let expected = store.texel(g.record);
+    store.trim_unused();
+    assert!(
+        store.texels.capacity() <= 32 * WIDTH as usize * 2,
+        "post-reset outline texels shrunk: cap={}",
+        store.texels.capacity(),
+    );
+    assert_eq!(store.texel(g.record), expected);
+}

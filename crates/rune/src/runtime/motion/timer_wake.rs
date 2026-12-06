@@ -343,6 +343,10 @@ impl FrameState {
         &self.live_only_warnings
     }
 
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_map(&mut self.live_subscriptions, 16);
+    }
+
     #[inline]
     pub(in crate::runtime) fn has_live_subscriptions(&self) -> bool {
         !self.live_subscriptions.is_empty()

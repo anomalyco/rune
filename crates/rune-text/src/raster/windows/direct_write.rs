@@ -167,6 +167,13 @@ impl DirectWrite {
         Some((face.clone()?, mode, em))
     }
 
+    pub(crate) fn trim(&mut self) {
+        self.scratch.clear();
+        if self.scratch.capacity() > 4096 {
+            self.scratch.shrink_to(4096);
+        }
+    }
+
     fn source(&self, font: &FontRef<'_>, blob: &parley::fontique::Blob<u8>, index: u32) -> Option<Source> {
         let data = blob.as_ref();
         // SAFETY: the owner keeps `data` alive for as long as DirectWrite holds the reference,
