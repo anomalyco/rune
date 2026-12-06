@@ -2,7 +2,17 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::prewarm;
+mod policy;
+pub use policy::{
+    prewarm_gpu, prewarm_gpu_on, set_gpu_limits, set_gpu_memory_policy, set_gpu_power_preference,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use policy::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
+pub(crate) use policy::{choose_gpu_backend, discard_prewarm};
+#[cfg(test)]
+pub(super) use policy::{
+    apply_gpu_limits, apply_gpu_memory_policy, apply_gpu_power_preference, choose_then_start,
+};
 
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -250,7 +260,9 @@ impl Gpu {
 
     /// Rune's baseline `wgpu::Limits` for a native adapter: desktop defaults (or downlevel when
     /// the adapter falls short on inter-stage variables, color attachments, workgroup storage, or
-    /// 16 KiB Android GLES UBOs), taking adapter resolution, alignment, and buffer sizes, and
+    /// 16 KiB Android GLES UBOs), taking adapter resolution, alignment, and buffer sizes, clamping
+    /// remaining fields to `adapter_limits` via `or_worse_values_from` (so compute-less GLES ES
+    /// 3.0 adapters with zero compute/storage limits succeed for Rune's fragment renderer), and
     /// capping `max_non_sampler_bindings` at `MAX_VIEWS` (16,384) to limit D3D12 heap commit.
     #[cfg(not(target_arch = "wasm32"))]
     fn required_device_limits_baseline(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
@@ -270,7 +282,10 @@ impl Gpu {
             max_non_sampler_bindings: views,
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-            ..base.using_resolution(adapter_limits.clone()).using_alignment(adapter_limits.clone())
+            ..base
+                .using_resolution(adapter_limits.clone())
+                .using_alignment(adapter_limits.clone())
+                .or_worse_values_from(adapter_limits)
         }
     }
 
@@ -504,6 +519,14 @@ impl Gpu {
         instance
     }
 
+    /// Cached wgpu instance for a specific backend mask (used on Android so Vulkan and GL never
+    /// attach HAL surfaces to the same `ANativeWindow` concurrently).
+    #[cfg(target_os = "android")]
+    pub(crate) fn wgpu_instance_for(backends: wgpu::Backends) -> wgpu::Instance {
+        let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+        Self::wgpu_instance_on(backends, false)
+    }
+
     /// An unlimited wgpu instance with every installed Vulkan driver loaded (used when a Linux
     /// direct-driver instance cannot serve a device or surface and the fallback chain needs to
     /// walk remaining drivers). Identical to `wgpu_instance` on non-Linux platforms.
@@ -666,191 +689,6 @@ impl Gpu {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         pollster::block_on(instance.enumerate_adapters(Self::default_backends()))
     }
-}
-/// Starts the GPU device and Rune's render pipeline on a thread, so they're ready when the first
-/// window opens instead of being made after AppKit starts, which is most of a first launch after
-/// an install or update (when Metal compiles the shaders). Call it first thing in `main`; Rune's
-/// run functions call it too, but only once they start the event loop.
-///
-/// A window or overlay opened at launch picks the result up, waiting for the thread if it's still working;
-/// if none opens, it's dropped. Calling again does nothing. Only on macOS, where any Metal adapter
-/// presents to any window; elsewhere the window's surface decides the adapter, and this does
-/// nothing.
-///
-/// It starts on the backend the app draws with when nothing chose one: Rune's native Metal
-/// backend with the `metal-backend` feature (on by default), wgpu without it. An app that opts
-/// out with `GpuBackend::Wgpu` should call `prewarm_gpu_on(GpuBackend::Wgpu)` instead, so the
-/// thread starts on wgpu rather than on the native backend and starting over.
-pub fn prewarm_gpu() {
-    prewarm::start();
-}
-
-/// Chooses `backend` (as `App::gpu_backend` does), then starts `prewarm_gpu`'s thread on it, so an
-/// app that picks a backend other than the default never prewarms on the default and restarts.
-/// `App::gpu_backend` with the same backend afterwards changes nothing. On iOS it only chooses: call
-/// it before the first `embed::LayerHost` (and `embed::prewarm`). Elsewhere, or without
-/// `metal-backend`, it is `prewarm_gpu`.
-pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
-    choose_then_start(backend, choose_gpu_backend, prewarm::start);
-}
-
-/// `choose` before `start`: a thread started first would run on the old backend.
-pub(super) fn choose_then_start(backend: crate::GpuBackend, choose: impl FnOnce(crate::GpuBackend), start: impl FnOnce()) {
-    choose(backend);
-    start();
-}
-
-/// Makes GPUs from now on with `backend`, process-wide, and restarts a `prewarm_gpu` thread
-/// running on the old backend.
-pub(crate) fn choose_gpu_backend(backend: crate::GpuBackend) {
-    let changed = crate::gpu::backend::choose(backend);
-    #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-    if changed {
-        prewarm::restart();
-    }
-    #[cfg(not(all(target_os = "macos", feature = "metal-backend")))]
-    let _ = changed;
-}
-
-/// Sets the startup GPU suballocation policy for wgpu devices created from now on, process-wide.
-///
-/// Call this before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
-/// [`crate::App::run`] (or use [`crate::App::gpu_memory_policy`]). When the effective policy
-/// changes while a prewarmed or parked GPU is already in flight or waiting, that cached device
-/// is restarted (macOS) or discarded (Windows/Linux) so the next window or overlay creates its
-/// device under the new policy.
-///
-/// Honored by wgpu's D3D12 (Windows) and Vulkan (Linux) suballocators; ignored by Rune's native
-/// Metal backend, wgpu's Metal backend, and browser backends (WebGPU and WebGL2). Does not
-/// affect devices that are already live. In [`crate::GpuMemoryPolicy::Manual`], `block_size`
-/// bounds suballocator block sizes rather than resource sizes: larger textures and buffers
-/// still succeed via dedicated allocations.
-///
-/// # Example
-///
-/// ```no_run
-/// rune::set_gpu_memory_policy(rune::GpuMemoryPolicy::Manual {
-///     block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
-/// });
-/// ```
-pub fn set_gpu_memory_policy(policy: crate::GpuMemoryPolicy) {
-    apply_gpu_memory_policy(policy, crate::gpu::memory::choose, invalidate_prewarm_for_policy);
-}
-
-/// Updates the policy before invalidating any prewarmed or parked GPU so a restarted thread
-/// always reads the new policy.
-pub(super) fn apply_gpu_memory_policy(
-    policy: crate::GpuMemoryPolicy,
-    choose: impl FnOnce(crate::GpuMemoryPolicy) -> bool,
-    invalidate: impl FnOnce(),
-) {
-    if choose(policy) {
-        invalidate();
-    }
-}
-
-/// Customizes the `wgpu::Limits` requested for GPU devices created from now on, process-wide.
-///
-/// `modify(adapter, limits)` receives the adapter's limits and a mutable copy of Rune's baseline
-/// limits. Results are clamped to `[runes_own, adapter]` and feature-gated limits (such as
-/// `max_immediate_size`) remain disabled unless their feature is enabled, so raising limits
-/// cannot fail device creation or drop Rune's own minimums. Call before [`prewarm_gpu`],
-/// [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or [`crate::App::run`] (or use
-/// [`crate::App::gpu_limits`]); any prewarmed or parked GPU is restarted (macOS) or discarded
-/// (Windows/Linux). Live devices keep their existing limits; devices recreated after loss use
-/// the new modifier.
-///
-/// ```no_run
-/// rune::set_gpu_limits(|adapter, limits| {
-///     limits.max_texture_array_layers = adapter.max_texture_array_layers;
-/// });
-/// ```
-pub fn set_gpu_limits(modify: impl Fn(&wgpu::Limits, &mut wgpu::Limits) + Send + Sync + 'static) {
-    apply_gpu_limits(modify, crate::gpu::limits::set, invalidate_prewarm_for_policy);
-}
-
-/// Installs the modifier before invalidating any prewarmed or parked GPU so a restarted thread
-/// always reads the new modifier.
-pub(super) fn apply_gpu_limits<F>(modify: F, install: impl FnOnce(F), invalidate: impl FnOnce()) {
-    install(modify);
-    invalidate();
-}
-
-/// Sets the preferred GPU power class (`wgpu::PowerPreference`) for adapters chosen from now on,
-/// process-wide.
-///
-/// Call this before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
-/// [`crate::App::run`] (or use [`crate::App::gpu_power_preference`]). When the preference
-/// changes while a prewarmed or parked GPU is already in flight or waiting, that cached device
-/// is restarted (macOS) or discarded (Windows/Linux) so the next window or overlay picks its
-/// adapter under the new preference.
-///
-/// On native targets, an explicit preference (`HighPerformance` or `LowPower`) applies after
-/// `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` (so users can still override it via environment
-/// variables) and before the Wayland compositor's device, the primary display's GPU, and the
-/// default `LowPower` fallback. Unlike `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF`, a translucent
-/// window may still move to a GPU that composites alpha and automatic fallback stays enabled.
-/// Passing [`wgpu::PowerPreference::None`] restores Rune's default automatic selection (leaving
-/// the choice to the browser on the web). Live devices keep their existing adapter; devices
-/// recreated after loss follow the active preference.
-///
-/// # Example
-///
-/// ```no_run
-/// rune::set_gpu_power_preference(rune::wgpu::PowerPreference::HighPerformance);
-/// ```
-pub fn set_gpu_power_preference(preference: wgpu::PowerPreference) {
-    apply_gpu_power_preference(
-        preference,
-        crate::gpu::power::choose,
-        invalidate_prewarm_for_policy,
-    );
-}
-
-/// Updates the power preference before invalidating any prewarmed or parked GPU so a restarted
-/// thread always reads the new preference.
-pub(super) fn apply_gpu_power_preference(
-    preference: wgpu::PowerPreference,
-    choose: impl FnOnce(wgpu::PowerPreference) -> bool,
-    invalidate: impl FnOnce(),
-) {
-    if choose(preference) {
-        invalidate();
-    }
-}
-
-fn invalidate_prewarm_for_policy() {
-    #[cfg(target_os = "macos")]
-    prewarm::restart();
-    #[cfg(not(target_os = "macos"))]
-    prewarm::discard();
-}
-
-/// Drops what `prewarm_gpu` made if no window took it.
-pub(crate) fn discard_prewarm() {
-    #[cfg(not(test))]
-    prewarm::discard();
-}
-
-/// Non-blocking early cancellation called when the event loop starts exiting so in-flight GPU
-/// warm-up skips follow-up shader/frame/done work while windows tear down.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn cancel_prewarm() {
-    prewarm::cancel();
-}
-
-
-/// Cancels any in-flight GPU warm-up and waits up to `SHUTDOWN_TIMEOUT` for its worker
-/// threads to exit before process teardown.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn shutdown_prewarm() -> super::warm_machine::ShutdownOutcome {
-    prewarm::shutdown(super::warm_machine::SHUTDOWN_TIMEOUT)
-}
-
-/// Re-opens a cleanly drained warm-up slot when a new event loop starts in the same process.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn reopen_prewarm() {
-    prewarm::reopen();
 }
 
 /// With `alloc-sites` (a measuring build), every heap dump also lists what the device holds by kind

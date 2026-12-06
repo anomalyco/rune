@@ -294,3 +294,83 @@ fn gpu_limits_reach_offscreen_device_and_invalidate_parked_gpu() {
         );
     }
 }
+
+#[test]
+fn required_device_limits_clamps_computeless_gles_adapters_within_caps() {
+    // GLES ES 3.0 SwiftShader adapter without compute shaders (issue #4059): reports zero for all
+    // compute and storage limits, 16 KiB UBOs, and stricter (larger) offset alignment.
+    let gles_es3 = wgpu::Limits {
+        max_uniform_buffer_binding_size: 16_384,
+        max_uniform_buffers_per_shader_stage: 11,
+        max_storage_buffers_per_shader_stage: 0,
+        max_storage_textures_per_shader_stage: 0,
+        max_dynamic_storage_buffers_per_pipeline_layout: 0,
+        max_storage_buffer_binding_size: 0,
+        max_compute_workgroups_per_dimension: 0,
+        max_compute_workgroup_storage_size: 0,
+        max_compute_invocations_per_workgroup: 0,
+        max_compute_workgroup_size_x: 0,
+        max_compute_workgroup_size_y: 0,
+        max_compute_workgroup_size_z: 0,
+        max_vertex_buffer_array_stride: 255,
+        max_buffers_and_acceleration_structures_per_shader_stage: 19,
+        min_uniform_buffer_offset_alignment: 256,
+        min_storage_buffer_offset_alignment: 512,
+        ..wgpu::Limits::downlevel_webgl2_defaults()
+    };
+
+    for (label, adapter) in [
+        ("gles_es3_swiftshader", gles_es3.clone()),
+        ("downlevel_webgl2_defaults", wgpu::Limits::downlevel_webgl2_defaults()),
+    ] {
+        let requested = Gpu::required_device_limits(&adapter, 0);
+        assert_eq!(requested.max_compute_workgroups_per_dimension, 0, "{label}");
+        assert_eq!(requested.max_compute_workgroup_storage_size, 0, "{label}");
+        assert_eq!(requested.max_compute_invocations_per_workgroup, 0, "{label}");
+        assert_eq!(requested.max_compute_workgroup_size_x, 0, "{label}");
+        assert_eq!(requested.max_compute_workgroup_size_y, 0, "{label}");
+        assert_eq!(requested.max_compute_workgroup_size_z, 0, "{label}");
+        assert_eq!(requested.max_storage_buffers_per_shader_stage, 0, "{label}");
+        assert_eq!(requested.max_storage_textures_per_shader_stage, 0, "{label}");
+        assert_eq!(requested.max_dynamic_storage_buffers_per_pipeline_layout, 0, "{label}");
+        assert_eq!(requested.min_storage_buffer_offset_alignment, adapter.min_storage_buffer_offset_alignment, "{label}");
+        assert!(requested.check_limits(&adapter), "{label}: requested limits must never exceed adapter caps");
+        assert!(
+            super::super::gpu_loss::validate_wgpu_limits(&requested).is_ok(),
+            "{label}: clamped GLES 3.0 limits must still satisfy Rune's fragment renderer minimums",
+        );
+    }
+
+    // Adapter whose ONLY shortfall is max_compute_workgroups_per_dimension == 0 (desktop defaults
+    // elsewhere) still clamps compute dispatch dimension to 0 without failing check_limits.
+    let no_dispatch = wgpu::Limits {
+        max_compute_workgroups_per_dimension: 0,
+        ..wgpu::Limits::default()
+    };
+    let requested_no_dispatch = Gpu::required_device_limits_for(&no_dispatch, wgpu::Features::empty());
+    assert_eq!(requested_no_dispatch.max_compute_workgroups_per_dimension, 0);
+    assert!(requested_no_dispatch.check_limits(&no_dispatch));
+
+    // A user set_gpu_limits modifier attempting to raise compute limits on a compute-less GLES
+    // adapter must remain clamped to 0.
+    let base = Gpu::required_device_limits_for(&gles_es3, wgpu::Features::empty());
+    let modified = crate::gpu::limits::apply_with(base, &gles_es3, wgpu::Features::empty(), |_, limits| {
+        limits.max_compute_workgroups_per_dimension = 65_535;
+        limits.max_compute_workgroup_storage_size = 16_384;
+        limits.max_compute_invocations_per_workgroup = 256;
+        limits.min_uniform_buffer_offset_alignment = 64;
+    });
+    assert_eq!(modified.max_compute_workgroups_per_dimension, 0);
+    assert_eq!(modified.max_compute_workgroup_storage_size, 0);
+    assert_eq!(modified.max_compute_invocations_per_workgroup, 0);
+    assert_eq!(modified.min_uniform_buffer_offset_alignment, 256);
+    assert!(modified.check_limits(&gles_es3));
+
+    // Desktop adapters retain default compute limits untouched.
+    let desktop = wgpu::Limits::default();
+    let requested_desktop = Gpu::required_device_limits_for(&desktop, wgpu::Features::empty());
+    assert_eq!(requested_desktop.max_compute_workgroups_per_dimension, desktop.max_compute_workgroups_per_dimension);
+    assert_eq!(requested_desktop.max_compute_workgroup_storage_size, desktop.max_compute_workgroup_storage_size);
+    assert_eq!(requested_desktop.max_compute_invocations_per_workgroup, desktop.max_compute_invocations_per_workgroup);
+    assert!(requested_desktop.check_limits(&desktop));
+}
