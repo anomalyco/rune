@@ -553,6 +553,7 @@ pub(in crate::window) fn classify_latched_wake_event(event: &crate::window::Wake
         WakeEvent::App(_) => LatchedWakeAction::DrainApp,
         WakeEvent::Window(_, WindowRequest::Close | WindowRequest::Hide) => LatchedWakeAction::CloseOrHide,
         WakeEvent::Focus(_)
+        | WakeEvent::Flash(_, _)
         | WakeEvent::Position(_, _)
         | WakeEvent::LogicalPosition(_, _)
         | WakeEvent::OuterFrame(_, _, _)

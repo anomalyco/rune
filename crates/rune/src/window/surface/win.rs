@@ -87,6 +87,15 @@ impl Drop for Win {
     }
 }
 
+/// Maps `WindowHandle::flash(on)` to winit's non-focus-stealing attention hint on non-Windows
+/// platforms (`Informational` for `true`, `None` to clear).
+#[cfg(any(not(target_os = "windows"), test))]
+pub(in crate::window) const fn user_attention_for_flash(
+    on: bool,
+) -> Option<winit::window::UserAttentionType> {
+    if on { Some(winit::window::UserAttentionType::Informational) } else { None }
+}
+
 impl Win {
     /// Windows: its next frame waits for room in the swap chain, and comes when there is (`slot`).
     pub(in crate::window) fn waits_for_slot(&self) -> bool {
@@ -476,6 +485,17 @@ impl Win {
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.native.panel { panel.request_keys(); return; }
         self.window.focus_window();
+    }
+
+    /// Requests (`true`) or clears (`false`) non-focus-stealing user attention without raising,
+    /// unminimizing, or requesting keyboard focus.
+    pub(in crate::window) fn flash(&self, on: bool) {
+        #[cfg(target_os = "windows")]
+        if crate::platform::win32::is_live_window(&self.window) {
+            crate::platform::win32::taskbar::flash(&self.window, on);
+        }
+        #[cfg(not(target_os = "windows"))]
+        self.window.request_user_attention(user_attention_for_flash(on));
     }
 
     /// Whether this window is backed by an adopted macOS `NSPanel`.

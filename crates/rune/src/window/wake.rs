@@ -15,6 +15,8 @@ pub(crate) enum WakeEvent {
     Live(usize),
     Window(usize, WindowRequest),
     Focus(usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    Flash(usize, bool),
     Position(usize, (i32, i32)),
     LogicalPosition(usize, (f64, f64)),
     OuterFrame(usize, (f64, f64), (f32, f32)),

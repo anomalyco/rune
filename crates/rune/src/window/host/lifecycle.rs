@@ -31,6 +31,8 @@ mod appearance;
 mod close;
 mod outer_frame;
 mod show;
+#[cfg(test)]
+pub(in crate::window) use show::flash_applies_in_life;
 
 #[cfg(test)]
 pub(in crate::window) use close::{quit_cleanup_hook_core, should_defer_close_for_quit_cleanup, should_park_released_gpu};
