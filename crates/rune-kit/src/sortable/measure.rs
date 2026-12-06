@@ -14,8 +14,8 @@ use rune::{El, Live, ScrollPos};
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
 use super::virtual_rows::VirtualMeasure;
 
-/// Upper bound on cached list entries across views; once exceeded, stale entries clear and
-/// rebuild cleanly on their next commit.
+/// Upper bound on cached list entries across views; once exceeded, unreferenced entries are
+/// dropped first, clearing the map only if `KEPT` live entries are still held.
 const KEPT: usize = 64;
 
 pub(crate) struct MeasuredItem {
@@ -69,7 +69,10 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
     MEASURES.with(|map| {
         let mut map = map.borrow_mut();
         if map.len() >= KEPT && !map.contains_key(&id) {
-            map.clear();
+            map.retain(|_, measure| Rc::strong_count(measure) > 1);
+            if map.len() >= KEPT {
+                map.clear();
+            }
         }
         map.entry(id)
             .or_insert_with(|| {
@@ -347,4 +350,36 @@ fn rebuild_layout(
     }
     out.truncate(next.len());
     drop_onto.truncate(next.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measures_retains_live_handles_before_falling_back_to_clear() {
+        MEASURES.with(|m| m.borrow_mut().clear());
+        let live = for_list("live-list");
+        for i in 0..KEPT {
+            let stale = for_list(&format!("stale-{i}"));
+            drop(stale);
+        }
+        assert!(
+            Rc::ptr_eq(&for_list("live-list"), &live),
+            "live watched SortableMeasure handle must survive stale eviction"
+        );
+        assert!(
+            MEASURES.with(|m| m.borrow().len()) < KEPT,
+            "stale unreferenced entries should be pruned"
+        );
+
+        // When KEPT live handles are held simultaneously, fall back to clear() to stay bounded.
+        MEASURES.with(|m| m.borrow_mut().clear());
+        let held: Vec<Rc<SortableMeasure>> = (0..KEPT).map(|i| for_list(&format!("held-{i}"))).collect();
+        let overflow = for_list("overflow-list");
+        assert_eq!(MEASURES.with(|m| m.borrow().len()), 1);
+        assert!(Rc::ptr_eq(&for_list("overflow-list"), &overflow));
+        assert!(!Rc::ptr_eq(&for_list("held-0"), &held[0]));
+        drop(held);
+    }
 }
