@@ -434,6 +434,32 @@ pub(crate) fn material_sync_flag(changed: bool, static_frames: &mut u8) -> Optio
     }
 }
 
+/// Whether macOS native material views currently need a synchronous full frame, blocking
+/// `only_loops` and `Gate::QuietTimer`.
+///
+/// Returns `false` once an active synced or legacy material has stayed unchanged for
+/// `STATIC_SETTLE_FRAMES` frames with `presentsWithTransaction` turned off (or when no native
+/// material is active or awaiting its unmount hide and no transaction owner is set). Returns
+/// `true` while activating, settling, re-dirtied, unsynced, awaiting an unmount hide, or while
+/// any `PresentFlag` owner keeps transactions enabled.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn materials_require_sync(
+    mode: Mode,
+    active: bool,
+    has_host: bool,
+    has_shown: bool,
+    static_frames: u8,
+    flag: PresentFlag,
+) -> bool {
+    if flag.written() {
+        return true;
+    }
+    if !active {
+        return has_shown;
+    }
+    mode == Mode::Unsynced || !has_host || static_frames < STATIC_SETTLE_FRAMES
+}
+
 /// The Metal layer's `presentsWithTransaction`, which native materials, a moving window frame,
 /// a live resize, and a newly created window's order-in launch frame all need. One owner, so none
 /// turns it off under another.

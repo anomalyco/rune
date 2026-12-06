@@ -319,3 +319,183 @@ fn presented_retains_capacity_across_idle_moving_idle_transitions() {
     assert!(!Presented::settle(&mut empty, &host.rt, &host.config, true, None, true, false));
     assert!(empty.is_none());
 }
+
+struct MaterialState {
+    kind: crate::SystemMaterial,
+    alt_key: bool,
+    show: bool,
+    show_second: bool,
+    swap_order: bool,
+    offset_x: f32,
+    size: (f32, f32),
+    radius: f32,
+    continuous: bool,
+    opacity: f32,
+    tint_opacity: Option<f32>,
+    zoom: f32,
+    polls: u32,
+    poll_changes: bool,
+}
+
+impl MaterialState {
+    fn new() -> Self {
+        Self {
+            kind: crate::SystemMaterial::Glass,
+            alt_key: false,
+            show: true,
+            show_second: false,
+            swap_order: false,
+            offset_x: 0.0,
+            size: (200.0, 100.0),
+            radius: 16.0,
+            continuous: false,
+            opacity: 1.0,
+            tint_opacity: None,
+            zoom: 1.0,
+            polls: 0,
+            poll_changes: false,
+        }
+    }
+}
+
+fn material_view(s: &MaterialState, cx: &mut Cx<MaterialState>) -> El {
+    cx.zoom(s.zoom);
+    let mut root = el().key("root").size(200.0, 100.0);
+    if !s.show {
+        return root;
+    }
+    let params = match s.tint_opacity {
+        Some(a) => crate::MaterialParams::new().tint_opacity(a),
+        None => crate::MaterialParams::new(),
+    };
+    let primary_key = if s.alt_key { "mat-alt" } else { "mat-a" };
+    let mut primary = el()
+        .key(primary_key)
+        .absolute(s.offset_x, 0.0)
+        .size(s.size.0, s.size.1)
+        .radius(s.radius)
+        .opacity(s.opacity)
+        .system_material_with(s.kind, params);
+    if s.continuous {
+        primary = primary.continuous_corners();
+    }
+    if s.show_second {
+        let secondary = el()
+            .key("mat-b")
+            .absolute(10.0, 10.0)
+            .size(40.0, 20.0)
+            .radius(6.0)
+            .system_material(crate::SystemMaterial::Popover);
+        if s.swap_order {
+            root = root.child(secondary).child(primary);
+        } else {
+            root = root.child(primary).child(secondary);
+        }
+    } else {
+        root = root.child(primary);
+    }
+    root
+}
+
+fn material_poll(s: &mut MaterialState, _: f64, tx: &mut Tx) -> bool {
+    s.polls += 1;
+    tx.wake_after(PERIOD);
+    s.poll_changes
+}
+
+#[test]
+fn presented_tracks_static_system_materials_and_detects_every_change() {
+    let mut rt = Runtime::new(MaterialState::new(), material_view, (200.0, 100.0), Env::new(false, 2.0));
+    rt.transparent = true;
+    rt.paint.set_native_materials(true);
+    rt.frame.set_test_clock(ManualClock::new(1.0 / crate::frame::clock::RESUME_STEP));
+    rt.poll = Some(material_poll);
+    let cfg = config();
+
+    let mut presented = None;
+    let mut presents = 0u32;
+    let step_frame = |rt: &mut Runtime<MaterialState>, presented: &mut Option<Presented>, presents: &mut u32, quiet: bool| -> bool {
+        rt.frame.test_clock_mut().unwrap().step();
+        let animating = rt.frame(crate::frame::clock::RESUME_STEP);
+        if quiet && presented.as_ref().is_some_and(|p| p.unchanged(rt, &cfg, animating, None)) {
+            return false;
+        }
+        let idle = Presented::settle(presented, rt, &cfg, animating, None, true, false);
+        assert!(idle && Presented::is_valid(presented));
+        *presents += 1;
+        true
+    };
+
+    assert!(step_frame(&mut rt, &mut presented, &mut presents, false));
+    assert_eq!(rt.system_materials().len(), 1);
+    assert!(rt.instances.is_empty(), "native material leaves interior empty (no fill instances)");
+
+    // Repeated quiet timer wakes with unchanged material skip present even when poll returns true.
+    for poll_changes in [false, true] {
+        rt.state.poll_changes = poll_changes;
+        let polls_before = rt.state.polls;
+        for _ in 0..3 {
+            let due = rt.wake_deadline().expect("timer armed");
+            let clock = rt.frame.test_clock_mut().unwrap();
+            clock.seek(clock.now().max(due));
+            assert!(!step_frame(&mut rt, &mut presented, &mut presents, true));
+        }
+        assert_eq!(presents, 1);
+        assert_eq!(rt.state.polls, polls_before + 3);
+    }
+    rt.state.poll_changes = false;
+
+    let assert_changed = |rt: &mut Runtime<MaterialState>,
+                          presented: &mut Option<Presented>,
+                          presents: &mut u32,
+                          label: &str,
+                          mutate: fn(&mut MaterialState)| {
+        let before = *presents;
+        rt.update(|s, tx| {
+            mutate(s);
+            tx.instant();
+        });
+        assert!(step_frame(rt, presented, presents, true), "{label} must present even with empty instances");
+        assert_eq!(*presents, before + 1);
+        assert!(!step_frame(rt, presented, presents, true), "{label} rests on the next unchanged wake");
+    };
+
+    assert_changed(&mut rt, &mut presented, &mut presents, "position", |s| s.offset_x = 12.0);
+    assert_changed(&mut rt, &mut presented, &mut presents, "size", |s| s.size = (160.0, 80.0));
+    assert_changed(&mut rt, &mut presented, &mut presents, "radius", |s| s.radius = 8.0);
+    assert_changed(&mut rt, &mut presented, &mut presents, "opacity", |s| s.opacity = 0.5);
+    // Switch away from Glass (which always forces continuous corners) before testing the corner curve flag.
+    assert_changed(&mut rt, &mut presented, &mut presents, "material kind", |s| s.kind = crate::SystemMaterial::Sidebar);
+    assert_changed(&mut rt, &mut presented, &mut presents, "corner curve", |s| s.continuous = true);
+    assert_changed(&mut rt, &mut presented, &mut presents, "owner node id", |s| s.alt_key = true);
+    assert_changed(&mut rt, &mut presented, &mut presents, "params tint_opacity", |s| s.tint_opacity = Some(0.25));
+    assert_changed(&mut rt, &mut presented, &mut presents, "add second material", |s| s.show_second = true);
+    assert_changed(&mut rt, &mut presented, &mut presents, "swap material order", |s| s.swap_order = true);
+    assert_changed(&mut rt, &mut presented, &mut presents, "unmount materials", |s| s.show = false);
+    assert_changed(&mut rt, &mut presented, &mut presents, "remount material", |s| { s.show = true; s.show_second = false; });
+
+    // Changing `window_scale` while holding `env.scale` (`window_scale * zoom`) constant still invalidates.
+    rt.set_viewport((400.0, 200.0), 1.0);
+    rt.update(|s, tx| { s.zoom = 2.0; tx.instant(); });
+    rt.frame(0.0);
+    assert_eq!(rt.env.scale, 2.0);
+    assert_eq!(rt.window_scale(), 1.0);
+    assert!(!presented.as_ref().unwrap().same(&rt, &cfg), "window_scale change alters material points");
+
+    // Invalidate and re-record retains `materials` Vec capacity; composed clears it.
+    Presented::record(&mut presented, &rt, &cfg, false);
+    let (cap, ptr) = {
+        let p = presented.as_ref().unwrap();
+        assert_eq!(p.materials.len(), 1);
+        (p.materials.capacity(), p.materials.as_ptr() as usize)
+    };
+    Presented::invalidate(&mut presented);
+    assert!(presented.as_ref().unwrap().materials.is_empty());
+    assert_eq!(presented.as_ref().unwrap().materials.capacity(), cap);
+    Presented::record(&mut presented, &rt, &cfg, false);
+    let p = presented.as_ref().unwrap();
+    assert_eq!(p.materials.capacity(), cap);
+    assert_eq!(p.materials.as_ptr() as usize, ptr);
+    Presented::record(&mut presented, &rt, &cfg, true);
+    assert!(presented.as_ref().unwrap().materials.is_empty());
+}

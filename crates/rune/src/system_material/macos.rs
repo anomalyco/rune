@@ -11,8 +11,9 @@
 #![allow(unsafe_code)]
 
 use super::{
-    assign, material_sync_flag, slots_match_draws_by, visual_effect_config, MaterialDraw,
-    MaterialSlotState, Mode, PresentFlag, SystemMaterial, MAX_NATIVE_MATERIALS_CAP,
+    assign, material_sync_flag, materials_require_sync, slots_match_draws_by,
+    visual_effect_config, MaterialDraw, MaterialSlotState, Mode, PresentFlag, SystemMaterial,
+    MAX_NATIVE_MATERIALS_CAP,
 };
 use rune_motion::NodeId;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -116,6 +117,20 @@ impl Materials {
 
     /// Whether this frame's elements should leave their interior to native views.
     pub(crate) fn native(&self) -> bool { self.active }
+
+    /// Whether native materials currently require a synchronous full frame (blocking
+    /// `only_loops` and `Gate::QuietTimer`): false once active synced/legacy materials have
+    /// settled for `STATIC_SETTLE_FRAMES` unchanged frames and dropped `presentsWithTransaction`.
+    pub(crate) fn requires_sync(&self) -> bool {
+        materials_require_sync(
+            self.mode,
+            self.active,
+            self.host.is_some(),
+            self.slots.iter().any(|s| s.shown.is_some()),
+            self.static_frames,
+            self.flag.get(),
+        )
+    }
 
     /// Whether `present` would only present: no material views to move with the drawable, and
     /// the layer presents without transactions, so the present can happen on another thread.
