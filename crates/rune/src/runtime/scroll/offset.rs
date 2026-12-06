@@ -26,9 +26,13 @@ pub(crate) struct ScrollRequest {
     pub glide: Option<Spring>,
     pub anchor: ScrollAnchor,
     pub source: crate::ScrollSource,
-    /// True for hand-driven glides (`Tx::scroll_to_with_hand`): releases hover hold, cancels
-    /// any held press in the scrolled viewport, and reports `ScrollSource::Direct` / `by_hand`.
+    /// True for hand-driven glides (`Tx::scroll_to_with_hand` or `ScrollGlide::hand(true)`):
+    /// releases hover hold, cancels any held press in the scrolled viewport, and reports
+    /// `ScrollSource::Direct` / `by_hand`.
     pub hand: bool,
+    /// Whether distant offset glides clamp the starting offset to within `GLIDE_REACH` viewports
+    /// of the target before starting the spring (`true` by default).
+    pub pre_jump: bool,
 }
 
 impl ScrollRequest {
@@ -43,12 +47,19 @@ impl ScrollRequest {
             anchor: ScrollAnchor::None,
             source: crate::ScrollSource::Programmatic,
             hand: false,
+            pre_jump: true,
         }
     }
 
     /// The same request gliding on `spring` instead of jumping.
     pub(crate) fn glide(mut self, spring: Spring) -> Self {
         self.glide = Some(spring);
+        self
+    }
+
+    /// Whether distant offset glides first cut to within `GLIDE_REACH` viewports of the target.
+    pub(crate) fn pre_jump(mut self, on: bool) -> Self {
+        self.pre_jump = on;
         self
     }
 
@@ -76,6 +87,7 @@ impl ScrollRequest {
             anchor,
             source: crate::ScrollSource::Programmatic,
             hand: false,
+            pre_jump: true,
         }
     }
 }
@@ -160,12 +172,14 @@ impl RuntimeCore {
                 // A glide that starts during a wheel's ease keeps the ease's speed.
                 let v = match st.x.motion { XMotion::Glide { v, .. } => v, XMotion::Wheel(c) => c.velocity() as f32, _ => 0.0 };
                 if let Some(spring) = glide && (to.min(st.x.max) - st.x.offset).abs() > 0.5 {
-                    // A long trip cuts to a couple of viewports out first, as a glide to the bottom does.
-                    let reach = scroll_bottom::GLIDE_REACH * view_w;
                     let end = to.min(st.x.max);
-                    let before = st.x.offset;
-                    st.x.offset = st.x.offset.clamp(end - reach, end + reach);
-                    if (st.x.offset - before).abs() > 1e-6 { st.note_source(r.source); }
+                    if r.pre_jump {
+                        // A long trip cuts to a couple of viewports out first, as a glide to the bottom does.
+                        let reach = scroll_bottom::GLIDE_REACH * view_w;
+                        let before = st.x.offset;
+                        st.x.offset = st.x.offset.clamp(end - reach, end + reach);
+                        if (st.x.offset - before).abs() > 1e-6 { st.note_source(r.source); }
+                    }
                     st.x.motion = XMotion::Glide { v: retarget_v(spring, st.x.offset, v, end), aim: to, direct: r.hand };
                     started_glide = true;
                 } else {
@@ -177,11 +191,13 @@ impl RuntimeCore {
                 st.fold_slack();
                 let to = f64::from(y).max(0.0);
                 if let Some(spring) = glide && (to.min(st.max) - st.offset).abs() > 0.5 {
-                    let reach = scroll_bottom::GLIDE_REACH * view_h;
                     let end = to.min(st.max);
-                    let before = st.offset;
-                    st.offset = st.offset.clamp(end - reach, end + reach);
-                    if (st.offset - before).abs() > 1e-6 { st.note_source(r.source); }
+                    if r.pre_jump {
+                        let reach = scroll_bottom::GLIDE_REACH * view_h;
+                        let before = st.offset;
+                        st.offset = st.offset.clamp(end - reach, end + reach);
+                        if (st.offset - before).abs() > 1e-6 { st.note_source(r.source); }
+                    }
                     let v = retarget_v(spring, st.offset, st.glide().or_else(|| st.mode.wheel().map(|c| c.velocity() as f32)).unwrap_or(0.0), end);
                     st.mode = st.mode.to_glide_with(v, GlideTo::Offset(to), r.hand);
                     started_glide = true;
