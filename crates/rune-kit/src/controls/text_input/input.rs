@@ -291,6 +291,34 @@ impl TextInput {
         self.copy_acts.press_tx(f);
         self
     }
+    pub(crate) fn on_edit_lens(mut self, lens: rune::EditLens) -> Self {
+        self.edits.edit_lens(lens);
+        self
+    }
+    pub(crate) fn on_change_handler(mut self, handler: rune::TxHandler) -> Self {
+        self.edits.change_handler(handler);
+        self
+    }
+    pub(crate) fn on_submit_handler(mut self, handler: rune::TxHandler) -> Self {
+        self.edits.submit_handler(handler);
+        self
+    }
+    pub(crate) fn on_key_handler(mut self, handler: rune::KeyHandler) -> Self {
+        self.edits.key_handler(handler);
+        self
+    }
+    pub(crate) fn on_input_paste_handler(mut self, handler: rune::InputPasteHandler) -> Self {
+        self.edits.paste_handler(handler);
+        self
+    }
+    pub(crate) fn on_blur_handler(mut self, handler: rune::TxHandler) -> Self {
+        self.edits.blur_handler(handler);
+        self
+    }
+    pub(crate) fn on_focus_change_handler(mut self, handler: rune::BoolHandler) -> Self {
+        self.edits.focus_change_handler(handler);
+        self
+    }
     field_hook_forwarders!("TextInput::new(&s.edit)");
     rich_forwarders!();
 

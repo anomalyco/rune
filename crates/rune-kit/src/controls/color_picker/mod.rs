@@ -2,7 +2,6 @@
 //! suggested swatches, an eyedropper toggle, an optional footer slot, and localisable labels, all
 //! working in [`Hsv`].
 
-mod bind;
 mod input;
 mod wiring;
 
@@ -10,36 +9,27 @@ use std::cell::Cell;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
-use rune::{Color, El, Shadow, TextEdit, TextStyle, Tx, col, el, row, text};
-
-use self::bind::{
-    Bind, ChangeFn, Erased, InputsLensFn, LensFn, erase_inputs_lens, erase_lens, state,
-    typed,
-};
+use rune::{Color, EditLens, El, Shadow, TextEdit, TextStyle, Tx, TxHandler, col, el, row, text};
 use rune_headless::color_picker::{ColorLabelsFn as LabelsFn, resolve_label as resolve};
 #[cfg(test)]
 use rune_headless::color_picker::{COLOR_STEP as STEP, pack_sv as pack, snap_unit as snap, unpack_sv as unpack};
 pub use rune_headless::{ColorFormat, ColorPickerLabel, Hsv};
 
 pub use self::input::ColorInputState;
-use self::wiring::Wiring;
+use self::wiring::{ChangeFn, InputsLens, Wiring, pin_lens};
 use crate::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, NumberField, NumberFieldState,
     State, TextInput, glyphs, headless,
 };
 
-type ButtonFn = Box<dyn FnOnce(IconButton) -> IconButton>;
-type EditFn = Box<dyn FnOnce(TextInput) -> TextInput>;
-
 struct HexField {
     edit: TextEdit,
-    lens: LensFn,
-    bind_edit: EditFn,
+    lens: EditLens,
 }
 
 struct InputsField {
     state: ColorInputState,
-    lens: InputsLensFn,
+    lens: InputsLens,
 }
 
 /// A colour picker: drag or arrow through a square of every saturation (across) and brightness
@@ -93,9 +83,8 @@ pub struct ColorPicker {
     cancel: Option<ChangeFn>,
     hex: Option<HexField>,
     inputs: Option<InputsField>,
-    eyedropper: Option<(bool, ButtonFn)>,
+    eyedropper: Option<(bool, TxHandler)>,
     labels: Option<LabelsFn>,
-    bind: Option<Rc<dyn Bind>>,
 }
 
 const STRIP_H: f32 = 12.0;
@@ -121,7 +110,6 @@ impl ColorPicker {
             inputs: None,
             eyedropper: None,
             labels: None,
-            bind: None,
         }
     }
 
@@ -172,8 +160,7 @@ impl ColorPicker {
     /// square's and strip's live values), each key step, a swatch press, and valid hex or RGB
     /// edits in [`Self::hex_field`] / [`Self::inputs`].
     pub fn on_change<S: 'static>(mut self, f: impl Fn(&mut S, Hsv, &mut Tx) + 'static) -> Self {
-        self.change = Some(Rc::new(move |s: &mut Erased, hsv, tx: &mut Tx| f(state::<S>(s), hsv, tx)));
-        self.bind = Some(typed::<S>());
+        self.change = Some(Rc::new(move |s, hsv, tx| f(s.downcast::<S>(), hsv, tx)));
         self
     }
 
@@ -185,8 +172,7 @@ impl ColorPicker {
     /// [`Self::on_change`] still receives live updates (including the final drag release value,
     /// immediately before `on_commit`).
     pub fn on_commit<S: 'static>(mut self, f: impl Fn(&mut S, Hsv, &mut Tx) + 'static) -> Self {
-        self.commit = Some(Rc::new(move |s: &mut Erased, hsv, tx: &mut Tx| f(state::<S>(s), hsv, tx)));
-        self.bind = Some(typed::<S>());
+        self.commit = Some(Rc::new(move |s, hsv, tx| f(s.downcast::<S>(), hsv, tx)));
         self
     }
 
@@ -194,8 +180,7 @@ impl ColorPicker {
     /// lost pointer), after restoring the starting colour through [`Self::on_change`] and syncing
     /// input fields. [`Self::on_commit`] is not called on cancel.
     pub fn on_cancel<S: 'static>(mut self, f: impl Fn(&mut S, Hsv, &mut Tx) + 'static) -> Self {
-        self.cancel = Some(Rc::new(move |s: &mut Erased, hsv, tx: &mut Tx| f(state::<S>(s), hsv, tx)));
-        self.bind = Some(typed::<S>());
+        self.cancel = Some(Rc::new(move |s, hsv, tx| f(s.downcast::<S>(), hsv, tx)));
         self
     }
 
@@ -213,12 +198,8 @@ impl ColorPicker {
         edit: &TextEdit,
         lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
     ) -> Self {
-        let lens = Rc::new(lens);
-        let typed_lens = Rc::clone(&lens);
-        let bind_edit: EditFn = Box::new(move |t: TextInput| t.on_edit(move |s: &mut S| typed_lens(s)));
-        self.hex = Some(HexField { edit: edit.clone(), lens: erase_lens::<S>(move |s| lens(s)), bind_edit });
+        self.hex = Some(HexField { edit: edit.clone(), lens: EditLens::new(lens) });
         self.inputs = None;
-        self.bind = Some(typed::<S>());
         self
     }
 
@@ -237,10 +218,9 @@ impl ColorPicker {
     ) -> Self {
         self.inputs = Some(InputsField {
             state: input_state.clone(),
-            lens: erase_inputs_lens::<S>(lens),
+            lens: Rc::new(pin_lens(move |s| lens(s.downcast::<S>()))),
         });
         self.hex = None;
-        self.bind = Some(typed::<S>());
         self
     }
 
@@ -249,7 +229,7 @@ impl ColorPicker {
     /// draws), sets the colour it picks in its own state, and calls [`ColorPicker::sync_hex`] or
     /// [`ColorPicker::sync_inputs`] if it has value fields.
     pub fn eyedropper<S: 'static>(mut self, active: bool, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.eyedropper = Some((active, Box::new(move |b: IconButton| b.on_press_tx(f))));
+        self.eyedropper = Some((active, TxHandler::new(f)));
         self
     }
 
@@ -279,13 +259,17 @@ impl ColorPicker {
             .labels_rc(self.labels.clone());
         let hsv = picker.hsv();
         let labels = self.labels.as_ref();
-        let live = self.bind.as_ref().filter(|_| !self.disabled).map(|b| Wiring {
-            bind: Rc::clone(b),
+        let has_wiring = self.change.is_some()
+            || self.commit.is_some()
+            || self.cancel.is_some()
+            || self.hex.is_some()
+            || self.inputs.is_some();
+        let live = (!self.disabled && has_wiring).then(|| Wiring {
             live: Rc::new(Cell::new(hsv)),
             change: self.change.clone(),
             commit: self.commit.clone(),
             cancel: self.cancel.clone(),
-            lens: self.hex.as_ref().map(|x| Rc::clone(&x.lens)),
+            lens: self.hex.as_ref().map(|x| x.lens.clone()),
             inputs_lens: self.inputs.as_ref().map(|x| Rc::clone(&x.lens)),
         });
         if let Some(wire) = &live {
@@ -389,7 +373,7 @@ fn build_tools(
     live: Option<&Wiring>,
     inputs: Option<InputsField>,
     hex: Option<HexField>,
-    eyedropper: Option<(bool, ButtonFn)>,
+    eyedropper: Option<(bool, TxHandler)>,
 ) -> Option<El> {
     if inputs.is_none() && hex.is_none() && eyedropper.is_none() {
         return None;
@@ -484,15 +468,14 @@ fn build_tools(
                 .width(Some((w - ROW_H - 8.0 - button_w).max(48.0)))
                 .disabled(disabled);
             if let Some(wire) = live {
-                field = (hex.bind_edit)(field);
-                field = wire.hex(field, Rc::clone(&hex.lens));
+                field = wire.hex(field, hex.lens);
             }
             r = r.child(field.build(k).key("hex"));
         }
         r
     };
 
-    if let Some((active, bind_press)) = eyedropper {
+    if let Some((active, on_press)) = eyedropper {
         let mut b = IconButton::new(&glyphs::EYEDROPPER)
             .variant(IconButtonVariant::Ghost)
             .control_size(crate::ControlSize::Large)
@@ -503,7 +486,7 @@ fn build_tools(
         }
         b = b.disabled(disabled);
         if !disabled {
-            b = bind_press(b);
+            b = b.on_press_handler(on_press);
         }
         tools = tools.child(b.build(k).key("eyedropper").checked(active));
     }

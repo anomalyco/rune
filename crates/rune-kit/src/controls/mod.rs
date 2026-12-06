@@ -82,7 +82,6 @@ pub(crate) mod actions;
 pub(crate) mod checkbox;
 pub(crate) mod color_picker;
 pub(crate) mod date_picker;
-pub(crate) mod erased;
 pub(crate) mod field;
 pub(crate) mod find_bar;
 pub(crate) mod link;

@@ -17,7 +17,6 @@
 //! # ;
 //! ```
 
-mod bind;
 mod brackets;
 mod edit;
 mod gutter;
@@ -31,17 +30,12 @@ mod view;
 
 use std::hash::Hash;
 use std::panic::Location;
-use std::rc::Rc;
 
 use rune::{
-    CaretStyle, ClipboardContent, Color, FieldMenuContext, InputPress, KeyEvent, LineFill,
-    PointerPress,
-    PopupMenu, SelectionStyle, Span, TextEdit, TextStyle, Tx,
-};
-
-use self::bind::{
-    Bind, CopyFn, FieldMenuBuildFn, FieldMenuPickFn, FocusFn, InputPressFn, KeyFn, LensFn,
-    PasteFn, SecondaryFn, TxFn, erase_lens, state, typed,
+    BoolHandler, CaretStyle, ClipboardContent, Color, EditLens, FieldMenuBuildHandler,
+    FieldMenuContext, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPress,
+    InputPressHandler, KeyEvent, KeyHandler, LineFill, PointerHandler, PointerPress, PopupMenu,
+    SelectionStyle, Span, TextEdit, TextStyle, Tx, TxHandler,
 };
 use self::highlight::HighlightSource;
 use crate::syntax::{Highlight, Highlighter, SyntaxTheme, hash_of};
@@ -120,20 +114,19 @@ pub struct CodeEditor {
     pub(super) caret_style: Option<CaretStyle>,
     pub(super) selection_color: Option<Color>,
     pub(super) selection_style: Option<SelectionStyle>,
-    bind: Option<Rc<dyn Bind>>,
-    pub(super) lens: Option<LensFn>,
-    pub(super) on_submit: Option<TxFn>,
-    pub(super) on_key: Option<KeyFn>,
-    pub(super) on_change: Option<TxFn>,
-    pub(super) on_selection: Option<TxFn>,
-    pub(super) on_input_press: Option<InputPressFn>,
-    pub(super) on_paste: Option<PasteFn>,
-    pub(super) on_copy: Option<CopyFn>,
-    pub(super) on_secondary: Option<SecondaryFn>,
-    pub(super) field_menu: Option<(FieldMenuBuildFn, FieldMenuPickFn)>,
+    pub(super) lens: Option<EditLens>,
+    pub(super) on_submit: Option<TxHandler>,
+    pub(super) on_key: Option<KeyHandler>,
+    pub(super) on_change: Option<TxHandler>,
+    pub(super) on_selection: Option<TxHandler>,
+    pub(super) on_input_press: Option<InputPressHandler>,
+    pub(super) on_paste: Option<InputPasteHandler>,
+    pub(super) on_copy: Option<InputCopyHandler>,
+    pub(super) on_secondary: Option<PointerHandler>,
+    pub(super) field_menu: Option<(FieldMenuBuildHandler, FieldMenuPickHandler)>,
     pub(super) field_menu_disabled: bool,
-    pub(super) on_blur: Option<TxFn>,
-    pub(super) on_focus_change: Option<FocusFn>,
+    pub(super) on_blur: Option<TxHandler>,
+    pub(super) on_focus_change: Option<BoolHandler>,
 }
 
 impl CodeEditor {
@@ -184,7 +177,6 @@ impl CodeEditor {
             caret_style: None,
             selection_color: None,
             selection_style: None,
-            bind: None,
             lens: None,
             on_submit: None,
             on_key: None,
@@ -515,15 +507,13 @@ impl CodeEditor {
         mut self,
         f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
     ) -> Self {
-        self.bind = Some(typed::<S>());
-        self.lens = Some(erase_lens(f));
+        self.lens = Some(EditLens::new(f));
         self
     }
 
     /// Called on submit (`Cmd/Ctrl+Enter`). Skipped when disabled.
     pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
-        self.on_submit = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self.on_submit = Some(TxHandler::new(f));
         self
     }
 
@@ -533,22 +523,19 @@ impl CodeEditor {
         mut self,
         f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
-        self.on_key = Some(Rc::new(move |s, ev, tx| f(state::<S>(s), ev, tx)));
+        self.on_key = Some(KeyHandler::new(f));
         self
     }
 
     /// Called after the buffer text changes (from both default editing and built-in code shortcuts).
     pub fn on_change<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
-        self.on_change = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self.on_change = Some(TxHandler::new(f));
         self
     }
 
     /// Called after caret or selection changes.
     pub fn on_input_selection<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
-        self.on_selection = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self.on_selection = Some(TxHandler::new(f));
         self
     }
 
@@ -559,8 +546,7 @@ impl CodeEditor {
         mut self,
         f: impl Fn(&mut S, &InputPress, &mut Tx) -> bool + 'static,
     ) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
-        self.on_input_press = Some(Rc::new(move |s, p, tx| f(state::<S>(s), p, tx)));
+        self.on_input_press = Some(InputPressHandler::new(f));
         self
     }
 
@@ -569,8 +555,7 @@ impl CodeEditor {
         mut self,
         f: impl Fn(&mut S, &ClipboardContent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
-        self.on_paste = Some(Rc::new(move |s, c, tx| f(state::<S>(s), c, tx)));
+        self.on_paste = Some(InputPasteHandler::new(f));
         self
     }
 
@@ -579,8 +564,7 @@ impl CodeEditor {
         mut self,
         f: impl Fn(&mut S, bool, &mut Tx) -> Option<ClipboardContent> + 'static,
     ) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
-        self.on_copy = Some(Rc::new(move |s, cut, tx| f(state::<S>(s), cut, tx)));
+        self.on_copy = Some(InputCopyHandler::new(f));
         self
     }
 
@@ -589,8 +573,7 @@ impl CodeEditor {
         mut self,
         f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static,
     ) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
-        self.on_secondary = Some(Rc::new(move |s, p, tx| f(state::<S>(s), p, tx)));
+        self.on_secondary = Some(PointerHandler::new(move |s: &mut S, p, tx| f(s, p.window(), tx)));
         self
     }
 
@@ -600,10 +583,9 @@ impl CodeEditor {
         build: impl Fn(&mut S, &FieldMenuContext, PopupMenu) -> PopupMenu + 'static,
         on_pick: impl Fn(&mut S, &str, &FieldMenuContext, &mut Tx) + 'static,
     ) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
         self.field_menu = Some((
-            Rc::new(move |s, ctx, menu| build(state::<S>(s), ctx, menu)),
-            Rc::new(move |s, id, ctx, tx| on_pick(state::<S>(s), id, ctx, tx)),
+            FieldMenuBuildHandler::new(build),
+            FieldMenuPickHandler::new(on_pick),
         ));
         self
     }
@@ -617,15 +599,13 @@ impl CodeEditor {
 
     /// Called when the focused inner editor loses focus.
     pub fn on_blur<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
-        self.on_blur = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self.on_blur = Some(TxHandler::new(f));
         self
     }
 
     /// Called with `true`/`false` when focus enters or leaves the editor inside the window.
     pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.bind.get_or_insert_with(typed::<S>);
-        self.on_focus_change = Some(Rc::new(move |s, focused, tx| f(state::<S>(s), focused, tx)));
+        self.on_focus_change = Some(BoolHandler::new(f));
         self
     }
 
