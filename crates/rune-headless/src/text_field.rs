@@ -305,6 +305,14 @@ impl TextField {
         self
     }
 
+    /// Inserts a newline on plain `Return` and submits on primary+`Return` (`⌘Return` on
+    /// macOS/iOS, `Ctrl+Return` elsewhere) for multi-line fields
+    /// ([`El::return_inserts_newline`]). Off by default (`false`).
+    pub fn return_inserts_newline(mut self, on: bool) -> Self {
+        self.edits.visual(move |e| e.return_inserts_newline(on));
+        self
+    }
+
     /// Accessible name (`aria-label`). When empty or absent, the placeholder text names the field.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());

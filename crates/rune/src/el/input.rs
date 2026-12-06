@@ -259,6 +259,7 @@ pub struct InputSpec {
     pub(crate) model_flags: InputModelFlags,
     pub(crate) revealed_override: Option<bool>,
     pub(crate) line_home_end_override: Option<bool>,
+    pub(crate) return_inserts_newline_override: Option<bool>,
     pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
     pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
     pub(crate) byte_order_override: Option<bool>,
@@ -346,8 +347,8 @@ impl std::fmt::Debug for InputSpec {
 ///
 /// Multi-line by default (see [`El::single_line`]). Plain Return in a paragraph submits (calling
 /// [`El::on_submit`], or pressing the [`El::default_button`] when none is set) while Shift+Return
-/// and Option+Return insert a line break; a document editor that wants plain Return to break
-/// paragraphs attaches `.on_submit(|s, _| s.field.insert("\n"))`.
+/// and Option+Return insert a line break; pass [`.return_inserts_newline(true)`](El::return_inserts_newline)
+/// for document-style editing where plain Return breaks paragraphs and primary+Return submits.
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     let model_flags = InputModelFlags::of(edit);
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
@@ -384,6 +385,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         model_flags,
         revealed_override: None,
         line_home_end_override: None,
+        return_inserts_newline_override: None,
         concealed_override: None,
         replacements_override: None,
         byte_order_override: None,
@@ -562,6 +564,18 @@ impl El {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.edit.set_line_home_end(on);
             input.line_home_end_override = Some(on);
+        }
+        self
+    }
+    /// Insert a newline on plain `Return` (`Key::Enter`) in a multi-line text field instead of
+    /// submitting, and submit on the platform's primary shortcut modifier plus `Return`
+    /// (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere). Single-line fields still submit on
+    /// `Return`, and active IME compositions keep `Return` to commit composition. Off by default
+    /// (`false`, chat-composer semantics); applies as a view override without mutating app state.
+    pub fn return_inserts_newline(mut self, on: bool) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.edit.set_return_inserts_newline(on);
+            input.return_inserts_newline_override = Some(on);
         }
         self
     }

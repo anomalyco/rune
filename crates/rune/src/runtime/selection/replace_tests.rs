@@ -363,17 +363,20 @@ fn edit_override_guard_and_panicking_paste_hook_restore_all_overrides() {
                 replacements: Some(vec![(4..6, "YY".into())]),
                 byte_order: Some(true),
                 input_budget: None,
+                return_inserts_newline: Some(true),
             },
         );
         assert_eq!(g.concealed(), &[2..4]);
         assert_eq!(g.replacements().len(), 1);
         assert!(g.is_byte_order());
+        assert!(g.return_inserts_newline());
         panic!("simulated edit panic");
     }));
     assert!(unwound.is_err());
     assert_eq!(edit.concealed(), &[0..1]);
     assert_eq!(edit.replacements(), &[(1..2, "X".to_owned())]);
     assert!(!edit.is_byte_order());
+    assert!(!edit.return_inserts_newline());
 
     // 2. End-to-end runtime `on_input_paste` panic caught by `recover_panics(true)` restores `s.edit`.
     struct PastePanicState {

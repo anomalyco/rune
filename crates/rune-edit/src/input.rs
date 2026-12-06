@@ -6,6 +6,24 @@ use super::*;
 use rune_text::{Flow, Ink, TextFlow};
 
 impl TextEdit {
+    /// Whether plain `Return` inserts a newline in a multi-line field and primary+`Return`
+    /// (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere) submits. Off (`false`) by default.
+    pub fn return_inserts_newline(&self) -> bool {
+        self.return_inserts_newline
+    }
+
+    /// Opt into document-editor `Return` semantics on a multi-line field: plain `Return` inserts
+    /// a newline and primary+`Return` (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere) submits.
+    pub fn set_return_inserts_newline(&mut self, on: bool) {
+        self.return_inserts_newline = on;
+    }
+
+    /// Builder form of [`Self::set_return_inserts_newline`].
+    pub fn with_return_inserts_newline(mut self, on: bool) -> Self {
+        self.return_inserts_newline = on;
+        self
+    }
+
     fn insert_newline(&mut self, block_for_new_line: Block, soft: bool) {
         if self.secure || self.is_single_line() {
             return;
@@ -165,47 +183,26 @@ impl TextEdit {
                     } else {
                         self.replace(self.range(), "\n", EditKind::LineBreak);
                     }
+                } else if self.return_inserts_newline {
+                    match classify_return_newline_on(m, KeyPlatform::current()) {
+                        ReturnNewlineAction::Submit => out.submit = true,
+                        ReturnNewlineAction::InsertNewline => {
+                            if !self.secondary.is_empty() {
+                                self.multi_insert("\n", EditKind::LineBreak, EditOrigin::User);
+                            } else {
+                                self.enter_single_caret(m, true);
+                            }
+                        }
+                        ReturnNewlineAction::Ignore => {}
+                    }
                 } else if !self.secondary.is_empty() {
                     if m.shift || m.alt {
                         self.multi_insert("\n", EditKind::LineBreak, EditOrigin::User);
                     } else {
                         out.submit = true;
                     }
-                } else {
-                    let (a, b) = self.range();
-                    let line_idx = self.line_of_byte(a);
-                    let blk = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
-                    let line_range = self.line_range(line_idx);
-                    if m.shift && self.rich {
-                        // Shift+Return: soft line break keeping the current paragraph's block
-                        // (rules are standalone dividers and always break into a paragraph).
-                        if blk == Block::Rule {
-                            self.insert_newline(Block::Paragraph, false);
-                        } else {
-                            self.insert_newline(blk, true);
-                        }
-                    } else if m.shift || m.alt {
-                        let next_blk = if blk == Block::Rule { Block::Paragraph } else { blk };
-                        self.insert_newline(next_blk, false);
-                    } else {
-                        let empty = a == b && line_range.is_empty();
-                        match blk {
-                            Block::Code | Block::Bullet(_) | Block::Numbered(_) | Block::Quote => {
-                                let next_is_code = self.blocks.get(line_idx + 1) == Some(&Block::Code);
-                                if empty && !continues_on_empty_line(blk, next_is_code) {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(blk, false);
-                                }
-                            }
-                            // A heading's Return starts a paragraph whether or not it is empty;
-                            // an empty one leaves the heading.
-                            Block::Heading(_) if empty => self.set_block(Block::Paragraph),
-                            Block::Heading(_) => self.insert_newline(Block::Paragraph, false),
-                            Block::Rule => self.insert_newline(Block::Paragraph, false),
-                            Block::Paragraph => out.submit = true,
-                        }
-                    }
+                } else if self.enter_single_caret(m, false) {
+                    out.submit = true;
                 }
             }
             Key::Tab if read_only => {}
@@ -723,6 +720,60 @@ impl TextEdit {
         self.record_change_with_shifts(before, EditKind::Other, &shifts);
         EditOutcome::default()
     }
+}
+
+impl TextEdit {
+    fn enter_single_caret(&mut self, m: Mods, newline_in_paragraph: bool) -> bool {
+        let (a, b) = self.range();
+        let line_idx = self.line_of_byte(a);
+        let blk = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
+        let line_range = self.line_range(line_idx);
+        if m.shift && self.rich {
+            // Shift+Return: soft line break keeping the current paragraph's block
+            // (rules are standalone dividers and always break into a paragraph).
+            if blk == Block::Rule { self.insert_newline(Block::Paragraph, false); }
+            else { self.insert_newline(blk, true); }
+            return false;
+        }
+        if m.shift || m.alt {
+            let next_blk = if blk == Block::Rule { Block::Paragraph } else { blk };
+            self.insert_newline(next_blk, false);
+            return false;
+        }
+        let empty = a == b && line_range.is_empty();
+        match blk {
+            Block::Code | Block::Bullet(_) | Block::Numbered(_) | Block::Quote => {
+                let next_is_code = self.blocks.get(line_idx + 1) == Some(&Block::Code);
+                if empty && !continues_on_empty_line(blk, next_is_code) {
+                    self.set_block(Block::Paragraph);
+                } else {
+                    self.insert_newline(blk, false);
+                }
+            }
+            // A heading's Return starts a paragraph whether or not it is empty; empty leaves it.
+            Block::Heading(_) if empty => self.set_block(Block::Paragraph),
+            Block::Heading(_) | Block::Rule => self.insert_newline(Block::Paragraph, false),
+            Block::Paragraph if newline_in_paragraph => self.insert_newline(Block::Paragraph, false),
+            Block::Paragraph => return true,
+        }
+        false
+    }
+}
+
+/// Action for `Key::Enter` on a non-secure, multi-line field when `return_inserts_newline` is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReturnNewlineAction {
+    Submit,
+    InsertNewline,
+    Ignore,
+}
+
+/// Classifies `Key::Enter` modifiers under `platform` conventions for `return_inserts_newline`.
+pub(crate) fn classify_return_newline_on(m: Mods, platform: KeyPlatform) -> ReturnNewlineAction {
+    let bits = held(m, platform);
+    if bits == PRIMARY { ReturnNewlineAction::Submit }
+    else if bits & !(SHIFT | ALT) == 0 { ReturnNewlineAction::InsertNewline }
+    else { ReturnNewlineAction::Ignore }
 }
 
 /// Whether Return on a block's empty line continues the block rather than ending it.

@@ -75,6 +75,31 @@ impl TextArea {
         self.edits.visual(move |e| e.line_home_end(on));
         self
     }
+    /// Insert a newline on plain `Return` instead of submitting, and submit on the platform's
+    /// primary shortcut modifier plus `Return` (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere)
+    /// ([`El::return_inserts_newline`](rune::El::return_inserts_newline)). Active IME compositions
+    /// still reserve `Return` to commit composition. Off by default (`false`, chat-composer
+    /// semantics).
+    ///
+    /// ```
+    /// # use rune::{TextEdit, Tx};
+    /// # use rune_kit::{Kit, TextArea};
+    /// # struct App { body: TextEdit }
+    /// # impl App { fn send(&mut self, _: &mut Tx) {} }
+    /// # let s = App { body: TextEdit::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// TextArea::new(&s.body)
+    ///     .return_inserts_newline(true)
+    ///     .on_edit(|s: &mut App| &mut s.body)
+    ///     .on_submit(|s: &mut App, tx: &mut Tx| s.send(tx))
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn return_inserts_newline(mut self, on: bool) -> Self {
+        self.edits.visual(move |e| e.return_inserts_newline(on));
+        self
+    }
     /// Scroll enclosing scroll viewports (including this field's internal [`Self::auto_grow`] or
     /// [`Self::max_height`] viewport) to bring the caret into view when the field gains focus
     /// ([`El::reveal_caret_on_focus`](rune::El::reveal_caret_on_focus)). Off by default (`false`).
