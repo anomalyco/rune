@@ -262,3 +262,60 @@ fn magnitude_trend_compares_padded_fractions_and_grouped_integers_accurately() {
     assert_eq!(mag("$1,234.50").trend(&mag("$1,234.501")), 1);
     assert_eq!(mag("$1,234.501").trend(&mag("$1,234.5")), -1);
 }
+
+#[test]
+fn memory_isolates_same_key_across_runtimes_on_one_thread() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct State {
+        text: &'static str,
+        last: Rc<RefCell<Option<(u64, memory::Wheel)>>>,
+    }
+
+    fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let p = memory::plan("shared-rt-key", s.text, FONT, OPTS);
+        let w = wheel_of(&p, "n0d0").clone();
+        *s.last.borrow_mut() = Some((rune::current_runtime_id(), w));
+        rune::el()
+    }
+
+    let last_a = Rc::new(RefCell::new(None));
+    let last_b = Rc::new(RefCell::new(None));
+    let mut rt_a = rune::Runtime::new(
+        State { text: "1", last: last_a.clone() },
+        view,
+        (200.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+    let mut rt_b = rune::Runtime::new(
+        State { text: "5", last: last_b.clone() },
+        view,
+        (200.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+
+    rt_a.frame(0.0);
+    let (id_a, wa1) = last_a.borrow().clone().unwrap();
+    assert_ne!(id_a, 0);
+    assert_eq!((wa1.base, wa1.target, wa1.moved, wa1.rolls), (1, 1, 0, 0));
+
+    // A second runtime on the same thread using the same key starts fresh rather than rolling from rt_a.
+    rt_b.frame(0.0);
+    let (id_b, wb1) = last_b.borrow().clone().unwrap();
+    assert_ne!(id_b, 0);
+    assert_ne!(id_a, id_b);
+    assert_eq!((wb1.base, wb1.target, wb1.moved, wb1.rolls), (5, 5, 0, 0));
+
+    // Updating rt_a rolls from its own previous "1" -> "2", unaffected by rt_b's "5".
+    rt_a.update(|s, _| s.text = "2");
+    rt_a.frame(0.0);
+    let (_, wa2) = last_a.borrow().clone().unwrap();
+    assert_eq!((wa2.base, wa2.target, wa2.moved, wa2.rolls), (1, 2, 1, 1));
+
+    // Updating rt_b rolls from its own previous "5" -> "6", unaffected by rt_a's "2".
+    rt_b.update(|s, _| s.text = "6");
+    rt_b.frame(0.0);
+    let (_, wb2) = last_b.borrow().clone().unwrap();
+    assert_eq!((wb2.base, wb2.target, wb2.moved, wb2.rolls), (5, 6, 1, 1));
+}

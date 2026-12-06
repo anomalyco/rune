@@ -39,6 +39,7 @@ thread_local! {
         RefCell::new(HashMap::new())
     };
     static WRAP_ROWS: RefCell<Budget<u64, WrapRowsEntry>> = {
+        rune::register_thread_rest_hook(rest_gutter_caches);
         RefCell::new(Budget::new(WRAP_ROWS_BUDGET))
     };
 }
@@ -592,5 +593,56 @@ impl<'a> LineNumberGutter<'a> {
         );
         let active_bg = self.active_line.map(|_| active_line_bg(k));
         build_gutter(k, &plan, style, self.pad_y, self.min_inner_height, active_bg)
+    }
+}
+
+#[cfg(test)]
+mod wrap_rows_rest_tests {
+    use super::*;
+
+    #[test]
+    fn wrap_rows_registers_rest_hook_without_touching_wrap_widths() {
+        std::thread::spawn(|| {
+            fn view(show: &bool, _: &mut rune::Cx<bool>) -> El {
+                if *show {
+                    let k = Kit::neutral(true);
+                    LineNumberGutter::new("alpha beta gamma delta epsilon zeta eta theta")
+                        .wrap_width(Some(40.0))
+                        .build(&k)
+                } else {
+                    el()
+                }
+            }
+
+            let mut rt = rune::Runtime::new(true, view, (200.0, 120.0), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            assert!(
+                WRAP_ROWS.with_borrow(|c| c.bytes()) > 0,
+                "expected LineNumberGutter wrap measurement to populate WRAP_ROWS"
+            );
+
+            // Advance one commit without the gutter so WRAP_ROWS entries are stale, then rest.
+            rt.update(|show, _| *show = false);
+            rt.frame(0.0);
+            rt.rest();
+            assert_eq!(
+                WRAP_ROWS.with_borrow(|c| c.bytes()),
+                0,
+                "WRAP_ROWS must rest even when WRAP_WIDTHS was never touched first"
+            );
+
+            // Initializing WRAP_WIDTHS afterward remains idempotent and rests both caches.
+            assert!(update_wrap_width(1, 1, 120.0));
+            rt.update(|show, _| *show = true);
+            rt.frame(0.0);
+            assert!(WRAP_ROWS.with_borrow(|c| c.bytes()) > 0);
+            rt.update(|show, _| *show = false);
+            rt.frame(0.0);
+            rt.rest();
+            assert_eq!(WRAP_ROWS.with_borrow(|c| c.bytes()), 0);
+            assert_eq!(cached_wrap_width(1, 1), None);
+        })
+        .join()
+        .unwrap();
     }
 }
