@@ -380,7 +380,7 @@ impl Drop for Native {
 }
 
 fn collect_repeats(item: &Retained<NSMenuItem>, out: &mut Vec<super::repeat_macos::Item>) {
-    if !item.isEnabled() || item.isHidden() { return; }
+    if !super::repeat_macos::available(item) { return; }
     if let Some(menu) = item.submenu() {
         for i in 0..menu.numberOfItems() {
             if let Some(child) = menu.itemAtIndex(i) { collect_repeats(&child, out); }

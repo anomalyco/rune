@@ -39,7 +39,7 @@ mod macos {
                     NSEventType::KeyDown, NSPoint::new(0.0, 0.0), NSEventModifierFlags::Option,
                     0.0, window.windowNumber(), None, &chars, &chars, i > 0, 125,
                 ).unwrap();
-                let start = std::time::Instant::now();
+                let start = rune::time::now();
                 app.sendEvent(&event);
                 samples.push(start.elapsed().as_secs_f64() * 1000.0);
             }
