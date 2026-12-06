@@ -35,6 +35,8 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_group_motion: bool,
     pub(in crate::runtime) has_hover_or_press_visuals: bool,
     pub(in crate::runtime) has_live_pixels: bool,
+    /// Some element carries a passive revisioned shape builder (`El::shape_with_rev`).
+    pub(in crate::runtime) has_versioned_shape: bool,
     /// Some element is marked `El::disabled` or `El::aria_disabled`.
     pub(in crate::runtime) has_disabled: bool,
     /// Some handler-less element (or link-only text) carries an explicit `El::cursor`.
@@ -107,6 +109,7 @@ impl TreeState {
             has_group_motion: false,
             has_hover_or_press_visuals: false,
             has_live_pixels: false,
+            has_versioned_shape: false,
             has_disabled: false,
             has_explicit_cursor: false,
             built: false,

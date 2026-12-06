@@ -1,5 +1,5 @@
 //! `Visual`: hot inline paint fields on `El` and `Node`, with rarely set extras behind `Cold`.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -21,11 +21,27 @@ pub(crate) enum PaintContain {
     SelfOrigin,
 }
 
-/// Paint-time [`Shape`] builder (`El::shape_with`, `canvas_with`), cached per `(size, scale)`
-/// so scrolling or unrelated repaints do not re-invoke the closure while size and scale hold.
+/// How passive revisioned shapes (`El::shape_with_rev`) sample their revision cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PassiveShapeMode {
+    /// Sample the current revision cell and advance `last_painted_rev` when painted.
+    #[default]
+    Live,
+    /// Hold the last live-painted revision (falling back to the current cell if never painted)
+    /// so speculative/quiet idle comparisons never turn an `Unchanged` frame into `Drawn`.
+    Hold,
+}
+
+/// Paint-time [`Shape`] builder (`El::shape_with`, `El::shape_with_rev`, `canvas_with`), cached
+/// per `(size, scale, rev)` so scrolling or unrelated repaints do not re-invoke the closure.
+type ShapeCacheEntry = (([u32; 3], u64), Rc<Shape>);
+
 pub(crate) struct ShapeBuilder {
-    build: Box<dyn Fn([f32; 2], f32) -> Shape>,
-    cached: RefCell<Option<([u32; 3], Rc<Shape>)>>,
+    build: Box<dyn Fn([f32; 2], f32, Shape) -> Shape>,
+    rev: Option<Rc<Cell<u64>>>,
+    /// Last revision observed by a [`PassiveShapeMode::Live`] paint pass.
+    last_painted_rev: Cell<Option<u64>>,
+    cached: RefCell<Option<ShapeCacheEntry>>,
 }
 
 impl std::fmt::Debug for ShapeBuilder {
@@ -36,20 +52,81 @@ impl std::fmt::Debug for ShapeBuilder {
 
 impl ShapeBuilder {
     pub(crate) fn new(build: impl Fn([f32; 2], f32) -> Shape + 'static) -> Self {
-        Self { build: Box::new(build), cached: RefCell::new(None) }
+        Self {
+            build: Box::new(move |size, scale, _| build(size, scale)),
+            rev: None,
+            last_painted_rev: Cell::new(None),
+            cached: RefCell::new(None),
+        }
     }
 
-    pub(crate) fn resolve(&self, size: [f32; 2], scale: f32) -> Option<Rc<Shape>> {
-        let key = [size[0].to_bits(), size[1].to_bits(), scale.to_bits()];
+    pub(crate) fn new_rev(
+        rev: Rc<Cell<u64>>,
+        build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static,
+    ) -> Self {
+        Self {
+            build: Box::new(build),
+            rev: Some(rev),
+            last_painted_rev: Cell::new(None),
+            cached: RefCell::new(None),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_versioned(&self) -> bool {
+        self.rev.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn effective_rev(&self, mode: PassiveShapeMode) -> u64 {
+        let Some(cell) = &self.rev else { return 0 };
+        match mode {
+            PassiveShapeMode::Live => cell.get(),
+            PassiveShapeMode::Hold => self.last_painted_rev.get().unwrap_or_else(|| cell.get()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.rev.as_ref().is_some_and(|cell| self.last_painted_rev.get() != Some(cell.get()))
+    }
+
+    #[inline]
+    pub(crate) fn mark_live_painted(&self) {
+        if let Some(cell) = &self.rev {
+            self.last_painted_rev.set(Some(cell.get()));
+        }
+    }
+
+    pub(crate) fn resolve(&self, size: [f32; 2], scale: f32, mode: PassiveShapeMode) -> Option<Rc<Shape>> {
+        let rev = self.effective_rev(mode);
+        let key = ([size[0].to_bits(), size[1].to_bits(), scale.to_bits()], rev);
         let mut cache = self.cached.borrow_mut();
         if let Some((k, sh)) = cache.as_ref()
             && *k == key
         {
+            if mode == PassiveShapeMode::Live && self.rev.is_some() {
+                self.last_painted_rev.set(Some(rev));
+            }
             return (!sh.is_empty()).then(|| Rc::clone(sh));
         }
-        let sh = Rc::new((self.build)(size, scale));
-        let out = (!sh.is_empty()).then(|| Rc::clone(&sh));
-        *cache = Some((key, sh));
+        let prev = cache.take();
+        // Recycle both the `Rc` box and `Vec<Op>` allocation when uniquely owned.
+        let rc = if let Some((_, mut prev_rc)) = prev
+            && let Some(sh_mut) = Rc::get_mut(&mut prev_rc)
+        {
+            sh_mut.clear();
+            let recycled = std::mem::take(sh_mut);
+            *sh_mut = (self.build)(size, scale, recycled);
+            prev_rc
+        } else {
+            Rc::new((self.build)(size, scale, Shape::new()))
+        };
+        if mode == PassiveShapeMode::Live && self.rev.is_some() {
+            self.last_painted_rev.set(Some(rev));
+        }
+        let out = (!rc.is_empty()).then(|| Rc::clone(&rc));
+        *cache = Some((key, rc));
         out
     }
 }
@@ -455,12 +532,12 @@ impl Visual {
         self.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some())
     }
 
-    pub(crate) fn resolve_shape(&self, size: [f32; 2], scale: f32) -> Option<Rc<Shape>> {
+    pub(crate) fn resolve_shape(&self, size: [f32; 2], scale: f32, mode: PassiveShapeMode) -> Option<Rc<Shape>> {
         let cold = self.cold.get()?;
         if let Some(sh) = &cold.shape {
             return Some(Rc::clone(sh));
         }
-        cold.shape_builder.as_ref()?.resolve(size, scale)
+        cold.shape_builder.as_ref()?.resolve(size, scale, mode)
     }
 }
 

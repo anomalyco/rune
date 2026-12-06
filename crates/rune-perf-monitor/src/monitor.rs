@@ -177,6 +177,8 @@ impl WindowMonitor {
     pub fn host_spans(&self) -> HostSpanHandle { self.spans.clone() }
     /// Returns the most recently drained [`HostAttribution`].
     pub fn last_host_attribution(&self) -> Option<HostAttribution> { self.last_host_attribution }
+    /// Returns the most recently recorded `Drawn` [`FrameSample`] in the live plot ring in O(1).
+    pub fn latest_frame(&self) -> Option<&FrameSample> { self.frames.last() }
 
     /// Lazily allocates (`active && export_capacity > 0`) or drops (`!active`) the export ring.
     /// Dropping is deferred while [`Capture::Frozen`] until unfreeze or [`Self::release_export_ring`].

@@ -497,3 +497,18 @@ fn crisp_fill_builders_clear_anti_alias_and_survive_trim_and_rotate() {
     assert!(matches!(smooth.ops[1], Op::FillCompound { anti_alias: true, .. }));
     assert!(matches!(smooth.ops[2], Op::FillArea { anti_alias: true, .. }));
 }
+
+#[test]
+fn with_capacity_and_clear_preserve_op_buffer_capacity() {
+    let mut sh = Shape::with_capacity(64);
+    assert!(sh.is_empty());
+    assert!(sh.ops.capacity() >= 64);
+    sh = sh.view_box(100.0, 50.0).rect([0.0, 0.0, 10.0, 20.0], Color::WHITE);
+    assert_eq!(sh.ops.len(), 1);
+    assert_eq!(sh.view_box, Some([100.0, 50.0]));
+    let cap = sh.ops.capacity();
+    sh.clear();
+    assert!(sh.is_empty());
+    assert_eq!(sh.view_box, None);
+    assert_eq!(sh.ops.capacity(), cap);
+}

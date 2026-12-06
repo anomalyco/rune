@@ -506,7 +506,7 @@ impl RuntimeCore {
                 && (p.blur > 0.0
                     || (paint_own > 0.001 && paint_own < 1.0
                         && (next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
-                            || n.vis.resolve_shape(shape_size, s).is_some_and(|sh| sh.overlaps())
+                            || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                             || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
             let (mut clip, mut fade, mut fade_origin, mut rounded) =
                 (pinh.paint_clip, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);

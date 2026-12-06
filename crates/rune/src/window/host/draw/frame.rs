@@ -243,6 +243,7 @@ impl FrameHost for WindowFrame<'_> {
         let at = self.state.target.unwrap_or(now);
         #[cfg(target_os = "macos")]
         { self.state.frame_time = Some(at); }
+        self.host.app.rt_mut().paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Hold;
         let step = if self.state.only_loops { loop_step(&mut self.host.clock, self.host.app.rt_mut(), at) } else { Err("") };
         let (animating, dt) = match step {
             Ok((patched, dt)) => {
@@ -257,6 +258,7 @@ impl FrameHost for WindowFrame<'_> {
                 self.host.app.clock_advance(&mut self.host.clock, at, false)
             }
         };
+        self.host.app.rt_mut().paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Live;
         self.state.profile.take_loop_check(self.host.app.rt_mut());
         let _ = self.host.poll_gpu_loss();
         self.state.quiet_step = Some(now.elapsed());
@@ -299,6 +301,10 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn on_quiet_will_draw(&mut self) {
+        if self.host.app.rt_mut().repaint_dirty_versioned_shapes() {
+            self.state.looped = None;
+            self.state.ran_loop_step = false;
+        }
         // Clear pre-acquire timestamp so `acquire()` stamps a post-acquire `now` without leaking
         // `DisplayLink` or `Acquire` waits into `update_ms` / `encode_ms`.
         self.state.now = None;

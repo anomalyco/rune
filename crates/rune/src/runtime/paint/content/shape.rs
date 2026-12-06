@@ -3,6 +3,32 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Whether any mounted `El::shape_with_rev` node has a passive revision newer than its last
+    /// `Live` paint pass. O(1) when the tree has no versioned shapes.
+    #[inline]
+    pub(crate) fn has_dirty_versioned_shape(&self) -> bool {
+        self.tree.has_versioned_shape
+            && self.tree.nodes.iter().any(|n| {
+                n.vis
+                    .cold
+                    .get()
+                    .and_then(|vc| vc.shape_builder.as_ref())
+                    .is_some_and(|sb| sb.is_dirty())
+            })
+    }
+
+    /// Repaints in [`crate::el::visual::PassiveShapeMode::Live`] when a quiet/speculative step
+    /// decided it must draw while a passive shape revision was held back.
+    #[inline]
+    pub(crate) fn repaint_dirty_versioned_shapes(&mut self) -> bool {
+        if !self.has_dirty_versioned_shape() {
+            return false;
+        }
+        self.paint.passive_shape_mode = crate::el::visual::PassiveShapeMode::Live;
+        self.build();
+        true
+    }
+
     pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend;
@@ -34,7 +60,7 @@ impl RuntimeCore {
         let k_px = sc * s;
         let n = &self.tree.nodes[i];
         let node_id = n.id;
-        if let Some(shape) = n.vis.resolve_shape(shape_size, s) {
+        if let Some(shape) = n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode) {
             // At rest a shape draws from its exact box's origin rounded to the device grid against
             // its rigid translation (paint containment and scroll), at its exact scale, as Chromium
             // draws a canvas or an inline SVG: what it holds keeps its geometry against the grid,

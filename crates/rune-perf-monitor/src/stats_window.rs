@@ -38,6 +38,14 @@ impl<T: Copy> Ring<T> {
         self.len = 0;
     }
 
+    pub(crate) fn last(&self) -> Option<&T> {
+        if self.len == 0 || self.items.is_empty() {
+            return None;
+        }
+        let idx = (self.head + self.len - 1) % self.items.len();
+        self.items[idx].as_ref()
+    }
+
     pub(crate) fn iter(&self) -> RingIter<'_, T> {
         RingIter { ring: self, offset: 0 }
     }

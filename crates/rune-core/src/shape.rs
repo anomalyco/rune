@@ -141,6 +141,17 @@ impl Shape {
         Shape::default()
     }
 
+    /// Creates an empty [`Shape`] with room for at least `cap` operations pre-allocated.
+    pub fn with_capacity(cap: usize) -> Shape {
+        Shape { ops: Vec::with_capacity(cap), view_box: None }
+    }
+
+    /// Removes all operations and resets `view_box` while retaining the operation buffer's capacity.
+    pub fn clear(&mut self) {
+        self.ops.clear();
+        self.view_box = None;
+    }
+
     /// An open polyline through `points`, `width` points wide, with round caps and joints.
     pub fn stroke(self, points: impl Into<Vec<[f32; 2]>>, width: f32, color: Color) -> Shape {
         self.stroke_with(points, false, width, LineCap::Round, color)

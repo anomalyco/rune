@@ -64,7 +64,7 @@ mod text_spec;
 mod tx;
 pub(crate) mod virtual_list;
 pub(crate) mod virtual_rows;
-mod visual;
+pub(crate) mod visual;
 mod visuals;
 
 pub use a11y::{AutoComplete, Current, HasPopup, LiveRegion, Orientation};

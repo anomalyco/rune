@@ -470,6 +470,15 @@ impl RuntimeCore {
         }
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
+        if self.tree.has_versioned_shape
+            && self.paint.passive_shape_mode == crate::el::visual::PassiveShapeMode::Live
+        {
+            for n in &self.tree.nodes {
+                if let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) {
+                    sb.mark_live_painted();
+                }
+            }
+        }
         if self.paint.tracks_native_materials()
             && !self.paint.material_fallbacks.is_empty()
             && !self.paint.material_fallback_warned

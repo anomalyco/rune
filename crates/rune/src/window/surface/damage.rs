@@ -28,7 +28,7 @@ const MOST: f32 = 0.6;
 /// and falling back to the whole frame as soon as the union exceeds `MOST` or hits an unsafe layer
 /// or effect). A scrolled full window or session switch exits quickly; a text-heavy card growing
 /// or closing inside a large transparent overlay stays bounded to the card.
-const MANY: usize = 256;
+const MANY: usize = 1024;
 /// Minimum scratch capacity kept across frames without shrinking.
 const SCRATCH_MIN_CAP: usize = 2048;
 /// Consecutive frames below a quarter of peak scratch capacity before shrinking.
