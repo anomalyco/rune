@@ -133,3 +133,383 @@ fn cached_span_requires_unique_live_entry_with_matching_axis() {
     assert_eq!(cached_span(rt_id, "shared", SplitAxis::Horizontal), None);
 }
 
+#[test]
+fn drawn_ratio_enforces_minimums_only_for_layout_and_changes() {
+    // Default LayoutAndChanges clamps initial ratio, shrink, narrow, and asymmetric bounds.
+    assert_eq!(MinApplies::default(), MinApplies::LayoutAndChanges);
+    assert!((drawn_ratio(0.10, 600.0, 160.0, 160.0, MinApplies::LayoutAndChanges) - 160.0 / 600.0).abs() < 1e-6);
+    assert!((drawn_ratio(0.90, 600.0, 160.0, 160.0, MinApplies::LayoutAndChanges) - 440.0 / 600.0).abs() < 1e-6);
+    assert!((drawn_ratio(0.30, 400.0, 160.0, 160.0, MinApplies::LayoutAndChanges) - 0.40).abs() < 1e-6);
+    assert!((drawn_ratio(0.30, 249.0, 160.0, 160.0, MinApplies::LayoutAndChanges) - 0.50).abs() < 1e-6);
+    assert!((drawn_ratio(0.25, 200.0, 120.0, 180.0, MinApplies::LayoutAndChanges) - 0.40).abs() < 1e-6);
+    assert!((drawn_ratio(0.30, 0.0, 160.0, 160.0, MinApplies::LayoutAndChanges) - 0.30).abs() < 1e-6);
+    assert!((drawn_ratio(0.30, -50.0, 160.0, 160.0, MinApplies::LayoutAndChanges) - 0.30).abs() < 1e-6);
+
+    // MinApplies::Changes preserves caller ratio across wide, shrunk, narrow, and collapsed spans.
+    assert!((drawn_ratio(0.10, 600.0, 160.0, 160.0, MinApplies::Changes) - 0.10).abs() < 1e-6);
+    assert!((drawn_ratio(0.90, 600.0, 160.0, 160.0, MinApplies::Changes) - 0.90).abs() < 1e-6);
+    assert!((drawn_ratio(0.30, 400.0, 160.0, 160.0, MinApplies::Changes) - 0.30).abs() < 1e-6);
+    assert!((drawn_ratio(0.30, 249.0, 160.0, 160.0, MinApplies::Changes) - 0.30).abs() < 1e-6);
+    assert!((drawn_ratio(0.50, 244.0, 160.0, 160.0, MinApplies::Changes) - 0.50).abs() < 1e-6);
+    assert!((drawn_ratio(0.25, 200.0, 120.0, 180.0, MinApplies::Changes) - 0.25).abs() < 1e-6);
+    assert!((drawn_ratio(0.30, 0.0, 160.0, 160.0, MinApplies::Changes) - 0.30).abs() < 1e-6);
+    assert!((drawn_ratio(0.30, -50.0, 160.0, 160.0, MinApplies::Changes) - 0.30).abs() < 1e-6);
+
+    // Raw ratio clamping and non-finite sanitization still hold under MinApplies::Changes.
+    assert_eq!(drawn_ratio(-0.5, 250.0, 160.0, 160.0, MinApplies::Changes), 0.0);
+    assert_eq!(drawn_ratio(1.5, 250.0, 160.0, 160.0, MinApplies::Changes), 1.0);
+    assert_eq!(drawn_ratio(f32::NAN, 250.0, 160.0, 160.0, MinApplies::Changes), 0.5);
+    assert_eq!(drawn_ratio(f32::INFINITY, 250.0, 160.0, 160.0, MinApplies::Changes), 0.5);
+    assert_eq!(drawn_ratio(f32::NEG_INFINITY, 250.0, 160.0, 160.0, MinApplies::Changes), 0.5);
+}
+
+#[test]
+fn min_applies_and_help_builders_sanitize_and_default_cleanly() {
+    let make = || SplitPane::horizontal(0.5, el().key("a"), el().key("b"));
+    assert_eq!(make().min_applies, MinApplies::LayoutAndChanges);
+    assert_eq!(make().min_applies(MinApplies::Changes).min_applies, MinApplies::Changes);
+    assert_eq!(make().help, None);
+    assert_eq!(make().help("").help, None);
+    assert_eq!(make().help("   \t\n").help, None);
+    assert_eq!(
+        make().help("Drag to resize the panes").help.as_deref(),
+        Some("Drag to resize the panes"),
+    );
+}
+
+struct MinApp {
+    ratio: f32,
+    width: f32,
+    divider_width: f32,
+    min_first: f32,
+    min_second: f32,
+    min_applies: MinApplies,
+    overlay_below: Option<f32>,
+    tab_stop: bool,
+    help: Option<&'static str>,
+    with_on_change: bool,
+    changes: usize,
+}
+
+impl Default for MinApp {
+    fn default() -> Self {
+        Self {
+            ratio: 0.5,
+            width: 601.0,
+            divider_width: 1.0,
+            min_first: 160.0,
+            min_second: 160.0,
+            min_applies: MinApplies::LayoutAndChanges,
+            overlay_below: None,
+            tab_stop: false,
+            help: None,
+            with_on_change: true,
+            changes: 0,
+        }
+    }
+}
+
+fn min_view(s: &MinApp, _: &mut rune::Cx<MinApp>) -> El {
+    let k = Kit::neutral(true);
+    let mut split = SplitPane::horizontal(
+        s.ratio,
+        el().key("pane-first").fill(Color::TRANSPARENT),
+        el().key("pane-second").fill(Color::TRANSPARENT),
+    )
+    .key("min-split")
+    .divider_width(s.divider_width)
+    .min_sizes(s.min_first, s.min_second)
+    .min_applies(s.min_applies)
+    .step(0.05, 0.20)
+    .tab_stop(s.tab_stop);
+    if let Some(bp) = s.overlay_below {
+        split = split.overlay_below(bp);
+    }
+    if let Some(h) = s.help {
+        split = split.help(h);
+    }
+    if s.with_on_change {
+        split = split.on_change(|st: &mut MinApp, r| {
+            st.ratio = r;
+            st.changes += 1;
+        });
+    }
+    let stage = el().key("stage").w(s.width).h(240.0).child(split.build(&k));
+    el().key("root").items_start().child(stage)
+}
+
+fn rect_of(rt: &rune::Runtime<MinApp>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element {key}"))
+        .rect
+}
+
+fn find_a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if node.get("key").and_then(|v| v.as_str()) == Some(key) {
+        return Some(node);
+    }
+    node.get("children")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .find_map(|child| find_a11y_node(child, key))
+}
+
+#[test]
+fn default_layout_and_changes_clamps_initial_ratio_shrink_and_narrow_container() {
+    let mut rt = rune::Runtime::new(
+        MinApp { ratio: 0.15, width: 601.0, ..MinApp::default() },
+        min_view,
+        (800.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    // Initial ratio 0.15 is below min_first (160/600); drawn layout clamps to 160 | 440.
+    assert!((rect_of(&rt, "pane-first")[2] - 160.0).abs() < 0.5);
+    assert!((rect_of(&rt, "pane-second")[2] - 440.0).abs() < 0.5);
+    assert!((rt.state.ratio - 0.15).abs() < 1e-6, "stored ratio stays untouched");
+
+    // Ratio above 1 - min_second (440/600) clamps second pane to 160.
+    rt.update(|s, tx| { s.ratio = 0.92; tx.instant(); });
+    rt.frame(0.0);
+    assert!((rect_of(&rt, "pane-first")[2] - 440.0).abs() < 0.5);
+    assert!((rect_of(&rt, "pane-second")[2] - 160.0).abs() < 0.5);
+
+    // Shrink to 401 (avail 400): clamps to 160 | 240.
+    rt.update(|s, tx| { s.ratio = 0.30; s.width = 401.0; tx.instant(); });
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let r1 = rect_of(&rt, "pane-first");
+    let r2 = rect_of(&rt, "pane-second");
+    assert!((r1[2] - 160.0).abs() < 0.5, "401 shrink: first={r1:?} second={r2:?}");
+    assert!((r2[2] - 240.0).abs() < 0.5, "401 shrink: first={r1:?} second={r2:?}");
+
+    // Narrower than min_first + min_second (251, avail 250 < 320): splits proportionally 125 | 125.
+    rt.update(|s, tx| { s.width = 251.0; tx.instant(); });
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let r1 = rect_of(&rt, "pane-first");
+    let r2 = rect_of(&rt, "pane-second");
+    assert!((r1[2] - 125.0).abs() < 0.5, "251 shrink: first={r1:?} second={r2:?}");
+    assert!((r2[2] - 125.0).abs() < 0.5, "251 shrink: first={r1:?} second={r2:?}");
+
+    // Collapsed container (0 pt) and divider wider than container (4 pt < 6 pt): finite, non-negative.
+    for (w, dw) in [(0.0, 1.0), (4.0, 6.0)] {
+        rt.update(|s, tx| { s.width = w; s.divider_width = dw; tx.instant(); });
+        rt.frame(0.0);
+        let a = rect_of(&rt, "pane-first")[2];
+        let b = rect_of(&rt, "pane-second")[2];
+        assert!(a.is_finite() && a >= 0.0, "a={a} for w={w}, dw={dw}");
+        assert!(b.is_finite() && b >= 0.0, "b={b} for w={w}, dw={dw}");
+    }
+}
+
+#[test]
+fn min_applies_changes_draws_given_ratio_in_narrow_shrunk_and_wide_stages() {
+    // Issue #4111 scenario: 250 pt stage, 6 pt divider (244 available), 160 pt minimums, ratio 0.5 -> 122 pt each.
+    let mut rt = rune::Runtime::new(
+        MinApp {
+            ratio: 0.5,
+            width: 250.0,
+            divider_width: 6.0,
+            min_first: 160.0,
+            min_second: 160.0,
+            min_applies: MinApplies::Changes,
+            ..MinApp::default()
+        },
+        min_view,
+        (800.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!((rect_of(&rt, "pane-first")[2] - 122.0).abs() < 0.5);
+    assert!((rect_of(&rt, "pane-second")[2] - 122.0).abs() < 0.5);
+
+    // Asymmetric ratio 0.30 in the same 250 pt narrow stage stays at 0.30 (not forced to 0.50).
+    rt.update(|s, tx| { s.ratio = 0.30; tx.instant(); });
+    rt.frame(0.0);
+    assert!((rect_of(&rt, "pane-first")[2] - 73.2).abs() < 0.5);
+    assert!((rect_of(&rt, "pane-second")[2] - 170.8).abs() < 0.5);
+
+    // Wide stage with ratio outside [160/600, 440/600] draws unclamped (0.15 * 600 = 90 pt).
+    rt.update(|s, tx| { s.divider_width = 1.0; s.width = 601.0; s.ratio = 0.15; tx.instant(); });
+    rt.frame(0.0);
+    assert!((rect_of(&rt, "pane-first")[2] - 90.0).abs() < 0.5);
+    assert!((rect_of(&rt, "pane-second")[2] - 510.0).abs() < 0.5);
+
+    // Shrinking through 401 -> 251 -> 0 preserves ratio 0.30 and stays finite/non-negative.
+    rt.update(|s, tx| { s.ratio = 0.30; tx.instant(); });
+    rt.frame(0.0);
+    for (w, exp_a, exp_b) in [(401.0, 120.0, 280.0), (251.0, 75.0, 175.0), (0.0, 0.0, 0.0)] {
+        rt.update(|s, tx| { s.width = w; tx.instant(); });
+        rt.frame(0.0);
+        let a = rect_of(&rt, "pane-first")[2];
+        let b = rect_of(&rt, "pane-second")[2];
+        assert!(a.is_finite() && a >= 0.0 && (a - exp_a).abs() < 0.5, "w={w} a={a} exp={exp_a}");
+        assert!(b.is_finite() && b >= 0.0 && (b - exp_b).abs() < 0.5, "w={w} b={b} exp={exp_b}");
+    }
+    assert_eq!(rt.state.changes, 0, "layout resizing must never emit on_change");
+}
+
+#[test]
+fn min_applies_changes_still_clamps_drag_keyboard_and_assistive_changes() {
+    use rune::accesskit::{Action, ActionData};
+
+    let mut rt = rune::Runtime::new(
+        MinApp {
+            ratio: 0.5,
+            width: 601.0,
+            min_first: 160.0,
+            min_second: 160.0,
+            min_applies: MinApplies::Changes,
+            tab_stop: true,
+            ..MinApp::default()
+        },
+        min_view,
+        (800.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let min_r = 160.0 / 600.0;
+    let max_r = 440.0 / 600.0;
+
+    // Pointer drag in a wide stage clamps to both per-side minimums.
+    let (hx, hy) = rt.find("min-split-handle").expect("handle");
+    rt.pointer_down(hx, hy);
+    rt.frame(0.0);
+    rt.pointer_move(hx - 400.0, hy);
+    rt.frame(0.0);
+    assert!((rt.state.ratio - min_r).abs() < 1e-3, "drag min={}", rt.state.ratio);
+    assert!((rect_of(&rt, "pane-first")[2] - 160.0).abs() < 0.5);
+
+    rt.pointer_move(hx + 400.0, hy);
+    rt.frame(0.0);
+    assert!((rt.state.ratio - max_r).abs() < 1e-3, "drag max={}", rt.state.ratio);
+    assert!((rect_of(&rt, "pane-second")[2] - 160.0).abs() < 0.5);
+    rt.pointer_up(hx + 400.0, hy);
+    rt.frame(0.0);
+
+    // Starting a drag from an unclamped drawn ratio (0.15) tracks from 0.15 and Escape restores 0.15.
+    rt.update(|s, tx| { s.ratio = 0.15; s.changes = 0; tx.instant(); });
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let node = find_a11y_node(&tree, "min-split-handle").expect("a11y handle");
+    let range = node["range"].as_array().expect("range");
+    assert!((range[0].as_f64().unwrap() - 0.15).abs() < 1e-3, "a11y value matches drawn ratio");
+    assert!((range[1].as_f64().unwrap() - f64::from(min_r)).abs() < 1e-3);
+    assert!((range[2].as_f64().unwrap() - f64::from(max_r)).abs() < 1e-3);
+
+    // Plain click without moving does not snap or emit on_change.
+    let (hx, hy) = rt.find("min-split-handle").expect("handle at 0.15");
+    assert!((hx - 90.5).abs() < 1.0, "handle at drawn position: {hx}");
+    rt.pointer_down(hx, hy);
+    rt.frame(0.0);
+    rt.pointer_up(hx, hy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.changes, 0);
+    assert!((rt.state.ratio - 0.15).abs() < 1e-6);
+
+    // Drag +210 pt from 0.15 -> 0.15 + 0.35 = 0.50 (exact cursor tracking), Escape restores 0.15.
+    rt.pointer_down(hx, hy);
+    rt.frame(0.0);
+    rt.pointer_move(hx + 210.0, hy);
+    rt.frame(0.0);
+    assert!((rt.state.ratio - 0.50).abs() < 1e-3, "tracked ratio={}", rt.state.ratio);
+    rt.key(KeyEvent { key: Key::Escape, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert!((rt.state.ratio - 0.15).abs() < 1e-3, "Escape restored exact start ratio");
+
+    // Keyboard End/Home and arrow steps clamp to [min_r, max_r].
+    assert!(rt.accessibility_action("min-split-handle", Action::Focus, None));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::End, mods: rune::Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!((rt.state.ratio - max_r).abs() < 1e-3);
+    rt.key(KeyEvent { key: Key::Home, mods: rune::Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!((rt.state.ratio - min_r).abs() < 1e-3);
+
+    // Assistive SetValue clamps to [min_r, max_r].
+    assert!(rt.accessibility_action("min-split-handle", Action::SetValue, Some(ActionData::NumericValue(0.95))));
+    rt.frame(0.0);
+    assert!((rt.state.ratio - max_r).abs() < 1e-3);
+    assert!(rt.accessibility_action("min-split-handle", Action::SetValue, Some(ActionData::NumericValue(0.02))));
+    rt.frame(0.0);
+    assert!((rt.state.ratio - min_r).abs() < 1e-3);
+}
+
+#[test]
+fn min_applies_changes_composes_with_overlay_below() {
+    let mut rt = rune::Runtime::new(
+        MinApp {
+            ratio: 0.80,
+            width: 801.0,
+            min_first: 480.0,
+            min_second: 320.0,
+            min_applies: MinApplies::Changes,
+            overlay_below: Some(1024.0),
+            ..MinApp::default()
+        },
+        min_view,
+        (1200.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    // Below breakpoint (801 < 1024): drawn drawer width follows ratio 0.80 -> 160 pt (< 320 pt min_second).
+    assert!((rect_of(&rt, "pane-first")[2] - 801.0).abs() < 0.5);
+    assert!((rect_of(&rt, "pane-second")[2] - 160.0).abs() < 0.5);
+
+    // Dragging right clamps to min_second = 320 pt (max ratio 0.60); dragging left relaxes min_first to 0.
+    let (hx, hy) = rt.find("min-split-handle").expect("overlay handle");
+    rt.pointer_down(hx, hy);
+    rt.frame(0.0);
+    rt.pointer_move(hx + 20.0, hy);
+    rt.frame(0.0);
+    assert!((rt.state.ratio - 0.60).abs() < 1e-3, "overlay max ratio={}", rt.state.ratio);
+    rt.pointer_move(hx - 700.0, hy);
+    rt.frame(0.0);
+    assert!((rt.state.ratio - 0.0).abs() < 1e-3, "overlay min ratio={}", rt.state.ratio);
+    rt.pointer_up(hx - 700.0, hy);
+    rt.frame(0.0);
+}
+
+#[test]
+fn help_passthrough_sets_handle_tooltip_and_ignores_blank_strings() {
+    let tip = "Drag to resize the panes";
+    let mut rt = rune::Runtime::new(
+        MinApp { help: None, ..MinApp::default() },
+        min_view,
+        (800.0, 300.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let handle_help = |rt: &rune::Runtime<MinApp>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("min-split-handle"))
+            .and_then(|e| e.help)
+    };
+    assert_eq!(handle_help(&rt), None);
+
+    rt.update(|s, _| s.help = Some("   "));
+    rt.frame(0.0);
+    assert_eq!(handle_help(&rt), None);
+
+    rt.update(|s, _| s.help = Some(tip));
+    rt.frame(0.0);
+    assert_eq!(handle_help(&rt).as_deref(), Some(tip));
+
+    let (hx, hy) = rt.find("min-split-handle").expect("handle");
+    rt.pointer_move(hx, hy);
+    rt.frame(0.0);
+    rt.frame(rt.help_delay + 0.05);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some(tip));
+
+    // Still attaches when on_change is omitted.
+    rt.update(|s, _| s.with_on_change = false);
+    rt.frame(0.0);
+    assert_eq!(handle_help(&rt).as_deref(), Some(tip));
+}
+

@@ -73,11 +73,38 @@ pub(crate) fn ratio_bounds(available: f32, min_first: f32, min_second: f32) -> (
     (lo, hi)
 }
 
+/// Where a [`SplitPane`]'s [`min_first`](SplitPane::min_first) and
+/// [`min_second`](SplitPane::min_second) point minimums are enforced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MinApplies {
+    /// Clamp both the drawn pane layout and user-driven changes (default).
+    #[default]
+    LayoutAndChanges,
+    /// Clamp only user-driven changes (drag, keyboard step, assistive range), leaving the
+    /// drawn layout at the ratio given to [`SplitPane::new`].
+    Changes,
+}
+
 /// Clamps `ratio` into the valid bounds for `available` points with `min_first` and `min_second`.
 pub(crate) fn clamp_ratio(ratio: f32, available: f32, min_first: f32, min_second: f32) -> f32 {
     let r = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.5 };
     let (lo, hi) = ratio_bounds(available, min_first, min_second);
     r.clamp(lo, hi)
+}
+
+/// Returns the drawn split ratio in `0.0..=1.0`, enforcing minimums only for
+/// [`MinApplies::LayoutAndChanges`].
+pub(crate) fn drawn_ratio(
+    ratio: f32,
+    available: f32,
+    min_first: f32,
+    min_second: f32,
+    min_applies: MinApplies,
+) -> f32 {
+    match min_applies {
+        MinApplies::LayoutAndChanges => clamp_ratio(ratio, available, min_first, min_second),
+        MinApplies::Changes => if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.5 },
+    }
 }
 
 /// Returns whether a measured container `span` falls strictly below the configured overlay breakpoint.
@@ -216,6 +243,7 @@ struct HandleCfg {
     ratio: f32,
     min_first: f32,
     min_second: f32,
+    min_applies: MinApplies,
     overlay_below: Option<f32>,
     divider_width: f32,
     fine: f32,
@@ -276,6 +304,7 @@ pub struct SplitPane {
     handle_key: Option<String>,
     min_first: f32,
     min_second: f32,
+    min_applies: MinApplies,
     overlay_below: Option<f32>,
     overlay_scrim: Option<Color>,
     divider_width: f32,
@@ -283,6 +312,7 @@ pub struct SplitPane {
     divider_color: Option<Color>,
     active_color: Option<Color>,
     label: Option<String>,
+    help: Option<String>,
     tab_stop: bool,
     step: [f32; 2],
     bind_change: Option<ChangeBind>,
@@ -303,6 +333,7 @@ impl SplitPane {
             handle_key: None,
             min_first: 0.0,
             min_second: 0.0,
+            min_applies: MinApplies::LayoutAndChanges,
             overlay_below: None,
             overlay_scrim: None,
             divider_width: DEFAULT_DIVIDER_WIDTH,
@@ -310,6 +341,7 @@ impl SplitPane {
             divider_color: None,
             active_color: None,
             label: None,
+            help: None,
             tab_stop: false,
             step: [DEFAULT_FINE_STEP, DEFAULT_COARSE_STEP],
             bind_change: None,
@@ -332,6 +364,10 @@ impl SplitPane {
     pub fn min_second(mut self, points: f32) -> Self { self.min_second = if points.is_finite() { points.max(0.0) } else { 0.0 }; self }
     /// Sets minimum sizes in points for both `first` and `second` panes.
     pub fn min_sizes(self, first: f32, second: f32) -> Self { self.min_first(first).min_second(second) }
+    /// Controls whether [`Self::min_first`] and [`Self::min_second`] clamp both the drawn layout
+    /// and user changes ([`MinApplies::LayoutAndChanges`], default) or only user-driven changes
+    /// ([`MinApplies::Changes`]), leaving the drawn layout at the caller's ratio.
+    pub fn min_applies(mut self, applies: MinApplies) -> Self { self.min_applies = applies; self }
     /// Collapses the secondary pane into a docked overlay drawer when the container's measured
     /// span along `axis` (width for [`SplitAxis::Horizontal`], height for [`SplitAxis::Vertical`])
     /// is strictly less than `points`.
@@ -411,6 +447,12 @@ impl SplitPane {
         self.label = crate::nonblank(label);
         self
     }
+    /// Hover tooltip text ([`El::help`](rune::El::help)) attached to the divider handle. Blank
+    /// strings leave no tooltip.
+    pub fn help(mut self, text: impl Into<String>) -> Self {
+        self.help = crate::nonblank(text);
+        self
+    }
     /// Makes the divider handle a keyboard Tab stop with a visible focus ring (default `false`,
     /// matching `SplitView`). While focused, axis arrows step by `fine` (Shift for `coarse`),
     /// `Home`/`End` jump to the clamped bounds, and `Enter`/`Space` invoke [`Self::on_double_press`].
@@ -439,7 +481,7 @@ impl SplitPane {
                 match d.phase {
                     Phase::Down => {
                         let (avail, min_f) = cfg.clamp_inputs(Some(drag), measured);
-                        let start_ratio = clamp_ratio(live_drag.get(), avail, min_f, cfg.min_second);
+                        let start_ratio = drawn_ratio(live_drag.get(), avail, min_f, cfg.min_second, cfg.min_applies);
                         live_drag.set(start_ratio);
                         drag.press(DragStart { ratio: start_ratio, available: avail, min_first: min_f }, d.window_point());
                     }
@@ -565,16 +607,17 @@ impl SplitPane {
         } else {
             None
         };
+        let min_applies = self.min_applies;
         let overlay = measured.is_some_and(|sp| is_overlay_span(sp, self.overlay_below));
         let available = measured.map(|sp| (sp - self.divider_width).max(0.0)).unwrap_or(0.0);
         let eff_min_first = if overlay { 0.0 } else { self.min_first };
         let (min_r, max_r) = ratio_bounds(available, eff_min_first, self.min_second);
-        let clamped = clamp_ratio(self.ratio, available, eff_min_first, self.min_second);
+        let drawn = drawn_ratio(self.ratio, available, eff_min_first, self.min_second, min_applies);
         let divider_color = self.divider_color.unwrap_or(k.c.border_muted);
         let active_color = self.active_color.unwrap_or(k.c.border_focus);
         let label = self.label.unwrap_or_else(|| DEFAULT_LABEL.to_owned());
         let cfg = HandleCfg {
-            axis, ratio: clamped, min_first: self.min_first, min_second: self.min_second,
+            axis, ratio: drawn, min_first: self.min_first, min_second: self.min_second, min_applies,
             overlay_below: self.overlay_below, divider_width: self.divider_width,
             fine: self.step[0], coarse: self.step[1], tab_stop: self.tab_stop,
         };
@@ -628,7 +671,7 @@ impl SplitPane {
             // non-focusable `role("none")` no-op handler so clicks never leak to `first` or the
             // dismiss scrim while children remain in the accessibility tree.
             let mut second_slot = k.elevate(
-                slot("split-second", 1.0 - clamped, self.second)
+                slot("split-second", 1.0 - drawn, self.second)
                     .role("none")
                     .fill(k.c.bg_base)
                     .hit()
@@ -654,14 +697,14 @@ impl SplitPane {
             panes_base
                 .child(first_slot)
                 .children(scrim)
-                .child(spacer("split-overlay-spacer", clamped))
+                .child(spacer("split-overlay-spacer", drawn))
                 .child(divider)
                 .child(second_slot)
         } else {
             panes_base
-                .child(slot("split-first", clamped, self.first))
+                .child(slot("split-first", drawn, self.first))
                 .child(divider)
-                .child(slot("split-second", 1.0 - clamped, self.second))
+                .child(slot("split-second", 1.0 - drawn, self.second))
         };
 
         let pad = ((self.handle_size - self.divider_width) * 0.5).max(0.0);
@@ -670,11 +713,12 @@ impl SplitPane {
             .role("separator")
             .orientation(axis.aria_orientation())
             .label(label)
-            .range_value(f64::from(clamped), f64::from(min_r), f64::from(max_r))
+            .range_value(f64::from(drawn), f64::from(min_r), f64::from(max_r))
             .range_step(f64::from(self.step[0]))
             .cursor(axis.cursor())
             .fill(Color::TRANSPARENT)
             .transition(Transition::none());
+        if let Some(help) = self.help { handle = handle.help(help); }
         handle = match axis {
             SplitAxis::Horizontal => handle.pin(Some(-pad), Some(0.0), Some(-pad), Some(0.0)),
             SplitAxis::Vertical => handle.pin(Some(0.0), Some(-pad), Some(0.0), Some(-pad)),
@@ -692,9 +736,9 @@ impl SplitPane {
 
         let handle_track = match axis { SplitAxis::Horizontal => row(), SplitAxis::Vertical => col() }
             .key("split-handle-track").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .child(spacer("split-spacer-first", clamped))
+            .child(spacer("split-spacer-first", drawn))
             .child(handle_anchor)
-            .child(spacer("split-spacer-second", 1.0 - clamped));
+            .child(spacer("split-spacer-second", 1.0 - drawn));
 
         let (cell_bind, cell_layout) = (Rc::clone(&drag_cell), drag_cell);
         let (raw_ratio, min_first, min_second, divider_width) =
@@ -723,9 +767,9 @@ impl SplitPane {
                 let new_span = axis.span([rect[2], rect[3]]);
                 if (prev_span - new_span).abs() > f32::EPSILON {
                     drag.span.set(new_span);
-                    if !track_layout {
+                    if !track_layout && min_applies == MinApplies::LayoutAndChanges {
                         let next = clamp_ratio(raw_ratio, (new_span - divider_width).max(0.0), min_first, min_second);
-                        if (next - clamped).abs() > 1e-4 { return; }
+                        if (next - drawn).abs() > 1e-4 { tx.instant(); return; }
                     }
                 }
                 tx.live_only();

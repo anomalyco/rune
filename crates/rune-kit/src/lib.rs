@@ -241,6 +241,7 @@ pub use overlays::toast::stack::ToastTimer;
 pub use scroll_bar::ScrollBar;
 pub use scroll_bar::ScrollBarStyle;
 pub use scroll_bar::scroll_bar;
+pub use shell::MinApplies;
 pub use shell::Page;
 pub use shell::PaneState;
 pub use shell::Reorder;
