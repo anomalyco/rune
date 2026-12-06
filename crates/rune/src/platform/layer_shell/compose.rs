@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 #[cfg(test)]
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
-use xkbcommon::xkb::{self, compose};
+use super::xkb::{self, compose};
 
 use crate::platform::layer_shell_machine::compose_cache::{
     Compiled, ComposePool, Lookup, MAX_LOCALES, compile_for_locale,
@@ -62,8 +62,8 @@ fn current_locale() -> String { keyboard::compose_locale(crate::env::var) }
 
 fn compile_table(locale: &str, counter: &CompileCounter) -> Option<compose::Table> {
     counter.record();
-    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    compose::Table::new_from_locale(&context, OsStr::new(locale), compose::COMPILE_NO_FLAGS).ok()
+    let context = xkb::Context::new()?;
+    compose::Table::new_from_locale(&context, OsStr::new(locale))
 }
 
 fn worker_for(counter: CompileCounter) -> impl FnOnce(&str, bool) -> Compiled<SendTable> + Send + 'static {
@@ -72,7 +72,7 @@ fn worker_for(counter: CompileCounter) -> impl FnOnce(&str, bool) -> Compiled<Se
 
 fn into_table(sent: SendTable) -> compose::Table { sent.0 }
 fn state_from(table: Option<compose::Table>) -> Option<compose::State> {
-    table.map(|t| compose::State::new(&t, compose::STATE_NO_FLAGS))
+    table.and_then(|t| compose::State::new(&t))
 }
 
 /// Starts compiling the current locale's XKB compose table off the UI thread when not cached.

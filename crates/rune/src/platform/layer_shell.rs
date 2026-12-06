@@ -45,6 +45,7 @@ mod surface;
 mod sync;
 mod text_input;
 mod watch;
+pub(crate) mod xkb;
 pub(crate) use activation::PendingActivationToken;
 pub(crate) use dead::classify_turn_error;
 pub(crate) use dead::display_error;
@@ -158,7 +159,7 @@ pub(in crate::platform) struct State {
     pinch_gesture: Option<ZwpPointerGesturePinchV1>,
     pinch: pinch::State,
     keyboard: Option<WlKeyboard>,
-    xkb: Option<xkbcommon::xkb::State>,
+    xkb: Option<xkb::State>,
     xkb_mod_masks: crate::input::xkb_mods::ResolvedModMasks,
     compose: compose::Slot,
     escape_cancel: crate::input::dead_key::State,

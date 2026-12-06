@@ -205,7 +205,6 @@ impl Dispatch<WlTouch, ()> for State {
 }
 impl Dispatch<WlKeyboard, ()> for State {
     fn event(state: &mut Self, _: &WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        use xkbcommon::xkb;
         match event {
             wl_keyboard::Event::Enter { serial, surface, .. } => {
                 state.step_repeat(repeat::Event::Stop);
@@ -226,13 +225,13 @@ impl Dispatch<WlKeyboard, ()> for State {
             }
             wl_keyboard::Event::Keymap { format: wayland_client::WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
                 if let Some(map) = read_keymap_fd(fd, size) {
-                    state.xkb = keymap::compile_keymap(map).map(|compiled| {
+                    state.xkb = keymap::compile_keymap(map).and_then(|compiled| {
+                        let mut xkb_state = xkb::State::new(&compiled.keymap)?;
                         state.xkb_mod_masks = compiled.mod_masks;
-                        let mut xkb_state = xkb::State::new(&compiled.keymap);
                         if let Some(m) = state.mod_state {
                             xkb_state.update_mask(m.depressed, m.latched, m.locked, 0, 0, m.group);
                         }
-                        xkb_state
+                        Some(xkb_state)
                     });
                     if state.xkb.is_none() {
                         state.xkb_mod_masks = crate::input::xkb_mods::ResolvedModMasks::fallback();
@@ -240,7 +239,7 @@ impl Dispatch<WlKeyboard, ()> for State {
                     state.compose.on_keymap(state.xkb.is_some());
                     if let Some(held) = state.repeat.key()
                         && !keyboard::xkb_keycode(held).is_some_and(|code| {
-                            state.xkb.as_ref().is_some_and(|xkb| xkb.get_keymap().key_repeats(xkb::Keycode::new(code)))
+                            state.xkb.as_ref().is_some_and(|xkb| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
                         })
                     {
                         state.step_repeat(repeat::Event::Stop);
@@ -265,7 +264,7 @@ impl Dispatch<WlKeyboard, ()> for State {
                         state.input_serial.step(activation_machine::InputEvent::Key { serial, focused: true, pressed: true });
                         state.emit_key(key, true, false);
                         let repeats = state.xkb.as_ref().is_some_and(|xkb| {
-                            keyboard::xkb_keycode(key).is_some_and(|code| xkb.get_keymap().key_repeats(xkb::Keycode::new(code)))
+                            keyboard::xkb_keycode(key).is_some_and(|code| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
                         });
                         state.step_repeat(repeat::Event::Press { key, repeats, now: crate::time::now() });
                     }

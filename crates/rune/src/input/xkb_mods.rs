@@ -192,12 +192,16 @@ pub(crate) fn resolve_masks_with(
     resolve_mod_masks(raw)
 }
 
-/// Probes an `xkbcommon` keymap once to resolve disjoint `Alt`, `Super`, `Hyper`, `Meta`,
-/// `AltGraph` (`LevelThree`), and `ScrollLock` real-modifier bitmasks.
+/// Probes a dynamically loaded `libxkbcommon` keymap once to resolve disjoint `Alt`, `Super`,
+/// `Hyper`, `Meta`, `AltGraph` (`LevelThree`), and `ScrollLock` real-modifier bitmasks.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) fn resolve_keymap_masks(keymap: &xkbcommon::xkb::Keymap) -> ResolvedModMasks {
-    use xkbcommon::xkb;
-    let mut probe = xkb::State::new(keymap);
+pub(crate) fn resolve_keymap_masks(
+    keymap: &crate::platform::layer_shell::xkb::Keymap,
+) -> ResolvedModMasks {
+    use crate::platform::layer_shell::xkb;
+    let Some(mut probe) = xkb::State::new(keymap) else {
+        return ResolvedModMasks::fallback();
+    };
     resolve_masks_with(
         |name| {
             let idx = keymap.mod_get_index(name);
