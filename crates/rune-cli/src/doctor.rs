@@ -193,20 +193,133 @@ fn check_platform_prereqs(host: &str) {
     }
 
     #[cfg(target_os = "linux")]
-    {
-        for lib in ["xkbcommon", "wayland-client"] {
-            let ok = Command::new("pkg-config")
-                .args(["--exists", lib])
-                .status()
-                .is_ok_and(|s| s.success());
-            if ok {
-                println!("[ok]   linux library: {lib} found via pkg-config");
-            } else {
-                println!(
-                    "[warn] linux library: {lib} not found via pkg-config (install libxkbcommon-dev and libwayland-dev)"
-                );
+    linux::print_prereqs(host);
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod linux {
+    use std::ffi::{CStr, OsStr};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct RuntimeLib {
+        name: &'static str,
+        sonames: &'static [&'static CStr],
+        install_hint: &'static str,
+    }
+
+    const BASE_LIBS: &[RuntimeLib] = &[
+        RuntimeLib {
+            name: "libxkbcommon",
+            sonames: &[c"libxkbcommon.so.0", c"libxkbcommon.so"],
+            install_hint: "install libxkbcommon0 (Debian/Ubuntu) or libxkbcommon (Fedora/Arch)",
+        },
+        RuntimeLib {
+            name: "libwayland-client",
+            sonames: &[c"libwayland-client.so.0", c"libwayland-client.so"],
+            install_hint: "install libwayland-client0 (Debian/Ubuntu), wayland-client (Fedora), or wayland (Arch)",
+        },
+    ];
+
+    const X11_LIB: RuntimeLib = RuntimeLib {
+        name: "libxkbcommon-x11",
+        sonames: &[c"libxkbcommon-x11.so.0", c"libxkbcommon-x11.so"],
+        install_hint: "install libxkbcommon-x11-0 (Debian/Ubuntu) or libxkbcommon-x11 (Fedora/Arch)",
+    };
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn print_prereqs(host: &str) {
+        let display = std::env::var_os("DISPLAY");
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+        let x11_only = is_x11_only_session(display.as_deref(), wayland_display.as_deref());
+        #[cfg(all(target_env = "musl", target_feature = "crt-static"))]
+        let lines = format_prereqs(host, x11_only, true, |_| false);
+        #[cfg(not(all(target_env = "musl", target_feature = "crt-static")))]
+        let lines = format_prereqs(host, x11_only, false, runtime_probe);
+        for line in lines {
+            println!("{line}");
+        }
+    }
+
+    pub(super) fn is_x11_only_session(
+        display: Option<&OsStr>,
+        wayland_display: Option<&OsStr>,
+    ) -> bool {
+        let has_display = display.is_some_and(|v| !v.is_empty());
+        let has_wayland = wayland_display.is_some_and(|v| !v.is_empty());
+        has_display && !has_wayland
+    }
+
+    pub(super) fn probe_first_soname(
+        sonames: &'static [&'static CStr],
+        mut probe: impl FnMut(&CStr) -> bool,
+    ) -> Option<&'static str> {
+        sonames
+            .iter()
+            .copied()
+            .find(|soname| probe(soname))
+            .and_then(|soname| soname.to_str().ok())
+    }
+
+    pub(super) fn format_prereqs(
+        host: &str,
+        x11_only_session: bool,
+        static_binary: bool,
+        mut probe: impl FnMut(&CStr) -> bool,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        if static_binary {
+            lines.push(
+                "[info] linux libraries: skipped runtime dlopen probe (this `rune` binary is statically linked; install libxkbcommon0 and libwayland-client0 or distro equivalents for windowed apps)"
+                    .to_string(),
+            );
+        } else {
+            let libs = BASE_LIBS
+                .iter()
+                .chain(x11_only_session.then_some(&X11_LIB));
+            for lib in libs {
+                if let Some(found) = probe_first_soname(lib.sonames, &mut probe) {
+                    lines.push(format!("[ok]   linux library: {} found ({found})", lib.name));
+                } else {
+                    let primary = lib
+                        .sonames
+                        .first()
+                        .and_then(|s| s.to_str().ok())
+                        .unwrap_or(lib.name);
+                    lines.push(format!(
+                        "[warn] linux library: {} not found ({primary}); {}",
+                        lib.name, lib.install_hint
+                    ));
+                }
             }
         }
+        if host.contains("-musl") {
+            lines.push(
+                "[info] linux musl: windowed apps need RUSTFLAGS=\"-C target-feature=-crt-static\" so dlopen can load runtime libraries"
+                    .to_string(),
+            );
+        }
+        lines
+    }
+
+    /// Probes whether `soname` is resolvable by the system dynamic loader, matching the runtime
+    /// `dlopen` path used by `winit`, `wayland-backend`, and `rune`.
+    #[cfg(all(
+        target_os = "linux",
+        not(all(target_env = "musl", target_feature = "crt-static"))
+    ))]
+    #[allow(unsafe_code)]
+    pub(super) fn runtime_probe(soname: &CStr) -> bool {
+        // SAFETY: `soname` is a NUL-terminated C string; `RTLD_LAZY | RTLD_LOCAL` probes the system
+        // dynamic loader without exporting symbols into the global table.
+        let handle = unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            return false;
+        }
+        // SAFETY: `handle` is a non-null handle returned by `libc::dlopen` above.
+        unsafe {
+            let _ = libc::dlclose(handle);
+        }
+        true
     }
 }
 
@@ -233,3 +346,7 @@ fn rustc_host_triple() -> Option<String> {
     text.lines()
         .find_map(|line| line.strip_prefix("host:").map(|v| v.trim().to_string()))
 }
+
+#[cfg(test)]
+#[path = "doctor_tests.rs"]
+mod tests;

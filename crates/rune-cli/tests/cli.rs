@@ -622,6 +622,31 @@ fn rune_binary_new_check_and_doctor_work_end_to_end() {
     let doc_out = String::from_utf8_lossy(&doctor.stdout);
     assert!(doc_out.contains("project: smoke-app"));
     assert!(doc_out.contains("Rune pins: URL, rev, and [patch.crates-io] agree"));
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(all(target_env = "musl", target_feature = "crt-static"))]
+        assert!(
+            doc_out.contains("linux libraries: skipped runtime dlopen probe"),
+            "expected static-binary info note in doctor output:\n{doc_out}"
+        );
+        #[cfg(not(all(target_env = "musl", target_feature = "crt-static")))]
+        {
+            assert!(
+                doc_out.contains("linux library: libxkbcommon "),
+                "expected libxkbcommon runtime check in doctor output:\n{doc_out}"
+            );
+            assert!(
+                doc_out.contains("linux library: libwayland-client "),
+                "expected libwayland-client runtime check in doctor output:\n{doc_out}"
+            );
+        }
+        assert!(
+            !doc_out.contains("pkg-config")
+                && !doc_out.contains("libxkbcommon-dev")
+                && !doc_out.contains("libwayland-dev"),
+            "doctor should probe runtime libraries instead of pkg-config/-dev packages:\n{doc_out}"
+        );
+    }
 }
 
 #[test]
