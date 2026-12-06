@@ -699,36 +699,26 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
             hits: Vec::new(),
         },
         view,
-        (320.0, 480.0),
+        (320.0, 640.0),
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
 
+    let input_rect = |rt: &Runtime<State>, suffix: &str| -> [f32; 4] {
+        let r = find_path(rt, suffix).rect;
+        assert!(r[2] > 0.0 && r[3] > 0.0, "{suffix}: empty rect {r:?}");
+        r
+    };
+
     // 1. Returning true fires on_input_press with Some(offset) and preserves selection on all 4 controls.
-    for (tag, path) in [
-        ("ti", "ti/value/input"),
-        ("ta", "ta/input"),
-        ("tf", "tf/wrapper/input"),
-        ("ce", "ce/scroll/row/input"),
+    for (tag, suffix) in [
+        ("ti", "/ti/value/input"),
+        ("ta", "/ta/input"),
+        ("tf", "/tf/wrapper/input"),
+        ("ce", "/ce/body/scroll-x/code-pane/input"),
     ] {
-        let r = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("input") && e.rect[2] > e.rect[0] && e.path.ends_with(path))
-            .or_else(|| {
-                let outer = find(&rt, tag).rect;
-                rt.elements().into_iter().find(|e| {
-                    e.role == "textbox"
-                        && e.key.as_deref() == Some("input")
-                        && e.rect[0] >= outer[0]
-                        && e.rect[1] >= outer[1]
-                        && e.rect[2] <= outer[2]
-                        && e.rect[3] <= outer[3]
-                })
-            })
-            .unwrap_or_else(|| panic!("missing inner input for {tag}"))
-            .rect;
-        let (x, y) = (r[0] + 10.0, (r[1] + r[3]) * 0.5);
+        let r = input_rect(&rt, suffix);
+        let (x, y) = (r[0] + 10.0, r[1] + r[3] * 0.5);
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -743,9 +733,15 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
 
     // 2. Disabled and inert fields never fire on_input_press.
     rt.state.hits.clear();
-    for tag in ["dis_ti", "dis_ta", "dis_tf", "dis_ce", "inert_ti"] {
-        let r = find(&rt, tag).rect;
-        let (x, y) = (r[0] + 20.0, (r[1] + r[3]) * 0.5);
+    for suffix in [
+        "/dis_ti/value/input",
+        "/dis_ta/input",
+        "/dis_tf/wrapper/input",
+        "/dis_ce/body/scroll-x/code-pane/input",
+        "/inert_ti/value/input",
+    ] {
+        let r = input_rect(&rt, suffix);
+        let (x, y) = (r[0] + 10.0, r[1] + r[3] * 0.5);
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -756,11 +752,13 @@ fn on_input_press_forwards_across_kit_text_fields_and_skips_disabled_and_inert()
     // 3. Returning false falls through to normal caret placement on TextInput.
     rt.update(|s, _| s.claim = false);
     rt.frame(1.0 / 60.0);
-    let r = find(&rt, "ti").rect;
-    let (x, y) = (r[0] + 18.0, (r[1] + r[3]) * 0.5);
+    let r = input_rect(&rt, "/ti/value/input");
+    let (x, y) = (r[0] + 18.0, r[1] + r[3] * 0.5);
+    rt.pointer_move(x, y);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.hits.as_slice(), [("ti", Some(_))]), "declined press must still invoke hook: {:?}", rt.state.hits);
     assert!(rt.state.ti.focused);
     assert_eq!(rt.state.ti.anchor, rt.state.ti.focus, "declined press moves caret");
 }
