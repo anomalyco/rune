@@ -412,9 +412,18 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     };
     let members = &desk.members;
     desk.z.sort_by_key(|&i| members[i].on_top());
-    let initial = desk.topmost_visible();
+    let initial = if args.window.is_some() && let Some(sel) = selected && desk.can_key(sel) {
+        desk.front(sel);
+        Some(sel)
+    } else {
+        desk.topmost_visible()
+    };
     desk.focus(initial, true);
     desk.drain_opened(&args, &desktop, &mut selected, None, true)?;
+    if args.window.is_some() && let Some(sel) = selected && desk.can_key(sel) {
+        desk.front(sel);
+        desk.focus(Some(sel), true);
+    }
     let mut trace = selected.and_then(|sel| {
         args.trace.as_ref().map(|p| -> Result<Trace, String> {
             let f = desk.members[sel].frame();
