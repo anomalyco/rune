@@ -151,8 +151,25 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         if self.args.theme.is_none() {
-            app.rt_mut().set_system_dark(theme == Theme::Dark);
-            l.request_redraw();
+            #[cfg(target_os = "macos")]
+            {
+                let dark = crate::window::resolve_theme_changed_dark(
+                    crate::platform::preferences::reread_dark(),
+                    theme,
+                );
+                let rt = app.rt_mut();
+                let changed = rt.env.system_dark != dark;
+                rt.set_system_dark(dark);
+                if changed || rt.help_tooltip().is_some() {
+                    l.request_redraw();
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let dark = crate::window::resolve_theme_changed_dark(None, theme);
+                app.rt_mut().set_system_dark(dark);
+                l.request_redraw();
+            }
             #[cfg(target_os = "windows")]
             {
                 // winit's `set_theme` does not update `preferred_theme`, so

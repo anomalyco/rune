@@ -407,3 +407,227 @@ fn start_web_runtime_seeds_app_color_scheme_for_transparent_and_unfilled_roots()
     assert!(!rt.surface_dark());
     assert_eq!(rt.core().help_look(), crate::HelpLook::system(false));
 }
+
+#[test]
+fn parse_macos_interface_style_matches_dark_case_insensitively() {
+    assert!(!parse_macos_interface_style(None));
+    assert!(!parse_macos_interface_style(Some("")));
+    assert!(!parse_macos_interface_style(Some("Light")));
+    assert!(!parse_macos_interface_style(Some("light")));
+    assert!(!parse_macos_interface_style(Some("Graphite")));
+    assert!(parse_macos_interface_style(Some("Dark")));
+    assert!(parse_macos_interface_style(Some("dark")));
+    assert!(parse_macos_interface_style(Some("DARK")));
+    assert!(parse_macos_interface_style(Some("  Dark \n")));
+}
+
+#[test]
+fn mac_system_dark_cache_initializes_once_and_reports_only_real_flips() {
+    use std::cell::Cell;
+
+    let cache = MacSystemDarkCache::new();
+    let reads = Cell::new(0u32);
+    assert!(cache.get_or_init(|| {
+        reads.set(reads.get() + 1);
+        true
+    }));
+    assert!(cache.get_or_init(|| {
+        reads.set(reads.get() + 1);
+        false
+    }));
+    assert_eq!(reads.get(), 1);
+
+    // Refreshing with the same value reports changed=false; flipping reports changed=true.
+    assert_eq!(cache.refresh(true), (true, false));
+    assert_eq!(cache.refresh(false), (false, true));
+    assert_eq!(cache.refresh(false), (false, false));
+    assert_eq!(cache.refresh(true), (true, true));
+
+    // Refreshing an uninitialized cache seeds it without flagging a spurious change.
+    let fresh = MacSystemDarkCache::new();
+    assert_eq!(fresh.refresh(false), (false, false));
+    assert!(!fresh.get_or_init(|| unreachable!()));
+    assert_eq!(fresh.refresh(true), (true, true));
+}
+
+#[test]
+fn resolve_window_dark_and_theme_changed_decouple_os_appearance_from_overrides() {
+    for os_dark in [true, false] {
+        for override_theme in [None, Some(Theme::Light), Some(Theme::Dark)] {
+            // Authoritative OS reading (macOS/Linux) ignores winit's overridden window.theme().
+            assert_eq!(
+                resolve_window_dark(None, Some(os_dark), override_theme),
+                os_dark,
+                "os_dark={os_dark} override_theme={override_theme:?}",
+            );
+            // CLI --theme override always takes precedence.
+            assert!(!resolve_window_dark(Some("light"), Some(os_dark), override_theme));
+            assert!(resolve_window_dark(Some("dark"), Some(os_dark), override_theme));
+        }
+
+        // Authoritative OS reading ignores spurious ThemeChanged echoed by ColorScheme overrides.
+        assert_eq!(resolve_theme_changed_dark(Some(os_dark), Theme::Light), os_dark);
+        assert_eq!(resolve_theme_changed_dark(Some(os_dark), Theme::Dark), os_dark);
+    }
+
+    // Without an authoritative OS reading (Windows), falls back to window.theme() and defaults dark.
+    assert!(!resolve_window_dark(None, None, Some(Theme::Light)));
+    assert!(resolve_window_dark(None, None, Some(Theme::Dark)));
+    assert!(resolve_window_dark(None, None, None));
+    assert!(!resolve_window_dark(Some("light"), None, Some(Theme::Dark)));
+    assert!(resolve_window_dark(Some("dark"), None, Some(Theme::Light)));
+    assert!(!resolve_theme_changed_dark(None, Theme::Light));
+    assert!(resolve_theme_changed_dark(None, Theme::Dark));
+}
+
+#[test]
+fn macos_per_window_and_app_color_scheme_overrides_never_corrupt_cx_system_dark() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    for initial_os_dark in [true, false] {
+        let mut os_dark = initial_os_dark;
+        let cache = MacSystemDarkCache::new();
+        assert_eq!(cache.refresh(os_dark), (os_dark, false));
+
+        // 1. Per-window Light -> Dark -> System starting with opposite explicit ColorScheme.
+        let mut window_scheme = ColorScheme::Light;
+        let mut app_scheme = ColorScheme::System;
+        // winit's Window::theme() on macOS echoes NSWindow.appearance (Light).
+        let winit_reported = window_theme_for_platform(window_scheme, app_scheme, ThemePlatform::MacOs);
+        assert_eq!(winit_reported, Some(Theme::Light));
+        let init_dark = resolve_window_dark(None, Some(cache.get_or_init(|| unreachable!())), winit_reported);
+        assert_eq!(init_dark, initial_os_dark);
+
+        let seen_dark = Rc::new(Cell::new(init_dark));
+        let view_runs = Rc::new(Cell::new(0u32));
+        let memo_runs = Rc::new(Cell::new(0u32));
+        let mut rt = crate::Runtime::new(
+            (window_scheme, seen_dark.clone(), view_runs.clone(), memo_runs.clone()),
+            |s: &(ColorScheme, Rc<Cell<bool>>, Rc<Cell<u32>>, Rc<Cell<u32>>), cx| {
+                s.2.set(s.2.get() + 1);
+                let sys = cx.system_dark();
+                s.1.set(sys);
+                let effective = match s.0 {
+                    ColorScheme::Dark => true,
+                    ColorScheme::Light => false,
+                    ColorScheme::System => sys,
+                };
+                let mr = s.3.clone();
+                crate::memo("mac-theme", effective, move || {
+                    mr.set(mr.get() + 1);
+                    crate::el().size(if effective { 100.0 } else { 50.0 }, 24.0)
+                })
+            },
+            (160.0, 80.0),
+            crate::Env::new(init_dark, 1.0),
+        );
+        rt.core_mut().host.set_color_scheme(window_scheme);
+        rt.frame(0.0);
+        assert_eq!(seen_dark.get(), initial_os_dark);
+        assert!(!rt.surface_dark(), "explicit per-window Light still styles unfilled window chrome");
+
+        // Switch per-window Light -> Dark -> System; Cx::system_dark() tracks OS throughout.
+        window_scheme = ColorScheme::Dark;
+        assert_eq!(
+            window_theme_for_platform(window_scheme, app_scheme, ThemePlatform::MacOs),
+            Some(Theme::Dark),
+        );
+        rt.update(|s, tx| {
+            s.0 = ColorScheme::Dark;
+            tx.set_color_scheme(ColorScheme::Dark);
+        });
+        rt.frame(0.016);
+        assert_eq!(seen_dark.get(), initial_os_dark);
+        assert!(rt.surface_dark());
+
+        window_scheme = ColorScheme::System;
+        assert_eq!(
+            window_theme_for_platform(window_scheme, app_scheme, ThemePlatform::MacOs),
+            None,
+        );
+        rt.update(|s, tx| {
+            s.0 = ColorScheme::System;
+            tx.set_color_scheme(ColorScheme::System);
+        });
+        rt.frame(0.032);
+        assert_eq!(seen_dark.get(), initial_os_dark, "Light -> Dark -> System must never get stuck");
+        assert_eq!(rt.surface_dark(), initial_os_dark);
+
+        // 2. App-wide Light -> System: AppKit KVO emits ThemeChanged(Light), then ThemeChanged(Dark).
+        let override_scheme = if initial_os_dark { ColorScheme::Light } else { ColorScheme::Dark };
+        let echoed_theme = if initial_os_dark { Theme::Light } else { Theme::Dark };
+        let restored_theme = if initial_os_dark { Theme::Dark } else { Theme::Light };
+
+        app_scheme = override_scheme;
+        assert_eq!(
+            window_theme_for_platform(ColorScheme::System, app_scheme, ThemePlatform::MacOs),
+            None,
+            "System window keeps NSWindow.appearance == nil to inherit NSApp.appearance",
+        );
+        rt.update(|s, _| s.0 = override_scheme);
+        rt.frame(0.048);
+        let builds_after_override = (view_runs.get(), memo_runs.get());
+
+        // Simulated delayed WindowEvent::ThemeChanged triggered by NSApp.setAppearance(...).
+        let resolved_after_override = resolve_theme_changed_dark(Some(os_dark), echoed_theme);
+        assert_eq!(resolved_after_override, initial_os_dark);
+        rt.set_system_dark(resolved_after_override);
+        rt.frame(0.064);
+        assert_eq!(seen_dark.get(), initial_os_dark);
+        assert_eq!(
+            (view_runs.get(), memo_runs.get()),
+            builds_after_override,
+            "spurious ThemeChanged from AppHandle::set_color_scheme must not rebuild views/memos",
+        );
+
+        // Returning app-wide scheme to System sees the true OS dark state immediately on the same frame.
+        app_scheme = ColorScheme::System;
+        rt.update(|s, _| s.0 = ColorScheme::System);
+        rt.frame(0.080);
+        assert_eq!(seen_dark.get(), initial_os_dark);
+        let builds_after_system = (view_runs.get(), memo_runs.get());
+        assert_eq!(builds_after_system.0, builds_after_override.0 + 1);
+
+        // Subsequent WindowEvent::ThemeChanged when NSApp.setAppearance(nil) settles is a no-op.
+        let resolved_after_restore = resolve_theme_changed_dark(Some(os_dark), restored_theme);
+        rt.set_system_dark(resolved_after_restore);
+        rt.frame(0.096);
+        assert_eq!((view_runs.get(), memo_runs.get()), builds_after_system);
+
+        // 3. Live OS appearance flip while an explicit per-window override is active.
+        window_scheme = ColorScheme::Light;
+        rt.update(|s, tx| {
+            s.0 = ColorScheme::Light;
+            tx.set_color_scheme(ColorScheme::Light);
+        });
+        rt.frame(0.112);
+
+        os_dark = !initial_os_dark;
+        let (cached_dark, changed) = cache.refresh(os_dark);
+        assert!(changed);
+        assert_eq!(cached_dark, !initial_os_dark);
+        rt.set_system_dark(cached_dark);
+        rt.frame(0.128);
+        assert_eq!(
+            seen_dark.get(),
+            !initial_os_dark,
+            "Cx::system_dark() must update live when OS flips even under ColorScheme::Light",
+        );
+        assert_eq!(
+            window_theme_for_platform(window_scheme, app_scheme, ThemePlatform::MacOs),
+            Some(Theme::Light),
+            "per-window NSWindow.appearance stays pinned to Light across OS flip",
+        );
+        assert!(!rt.surface_dark());
+
+        // Switching the window back to System immediately observes the flipped OS appearance.
+        rt.update(|s, tx| {
+            s.0 = ColorScheme::System;
+            tx.set_color_scheme(ColorScheme::System);
+        });
+        rt.frame(0.144);
+        assert_eq!(seen_dark.get(), !initial_os_dark);
+        assert_eq!(rt.surface_dark(), !initial_os_dark);
+    }
+}

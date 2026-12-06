@@ -183,6 +183,92 @@ pub(crate) fn sync_window_theme(
     true
 }
 
+/// Decodes macOS `NSUserDefaults`'s `AppleInterfaceStyle` string into whether the OS
+/// appearance is dark (`"Dark"`, ASCII case-insensitive). When the key is absent or any
+/// other value, macOS is in light mode.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_interface_style(style: Option<&str>) -> bool {
+    style.is_some_and(|s| s.trim().eq_ignore_ascii_case("dark"))
+}
+
+/// Lock-free cache for macOS's OS dark-mode preference (`AppleInterfaceStyle`), updated by
+/// `AppleInterfaceThemeChangedNotification`, focus, overlay reveal, and `ThemeChanged` so
+/// 120 Hz redraws do a single atomic load without querying `NSUserDefaults`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct MacSystemDarkCache(AtomicU8);
+
+#[cfg(any(target_os = "macos", test))]
+impl MacSystemDarkCache {
+    const UNSET: u8 = 0;
+    const LIGHT: u8 = 1;
+    const DARK: u8 = 2;
+
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU8::new(Self::UNSET))
+    }
+
+    const fn encode(dark: bool) -> u8 {
+        if dark { Self::DARK } else { Self::LIGHT }
+    }
+
+    const fn decode(raw: u8) -> Option<bool> {
+        match raw {
+            Self::LIGHT => Some(false),
+            Self::DARK => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Returns the cached OS dark state, initializing it from `read` on first query.
+    pub(crate) fn get_or_init(&self, read: impl FnOnce() -> bool) -> bool {
+        if let Some(dark) = Self::decode(self.0.load(Ordering::Acquire)) {
+            return dark;
+        }
+        let dark = read();
+        self.0.store(Self::encode(dark), Ordering::Release);
+        dark
+    }
+
+    /// Stores a fresh reading and returns `(dark, changed)` where `changed` is `true` only
+    /// when a previously cached reading existed and differed from `dark`.
+    pub(crate) fn refresh(&self, dark: bool) -> (bool, bool) {
+        let next = Self::encode(dark);
+        let prev = self.0.swap(next, Ordering::AcqRel);
+        (dark, prev != Self::UNSET && prev != next)
+    }
+}
+
+/// Resolves a window's initial `system_dark` value from `--theme`, an authoritative OS
+/// appearance reading (used on Linux and macOS so `ColorScheme` overrides never mask the OS
+/// preference), and winit's `Window::theme` fallback (Windows), defaulting to dark (`true`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_window_dark(
+    theme_arg: Option<&str>,
+    os_dark: Option<bool>,
+    window_theme: Option<winit::window::Theme>,
+) -> bool {
+    match theme_arg {
+        Some("light") => false,
+        Some("dark") => true,
+        _ => os_dark.unwrap_or_else(|| window_theme.map_or(true, |t| t == winit::window::Theme::Dark)),
+    }
+}
+
+/// Resolves `system_dark` when winit emits `WindowEvent::ThemeChanged(event_theme)`.
+/// When the platform provides an authoritative `os_dark` reading (macOS `AppleInterfaceStyle`),
+/// it takes precedence over `event_theme` so app/window `ColorScheme` overrides that fire
+/// AppKit KVO never overwrite `Cx::system_dark()`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const fn resolve_theme_changed_dark(
+    os_dark: Option<bool>,
+    event_theme: winit::window::Theme,
+) -> bool {
+    match os_dark {
+        Some(dark) => dark,
+        None => matches!(event_theme, winit::window::Theme::Dark),
+    }
+}
+
 #[cfg(test)]
 #[path = "color_scheme_tests.rs"]
 mod tests;
