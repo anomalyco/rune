@@ -5,6 +5,7 @@ mod phase_walk;
 mod presence_draw;
 mod proportional;
 mod quality;
+mod reduced_easing;
 mod scene;
 mod siblings;
 mod spring;

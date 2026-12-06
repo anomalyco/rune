@@ -160,6 +160,21 @@ impl Effect {
         Effect { anchor: Effect::IDENTITY.anchor, small_scale: false, opacity_window, ..*self } == Effect::IDENTITY
     }
 
+    /// Whether this effect only fades opacity (no scale, offset, blur, reveal, or shape draw).
+    ///
+    /// `anchor` and `small_scale` have no visible effect when `scale == 1.0`, matching
+    /// [`shows_nothing`](Self::shows_nothing). Call after [`kit_rules`](Self::kit_rules) when
+    /// normalizing raw inputs.
+    pub fn is_opacity_only(&self) -> bool {
+        self.opacity < 1.0
+            && self.scale == 1.0
+            && self.offset == Vec2::ZERO
+            && self.offset_fraction == Vec2::ZERO
+            && self.blur == 0.0
+            && self.reveal.is_none()
+            && self.draw == 1.0
+    }
+
     /// Kit's rules, enforced: scale in [0.9, 1.1] (never to or from 0; down to
     /// [`SMALL_SCALE_FLOOR`] with `small_scale`), blur sigma ≤ 4 pt, no blur on anything that
     /// travels (sliding content stays sharp), and nothing leaves at full opacity (removals force

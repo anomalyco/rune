@@ -587,7 +587,7 @@ impl AnimationStore {
         }
         let class = self.t_meta[t].class;
         if self.reduced_motion {
-            anim.curve = class.reduce(anim.curve);
+            anim.curve = anim.reduce_for(class);
         }
         let eps = class.eps(self.pixel_scale);
         let blend = anim.resolved_blend();
@@ -669,7 +669,7 @@ impl AnimationStore {
         for (i, (&target, &vel)) in targets.iter().zip(&vels).enumerate() {
             let mut anim = anims[i];
             if self.reduced_motion {
-                anim.curve = class.reduce(anim.curve);
+                anim.curve = anim.reduce_for(class);
             }
             let blend = anim.resolved_blend();
             let l = l0 + i;
