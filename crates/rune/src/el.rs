@@ -84,10 +84,13 @@ pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
 pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers};
 pub use grid::{GridRow, grid};
 pub use handlers::{
-    A11yActionHandler, BoolHandler, Drag, DragHandler, EditLens, InputPressHandler, KeyHandler,
-    LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler, Phase,
-    PhysicalInputHandler, PointerEvent, PointerHandler, PointerPress, StepHandler, SwipeEdge,
-    TxHandler, ValueHandler, WheelHandler,
+    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, BoolHandler, Drag, DragHandler,
+    DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler,
+    DropTextHandler, EditLens, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler,
+    LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler, PayloadDragEndHandler,
+    PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler,
+    PointerEvent, PointerHandler, PointerPress, StepHandler, SwipeEdge, TxHandler, ValueHandler,
+    WheelHandler,
 };
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
 pub use help::{HelpKey, TextHelp};

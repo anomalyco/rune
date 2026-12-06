@@ -131,6 +131,11 @@ impl<'a> StateRef<'a> {
         Self { inner }
     }
 
+    #[inline]
+    pub(crate) fn into_inner(self) -> StatesRef<'a> {
+        self.inner
+    }
+
     /// Downcasts to `&'a S` when a reachable state slot holds an `S`, returning `None` otherwise
     /// (for example, when a playground stage has been dropped).
     #[inline]
