@@ -278,6 +278,7 @@ pub struct TextField {
     input: El,
     key: Option<String>,
     single_line: bool,
+    return_inserts_newline: Option<bool>,
     label: Option<String>,
     placeholder: String,
     description: Option<String>,
@@ -298,6 +299,7 @@ impl TextField {
             input,
             key: None,
             single_line: false,
+            return_inserts_newline: None,
             label: None,
             placeholder: String::new(),
             description: None,
@@ -344,7 +346,7 @@ impl TextField {
     /// macOS/iOS, `Ctrl+Return` elsewhere) for multi-line fields
     /// ([`El::return_inserts_newline`]). Off by default (`false`).
     pub fn return_inserts_newline(mut self, on: bool) -> Self {
-        self.edits.visual(move |e| e.return_inserts_newline(on));
+        self.return_inserts_newline = Some(on);
         self
     }
 
@@ -540,6 +542,9 @@ impl TextField {
         }
         if self.single_line {
             field = field.single_line();
+        }
+        if let Some(on) = self.return_inserts_newline {
+            field = field.return_inserts_newline(on);
         }
         let desc = join_description(self.description.as_deref(), self.error.as_deref());
         field = name_field(

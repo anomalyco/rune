@@ -192,3 +192,130 @@ fn headless_text_field_aria_roles_states_and_handlers() {
     assert_eq!(rt.state.off_field.text, "lock");
     assert_eq!(rt.state.off_changes, 0);
 }
+
+fn primary_mods() -> Mods {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        Mods { cmd: true, logo: true, ..Mods::default() }
+    } else {
+        Mods { cmd: true, ctrl: true, ..Mods::default() }
+    }
+}
+
+#[test]
+fn return_inserts_newline_survives_with_edits_and_preserves_defaults() {
+    struct App {
+        enabled: TextEdit,
+        overridden_off: TextEdit,
+        model_default: TextEdit,
+        model_opt_in: TextEdit,
+        enabled_submits: usize,
+        overridden_submits: usize,
+        default_submits: usize,
+        opt_in_submits: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut enabled_edits = EditActs::new();
+        enabled_edits.edit(|s: &mut App| &mut s.enabled);
+        enabled_edits.submit(|s: &mut App, _| s.enabled_submits += 1);
+        let enabled = TextField::area(&s.enabled, style())
+            .key("enabled")
+            .label("Enabled")
+            .return_inserts_newline(true)
+            .with_edits(enabled_edits)
+            .build()
+            .size(200.0, 60.0);
+
+        let mut overridden_edits = EditActs::new();
+        overridden_edits.edit(|s: &mut App| &mut s.overridden_off);
+        overridden_edits.submit(|s: &mut App, _| s.overridden_submits += 1);
+        let overridden_off = TextField::area(&s.overridden_off, style())
+            .key("overridden-off")
+            .label("Overridden off")
+            .return_inserts_newline(false)
+            .with_edits(overridden_edits)
+            .build()
+            .size(200.0, 60.0);
+
+        let mut default_edits = EditActs::new();
+        default_edits.edit(|s: &mut App| &mut s.model_default);
+        default_edits.submit(|s: &mut App, _| s.default_submits += 1);
+        let model_default = TextField::area(&s.model_default, style())
+            .key("model-default")
+            .label("Model default")
+            .with_edits(default_edits)
+            .build()
+            .size(200.0, 60.0);
+
+        let mut opt_in_edits = EditActs::new();
+        opt_in_edits.edit(|s: &mut App| &mut s.model_opt_in);
+        opt_in_edits.submit(|s: &mut App, _| s.opt_in_submits += 1);
+        let model_opt_in = TextField::area(&s.model_opt_in, style())
+            .key("model-opt-in")
+            .label("Model opt-in")
+            .with_edits(opt_in_edits)
+            .build()
+            .size(200.0, 60.0);
+
+        col()
+            .size(300.0, 300.0)
+            .child(enabled)
+            .child(overridden_off)
+            .child(model_default)
+            .child(model_opt_in)
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            enabled: TextEdit::new("hello"),
+            overridden_off: TextEdit::new("doc").with_return_inserts_newline(true),
+            model_default: TextEdit::new("chat"),
+            model_opt_in: TextEdit::new("notes").with_return_inserts_newline(true),
+            enabled_submits: 0,
+            overridden_submits: 0,
+            default_submits: 0,
+            opt_in_submits: 0,
+        },
+        view,
+        (300.0, 300.0),
+        Env { system_dark: true, scale: 1.0 },
+    );
+    rt.frame(0.0);
+
+    // return_inserts_newline(true) before with_edits: plain Return inserts '\n', primary+Return submits.
+    assert!(rt.accessibility_action("enabled", Action::Focus, None));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.enabled.text, "hello\n");
+    assert_eq!(rt.state.enabled_submits, 0);
+
+    rt.key(KeyEvent { key: Key::Enter, mods: primary_mods() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.enabled.text, "hello\n");
+    assert_eq!(rt.state.enabled_submits, 1);
+
+    // return_inserts_newline(false) before with_edits overrides model opt-in without mutating it.
+    assert!(rt.accessibility_action("overridden-off", Action::Focus, None));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.overridden_off.text, "doc");
+    assert_eq!(rt.state.overridden_submits, 1);
+    assert!(rt.state.overridden_off.return_inserts_newline());
+
+    // Omitting return_inserts_newline preserves default (false -> submits) and model opt-in (true -> newline).
+    assert!(rt.accessibility_action("model-default", Action::Focus, None));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.model_default.text, "chat");
+    assert_eq!(rt.state.default_submits, 1);
+
+    assert!(rt.accessibility_action("model-opt-in", Action::Focus, None));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.model_opt_in.text, "notes\n");
+    assert_eq!(rt.state.opt_in_submits, 0);
+}
