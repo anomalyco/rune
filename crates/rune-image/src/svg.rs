@@ -1,7 +1,8 @@
 //! Sandboxed SVG and SVGZ decoding and rasterization.
 //!
 //! Enforces bounded SVGZ decompression, CSS Color 4 `color(display-p3 ...)` to sRGB conversion,
-//! entity-aware XML nesting depth limits, pre-expansion `<use>` fan-out limits, bounded `data:`
+//! entity-aware XML nesting depth limits, pre-parse `<use>` / resource DAG (`<mask>`, `<marker>`,
+//! `<clipPath>`, `<pattern>`, `<filter>`, `<feImage>`), CSS, and `<tref>` budgets, bounded `data:`
 //! URL validation (validated raster formats plus bounded-depth/size `image/svg+xml`, refusing
 //! all external filesystem/FIFO/UNC/HTTP references), output raster side clamping, and post-parse
 //! node and pixel budgets before `resvg::render` allocates pixmaps.
@@ -9,21 +10,22 @@
 use crate::ImageError;
 
 #[cfg(feature = "svg")]
+mod budget;
+#[cfg(feature = "svg")]
 mod color;
+#[cfg(feature = "svg")]
+mod css;
 
 #[cfg(feature = "svg")]
 mod imp {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
     use resvg::{tiny_skia, usvg};
 
-    use super::color;
+    use super::{budget, color};
     use crate::{ImageError, ImageLimits, MAX_SIDE, gzip, header};
-
-    const SVG_NS: &str = "http://www.w3.org/2000/svg";
-    const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
     /// Maximum raw or decompressed SVG byte length: 32 MiB.
     pub(super) const MAX_SVG_BYTES: usize = 32 << 20;
@@ -155,7 +157,7 @@ mod imp {
         let xml_opt = usvg::roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: MAX_SVG_NODES as u32, ..Default::default() };
         let doc = usvg::roxmltree::Document::parse_with_options(&text, xml_opt)
             .map_err(|e| ImageError(format!("SVG: {e}")))?;
-        check_xml_use_budget(&doc, max_xml_depth)?;
+        budget::check_xml_budget(&doc, max_xml_depth, max_bytes)?;
         let opts = svg_options(Arc::clone(&rejected), sub_depth, sub_count, max_xml_depth);
         let tree = usvg::Tree::from_xmltree(&doc, &opts).map_err(|e| ImageError(format!("SVG: {e}")))?;
         if let Some(err) = rejected.get() { return Err(err.clone()); }
@@ -397,89 +399,6 @@ mod imp {
             }
         }
         skip_decl(b, i)
-    }
-
-    /// Bounds `<use>` fan-out and combined nesting depth iteratively on the parsed XML document
-    /// before `usvg::Tree::from_xmltree` expands `<use>` subtrees.
-    fn check_xml_use_budget(doc: &usvg::roxmltree::Document<'_>, max_xml_depth: usize) -> Result<(), ImageError> {
-        use usvg::roxmltree::NodeId;
-
-        let mut id_map: HashMap<&str, NodeId> = HashMap::new();
-        for node in doc.descendants() {
-            if let Some(id) = node.attribute("id") {
-                id_map.entry(id).or_insert(node.id());
-            }
-        }
-        let mut memo: HashMap<NodeId, (usize, usize)> = HashMap::new();
-        let mut visiting: HashSet<NodeId> = HashSet::new();
-
-        enum Step {
-            Enter(NodeId),
-            Exit(NodeId, Option<NodeId>),
-        }
-
-        let use_target = |node: usvg::roxmltree::Node<'_, '_>| -> Option<NodeId> {
-            let tag = node.tag_name();
-            if tag.name() != "use" || !matches!(tag.namespace(), None | Some(SVG_NS)) {
-                return None;
-            }
-            let href = node.attribute((XLINK_NS, "href")).or_else(|| node.attribute("href"))?;
-            let id = href.trim().strip_prefix('#')?;
-            id_map.get(id).copied()
-        };
-
-        let mut stack: Vec<Step> = vec![Step::Enter(doc.root().id())];
-        while let Some(step) = stack.pop() {
-            match step {
-                Step::Enter(id) => {
-                    if memo.contains_key(&id) || !visiting.insert(id) {
-                        continue;
-                    }
-                    let Some(node) = doc.get_node(id) else { continue };
-                    let target = use_target(node).filter(|&t| t != id && !visiting.contains(&t));
-                    stack.push(Step::Exit(id, target));
-                    if let Some(t) = target {
-                        if !memo.contains_key(&t) {
-                            stack.push(Step::Enter(t));
-                        }
-                    } else {
-                        for child in node.children().filter(|n| n.is_element()) {
-                            if !memo.contains_key(&child.id()) {
-                                stack.push(Step::Enter(child.id()));
-                            }
-                        }
-                    }
-                }
-                Step::Exit(id, target) => {
-                    visiting.remove(&id);
-                    let Some(node) = doc.get_node(id) else { continue };
-                    let is_elem = usize::from(node.is_element());
-                    let (mut count, mut max_child_depth) = (is_elem, 0usize);
-                    if let Some(t) = target {
-                        if let Some(&(c, d)) = memo.get(&t) {
-                            count = count.saturating_add(c);
-                            max_child_depth = max_child_depth.max(d);
-                        }
-                    } else {
-                        for child in node.children().filter(|n| n.is_element()) {
-                            if let Some(&(c, d)) = memo.get(&child.id()) {
-                                count = count.saturating_add(c);
-                                max_child_depth = max_child_depth.max(d);
-                            }
-                        }
-                    }
-                    let depth = is_elem + max_child_depth;
-                    if count > MAX_SVG_NODES {
-                        return Err(ImageError(format!("SVG exceeds maximum node count of {MAX_SVG_NODES}")));
-                    }
-                    if depth > max_xml_depth + 1 {
-                        return Err(ImageError(format!("SVG exceeds maximum nesting depth of {max_xml_depth}")));
-                    }
-                    memo.insert(id, (count, depth));
-                }
-            }
-        }
-        Ok(())
     }
 
     /// The layer's integer bounds grown by `pad` a side, or `None` when a saturating `i32` edge (an extreme bbox resvg's own layer math overflows on) cannot represent them.
