@@ -24,12 +24,12 @@ three desktops.
 | Renderer | Single instanced 128-byte uber-quad SDF pass + R8 glyph atlas + GPU outline text (`Windfoil`, `Slug`, `Lcd`); inline soft-edge clips; `vello_gpu` sparse strips for complex vector art remain **Target** | Compute Vello, Skia |
 | Look | Brand-free semantic token core + `rune-kit` + external theme crates (`themes/opencode`); optional Apple `NSGlassEffectView` / Windows Mica / Wayland blur underlays | Framework-baked brand |
 | Text | Parley + HarfRust + skrifa + fontique with two-tier shape/rewrap cache; `FontSmoothing::On` (CoreGraphics pipeline port) on macOS/Mac web, `WindfoilChromium` elsewhere | CoreText-only, cosmic-text |
-| Text editing / IME | **Built:** `TextEdit` (`rune-edit`: rich marks, blocks, pills, multi-caret, undo) + native IME bridges (macOS, Windows, Wayland, Android, web `<textarea>`). **Target:** rope/`sum_tree` backing and iOS `UITextInput` | Unpatched `winit` IME, hidden native fields |
+| Text editing / IME | **Built:** `TextEdit` (`rune-edit`: rich marks, blocks, pills, multi-caret, undo) + native IME bridges (macOS, Windows, Wayland, Android `InputConnection`, iOS `UITextInput` + selection handles/edit menu, web `<textarea>`). **Target:** rope/`sum_tree` backing, iOS magnifying loupe UI, and Writing Tools | Unpatched `winit` IME, hidden native fields |
 | Layout | Taffy (flex, grid, block) over `rune-taffy::LayoutStore` plus `virtual_rows` virtualization | Custom flexbox solver, SwiftUI proposals |
 | State | Plain Rust `S`, keyed retained `El` tree, queued `&mut S` handlers, `Live<T>` bindings, explicit `rune::machine` state machines | Signals, `Rc<RefCell>` entities, immediate mode |
 | Animation | Analytic spring tracks (`Spring::new(duration, bounce)`) sampled on the main thread today (`ARCHITECTURE.md`); dedicated display-link render thread over a command channel is **Target** | Animating by re-running views |
-| Accessibility | AccessKit (NSAccessibility, UI Automation, AT-SPI) + web DOM mirror, shared with headless agent `--tree` inspection | Custom per-OS a11y trees |
-| Shells | Vendored `winit` + native per-platform bridges (`platform/macos`, `win32`, `wayland`/`layer_shell`, `android`, Apple `LayerHost` `CAMetalLayer`, web `<canvas>`) | Unpatched `winit` alone, SDL3 |
+| Accessibility | AccessKit (NSAccessibility, UI Automation, AT-SPI, Android TalkBack via `accesskit_android`, iOS VoiceOver via `UIAccessibilityElement`) + web DOM mirror, shared with headless agent `--tree` inspection | Custom per-OS a11y trees |
+| Shells | Vendored `winit` + native per-platform bridges (`platform/macos`, `win32`, `wayland`/`layer_shell`, `android`, `ios` UIKit / `ios/RuneView` + `LayerHost`, web `<canvas>`) | Unpatched `winit` alone, SDL3 |
 | Hot reload | **Built:** `rune dev` / `hot` feature via `subsecond::HotFn` on desktop, plus `rune-psychoscript`. **Target:** ≤ 100 ms live token/literal reload without recompile and iPhone split-process dev mode | View DSL interpreters |
 
 ---
@@ -114,8 +114,9 @@ render thread over a serializable command channel remains **Target** ([06](resea
   Built-in shaders precompile to `.metallib` on Apple and DXBC on Windows.
 - **4.3 Renderer:** one 128-byte uber-quad pipeline (`Classic`, `Windfoil`, `Lcd`) plus passes for
   isolated layers, dual-filter backdrop blur, custom `Compositor` effects (`rune-fx`,
-  `rune-light`), and zero-copy `NativeSurface` video. `vello_gpu` sparse strips and Display P3
-  wide gamut remain **Target**.
+  `rune-light`), zero-copy `NativeSurface` video, and opt-in Display P3 / extended-linear wide
+  colour on macOS (`App::wide_color`, `Color::p3`). Wide-color swapchains on other platforms and
+  `vello_gpu` sparse strips remain **Target**.
 - **4.4 Native backdrop sync:** `El::system_material` syncs macOS `NSGlassEffectView` /
   `NSVisualEffectView` frames in the drawable's `CATransaction` ([26](research/26-system-material-sync.md)),
   alongside Windows 11 Mica/Acrylic and Wayland blur.
@@ -124,10 +125,11 @@ render thread over a serializable command channel remains **Target** ([06](resea
   Scale-animating text renders straight from GPU outlines in Windfoil/Slug modes.
 - **4.6 Text editing & IME:** `crates/rune-edit` (`TextEdit`) owns rich inline `Mark`s, atomic
   `Mark::Pill` objects, paragraph blocks, multi-caret, bounded undo, and HTML clipboard support,
-  paired with native IME bridges on macOS, Windows, Wayland, Android, and web. Rope/`sum_tree`
-  storage for multi-megabyte files ([27](research/27-long-note-editing.md)) and iOS `UITextInput`
-  with native selection handles/loupe ([03](research/03-flutter-apple-rive-figma.md)) remain
-  **Target**.
+  paired with native IME bridges on macOS, Windows, Wayland, Android (`InputConnection`, native
+  handles/toolbar/magnifier), iOS (`UITextInput`, autocorrect/dictation, native selection handles,
+  and `UIEditMenuInteraction`), and web. Rope/`sum_tree` storage for multi-megabyte files
+  ([27](research/27-long-note-editing.md)) plus a rendered iOS magnifying loupe view and Apple
+  Intelligence Writing Tools ([03](research/03-flutter-apple-rive-figma.md)) remain **Target**.
 - **4.7 Layout:** Taffy over `rune-taffy::LayoutStore` ([32](research/32-engine-plan.md),
   [37](research/37-what-to-own-next.md)), `El::virtual_rows`, and `rune::memo` subtree reuse
   ([38](research/38-view-rerun-and-commit-cost.md)).
@@ -182,10 +184,13 @@ fn pill(s: &Recorder, _: &mut Cx<Recorder>) -> El {
 
 ## 8. Performance targets
 
-CI currently runs `scripts/file-size.sh` and `cargo check -p rune -p rune-kit` on PRs/pushes,
-Android cross-checks/APK builds (`android.yml`), scheduled/manual macOS test suites
-(`macos-tests.yml`), and `site` / `www` deployments. Reserved-hardware wall-clock gates remain
-**Target**:
+CI currently runs `scripts/file-size.sh` (`file-size.yml`), Linux/Windows compile checks across
+`rune`, `rune-headless`, and `rune-kit` plus Linux `hot` and Wayland-only checks (`check.yml`),
+workspace-wide Clippy (`clippy.yml`), Android cross-checks and APK builds (`android.yml`),
+path-filtered iOS checks, `ios/RuneView` Swift/Xcode builds, and Simulator XCFramework/app bundles
+on `macos-15` (`ios.yml`), scheduled/manual test suites on macOS (`macos-tests.yml`) and Linux
+(Mesa lavapipe) / Windows (MSVC WARP) (`linux-windows-tests.yml`), and `site` / `www` deployments.
+Reserved-hardware wall-clock gates remain **Target**:
 
 | Metric | Target |
 |---|---|
@@ -198,11 +203,15 @@ Android cross-checks/APK builds (`android.yml`), scheduled/manual macOS test sui
 
 ## 9. Key risks
 
-1. **Mobile text input (`UITextInput`):** iOS selection handles, loupe, autocorrect, and dictation
-   are where custom-rendered stacks most visibly stumble; desktop IME bridges and Android
-   `InputConnection` are already live.
-2. **Large single-field documents:** editing a 50+ KB single `TextEdit` field reshapes the full
-   buffer until per-paragraph composite layouts or rope backing land ([27](research/27-long-note-editing.md)).
+1. **Mobile text input polish (`UITextInput`):** desktop IME bridges, Android `InputConnection` +
+   native selection overlay, and iOS `UITextInput` (autocorrect, dictation, floating cursor, native
+   selection handles, and edit menu) are live, while a rendered iOS magnifying loupe view and
+   Writing Tools remain **Target** and mobile text editing remains where custom-rendered stacks
+   most visibly stumble.
+2. **Large single-field documents:** incremental per-paragraph layout (`ParagraphLayout`, with
+   budgeted lazy shaping for long ASCII inserts) is built for wrapped multi-paragraph fields, while
+   contiguous `String` backing (rope/`sum_tree` still **Target**) and single-paragraph or unwrapped
+   fields still scale with the full buffer ([27](research/27-long-note-editing.md)).
 3. **Cross-platform driver variance:** mitigated by owning native Metal on macOS, `CpuFirst`
    software-adapter fallbacks on Windows/Linux/web, and `rune-ref` differential tests.
 
@@ -215,6 +224,6 @@ Android cross-checks/APK builds (`android.yml`), scheduled/manual macOS test sui
 | **M3** Flagship desktop apps | `rune-kit` app shell, streaming Markdown, 80-language syntax (`rune-highlights`), 17 Mermaid diagrams (`rune-mermaid`), virtualized Tree/Table/DiffView | **Built** |
 | **M4** Mac overlays & materials | Non-activating `NSPanel` / Wayland `wlr-layer-shell` / Win32 overlays, `NSGlassEffectView` transaction sync, zero-copy video | **Built** |
 | **M5** Web (`wasm32`) | WebGPU + WebGL2 canvas host, DOM a11y mirror, sliding `<textarea>` IME, `CpuFirst`, static `--html` export ([`WEB.md`](WEB.md)) | **Built** |
-| **M6** iOS | `LayerHost` `CAMetalLayer` embedding and precompiled iOS `.metallib` built; `UITextInput` + split-process dev mode **Target** | **In progress** |
+| **M6** iOS | UIKit `RuneView` shell (`platform/ios`, `ios/RuneView`, [`IOS.md`](IOS.md)), `LayerHost` `CAMetalLayer`, precompiled iOS `.metallib`, `UITextInput` + selection handles/edit menu, VoiceOver, clipboard/haptics built; magnifying loupe UI, Writing Tools, and split-process dev mode **Target** | **In progress** |
 | **M7** Android | Native `RuneView` JNI host, touch/IME/clipboard, APK tooling and CI ([`ANDROID.md`](ANDROID.md)) | **Built** |
 | **M8** Render thread & inspector | Dedicated render thread over serializable command channel (§3), live inspector socket, rope `TextEdit`, CI perf/fuzz gates | **Target** |
