@@ -1,0 +1,1 @@
+- macOS (`rune-text`): delegated CJK, Thai, Lao, Khmer and Burmese word and line-break segmentation to CoreFoundation's `CFStringTokenizer` (`kCFStringTokenizerUnitWordBoundary`) instead of linking Parley's ~3.8 MB `complex-scripts` dictionaries, with an ASCII/non-complex fast path and `segmenter-dictionaries` kept as an opt-in fallback (#4102, reported by @LevPin).
