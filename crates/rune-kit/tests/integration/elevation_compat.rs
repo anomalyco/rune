@@ -20,7 +20,8 @@ fn legacy_elevation(ring: Shadow) -> Elevation {
 }
 
 #[test]
-fn legacy_exhaustive_elevation_literal_compiles() {
+fn elevation_default_field_assignment_compiles() {
     let e = legacy_elevation(Shadow { spread: 0.5, ..Shadow::default() });
     assert_eq!(e.raised.len(), 1);
+    assert_eq!(e.input(), e.button_neutral.as_slice());
 }
