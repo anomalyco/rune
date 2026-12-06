@@ -330,14 +330,16 @@ impl WindowHandle {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let _ = state;
     }
-    /// Flashes the window's taskbar button twice and leaves it lit until the window comes to the
-    /// front, for something that needs the person; `false` stops it once that's handled. A
-    /// window in front, or Focus Assist holding notifications back, flashes nothing. Windows
-    /// only for now. Call it on the UI thread.
+    /// Requests (`true`) or clears (`false`) non-focus-stealing user attention without raising or
+    /// unminimizing the window. Safe from any thread, works while minimized, and preserves redraw
+    /// pacing; no-op when closed, headless, or on web (`false` still clears live hidden windows).
+    /// Windows flashes twice (`FLASHW_TRAY`, skipped when foreground or in Focus Assist) and stops
+    /// on `false` (`FLASHW_STOP`); elsewhere uses winit's `request_user_attention(Informational)` /
+    /// `None` (macOS Dock bounce, X11 urgency hint, Wayland `xdg_activation_v1` attention).
     pub fn flash(&self, on: bool) {
-        #[cfg(target_os = "windows")]
-        if let Ok(window) = self.window() { crate::platform::win32::taskbar::flash(&window, on); }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(target_arch = "wasm32"))]
+        self.send(move |slot| WakeEvent::Flash(slot, on));
+        #[cfg(target_arch = "wasm32")]
         let _ = on;
     }
     pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {

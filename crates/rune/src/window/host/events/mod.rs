@@ -31,6 +31,8 @@ mod user;
 mod window;
 pub(in crate::window) use window::window_key_fallback;
 #[cfg(test)]
+pub(in crate::window) use user::note_wake_pacing;
+#[cfg(test)]
 pub(in crate::window) use window::{clear_surface_cover_on_resize, is_windows_close_chord, resolve_window_key_fallback};
 
 impl Host {

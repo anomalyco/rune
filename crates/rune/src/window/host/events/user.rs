@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// Updates pending frame pacing flags before dispatching a `WakeEvent`.
+///
+/// `DisplayTick` draws the timer's own frame, `FrameSlot` signals swap-chain readiness for an
+/// already-scheduled frame, and `Flash` only updates OS user-attention hints without mutating
+/// app state or requesting a redraw.
+pub(in crate::window) fn note_wake_pacing(
+    event: &WakeEvent,
+    timer_frame: &mut crate::window::surface::TimerFrame,
+    loop_frame: &mut crate::window::surface::LoopFrame,
+) {
+    if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::Flash(_, _)) {
+        timer_frame.no_longer_quiet();
+    }
+    if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_) | WakeEvent::Flash(_, _)) {
+        loop_frame.touched();
+    }
+}
+
 impl Host {
     pub(in crate::window) fn handle_user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
         if !self.started {
@@ -24,6 +42,7 @@ impl Host {
                 }
                 crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell => match event {
                     WakeEvent::Focus(_) => self.focus(event_loop),
+                    WakeEvent::Flash(_, on) => self.flash(on),
                     WakeEvent::Position(_, position) => self.set_position(event_loop, position),
                     WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
                     WakeEvent::OuterFrame(_, position, size) => self.set_outer_frame(event_loop, position, size),
@@ -43,9 +62,9 @@ impl Host {
             }
             return;
         }
-        // The display tick a timer's frame waits for draws that frame.
-        if !matches!(event, WakeEvent::DisplayTick(_)) && let Some(w) = &mut self.win { w.timer_frame.no_longer_quiet(); }
-        if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_)) && let Some(w) = &mut self.win { w.loop_frame.touched(); }
+        if let Some(w) = &mut self.win {
+            note_wake_pacing(&event, &mut w.timer_frame, &mut w.loop_frame);
+        }
         match event {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
@@ -80,6 +99,7 @@ impl Host {
                 self.shell(event_loop);
             }
             WakeEvent::Focus(_) => self.focus(event_loop),
+            WakeEvent::Flash(_, on) => self.flash(on),
             WakeEvent::Position(_, position) => self.set_position(event_loop, position),
             WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
             WakeEvent::OuterFrame(_, position, size) => self.set_outer_frame(event_loop, position, size),

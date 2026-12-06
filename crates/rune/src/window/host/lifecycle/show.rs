@@ -3,6 +3,19 @@
 use super::*;
 use crate::window::DriverBridge;
 
+/// Whether a live native window in `life` should receive a `flash(on)` OS attention call.
+///
+/// Starting attention (`on == true`) requires `Life::Shown` (including minimized and occluded
+/// windows). Clearing (`on == false`) also runs on `Life::Hidden` while the native window is
+/// still alive so stale OS urgency hints (e.g. X11 `WM_HINTS.urgent`) can be cleared.
+pub(in crate::window) const fn flash_applies_in_life(life: Life, on: bool) -> bool {
+    match life {
+        Life::Shown { .. } => true,
+        Life::Hidden { .. } => !on,
+        Life::Unopened | Life::Finished => false,
+    }
+}
+
 /// Resolves the activation token for an open with precedence:
 /// explicit token > process startup environment token > handed-on single-instance token.
 pub(in crate::window) fn resolve_open_token(
@@ -197,6 +210,14 @@ impl Host {
         if let Some(w) = self.shown_win() {
             w.focus();
         }
+    }
+
+    /// Requests (`true`) or clears (`false`) non-focus-stealing user attention without raising,
+    /// unminimizing, requesting focus, or scheduling a redraw.
+    pub(in crate::window) fn flash(&self, on: bool) {
+        if !flash_applies_in_life(self.life, on) { return; }
+        let Some(w) = self.win.as_ref() else { return };
+        w.flash(on);
     }
 
     /// Wayland: activates this window with an explicit token, or requests an `xdg_activation_v1`
