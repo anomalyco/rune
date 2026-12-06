@@ -439,7 +439,7 @@ fn desktop_hosts_open_window_composites_selects_and_closes_it() {
             "--snap", snap_path.to_str().unwrap(),
             "--tree", tree_path.to_str().unwrap(),
         ];
-        crate::try_run_windows_with_args(RunOptions::default(), args.map(String::from), move |_| {
+        let run = crate::try_run_windows_with_args_report(RunOptions::default(), args.map(String::from), move |_| {
             let main_spec = AppSpec {
                 on_key: Some(|s: &mut Arc<Mutex<Option<WindowHandle>>>, ev: &KeyEvent, _| {
                     match &ev.key {
@@ -476,10 +476,11 @@ fn desktop_hosts_open_window_composites_selects_and_closes_it() {
                 ..Default::default()
             })]
         })
-        .unwrap();
+        .unwrap()
+        .expect("desktop run returns headless report");
         let img = ::image::open(&snap_path).unwrap().into_rgba8();
         let tree_val: Value = serde_json::from_str(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
-        (img, tree_val, crate::tooling::headless_run::last_scoped().unwrap())
+        (img, tree_val, run)
     };
 
     let (open_img, open_tree, open_run) = run_case("0.2", snap.file_name().unwrap().to_str().unwrap(), tree.file_name().unwrap().to_str().unwrap());

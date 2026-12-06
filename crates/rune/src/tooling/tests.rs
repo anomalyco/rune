@@ -478,18 +478,20 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
         let snap = dir.join(name);
         let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script.to_str().unwrap(),
             "--scale", "2", "--at", "0.5", "--snap", snap.to_str().unwrap()];
-        crate::try_run_windows_with_args(crate::RunOptions::default(), args.map(String::from), move |displays| {
+        let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.map(String::from), move |displays| {
             assert_eq!(displays[0].size, (240, 160), "one display the backdrop's size");
             [crate::WindowSpec::new("back", fill()).state(red).options(crate::WindowOptions {
                 position: Some((40, 40)), physical_size: Some((100, 60)), ..Default::default()
             }), crate::WindowSpec::new("panel", fill()).state(blue).configured_options(crate::WindowOptions {
                 borderless: true, position: Some((160, 100)), physical_size: Some((40, 40)), ..Default::default()
             }.macos(crate::MacWindowOptions::default().shadow(false)))]
-        }).unwrap();
-        std::fs::read(snap).unwrap()
+        }).unwrap().expect("desktop run returns headless report");
+        (std::fs::read(snap).unwrap(), run)
     };
-    let bytes = render("a.png");
-    assert_eq!(bytes, render("b.png"), "byte-identical across runs");
+    let (bytes, first_run) = render("a.png");
+    let (second_bytes, run) = render("b.png");
+    assert_eq!(bytes, second_bytes, "byte-identical across runs");
+    assert!(!std::ptr::eq(first_run, run), "consecutive runs return distinct reports");
     let png = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
     let px = |x: u32, y: u32| png.get_pixel(x, y).0;
     assert_eq!(png.dimensions(), (240, 160));
@@ -503,8 +505,7 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
     assert!(below[0] < 112 && below[0] == below[2], "a soft shadow under the window: {below:?}");
     assert_eq!(px(180, 146), [128, 128, 128, 255], "no shadow when the window asks for none");
     assert_eq!(px(4, 156), [128, 128, 128, 255], "the backdrop elsewhere");
-    assert!(headless_run().is_none(), "try_run_windows_with_args must not leave headless_run() latched");
-    let run = headless_run::last_scoped().unwrap();
+    assert!(headless_run().is_none(), "try_run_windows_with_args_report must not leave headless_run() latched");
     assert_eq!(run.desktop(), Some(backdrop.as_path()));
     let frames = run.windows_at(0.5);
     let back = frames.iter().find(|f| f.key == "back").unwrap();
@@ -549,10 +550,10 @@ fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl
     let mut args = vec!["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--at", &at, "--snap", snap.to_str().unwrap()];
     args.extend_from_slice(extra);
-    crate::try_run_windows_with_args(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows()).unwrap();
+    let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows()).unwrap().unwrap();
     let png = ::image::open(&snap).unwrap().into_rgba8();
     std::fs::remove_dir_all(&dir).unwrap();
-    (png, headless_run::last_scoped().unwrap())
+    (png, run)
 }
 
 /// Window pixels at (20, 20) to (120, 80) of the output, and at (160, 40) to (220, 100).
@@ -695,9 +696,9 @@ fn reopen_case(script: &str, accessory: bool, windows: impl FnOnce() -> Vec<crat
     let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--tree", tree.to_str().unwrap()];
     let options = crate::RunOptions { accessory };
-    crate::try_run_windows_with_args(options, args.map(String::from), move |_| windows()).unwrap();
+    let run = crate::try_run_windows_with_args_report(options, args.map(String::from), move |_| windows()).unwrap().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    headless_run::last_scoped().unwrap()
+    run
 }
 
 #[test]
