@@ -1,0 +1,338 @@
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::sync::Arc;
+
+use super::retention::COLD_GRACE_COMMITS;
+use super::*;
+use crate::{Cx, Env, GrowthSpec, Pixels, Runtime, ScrollSpec, Tracked, col, el, region_with, text};
+
+thread_local! {
+    static TAB_A_BUILDS: Cell<usize> = const { Cell::new(0) };
+    static TAB_B_BUILDS: Cell<usize> = const { Cell::new(0) };
+    static ROW_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count_real_build(counter: &'static std::thread::LocalKey<Cell<usize>>) {
+    if !SCOPES.with_borrow(|s| s.last().is_some_and(|scope| scope.verifying)) {
+        counter.set(counter.get() + 1);
+    }
+}
+
+fn commit<S>(rt: &mut Runtime<S>) {
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+}
+
+fn instant_update<S>(rt: &mut Runtime<S>, f: impl FnOnce(&mut S)) {
+    rt.update(|s, tx| {
+        tx.instant();
+        f(s);
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn cross_tab_memos_reuse_within_grace_invalidate_on_change_and_flush_on_rest() {
+    struct App {
+        tab: u8,
+        a_ver: u32,
+        a_input: u32,
+        a_tracked: Tracked<u32>,
+        tick: u32,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let body = if s.tab == 0 {
+            col().key("tab-a").children([
+                memo("a-memo", s.a_ver, || {
+                    count_real_build(&TAB_A_BUILDS);
+                    text(format!("a-ver {}", s.a_ver))
+                }),
+                region_with("a-region", s.a_input, || {
+                    count_real_build(&TAB_A_BUILDS);
+                    let v = *s.a_tracked;
+                    text(format!("a-reg {} {v}", s.a_input))
+                }),
+            ])
+        } else {
+            col().key("tab-b").child(memo("b-memo", 0u32, || {
+                count_real_build(&TAB_B_BUILDS);
+                text("b")
+            }))
+        };
+        col().size(200.0, 200.0).children([text(format!("t {}", s.tick)).key("tick"), body])
+    }
+
+    TAB_A_BUILDS.set(0);
+    TAB_B_BUILDS.set(0);
+    let mut rt = Runtime::new(
+        App { tab: 0, a_ver: 1, a_input: 10, a_tracked: Tracked::new(100), tick: 0 },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(TAB_A_BUILDS.get(), 2);
+
+    // Switch A -> B: A's entries move to cold grace window.
+    instant_update(&mut rt, |s| s.tab = 1);
+    assert_eq!(TAB_B_BUILDS.get(), 1);
+    assert_eq!(rt.commit.memo_live_len(), 1);
+    assert_eq!(rt.commit.memo_len(), 3, "tab A's 2 memos retained cold beside tab B's live memo");
+
+    // A few commits on B still within grace window.
+    for _ in 0..4 {
+        instant_update(&mut rt, |s| s.tick += 1);
+    }
+
+    // Switch B -> A: zero rebuilds for A!
+    instant_update(&mut rt, |s| s.tab = 0);
+    assert_eq!(TAB_A_BUILDS.get(), 2, "tab A reused from cold grace window without rebuilding");
+
+    // Mutate Tracked dep while on B -> switching back invalidates only a-region.
+    instant_update(&mut rt, |s| s.tab = 1);
+    instant_update(&mut rt, |s| *s.a_tracked = 101);
+    instant_update(&mut rt, |s| s.tab = 0);
+    assert_eq!(TAB_A_BUILDS.get(), 3, "only a-region rebuilt after Tracked change while unmounted");
+    let ar = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("a-region")).and_then(|e| e.text);
+    assert_eq!(ar.as_deref(), Some("a-reg 10 101"));
+
+    // Mutate region_with input while on B -> invalidates a-region.
+    instant_update(&mut rt, |s| s.tab = 1);
+    instant_update(&mut rt, |s| s.a_input = 11);
+    instant_update(&mut rt, |s| s.tab = 0);
+    assert_eq!(TAB_A_BUILDS.get(), 4, "a-region rebuilt after region_with input change");
+
+    // Mutate memo version while on B -> invalidates a-memo.
+    instant_update(&mut rt, |s| s.tab = 1);
+    instant_update(&mut rt, |s| s.a_ver = 2);
+    instant_update(&mut rt, |s| s.tab = 0);
+    assert_eq!(TAB_A_BUILDS.get(), 5, "a-memo rebuilt after version change");
+
+    // Change env (dark mode) while on B -> invalidates both A memos on return.
+    instant_update(&mut rt, |s| s.tab = 1);
+    rt.set_system_dark(false);
+    rt.frame(1.0 / 60.0);
+    instant_update(&mut rt, |s| s.tab = 0);
+    assert_eq!(TAB_A_BUILDS.get(), 7, "both tab A memos rebuilt after env change while unmounted");
+
+    // rest() flushes all cold entries immediately while keeping live entries.
+    instant_update(&mut rt, |s| s.tab = 1);
+    assert_eq!(rt.commit.memo_len(), 3);
+    rt.rest();
+    assert_eq!(rt.commit.memo_len(), 1, "rest() drops cold tab A memos and keeps live tab B memo");
+    instant_update(&mut rt, |s| s.tab = 0);
+    assert_eq!(TAB_A_BUILDS.get(), 9, "tab A rebuilds after rest() flushed cold cache");
+}
+
+#[test]
+fn cold_memos_evict_after_grace_window_and_lru_when_over_cap() {
+    let enter_cache = |cache: MemoCache| {
+        enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            None,
+            LayoutRects::default(),
+        )
+    };
+
+    // 1. Age eviction: grace = 3 retains across 3 unmounted commits and evicts on the 4th.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("a", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_budget(since, 3, 16);
+    assert!(cache.entries.contains_key("a"));
+
+    for unmounted in 1..=3 {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo("live", 0u32, el));
+        cache = g.finish().0;
+        cache.keep_since_with_budget(since, 3, 16);
+        assert!(cache.entries.contains_key("a"), "kept on unmounted commit {unmounted}");
+    }
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("live", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_budget(since, 3, 16);
+    assert!(!cache.entries.contains_key("a"), "evicted after grace window expires");
+
+    // 2. Oldest-first LRU eviction when over max_cold cap (= 2).
+    let mut cache = MemoCache::default();
+    for id in ["old", "mid", "new"] {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo(id, 0u32, el));
+        cache = g.finish().0;
+        cache.keep_since_with_budget(since, 32, 2);
+    }
+    // Now "new" is live; "mid" and "old" are cold (count = 2). Unmount "new" so 3 are cold -> "old" evicted.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("cur", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_budget(since, 32, 2);
+    assert!(!cache.entries.contains_key("old"), "oldest cold entry evicted first");
+    assert!(cache.entries.contains_key("mid"), "second-newest cold entry kept");
+    assert!(cache.entries.contains_key("new"), "newest cold entry kept");
+    assert!(cache.entries.contains_key("cur"), "live entry kept");
+}
+
+#[test]
+fn pixels_and_secure_memos_evict_immediately_on_unmount_and_evict_prefix_drops_cold() {
+    struct App {
+        show: bool,
+        px: Option<Pixels>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(100.0, 100.0).children(s.show.then(|| {
+            let mut kids = vec![
+                memo("plain-item", 0u32, || text("ok")),
+                memo("secret-item", 0u32, || text("pw").secure()),
+            ];
+            if let Some(px) = &s.px {
+                let px = px.clone();
+                kids.push(memo("px-item", 0u32, move || el().size(10.0, 10.0).pixels(&px)));
+            }
+            col().key("wrap").children(kids)
+        }))
+    }
+
+    let px = Pixels::from_rgba(1, 1, vec![255, 0, 0, 255]);
+    let weak = Arc::downgrade(&px.source);
+    let mut rt = Runtime::new(App { show: true, px: Some(px) }, view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.commit.memo_len(), 3);
+
+    instant_update(&mut rt, |s| {
+        s.show = false;
+        s.px = None;
+    });
+    // Only plain-item survives in the cold grace window; px-item and secret-item dropped immediately.
+    assert_eq!(rt.commit.memo_len(), 1, "pixels and secure memos must never linger cold");
+    assert_eq!(rt.commit.memo_live_len(), 0);
+    // Commit once more so the ping-pong spare node buffer releases the previous frame's nodes,
+    // and clear atlas pages, proving MemoCache is not pinning `px` while `plain-item` stays cold.
+    commit(&mut rt);
+    rt.images.clear();
+    assert_eq!(rt.commit.memo_len(), 1, "plain-item still retained cold");
+    assert!(weak.upgrade().is_none(), "unmounted pixels memo released handle immediately");
+
+    // evict_prefix removes cold entries too.
+    rt.commit.evict_memo_prefix("plain-");
+    assert_eq!(rt.commit.memo_len(), 0, "evict_prefix must also evict cold entries");
+}
+
+#[test]
+fn partial_scroll_remount_does_not_revive_cold_view_level_memos() {
+    struct App {
+        tab: u8,
+        tick: u32,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let _ = s.tick;
+        if s.tab == 0 {
+            col().key("tab-a").size(300.0, 200.0).child(memo("a-hdr", 0u32, || {
+                TAB_A_BUILDS.set(TAB_A_BUILDS.get() + 1);
+                text("A header").h(24.0)
+            }))
+        } else {
+            col().key("tab-b").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+                    200,
+                    30.0,
+                    |_: &App, i| Cow::Owned(format!("r{i}")),
+                    |_: &App, i| {
+                        memo(format!("rb-{i}"), 0u32, || {
+                            ROW_BUILDS.set(ROW_BUILDS.get() + 1);
+                            text(format!("Row {i}")).h(30.0)
+                        })
+                    },
+                ),
+            )
+        }
+    }
+
+    TAB_A_BUILDS.set(0);
+    ROW_BUILDS.set(0);
+    let mut rt = Runtime::new(App { tab: 0, tick: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(TAB_A_BUILDS.get(), 1);
+
+    // Switch to tab B and drive many partial scroll remount commits.
+    instant_update(&mut rt, |s| s.tab = 1);
+    for _ in 0..8 {
+        rt.wheel(150.0, 100.0, -240.0);
+        rt.frame(1.0 / 120.0);
+    }
+    // Tab A's view-level memo must remain cold (NOT bumped to live by enter_partial).
+    rt.rest();
+    instant_update(&mut rt, |s| s.tab = 0);
+    assert_eq!(TAB_A_BUILDS.get(), 2, "cold view-level memo was not revived by tab B partial remount and flushed on rest()");
+
+    // Verify full Runtime grace-window expiry too.
+    instant_update(&mut rt, |s| s.tab = 1);
+    for _ in 0..=COLD_GRACE_COMMITS {
+        rt.state.tick += 1;
+        commit(&mut rt);
+    }
+    instant_update(&mut rt, |s| s.tab = 0);
+    assert_eq!(TAB_A_BUILDS.get(), 3, "cold memo evicted after COLD_GRACE_COMMITS commits");
+}
+
+#[test]
+fn native_surface_memos_evict_immediately_on_unmount_without_marking_has_pixels() {
+    use crate::{NativeSurface, SurfaceFit};
+
+    struct App {
+        show: bool,
+        surface: NativeSurface,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(120.0, 120.0).children(s.show.then(|| {
+            let s1 = s.surface.clone();
+            let s2 = s.surface.clone();
+            let s3 = s.surface.clone();
+            col().key("wrap").children([
+                memo("plain-item", 0u32, || text("ok")),
+                memo("surf-root", 0u32, move || el().size(16.0, 16.0).native_surface(&s1, SurfaceFit::Fill)),
+                memo("surf-outer", 0u32, move || {
+                    let inner = s2.clone();
+                    col().child(memo("surf-inner", 0u32, move || {
+                        el().size(16.0, 16.0).native_surface(&inner, SurfaceFit::Fit)
+                    }))
+                }),
+                memo("surf-wrap-direct", 0u32, move || {
+                    let inner = s3.clone();
+                    memo("surf-leaf", 0u32, move || {
+                        col().child(el().size(16.0, 16.0).native_surface(&inner, SurfaceFit::Fill))
+                    })
+                }),
+            ])
+        }))
+    }
+
+    let mut rt = Runtime::new(
+        App { show: true, surface: NativeSurface::new() },
+        view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.commit.memo_len(), 6, "plain + 5 surface-bearing memos live");
+    assert!(!rt.commit.memo_has_pixels(), "has_surface must stay separate from has_pixels so drop_images stays image-only");
+
+    instant_update(&mut rt, |s| s.show = false);
+    assert_eq!(rt.commit.memo_len(), 1, "every direct, nested, and wrapped NativeSurface memo evicts immediately on unmount");
+    assert_eq!(rt.commit.memo_live_len(), 0);
+}

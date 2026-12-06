@@ -159,6 +159,7 @@ impl RuntimeCore {
             resize_proportions: &mut self.commit.resize_proportions,
             touch_scroll: self.pointer.touch_scroll_mut(),
             virtuals: &mut self.commit.virtuals,
+            recent_virtuals: &mut self.commit.recent_virtuals,
             virtual_items: &mut self.commit.virtual_items,
             virtual_culled: &mut self.commit.virtual_culled,
             virtual_inputs: &mut self.commit.virtual_inputs,

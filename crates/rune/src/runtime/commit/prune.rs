@@ -122,12 +122,30 @@ impl RuntimeCore {
             self.scroll.scrolls.retain(|id, _| self.scene.contains(*id));
         }
         if !self.commit.virtuals.is_empty() {
+            let mut detached = Vec::new();
+            for path in self.commit.virtuals.keys() {
+                let node = self.tree.path_ids.get(path)
+                    .and_then(|id| self.tree.node_index.get(id))
+                    .and_then(|&i| self.tree.nodes.get(i));
+                if !node.is_some_and(|n| n.virtual_list) {
+                    detached.push((path.clone(), node.is_some()));
+                }
+            }
+            for (path, reused_non_virtual) in detached {
+                if let Some(list) = self.commit.virtuals.remove(&path)
+                    && !reused_non_virtual
+                {
+                    self.commit.recent_virtuals.park(path, list);
+                }
+            }
+        }
+        {
             let Self { commit, tree, .. } = self;
-            commit.virtuals.retain(|path, _| {
+            commit.recent_virtuals.drop_matching(|path| {
                 tree.path_ids.get(path)
                     .and_then(|id| tree.node_index.get(id))
                     .and_then(|&i| tree.nodes.get(i))
-                    .is_some_and(|n| n.virtual_list)
+                    .is_some_and(|n| !n.virtual_list)
             });
         }
         if !self.commit.virtual_items.is_empty() {

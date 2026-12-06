@@ -15,5 +15,39 @@ impl VirtualList {
         }
         self.shown = shown;
         self.mounted = self.indexed.then(|| Mounted::of(self));
+        self.heights_cache.commit_restored();
+    }
+
+    /// Scrubs all live-mount, closure, element, `Pixels` and scroll-anchor references before
+    /// parking this table in `RecentVirtuals`, keeping only reusable `keys`, `places`,
+    /// `measured`, `known`, `row_heights`, `sums`, `row_no_anchor`, `born` and `heights_cache`.
+    pub(crate) fn prepare_for_park(&mut self) {
+        self.keys_fresh = false;
+        self.held = false;
+        self.entering.clear();
+        self.range = 0..0;
+        self.before = 0.0;
+        self.after = 0.0;
+        self.grid_measured_width = None;
+        self.set_pos = None;
+        self.eager_set_items = None;
+        self.shown.clear();
+        self.drawn.clear();
+        self.focused_row = None;
+        self.selection = Default::default();
+        self.selected_row = None;
+        self.reveal_selected = None;
+        self.viewport = 0.0;
+        self.top = 0.0;
+        self.tail = 0.0;
+        self.passed = false;
+        self.sticky_headers = None;
+        self.pinned_header = None;
+        self.anchor = None;
+        self.anchor_offset = None;
+        self.reported_visible = None;
+        self.mounted = None;
+        self.row_reads = Default::default();
+        self.heights_cache.commit_restored();
     }
 }

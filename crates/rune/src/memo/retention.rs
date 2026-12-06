@@ -1,0 +1,166 @@
+//! Bounded cold-memo retention for [`MemoCache`]: keeps unmounted subtrees across warm tab
+//! switches for a short commit grace window and caps total cold entries with oldest-first LRU
+//! eviction, flushing all cold entries immediately on [`MemoCache::rest`].
+
+use crate::El;
+
+use super::{Built, MemoCache};
+
+/// Number of consecutive unmounted commits an image-free, non-secure memo entry stays cached
+/// before age eviction drops it.
+pub(crate) const COLD_GRACE_COMMITS: u64 = 32;
+
+/// Maximum number of unmounted (cold) entries retained across all inactive tabs/subtrees.
+pub(crate) const COLD_MAX_ENTRIES: usize = 512;
+
+fn own_has_secure(el: &El) -> bool {
+    el.cold.get().is_some_and(|c| {
+        c.a11y.secure || c.input.as_deref().is_some_and(|i| i.edit.is_secure())
+    }) || el.text.as_ref().is_some_and(|t| t.redacted)
+}
+
+fn el_has_secure(el: &El) -> bool {
+    own_has_secure(el)
+        || el.memo_children().is_some_and(|m| !m.reusable && m.children.iter().any(el_has_secure))
+        || el.children.iter().any(el_has_secure)
+}
+
+/// Only called when `!built.reusable`: `el_flatten_reusable` already proves a reusable subtree
+/// holds no `a11y.secure`, secure `TextEdit`, or redacted `TextSpec`.
+fn built_has_secure(built: &Built) -> bool {
+    own_has_secure(&built.root) || built.children.children.iter().any(el_has_secure)
+}
+
+impl MemoCache {
+    /// Drops `flattened` spans whose `Built::id` is no longer present in `self.entries`, reusing
+    /// `self.live_ids_scratch` instead of allocating a fresh `HashSet`.
+    pub(super) fn prune_flattened(&mut self) {
+        if self.flattened.is_empty() {
+            return;
+        }
+        self.live_ids_scratch.clear();
+        self.live_ids_scratch.extend(self.entries.values().map(|e| e.built.id));
+        self.flattened.retain(|id, _| self.live_ids_scratch.contains(id));
+        self.live_ids_scratch.clear();
+    }
+
+    /// Immediately drops every entry not used by the last applied commit (`e.pass < last_since`).
+    /// Live entries stay intact so hidden image-free `rest()` does not force a rebuild on show.
+    pub(crate) fn flush_cold(&mut self) {
+        let since = self.last_since;
+        if since == 0 || self.entries.is_empty() {
+            return;
+        }
+        let before = self.entries.len();
+        self.entries.retain(|_, e| e.pass >= since);
+        if self.entries.len() < before {
+            self.prune_flattened();
+        }
+    }
+
+    /// Keeps memos used since pass `since` (live) and retains eligible unmounted memos within the
+    /// bounded `(COLD_GRACE_COMMITS, COLD_MAX_ENTRIES)` grace window for fast warm tab switches.
+    pub(crate) fn keep_since(&mut self, since: u64) {
+        self.keep_since_with_budget(since, COLD_GRACE_COMMITS, COLD_MAX_ENTRIES);
+    }
+
+    pub(super) fn keep_since_with_budget(&mut self, since: u64, grace: u64, max_cold: usize) {
+        // A commit that didn't build the view used no memos, and drops none.
+        if self.pass < since {
+            return;
+        }
+        self.last_since = since;
+        self.keep_epoch = self.keep_epoch.wrapping_add(1).max(1);
+        let epoch = self.keep_epoch;
+        let before = self.entries.len();
+        let mut cold_count = 0usize;
+        self.entries.retain(|_, e| {
+            if e.pass >= since {
+                e.cold_since = 0;
+                return true;
+            }
+            if grace == 0 || max_cold == 0 || e.built.has_pixels || e.built.has_surface {
+                return false;
+            }
+            if e.cold_since == 0 {
+                if !e.built.reusable && built_has_secure(&e.built) {
+                    return false;
+                }
+                e.cold_since = epoch;
+            }
+            if epoch.saturating_sub(e.cold_since) >= grace {
+                return false;
+            }
+            cold_count += 1;
+            true
+        });
+        if cold_count > max_cold {
+            let excess = cold_count - max_cold;
+            self.cold_evict_scratch.clear();
+            self.cold_evict_scratch.extend(
+                self.entries
+                    .values()
+                    .filter(|e| e.cold_since != 0)
+                    .map(|e| (e.cold_since, e.pass, e.id.clone())),
+            );
+            if excess < self.cold_evict_scratch.len() {
+                self.cold_evict_scratch.select_nth_unstable_by_key(excess, |&(cs, p, _)| (cs, p));
+            }
+            for (_, _, id) in self.cold_evict_scratch.drain(..excess) {
+                self.entries.remove(&id);
+            }
+            self.cold_evict_scratch.clear();
+        }
+        if self.entries.len() < before {
+            self.prune_flattened();
+        }
+    }
+
+    /// Flushes all cold (unmounted) entries and shrinks table/scratch capacities to live bounds.
+    pub(crate) fn rest(&mut self) {
+        fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
+            let cap = (v.len().saturating_mul(2)).max(floor);
+            if v.capacity() > cap { v.shrink_to(cap); }
+        }
+        fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
+            let cap = (m.len().saturating_mul(2)).max(floor);
+            if m.capacity() > cap { m.shrink_to(cap); }
+        }
+        self.flush_cold();
+        shrink_map(&mut self.entries, 64);
+        shrink_map(&mut self.flattened, 64);
+        shrink_map(&mut self.flattened_lists, 32);
+        self.pending_scratch.clear();
+        self.reused_scratch.clear();
+        self.skip_scratch.clear();
+        self.split_scratch.clear();
+        self.remount_spine.clear();
+        self.remount_old_to_new.clear();
+        self.taken_paths_scratch.clear();
+        self.path_scratch.clear();
+        self.id_scratch.clear();
+        self.pure_counts.clear();
+        self.nested_scratch.clear();
+        shrink_vec(&mut self.pending_scratch, 32);
+        shrink_vec(&mut self.reused_scratch, 32);
+        shrink_vec(&mut self.skip_scratch, 32);
+        shrink_vec(&mut self.split_scratch, 64);
+        shrink_vec(&mut self.remount_spine, 64);
+        shrink_vec(&mut self.remount_old_to_new, 64);
+        shrink_vec(&mut self.taken_paths_scratch, 32);
+        if self.path_scratch.capacity() > 256 { self.path_scratch.shrink_to(256); }
+        if self.id_scratch.capacity() > 256 { self.id_scratch.shrink_to(256); }
+        shrink_map(&mut self.pure_counts, 32);
+        shrink_vec(&mut self.nested_scratch, 32);
+        self.live_ids_scratch.clear();
+        if self.live_ids_scratch.capacity() > 64 { self.live_ids_scratch.shrink_to(64); }
+        self.cold_evict_scratch.clear();
+        shrink_vec(&mut self.cold_evict_scratch, 32);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_len(&self) -> usize {
+        let since = self.last_since;
+        self.entries.values().filter(|e| e.pass >= since).count()
+    }
+}

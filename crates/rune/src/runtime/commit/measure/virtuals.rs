@@ -10,6 +10,7 @@ impl Measurement<'_> {
     /// above the viewport adjust the scroll offset by exactly the same amount.
     pub(in crate::runtime) fn measure_virtuals(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>) -> bool {
         let mut retry = false;
+        let park_env = self.committing.then(|| keeps::park_env(self));
         for (path, v) in self.virtuals.iter_mut() {
             let Some(ci) = node_at(self.path_ids, self.node_index, nodes, path, |n| n.virtual_list) else { continue };
             if v.is_grid() {
@@ -48,6 +49,7 @@ impl Measurement<'_> {
                     }
                 }
             }
+            if let Some(env) = park_env { v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env); }
             let Some(si) = node_at(self.path_ids, self.node_index, nodes, &v.scroll_path, |_| true) else { continue };
             let scroll = &nodes[si];
             let Some(scroll_spec) = scroll.scroll else { continue };
@@ -211,6 +213,7 @@ impl Measurement<'_> {
         } else {
             sticky && (tx.commit.pins_bottom() || (!kept && old_scroll.map_or(true, |s| s.pinned())))
         };
+        let has_old_scroll = old_scroll.is_some();
         let mut offset = if horizontal {
             old_scroll.map_or(0.0, |s| s.x.offset as f32)
         } else {
@@ -247,9 +250,8 @@ impl Measurement<'_> {
             _ => 0.0,
         };
         let list = self.committed_node(path);
-        if !self.virtuals.contains_key(path) {
-            self.virtuals.insert(path.to_owned(), Default::default());
-        }
+        let park_env = keeps::park_env(self);
+        let restored = keeps::ensure_virtual(self, path, horizontal, park_env);
         let v = self.virtuals.get_mut(path).expect("inserted above");
         let whole_rows = !horizontal && grid_spec.is_none() && el.style.whole_rows_column();
         let estimate = if whole_rows { (estimate + 0.5).floor() } else { estimate };
@@ -332,17 +334,18 @@ impl Measurement<'_> {
         let prev_version = v.keys_version;
         let same = match source {
             Some(rows) => rows.count == v.keys.len()
-                && (self.state_unchanged || (version.is_some() && version == prev_version) || (0..rows.count).all(|i| (rows.key)(state, i) == v.keys[i])),
+                && ((!restored && self.state_unchanged) || (version.is_some() && version == prev_version) || (0..rows.count).all(|i| (rows.key)(state, i) == v.keys[i])),
             None => v.same_keys(el.children.iter().map(|c| c.key.as_deref())),
         };
         v.keys_version = version;
         let mut renamed_children = Vec::new();
+        let prev_len = v.keys.len();
         let appended = source
             .filter(|_| el.cold.virtual_rows_append_only && version == prev_version)
             .and_then(|rows| v.try_append_rows(path, rows.count, self.commits, (!pinned && !v.passed()).then_some(offset), |i| (rows.key)(state, i)));
-        // Most commits keep the same rows; only a change pays for sets of every key.
+        let appended_from = appended.as_ref().map(|_| prev_len);
         let anchor = if same {
-            if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) }
+            if pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
         } else if let Some(anchor) = appended {
             anchor
         } else {
@@ -399,7 +402,9 @@ impl Measurement<'_> {
         // against the previous layout, so `anchor_delta` compensates the scroll offset for reflow.
         let grid_cols_changed = v.set_grid_cols(target_grid_cols);
         v.set_estimate(estimate);
-        let heights_changed = v.sync_known_heights(el.cold.virtual_row_heights.as_ref(), state, whole_rows);
+        let committed_cross = list.map(|li| if horizontal { self.nodes[li].local.h } else { self.nodes[li].local.w });
+        let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
+        let heights_changed = v.sync_known_heights_checked(el.cold.virtual_row_heights.as_ref(), state, heights_key, same, appended_from, !restored && (self.state_unchanged || !self.pass.trusts_estimates()));
         v.anchor = anchor;
         let owned = self.scroll_requests.owns(scroll_path);
         let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)
@@ -430,7 +435,7 @@ impl Measurement<'_> {
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
-        if self.hold_windows && same && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
+        if self.hold_windows && !restored && same && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
             v.select(offset, pinned, budget.then_some(&shown));
