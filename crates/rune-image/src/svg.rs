@@ -38,7 +38,7 @@ mod imp {
     pub(super) const MAX_SVG_DEPTH: usize = 512;
     /// Tighter XML container depth bound for embedded `data:image/svg+xml` trees so combined
     /// render recursion across nested SVGs stays well within thread stack budgets.
-    const MAX_SUB_SVG_XML_DEPTH: usize = 128;
+    pub(super) const MAX_SUB_SVG_XML_DEPTH: usize = 128;
     /// Maximum renderable or expanded SVG nodes accepted before `resvg::render`.
     pub(super) const MAX_SVG_NODES: usize = 100_000;
     /// Maximum output raster side for `svg_rgba` and `svg_rgba_cover` (stays well within
@@ -50,13 +50,15 @@ mod imp {
     /// `data:` URLs accept validated raster formats (satisfying [`MAX_SIDE`] and [`MAX_ALLOC`])
     /// and bounded `image/svg+xml` nested SVGs up to [`MAX_SUB_SVG_DEPTH`] and
     /// [`MAX_SUB_SVG_BYTES`] (`text/plain` SVG fall-through remains refused).
-    fn svg_options(
+    pub(super) fn svg_options(
         rejected: Arc<OnceLock<ImageError>>,
         sub_depth: usize,
         sub_count: Arc<AtomicUsize>,
+        max_xml_depth: usize,
     ) -> usvg::Options<'static> {
         use usvg::{ImageHrefResolver, ImageKind, Options};
         Options {
+            max_depth: max_xml_depth as u32,
             image_href_resolver: ImageHrefResolver {
                 resolve_string: Box::new(|_, _| None),
                 resolve_data: Box::new(move |mime, data, _| {
@@ -150,11 +152,11 @@ mod imp {
             return Err(ImageError(format!("SVG exceeds maximum nesting depth of {max_xml_depth}")));
         }
         let text = color::rewrite_display_p3(text);
-        let xml_opt = usvg::roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: MAX_SVG_NODES as u32 };
+        let xml_opt = usvg::roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: MAX_SVG_NODES as u32, ..Default::default() };
         let doc = usvg::roxmltree::Document::parse_with_options(&text, xml_opt)
             .map_err(|e| ImageError(format!("SVG: {e}")))?;
-        check_xml_use_budget(&doc)?;
-        let opts = svg_options(Arc::clone(&rejected), sub_depth, sub_count);
+        check_xml_use_budget(&doc, max_xml_depth)?;
+        let opts = svg_options(Arc::clone(&rejected), sub_depth, sub_count, max_xml_depth);
         let tree = usvg::Tree::from_xmltree(&doc, &opts).map_err(|e| ImageError(format!("SVG: {e}")))?;
         if let Some(err) = rejected.get() { return Err(err.clone()); }
         Ok(tree)
@@ -399,7 +401,7 @@ mod imp {
 
     /// Bounds `<use>` fan-out and combined nesting depth iteratively on the parsed XML document
     /// before `usvg::Tree::from_xmltree` expands `<use>` subtrees.
-    fn check_xml_use_budget(doc: &usvg::roxmltree::Document<'_>) -> Result<(), ImageError> {
+    fn check_xml_use_budget(doc: &usvg::roxmltree::Document<'_>, max_xml_depth: usize) -> Result<(), ImageError> {
         use usvg::roxmltree::NodeId;
 
         let mut id_map: HashMap<&str, NodeId> = HashMap::new();
@@ -470,8 +472,8 @@ mod imp {
                     if count > MAX_SVG_NODES {
                         return Err(ImageError(format!("SVG exceeds maximum node count of {MAX_SVG_NODES}")));
                     }
-                    if depth > MAX_SVG_DEPTH + 1 {
-                        return Err(ImageError(format!("SVG exceeds maximum nesting depth of {MAX_SVG_DEPTH}")));
+                    if depth > max_xml_depth + 1 {
+                        return Err(ImageError(format!("SVG exceeds maximum nesting depth of {max_xml_depth}")));
                     }
                     memo.insert(id, (count, depth));
                 }
@@ -553,7 +555,7 @@ mod imp {
                         let g_ts = transform.pre_concat(g.transform());
                         let (mut next_w, mut next_h) = (cur_w, cur_h);
                         if g.should_isolate()
-                            && let Some(bbox) = g.layer_bounding_box().transform(g_ts)
+                            && let Some(bbox) = g.layer_bounding_box().and_then(|r| r.transform(g_ts))
                             && let Some(bounds) = max_bbox
                         {
                             if !bbox.x().is_finite() || !bbox.y().is_finite() || !bbox.width().is_finite() || !bbox.height().is_finite() {
