@@ -1,8 +1,12 @@
-//! The FileChooser portal's argument and reply formats, kept free of D-Bus so they're tested on
-//! every Unix host.
+//! The FileChooser portal's argument and reply formats, kept free of D-Bus so filter formatting is
+//! tested on every non-wasm host and raw-byte Unix path codecs are tested on every Unix host.
 use super::filter::{FilterPattern, parse_filter_pattern};
-use super::{FileDialogError, FileDialogOptions};
+use super::FileDialogOptions;
+#[cfg(unix)]
+use super::FileDialogError;
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 /// The portal's `parent_window`: the focused X11 window, else the focused Wayland window's
@@ -15,28 +19,86 @@ pub(super) fn parent_window(xid: u32, wayland: Option<&str>) -> String {
     }
 }
 
+/// Formats a normalized file extension (without a leading `*.`) as an ASCII case-insensitive
+/// glob pattern for the XDG Desktop Portal `FileChooser` interface (e.g. `"ncz"` becomes
+/// `"*.[nN][cC][zZ]"`). Digits, punctuation, wildcards (`*`, `?`), non-ASCII characters,
+/// backslash escapes, and existing `[...]` character classes are preserved verbatim.
+pub(super) fn extension_glob(ext: &str) -> String {
+    let mut out = String::with_capacity(2 + ext.len().saturating_mul(4));
+    out.push_str("*.");
+    let mut chars = ext.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            }
+            '[' => {
+                out.push(c);
+                if let Some(neg) = chars.next_if(|&n| n == '!' || n == '^') {
+                    out.push(neg);
+                }
+                if let Some(close) = chars.next_if_eq(&']') {
+                    out.push(close);
+                }
+                while let Some(inner) = chars.next() {
+                    out.push(inner);
+                    if inner == '\\' && let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    } else if inner == ']' {
+                        break;
+                    }
+                }
+            }
+            _ if c.is_ascii_alphabetic() => {
+                out.push('[');
+                out.push(c.to_ascii_lowercase());
+                out.push(c.to_ascii_uppercase());
+                out.push(']');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(super) type Filter = (String, Vec<(u32, String)>);
 /// Portal filters are glob (0) or MIME (1) patterns; Rune's filters accept both extensions
-/// and MIME patterns (such as `"image/*"` or `"image/png"`).
+/// and MIME patterns (such as `"image/*"` or `"image/png"`). Extension globs expand ASCII letters
+/// into `[aA]` classes because GTK and XDG Desktop Portal globs match case-sensitively, while
+/// unnamed filters keep human-readable `*.ext` fallback labels.
 /// The portal rejects filters with an empty name or an empty pattern list.
 pub(super) fn filters(options: &FileDialogOptions) -> Vec<Filter> {
     options.filters.iter().filter_map(|(name, extensions)| {
-        let patterns: Vec<_> = extensions.iter().filter_map(|ext| match parse_filter_pattern(ext)? {
-            FilterPattern::Wildcard => Some((0, "*".into())),
-            FilterPattern::Mime(mime) => Some((1, mime)),
-            FilterPattern::Extension(e) => Some((0, format!("*.{e}"))),
-        }).collect();
+        let mut patterns = Vec::new();
+        let mut labels = Vec::new();
+        for ext in extensions {
+            let Some(parsed) = parse_filter_pattern(ext) else { continue };
+            match parsed {
+                FilterPattern::Wildcard => {
+                    patterns.push((0, "*".into()));
+                    if name.is_empty() { labels.push("*".into()); }
+                }
+                FilterPattern::Mime(mime) => {
+                    if name.is_empty() { labels.push(mime.clone()); }
+                    patterns.push((1, mime));
+                }
+                FilterPattern::Extension(e) => {
+                    if name.is_empty() { labels.push(format!("*.{e}")); }
+                    patterns.push((0, extension_glob(&e)));
+                }
+            }
+        }
         if patterns.is_empty() { return None; }
-        let label = if name.is_empty() {
-            patterns.iter().map(|(_, g)| g.as_str()).collect::<Vec<_>>().join(", ")
-        } else {
-            name.clone()
-        };
+        let label = if name.is_empty() { labels.join(", ") } else { name.clone() };
         Some((label, patterns))
     }).collect()
 }
 
 /// The portal takes folders as NUL-terminated bytes with no interior NULs.
+#[cfg(unix)]
 pub(super) fn path_bytes(path: &Path) -> Option<Vec<u8>> {
     let bytes = path.as_os_str().as_bytes();
     (!bytes.is_empty() && !bytes.contains(&0)).then(|| {
@@ -49,6 +111,7 @@ pub(super) fn path_bytes(path: &Path) -> Option<Vec<u8>> {
 
 /// The `Response` signal: 0 is a choice, 1 a cancelled dialog, 2 a dialog that ended another
 /// way (for example closed with its parent), which is also no choice.
+#[cfg(unix)]
 pub(super) fn outcome(status: u32, uris: &[String]) -> Result<Option<PathBuf>, FileDialogError> {
     match status {
         0 => uris.first().map(|uri| uri_path(uri)).transpose(),
@@ -59,6 +122,7 @@ pub(super) fn outcome(status: u32, uris: &[String]) -> Result<Option<PathBuf>, F
 
 /// Multi-file `Response` signal: decodes every `file://` URI in `uris`, returning `Ok(None)` on
 /// cancellation or an empty choice and failing if any URI is non-local.
+#[cfg(unix)]
 pub(super) fn outcome_many(status: u32, uris: &[String]) -> Result<Option<Vec<PathBuf>>, FileDialogError> {
     match status {
         0 if uris.is_empty() => Ok(None),
@@ -69,6 +133,7 @@ pub(super) fn outcome_many(status: u32, uris: &[String]) -> Result<Option<Vec<Pa
 }
 
 /// A local `file://` URI as a path, percent-decoded to raw bytes.
+#[cfg(unix)]
 pub(super) fn uri_path(uri: &str) -> Result<PathBuf, FileDialogError> {
     let invalid = || FileDialogError(format!("file dialog returned a non-local URI: {uri}"));
     let rest = uri.strip_prefix("file://").ok_or_else(invalid)?;
@@ -97,7 +162,9 @@ pub(super) fn uri_path(uri: &str) -> Result<PathBuf, FileDialogError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     fn uris(list: &[&str]) -> Vec<String> { list.iter().map(|s| (*s).into()).collect() }
+    #[cfg(unix)]
     #[test]
     fn chosen_uris_become_percent_decoded_paths() {
         assert_eq!(outcome(0, &uris(&["file:///home/a/My%20Export%20%E5%BD%95.csv"])).unwrap(),
@@ -115,6 +182,7 @@ mod tests {
         assert!(uri_path("file://server/share/a").is_err());
         assert!(uri_path("https://example.com/a").is_err());
     }
+    #[cfg(unix)]
     #[test]
     fn outcome_many_decodes_all_uris_and_rejects_non_local_ones() {
         assert_eq!(
@@ -128,6 +196,7 @@ mod tests {
         assert_eq!(outcome_many(2, &[]).unwrap(), None);
         assert!(outcome_many(3, &[]).is_err());
     }
+    #[cfg(unix)]
     #[test]
     fn cancelled_or_ended_dialog_is_no_choice() {
         assert_eq!(outcome(1, &uris(&["file:///tmp/a"])).unwrap(), None);
@@ -135,16 +204,85 @@ mod tests {
         assert!(outcome(3, &[]).is_err());
     }
     #[test]
+    fn extension_glob_folds_ascii_letters_and_preserves_other_syntax() {
+        // Lowercase, uppercase, and mixed-case ASCII all normalize identically.
+        assert_eq!(extension_glob("ncz"), "*.[nN][cC][zZ]");
+        assert_eq!(extension_glob("NCZ"), "*.[nN][cC][zZ]");
+        assert_eq!(extension_glob("NcZ"), "*.[nN][cC][zZ]");
+        assert_eq!(extension_glob("GeoJSON"), "*.[gG][eE][oO][jJ][sS][oO][nN]");
+        // Multi-dot compound extensions.
+        assert_eq!(extension_glob("tar.gz"), "*.[tT][aA][rR].[gG][zZ]");
+        assert_eq!(extension_glob("d.ts"), "*.[dD].[tT][sS]");
+        // Digits and punctuation stay literal.
+        assert_eq!(extension_glob("mp4"), "*.[mM][pP]4");
+        assert_eq!(extension_glob("7z"), "*.7[zZ]");
+        assert_eq!(extension_glob("001"), "*.001");
+        assert_eq!(extension_glob("c++"), "*.[cC]++");
+        assert_eq!(extension_glob("foo-bar_1"), "*.[fF][oO][oO]-[bB][aA][rR]_1");
+        // Inline wildcards stay literal.
+        assert_eq!(extension_glob("doc*"), "*.[dD][oO][cC]*");
+        assert_eq!(extension_glob("jpe?g"), "*.[jJ][pP][eE]?[gG]");
+        // Non-ASCII characters are preserved verbatim (no locale-dependent/multi-char folding).
+        assert_eq!(extension_glob("café"), "*.[cC][aA][fF]é");
+        assert_eq!(extension_glob("döß"), "*.[dD]öß");
+        assert_eq!(extension_glob("İ"), "*.İ");
+        assert_eq!(extension_glob("录"), "*.录");
+        assert_eq!(extension_glob("тест"), "*.тест");
+        // Existing bracket character classes and escapes are preserved without double-wrapping.
+        assert_eq!(extension_glob("[nN][cC][zZ]"), "*.[nN][cC][zZ]");
+        assert_eq!(extension_glob("r[0-9][0-9]"), "*.[rR][0-9][0-9]");
+        assert_eq!(extension_glob("[a-z]"), "*.[a-z]");
+        assert_eq!(extension_glob("[]a]x"), "*.[]a][xX]");
+        assert_eq!(extension_glob("[!a]x"), "*.[!a][xX]");
+        assert_eq!(extension_glob("[!]a]x"), "*.[!]a][xX]");
+        assert_eq!(extension_glob("[^]a]x"), "*.[^]a][xX]");
+        assert_eq!(extension_glob("foo[bar"), "*.[fF][oO][oO][bar");
+        assert_eq!(extension_glob("foo]bar"), "*.[fF][oO][oO]][bB][aA][rR]");
+        assert_eq!(extension_glob(r"a\nb"), r"*.[aA]\n[bB]");
+        assert_eq!(extension_glob(r"a\[b"), r"*.[aA]\[[bB]");
+        assert_eq!(extension_glob(r"[\]]a"), r"*.[\]][aA]");
+        assert_eq!(extension_glob(r"a\"), r"*.[aA]\");
+    }
+    #[test]
     fn filters_folders_and_parents_use_portal_formats() {
         let options = FileDialogOptions::default()
             .filter("Exports", &["csv", ".json", "*.txt"])
             .filter("Empty", &[])
             .filter("", &["wav"])
-            .filter("All files", &["*"]);
+            .filter("", &["ncz", "image/*"])
+            .filter("All files", &["*"])
+            .filter("Any", &["*.*"]);
         assert_eq!(filters(&options), vec![
-            ("Exports".to_string(), vec![(0, "*.csv".to_string()), (0, "*.json".to_string()), (0, "*.txt".to_string())]),
-            ("*.wav".to_string(), vec![(0, "*.wav".to_string())]),
+            ("Exports".to_string(), vec![
+                (0, "*.[cC][sS][vV]".to_string()),
+                (0, "*.[jJ][sS][oO][nN]".to_string()),
+                (0, "*.[tT][xX][tT]".to_string()),
+            ]),
+            ("*.wav".to_string(), vec![(0, "*.[wW][aA][vV]".to_string())]),
+            ("*.ncz, image/*".to_string(), vec![
+                (0, "*.[nN][cC][zZ]".to_string()),
+                (1, "image/*".to_string()),
+            ]),
             ("All files".to_string(), vec![(0, "*".to_string())]),
+            ("Any".to_string(), vec![(0, "*".to_string())]),
+        ]);
+        let case_options = FileDialogOptions::new()
+            .filter("NCZ", &["ncz", ".NCZ", "*.NcZ"])
+            .filter("Archives", &["tar.gz", "mp4"])
+            .filter("Unicode", &["café"])
+            .filter("", &["*"]);
+        assert_eq!(filters(&case_options), vec![
+            ("NCZ".to_string(), vec![
+                (0, "*.[nN][cC][zZ]".to_string()),
+                (0, "*.[nN][cC][zZ]".to_string()),
+                (0, "*.[nN][cC][zZ]".to_string()),
+            ]),
+            ("Archives".to_string(), vec![
+                (0, "*.[tT][aA][rR].[gG][zZ]".to_string()),
+                (0, "*.[mM][pP]4".to_string()),
+            ]),
+            ("Unicode".to_string(), vec![(0, "*.[cC][aA][fF]é".to_string())]),
+            ("*".to_string(), vec![(0, "*".to_string())]),
         ]);
         let mime_options = FileDialogOptions::new()
             .filter("Images", &["image/*", "png", "image/"])
@@ -152,13 +290,16 @@ mod tests {
             .filter("All MIME", &["*/*"])
             .filter("Invalid", &["/png", "text/plain; charset=utf-8"]);
         assert_eq!(filters(&mime_options), vec![
-            ("Images".to_string(), vec![(1, "image/*".to_string()), (0, "*.png".to_string())]),
+            ("Images".to_string(), vec![(1, "image/*".to_string()), (0, "*.[pP][nN][gG]".to_string())]),
             ("image/png".to_string(), vec![(1, "image/png".to_string())]),
             ("All MIME".to_string(), vec![(0, "*".to_string())]),
         ]);
-        assert_eq!(path_bytes(Path::new("/home/a/Downloads")).as_deref(), Some(&b"/home/a/Downloads\0"[..]));
-        assert_eq!(path_bytes(Path::new("")), None);
-        assert_eq!(path_bytes(Path::new("/tmp/a\0b")), None);
+        #[cfg(unix)]
+        {
+            assert_eq!(path_bytes(Path::new("/home/a/Downloads")).as_deref(), Some(&b"/home/a/Downloads\0"[..]));
+            assert_eq!(path_bytes(Path::new("")), None);
+            assert_eq!(path_bytes(Path::new("/tmp/a\0b")), None);
+        }
         assert_eq!(parent_window(0, None), "");
         assert_eq!(parent_window(0x3a0000f, None), "x11:3a0000f");
         assert_eq!(parent_window(0, Some("7f2d3a1e-9b")), "wayland:7f2d3a1e-9b");

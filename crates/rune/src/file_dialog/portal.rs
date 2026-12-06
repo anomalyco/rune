@@ -161,14 +161,14 @@ mod tests {
             file_name: Some("export.csv".into()), ..Default::default() }.filter("Exports", &["csv"]);
         let open = request_options(FileDialogKind::Open, false, &options, "t1");
         assert_eq!(open.get("handle_token"), Some(&Value::from("t1")));
-        assert_eq!(open.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.csv".to_string())])])));
+        assert_eq!(open.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.[cC][sS][vV]".to_string())])])));
         assert_eq!(open.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
         assert!(!open.contains_key("current_name"));
         assert!(!open.contains_key("directory"));
         assert!(!open.contains_key("multiple"));
         let open_many = request_options(FileDialogKind::Open, true, &options, "t5");
         assert_eq!(open_many.get("multiple"), Some(&Value::from(true)));
-        assert_eq!(open_many.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.csv".to_string())])])));
+        assert_eq!(open_many.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.[cC][sS][vV]".to_string())])])));
         assert_eq!(open_many.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
         assert!(!open_many.contains_key("current_name"));
         assert!(!open_many.contains_key("directory"));
