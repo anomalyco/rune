@@ -24,6 +24,7 @@ use winit::{platform::macos::MonitorHandleExtMacOS, window::Window};
 
 use super::display_link_machine::{DisplayLinkCore, LinkEffect, ThermalState, pacing_of, power_poll_due, tick_is_fresh};
 pub(crate) use super::display_link_machine::Opportunity;
+use super::promotion::{PromotionHint, compute_promotion_range, effective_refresh_hz, screen_max_refresh_hz};
 
 const INITIAL_PERIOD_NS: u64 = 1_000_000_000 / 60;
 const MODE_ACTIVE: u8 = 0;
@@ -121,7 +122,9 @@ pub(crate) struct DisplayLink {
     callback: Box<Callback>,
     core: DisplayLinkCore,
     display: Option<u32>,
+    screen_max_hz: Option<f64>,
     last_power_check: Option<Instant>,
+    promotion: PromotionHint,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -198,6 +201,20 @@ impl DisplayLink {
         self.core.set_period(Duration::from_nanos(ns));
     }
 
+    fn sync_promotion(&mut self, now: Instant) {
+        let desired = if self.core.hardware_running() {
+            let hz = effective_refresh_hz(
+                self.core.hw_period(),
+                self.core.cap_period_at(now),
+                self.screen_max_hz,
+            );
+            compute_promotion_range(hz, true)
+        } else {
+            None
+        };
+        self.promotion.sync(desired);
+    }
+
     pub(crate) fn new(window: &Window, wake: crate::runtime::Waker) -> Option<Self> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: valid out pointer; the create rule transfers one retained reference.
@@ -231,7 +248,9 @@ impl DisplayLink {
             callback,
             core: DisplayLinkCore::new(Duration::from_nanos(INITIAL_PERIOD_NS)),
             display: None,
+            screen_max_hz: None,
             last_power_check: None,
+            promotion: PromotionHint::new(window),
         };
         pacing.update_display(window);
         Some(pacing)
@@ -246,6 +265,8 @@ impl DisplayLink {
 
     /// AppKit monitor lookup is only needed on creation and display/visibility changes.
     pub(crate) fn update_display(&mut self, window: &Window) {
+        self.promotion.set_view(window);
+        self.screen_max_hz = screen_max_refresh_hz(window);
         let monitor = window.current_monitor();
         let display = monitor.as_ref().map(|m| m.native_id());
         let changed = display != self.display;
@@ -269,6 +290,7 @@ impl DisplayLink {
         self.core.set_capped(low_power);
         self.core.set_thermal(thermal);
         self.last_power_check = Some(now);
+        self.sync_promotion(now);
     }
 
     /// Starts or resumes the link into `Active`; false if Core Video refused `CVDisplayLinkStart`.
@@ -289,6 +311,7 @@ impl DisplayLink {
                 }
                 LinkEffect::ResumeActive => {
                     self.callback.arm_active();
+                    self.sync_promotion(crate::time::now());
                 }
                 LinkEffect::ArmCoast { .. } | LinkEffect::StopLink => {}
                 #[cfg(test)]
@@ -335,7 +358,9 @@ impl DisplayLink {
                     .then(|| target_time(now, host_now, host_target, self.callback.host_frequency))
             })
             .flatten();
-        self.core.claim(tick, now)
+        let opportunity = self.core.claim(tick, now);
+        self.sync_promotion(now);
+        opportunity
     }
 
     /// Whether a frame that may draw nothing (a timer's, on a resting surface) can decide that
@@ -371,11 +396,18 @@ impl DisplayLink {
 
     pub(crate) fn set_focused(&mut self, focused: bool) {
         self.core.set_focused(focused);
+        self.sync_promotion(crate::time::now());
     }
 
-    pub(crate) fn note_input(&mut self, at: Instant) { self.core.note_input(at); }
+    pub(crate) fn note_input(&mut self, at: Instant) {
+        self.core.note_input(at);
+        self.sync_promotion(at);
+    }
 
-    pub(crate) fn presented(&mut self, at: Instant) { self.core.presented(at); }
+    pub(crate) fn presented(&mut self, at: Instant) {
+        self.core.presented(at);
+        self.sync_promotion(at);
+    }
 
     pub(crate) fn note_submitted(&mut self, drawable_seq: u64, target: Instant, cpu_work: Duration) {
         self.sync_period();
@@ -400,6 +432,7 @@ impl DisplayLink {
                 self.callback.arm_coast(ticks_left);
             }
         }
+        self.sync_promotion(crate::time::now());
     }
 
     /// Stops a coasting link once its keep-alive tick budget hits zero (zero redraws).
@@ -410,6 +443,7 @@ impl DisplayLink {
             if effect == LinkEffect::StopLink {
                 self.link.stop();
                 self.callback.reset();
+                self.promotion.sync(None);
                 stopped = true;
             }
         }
@@ -425,11 +459,15 @@ impl DisplayLink {
             }
         }
         self.callback.reset();
+        self.promotion.sync(None);
     }
 }
 
 impl Drop for DisplayLink {
-    fn drop(&mut self) { self.stop(); }
+    fn drop(&mut self) {
+        self.stop();
+        self.promotion.invalidate();
+    }
 }
 
 fn cv_period_ns(value: i64, scale: i32) -> Option<u64> {

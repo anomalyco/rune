@@ -12,6 +12,8 @@ pub(crate) mod display_link;
 pub(crate) mod display_link_machine;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod present_drain;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod promotion;
 #[cfg(target_os = "android")]
 pub mod android;
 #[cfg(all(test, not(target_os = "android")))]

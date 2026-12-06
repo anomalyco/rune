@@ -560,26 +560,39 @@ impl DisplayLinkCore {
         period
     }
 
+    /// Longest active pacing cap at `now` (Low Power Mode, thermal pressure, and—when
+    /// unsteered—opt-in `ambient_period` and `unfocused_period`), or `None` when uncapped.
+    pub(crate) fn cap_period_at(&self, now: Instant) -> Option<Duration> {
+        let mut cap: Option<Duration> = None;
+        let mut apply = |d: Duration| cap = Some(cap.map_or(d, |cur| cur.max(d)));
+        if self.capped {
+            apply(LOW_POWER_FRAME);
+        }
+        if let Some(thermal) = self.thermal.steered_period() {
+            apply(thermal);
+        }
+        if !self.steering.is_steered(now) {
+            if let Some(thermal) = self.thermal.ambient_period() {
+                apply(thermal);
+            }
+            if let Some(ambient) = self.ambient_period {
+                apply(ambient);
+            }
+            if !self.focused
+                && let Some(unfocused) = self.unfocused_period
+            {
+                apply(unfocused);
+            }
+        }
+        cap
+    }
+
     /// Effective frame period at `now`: steered frames use [`Self::frame_period`], while
     /// unsteered frames compose monotonically with thermal ambient caps, opt-in
     /// `ambient_period`, and (when unfocused) opt-in `unfocused_period` so the lowest active
     /// rate (longest frame period) wins.
     pub(crate) fn frame_period_at(&self, now: Instant) -> Duration {
-        let mut period = self.frame_period();
-        if !self.steering.is_steered(now) {
-            if let Some(thermal) = self.thermal.ambient_period() {
-                period = period.max(thermal);
-            }
-            if let Some(ambient) = self.ambient_period {
-                period = period.max(ambient);
-            }
-            if !self.focused
-                && let Some(unfocused) = self.unfocused_period
-            {
-                period = period.max(unfocused);
-            }
-        }
-        period
+        self.cap_period_at(now).map_or(self.period, |cap| self.period.max(cap))
     }
 
     pub(crate) fn refresh_hz(&self) -> f64 { 1.0 / self.frame_period().as_secs_f64() }
