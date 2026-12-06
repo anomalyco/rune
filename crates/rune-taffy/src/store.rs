@@ -233,7 +233,7 @@ impl LayoutStore {
             free: Vec::new(),
             prev_children: Vec::with_capacity(capacity),
             curr_children: Vec::with_capacity(capacity),
-            child_scratch: Vec::with_capacity(64),
+            child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
             mutated_slots: Vec::new(),
             prev_live: 0,
             visited_existing: 0,
@@ -621,5 +621,24 @@ impl LayoutStore {
             cold_aux_bytes,
             total_retained_bytes: inline_buffer_bytes + cold_style_bytes + cold_cache_bytes + cold_aux_bytes,
         }
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::LayoutStore;
+
+    #[test]
+    fn with_capacity_zero_allocates_no_child_scratch() {
+        let zero = LayoutStore::with_capacity(0);
+        assert_eq!(zero.slots.capacity(), 0);
+        assert_eq!(zero.node_idx.capacity(), 0);
+        assert_eq!(zero.by_key.capacity(), 0);
+        assert_eq!(zero.prev_children.capacity(), 0);
+        assert_eq!(zero.curr_children.capacity(), 0);
+        assert_eq!(zero.child_scratch.capacity(), 0);
+
+        let nonzero = LayoutStore::with_capacity(8);
+        assert!(nonzero.child_scratch.capacity() >= 64);
     }
 }

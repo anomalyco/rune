@@ -49,6 +49,11 @@ pub(crate) struct ReusedSpan {
     pub(in crate::runtime) old_start: usize,
     pub(in crate::runtime) len: usize,
     pub(in crate::runtime) same_path: bool,
+    /// `true` only when every slot in `old_start..old_start + len` holds a `Node::moved_stub`,
+    /// allowing `clear_old_nodes` to skip `drop_in_place` across the entire span.
+    /// A `same_path` committing span with `input` nodes sets `moved: false` because input slots
+    /// stay cloned in `old_nodes` while non-input siblings move as stubs; `restore_moved_nodes`
+    /// checks `is_moved_stub()` per slot on all `same_path` spans.
     pub(in crate::runtime) moved: bool,
 }
 
@@ -328,24 +333,32 @@ fn reuse_flattened_slice(
         return None;
     }
     let new_start = nodes.len();
-    // Keep `old_nodes` intact (don't leave moved stubs) if a reused slice holds an input,
-    // so `sync_requested_focus` and `apply` still see the prior commit's `old.input`.
-    let moved = same_path && ctx.committing && !has_input;
+    let can_move = same_path && ctx.committing;
+    // Clone only `old.input.is_some()` slots in a `same_path` committing slice so
+    // `sync_requested_focus` and `apply` still see the prior commit's `old.input`, while moving
+    // all non-input siblings via `Node::take_moved`. Keep `moved: false` when `has_input` so
+    // `clear_old_nodes` still drops the cloned input slot(s) in `old_nodes`.
+    let moved = can_move && !has_input;
     let root_taffy = old_slice[0].taffy;
 
-    if moved {
+    if can_move {
         for k in 0..flat.len {
             let new_idx = new_start + k;
             let slot = &mut ctx.old_nodes[flat.start + k];
             taffy.reuse_slot(slot.taffy, new_idx as u32);
-            let mut n = Node::take_moved(slot);
-            n.scale_track = false;
-            n.group_fade = false;
-            n.virtual_mount = if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false };
-            n.parent = if k == 0 { parent } else { n.parent.map(|p| new_start + (p - flat.start)) };
-            n.target = [0.0; 4];
-            n.local = MRect::ZERO;
-            n.inset = [0.0; 4];
+            let n = if has_input && slot.input.is_some() {
+                clone_reused_node(slot, k, new_start, flat.start, parent, el, slot.id, None)
+            } else {
+                let mut n = Node::take_moved(slot);
+                n.scale_track = false;
+                n.group_fade = false;
+                n.virtual_mount = if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false };
+                n.parent = if k == 0 { parent } else { n.parent.map(|p| new_start + (p - flat.start)) };
+                n.target = [0.0; 4];
+                n.local = MRect::ZERO;
+                n.inset = [0.0; 4];
+                n
+            };
             nodes.push(n);
         }
     } else if same_path {
@@ -503,9 +516,12 @@ pub(in crate::runtime) fn restore_moved_nodes(
     for &(oi, ni) in taken_paths {
         old_nodes[oi as usize].path = std::mem::take(&mut nodes[ni as usize].path);
     }
-    for span in reused.iter().filter(|s| s.moved) {
+    for span in reused.iter().filter(|s| s.moved || s.same_path) {
         for k in 0..span.len {
             let stub = &old_nodes[span.old_start + k];
+            if !stub.is_moved_stub() {
+                continue;
+            }
             let n = &mut nodes[span.new_start + k];
             n.parent = stub.parent;
             n.target = stub.target;

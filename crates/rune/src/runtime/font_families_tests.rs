@@ -112,7 +112,7 @@ fn ready_async_fallbacks_block_resting_settle_and_notify_replaced_waker() {
     );
     let idle = crate::window::Presented::settle_core(&mut presented, rt.core(), &config, false, None, true, false);
     assert!(!idle, "window must not settle idle while async_fallbacks_ready is true");
-    assert!(presented.is_none(), "window must not record a resting frame while fallbacks await");
+    assert!(!crate::window::Presented::is_valid(&presented), "window must not record a resting frame while fallbacks await");
 
     // Replacing the live waker while fallbacks are already ready must notify the new wake lane.
     let replaced_wakes = Arc::new(AtomicUsize::new(0));

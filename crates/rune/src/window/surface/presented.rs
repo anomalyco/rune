@@ -14,6 +14,7 @@ pub(in crate::window) fn composing<S: 'static>(comp: Option<&dyn Compositor<S>>)
 /// A compositor's frame lets the window rest but never counts as the same: it may draw
 /// differently from the same instances.
 pub(crate) struct Presented {
+    valid: bool,
     instances: Vec<crate::render::Instance>,
     surfaces: Vec<crate::native_surface::SurfaceStamp>,
     clear: [f32; 4],
@@ -28,6 +29,23 @@ pub(crate) struct Presented {
 }
 
 impl Presented {
+    /// Whether `this` currently holds a valid resting frame snapshot. An invalidated `Some(_)`
+    /// keeps its `instances`/`surfaces` heap capacity alive for the next idle settle.
+    #[inline(always)]
+    pub(crate) fn is_valid(this: &Option<Self>) -> bool {
+        this.as_ref().is_some_and(|p| p.valid)
+    }
+
+    /// Marks any recorded snapshot invalid while retaining its `instances`/`surfaces` capacity.
+    #[inline(always)]
+    pub(crate) fn invalidate(this: &mut Option<Self>) {
+        if let Some(p) = this.as_mut() {
+            p.valid = false;
+            p.instances.clear();
+            p.surfaces.clear();
+        }
+    }
+
     /// After a frame: whether the window goes idle, and the frame it rests on until anything
     /// asks for another. `moving`: motion, a compositor or a window frame in flight; `next_tick`:
     /// the running display link's next tick; `rests`: the window may rest on this frame (shown,
@@ -48,7 +66,7 @@ impl Presented {
             || rt.has_pending_subtree_captures()
             || rt.has_pending_after_presented()
             || super::pacing::timer_wants_frame_core(rt, next_tick));
-        if idle && rests { Self::record_core(this, rt, config, composed) } else { *this = None }
+        if idle && rests { Self::record_core(this, rt, config, composed) } else { Self::invalidate(this) }
         idle
     }
 
@@ -62,9 +80,10 @@ impl Presented {
         let (clear, size, srgb, scale, transparent) = (rt.clear_color(), (config.width, config.height), rt.srgb_blend(), rt.env.scale, rt.transparent);
         let (atlas_rasterized, atlas_resets) = (rt.text.atlas.rasterized(), rt.text.atlas.resets());
         let p = this.get_or_insert_with(|| Self {
-            instances: Vec::new(), surfaces: Vec::new(), clear, size, format: config.format, srgb, scale, transparent, composed,
+            valid: true, instances: Vec::new(), surfaces: Vec::new(), clear, size, format: config.format, srgb, scale, transparent, composed,
             atlas_rasterized, atlas_resets,
         });
+        p.valid = true;
         p.surfaces.clear();
         if composed {
             p.instances.clear();
@@ -88,7 +107,7 @@ impl Presented {
 
     pub(crate) fn unchanged_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, animating: bool,
         next_tick: Option<crate::time::Instant>) -> bool {
-        !animating && !rt.has_pending_input() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && rt.host.window_frame.is_none()
+        self.valid && !animating && !rt.has_pending_input() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && rt.host.window_frame.is_none()
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
@@ -106,7 +125,7 @@ impl Presented {
 
     fn same_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration) -> bool {
         let atlas = &rt.text.atlas;
-        !self.composed && self.size == (config.width, config.height) && self.format == config.format && self.srgb == rt.srgb_blend()
+        self.valid && !self.composed && self.size == (config.width, config.height) && self.format == config.format && self.srgb == rt.srgb_blend()
             && self.scale == rt.env.scale && self.clear == rt.clear_color() && self.transparent == rt.transparent
             && rt.paint.materials().is_empty()
             && self.surfaces.len() == rt.surfaces.len()

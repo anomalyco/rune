@@ -612,7 +612,7 @@ fn wheel_scroll_settles_into_coasting_with_zero_idle_draws_and_drops_stale_redra
     redraw = next;
     assert!(satisfied, "stale RedrawRequested after DisplayTick must be recognized as satisfied");
     let skip_stale = satisfied
-        && presented.is_some()
+        && Presented::is_valid(&presented)
         && !rt.core().stale()
         && !rt.core().live_pending()
         && !rt.core().has_pending_input()
