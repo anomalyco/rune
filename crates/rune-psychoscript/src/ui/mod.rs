@@ -145,6 +145,18 @@ impl Templates {
         self.host.clear();
     }
 
+    /// Prunes cached templates built for another theme/motion mode and shrinks sparse tables with
+    /// 2× hysteresis while keeping every active frozen template warm.
+    pub(crate) fn trim(&mut self, dark: bool, reduced_motion: bool) {
+        self.nodes
+            .retain(|_, t| t.dark == dark && t.reduced_motion == reduced_motion);
+        let cap = self.nodes.len().saturating_mul(2).max(16);
+        if self.nodes.capacity() > cap {
+            self.nodes.shrink_to(cap);
+        }
+        self.host.trim();
+    }
+
     pub(crate) fn get(&self, key: (u64, u8), env: &Env, layered: bool) -> Option<Reuse> {
         let t = self.nodes.get(&key)?;
         if t.checked.get() != env.render {
@@ -512,6 +524,25 @@ pub(crate) fn next_render() -> u64 {
 const SLOT_BITS: u32 = 20;
 const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 const GEN_MASK: u64 = 0xFFFF_FFFF; // 32-bit generation + 20-bit slot = 52 bits <= 53-bit f64 mantissa
+/// Upper bound on pooled per-thread render arena buffers and per-buffer slot capacity so a large
+/// burst render never pins multi-MiB `Vec<Option<El>>` allocations permanently.
+pub(crate) const ARENA_POOL_MAX_BUFFERS: usize = 8;
+pub(crate) const ARENA_POOL_MAX_SLOTS: usize = 1024;
+
+pub(crate) fn clear_arena_pool() {
+    POOL.try_with(|p| {
+        if let Ok(mut pool) = p.try_borrow_mut() {
+            pool.clear();
+            pool.shrink_to_fit();
+        }
+    })
+    .ok();
+}
+
+#[cfg(test)]
+pub(crate) fn arena_pool_stats() -> (usize, usize) {
+    POOL.with_borrow(|p| (p.len(), p.iter().map(Vec::capacity).max().unwrap_or(0)))
+}
 
 pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnce() -> R) -> R {
     struct Pop;
@@ -519,8 +550,15 @@ pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnc
         fn drop(&mut self) {
             if let Some(frame) = FRAMES.with_borrow_mut(Vec::pop) {
                 let mut slots = frame.arena.slots;
+                if slots.capacity() > ARENA_POOL_MAX_SLOTS {
+                    return;
+                }
                 slots.clear();
-                POOL.with_borrow_mut(|p| p.push(slots));
+                POOL.with_borrow_mut(|p| {
+                    if p.len() < ARENA_POOL_MAX_BUFFERS {
+                        p.push(slots);
+                    }
+                });
             }
         }
     }

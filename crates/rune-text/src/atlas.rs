@@ -7,6 +7,7 @@ pub mod fill_bench;
 pub(crate) mod glyph_cache;
 pub(crate) mod glyph_emit;
 pub mod mask_cache;
+mod trim;
 #[cfg(test)]
 mod tests;
 
@@ -106,13 +107,14 @@ struct Shelf {
     h: u32,
     used: Use,
     full: bool,
+    evicted: bool,
     age: u64,
     live_texels: u32,
 }
 
 impl Shelf {
     fn new(age: u64) -> Self {
-        Shelf { x: 1, y: 1, h: 0, used: Use::Idle, full: false, age, live_texels: 0 }
+        Shelf { x: 1, y: 1, h: 0, used: Use::Idle, full: false, evicted: false, age, live_texels: 0 }
     }
 
     fn reset(&mut self, age: u64) {
@@ -366,14 +368,17 @@ impl Atlas {
     /// known.
     #[doc(hidden)]
     pub fn take_dirty_rect(&mut self, page: usize) -> Option<(u32, u32, u32, u32)> {
-        let (dirty, dirty_rect) = if page == 0 {
-            (&mut self.dirty, &mut self.dirty_rect)
+        let (dirty, dirty_rect, shelf) = if page == 0 {
+            (&mut self.dirty, &mut self.dirty_rect, &mut self.shelf)
         } else {
             let p = self.pages.get_mut(page - 1)?;
-            (&mut p.dirty, &mut p.dirty_rect)
+            (&mut p.dirty, &mut p.dirty_rect, &mut p.shelf)
         };
         let (raw_y0, raw_y1) = dirty.take()?;
         let tracked = dirty_rect.take();
+        if tracked.is_none() && !shelf.non_empty() {
+            shelf.evicted = false;
+        }
         let (y0, y1) = clamp_rows(Some((raw_y0, raw_y1)))?;
         Some(match tracked {
             Some((x0, ry0, x1, ry1)) if (ry0, ry1) == (raw_y0, raw_y1) && x0 < x1 => (x0, y0, x1, y1),
@@ -505,11 +510,13 @@ impl Atlas {
             self.dirty = None;
             self.dirty_rect = None;
             self.shelf.reset(age);
+            self.shelf.evicted = true;
             self.page0_gen = next_gen;
         } else if let Some(p) = self.pages.get_mut(page - 1) {
             p.dirty = None;
             p.dirty_rect = None;
             p.shelf.reset(age);
+            p.shelf.evicted = true;
             p.epoch = next_gen;
         }
     }

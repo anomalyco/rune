@@ -331,6 +331,13 @@ impl TextSystem {
         shrink_vec(&mut self.cluster_scratch, 64);
         shrink_vec(&mut self.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
+        self.atlas.trim_unused();
+        self.paths.trim();
+        self.windows.trim();
+        self.apple.trim();
+        shrink_map(&mut self.color_glyphs, 16);
+        shrink_vec(&mut self.color_pixels, 16);
+        self.color_icons.trim();
         self.glyph_cache.drop_orphans();
         crate::measure::rest();
     }

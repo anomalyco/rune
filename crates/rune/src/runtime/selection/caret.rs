@@ -115,6 +115,11 @@ pub(crate) struct TextInputState {
 }
 
 impl TextInputState {
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_map(&mut self.input_scroll, 16);
+        self.sel_heard.rest();
+    }
+
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]

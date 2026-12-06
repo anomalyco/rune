@@ -14,6 +14,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+pub(crate) use ctx::clear_obj_entries_pool;
 pub use ctx::HostCtx;
 use raw::RawCtx;
 

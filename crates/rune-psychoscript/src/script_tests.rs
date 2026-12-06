@@ -796,3 +796,88 @@ module.exports = {
     assert_eq!(len, 1);
     assert!(cap <= 65, "expected capped capacity <= 65, got {cap}");
 }
+
+#[test]
+fn render_arena_pool_is_bounded_and_cleared_on_collect_garbage() {
+    crate::ui::clear_arena_pool();
+    let src = r#"
+const ui = require("@rune/ui");
+const smallStyle = Object.freeze({ pad: 4 });
+module.exports = {
+    small() {
+        return ui.box(smallStyle);
+    },
+    burst() {
+        const items = [];
+        for (let i = 0; i < 1200; i++) {
+            items.push(ui.box(smallStyle));
+        }
+        return ui.col({}, items);
+    },
+};
+"#;
+    let script = Script::new("arena_pool_bounds", Sources::single(src));
+    assert!(script.error().is_none(), "{:?}", script.error());
+
+    // A large burst (> ARENA_POOL_MAX_SLOTS) must be dropped instead of retained in POOL.
+    let _ = script.render_uncached::<()>("burst", true);
+    let (count, max_cap) = crate::ui::arena_pool_stats();
+    assert!(
+        max_cap <= crate::ui::ARENA_POOL_MAX_SLOTS,
+        "oversized render arena stayed pooled: count={count}, max_cap={max_cap}",
+    );
+
+    // Normal renders reuse POOL up to ARENA_POOL_MAX_BUFFERS, then collect_garbage clears it.
+    let _ = script.render_uncached::<()>("small", true);
+    let (count, max_cap) = crate::ui::arena_pool_stats();
+    assert!(count >= 1 && count <= crate::ui::ARENA_POOL_MAX_BUFFERS);
+    assert!(max_cap <= crate::ui::ARENA_POOL_MAX_SLOTS);
+
+    // Prewarmed spare VM and bloated host buffers are also reclaimed by collect_garbage().
+    script.inner.prewarm();
+    assert!(script.inner.has_spare_for_test());
+    script.collect_garbage();
+    assert_eq!(crate::ui::arena_pool_stats(), (0, 0));
+    assert!(!script.inner.has_spare_for_test());
+}
+
+#[test]
+fn collect_garbage_fires_dispose_signal_when_dropping_idle_spare_vm() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let aborts = Rc::new(Cell::new(0u32));
+    let aborts_setup = Rc::clone(&aborts);
+    let opts = crate::ScriptOptions::new().setup(move |host| {
+        let sig = host.dispose_signal();
+        let count = Rc::clone(&aborts_setup);
+        let ctx = host.ctx();
+        let cb = ctx.new_local_fn("onAbort", move |_, _| {
+            count.set(count.get() + 1);
+            Ok(crate::Val::UNDEFINED)
+        });
+        let add = ctx
+            .obj_get_str(sig, "addEventListener")
+            .expect("addEventListener");
+        let name = ctx.new_str("abort");
+        ctx.call_fn_val(add, sig, &[name, cb])
+            .map_err(|e| crate::JsError::runtime(ctx.format_val(e)))?;
+        Ok(())
+    });
+    let script = Script::with_options(
+        "spare_dispose_signal",
+        Sources::single("module.exports = { render() { return null; } };"),
+        opts,
+    );
+    assert!(script.error().is_none(), "{:?}", script.error());
+    assert_eq!(aborts.get(), 0);
+
+    script.prewarm();
+    assert!(script.inner.has_spare_for_test());
+    script.collect_garbage();
+    assert!(!script.inner.has_spare_for_test());
+    assert_eq!(aborts.get(), 1, "dropping spare VM must fire its dispose signal");
+
+    drop(script);
+    assert_eq!(aborts.get(), 2, "dropping live VM still fires its own dispose signal");
+}

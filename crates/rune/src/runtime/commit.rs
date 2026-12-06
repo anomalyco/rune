@@ -366,6 +366,7 @@ impl CommitState {
         shrink_set(&mut self.mounted_seen_spare, 64);
         shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
+        self.resize_proportions.rest();
         shrink_set(&mut self.virtual_culled, 16);
         shrink_map(&mut self.virtual_inputs, 16);
         let fit_cap = (self.reuse.above_fit_styles.len().saturating_mul(2)).max(16);

@@ -263,13 +263,20 @@ impl Script {
         self.inner.metrics.get()
     }
 
-    /// Runs a full garbage collection cycle (call from `App::on_rest`).
+    /// Runs a full garbage collection cycle and trims host-side scratch tables (call from
+    /// `App::on_rest`). Also disposes and drops any idle prewarmed spare VM from
+    /// [`Script::prewarm`] unless a watched reload is currently compiling or ready to apply.
     pub fn collect_garbage(&self) {
+        self.inner.trim_host_buffers();
         if let Some(vm) = self.inner.vm()
             && let Ok(mut session) = vm.session.try_borrow_mut()
         {
+            vm.trim_host_tables(self.inner.dark.get(), self.inner.effective_reduced_motion());
+            session.with_user_data_mut::<Sched, _>(Sched::trim);
             session.collect_garbage();
         }
+        crate::ui::clear_arena_pool();
+        crate::bridge::clear_obj_entries_pool();
     }
 
     /// Live reachable heap bytes held by the VM.
@@ -757,6 +764,9 @@ impl Inner {
         self.salt.set(self.salt.get().wrapping_add(1));
         if let Some(vm) = self.vm() {
             self.settle(&vm, None, true);
+            if let Ok(mut session) = vm.session.try_borrow_mut() {
+                session.collect_garbage();
+            }
         }
         if let Some(old) = old {
             for err in old.abort_dispose("reload") {
@@ -792,6 +802,54 @@ impl Inner {
         if self.spare.borrow().is_none() {
             let base = self.base().ok();
             *self.spare.borrow_mut() = base;
+        }
+    }
+
+    /// Takes any prewarmed spare VM out of `self.spare` before running its disposal signal so no
+    /// `RefCell` borrow is held across host abort callbacks.
+    pub(crate) fn drop_spare(&self) {
+        let Some(mut base) = self.spare.try_borrow_mut().ok().and_then(|mut s| s.take()) else {
+            return;
+        };
+        for err in base.abort_dispose("disposed") {
+            self.log(LogLevel::Error, &err.message);
+        }
+        drop(base);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_spare_for_test(&self) -> bool {
+        self.spare.borrow().is_some()
+    }
+
+    fn trim_host_buffers(&self) {
+        #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
+        let keep_spare = crate::watch::has_pending_reload(self);
+        #[cfg(not(all(feature = "watch", not(target_arch = "wasm32"))))]
+        let keep_spare = false;
+        if !keep_spare {
+            self.drop_spare();
+        }
+        if let Ok(mut s) = self.scroll.try_borrow_mut() {
+            s.trim();
+        }
+        if let Ok(mut t) = self.event_tags.try_borrow_mut() {
+            let cap = t.len().saturating_mul(2).max(4);
+            if t.capacity() > cap {
+                t.shrink_to(cap);
+            }
+        }
+        if let Ok(mut l) = self.log.try_borrow_mut() {
+            let cap = l.len().saturating_mul(2).max(16);
+            if l.capacity() > cap {
+                l.shrink_to(cap);
+            }
+        }
+        if let Ok(mut w) = self.warned.try_borrow_mut() {
+            let cap = w.len().saturating_mul(2).max(16);
+            if w.capacity() > cap {
+                w.shrink_to(cap);
+            }
         }
     }
 }

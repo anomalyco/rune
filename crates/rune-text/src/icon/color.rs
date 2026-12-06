@@ -90,6 +90,13 @@ impl ColorIcons {
         self.images.len()
     }
 
+    pub(crate) fn trim(&mut self) {
+        let cap = self.images.len().saturating_mul(2).max(16);
+        if self.images.capacity() > cap {
+            self.images.shrink_to(cap);
+        }
+    }
+
     /// Frees rasterized colour icon images while keeping icon classifications (`kinds`).
     pub(crate) fn release_images(&mut self) {
         self.images = FxMap::default();

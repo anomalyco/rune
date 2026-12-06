@@ -96,7 +96,9 @@ impl HostTemplates {
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.trim();
     }
+    pub(crate) fn trim(&mut self) { let cap = self.entries.len().saturating_mul(2).max(16); if self.entries.capacity() > cap { self.entries.shrink_to(cap); } }
 
     fn get(&mut self, id: u64, salt: u64, budget: usize) -> Option<(Rc<[CachedEntry]>, usize)> {
         self.sync_salt(salt);

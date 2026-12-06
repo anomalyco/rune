@@ -285,10 +285,14 @@ impl ItemContainer {
 impl VirtualItemsState {
     #[inline]
     pub(in crate::runtime) fn rest(&mut self) {
-        let cap = (self.containers.len().saturating_mul(2)).max(16);
-        if self.containers.capacity() > cap {
-            self.containers.shrink_to(cap);
+        use crate::runtime::rest::{shrink_map, shrink_set, shrink_vec};
+        for c in self.containers.values_mut() {
+            shrink_vec(&mut c.desired_keys, 16);
+            shrink_set(&mut c.desired_set, 16);
+            shrink_set(&mut c.mounted_set, 16);
+            shrink_vec(&mut c.pending, 8);
         }
+        shrink_map(&mut self.containers, 16);
     }
 
     pub(crate) fn is_empty(&self) -> bool {

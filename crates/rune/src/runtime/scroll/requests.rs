@@ -304,6 +304,11 @@ impl Requests {
         self.keeps = keeps;
     }
 
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_vec(&mut self.keeps, 8);
+        crate::runtime::rest::shrink_vec(&mut self.reveals, 8);
+    }
+
     fn arrive(&mut self, request: Request) {
         match request {
             Request::Capture(k) => {

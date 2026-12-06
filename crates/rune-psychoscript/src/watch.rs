@@ -176,6 +176,23 @@ impl Script {
     }
 }
 
+/// Returns `true` while a watched reload is actively compiling or already compiled and waiting
+/// for the next `poll()` to swap it in.
+pub(crate) fn has_pending_reload(inner: &Inner) -> bool {
+    inner
+        .watch
+        .try_borrow()
+        .ok()
+        .and_then(|w| {
+            w.as_ref().map(|w| {
+                w.ready
+                    .lock()
+                    .is_ok_and(|s| matches!(*s, WatchSlot::Saving | WatchSlot::Ready(Ok(_))))
+            })
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) fn apply(inner: &Inner) -> bool {
     let effect = inner
         .watch
@@ -190,6 +207,7 @@ pub(crate) fn apply(inner: &Inner) -> bool {
             false
         }
         WatchEffect::Apply(Err(err)) => {
+            inner.drop_spare();
             inner.log(LogLevel::Error, &err.message);
             false
         }

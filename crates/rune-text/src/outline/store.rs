@@ -188,10 +188,48 @@ impl OutlineStore {
         self.full = false;
         self.used = usize::from(!self.texels.is_empty());
         self.texels.truncate((self.max_rows * WIDTH) as usize);
+        self.clamp_dirty_to_rows();
         self.glyphs.clear();
         self.empty_glyphs = 0;
         self.hints.clear();
         true
+    }
+
+    fn clamp_dirty_to_rows(&mut self) {
+        let rows = self.rows();
+        self.dirty = self.dirty.and_then(|(y0, y1)| {
+            let y1 = y1.min(rows);
+            (y1 > y0).then_some((y0, y1))
+        });
+    }
+
+    /// Shrinks `texels` and lookup tables after an overflow reset with 2× hysteresis without
+    /// discarding any live outline record or pending dirty row.
+    pub(crate) fn trim_unused(&mut self) {
+        self.clamp_dirty_to_rows();
+        let dirty_end = self.dirty.map_or(0, |(_, y1)| y1);
+        if self.used <= 1 && dirty_end == 0 {
+            if self.texels.capacity() > 0 {
+                self.texels = Vec::new();
+                self.used = 0;
+            }
+        } else {
+            let used_rows = (self.used as u32).div_ceil(WIDTH).max(dirty_end);
+            let target_len = used_rows as usize * WIDTH as usize;
+            let keep_cap = target_len.saturating_mul(2).max(32 * WIDTH as usize);
+            if self.texels.capacity() > keep_cap {
+                self.texels.truncate(target_len);
+                self.texels.shrink_to(keep_cap);
+            }
+        }
+        let glyphs_cap = self.glyphs.len().saturating_mul(2).max(64);
+        if self.glyphs.capacity() > glyphs_cap {
+            self.glyphs.shrink_to(glyphs_cap);
+        }
+        let hints_cap = self.hints.len().saturating_mul(2).max(16);
+        if self.hints.capacity() > hints_cap {
+            self.hints.shrink_to(hints_cap);
+        }
     }
 
     /// Releases every outline record and frees its backing storage, keeping the renderer's

@@ -563,3 +563,21 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     assert!(rt.frame(1.0 / 120.0), "spinner loop still animating after trim_unused");
     assert_eq!(rt.stats.commits, commits_before, "next animated frame needs no rebuild");
 }
+
+#[test]
+fn rest_shrinks_auxiliary_tree_scroll_edit_and_event_buffers() {
+    let mut rt = Runtime::new(State { large: false, tick: 0 }, view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.tree.versioned_shape_nodes.reserve(512);
+    rt.scroll.fold_sections.reserve(512);
+    rt.edit.input_scroll.reserve(512);
+    rt.events.reserve(512);
+
+    rt.rest();
+
+    assert!(rt.tree.versioned_shape_nodes.capacity() <= 32);
+    assert!(rt.scroll.fold_sections.capacity() < 128);
+    assert!(rt.edit.input_scroll.capacity() < 128);
+    assert!(rt.events.capacity() <= 64);
+}

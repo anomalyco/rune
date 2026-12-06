@@ -825,3 +825,65 @@ fn out_of_range_empty_and_inverted_dirty_rows_are_clamped_or_dropped() {
     atlas.dirty = Some((0, ATLAS_SIZE + 10));
     assert_eq!(atlas.take_dirty_rect(0), Some((0, 0, ATLAS_SIZE, ATLAS_SIZE)));
 }
+
+#[test]
+fn trim_unused_reclaims_empty_and_post_reset_cpu_atlas_pages_with_hysteresis() {
+    let mut atlas = Atlas::new();
+    let full_bytes = (ATLAS_SIZE * ATLAS_SIZE) as usize;
+    let strip = vec![17u8; (ATLAS_SIZE - 2) as usize * 300];
+    for _ in 0..5 {
+        assert!(atlas.put(ATLAS_SIZE - 2, 300, &strip, 0, 0).is_some());
+    }
+    assert_eq!(atlas.data.len(), full_bytes, "page 0 grew to full 4 MiB");
+
+    // Evicting page 0 leaves an empty shelf; trim_unused drops the 4 MiB CPU buffer completely.
+    atlas.evict_page(0);
+    assert_eq!(atlas.data.capacity(), full_bytes);
+    atlas.trim_unused();
+    assert_eq!(atlas.data.capacity(), 0, "empty page frees full 4 MiB shadow buffer");
+
+    // Re-grow page 0 to 4 MiB, reset, then place one small glyph (uses <= 128 rows = 256 KiB).
+    for _ in 0..5 {
+        assert!(atlas.put(ATLAS_SIZE - 2, 300, &strip, 0, 0).is_some());
+    }
+    assert_eq!(atlas.data.len(), full_bytes);
+    atlas.evict_page(0);
+    let g = atlas.put(8, 8, &[99u8; 64], 0, 0).expect("small glyph after reset");
+    atlas.trim_unused();
+    let start_bytes = (ATLAS_CPU_START_ROWS * ATLAS_SIZE) as usize;
+    assert_eq!(atlas.data.len(), start_bytes, "post-reset page truncates to 128 rows");
+    assert!(
+        atlas.data.capacity() <= start_bytes * 2,
+        "post-reset page shrinks with 2x hysteresis: cap={}",
+        atlas.data.capacity(),
+    );
+    let px = g.y as usize * ATLAS_SIZE as usize + g.x as usize;
+    assert_eq!(atlas.data[px], 99, "live glyph pixel preserved across trim_unused");
+
+    // Explicit external dirty rows on an empty shelf prevent premature truncation.
+    atlas.evict_page(0);
+    atlas.data.resize(full_bytes, 0);
+    atlas.dirty = Some((0, 1500));
+    atlas.trim_unused();
+    assert_eq!(atlas.data.len(), full_bytes, "explicit dirty rows remain intact");
+
+    // External-only direct write on a fresh atlas survives trim_unused even after take_dirty_rect.
+    let mut external = Atlas::new();
+    external.data = vec![0u8; full_bytes];
+    external.data[42 * ATLAS_SIZE as usize + 7] = 205;
+    external.dirty = Some((42, 43));
+    assert_eq!(external.take_dirty_rect(0), Some((0, 42, ATLAS_SIZE, 43)));
+    external.trim_unused();
+    assert_eq!(external.data.len(), full_bytes, "external-only page must not be dropped");
+    assert_eq!(external.data[42 * ATLAS_SIZE as usize + 7], 205);
+
+    // External direct write after evict_page + take_dirty_rect also survives trim_unused.
+    atlas.evict_page(0);
+    atlas.data.resize(full_bytes, 0);
+    atlas.data[10 * ATLAS_SIZE as usize + 3] = 188;
+    atlas.dirty = Some((10, 11));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 10, ATLAS_SIZE, 11)));
+    atlas.trim_unused();
+    assert_eq!(atlas.data.len(), full_bytes, "external write after eviction must stay intact");
+    assert_eq!(atlas.data[10 * ATLAS_SIZE as usize + 3], 188);
+}

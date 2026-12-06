@@ -49,6 +49,12 @@ pub(in crate::runtime) struct ResizeProportions {
     entries: Vec<Entry>,
 }
 
+impl ResizeProportions {
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_vec(&mut self.entries, 8);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AfterLayout {
     Inactive,

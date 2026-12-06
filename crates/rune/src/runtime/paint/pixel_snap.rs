@@ -376,6 +376,15 @@ impl Glides {
         }
     }
 
+    pub(in crate::runtime) fn rest(&mut self, node_index: &crate::runtime::NodeIndex) {
+        self.glides.retain(|id, _| node_index.contains_key(id));
+        self.gliding = self.glides.keys().fold(0, |bits, &id| bits | glide_bit(id));
+        self.layers.retain(|id, _| node_index.contains_key(id));
+        crate::runtime::rest::shrink_map(&mut self.glides, 16);
+        crate::runtime::rest::shrink_map(&mut self.layers, 16);
+        crate::runtime::rest::shrink_vec(&mut self.now, 16);
+    }
+
     /// Whether a scaled layer's correction is still easing in or out: the last paint asks for
     /// another frame.
     pub(in crate::runtime) fn easing(&self) -> bool {

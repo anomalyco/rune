@@ -31,19 +31,7 @@ const PLATFORM_FAMILY: &[&str] = crate::fonts::platform_face::FAMILY;
 #[cfg(not(target_arch = "wasm32"))]
 const PLATFORM_FAMILY: &[&str] = &[];
 
-fn variations(style: TextStyle, size: f32) -> Vec<parley::FontVariation> {
-    let mut settings: Vec<_> = parley::FontVariation::parse_css_list(style.variations).flatten().collect();
-    let opsz = parley::setting::Tag::new(b"opsz");
-    let value = match style.optical_size {
-        OpticalSize::Auto if !settings.iter().any(|v| v.tag == opsz) => Some(size),
-        OpticalSize::Fixed(value) => { settings.retain(|v| v.tag != opsz); Some(value) }
-        _ => None,
-    };
-    if let Some(value) = value.filter(|v| v.is_finite() && *v > 0.0) {
-        settings.push(parley::FontVariation::new(opsz, value));
-    }
-    settings
-}
+use super::shape_styles::resolve_variations as variations;
 
 /// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
@@ -366,11 +354,6 @@ impl TextSystem {
                 })
             }).collect()
         } else { Vec::new() };
-        let with_axes = |mut settings: Vec<parley::FontVariation>, axes: &[parley::FontVariation]| {
-            let extra: Vec<_> = axes.iter().filter(|a| !settings.iter().any(|v| v.tag == a.tag)).copied().collect();
-            settings.extend(extra);
-            settings
-        };
         let has_emoji_route = routes.iter().any(|(_, r)| *r == Route::Emoji);
         let preferred_emoji = if has_emoji_route {
             self.preferred_emoji_family_names()
@@ -389,22 +372,24 @@ impl TextSystem {
         };
         // Code never takes ligatures (`->` stays two characters); later features override earlier.
         let off = [b"liga", b"clig", b"calt", b"dlig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 0));
-        let unligated: Vec<parley::FontFeature> = features.iter().chain(&off).copied().collect();
-        let resolved_styles = if !flat_styles.is_empty() || !script_runs.is_empty() || self.script_fallbacks.contains_key(b"Zmth") {
-            self.resolve_span_and_script_styles(text, spans, &flat_styles, &script_runs, style, &features, &unligated, None, mono_style, &mono_spans)
+        let has_resolved = !flat_styles.is_empty() || !script_runs.is_empty() || self.script_fallbacks.contains_key(b"Zmth");
+        let unligated: std::borrow::Cow<'_, [parley::FontFeature]> = if !features.is_empty() && (mono_style || has_mono_span || has_resolved) {
+            std::borrow::Cow::Owned(features.iter().chain(&off).copied().collect())
         } else {
-            Default::default()
+            std::borrow::Cow::Borrowed(&off)
         };
+        let resolved_styles = if has_resolved {
+            self.resolve_span_and_script_styles(text, spans, &flat_styles, &script_runs, style, &features, &unligated, None, mono_style, &mono_spans)
+        } else { Default::default() };
         let math = self.math.as_deref().unwrap_or(&[]);
         let emoji = self.emoji.as_slice();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
         let with_symbols = |collection: &mut parley::fontique::Collection, primary, extra: &[&'static str]| {
-            let resolved = self.family_aliases.resolve_family_names(collection, family_list(primary, system, self.sans.as_str()));
+            let mut resolved = self.family_aliases.resolve_family_names(collection, family_list(primary, system, self.sans.as_str()));
+            resolved.reserve(extra.len() + self.symbol_families.len() + math.len() + PLATFORM_FAMILY.len());
+            resolved.extend(extra.iter().chain(self.symbol_families.iter()).chain(math).chain(PLATFORM_FAMILY).map(|name| FontFamilyName::named(name)));
             resolved
-                .into_iter()
-                .chain(extra.iter().chain(self.symbol_families.iter()).chain(math).chain(PLATFORM_FAMILY).map(|name| FontFamilyName::named(name)))
-                .collect::<Vec<_>>()
         };
         let sans = match style.family {
             Family::Sans => with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]),
@@ -507,7 +492,7 @@ impl TextSystem {
             // keeps them, so spacing that only corrects `trak` turns them back on.
             let corrected = base_spacing != 0.0 || span_spacing.iter().flatten().chain(exact.iter().map(|e| &e.1)).any(|&v| v != 0.0);
             if mono_style {
-                b.push_default(StyleProperty::FontFeatures(unligated.as_slice().into()));
+                b.push_default(StyleProperty::FontFeatures(unligated.as_ref().into()));
             } else if style.tracking == 0.0 && corrected {
                 let ligatures = [b"liga", b"clig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 1));
                 let list = ligatures.iter().chain(&features).copied().collect();
@@ -517,9 +502,10 @@ impl TextSystem {
             } else if !style.features.is_empty() {
                 b.push_default(StyleProperty::FontFeatures(style.features.into()));
             }
-            let settings = with_axes(variations(style, style.size), &base_axes);
-            if !settings.is_empty() {
-                b.push_default(parley::FontVariations::List(std::borrow::Cow::Owned(settings)));
+            match variations(style, style.size, &base_axes) {
+                (Some(one), _) => b.push_default(parley::FontVariations::List(std::borrow::Cow::Borrowed(&[one]))),
+                (None, settings) if !settings.is_empty() => b.push_default(parley::FontVariations::List(std::borrow::Cow::Owned(settings))),
+                _ => {}
             }
             super::shape_styles::push_default_line_height(&mut b, line_height_mode, line_px, text.len());
             b.push_default(StyleProperty::LineBreak(LINE_BREAK));
@@ -557,7 +543,7 @@ impl TextSystem {
                 b.push(StyleProperty::Brush(Ink(brush)), r.clone());
                 if s.mono {
                     b.push(FontFamily::from(mono.as_slice()), r.clone());
-                    b.push(StyleProperty::FontFeatures(unligated.as_slice().into()), r.clone());
+                    b.push(StyleProperty::FontFeatures(unligated.as_ref().into()), r.clone());
                 }
                 if let Some(w) = s.weight {
                     b.push(StyleProperty::FontWeight(FontWeight::new(w)), r.clone());
@@ -576,8 +562,10 @@ impl TextSystem {
                 let resized = s.size.is_some() && style.optical_size == OpticalSize::Auto;
                 let axes = span_axes.get(i).and_then(Option::as_ref).unwrap_or(&base_axes);
                 if resized || *axes != base_axes {
-                    let settings = with_axes(variations(style, s.size.unwrap_or(style.size)), axes);
-                    b.push(parley::FontVariations::List(std::borrow::Cow::Owned(settings)), r.clone());
+                    match variations(style, s.size.unwrap_or(style.size), axes) {
+                        (Some(one), _) => b.push(parley::FontVariations::List(std::borrow::Cow::Borrowed(&[one])), r.clone()),
+                        (None, settings) => b.push(parley::FontVariations::List(std::borrow::Cow::Owned(settings)), r.clone()),
+                    }
                 }
                 if let Some(v) = span_spacing.get(i).copied().flatten() {
                     b.push(StyleProperty::LetterSpacing(v), r.clone());
@@ -737,22 +725,30 @@ impl TextSystem {
         let given = |at: usize| given_map.get(at).unwrap_or(base_spacing);
         let mut exact: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
         let mut mismatch = false;
-        for line in layout.lines() {
+        'check: for line in layout.lines() {
             for run in line.runs() {
+                let range = run.text_range();
+                if range.is_empty() || (!zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control)) { continue; }
                 let font = run.font();
                 let trak = font_trak(&mut self.traks, &font.data, font.index);
-                let range = run.text_range();
-                if range.is_empty() { continue; }
-                if !zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control) { continue; }
                 let needed = span_ls.tracking_at(range.start, style.tracking) + trak_spacing(trak, run.font_size() / scale);
-                mismatch |= (needed - span_ls.given_at(range.start, given(range.start))).abs() > 1e-4;
-                match exact.last_mut() {
-                    Some((last, v)) if last.end == range.start && *v == needed => last.end = range.end,
-                    _ => exact.push((range, needed)),
-                }
+                if (needed - span_ls.given_at(range.start, given(range.start))).abs() > 1e-4 { mismatch = true; break 'check; }
             }
         }
         if mismatch {
+            for line in layout.lines() {
+                for run in line.runs() {
+                    let range = run.text_range();
+                    if range.is_empty() || (!zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control)) { continue; }
+                    let font = run.font();
+                    let trak = font_trak(&mut self.traks, &font.data, font.index);
+                    let needed = span_ls.tracking_at(range.start, style.tracking) + trak_spacing(trak, run.font_size() / scale);
+                    match exact.last_mut() {
+                        Some((last, v)) if last.end == range.start && *v == needed => last.end = range.end,
+                        _ => exact.push((range, needed)),
+                    }
+                }
+            }
             layout = build(&mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &bold);
         }
         layout.align(align, justify::alignment(fit));

@@ -196,6 +196,13 @@ impl Smoothing {
     /// Each `Ink`'s luminance bucket, as [`Self::set_inks`] last chose them.
     pub(crate) fn inks(&self) -> &[u8] { &self.inks }
 
+    pub(crate) fn trim(&mut self) {
+        let cap = self.inks.len().saturating_mul(2).max(16);
+        if self.inks.capacity() > cap {
+            self.inks.shrink_to(cap);
+        }
+    }
+
     /// The dilation radius of a glyph in `ink` at `ppem` device px (0 without the dilation
     /// stage). The radius, not the bucket, keys the atlas: buckets that reach the cap share
     /// masks.

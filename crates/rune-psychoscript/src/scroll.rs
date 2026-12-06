@@ -59,6 +59,29 @@ impl ScrollState {
         self.pending_scroll_to.clear();
     }
 
+    pub(crate) fn trim(&mut self) {
+        let last_cap = self.last.len().saturating_mul(2).max(16);
+        if self.last.capacity() > last_cap {
+            self.last.shrink_to(last_cap);
+        }
+        let pend_cap = self.pending.len().saturating_mul(2).max(8);
+        if self.pending.capacity() > pend_cap {
+            self.pending.shrink_to(pend_cap);
+        }
+        let ord_cap = self.order.len().saturating_mul(2).max(8);
+        if self.order.capacity() > ord_cap {
+            self.order.shrink_to(ord_cap);
+        }
+        let to_cap = self.last_scroll_to.len().saturating_mul(2).max(8);
+        if self.last_scroll_to.capacity() > to_cap {
+            self.last_scroll_to.shrink_to(to_cap);
+        }
+        let pto_cap = self.pending_scroll_to.len().saturating_mul(2).max(4);
+        if self.pending_scroll_to.capacity() > pto_cap {
+            self.pending_scroll_to.shrink_to(pto_cap);
+        }
+    }
+
     pub(crate) fn queue(
         &mut self,
         path: &str,

@@ -17,6 +17,17 @@ const POOL_MAX_BUFFERS: usize = 8;
 const POOL_MAX_NAME_BYTES: usize = 4096;
 const POOL_MAX_ENTRIES: usize = 128;
 
+pub(crate) fn clear_obj_entries_pool() {
+    OBJ_ENTRIES_POOL
+        .try_with(|p| {
+            if let Ok(mut pool) = p.try_borrow_mut() {
+                pool.clear();
+                pool.shrink_to_fit();
+            }
+        })
+        .ok();
+}
+
 struct PooledEntries(ObjEntries);
 
 impl PooledEntries {
