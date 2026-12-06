@@ -689,6 +689,13 @@ impl TextSystem {
         if !system_fonts_enabled() {
             return;
         }
+        if !emoji_mode && self.installed_lists.contains(list) {
+            return;
+        }
+        #[cfg(test)]
+        if !emoji_mode {
+            self.installed_list_parses = self.installed_list_parses.saturating_add(1);
+        }
         let parsed = if emoji_mode {
             super::emoji_family_list(list)
         } else {
@@ -735,6 +742,9 @@ impl TextSystem {
             );
             let aliased = self.family_aliases.record_requested(&mut self.font_cx.collection, &name, &added);
             changed |= !added.is_empty() || aliased || self.font_files.len() > files_before;
+        }
+        if !emoji_mode && self.installed_lists.len() < 512 {
+            self.installed_lists.insert(list.to_owned());
         }
         if changed {
             self.sync_cjk_fallbacks();

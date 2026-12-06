@@ -575,6 +575,14 @@ pub(crate) fn analyze_text(
         return;
     }
 
+    // Single-line non-wrapping display fast path (Rune: vendor/parley_engine.patch): skips ICU4X
+    // LineSegmenter, dictionary::Words, WordSegmenter, and line_break_override while keeping exact
+    // Unicode properties, grapheme cluster starts, and bidi resolution.
+    if crate::is_no_wrap_analysis() {
+        analyze_no_wrap(analyzer, text, options, analysis);
+        return;
+    }
+
     // Line boundaries (word break naming refers to the line boundary determination config).
     //
     // This breaks text into sequences with similar line boundary config (part of style
@@ -816,47 +824,78 @@ pub(crate) fn analyze_text(
 
     analysis.info.reserve(text.len());
     for (is_soft_wrap_opportunity, is_word, is_grapheme_start, ch, properties) in boundary_iter {
-        let script = properties.script();
-        let grapheme_cluster_break = properties.grapheme_cluster_break();
-        let bidi_class = properties.bidi_class();
-        let general_category = properties.general_category();
-        let is_emoji_or_pictograph = properties.is_emoji_or_pictograph();
-        let is_variation_selector = properties.is_variation_selector();
-        let is_region_indicator = properties.is_region_indicator();
-
-        let force_normalize = {
-            // "Extend" break chars should be normalized first, with two exceptions
-            if matches!(grapheme_cluster_break, GraphemeClusterBreak::Extend) &&
-                    ch as u32 != 0x200C && // Is not a Zero Width Non-Joiner &&
-                    !is_variation_selector
-            {
-                true
-            } else {
-                // All spacing mark break chars should be normalized first.
-                matches!(grapheme_cluster_break, GraphemeClusterBreak::SpacingMark)
-            }
-        };
-
-        needs_bidi_resolution |= bidi::needs_bidi_resolution(bidi_class);
-
-        analysis.info.push(CharInfo::new(
-            script,
-            is_variation_selector,
-            is_region_indicator,
-            general_category == GeneralCategory::Control,
-            is_emoji_or_pictograph,
-            contributes_to_shaping(general_category, script),
-            force_normalize,
+        needs_bidi_resolution |= push_char_info(
+            &mut analysis.info,
+            ch,
+            properties,
             is_grapheme_start,
             is_word,
             is_soft_wrap_opportunity,
-            properties.is_emoji(),
-            properties.is_emoji_presentation(),
-            properties.is_emoji_modifier(),
-            properties.is_emoji_modifier_base(),
-        ));
+        );
     }
 
+    resolve_bidi_if_needed(analyzer, text, options, &data_sources, needs_bidi_resolution, analysis);
+}
+
+#[inline(always)]
+fn push_char_info(
+    out: &mut Vec<CharInfo>,
+    ch: char,
+    properties: Properties,
+    is_grapheme_start: bool,
+    is_word: bool,
+    is_soft_wrap_opportunity: bool,
+) -> bool {
+    let script = properties.script();
+    let grapheme_cluster_break = properties.grapheme_cluster_break();
+    let bidi_class = properties.bidi_class();
+    let general_category = properties.general_category();
+    let is_emoji_or_pictograph = properties.is_emoji_or_pictograph();
+    let is_variation_selector = properties.is_variation_selector();
+    let is_region_indicator = properties.is_region_indicator();
+
+    let force_normalize = {
+        // "Extend" break chars should be normalized first, with two exceptions
+        if matches!(grapheme_cluster_break, GraphemeClusterBreak::Extend)
+            && ch as u32 != 0x200C // Is not a Zero Width Non-Joiner
+            && !is_variation_selector
+        {
+            true
+        } else {
+            // All spacing mark break chars should be normalized first.
+            matches!(grapheme_cluster_break, GraphemeClusterBreak::SpacingMark)
+        }
+    };
+
+    out.push(CharInfo::new(
+        script,
+        is_variation_selector,
+        is_region_indicator,
+        general_category == GeneralCategory::Control,
+        is_emoji_or_pictograph,
+        contributes_to_shaping(general_category, script),
+        force_normalize,
+        is_grapheme_start,
+        is_word,
+        is_soft_wrap_opportunity,
+        properties.is_emoji(),
+        properties.is_emoji_presentation(),
+        properties.is_emoji_modifier(),
+        properties.is_emoji_modifier_base(),
+    ));
+
+    bidi::needs_bidi_resolution(bidi_class)
+}
+
+#[inline]
+fn resolve_bidi_if_needed(
+    analyzer: &mut Analyzer,
+    text: &str,
+    options: &AnalysisOptions<'_>,
+    data_sources: &AnalysisDataSources,
+    needs_bidi_resolution: bool,
+    analysis: &mut Analysis,
+) {
     if !crate::is_byte_order_ltr()
         && (needs_bidi_resolution || options.base_direction == BaseDirection::Rtl)
     {
@@ -872,6 +911,52 @@ pub(crate) fn analyze_text(
         core::mem::swap(&mut analysis.levels, &mut analyzer.bidi.levels);
         analysis.paragraph_level = analyzer.bidi.base_level();
     }
+}
+
+/// Fast-path analysis for non-wrapping single-line display layouts (Rune:
+/// vendor/parley_engine.patch). Leaves `is_word_boundary` and `is_soft_wrap_opportunity` false
+/// while matching full `analyze_text` on every shaping property, grapheme start, and bidi level.
+fn analyze_no_wrap(
+    analyzer: &mut Analyzer,
+    text: &str,
+    options: &AnalysisOptions<'_>,
+    analysis: &mut Analysis,
+) {
+    let data_sources = AnalysisDataSources::new();
+    let mut needs_bidi_resolution = false;
+    analysis.info.reserve(text.len());
+    if text.is_ascii() {
+        let mut prev_cr = false;
+        for &b in text.as_bytes() {
+            let ch = char::from(b);
+            // UAX #29 GB3: in ASCII (0x00..=0x7F), only LF immediately after CR joins a cluster.
+            let is_grapheme_start = !(prev_cr && b == b'\n');
+            prev_cr = b == b'\r';
+            let properties = data_sources.properties(ch);
+            needs_bidi_resolution |=
+                push_char_info(&mut analysis.info, ch, properties, is_grapheme_start, false, false);
+        }
+    } else {
+        let mut gb_iter = data_sources
+            .grapheme_segmenter()
+            .segment_str(text)
+            .peekable();
+        for (byte_pos, ch) in text.char_indices() {
+            while gb_iter.peek().is_some_and(|&g| g < byte_pos) {
+                _ = gb_iter.next();
+            }
+            let is_grapheme_start = if gb_iter.peek().is_some_and(|&g| g == byte_pos) {
+                _ = gb_iter.next();
+                true
+            } else {
+                false
+            };
+            let properties = data_sources.properties(ch);
+            needs_bidi_resolution |=
+                push_char_info(&mut analysis.info, ch, properties, is_grapheme_start, false, false);
+        }
+    }
+    resolve_bidi_if_needed(analyzer, text, options, &data_sources, needs_bidi_resolution, analysis);
 }
 
 /// All characters contribute to shaping except:

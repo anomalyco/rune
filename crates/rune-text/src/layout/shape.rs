@@ -92,6 +92,11 @@ impl TextSystem {
 
     /// Shapes and breaks `spec` at `scale`, `max_width` and `align`, retaining the result per `keep`.
     pub(crate) fn layout_input(&mut self, spec: &TextInput<'_>, scale: f32, max_width: Option<f32>, align: Alignment, keep: Keep) -> Rc<Layout<Ink>> {
+        self.layout_input_mode(spec, scale, max_width, align, keep, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn layout_input_mode(&mut self, spec: &TextInput<'_>, scale: f32, max_width: Option<f32>, align: Alignment, keep: Keep, no_wrap_analysis: bool, stamp_id: bool) -> Rc<Layout<Ink>> {
         let byte_order = spec.is_byte_order();
         let (shape, text, spans, blocks, text_indent, hanging_indent, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, element_features, style, wrap_anywhere, pretty, base) =
             (spec.shape_key, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.hanging_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.no_wrap_ranges, spec.span_styles, spec.element_features, spec.style, spec.wrap_anywhere, spec.pretty, spec.base());
@@ -100,26 +105,28 @@ impl TextSystem {
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret).then(|| std::mem::replace(&mut self.layout_cx, LayoutContext::new()));
         let has_indented_blocks = blocks.iter().any(|&b| b != crate::Block::Paragraph);
-        // Shaping depends on the text, spans, style, scale, overflow-wrap, pills and no-wrap ranges;
-        // line breaking adds the width, alignment, block indents and first-line text_indent. A layout
-        // cached at one width or indent is re-broken at another rather than shaped again.
-        let shape_key = shape.unwrap_or_else(|| {
-            let k = shape_key(text, spans, style, scale, wrap_anywhere, pills);
-            let k = hash::mix_span_boxes(k, span_boxes);
-            let k = hash::mix_inline_boxes(k, inline_boxes);
-            let k = hash::mix_no_wrap_ranges(k, no_wrap_ranges);
-            let k = hash::mix_span_styles(k, span_styles);
-            let k = hash::mix_element_features(k, element_features);
-            let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
-            let k = hash::mix_line_height_mode(k, spec.line_height_mode);
-            hash::byte_ordered(hash::directed(k, base), byte_order)
-        });
         // Total-fit text shapes its spaces narrower (`justify`), so it keys apart.
         let fit = spec.total_fit && align == Alignment::Justify && justify::eligible(text, blocks, style, base);
-        let shape_key = if fit { shape_key ^ justify::KEY } else { shape_key };
         // Pretty wrapping breaks only wrapped proportional text again.
         let pretty = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
-        let key = hash::mix_line_layouts(hash::mix_code_block(hash::break_key(shape_key, max_width, align, has_indented_blocks.then_some(blocks), text_indent, hanging_indent), spec.code_block, has_indented_blocks.then_some(blocks)), spec.line_layouts) ^ if pretty { 0x7072_6574_7479_0001 } else { 0 };
+        let (shape_key, key) = if cache {
+            let sk = shape.unwrap_or_else(|| {
+                let k = shape_key(text, spans, style, scale, wrap_anywhere, pills);
+                let k = hash::mix_span_boxes(k, span_boxes);
+                let k = hash::mix_inline_boxes(k, inline_boxes);
+                let k = hash::mix_no_wrap_ranges(k, no_wrap_ranges);
+                let k = hash::mix_span_styles(k, span_styles);
+                let k = hash::mix_element_features(k, element_features);
+                let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
+                let k = hash::mix_line_height_mode(k, spec.line_height_mode);
+                hash::byte_ordered(hash::directed(k, base), byte_order)
+            });
+            let sk = if fit { sk ^ justify::KEY } else { sk };
+            let k = hash::mix_line_layouts(hash::mix_code_block(hash::break_key(sk, max_width, align, has_indented_blocks.then_some(blocks), text_indent, hanging_indent), spec.code_block, has_indented_blocks.then_some(blocks)), spec.line_layouts) ^ if pretty { 0x7072_6574_7479_0001 } else { 0 };
+            (sk, k)
+        } else {
+            (0, 0)
+        };
         let g = self.generation;
         if cache && let Some(Entry { value: l, used, .. }) = self.layouts.get_mut(&key) {
             *used = g;
@@ -296,17 +303,15 @@ impl TextSystem {
         };
         let spacing = |trak: Option<Rc<Trak>>, size: f32| style.tracking + trak_spacing(trak, size);
         let base_spacing = spacing(self.primary_trak(style.family, style.weight, style.italic), style.size);
-        let span_spacing: Vec<Option<f32>> = spans
-            .iter()
-            .map(|s| {
-                if !(s.mono || s.italic || s.weight.is_some() || s.size.is_some()) {
-                    return None;
-                }
+        let has_font_span = spans.iter().any(|s| s.mono || s.italic || s.weight.is_some() || s.size.is_some());
+        let span_spacing: Vec<Option<f32>> = if has_font_span {
+            spans.iter().map(|s| {
+                if !(s.start < s.end && (s.mono || s.italic || s.weight.is_some() || s.size.is_some())) { return None; }
                 let family = if s.mono { Family::Mono } else { style.family };
                 let trak = self.primary_trak(family, s.weight.unwrap_or(style.weight), s.italic || style.italic);
                 Some(spacing(trak, s.size.unwrap_or(style.size))).filter(|&v| v != base_spacing)
-            })
-            .collect();
+            }).collect()
+        } else { Vec::new() };
         // Each style range's predicted first font at its weight, drawn at its named instance.
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
         // The strut inline code keeps inside (`inline_fit`).
@@ -353,13 +358,14 @@ impl TextSystem {
                 Some((i, at, w_px, h_px, vertical_align, baseline))
             })
             .collect();
-        let span_axes: Vec<Rc<[parley::FontVariation]>> = spans
-            .iter()
-            .map(|s| {
-                let family = if s.mono { Family::Mono } else { style.family };
-                self.primary_axes(family, s.weight.unwrap_or(style.weight), s.italic || style.italic)
-            })
-            .collect();
+        let span_axes: Vec<Option<Rc<[parley::FontVariation]>>> = if spans.iter().any(|s| s.mono || s.italic || s.weight.is_some()) {
+            spans.iter().map(|s| {
+                (s.start < s.end && (s.mono || s.italic || s.weight.is_some())).then(|| {
+                    let family = if s.mono { Family::Mono } else { style.family };
+                    self.primary_axes(family, s.weight.unwrap_or(style.weight), s.italic || style.italic)
+                })
+            }).collect()
+        } else { Vec::new() };
         let with_axes = |mut settings: Vec<parley::FontVariation>, axes: &[parley::FontVariation]| {
             let extra: Vec<_> = axes.iter().filter(|a| !settings.iter().any(|v| v.tag == a.tag)).copied().collect();
             settings.extend(extra);
@@ -487,7 +493,9 @@ impl TextSystem {
             // Lines break where Chromium breaks them: after every run of spaces, even before a
             // closing bracket or comma (UAX #14 LB13 forbids that), and by Blink's ASCII pair
             // table elsewhere, so "number }" wraps before "}" rather than before "number".
-            b.set_line_break_override(Some(parley::CHROMIUM_LINE_BREAK_OVERRIDE));
+            if !no_wrap_analysis {
+                b.set_line_break_override(Some(parley::CHROMIUM_LINE_BREAK_OVERRIDE));
+            }
             b.push_default(FontFamily::from(sans.as_slice()));
             b.push_default(StyleProperty::Locale(language));
             b.push_default(StyleProperty::FontSize(style.size));
@@ -566,11 +574,12 @@ impl TextSystem {
                     }
                 }
                 let resized = s.size.is_some() && style.optical_size == OpticalSize::Auto;
-                if resized || span_axes[i] != base_axes {
-                    let settings = with_axes(variations(style, s.size.unwrap_or(style.size)), &span_axes[i]);
+                let axes = span_axes.get(i).and_then(Option::as_ref).unwrap_or(&base_axes);
+                if resized || *axes != base_axes {
+                    let settings = with_axes(variations(style, s.size.unwrap_or(style.size)), axes);
                     b.push(parley::FontVariations::List(std::borrow::Cow::Owned(settings)), r.clone());
                 }
-                if let Some(v) = span_spacing[i] {
+                if let Some(v) = span_spacing.get(i).copied().flatten() {
                     b.push(StyleProperty::LetterSpacing(v), r.clone());
                 }
             }
@@ -686,7 +695,7 @@ impl TextSystem {
                     vertical_align,
                 });
             }
-            let mut layout: Layout<Ink> = parley_engine::with_byte_order_ltr(byte_order, || b.build(text));
+            let mut layout: Layout<Ink> = parley_engine::with_byte_order_ltr(byte_order, || parley_engine::with_no_wrap_analysis(no_wrap_analysis, || b.build(text)));
             break_lines(&mut layout);
             layout
         };
@@ -751,7 +760,9 @@ impl TextSystem {
             self.has_unresolved_fallback = true;
         }
         let l = Rc::new(layout);
-        self.layout_ids.build(&l);
+        if stamp_id {
+            self.layout_ids.build(&l);
+        }
         if cache {
             self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key));
             self.shapes.insert(shape_key, key);

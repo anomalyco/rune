@@ -188,6 +188,9 @@ impl TextSystem {
             system_faces: Default::default(),
             family_aliases: Default::default(),
             installed: Default::default(),
+            installed_lists: Default::default(),
+            #[cfg(test)]
+            installed_list_parses: 0,
             atlas: Atlas::empty(),
             color_glyphs: GlyphMap::default(),
             color_faces: Default::default(),

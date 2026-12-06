@@ -191,3 +191,375 @@ fn laid_row_repaints_fresh_glyphs_after_font_change_without_rebuilding_row() {
     fresh.frame(0.0);
     assert_eq!(placed(&rt), placed(&fresh), "re-painted retained GridRow must match fresh row in new font");
 }
+
+/// Full geometry signature independent of atlas mask placement (includes segment endpoints and
+/// triangle vertices stored in `radii` / `uv`, plus `clip` and `fade`).
+fn placed_full<S: 'static>(rt: &Runtime<S>) -> Vec<String> {
+    rt.instances
+        .iter()
+        .map(|i| {
+            let k = i.params[1];
+            let extra = if k == crate::render::KIND_SEGMENT {
+                (i.radii, [0.0; 2])
+            } else if k == crate::render::KIND_TRIANGLE {
+                (i.radii, [i.uv[0], i.uv[1]])
+            } else {
+                ([0.0; 4], [0.0; 2])
+            };
+            format!("{:?}", (i.rect, extra, i.fill, k, i.clip, i.fade))
+        })
+        .collect()
+}
+
+fn rich_row(text: &str, k: usize) -> Rc<GridRow> {
+    let style = TextStyle::new(14.0, 400.0).lh(18.0);
+    let red = Color { r: 0.85, g: 0.15, b: 0.15, a: 1.0 };
+    let cyan = Color { r: 0.1, g: 0.75, b: 0.85, a: 1.0 };
+    let bg = Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 };
+    let ul = Color { r: 0.9, g: 0.7, b: 0.2, a: 1.0 };
+    let mut spans = vec![Span::new(0, text.len().min(4)).color(red)];
+    if text.len() > 8 {
+        spans.push(Span::new(5, 8).color(cyan).bg(bg, 1.0).underline(ul));
+    }
+    let over = crate::Shape::new()
+        .stroke([[2.0, 15.0], [18.0, 13.0], [34.0, 15.0]], 1.0, ul)
+        .rect([40.0, 1.0, 6.0, 16.0], bg)
+        .fill([[50.0, 14.0], [56.0, 4.0], [62.0, 14.0]], cyan);
+    Rc::new(
+        GridRow::new(text, spans, style)
+            .fill(0, 3 + (k as u16 % 5), Color { r: 0.12, g: 0.18, b: 0.28, a: 1.0 })
+            .cell(20, 2, "日", style, Color::WHITE)
+            .shape(over),
+    )
+}
+
+#[test]
+fn drawn_row_hits_cache_across_integer_vertical_scroll_and_matches_fresh_paint() {
+    struct ScrollScreen {
+        rows: Vec<Rc<GridRow>>,
+        y_off: f32,
+        clip_size: (f32, f32),
+        snap: bool,
+    }
+    fn scroll_view(s: &ScrollScreen, _: &mut Cx<ScrollScreen>) -> El {
+        let g = grid(24, 8.0, 18.0, s.rows.clone())
+            .w(192.0)
+            .h(18.0 * s.rows.len() as f32)
+            .offset(0.0, s.y_off)
+            .offset_motion(crate::Spring::NONE)
+            .pixel_snap(s.snap);
+        col().w_full().h_full().child(col().size(s.clip_size.0, s.clip_size.1).clip_soft(0.0).child(g))
+    }
+
+    for &scale in &[1.0f32, 1.5, 2.0] {
+        let make_rows = || -> Vec<Rc<GridRow>> {
+            (0..6)
+                .map(|k| {
+                    let text = if k == 2 {
+                        format!("line {k} overflowing terminal row text past twenty four columns!!")
+                    } else {
+                        format!("line {k} of smooth scrolled output")
+                    };
+                    rich_row(&text, k)
+                })
+                .collect()
+        };
+        let rows = make_rows();
+        let mut rt = Runtime::new(
+            ScrollScreen { rows: rows.clone(), y_off: 18.0, clip_size: (220.0, 220.0), snap: true },
+            scroll_view,
+            (260.0, 260.0),
+            Env::new(true, scale),
+        );
+        rt.frame(0.0);
+        // Settle any synchronous fallback font load on frame 0 before recording initial cache state.
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+
+        let initial_y: Vec<f32> = rows.iter().map(|r| r.drawn.borrow().as_ref().expect("cached DrawnRow").y).collect();
+        let initial_hits: Vec<u32> = rows.iter().map(|r| r.drawn.borrow().as_ref().unwrap().hits.get()).collect();
+
+        // 1. Ctrl-E style 1-line scroll: drop top row, shift rows 1..6 up by 1 cell, append new row.
+        let new_tail = rich_row("line 6 appended at bottom", 6);
+        rt.update(|s, _| {
+            s.rows.remove(0);
+            s.rows.push(new_tail.clone());
+        });
+        rt.frame(2.0 / 60.0);
+
+        for (idx, r) in rows[1..].iter().enumerate() {
+            let d = r.drawn.borrow();
+            let d = d.as_ref().expect("retained row keeps DrawnRow");
+            assert_eq!(d.y, initial_y[idx + 1], "scale={scale} row {}: cache must stay at original y", idx + 1);
+            assert!(d.hits.get() > initial_hits[idx + 1], "scale={scale} row {}: Ctrl-E must hit DrawnRow cache", idx + 1);
+        }
+        let mut expected_rows = make_rows();
+        expected_rows.remove(0);
+        expected_rows.push(rich_row("line 6 appended at bottom", 6));
+        let mut fresh = Runtime::new(
+            ScrollScreen { rows: expected_rows, y_off: 18.0, clip_size: (220.0, 220.0), snap: true },
+            scroll_view,
+            (260.0, 260.0),
+            Env::new(true, scale),
+        );
+        fresh.frame(0.0);
+        assert_eq!(placed_full(&rt), placed_full(&fresh), "scale={scale}: Ctrl-E shifted DrawnRow must match fresh paint");
+
+        // 2. Smooth vertical scroll across exact integer device-pixel steps (e.g. 2/scale pt = 2 px).
+        let step_pt = 4.0 / scale;
+        for step in 1..=5 {
+            let next_y = 18.0 + step as f32 * step_pt;
+            let prev_hits: Vec<u32> = rows[1..].iter().map(|r| r.drawn.borrow().as_ref().unwrap().hits.get()).collect();
+            rt.update(|s, _| s.y_off = next_y);
+            rt.invalidate();
+            rt.frame((2 + step) as f64 / 60.0);
+            assert_eq!(rt.stats.shaped, 0, "scale={scale} step={step}: scroll must not re-shape");
+            for (idx, r) in rows[1..].iter().enumerate() {
+                let d = r.drawn.borrow();
+                let d = d.as_ref().unwrap();
+                assert_eq!(d.hits.get(), prev_hits[idx] + 1, "scale={scale} step={step} row {idx}: must hit DrawnRow");
+            }
+            let mut f_rows = make_rows();
+            f_rows.remove(0);
+            f_rows.push(rich_row("line 6 appended at bottom", 6));
+            let mut fresh = Runtime::new(
+                ScrollScreen { rows: f_rows, y_off: next_y, clip_size: (220.0, 220.0), snap: true },
+                scroll_view,
+                (260.0, 260.0),
+                Env::new(true, scale),
+            );
+            fresh.frame(0.0);
+            assert_eq!(placed_full(&rt), placed_full(&fresh), "scale={scale} step={step}: smooth scroll must match fresh paint");
+        }
+    }
+}
+
+#[test]
+fn drawn_row_invalidates_on_subpixel_phase_scale_clip_and_text_epoch() {
+    struct State {
+        rows: Vec<Rc<GridRow>>,
+        y_off: f32,
+        clip_w: f32,
+        clip_h: f32,
+        snap: bool,
+        ch: f32,
+    }
+    fn v(s: &State, _: &mut Cx<State>) -> El {
+        let g = grid(24, 8.0, s.ch, s.rows.clone())
+            .w(192.0)
+            .h(s.ch * s.rows.len() as f32)
+            .offset(0.0, s.y_off)
+            .offset_motion(crate::Spring::NONE)
+            .pixel_snap(s.snap);
+        col().w_full().h_full().child(col().size(s.clip_w, s.clip_h).motion(crate::Spring::NONE).clip_soft(0.0).child(g))
+    }
+
+    let make = || rich_row("subpixel & clip test row", 1);
+    let r = make();
+    let mut rt = Runtime::new(
+        State { rows: vec![r.clone()], y_off: 10.0, clip_w: 220.0, clip_h: 120.0, snap: false, ch: 18.0 },
+        v,
+        (260.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(r.drawn.borrow().as_ref().unwrap().y, 10.0);
+
+    // 1. Subpixel phase shift (10.0 -> 10.5): must miss DrawnRow and re-emit accurately.
+    rt.update(|s, _| s.y_off = 10.5);
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    {
+        let d = r.drawn.borrow();
+        let d = d.as_ref().unwrap();
+        assert_eq!(d.y, 10.5, "subpixel phase change must repaint and update cached y");
+        assert_eq!(d.hits.get(), 0, "subpixel phase change must miss DrawnRow");
+    }
+    let mut fresh = Runtime::new(
+        State { rows: vec![make()], y_off: 10.5, clip_w: 220.0, clip_h: 120.0, snap: false, ch: 18.0 },
+        v,
+        (260.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    fresh.frame(0.0);
+    assert_eq!(placed_full(&rt), placed_full(&fresh), "fractional y phase must match fresh paint");
+
+    // 2. Integer delta at SAME binary-exact subpixel phase (10.5 -> 28.5, dy = +18.0): must HIT!
+    rt.update(|s, _| s.y_off = 28.5);
+    rt.invalidate();
+    rt.frame(3.0 / 60.0);
+    {
+        let d = r.drawn.borrow();
+        let d = d.as_ref().unwrap();
+        assert_eq!(d.y, 10.5);
+        assert_eq!(d.hits.get(), 1, "integer shift keeping subpixel phase must hit DrawnRow");
+    }
+    let mut fresh = Runtime::new(
+        State { rows: vec![make()], y_off: 28.5, clip_w: 220.0, clip_h: 120.0, snap: false, ch: 18.0 },
+        v,
+        (260.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    fresh.frame(0.0);
+    assert_eq!(placed_full(&rt), placed_full(&fresh), "same-phase integer shift must match fresh paint");
+
+    // 3. Horizontal clip change (220 -> 64): must miss DrawnRow and re-emit accurately.
+    rt.update(|s, _| s.clip_w = 64.0);
+    rt.invalidate();
+    rt.frame(4.0 / 60.0);
+    assert_eq!(r.drawn.borrow().as_ref().unwrap().hits.get(), 0, "horizontal clip change must invalidate DrawnRow");
+    let mut fresh = Runtime::new(
+        State { rows: vec![make()], y_off: 28.5, clip_w: 64.0, clip_h: 120.0, snap: false, ch: 18.0 },
+        v,
+        (260.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    fresh.frame(0.0);
+    assert_eq!(placed_full(&rt), placed_full(&fresh), "horizontal clip invalidation must match fresh paint");
+
+    // 4. Vertical clip narrowing to partially clip cached row: replay hits cache and culls glyphs identically.
+    rt.update(|s, _| {
+        s.y_off = 0.0;
+        s.clip_w = 220.0;
+        s.clip_h = 120.0;
+        s.snap = true;
+    });
+    rt.invalidate();
+    rt.frame(5.0 / 60.0);
+    let hits_before_vclip = r.drawn.borrow().as_ref().unwrap().hits.get();
+    rt.update(|s, _| s.clip_h = 8.0);
+    rt.invalidate();
+    rt.frame(6.0 / 60.0);
+    assert_eq!(r.drawn.borrow().as_ref().unwrap().hits.get(), hits_before_vclip + 1, "vertical clip change must still replay cached DrawnRow");
+    let mut fresh = Runtime::new(
+        State { rows: vec![make()], y_off: 0.0, clip_w: 220.0, clip_h: 8.0, snap: true, ch: 18.0 },
+        v,
+        (260.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    fresh.frame(0.0);
+    assert_eq!(placed_full(&rt), placed_full(&fresh), "vertical clip narrowing must match fresh paint");
+
+    // 5. Scale change (1.0 -> 2.0): must invalidate both LaidRow and DrawnRow.
+    rt.core_mut().env = Env::new(true, 2.0);
+    rt.update(|s, _| s.clip_h = 120.0);
+    rt.invalidate();
+    rt.frame(7.0 / 60.0);
+    assert_eq!(r.drawn.borrow().as_ref().unwrap().hits.get(), 0, "scale change must invalidate DrawnRow");
+    let mut fresh = Runtime::new(
+        State { rows: vec![make()], y_off: 0.0, clip_w: 220.0, clip_h: 120.0, snap: true, ch: 18.0 },
+        v,
+        (260.0, 160.0),
+        Env::new(true, 2.0),
+    );
+    fresh.frame(0.0);
+    assert_eq!(placed_full(&rt), placed_full(&fresh), "scale change must match fresh paint");
+
+    // 6. text_epoch() advance: must invalidate DrawnRow and LaidRow without rebuilding GridRow.
+    let ja = parley::fontique::Language::parse("ja").ok();
+    assert!(rt.core_mut().text.set_language(ja));
+    rt.invalidate();
+    rt.frame(8.0 / 60.0);
+    if let Some(d) = r.drawn.borrow().as_ref() {
+        assert_eq!(d.hits.get(), 0, "text_epoch bump must invalidate DrawnRow");
+    } else {
+        // Mid-row synchronous fallback load bumped text_epoch again (#4099 skip); settle on next frame.
+        rt.frame(9.0 / 60.0);
+        assert_eq!(r.drawn.borrow().as_ref().unwrap().hits.get(), 0, "settled DrawnRow must start fresh");
+    }
+    assert_eq!(r.laid.borrow().as_ref().unwrap().epoch, rt.text.text_epoch());
+
+    // 7. Fractional DPI alternating snapped row height (scale=1.5, ch=15.0 => 22.5 px alternating 22/23).
+    let alt = make();
+    let filler = make();
+    let mut rt_alt = Runtime::new(
+        State { rows: vec![alt.clone(), filler], y_off: 0.0, clip_w: 220.0, clip_h: 120.0, snap: true, ch: 15.0 },
+        v,
+        (260.0, 160.0),
+        Env::new(true, 1.5),
+    );
+    rt_alt.frame(0.0);
+    rt_alt.frame(1.0 / 60.0);
+    rt_alt.update(|s, _| s.rows.swap(0, 1));
+    rt_alt.invalidate();
+    rt_alt.frame(2.0 / 60.0);
+    assert_eq!(alt.drawn.borrow().as_ref().unwrap().hits.get(), 0, "snapped row height change (23 <-> 22 px) must miss DrawnRow");
+    let mut fresh_alt = Runtime::new(
+        State { rows: vec![make(), make()], y_off: 0.0, clip_w: 220.0, clip_h: 120.0, snap: true, ch: 15.0 },
+        v,
+        (260.0, 160.0),
+        Env::new(true, 1.5),
+    );
+    fresh_alt.frame(0.0);
+    assert_eq!(placed_full(&rt_alt), placed_full(&fresh_alt), "alternating snapped row height must match fresh paint");
+
+    // 8. Partially clipped initial paint must not retain a truncated DrawnRow when expanded.
+    let edge_row = Rc::new(GridRow::new("abc_xyz___", vec![], TextStyle::new(14.0, 400.0).lh(18.0)));
+    let mut rt_edge = Runtime::new(
+        State { rows: vec![edge_row.clone()], y_off: 0.0, clip_w: 220.0, clip_h: 6.0, snap: true, ch: 18.0 },
+        v,
+        (260.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt_edge.set_system_reduced_motion(true);
+    rt_edge.frame(0.0);
+    assert!(edge_row.drawn.borrow().is_none(), "vertically truncated row must skip caching DrawnRow");
+    rt_edge.update(|s, _| s.clip_h = 60.0);
+    rt_edge.invalidate();
+    rt_edge.frame(1.0 / 60.0);
+    let mut fresh_edge = Runtime::new(
+        State { rows: vec![Rc::new(GridRow::new("abc_xyz___", vec![], TextStyle::new(14.0, 400.0).lh(18.0)))], y_off: 0.0, clip_w: 220.0, clip_h: 60.0, snap: true, ch: 18.0 },
+        v,
+        (260.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    fresh_edge.frame(0.0);
+    assert_eq!(placed_full(&rt_edge), placed_full(&fresh_edge), "row expanded from clipped entry must emit every glyph");
+}
+
+#[test]
+fn grid_row_owned_layout_does_not_churn_shared_text_cache_or_layout_ids() {
+    let rows: Vec<_> = (0..10).map(|k| row(&format!("ephemeral terminal row #{k}"), k)).collect();
+    let mut rt = Runtime::new(Screen { rows: rows.clone() }, view, (240.0, 220.0), Env::new(true, 1.0));
+    let before = rt.text.cached_layout_count();
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.text.cached_layout_count(), before, "GridRow must use Keep::Owned and not populate TextSystem::layouts");
+    for r in &rows {
+        let laid = r.laid.borrow();
+        let laid = laid.as_ref().expect("GridRow caches its own LaidRow");
+        assert!(rt.text.layout_id(&laid.line).is_none(), "GridRow must not churn LayoutIds");
+    }
+}
+
+#[test]
+fn grid_row_byte_order_bypasses_bidi_while_default_matches_rich_ltr() {
+    fn rich_view(&(sample, style, bo): &(&'static str, TextStyle, bool), _: &mut Cx<(&'static str, TextStyle, bool)>) -> El {
+        let mut e = crate::rich(sample, vec![]).font(style).truncate_fade_width(0.0).w(192.0).h(18.0);
+        if bo {
+            e = e.text_byte_order(true);
+        }
+        col().w_full().h_full().child(e)
+    }
+
+    let style = TextStyle::new(14.0, 400.0).lh(18.0);
+    let sample = "ab\u{202E}cd\u{202C}ef";
+    let default_row = Rc::new(GridRow::new(sample, vec![], style));
+    let mut rt_def = Runtime::new(Screen { rows: vec![default_row] }, view, (240.0, 40.0), Env::new(true, 1.0));
+    rt_def.frame(0.0);
+
+    let mut rt_rich = Runtime::new((sample, style, false), rich_view, (240.0, 40.0), Env::new(true, 1.0));
+    rt_rich.frame(0.0);
+    assert_eq!(placed_full(&rt_def), placed_full(&rt_rich), "default GridRow must stay pixel-exact with LTR El::rich");
+
+    let bo_row = Rc::new(GridRow::new(sample, vec![], style).byte_order(true));
+    let mut rt_bo = Runtime::new(Screen { rows: vec![bo_row] }, view, (240.0, 40.0), Env::new(true, 1.0));
+    rt_bo.frame(0.0);
+
+    let mut rt_rich_bo = Runtime::new((sample, style, true), rich_view, (240.0, 40.0), Env::new(true, 1.0));
+    rt_rich_bo.frame(0.0);
+    assert_eq!(placed_full(&rt_bo), placed_full(&rt_rich_bo), "byte_order(true) GridRow must match El::text_byte_order(true)");
+    assert_ne!(placed_full(&rt_bo), placed_full(&rt_def), "byte_order(true) must suppress U+202E reversal");
+}

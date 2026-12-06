@@ -11,7 +11,7 @@ index 68a28c1..c09da2b 100644
  libm = [
      "fontique/libm",
 diff --git a/src/analysis.rs b/src/analysis.rs
-index 7d871af..0b3c5ca 100644
+index 7d871af..2e2cbdc 100644
 --- a/src/analysis.rs
 +++ b/src/analysis.rs
 @@ -150,13 +150,43 @@ impl AnalysisDataSources {
@@ -71,7 +71,22 @@ index 7d871af..0b3c5ca 100644
          analyzer
              .bidi
              .resolve(core::iter::empty(), options.base_direction);
-@@ -558,8 +592,9 @@ pub(crate) fn analyze_text(
+@@ -541,6 +575,14 @@ pub(crate) fn analyze_text(
+         return;
+     }
+ 
++    // Single-line non-wrapping display fast path (Rune: vendor/parley_engine.patch): skips ICU4X
++    // LineSegmenter, dictionary::Words, WordSegmenter, and line_break_override while keeping exact
++    // Unicode properties, grapheme cluster starts, and bidi resolution.
++    if crate::is_no_wrap_analysis() {
++        analyze_no_wrap(analyzer, text, options, analysis);
++        return;
++    }
++
+     // Line boundaries (word break naming refers to the line boundary determination config).
+     //
+     // This breaks text into sequences with similar line boundary config (part of style
+@@ -558,8 +600,9 @@ pub(crate) fn analyze_text(
      for (substring_index, (substring, segmenter_key, last)) in contiguous_substrings.enumerate() {
          // Fast path for text with a single segmenter configuration.
          if substring_index == 0 && last {
@@ -83,7 +98,7 @@ index 7d871af..0b3c5ca 100644
                  .segment_str(substring);
  
              let _first = lb_iter.next();
-@@ -580,8 +615,9 @@ pub(crate) fn analyze_text(
+@@ -580,8 +623,9 @@ pub(crate) fn analyze_text(
              break;
          }
  
@@ -95,7 +110,7 @@ index 7d871af..0b3c5ca 100644
              .segment_str(substring);
  
          let mut substring_chars = substring.chars();
-@@ -613,8 +649,18 @@ pub(crate) fn analyze_text(
+@@ -613,8 +657,18 @@ pub(crate) fn analyze_text(
          }
      }
  
@@ -115,7 +130,7 @@ index 7d871af..0b3c5ca 100644
      let mut gb_iter = data_sources
          .grapheme_segmenter()
          .segment_str(text)
-@@ -679,8 +725,11 @@ pub(crate) fn analyze_text(
+@@ -679,8 +733,11 @@ pub(crate) fn analyze_text(
          let properties = data_sources.properties(ch);
  
          // For characters requiring a dictionary for deciding word boundaries, apply
@@ -129,17 +144,178 @@ index 7d871af..0b3c5ca 100644
              && is_grapheme_start
              && properties.needs_dictionary_word_break()
              && !has_word_dictionary(properties.script())
-@@ -808,7 +857,9 @@ pub(crate) fn analyze_text(
-         ));
+@@ -767,48 +824,81 @@ pub(crate) fn analyze_text(
+ 
+     analysis.info.reserve(text.len());
+     for (is_soft_wrap_opportunity, is_word, is_grapheme_start, ch, properties) in boundary_iter {
+-        let script = properties.script();
+-        let grapheme_cluster_break = properties.grapheme_cluster_break();
+-        let bidi_class = properties.bidi_class();
+-        let general_category = properties.general_category();
+-        let is_emoji_or_pictograph = properties.is_emoji_or_pictograph();
+-        let is_variation_selector = properties.is_variation_selector();
+-        let is_region_indicator = properties.is_region_indicator();
+-
+-        let force_normalize = {
+-            // "Extend" break chars should be normalized first, with two exceptions
+-            if matches!(grapheme_cluster_break, GraphemeClusterBreak::Extend) &&
+-                    ch as u32 != 0x200C && // Is not a Zero Width Non-Joiner &&
+-                    !is_variation_selector
+-            {
+-                true
+-            } else {
+-                // All spacing mark break chars should be normalized first.
+-                matches!(grapheme_cluster_break, GraphemeClusterBreak::SpacingMark)
+-            }
+-        };
+-
+-        needs_bidi_resolution |= bidi::needs_bidi_resolution(bidi_class);
+-
+-        analysis.info.push(CharInfo::new(
+-            script,
+-            is_variation_selector,
+-            is_region_indicator,
+-            general_category == GeneralCategory::Control,
+-            is_emoji_or_pictograph,
+-            contributes_to_shaping(general_category, script),
+-            force_normalize,
++        needs_bidi_resolution |= push_char_info(
++            &mut analysis.info,
++            ch,
++            properties,
+             is_grapheme_start,
+             is_word,
+             is_soft_wrap_opportunity,
+-            properties.is_emoji(),
+-            properties.is_emoji_presentation(),
+-            properties.is_emoji_modifier(),
+-            properties.is_emoji_modifier_base(),
+-        ));
++        );
      }
  
 -    if needs_bidi_resolution || options.base_direction == BaseDirection::Rtl {
++    resolve_bidi_if_needed(analyzer, text, options, &data_sources, needs_bidi_resolution, analysis);
++}
++
++#[inline(always)]
++fn push_char_info(
++    out: &mut Vec<CharInfo>,
++    ch: char,
++    properties: Properties,
++    is_grapheme_start: bool,
++    is_word: bool,
++    is_soft_wrap_opportunity: bool,
++) -> bool {
++    let script = properties.script();
++    let grapheme_cluster_break = properties.grapheme_cluster_break();
++    let bidi_class = properties.bidi_class();
++    let general_category = properties.general_category();
++    let is_emoji_or_pictograph = properties.is_emoji_or_pictograph();
++    let is_variation_selector = properties.is_variation_selector();
++    let is_region_indicator = properties.is_region_indicator();
++
++    let force_normalize = {
++        // "Extend" break chars should be normalized first, with two exceptions
++        if matches!(grapheme_cluster_break, GraphemeClusterBreak::Extend)
++            && ch as u32 != 0x200C // Is not a Zero Width Non-Joiner
++            && !is_variation_selector
++        {
++            true
++        } else {
++            // All spacing mark break chars should be normalized first.
++            matches!(grapheme_cluster_break, GraphemeClusterBreak::SpacingMark)
++        }
++    };
++
++    out.push(CharInfo::new(
++        script,
++        is_variation_selector,
++        is_region_indicator,
++        general_category == GeneralCategory::Control,
++        is_emoji_or_pictograph,
++        contributes_to_shaping(general_category, script),
++        force_normalize,
++        is_grapheme_start,
++        is_word,
++        is_soft_wrap_opportunity,
++        properties.is_emoji(),
++        properties.is_emoji_presentation(),
++        properties.is_emoji_modifier(),
++        properties.is_emoji_modifier_base(),
++    ));
++
++    bidi::needs_bidi_resolution(bidi_class)
++}
++
++#[inline]
++fn resolve_bidi_if_needed(
++    analyzer: &mut Analyzer,
++    text: &str,
++    options: &AnalysisOptions<'_>,
++    data_sources: &AnalysisDataSources,
++    needs_bidi_resolution: bool,
++    analysis: &mut Analysis,
++) {
 +    if !crate::is_byte_order_ltr()
 +        && (needs_bidi_resolution || options.base_direction == BaseDirection::Rtl)
 +    {
          analyzer.bidi.resolve(
              text.chars().map(|ch| {
                  let bidi_class = data_sources.properties(ch).bidi_class();
+@@ -823,6 +913,52 @@ pub(crate) fn analyze_text(
+     }
+ }
+ 
++/// Fast-path analysis for non-wrapping single-line display layouts (Rune:
++/// vendor/parley_engine.patch). Leaves `is_word_boundary` and `is_soft_wrap_opportunity` false
++/// while matching full `analyze_text` on every shaping property, grapheme start, and bidi level.
++fn analyze_no_wrap(
++    analyzer: &mut Analyzer,
++    text: &str,
++    options: &AnalysisOptions<'_>,
++    analysis: &mut Analysis,
++) {
++    let data_sources = AnalysisDataSources::new();
++    let mut needs_bidi_resolution = false;
++    analysis.info.reserve(text.len());
++    if text.is_ascii() {
++        let mut prev_cr = false;
++        for &b in text.as_bytes() {
++            let ch = char::from(b);
++            // UAX #29 GB3: in ASCII (0x00..=0x7F), only LF immediately after CR joins a cluster.
++            let is_grapheme_start = !(prev_cr && b == b'\n');
++            prev_cr = b == b'\r';
++            let properties = data_sources.properties(ch);
++            needs_bidi_resolution |=
++                push_char_info(&mut analysis.info, ch, properties, is_grapheme_start, false, false);
++        }
++    } else {
++        let mut gb_iter = data_sources
++            .grapheme_segmenter()
++            .segment_str(text)
++            .peekable();
++        for (byte_pos, ch) in text.char_indices() {
++            while gb_iter.peek().is_some_and(|&g| g < byte_pos) {
++                _ = gb_iter.next();
++            }
++            let is_grapheme_start = if gb_iter.peek().is_some_and(|&g| g == byte_pos) {
++                _ = gb_iter.next();
++                true
++            } else {
++                false
++            };
++            let properties = data_sources.properties(ch);
++            needs_bidi_resolution |=
++                push_char_info(&mut analysis.info, ch, properties, is_grapheme_start, false, false);
++        }
++    }
++    resolve_bidi_if_needed(analyzer, text, options, &data_sources, needs_bidi_resolution, analysis);
++}
++
+ /// All characters contribute to shaping except:
+ /// - Control characters
+ /// - Format characters, unless they use the "Inherited" script
 diff --git a/src/analyzer.rs b/src/analyzer.rs
 index b9ae430..647dd76 100644
 --- a/src/analyzer.rs
@@ -308,7 +484,7 @@ index 0000000..5032d35
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 647f360..dfe29c2 100644
+index 647f360..861e698 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -110,6 +110,8 @@ mod analysis;
@@ -320,7 +496,7 @@ index 647f360..dfe29c2 100644
  mod glyph;
  pub mod itemize;
  mod lru_cache;
-@@ -124,3 +126,46 @@ pub use glyph::Glyph;
+@@ -124,3 +126,86 @@ pub use glyph::Glyph;
  pub use shape::atom::{Atom, Atoms, Grapheme, Graphemes, ShapedClusterGlyphs, ShapedSlice};
  pub use shape::shaped_text::{FontMetrics, ShapedRun, ShapedText};
  pub use shape::shaper::{FontInstance, FontInstanceRef, FontSelector, ShapeOptions, Shaper};
@@ -328,6 +504,7 @@ index 647f360..dfe29c2 100644
 +#[cfg(feature = "std")]
 +std::thread_local! {
 +    static BYTE_ORDER_LTR: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
++    static NO_WRAP_ANALYSIS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 +}
 +
 +/// Runs `f` with UAX #9 bidirectional resolution bypassed inside [`Analyzer::analyze`]
@@ -361,6 +538,45 @@ index 647f360..dfe29c2 100644
 +    #[cfg(feature = "std")]
 +    {
 +        BYTE_ORDER_LTR.with(core::cell::Cell::get)
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        false
++    }
++}
++
++/// Runs `f` with line, word, and dictionary boundary segmentation bypassed inside
++/// [`Analyzer::analyze`] (Rune: vendor/parley_engine.patch) for non-wrapping single-line display
++/// layouts such as terminal `GridRow`s. Grapheme boundaries are preserved (computed directly for
++/// ASCII and via ICU4X `GraphemeClusterSegmenter` for non-ASCII) so font selection and shaping
++/// match full analysis identically. Needs `std`.
++pub fn with_no_wrap_analysis<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
++    if !enabled {
++        return f();
++    }
++    #[cfg(feature = "std")]
++    {
++        struct Reset(bool);
++        impl Drop for Reset {
++            fn drop(&mut self) {
++                NO_WRAP_ANALYSIS.with(|c| c.set(self.0));
++            }
++        }
++        let prev = NO_WRAP_ANALYSIS.with(|c| c.replace(true));
++        let _reset = Reset(prev);
++        f()
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        f()
++    }
++}
++
++#[inline]
++pub(crate) fn is_no_wrap_analysis() -> bool {
++    #[cfg(feature = "std")]
++    {
++        NO_WRAP_ANALYSIS.with(core::cell::Cell::get)
 +    }
 +    #[cfg(not(feature = "std"))]
 +    {

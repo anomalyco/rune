@@ -46,42 +46,75 @@ impl state::PaintState {
         let px = |pt: f32| rune_motion::snap::grid(pt, s) * s;
         let [cw, ch] = g.cell;
         let _ = text.begin_text(node.0, false);
+        text.set_glide([0.0; 2]);
         let cols = f32::from(g.cols);
+        let x0 = px(origin_pt[0]);
+        let x1 = px(origin_pt[0] + cols * cw);
+        let exact_w = x1 - x0;
+        let rx0 = round(x0) + shift[0];
+        let rx1 = round(x1).max(round(x0) + 1.0) + shift[0];
         for (k, row) in g.rows.iter().enumerate() {
             let y0 = px(origin_pt[1] + k as f32 * ch);
             let y1 = px(origin_pt[1] + (k + 1) as f32 * ch);
+            let ry0 = round(y0) + shift[1];
+            let ry1 = round(y1).max(round(y0) + 1.0) + shift[1];
             // Rows wholly outside the clip draw nothing.
-            if round(y0) + shift[1] > clip[3] || round(y1) + shift[1] < clip[1] {
+            if ry0 > clip[3] || round(y1) + shift[1] < clip[1] {
                 continue;
             }
-            let x0 = px(origin_pt[0]);
-            let x1 = px(origin_pt[0] + cols * cw);
-            let edge = |e: [f32; 4]| [round(e[0]) + shift[0], round(e[1]) + shift[1], round(e[2]).max(round(e[0]) + 1.0) + shift[0], round(e[3]).max(round(e[1]) + 1.0) + shift[1]];
-            let row_r = edge([x0, y0, x1, y1]);
+            let row_r = [rx0, ry0, rx1, ry1];
+            let row_h = ry1 - ry0;
+            let y_has_span = y1 > y0;
             let key = |emit: u64| {
                 use std::hash::{Hash, Hasher};
                 let mut h = rune_motion::Fx::default();
-                (row_r.map(f32::to_bits), clip.map(f32::to_bits), fade.map(f32::to_bits), o.to_bits(), s.to_bits(), srgb, emit).hash(&mut h);
+                (
+                    rx0.to_bits(),
+                    rx1.to_bits(),
+                    row_h.to_bits(),
+                    y_has_span,
+                    exact_w.to_bits(),
+                    origin_pt[0].to_bits(),
+                    shift[0].to_bits(),
+                    cw.to_bits(),
+                    g.cols,
+                )
+                    .hash(&mut h);
+                (
+                    clip[0].to_bits(),
+                    clip[2].to_bits(),
+                    fade.map(f32::to_bits),
+                    o.to_bits(),
+                    s.to_bits(),
+                    srgb,
+                    flow,
+                    emit,
+                )
+                    .hash(&mut h);
                 h.finish()
             };
-            if let Some(d) = row.drawn.borrow().as_ref().filter(|d| d.key == key(text.emit_key())) {
-                instances.extend_from_slice(&d.instances);
-                d.pages.iter().for_each(|&(page, texels)| text.touch_quad(page, texels));
-                *glyph_count += d.glyphs;
+            let emit_before = text.emit_key();
+            if let Some(d) = row.drawn.borrow().as_ref()
+                && d.key == key(emit_before)
+                && let Some(dy) = drawn_dy(d, ry0)
+            {
+                replay_drawn_row(d, dy, clip, glyph_count, text, instances);
                 continue;
             }
             let (start, glyphs) = (instances.len(), *glyph_count);
             let mut pages = Some(Vec::new());
             let laid = Self::laid_row(text, s, row, cols * cw, flow);
+            let laid_epoch = text.text_epoch();
             if !laid.cached {
                 pages = None;
             }
+            let edge = |e: [f32; 4]| [round(e[0]) + shift[0], round(e[1]) + shift[1], round(e[2]).max(round(e[0]) + 1.0) + shift[0], round(e[3]).max(round(e[1]) + 1.0) + shift[1]];
 
             // Background and selection runs: a filled box each, under the text.
             for f in &row.fills {
                 let fx0 = px(origin_pt[0] + f32::from(f.start) * cw);
                 let fx1 = px(origin_pt[0] + f32::from(f.end) * cw);
-                if !(fx1 > fx0 && y1 > y0) {
+                if !(fx1 > fx0 && y_has_span) {
                     continue;
                 }
                 let b = edge([fx0, y0, fx1, y1]);
@@ -101,16 +134,17 @@ impl state::PaintState {
                 }
             }
 
+            let mut bounds = RowYBounds::empty();
+
             // The line: a `rich` text clipped horizontally when it overflows its row, matching
             // `truncate_fade_width(0.0)` and leaving vertical bounds to the outer clip so tight
             // cell heights at fractional DPI never shave ascenders or descenders.
             let line = &laid.line;
             let line_flow = crate::el::Flow::of_layout(line);
             let origin = [text_x(&row.line, row_r[0], row_r[2], text_width(line.full_width()), line_flow), row_r[1]];
-            let exact_w = x1 - x0;
             let overflows = line.full_width() > cols * cw * s + 0.5 && line.full_width() > (row_r[2] - row_r[0]).max(exact_w) + 0.5;
             let text_clip = overflows.then(|| [clip[0].max(row_r[0]), clip[1], clip[2].min(row_r[2]), clip[3]]);
-            self.paint_grid_text(s, text, images, instances, &row.line, line, origin, clip, text_clip, fade, o, glyph_count, &mut pages);
+            self.paint_grid_text(s, text, images, instances, &row.line, line, origin, clip, text_clip, fade, o, glyph_count, &mut pages, &mut bounds);
 
             // Pinned cells: a `text` each, at its column's left edge and the row's top.
             for (cell, layout) in row.cells.iter().zip(laid.cells.iter()) {
@@ -119,46 +153,68 @@ impl state::PaintState {
                 let cell_flow = crate::el::Flow::of_layout(layout);
                 let w = layout.full_width().ceil();
                 let at = [text_x(&cell.spec, cx, cx + w, w, cell_flow), row_r[1]];
-                self.paint_grid_text(s, text, images, instances, &cell.spec, layout, at, clip, None, fade, o, glyph_count, &mut pages);
+                self.paint_grid_text(s, text, images, instances, &cell.spec, layout, at, clip, None, fade, o, glyph_count, &mut pages, &mut bounds);
             }
 
             // The vector layer over the text, from its box's origin rounded to the device grid.
+            let shape_start = instances.len();
             if let Some(shape) = &row.over {
-                let at = [round(x0) + shift[0], round(y0) + shift[1]];
+                let at = [rx0, ry0];
                 let rect_snap = paint::shape::RectSnap::Window { origin_pt: None, s, rigid: [0.0; 2] };
                 push_shape(instances, shape, at, [s, s], s, rect_snap, None, o, srgb, clip, fade);
+                for op in &shape.ops {
+                    if let Op::Rect { rect: [_, ry, _, rh], .. } | Op::RectGradient { rect: [_, ry, _, rh], .. } = *op {
+                        bounds.include_rel(ry * s);
+                        bounds.include_rel((ry + rh) * s);
+                    }
+                }
+            }
+            let has_shape = instances.len() > shape_start;
+            let has_radial = has_shape && instances[shape_start..].iter().any(|i| i.params[1] == KIND_RADIAL);
+            if text.text_epoch() != laid_epoch {
+                pages = None;
             }
             *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow {
                 key: key(text.emit_key()),
+                y: ry0,
+                clip_y: [clip[1], clip[3]],
+                min_glyph_y1: bounds.min_glyph_y1,
+                max_glyph_y0: bounds.max_glyph_y0,
+                min_rel_y: bounds.min_rel_y,
+                max_rel_y: bounds.max_rel_y,
+                has_shape,
+                has_radial,
                 instances: instances[start..].to_vec(),
                 pages,
                 glyphs: *glyph_count - glyphs,
+                #[cfg(test)]
+                hits: std::cell::Cell::new(0),
             });
         }
         text.set_emit(crate::text::outline::Emit::Atlas);
     }
 
-    /// Row `row`'s shaped line and cells at this scale, width, and text epoch, shaped on its first
-    /// paint or after [`TextSystem::text_epoch`] advances.
+    /// Row `row`'s shaped line and cells at this scale, width, flow, and text epoch, shaped on
+    /// its first paint or after [`TextSystem::text_epoch`] advances.
     fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f32, flow: crate::el::Flow) -> LaidRowRef {
         let epoch = text.text_epoch();
-        let fits = |l: &LaidRow| l.scale == s.to_bits() && l.width == width_pt.to_bits() && l.epoch == epoch;
+        let fits = |l: &LaidRow| l.scale == s.to_bits() && l.width == width_pt.to_bits() && l.epoch == epoch && l.flow == flow;
         if let Some(l) = row.laid.borrow().as_ref().filter(|l| fits(l)) {
             return LaidRowRef { line: l.line.clone(), cells: l.cells.clone(), cached: true };
         }
         *row.laid.borrow_mut() = None;
-        // As commit lays a text node out: its direction from the element's flow, and its layout
-        // at its box's width when it wraps. A row's texts start left to right, so most need no
-        // copy; the layout's key is the one commit's shape key gives.
+        // As commit lays a text node out: its direction from the element's flow (unless
+        // byte-order), and its layout at its box's width when it wraps. Kept owned on `LaidRow`
+        // so ephemeral terminal rows never churn `TextSystem`'s shared layout caches.
         let shape = |text: &mut TextSystem, spec: &crate::el::TextSpec, wrap: Option<f32>| {
             let dir = crate::el::step_text_dir(spec.dir, crate::el::TextDirEvent::Flatten(Some(flow)));
             if spec.dir == dir && spec.shape.is_none() {
-                return text.layout_for_spec(&spec.as_text_input(s, false), s, wrap, line_alignment(spec));
+                return text.layout_grid_spec(&spec.as_text_input(s, false), s, wrap, line_alignment(spec));
             }
             let mut spec = spec.clone();
             spec.dir = dir;
             spec.shape = None;
-            text.layout_for_spec(&spec.as_text_input(s, false), s, wrap, line_alignment(&spec))
+            text.layout_grid_spec(&spec.as_text_input(s, false), s, wrap, line_alignment(&spec))
         };
         let line = shape(text, &row.line, row.line.wrap.then_some(width_pt * s));
         let line_epoch = text.text_epoch();
@@ -169,6 +225,7 @@ impl state::PaintState {
                 scale: s.to_bits(),
                 width: width_pt.to_bits(),
                 epoch: line_epoch,
+                flow,
                 line: line.clone(),
                 cells: cells.clone(),
             });
@@ -195,11 +252,14 @@ impl state::PaintState {
         o: f32,
         glyph_count: &mut usize,
         pages: &mut Option<Vec<(u16, u32)>>,
+        bounds: &mut RowYBounds,
     ) {
         let srgb = self.srgb_blend;
         self.deco_scratch.clear();
         text.decorations_with_rings(layout, &spec.spans, &[], spec.cold.span_radius, s, origin, &mut self.deco_scratch);
         for d in &self.deco_scratch {
+            bounds.include_rel(d.rect[1] - origin[1] - 1.0);
+            bounds.include_rel(d.rect[1] + d.rect[3] - origin[1] + 1.0);
             instances.push(rect_inst(d.rect, premul(d.color, o, srgb), d.radius, clip, fade));
         }
         self.glyph_scratch.clear();
@@ -209,14 +269,28 @@ impl state::PaintState {
         let pad = 2.0 * em * s + 2.0;
         let band = (clip[1] - origin[1]) - pad..(clip[3] - origin[1]) + pad;
         text.glyphs_in_band_cached(layout, origin, 1.0, false, band, &mut self.glyph_scratch);
+        if !self.glyph_scratch.is_empty() {
+            for l in layout.lines() {
+                let base = l.metrics().baseline;
+                bounds.include_rel(base - 1.0);
+                bounds.include_rel(base + 1.0);
+            }
+        }
         let base = premul(spec.color, o, srgb);
         let glyph_clip = text_clip.unwrap_or(clip);
         for q in &self.glyph_scratch {
             let [x0, y0] = [q.rect[0], q.rect[1]];
             let (x1, y1) = (x0 + q.rect[2], y0 + q.rect[3]);
-            if y0 > clip[3] || y1 < clip[1] || x0 > clip[2] || x1 < clip[0] {
+            if x0 > clip[2] || x1 < clip[0] {
                 continue;
             }
+            if y0 > clip[3] || y1 < clip[1] {
+                // Skip caching a vertically truncated row so scrolling it fully into view emits
+                // every glyph.
+                *pages = None;
+                continue;
+            }
+            bounds.include_glyph_y(y0, y1, origin[1]);
             let f = if q.ink > 0 && let Some(c) = spec.spans.get(q.ink as usize - 1).and_then(|sp| sp.color) { premul(c, o, srgb) } else { base };
             instances.extend(glyph_or_image(q, text, images, f, glyph_clip, fade));
             *glyph_count += 1;
@@ -230,6 +304,139 @@ impl state::PaintState {
                 }
             }
         }
+    }
+}
+
+/// Vertical glyph clip and rounded-pen extents collected while painting a cached `DrawnRow`.
+struct RowYBounds {
+    min_glyph_y1: f32,
+    max_glyph_y0: f32,
+    min_rel_y: f32,
+    max_rel_y: f32,
+}
+
+impl RowYBounds {
+    fn empty() -> Self {
+        Self { min_glyph_y1: f32::INFINITY, max_glyph_y0: f32::NEG_INFINITY, min_rel_y: f32::INFINITY, max_rel_y: f32::NEG_INFINITY }
+    }
+
+    #[inline]
+    fn include_rel(&mut self, rel: f32) {
+        self.min_rel_y = self.min_rel_y.min(rel);
+        self.max_rel_y = self.max_rel_y.max(rel);
+    }
+
+    #[inline]
+    fn include_glyph_y(&mut self, y0: f32, y1: f32, origin_y: f32) {
+        self.min_glyph_y1 = self.min_glyph_y1.min(y1);
+        self.max_glyph_y0 = self.max_glyph_y0.max(y0);
+        if y1 < origin_y {
+            self.include_rel(y0 - origin_y - 1.0);
+        }
+    }
+}
+
+/// Returns the vertical translation `dy = new_y - d.y` when replaying `d` at `new_y` produces
+/// bit-exact geometry (matching subpixel phase, exact integer `dy`, bounded magnitude, and no
+/// zero-crossing for `f32::round()`).
+#[inline]
+fn drawn_dy(d: &DrawnRow, new_y: f32) -> Option<f32> {
+    if new_y.to_bits() == d.y.to_bits() {
+        return Some(0.0);
+    }
+    if d.has_radial {
+        return None;
+    }
+    const MAX_COORD: f32 = 16_384.0;
+    let dy = new_y - d.y;
+    if !dy.is_finite()
+        || dy == 0.0
+        || dy != dy.trunc()
+        || d.y + dy != new_y
+        || (d.y * 256.0).fract() != 0.0
+        || (new_y * 256.0).fract() != 0.0
+        || d.y.abs() >= MAX_COORD
+        || new_y.abs() >= MAX_COORD
+    {
+        return None;
+    }
+    if d.min_rel_y <= d.max_rel_y {
+        let (old_lo, new_lo) = (d.y + d.min_rel_y, new_y + d.min_rel_y);
+        let (old_hi, new_hi) = (d.y + d.max_rel_y, new_y + d.max_rel_y);
+        if !((old_lo >= 0.0 && new_lo >= 0.0) || (old_hi < 0.0 && new_hi < 0.0)) {
+            return None;
+        }
+    }
+    Some(dy)
+}
+
+/// Appends `d`'s cached instances shifted by `dy` under vertical clip `clip[1]..clip[3]`,
+/// preserving horizontal clip (including overflowing-line `text_clip`) and culling vertically
+/// clipped glyph quads to match fresh `paint_grid`.
+fn replay_drawn_row(
+    d: &DrawnRow,
+    dy: f32,
+    clip: [f32; 4],
+    glyph_count: &mut usize,
+    text: &mut TextSystem,
+    instances: &mut Vec<Instance>,
+) {
+    #[cfg(test)]
+    d.hits.set(d.hits.get().saturating_add(1));
+    for &(page, texels) in &d.pages {
+        text.touch_quad(page, texels);
+    }
+    let same_clip_y = d.clip_y[0].to_bits() == clip[1].to_bits() && d.clip_y[1].to_bits() == clip[3].to_bits();
+    let all_in_y = d.glyphs == 0 || (d.min_glyph_y1 + dy >= clip[1] && d.max_glyph_y0 + dy <= clip[3]);
+    if all_in_y {
+        let at = instances.len();
+        instances.extend_from_slice(&d.instances);
+        if dy != 0.0 || !same_clip_y {
+            if d.has_shape {
+                for inst in &mut instances[at..] {
+                    if dy != 0.0 {
+                        inst.translate_geometry(0.0, dy);
+                    }
+                    if !same_clip_y {
+                        inst.clip[1] = clip[1];
+                        inst.clip[3] = clip[3];
+                    }
+                }
+            } else {
+                for inst in &mut instances[at..] {
+                    if dy != 0.0 {
+                        inst.rect[1] += dy;
+                    }
+                    if !same_clip_y {
+                        inst.clip[1] = clip[1];
+                        inst.clip[3] = clip[3];
+                    }
+                }
+            }
+        }
+        *glyph_count += d.glyphs;
+        return;
+    }
+    for &(mut inst) in &d.instances {
+        if dy != 0.0 {
+            if d.has_shape {
+                inst.translate_geometry(0.0, dy);
+            } else {
+                inst.rect[1] += dy;
+            }
+        }
+        if inst.params[1] == KIND_GLYPH {
+            let y0 = inst.rect[1];
+            if y0 > clip[3] || y0 + inst.rect[3] < clip[1] {
+                continue;
+            }
+            *glyph_count += 1;
+        }
+        if !same_clip_y {
+            inst.clip[1] = clip[1];
+            inst.clip[3] = clip[3];
+        }
+        instances.push(inst);
     }
 }
 

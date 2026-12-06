@@ -677,3 +677,133 @@ fn multi_paragraph_layout_honors_and_invalidates_mono_tab_columns() {
     let x8_b = laid8.view().caret(line2_byte, parley::Affinity::Downstream, 1.0).x0 as f32;
     assert!((x2 - x2_b).abs() < 0.25 && (x8 - x8_b).abs() < 0.25);
 }
+
+#[derive(Debug, PartialEq)]
+struct LineSnap {
+    metrics_debug: String,
+    advance: u32,
+    height: u32,
+    baseline: u32,
+    block_min: u32,
+    block_max: u32,
+    runs: Vec<(std::ops::Range<usize>, u32, u32, u32, u32, Vec<(u32, u32, u32, u32)>)>,
+}
+
+fn snapshot_layout(l: &Layout<Ink>) -> Vec<LineSnap> {
+    l.lines()
+        .map(|line| {
+            let m = line.metrics();
+            let runs = line
+                .items()
+                .filter_map(|item| match item {
+                    parley::PositionedLayoutItem::GlyphRun(gr) => {
+                        let glyphs = gr
+                            .glyphs()
+                            .map(|g| (g.id, g.x.to_bits(), g.y.to_bits(), g.advance.to_bits()))
+                            .collect();
+                        Some((
+                            gr.run().text_range(),
+                            gr.run().font_size().to_bits(),
+                            gr.offset().to_bits(),
+                            gr.baseline().to_bits(),
+                            gr.advance().to_bits(),
+                            glyphs,
+                        ))
+                    }
+                    parley::PositionedLayoutItem::InlineBox(_) => None,
+                })
+                .collect();
+            LineSnap {
+                metrics_debug: format!("{m:?}"),
+                advance: m.advance.to_bits(),
+                height: m.line_height.to_bits(),
+                baseline: m.baseline.to_bits(),
+                block_min: m.block_min_coord.to_bits(),
+                block_max: m.block_max_coord.to_bits(),
+                runs,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn layout_grid_spec_no_wrap_fast_path_matches_general_parley_path() {
+    let mut ts = TextSystem::default();
+    let samples = [
+        "",
+        "   ",
+        "fn main() { let x = 42 * #1 + 0; }",
+        "trailing spaces   ",
+        "\tindented\tcode\tline",
+        "hard\nbreak",
+        "crlf\r\nbreak",
+        "مرحبا بالعالم 123",
+        "שלום עולם",
+        "fn foo() // שלום 42",
+        "ab\u{202E}cd\u{202C}ef",
+        "e\u{0301} a\u{0300}\u{0323} o\u{0308}",
+        "می\u{200C}خواهم",
+        "🚀 👨‍👩‍👧‍👦 👍🏽 🇺🇸 ❤️ 1️⃣",
+        "-> => != >= fi fl ffi ffl",
+        "日本語テキスト 中文测试 ภาษาไทยทดสอบ",
+    ];
+    let styles = [
+        TextStyle::new(14.0, 400.0).lh(18.0),
+        TextStyle::new(13.0, 400.0).lh(17.0).mono(),
+        TextStyle { family: Family::Named("RuneMissingPerfFont, monospace"), ..TextStyle::new(14.0, 400.0).lh(18.0) },
+    ];
+    let dirs = [TextDir::Fixed(Flow::Ltr), TextDir::Fixed(Flow::Rtl), TextDir::Auto, TextDir::ByteOrder];
+    let color = Color { r: 0.9, g: 0.2, b: 0.3, a: 1.0 };
+
+    for &scale in &[1.0f32, 1.25, 1.5, 2.0] {
+        for &style in &styles {
+            for &sample in &samples {
+                let mut spans = Vec::new();
+                if let Some((mid, _)) = sample.char_indices().nth(2) {
+                    // Color-only span (exercises skipped span_axes / span_spacing fast path).
+                    spans.push(Span::new(0, mid).color(color));
+                    if let Some((end, _)) = sample.char_indices().nth(5) {
+                        spans.push(Span::new(mid, end).bold().italic());
+                    }
+                }
+                for &dir in &dirs {
+                    let input = TextInput { dir, ..TextInput::plain(sample, &spans, style) };
+                    let expected = ts.layout_for_spec(&input, scale, None, Alignment::Start);
+                    let cached_before = ts.cached_layout_count();
+                    let actual = ts.layout_grid_spec(&input, scale, None, Alignment::Start);
+                    assert_eq!(ts.cached_layout_count(), cached_before, "layout_grid_spec must not insert into shared cache");
+                    assert!(ts.layout_id(&actual).is_none(), "layout_grid_spec must not stamp layout_ids");
+                    assert_eq!(
+                        actual.full_width().to_bits(),
+                        expected.full_width().to_bits(),
+                        "full_width mismatch: sample={sample:?} scale={scale} dir={dir:?}",
+                    );
+                    assert_eq!(
+                        actual.width().to_bits(),
+                        expected.width().to_bits(),
+                        "width mismatch: sample={sample:?} scale={scale} dir={dir:?}",
+                    );
+                    assert_eq!(
+                        snapshot_layout(&actual),
+                        snapshot_layout(&expected),
+                        "layout mismatch: sample={sample:?} scale={scale} dir={dir:?}",
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn load_installed_caches_named_family_lists_across_rows() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle { family: Family::Named("RuneMissingPerfFontA, RuneMissingPerfFontB"), ..TextStyle::new(14.0, 400.0) };
+    let base_parses = ts.installed_list_parses;
+    for k in 0..8 {
+        let line = format!("row {k} with repeated named family list");
+        let input = TextInput::plain(&line, &[], style);
+        let layout = ts.layout_grid_spec(&input, 1.0, None, Alignment::Start);
+        assert_eq!(layout.len(), 1);
+    }
+    assert_eq!(ts.installed_list_parses - base_parses, 1, "repeated Family::Named list must be parsed once");
+}
