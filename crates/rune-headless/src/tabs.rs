@@ -2,18 +2,13 @@
 //! horizontal or vertical roving focus, automatic or manual activation, disabled-tab skipping,
 //! and custom caller-supplied visuals.
 
-use std::any::Any;
 use std::rc::Rc;
 
-use rune::{El, Key, KeyEvent, Mods, Orientation, Tx, col, el, row};
+use rune::{El, Key, KeyHandler, Mods, Orientation, Tx, TxHandler, col, el, row};
 
 use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
-use crate::nonblank;
+use crate::{ItemHandler, nonblank};
 
-type AnyState = dyn Any + 'static;
-type SelectCb = Rc<dyn Fn(&mut AnyState, usize, &str, &mut Tx)>;
-type BindKey = Box<dyn FnOnce(El, Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool>) -> El>;
-type BindPress = Rc<dyn Fn(El, Rc<dyn Fn(&mut AnyState, &mut Tx)>) -> El>;
 type RenderTab = Box<dyn Fn(TabState<'_>) -> El>;
 
 enum TabSelection {
@@ -124,9 +119,7 @@ pub struct Tabs {
     tabs: Vec<TabItem>,
     tablist: Option<El>,
     render_tab: Option<RenderTab>,
-    on_select: Option<SelectCb>,
-    bind_key: Option<BindKey>,
-    bind_press: Option<BindPress>,
+    on_select: Option<ItemHandler>,
 }
 
 impl Tabs {
@@ -143,8 +136,6 @@ impl Tabs {
             tablist: None,
             render_tab: None,
             on_select: None,
-            bind_key: None,
-            bind_press: None,
         }
     }
 
@@ -219,23 +210,20 @@ impl Tabs {
         self.on_select_tx(move |s: &mut S, i, id, _: &mut Tx| f(s, i, id))
     }
 
-    /// [`Self::on_select`] with [`Tx`].
-    pub fn on_select_tx<S: 'static>(mut self, f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static) -> Self {
-        if self.bind_key.is_none() {
-            self.bind_key = Some(Box::new(|e: El, h| {
-                e.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))
-            }));
-        }
-        if self.bind_press.is_none() {
-            self.bind_press = Some(Rc::new(|e: El, h| {
-                e.on_press_tx(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))
-            }));
-        }
-        self.on_select = Some(Rc::new(move |s: &mut AnyState, i: usize, id: &str, tx: &mut Tx| {
-            if let Some(s) = s.downcast_mut::<S>() {
+    /// [`Self::on_select`] with [`Tx`]. Chains after any press handler already attached to a tab
+    /// trigger.
+    pub fn on_select_tx<S: 'static>(self, f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static) -> Self {
+        self.on_select_handler(Rc::new(move |s, i, id, tx| {
+            if let Some(s) = s.cast::<S>() {
                 f(s, i, id, tx);
             }
-        }));
+        }))
+    }
+
+    /// Installs a pre-erased [`ItemHandler`] for tab selection, wiring roving keyboard navigation
+    /// and chaining after any press handler already attached to a tab trigger.
+    pub fn on_select_handler(mut self, handler: ItemHandler) -> Self {
+        self.on_select = Some(handler);
         self
     }
 
@@ -298,7 +286,7 @@ impl Tabs {
             resolved.push((tab, visual, tab_key, has_explicit_key));
         }
 
-        if let Some(bind_key) = self.bind_key {
+        if self.on_select.is_some() {
             let meta: Rc<[TabNavMeta]> = resolved
                 .iter()
                 .map(|(tab, _, tab_key, _)| TabNavMeta {
@@ -316,7 +304,7 @@ impl Tabs {
             let activation = self.activation;
             let on_select = self.on_select.clone();
 
-            let handler = Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| -> bool {
+            let handler = KeyHandler::from_erased(move |s, ev, tx| -> bool {
                 let focused_idx = tx
                     .focused()
                     .and_then(|k| meta.iter().position(|m| m.key == k))
@@ -364,7 +352,7 @@ impl Tabs {
                     }
                 }
             });
-            list = bind_key(list, handler);
+            list = list.on_key_handler(handler);
         }
 
         let mut active_panel = None;
@@ -391,13 +379,12 @@ impl Tabs {
             }
             if !tab.disabled {
                 trigger = trigger.press_on_return();
-                if let (Some(bind_press), Some(on_select)) = (&self.bind_press, &self.on_select) {
+                if let Some(on_select) = &self.on_select {
                     let cb = on_select.clone();
                     let id = tab.id;
-                    trigger = bind_press(
-                        trigger,
-                        Rc::new(move |s: &mut AnyState, tx: &mut Tx| cb(s, i, &id, tx)),
-                    );
+                    trigger = trigger.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                        cb(s, i, &id, tx);
+                    }));
                 }
             }
             list = list.child(trigger);

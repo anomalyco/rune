@@ -3,7 +3,7 @@
 //! `secure`, `auto_complete`, `active_descendant`, and disabled-safe handler wiring over
 //! [`rune::text_input`] with zero visual chrome.
 
-use rune::{AutoComplete, Color, El, LiveRegion, TextEdit, TextStyle, Tx, text_input};
+use rune::{AutoComplete, BoolHandler, Color, EditLens, El, KeyHandler, LiveRegion, TextEdit, TextStyle, Tx, TxHandler, text_input};
 
 type ElOp = Box<dyn FnOnce(El) -> El>;
 
@@ -43,9 +43,19 @@ impl EditActs {
         self.handlers.push(Box::new(move |e: El| e.on_edit(f)));
     }
 
+    /// Queues [`El::on_edit_handler`].
+    pub fn edit_lens(&mut self, lens: EditLens) {
+        self.handlers.push(Box::new(move |e: El| e.on_edit_handler(lens)));
+    }
+
     /// Queues [`El::on_submit`].
     pub fn submit<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
         self.handlers.push(Box::new(move |e: El| e.on_submit(f)));
+    }
+
+    /// Queues [`El::on_submit_handler`].
+    pub fn submit_handler(&mut self, handler: TxHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_submit_handler(handler)));
     }
 
     /// Queues [`El::on_input_key`].
@@ -53,14 +63,29 @@ impl EditActs {
         self.handlers.push(Box::new(move |e: El| e.on_input_key(f)));
     }
 
+    /// Queues [`El::on_input_key_handler`].
+    pub fn key_handler(&mut self, handler: KeyHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_input_key_handler(handler)));
+    }
+
     /// Queues [`El::on_input_change`].
     pub fn change<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
         self.handlers.push(Box::new(move |e: El| e.on_input_change(f)));
     }
 
+    /// Queues [`El::on_input_change_handler`].
+    pub fn change_handler(&mut self, handler: TxHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_input_change_handler(handler)));
+    }
+
     /// Queues [`El::on_input_selection`].
     pub fn selection<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
         self.handlers.push(Box::new(move |e: El| e.on_input_selection(f)));
+    }
+
+    /// Queues [`El::on_input_selection_handler`].
+    pub fn selection_handler(&mut self, handler: TxHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_input_selection_handler(handler)));
     }
 
     /// Queues [`El::on_input_paste`].
@@ -122,9 +147,19 @@ impl EditActs {
         self.handlers.push(Box::new(move |e: El| e.on_focus_lost(f)));
     }
 
+    /// Queues [`El::on_focus_lost_handler`].
+    pub fn blur_handler(&mut self, handler: TxHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_focus_lost_handler(handler)));
+    }
+
     /// Queues [`El::on_focus_change`].
     pub fn focus_change<S: 'static>(&mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) {
         self.handlers.push(Box::new(move |e: El| e.on_focus_change(f)));
+    }
+
+    /// Queues [`El::on_focus_change_handler`].
+    pub fn focus_change_handler(&mut self, handler: BoolHandler) {
+        self.handlers.push(Box::new(move |e: El| e.on_focus_change_handler(handler)));
     }
 
     /// Queues [`El::on_secondary_press`].
@@ -468,6 +503,21 @@ impl TextField {
         self.edits.selection(f);
         self
     }
+
+    /// Installs a pre-erased [`EditLens`] (skipped when disabled).
+    pub fn on_edit_lens(mut self, lens: EditLens) -> Self { self.edits.edit_lens(lens); self }
+    /// Installs a pre-erased change [`TxHandler`] (skipped when disabled).
+    pub fn on_change_handler(mut self, handler: TxHandler) -> Self { self.edits.change_handler(handler); self }
+    /// Installs a pre-erased submit [`TxHandler`] (skipped when disabled).
+    pub fn on_submit_handler(mut self, handler: TxHandler) -> Self { self.edits.submit_handler(handler); self }
+    /// Installs a pre-erased input [`KeyHandler`] (skipped when disabled).
+    pub fn on_key_handler(mut self, handler: KeyHandler) -> Self { self.edits.key_handler(handler); self }
+    /// Installs a pre-erased focus-lost [`TxHandler`] (skipped when disabled).
+    pub fn on_blur_handler(mut self, handler: TxHandler) -> Self { self.edits.blur_handler(handler); self }
+    /// Installs a pre-erased focus-change [`BoolHandler`] (skipped when disabled).
+    pub fn on_focus_change_handler(mut self, handler: BoolHandler) -> Self { self.edits.focus_change_handler(handler); self }
+    /// Installs a pre-erased selection-change [`TxHandler`] (skipped when disabled).
+    pub fn on_selection_handler(mut self, handler: TxHandler) -> Self { self.edits.selection_handler(handler); self }
 
     /// Marks an outer visual field box with `role="textbox"` so pointer presses route to the inner
     /// editor.

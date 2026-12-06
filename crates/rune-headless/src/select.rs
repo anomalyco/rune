@@ -4,11 +4,13 @@
 //! trigger/overlay rendering, focus return, and outside-press / Escape dismissal without any
 //! default visual chrome.
 
-use rune::{El, HasPopup, Key, KeyEvent, Mods, Tx, col, row, text};
+use std::rc::Rc;
+
+use rune::{El, HasPopup, Key, KeyHandler, Mods, Tx, TxHandler, col, row, text};
 
 use crate::{
-    Dismiss, FloatingPlacement, ListboxItem, Placement, Popover, content_key, nonblank, scrim_key,
-    trigger_key,
+    Dismiss, FloatingPlacement, ListboxItem, Placement, Popover, StrHandler, content_key, nonblank,
+    scrim_key, trigger_key,
 };
 
 /// One option in a [`Select`] with a stable identifier distinct from its display label.
@@ -125,8 +127,6 @@ pub fn step_select_option<'a>(
     Some(options[next].0.as_str())
 }
 
-type ChooseFn = Box<dyn Fn(&str) -> Box<dyn FnOnce(El) -> El>>;
-type StepClosedFn = Box<dyn FnOnce(El, Vec<(String, bool)>, Option<String>) -> El>;
 type RenderOptionFn = Box<dyn Fn(SelectOptionState<'_>) -> El>;
 type RenderGroupFn = Box<dyn Fn(usize, &str) -> El>;
 type WrapElFn = Box<dyn FnOnce(El) -> El>;
@@ -161,10 +161,9 @@ pub struct Select {
     wrap_anchored: Option<WrapElFn>,
     render_option: Option<RenderOptionFn>,
     render_group: Option<RenderGroupFn>,
-    toggle: Option<WrapElFn>,
+    toggle: Option<TxHandler>,
     dismiss: Option<Dismiss>,
-    choose: Option<ChooseFn>,
-    step_key: Option<StepClosedFn>,
+    choose: Option<StrHandler>,
 }
 
 impl Select {
@@ -200,7 +199,6 @@ impl Select {
             toggle: None,
             dismiss: None,
             choose: None,
-            step_key: None,
         }
     }
 
@@ -313,48 +311,32 @@ impl Select {
     /// (`(first_option_index, group_label)`).
     pub fn render_group(mut self, render: impl Fn(usize, &str) -> El + 'static) -> Self { self.render_group = Some(Box::new(render)); self }
     /// Registers a trigger press callback (open or close the listbox).
-    pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self { self.toggle = Some(Box::new(move |e: El| e.on_press(f))); self }
+    pub fn on_toggle<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self { self.on_toggle_handler(TxHandler::new(move |s: &mut S, _: &mut Tx| f(s))) }
     /// [`Self::on_toggle`] receiving [`Tx`].
-    pub fn on_toggle_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.toggle = Some(Box::new(move |e: El| e.on_press_tx(f))); self }
+    pub fn on_toggle_tx<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.on_toggle_handler(TxHandler::new(f)) }
+    /// Installs a pre-erased [`TxHandler`] for trigger toggle presses.
+    pub fn on_toggle_handler(mut self, handler: TxHandler) -> Self { self.toggle = Some(handler); self }
     /// Supplies a custom [`Dismiss`] strategy for the open listbox.
     pub fn dismiss(mut self, dismiss: Dismiss) -> Self { self.dismiss = Some(dismiss); self }
     /// Registers a modal close callback for outside presses and `Escape`.
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self { self.dismiss = Some(Dismiss::modal(scrim_key(&self.key), f)); self }
     /// [`Self::on_close`] receiving [`Tx`].
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.dismiss = Some(Dismiss::modal_tx(scrim_key(&self.key), f)); self }
+    /// Installs a pre-erased [`TxHandler`] for modal outside-press and `Escape` dismissal.
+    pub fn on_close_handler(mut self, handler: TxHandler) -> Self { self.dismiss = Some(Dismiss::modal_handler(scrim_key(&self.key), handler)); self }
 
     /// Registers the selection callback invoked when an enabled option is chosen (via click,
     /// `Enter`/`Space` inside the open listbox, or closed arrow stepping when
     /// [`Self::step_closed`] is enabled).
     pub fn on_choose<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, &str, &mut Tx) + Clone + 'static,
     ) -> Self {
-        let step = f.clone();
-        self.choose = Some(Box::new(move |id: &str| {
-            let (f, id) = (f.clone(), id.to_owned());
-            Box::new(move |e: El| e.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &id, tx)))
-        }));
-        self.step_key = Some(Box::new(
-            move |e: El, options: Vec<(String, bool)>, current: Option<String>| {
-                e.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-                    if ev.mods != Mods::default() || !matches!(ev.key, Key::Up | Key::Down) {
-                        return false;
-                    }
-                    let Some(next) =
-                        step_select_option(&options, current.as_deref(), ev.key == Key::Down)
-                    else {
-                        return true;
-                    };
-                    if current.as_deref() != Some(next) {
-                        step(s, next, tx);
-                    }
-                    true
-                })
-            },
-        ));
-        self
+        self.on_choose_handler(Rc::new(move |s, id, tx| f(s.downcast::<S>(), id, tx)))
     }
+
+    /// Installs a pre-erased [`StrHandler`] invoked on option selection and closed arrow stepping.
+    pub fn on_choose_handler(mut self, handler: StrHandler) -> Self { self.choose = Some(handler); self }
 
     fn option_row_key(&self, index: usize, id: &str) -> String {
         if self.key_options_by_index { format!("option{index}") } else { select_option_key(&self.key, id) }
@@ -396,15 +378,29 @@ impl Select {
         }
         if !self.disabled {
             if let Some(toggle) = self.toggle.take() {
-                trigger = toggle(trigger);
+                trigger = trigger.on_press_handler(toggle);
             }
             if self.step_closed
                 && !self.open
-                && let Some(step) = self.step_key.take()
+                && let Some(step) = self.choose.clone()
             {
                 let options: Vec<(String, bool)> =
                     self.options.iter().map(|opt| (opt.id.clone(), opt.disabled)).collect();
-                trigger = step(trigger, options, self.current.clone());
+                let current = self.current.clone();
+                trigger = trigger.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                    if ev.mods != Mods::default() || !matches!(ev.key, Key::Up | Key::Down) {
+                        return false;
+                    }
+                    let Some(next) =
+                        step_select_option(&options, current.as_deref(), ev.key == Key::Down)
+                    else {
+                        return true;
+                    };
+                    if current.as_deref() != Some(next) {
+                        step(s, next, tx);
+                    }
+                    true
+                }));
             }
         }
         trigger
@@ -476,7 +472,10 @@ impl Select {
             if !opt.disabled
                 && let Some(choose) = &self.choose
             {
-                item = choose(&opt.id)(item);
+                let (cb, id) = (Rc::clone(choose), opt.id.clone());
+                item = item.chain_on_press_handler(TxHandler::from_erased(move |s, tx| {
+                    cb(s, &id, tx);
+                }));
             }
             rows = rows.child(item);
         }

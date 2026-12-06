@@ -1,10 +1,8 @@
 //! Outside-press scrim and Escape dismissal helpers for custom overlays and popovers.
 
-use std::rc::Rc;
+use rune::{El, Tx, TxHandler};
 
-use rune::{El, Tx};
-
-use crate::{dismissal, dismissal_tx, scrim, scrim_tx};
+use crate::{dismissal, dismissal_handler, dismissal_tx, scrim, scrim_handler, scrim_tx};
 
 /// A full-window transparent press target mounted under an open overlay so primary or secondary
 /// presses outside dismiss it.
@@ -17,6 +15,11 @@ pub fn outside_dismiss_tx<S: 'static>(key: impl Into<String>, on_dismiss: impl F
     scrim_tx(key, on_dismiss)
 }
 
+/// [`outside_dismiss_tx`] accepting a pre-erased [`TxHandler`].
+pub fn outside_dismiss_handler(key: impl Into<String>, on_dismiss: TxHandler) -> El {
+    scrim_handler(key, on_dismiss)
+}
+
 /// Wires `Escape` dismissal onto a non-modal surface using [`El::on_escape`].
 pub fn escape_dismiss<S: 'static>(surface: El, on_dismiss: impl Fn(&mut S) + 'static) -> El {
     surface.on_escape(move |s: &mut S, _: &mut Tx| on_dismiss(s))
@@ -25,6 +28,11 @@ pub fn escape_dismiss<S: 'static>(surface: El, on_dismiss: impl Fn(&mut S) + 'st
 /// [`escape_dismiss`] whose callback also receives [`Tx`].
 pub fn escape_dismiss_tx<S: 'static>(surface: El, on_dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     surface.on_escape(on_dismiss)
+}
+
+/// [`escape_dismiss_tx`] accepting a pre-erased [`TxHandler`].
+pub fn escape_dismiss_handler(surface: El, on_dismiss: TxHandler) -> El {
+    surface.on_escape_handler(on_dismiss)
 }
 
 /// Composable overlay dismissal pairing an optional outside-press scrim with a surface wrapper
@@ -50,6 +58,12 @@ impl Dismiss {
         Self { scrim: Some(s), wrap, wheel_outside: false, is_modal: true }
     }
 
+    /// [`Self::modal_tx`] accepting a pre-erased [`TxHandler`].
+    pub fn modal_handler(scrim_key: impl Into<String>, on_dismiss: TxHandler) -> Self {
+        let (s, wrap) = dismissal_handler(scrim_key.into(), on_dismiss);
+        Self { scrim: Some(s), wrap, wheel_outside: false, is_modal: true }
+    }
+
     /// Creates a non-modal dismissal: mounts an outside-press scrim and attaches
     /// [`El::on_escape`] without trapping Tab focus.
     pub fn non_modal<S: 'static>(scrim_key: impl Into<String>, on_dismiss: impl Fn(&mut S) + 'static) -> Self {
@@ -61,11 +75,15 @@ impl Dismiss {
         scrim_key: impl Into<String>,
         on_dismiss: impl Fn(&mut S, &mut Tx) + 'static,
     ) -> Self {
-        let cb = Rc::new(on_dismiss);
-        let outside = cb.clone();
+        Self::non_modal_handler(scrim_key, TxHandler::new(on_dismiss))
+    }
+
+    /// [`Self::non_modal_tx`] accepting a pre-erased [`TxHandler`].
+    pub fn non_modal_handler(scrim_key: impl Into<String>, on_dismiss: TxHandler) -> Self {
+        let outside = on_dismiss.clone();
         Self {
-            scrim: Some(scrim_tx(scrim_key, move |s: &mut S, tx: &mut Tx| outside(s, tx))),
-            wrap: Box::new(move |e: El| e.on_escape(move |s: &mut S, tx: &mut Tx| cb(s, tx))),
+            scrim: Some(scrim_handler(scrim_key, outside)),
+            wrap: Box::new(move |e: El| e.on_escape_handler(on_dismiss)),
             wheel_outside: false,
             is_modal: false,
         }
@@ -82,8 +100,13 @@ impl Dismiss {
         scrim_key: impl Into<String>,
         on_dismiss: impl Fn(&mut S, &mut Tx) + 'static,
     ) -> Self {
+        Self::outside_only_handler(scrim_key, TxHandler::new(on_dismiss))
+    }
+
+    /// [`Self::outside_only_tx`] accepting a pre-erased [`TxHandler`].
+    pub fn outside_only_handler(scrim_key: impl Into<String>, on_dismiss: TxHandler) -> Self {
         Self {
-            scrim: Some(scrim_tx(scrim_key, on_dismiss)),
+            scrim: Some(scrim_handler(scrim_key, on_dismiss)),
             wrap: Box::new(std::convert::identity),
             wheel_outside: false,
             is_modal: false,
@@ -92,9 +115,14 @@ impl Dismiss {
 
     /// Creates an Escape-only dismissal without mounting an outside-press scrim.
     pub fn escape_only_tx<S: 'static>(on_dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        Self::escape_only_handler(TxHandler::new(on_dismiss))
+    }
+
+    /// [`Self::escape_only_tx`] accepting a pre-erased [`TxHandler`].
+    pub fn escape_only_handler(on_dismiss: TxHandler) -> Self {
         Self {
             scrim: None,
-            wrap: Box::new(move |e: El| e.on_escape(on_dismiss)),
+            wrap: Box::new(move |e: El| e.on_escape_handler(on_dismiss)),
             wheel_outside: false,
             is_modal: false,
         }
@@ -136,4 +164,9 @@ pub fn modal_dismiss_tx<S: 'static>(
     on_dismiss: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> Dismiss {
     Dismiss::modal_tx(scrim_key, on_dismiss)
+}
+
+/// Convenience constructor for [`Dismiss::modal_handler`].
+pub fn modal_dismiss_handler(scrim_key: impl Into<String>, on_dismiss: TxHandler) -> Dismiss {
+    Dismiss::modal_handler(scrim_key, on_dismiss)
 }

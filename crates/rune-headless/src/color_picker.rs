@@ -499,7 +499,7 @@ pub fn alpha_limit(max: bool) -> f32 { if max { 1.0 } else { 0.0 } }
 /// Converts an assistive alpha percentage (`0.0..=100.0`) to `0.0..=1.0`.
 pub fn alpha_percent(percent: f64) -> f32 { clamp_unit(percent as f32 / 100.0) }
 
-type ValueCb<T> = Rc<dyn Fn(StateAccess<'_>, T, &mut Tx)>;
+type ValueCb<T> = crate::Notify<T>;
 type EventCb<T> = Rc<dyn Fn(StateAccess<'_>, T, ColorOutcome, &mut Tx)>;
 
 struct SliderOps<T> {
@@ -638,6 +638,12 @@ impl ColorPicker {
         self.hsv_cbs.cancel = Some(Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)));
         self
     }
+    /// Installs a pre-erased [`crate::Notify<Hsv>`] invoked on every [`Hsv`] update.
+    pub fn on_change_handler(mut self, handler: crate::Notify<Hsv>) -> Self { self.hsv_cbs.change = Some(handler); self }
+    /// Installs a pre-erased [`crate::Notify<Hsv>`] invoked when an [`Hsv`] interaction commits.
+    pub fn on_commit_handler(mut self, handler: crate::Notify<Hsv>) -> Self { self.hsv_cbs.commit = Some(handler); self }
+    /// Installs a pre-erased [`crate::Notify<Hsv>`] invoked when an [`Hsv`] drag cancels.
+    pub fn on_cancel_handler(mut self, handler: crate::Notify<Hsv>) -> Self { self.hsv_cbs.cancel = Some(handler); self }
     /// Unified pre-erased hook invoked on every [`Hsv`] emission before typed callbacks.
     pub fn on_hsv_event(mut self, f: impl Fn(StateAccess<'_>, Hsv, ColorOutcome, &mut Tx) + 'static) -> Self {
         self.hsv_cbs.event = Some(Rc::new(f));
@@ -659,6 +665,12 @@ impl ColorPicker {
         self.alpha_cbs.cancel = Some(Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)));
         self
     }
+    /// Installs a pre-erased [`crate::Notify<f32>`] invoked on every alpha update.
+    pub fn on_alpha_change_handler(mut self, handler: crate::Notify<f32>) -> Self { self.alpha_cbs.change = Some(handler); self }
+    /// Installs a pre-erased [`crate::Notify<f32>`] invoked when an alpha interaction commits.
+    pub fn on_alpha_commit_handler(mut self, handler: crate::Notify<f32>) -> Self { self.alpha_cbs.commit = Some(handler); self }
+    /// Installs a pre-erased [`crate::Notify<f32>`] invoked when an alpha drag cancels.
+    pub fn on_alpha_cancel_handler(mut self, handler: crate::Notify<f32>) -> Self { self.alpha_cbs.cancel = Some(handler); self }
     /// Unified pre-erased hook invoked on every alpha emission before typed callbacks.
     pub fn on_alpha_event(mut self, f: impl Fn(StateAccess<'_>, f32, ColorOutcome, &mut Tx) + 'static) -> Self {
         self.alpha_cbs.event = Some(Rc::new(f));

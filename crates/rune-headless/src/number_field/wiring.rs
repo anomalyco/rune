@@ -37,6 +37,13 @@ impl NumberFieldLens {
         Self { access: Rc::new(lens_access(move |s| f(s.downcast::<S>()))) }
     }
 
+    /// Creates a lens directly over [`StateAccess`].
+    pub fn from_erased(
+        f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut NumberFieldState + 'static,
+    ) -> Self {
+        Self { access: Rc::new(lens_access(f)) }
+    }
+
     fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut NumberFieldState {
         (self.access)(state)
     }
@@ -59,6 +66,11 @@ impl NumberFieldValueHandler {
         Self { access: Rc::new(move |s, v, tx| f(s.downcast::<S>(), v, tx)) }
     }
 
+    /// Creates a handler directly over [`StateAccess`].
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, Option<f64>, &mut Tx) + 'static) -> Self {
+        Self { access: Rc::new(f) }
+    }
+
     fn call(&self, state: StateAccess<'_>, value: Option<f64>, tx: &mut Tx) {
         (self.access)(state, value, tx);
     }
@@ -74,6 +86,11 @@ impl NumberFieldScrubHandler {
     /// Wraps a typed scrub lifecycle callback `(&mut S, f64, ScrubPhase, &mut Tx)`.
     pub fn new<S: 'static>(f: impl Fn(&mut S, f64, ScrubPhase, &mut Tx) + 'static) -> Self {
         Self { access: Rc::new(move |s, v, phase, tx| f(s.downcast::<S>(), v, phase, tx)) }
+    }
+
+    /// Creates a handler directly over [`StateAccess`].
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, f64, ScrubPhase, &mut Tx) + 'static) -> Self {
+        Self { access: Rc::new(f) }
     }
 
     fn call(&self, state: StateAccess<'_>, value: f64, phase: ScrubPhase, tx: &mut Tx) {
@@ -168,16 +185,16 @@ impl NumberFieldWiring {
         if self.disabled {
             return e;
         }
-        let Some(lens) = &self.lens else {
-            return e;
-        };
-        e = e.on_edit_handler(lens.to_edit_lens());
         if let Some(f) = &self.on_focus_change {
             e = e.on_focus_change_handler(f.clone());
         }
         if let Some(f) = &self.on_key {
             e = e.on_input_key_handler(f.clone());
         }
+        let Some(lens) = &self.lens else {
+            return e;
+        };
+        e = e.on_edit_handler(lens.to_edit_lens());
         if self.read_only {
             return e;
         }

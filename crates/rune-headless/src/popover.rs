@@ -2,7 +2,7 @@
 //! caller-supplied floating surface [`El`], ARIA popup attributes, floating placement, focus
 //! return, and optional outside-press / Escape dismissal without any default visual chrome.
 
-use rune::{El, HasPopup, Tx, row};
+use rune::{El, HasPopup, Tx, TxHandler, row};
 
 use super::dismiss::Dismiss;
 use super::floating::FloatingPlacement;
@@ -28,12 +28,7 @@ pub struct Popover {
     modal_wheel_outside: bool,
     focus_return: bool,
     dismiss: Option<Dismiss>,
-    on_close_kind: Option<CloseKind>,
-}
-
-enum CloseKind {
-    Modal(Box<dyn FnOnce(String) -> Dismiss>),
-    NonModal(Box<dyn FnOnce(String) -> Dismiss>),
+    on_close: Option<TxHandler>,
 }
 
 impl Popover {
@@ -55,7 +50,7 @@ impl Popover {
             modal_wheel_outside: false,
             focus_return: true,
             dismiss: None,
-            on_close_kind: None,
+            on_close: None,
         }
     }
 
@@ -158,29 +153,24 @@ impl Popover {
     /// Supplies a custom [`Dismiss`] strategy directly.
     pub fn dismiss(mut self, dismiss: Dismiss) -> Self {
         self.dismiss = Some(dismiss);
-        self.on_close_kind = None;
+        self.on_close = None;
         self
     }
 
     /// Registers a close callback for outside presses and Escape.
-    pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.dismiss = None;
-        self.on_close_kind = Some(if self.modal {
-            CloseKind::Modal(Box::new(move |k| Dismiss::modal(k, f)))
-        } else {
-            CloseKind::NonModal(Box::new(move |k| Dismiss::non_modal(k, f)))
-        });
-        self
+    pub fn on_close<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_close_handler(TxHandler::new(move |s: &mut S, _: &mut Tx| f(s)))
     }
 
     /// Registers a close callback receiving [`Tx`] for outside presses and Escape.
-    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+    pub fn on_close_tx<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_close_handler(TxHandler::new(f))
+    }
+
+    /// Installs a pre-erased [`TxHandler`] for outside presses and Escape.
+    pub fn on_close_handler(mut self, handler: TxHandler) -> Self {
         self.dismiss = None;
-        self.on_close_kind = Some(if self.modal {
-            CloseKind::Modal(Box::new(move |k| Dismiss::modal_tx(k, f)))
-        } else {
-            CloseKind::NonModal(Box::new(move |k| Dismiss::non_modal_tx(k, f)))
-        });
+        self.on_close = Some(handler);
         self
     }
 
@@ -221,8 +211,13 @@ impl Popover {
 
         let dismiss = self.dismiss.or_else(|| {
             let sk = scrim_key(&self.key);
-            self.on_close_kind.map(|kind| match kind {
-                CloseKind::Modal(f) | CloseKind::NonModal(f) => f(sk),
+            let modal = self.modal;
+            self.on_close.map(|handler| {
+                if modal {
+                    Dismiss::modal_handler(sk, handler)
+                } else {
+                    Dismiss::non_modal_handler(sk, handler)
+                }
             })
         });
         if let Some(mut d) = dismiss {

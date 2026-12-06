@@ -1,9 +1,7 @@
 //! Non-visual overlay placement, standard sub-element key helpers, outside-press scrims, and
 //! modal dismissal wrappers.
 
-use std::rc::Rc;
-
-use rune::{Align, El, Side, Tx, el, row};
+use rune::{Align, El, PointerHandler, Side, Tx, TxHandler, el, row};
 
 /// Where an overlay sits relative to its trigger (Kobalte/Floating UI's 12 placements).
 ///
@@ -130,11 +128,17 @@ pub fn scrim<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S) + 'stati
 /// });
 /// ```
 pub fn scrim_tx<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S, &mut Tx) + 'static) -> El {
-    let close = Rc::new(close);
+    scrim_handler(key, TxHandler::new(close))
+}
+
+/// [`scrim_tx`] accepting a pre-erased [`TxHandler`].
+pub fn scrim_handler(key: impl Into<String>, close: TxHandler) -> El {
     let secondary = close.clone();
     el().key(key).role("none").absolute(0.0, 0.0).w_full().h_full()
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| close(s, tx))
-        .on_secondary_press(move |s: &mut S, _, tx: &mut Tx| secondary(s, tx))
+        .on_press_handler(close)
+        .on_secondary_press_local_handler(PointerHandler::from_erased(move |s, _, tx| {
+            secondary.call(s, tx);
+        }))
 }
 
 /// Makes an open surface modal: it takes focus, Escape and outside presses dismiss it, and
@@ -168,10 +172,14 @@ pub fn dismissal<S: 'static>(key: String, close: impl Fn(&mut S) + 'static) -> (
 
 /// [`dismissal`] whose close callback receives the change's [`Tx`].
 pub fn dismissal_tx<S: 'static>(key: String, close: impl Fn(&mut S, &mut Tx) + 'static) -> (El, Modal) {
-    let close = Rc::new(close);
+    dismissal_handler(key, TxHandler::new(close))
+}
+
+/// [`dismissal_tx`] accepting a pre-erased [`TxHandler`].
+pub fn dismissal_handler(key: String, close: TxHandler) -> (El, Modal) {
     let outside = close.clone();
     (
-        scrim_tx(key, move |s: &mut S, tx: &mut Tx| outside(s, tx)),
-        Box::new(move |e: El| e.modal_tx(true, move |s: &mut S, tx: &mut Tx| close(s, tx))),
+        scrim_handler(key, outside),
+        Box::new(move |e: El| e.modal_handler(true, close)),
     )
 }

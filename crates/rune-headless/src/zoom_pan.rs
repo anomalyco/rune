@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::machine::Effects;
-use rune::{Drag, El, Key, KeyEvent, Live, MagnifyEvent, Phase, Tx, WheelEvent};
+use rune::{Drag, DragHandler, El, Key, KeyEvent, KeyHandler, Live, MagnifyEvent, MagnifyHandler, Phase, Tx, WheelEvent, WheelHandler};
 
 /// Default zoom step factor for keyboard zoom (`+`/`-`, √2).
 pub const ZOOM_STEP: f32 = std::f32::consts::SQRT_2;
@@ -607,17 +607,23 @@ pub fn bind_canvas<S: 'static>(
     lens: Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ZoomPan>,
     focus_key: String,
 ) -> El {
+    bind_canvas_lens(pane, Rc::new(crate::pin_lens(move |s| lens(s.downcast::<S>()))), focus_key)
+}
+
+/// Like [`bind_canvas`], accepting a pre-erased [`crate::Lens<ZoomPan>`] without threading
+/// `<S: 'static>`.
+pub fn bind_canvas_lens(pane: El, lens: crate::Lens<ZoomPan>, focus_key: String) -> El {
     let (drag_lens, wheel_lens, key_lens, magnify_lens) =
         (lens.clone(), lens.clone(), lens.clone(), lens);
-    pane.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+    pane.on_drag_handler(DragHandler::from_erased(move |s, d, tx| {
         if d.phase == Phase::Down {
             tx.focus(focus_key.clone(), false);
         }
         drag_lens(s).handle_drag(d, tx);
-    })
-    .on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).handle_wheel(ev, tx))
-    .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| key_lens(s).handle_key(ev, tx))
-    .on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).handle_magnify(ev, tx))
+    }))
+    .on_wheel_handler(WheelHandler::from_erased(move |s, ev, tx| wheel_lens(s).handle_wheel(ev, tx)))
+    .on_key_handler(KeyHandler::from_erased(move |s, ev, tx| key_lens(s).handle_key(ev, tx)))
+    .on_magnify_handler(MagnifyHandler::from_erased(move |s, ev, tx| magnify_lens(s).handle_magnify(ev, tx)))
 }
 
 #[cfg(test)]

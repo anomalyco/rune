@@ -3,9 +3,11 @@
 
 use std::rc::Rc;
 
-use rune::{El, KeyEvent, Tx};
+use rune::{
+    BoolHandler, El, KeyHandler, StateAccess, StepHandler, Tx, TxHandler, ValueHandler,
+};
 
-use super::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ValueFn, notify, notify_change};
+use super::bind::{ValueFn, notify, notify_change};
 use super::calendar::day_key;
 use super::date_state::DateFieldState;
 use super::dt_state::DateTimeFieldState;
@@ -15,13 +17,13 @@ use super::machine::{
     TimeSegment, apply_no_effect, date_segments, date_time_segments, seg_key, step_segment_phase,
 };
 use super::value::{DateTimeValue, DateValue, HourCycle, MAX_YEAR, MIN_YEAR};
+use crate::Lens;
 
 pub(super) struct DateWiring {
-    pub(super) bind: Rc<dyn Bind>,
-    pub(super) lens: LensFn<DateFieldState>,
+    pub(super) lens: Lens<DateFieldState>,
     pub(super) on_change: Option<ValueFn<DateValue>>,
     pub(super) on_commit: Option<ValueFn<DateValue>>,
-    pub(super) on_key: Option<KeyFn>,
+    pub(super) on_key: Option<KeyHandler>,
     pub(super) spec: DateSpec,
     pub(super) prefix: Rc<str>,
     pub(super) calendar_key: Rc<str>,
@@ -40,38 +42,32 @@ impl DateWiring {
             self.spec.constraints.min,
             self.spec.constraints.max,
         );
-        self.bind.press(
-            btn,
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                let st = lens(s);
-                if st.is_picker_open() {
-                    st.close_picker();
-                    tx.focus(btn_key.clone(), true);
-                } else {
-                    let anchor = st.popover.open(st.value(), today, min, max);
-                    tx.focus(day_key(&cal_key, anchor), true);
-                }
-            }),
-        )
+        btn.on_press_handler(TxHandler::from_erased(move |s, tx| {
+            let st = lens(s);
+            if st.is_picker_open() {
+                st.close_picker();
+                tx.focus(btn_key.clone(), true);
+            } else {
+                let anchor = st.popover.open(st.value(), today, min, max);
+                tx.focus(day_key(&cal_key, anchor), true);
+            }
+        }))
     }
 
-    pub(super) fn bind_container(&self, mut e: El, on_focus_change: Option<FocusFn>) -> El {
+    pub(super) fn bind_container(&self, mut e: El, on_focus_change: Option<BoolHandler>) -> El {
         let first_seg = date_segments(self.spec.order)[0];
         let first_key = seg_key(&self.prefix, first_seg.key_suffix());
         let (lens, prefix) = (Rc::clone(&self.lens), Rc::clone(&self.prefix));
-        e = self
-            .bind
-            .press(
-                e.hit(),
-                Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                    let target = lens(s)
-                        .phase
-                        .active_segment()
-                        .map(|seg| seg_key(&prefix, seg.key_suffix()))
-                        .unwrap_or_else(|| first_key.clone());
-                    tx.focus(target, false);
-                }),
-            )
+        e = e
+            .hit()
+            .on_press_handler(TxHandler::from_erased(move |s, tx| {
+                let target = lens(s)
+                    .phase
+                    .active_segment()
+                    .map(|seg| seg_key(&prefix, seg.key_suffix()))
+                    .unwrap_or_else(|| first_key.clone());
+                tx.focus(target, false);
+            }))
             .role("group");
 
         let (lens, on_change, on_commit, spec, read_only) = (
@@ -81,37 +77,33 @@ impl DateWiring {
             self.spec.clone(),
             self.read_only,
         );
-        self.bind.focus_within_change(
-            e,
-            Rc::new(move |s: &mut Erased, within: bool, tx: &mut Tx| {
-                if !within {
-                    let effects =
-                        step_segment_phase(&mut lens(s).phase, SegmentEditEvent::FieldBlurred);
-                    if !read_only && !effects.is_empty() {
-                        let (changed, committed) = lens(s).commit(&spec);
-                        notify(s, tx, changed, committed, &on_change, &on_commit);
-                    }
+        e.on_focus_within_change_handler(BoolHandler::from_erased(move |mut s, within, tx| {
+            if !within {
+                let effects = step_segment_phase(
+                    &mut lens(s.reborrow()).phase,
+                    SegmentEditEvent::FieldBlurred,
+                );
+                if !read_only && !effects.is_empty() {
+                    let (changed, committed) = lens(s.reborrow()).commit(&spec);
+                    notify(s.reborrow(), tx, changed, committed, &on_change, &on_commit);
                 }
-                if let Some(cb) = &on_focus_change {
-                    cb(s, within, tx);
-                }
-            }),
-        )
+            }
+            if let Some(cb) = &on_focus_change {
+                cb.call(s, within, tx);
+            }
+        }))
     }
 
     pub(super) fn bind_segment(&self, mut e: El, seg: DateSegment) -> El {
         let lens = Rc::clone(&self.lens);
-        e = self.bind.focus_change(
-            e,
-            Rc::new(move |s: &mut Erased, focused: bool, _tx: &mut Tx| {
-                let ev = if focused {
-                    SegmentEditEvent::SegmentFocused(seg)
-                } else {
-                    SegmentEditEvent::SegmentBlurred(seg)
-                };
-                apply_no_effect(&mut lens(s).phase, ev);
-            }),
-        );
+        e = e.on_focus_change_handler(BoolHandler::from_erased(move |s, focused, _tx| {
+            let ev = if focused {
+                SegmentEditEvent::SegmentFocused(seg)
+            } else {
+                SegmentEditEvent::SegmentBlurred(seg)
+            };
+            apply_no_effect(&mut lens(s).phase, ev);
+        }));
 
         let (lens, on_change, on_commit, on_key, spec, prefix, cal_key, today, show_picker, read_only) = (
             Rc::clone(&self.lens),
@@ -125,27 +117,24 @@ impl DateWiring {
             self.show_picker,
             self.read_only,
         );
-        e = self.bind.key(
-            e,
-            Rc::new(move |s: &mut Erased, ev: &KeyEvent, tx: &mut Tx| {
-                if let Some(hook) = &on_key && hook(s, ev, tx) {
-                    return true;
-                }
-                let mut ops = DateOps {
-                    s,
-                    lens: &lens,
-                    on_change: &on_change,
-                    on_commit: &on_commit,
-                    spec: &spec,
-                    prefix: &prefix,
-                    calendar_key: &cal_key,
-                    today,
-                    show_picker,
-                    read_only,
-                };
-                handle_segment_key(&mut ops, ev, tx, seg)
-            }),
-        );
+        e = e.on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+            if let Some(hook) = &on_key && hook.call(s.reborrow(), ev, tx) {
+                return true;
+            }
+            let mut ops = DateOps {
+                s: &mut s,
+                lens: &lens,
+                on_change: &on_change,
+                on_commit: &on_commit,
+                spec: &spec,
+                prefix: &prefix,
+                calendar_key: &cal_key,
+                today,
+                show_picker,
+                read_only,
+            };
+            handle_segment_key(&mut ops, ev, tx, seg)
+        }));
 
         if !self.read_only {
             let (lens, on_change, on_commit, spec) = (
@@ -154,13 +143,11 @@ impl DateWiring {
                 self.on_commit.clone(),
                 self.spec.clone(),
             );
-            e = self.bind.step(
-                e,
-                Rc::new(move |s: &mut Erased, delta: i32, tx: &mut Tx| {
-                    let (changed, committed) = lens(s).apply_step_and_clamp(seg, delta, &spec);
-                    notify(s, tx, changed, committed, &on_change, &on_commit);
-                }),
-            );
+            e = e.on_step_handler(StepHandler::from_erased(move |mut s, delta, tx| {
+                let (changed, committed) =
+                    lens(s.reborrow()).apply_step_and_clamp(seg, delta, &spec);
+                notify(s, tx, changed, committed, &on_change, &on_commit);
+            }));
 
             let (lens, on_change, on_commit, spec) = (
                 Rc::clone(&self.lens),
@@ -168,13 +155,11 @@ impl DateWiring {
                 self.on_commit.clone(),
                 self.spec.clone(),
             );
-            e = self.bind.step_limit(
-                e,
-                Rc::new(move |s: &mut Erased, to_max: bool, tx: &mut Tx| {
-                    let (changed, committed) = lens(s).apply_limit_and_clamp(seg, to_max, &spec);
-                    notify(s, tx, changed, committed, &on_change, &on_commit);
-                }),
-            );
+            e = e.on_step_limit_handler(BoolHandler::from_erased(move |mut s, to_max, tx| {
+                let (changed, committed) =
+                    lens(s.reborrow()).apply_limit_and_clamp(seg, to_max, &spec);
+                notify(s, tx, changed, committed, &on_change, &on_commit);
+            }));
 
             let (lens, on_change, on_commit, spec) = (
                 Rc::clone(&self.lens),
@@ -182,25 +167,22 @@ impl DateWiring {
                 self.on_commit.clone(),
                 self.spec.clone(),
             );
-            e = self.bind.set_value(
-                e,
-                Rc::new(move |s: &mut Erased, target: f64, tx: &mut Tx| {
-                    if let Some((changed, committed)) =
-                        lens(s).apply_a11y_set(seg, target, &spec)
-                    {
-                        notify(s, tx, changed, committed, &on_change, &on_commit);
-                    }
-                }),
-            );
+            e = e.on_set_value_handler(ValueHandler::from_erased(move |mut s, target, tx| {
+                if let Some((changed, committed)) =
+                    lens(s.reborrow()).apply_a11y_set(seg, target, &spec)
+                {
+                    notify(s, tx, changed, committed, &on_change, &on_commit);
+                }
+            }));
         }
 
         e
     }
 }
 
-struct DateOps<'a> {
-    s: &'a mut Erased,
-    lens: &'a LensFn<DateFieldState>,
+struct DateOps<'a, 's> {
+    s: &'a mut StateAccess<'s>,
+    lens: &'a Lens<DateFieldState>,
     on_change: &'a Option<ValueFn<DateValue>>,
     on_commit: &'a Option<ValueFn<DateValue>>,
     spec: &'a DateSpec,
@@ -211,7 +193,7 @@ struct DateOps<'a> {
     read_only: bool,
 }
 
-impl SegmentOps for DateOps<'_> {
+impl SegmentOps for DateOps<'_, '_> {
     type Seg = DateSegment;
 
     fn segments(&self) -> Vec<DateSegment> {
@@ -224,27 +206,28 @@ impl SegmentOps for DateOps<'_> {
         self.read_only
     }
     fn phase(&mut self) -> &mut SegmentEditPhase<DateSegment> {
-        &mut (self.lens)(self.s).phase
+        &mut (self.lens)(self.s.reborrow()).phase
     }
     fn step_segment(&mut self, seg: DateSegment, delta: i32, tx: &mut Tx) {
-        let (changed, committed) = (self.lens)(self.s).apply_step_and_clamp(seg, delta, self.spec);
-        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+        let (changed, committed) =
+            (self.lens)(self.s.reborrow()).apply_step_and_clamp(seg, delta, self.spec);
+        notify(self.s.reborrow(), tx, changed, committed, self.on_change, self.on_commit);
     }
     fn limit_segment(&mut self, seg: DateSegment, to_max: bool, tx: &mut Tx) {
         let (changed, committed) =
-            (self.lens)(self.s).apply_limit_and_clamp(seg, to_max, self.spec);
-        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+            (self.lens)(self.s.reborrow()).apply_limit_and_clamp(seg, to_max, self.spec);
+        notify(self.s.reborrow(), tx, changed, committed, self.on_change, self.on_commit);
     }
     fn clear_segment(&mut self, seg: DateSegment, tx: &mut Tx) {
-        let st = (self.lens)(self.s);
+        let st = (self.lens)(self.s.reborrow());
         apply_no_effect(&mut st.phase, SegmentEditEvent::Settled(seg));
         st.clear_segment(seg, self.spec.allow_empty);
         let changed = st.sync_after_edit(self.spec);
-        notify_change(self.s, tx, changed, self.on_change);
+        notify_change(self.s.reborrow(), tx, changed, self.on_change);
     }
     fn commit(&mut self, tx: &mut Tx) {
-        let (changed, committed) = (self.lens)(self.s).commit(self.spec);
-        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+        let (changed, committed) = (self.lens)(self.s.reborrow()).commit(self.spec);
+        notify(self.s.reborrow(), tx, changed, committed, self.on_change, self.on_commit);
     }
     fn is_separator(&self, _seg: DateSegment, text: &str) -> bool {
         matches!(text, "-" | "/" | ".")
@@ -253,13 +236,15 @@ impl SegmentOps for DateOps<'_> {
         Some(match seg {
             DateSegment::Year => (4, MIN_YEAR as u32, MAX_YEAR as u32, false),
             DateSegment::Month => (2, 1, 12, false),
-            DateSegment::Day => (2, 1, u32::from((self.lens)(self.s).max_day_for_current()), false),
+            DateSegment::Day => {
+                (2, 1, u32::from((self.lens)(self.s.reborrow()).max_day_for_current()), false)
+            }
         })
     }
     fn apply_digit(&mut self, seg: DateSegment, value: u32, advance: bool, tx: &mut Tx) {
-        (self.lens)(self.s).apply_segment_number(seg, value);
-        let changed = (self.lens)(self.s).sync_after_edit(self.spec);
-        notify_change(self.s, tx, changed, self.on_change);
+        (self.lens)(self.s.reborrow()).apply_segment_number(seg, value);
+        let changed = (self.lens)(self.s.reborrow()).sync_after_edit(self.spec);
+        notify_change(self.s.reborrow(), tx, changed, self.on_change);
         if advance {
             self.focus_neighbor(seg, 1, tx);
         }
@@ -268,7 +253,7 @@ impl SegmentOps for DateOps<'_> {
         if !self.show_picker || self.read_only {
             return false;
         }
-        let st = (self.lens)(self.s);
+        let st = (self.lens)(self.s.reborrow());
         let anchor = st.popover.open(
             st.value(),
             self.today,
@@ -281,34 +266,30 @@ impl SegmentOps for DateOps<'_> {
 }
 
 pub(super) struct DateTimeWiring {
-    pub(super) bind: Rc<dyn Bind>,
-    pub(super) lens: LensFn<DateTimeFieldState>,
+    pub(super) lens: Lens<DateTimeFieldState>,
     pub(super) on_change: Option<ValueFn<DateTimeValue>>,
     pub(super) on_commit: Option<ValueFn<DateTimeValue>>,
-    pub(super) on_key: Option<KeyFn>,
+    pub(super) on_key: Option<KeyHandler>,
     pub(super) spec: DateTimeSpec,
     pub(super) prefix: Rc<str>,
     pub(super) read_only: bool,
 }
 
 impl DateTimeWiring {
-    pub(super) fn bind_container(&self, mut e: El, on_focus_change: Option<FocusFn>) -> El {
+    pub(super) fn bind_container(&self, mut e: El, on_focus_change: Option<BoolHandler>) -> El {
         let first_seg = DateTimeSegment::Date(date_segments(self.spec.order)[0]);
         let first_key = seg_key(&self.prefix, first_seg.key_suffix());
         let (lens, prefix) = (Rc::clone(&self.lens), Rc::clone(&self.prefix));
-        e = self
-            .bind
-            .press(
-                e.hit(),
-                Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                    let target = lens(s)
-                        .phase
-                        .active_segment()
-                        .map(|seg| seg_key(&prefix, seg.key_suffix()))
-                        .unwrap_or_else(|| first_key.clone());
-                    tx.focus(target, false);
-                }),
-            )
+        e = e
+            .hit()
+            .on_press_handler(TxHandler::from_erased(move |s, tx| {
+                let target = lens(s)
+                    .phase
+                    .active_segment()
+                    .map(|seg| seg_key(&prefix, seg.key_suffix()))
+                    .unwrap_or_else(|| first_key.clone());
+                tx.focus(target, false);
+            }))
             .role("group");
 
         let (lens, on_change, on_commit, spec, read_only) = (
@@ -318,37 +299,33 @@ impl DateTimeWiring {
             self.spec,
             self.read_only,
         );
-        self.bind.focus_within_change(
-            e,
-            Rc::new(move |s: &mut Erased, within: bool, tx: &mut Tx| {
-                if !within {
-                    let effects =
-                        step_segment_phase(&mut lens(s).phase, SegmentEditEvent::FieldBlurred);
-                    if !read_only && !effects.is_empty() {
-                        let (changed, committed) = lens(s).commit(&spec);
-                        notify(s, tx, changed, committed, &on_change, &on_commit);
-                    }
+        e.on_focus_within_change_handler(BoolHandler::from_erased(move |mut s, within, tx| {
+            if !within {
+                let effects = step_segment_phase(
+                    &mut lens(s.reborrow()).phase,
+                    SegmentEditEvent::FieldBlurred,
+                );
+                if !read_only && !effects.is_empty() {
+                    let (changed, committed) = lens(s.reborrow()).commit(&spec);
+                    notify(s.reborrow(), tx, changed, committed, &on_change, &on_commit);
                 }
-                if let Some(cb) = &on_focus_change {
-                    cb(s, within, tx);
-                }
-            }),
-        )
+            }
+            if let Some(cb) = &on_focus_change {
+                cb.call(s, within, tx);
+            }
+        }))
     }
 
     pub(super) fn bind_segment(&self, mut e: El, seg: DateTimeSegment) -> El {
         let lens = Rc::clone(&self.lens);
-        e = self.bind.focus_change(
-            e,
-            Rc::new(move |s: &mut Erased, focused: bool, _tx: &mut Tx| {
-                let ev = if focused {
-                    SegmentEditEvent::SegmentFocused(seg)
-                } else {
-                    SegmentEditEvent::SegmentBlurred(seg)
-                };
-                apply_no_effect(&mut lens(s).phase, ev);
-            }),
-        );
+        e = e.on_focus_change_handler(BoolHandler::from_erased(move |s, focused, _tx| {
+            let ev = if focused {
+                SegmentEditEvent::SegmentFocused(seg)
+            } else {
+                SegmentEditEvent::SegmentBlurred(seg)
+            };
+            apply_no_effect(&mut lens(s).phase, ev);
+        }));
 
         let (lens, on_change, on_commit, on_key, spec, prefix, read_only) = (
             Rc::clone(&self.lens),
@@ -359,24 +336,21 @@ impl DateTimeWiring {
             Rc::clone(&self.prefix),
             self.read_only,
         );
-        e = self.bind.key(
-            e,
-            Rc::new(move |s: &mut Erased, ev: &KeyEvent, tx: &mut Tx| {
-                if let Some(hook) = &on_key && hook(s, ev, tx) {
-                    return true;
-                }
-                let mut ops = DateTimeOps {
-                    s,
-                    lens: &lens,
-                    on_change: &on_change,
-                    on_commit: &on_commit,
-                    spec: &spec,
-                    prefix: &prefix,
-                    read_only,
-                };
-                handle_segment_key(&mut ops, ev, tx, seg)
-            }),
-        );
+        e = e.on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+            if let Some(hook) = &on_key && hook.call(s.reborrow(), ev, tx) {
+                return true;
+            }
+            let mut ops = DateTimeOps {
+                s: &mut s,
+                lens: &lens,
+                on_change: &on_change,
+                on_commit: &on_commit,
+                spec: &spec,
+                prefix: &prefix,
+                read_only,
+            };
+            handle_segment_key(&mut ops, ev, tx, seg)
+        }));
 
         if !self.read_only {
             let (lens, on_change, on_commit, spec) = (
@@ -385,13 +359,11 @@ impl DateTimeWiring {
                 self.on_commit.clone(),
                 self.spec,
             );
-            e = self.bind.step(
-                e,
-                Rc::new(move |s: &mut Erased, delta: i32, tx: &mut Tx| {
-                    let (changed, committed) = lens(s).apply_step_and_clamp(seg, delta, &spec);
-                    notify(s, tx, changed, committed, &on_change, &on_commit);
-                }),
-            );
+            e = e.on_step_handler(StepHandler::from_erased(move |mut s, delta, tx| {
+                let (changed, committed) =
+                    lens(s.reborrow()).apply_step_and_clamp(seg, delta, &spec);
+                notify(s, tx, changed, committed, &on_change, &on_commit);
+            }));
 
             let (lens, on_change, on_commit, spec) = (
                 Rc::clone(&self.lens),
@@ -399,13 +371,11 @@ impl DateTimeWiring {
                 self.on_commit.clone(),
                 self.spec,
             );
-            e = self.bind.step_limit(
-                e,
-                Rc::new(move |s: &mut Erased, to_max: bool, tx: &mut Tx| {
-                    let (changed, committed) = lens(s).apply_limit_and_clamp(seg, to_max, &spec);
-                    notify(s, tx, changed, committed, &on_change, &on_commit);
-                }),
-            );
+            e = e.on_step_limit_handler(BoolHandler::from_erased(move |mut s, to_max, tx| {
+                let (changed, committed) =
+                    lens(s.reborrow()).apply_limit_and_clamp(seg, to_max, &spec);
+                notify(s, tx, changed, committed, &on_change, &on_commit);
+            }));
 
             if seg != DateTimeSegment::Time(TimeSegment::Period) {
                 let (lens, on_change, on_commit, spec) = (
@@ -414,25 +384,22 @@ impl DateTimeWiring {
                     self.on_commit.clone(),
                     self.spec,
                 );
-                e = self.bind.set_value(
-                    e,
-                    Rc::new(move |s: &mut Erased, target: f64, tx: &mut Tx| {
-                        if let Some((changed, committed)) =
-                            lens(s).apply_a11y_set(seg, target, &spec)
-                        {
-                            notify(s, tx, changed, committed, &on_change, &on_commit);
-                        }
-                    }),
-                );
+                e = e.on_set_value_handler(ValueHandler::from_erased(move |mut s, target, tx| {
+                    if let Some((changed, committed)) =
+                        lens(s.reborrow()).apply_a11y_set(seg, target, &spec)
+                    {
+                        notify(s, tx, changed, committed, &on_change, &on_commit);
+                    }
+                }));
             }
         }
         e
     }
 }
 
-struct DateTimeOps<'a> {
-    s: &'a mut Erased,
-    lens: &'a LensFn<DateTimeFieldState>,
+struct DateTimeOps<'a, 's> {
+    s: &'a mut StateAccess<'s>,
+    lens: &'a Lens<DateTimeFieldState>,
     on_change: &'a Option<ValueFn<DateTimeValue>>,
     on_commit: &'a Option<ValueFn<DateTimeValue>>,
     spec: &'a DateTimeSpec,
@@ -440,7 +407,7 @@ struct DateTimeOps<'a> {
     read_only: bool,
 }
 
-impl SegmentOps for DateTimeOps<'_> {
+impl SegmentOps for DateTimeOps<'_, '_> {
     type Seg = DateTimeSegment;
 
     fn segments(&self) -> Vec<DateTimeSegment> {
@@ -453,27 +420,28 @@ impl SegmentOps for DateTimeOps<'_> {
         self.read_only
     }
     fn phase(&mut self) -> &mut SegmentEditPhase<DateTimeSegment> {
-        &mut (self.lens)(self.s).phase
+        &mut (self.lens)(self.s.reborrow()).phase
     }
     fn step_segment(&mut self, seg: DateTimeSegment, delta: i32, tx: &mut Tx) {
-        let (changed, committed) = (self.lens)(self.s).apply_step_and_clamp(seg, delta, self.spec);
-        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+        let (changed, committed) =
+            (self.lens)(self.s.reborrow()).apply_step_and_clamp(seg, delta, self.spec);
+        notify(self.s.reborrow(), tx, changed, committed, self.on_change, self.on_commit);
     }
     fn limit_segment(&mut self, seg: DateTimeSegment, to_max: bool, tx: &mut Tx) {
         let (changed, committed) =
-            (self.lens)(self.s).apply_limit_and_clamp(seg, to_max, self.spec);
-        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+            (self.lens)(self.s.reborrow()).apply_limit_and_clamp(seg, to_max, self.spec);
+        notify(self.s.reborrow(), tx, changed, committed, self.on_change, self.on_commit);
     }
     fn clear_segment(&mut self, seg: DateTimeSegment, tx: &mut Tx) {
-        let st = (self.lens)(self.s);
+        let st = (self.lens)(self.s.reborrow());
         apply_no_effect(&mut st.phase, SegmentEditEvent::Settled(seg));
         st.clear_segment(seg, self.spec);
         let changed = st.sync_after_edit(self.spec);
-        notify_change(self.s, tx, changed, self.on_change);
+        notify_change(self.s.reborrow(), tx, changed, self.on_change);
     }
     fn commit(&mut self, tx: &mut Tx) {
-        let (changed, committed) = (self.lens)(self.s).commit(self.spec);
-        notify(self.s, tx, changed, committed, self.on_change, self.on_commit);
+        let (changed, committed) = (self.lens)(self.s.reborrow()).commit(self.spec);
+        notify(self.s.reborrow(), tx, changed, committed, self.on_change, self.on_commit);
     }
     fn is_separator(&self, seg: DateTimeSegment, text: &str) -> bool {
         matches!(
@@ -486,7 +454,7 @@ impl SegmentOps for DateTimeOps<'_> {
             DateTimeSegment::Date(DateSegment::Year) => (4, MIN_YEAR as u32, MAX_YEAR as u32, false),
             DateTimeSegment::Date(DateSegment::Month) => (2, 1, 12, false),
             DateTimeSegment::Date(DateSegment::Day) => {
-                (2, 1, u32::from((self.lens)(self.s).max_day_for_current()), false)
+                (2, 1, u32::from((self.lens)(self.s.reborrow()).max_day_for_current()), false)
             }
             DateTimeSegment::Time(TimeSegment::Hour) => match self.spec.time.cycle {
                 HourCycle::H24 => (2, 0, 23, false),
@@ -497,9 +465,9 @@ impl SegmentOps for DateTimeOps<'_> {
         })
     }
     fn apply_digit(&mut self, seg: DateTimeSegment, value: u32, advance: bool, tx: &mut Tx) {
-        (self.lens)(self.s).apply_segment_number(seg, value, self.spec);
-        let changed = (self.lens)(self.s).sync_after_edit(self.spec);
-        notify_change(self.s, tx, changed, self.on_change);
+        (self.lens)(self.s.reborrow()).apply_segment_number(seg, value, self.spec);
+        let changed = (self.lens)(self.s.reborrow()).sync_after_edit(self.spec);
+        notify_change(self.s.reborrow(), tx, changed, self.on_change);
         if advance {
             self.focus_neighbor(seg, 1, tx);
         }
@@ -511,13 +479,13 @@ impl SegmentOps for DateTimeOps<'_> {
         let next_pm = match text.chars().next() {
             Some('a' | 'A') => Some(false),
             Some('p' | 'P') => Some(true),
-            Some(' ') => Some(!(self.lens)(self.s).time.pm_raw().unwrap_or(false)),
+            Some(' ') => Some(!(self.lens)(self.s.reborrow()).time.pm_raw().unwrap_or(false)),
             _ => None,
         };
         let Some(pm) = next_pm else {
             return false;
         };
-        let st = (self.lens)(self.s);
+        let st = (self.lens)(self.s.reborrow());
         apply_no_effect(&mut st.phase, SegmentEditEvent::Settled(seg));
         st.time.set_period(pm);
         if self.spec.is_bounded() && let Some(dt) = st.assembled(self.spec) {
@@ -525,7 +493,7 @@ impl SegmentOps for DateTimeOps<'_> {
             st.sync_slots_from(clamped);
         }
         let changed = st.sync_after_edit(self.spec);
-        notify_change(self.s, tx, changed, self.on_change);
+        notify_change(self.s.reborrow(), tx, changed, self.on_change);
         true
     }
 }

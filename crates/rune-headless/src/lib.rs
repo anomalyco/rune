@@ -49,6 +49,7 @@ pub use color_picker::ColorPickerLabel;
 pub use color_picker::Hsv;
 pub use color_picker::Hsva;
 pub use combobox::Combobox;
+pub use combobox::ErasedCombobox;
 pub use combobox::ComboboxEffect;
 pub use combobox::ComboboxEvent;
 pub use combobox::ComboboxFilter;
@@ -84,10 +85,13 @@ pub use disclosure::DisclosurePhase;
 pub use disclosure::DisclosureState;
 pub use dismiss::Dismiss;
 pub use dismiss::escape_dismiss;
+pub use dismiss::escape_dismiss_handler;
 pub use dismiss::escape_dismiss_tx;
 pub use dismiss::modal_dismiss;
+pub use dismiss::modal_dismiss_handler;
 pub use dismiss::modal_dismiss_tx;
 pub use dismiss::outside_dismiss;
+pub use dismiss::outside_dismiss_handler;
 pub use dismiss::outside_dismiss_tx;
 pub use floating::DEFAULT_MARGIN;
 pub use floating::FloatingPlacement;
@@ -104,8 +108,11 @@ pub use number_field::DraftEffect;
 pub use number_field::DraftEvent;
 pub use number_field::DraftState;
 pub use number_field::NumberField;
+pub use number_field::NumberFieldLens;
+pub use number_field::NumberFieldScrubHandler;
 pub use number_field::NumberFieldSpec;
 pub use number_field::NumberFieldState;
+pub use number_field::NumberFieldValueHandler;
 pub use number_field::NumberFieldWiring;
 pub use number_field::ScrubContext;
 pub use number_field::ScrubEffect;
@@ -117,8 +124,10 @@ pub use overlay::Placement;
 pub use overlay::anchor_trigger;
 pub use overlay::content_key;
 pub use overlay::dismissal;
+pub use overlay::dismissal_handler;
 pub use overlay::dismissal_tx;
 pub use overlay::scrim;
+pub use overlay::scrim_handler;
 pub use overlay::scrim_key;
 pub use overlay::scrim_tx;
 pub use overlay::trigger_key;
@@ -144,14 +153,17 @@ pub use select::SelectOption;
 pub use select::SelectOptionState;
 pub use select::select_option_key;
 pub use select::step_select_option;
+pub use shortcut::ErasedShortcutRecorder;
 pub use shortcut::ShortcutRecorder;
 pub use shortcut::ShortcutRecorderState;
 pub use shortcut::ShortcutStep;
 pub use shortcut::shortcut_error_message;
 pub use slider::RangeHandle;
 pub use slider::RangeSlider;
+pub use slider::RangeSliderChangeHandler;
 pub use slider::RangeSliderSpec;
 pub use slider::Slider;
+pub use slider::SliderChangeHandler;
 pub use slider::SliderSpec;
 pub use tab_strip::aria_tab;
 pub use tab_strip::aria_tab_list;
@@ -212,7 +224,33 @@ pub use zoom_pan::ZoomPanGesture;
 pub use zoom_pan::ZoomPanKeyAction;
 pub use zoom_pan::ZoomPanView;
 
-use rune::{El, Tx};
+use std::rc::Rc;
+
+use rune::{El, StateAccess, Tx, TxHandler};
+
+/// Type-erased notification callback taking `(state, value, tx)`.
+pub type Notify<T> = Rc<dyn Fn(StateAccess<'_>, T, &mut Tx)>;
+/// Type-erased callback taking a borrowed string slice `(state, value, tx)`.
+pub type StrHandler = Rc<dyn Fn(StateAccess<'_>, &str, &mut Tx)>;
+/// Type-erased group/list item callback taking `(state, index, id, tx)`.
+pub type ItemHandler = Rc<dyn Fn(StateAccess<'_>, usize, &str, &mut Tx)>;
+/// Type-erased mutable projection from [`StateAccess`] to `&mut T`.
+pub type Lens<T> = Rc<dyn for<'a> Fn(StateAccess<'a>) -> &'a mut T>;
+/// Type-erased optional mutable projection from [`StateAccess`] to `Option<&mut T>`.
+pub type OptionalLens<T> = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut T>>;
+/// Type-erased shortcut change/validation callback for [`ErasedShortcutRecorder`].
+pub type ShortcutChangeHandler =
+    Rc<dyn Fn(StateAccess<'_>, Option<&rune::Shortcut>, &mut Tx) -> Result<(), rune::ShortcutError>>;
+
+pub(crate) fn pin_lens<T, F: for<'a> Fn(StateAccess<'a>) -> &'a mut T + 'static>(f: F) -> F {
+    f
+}
+
+pub(crate) fn pin_opt_lens<T, F: for<'a> Fn(StateAccess<'a>) -> Option<&'a mut T> + 'static>(
+    f: F,
+) -> F {
+    f
+}
 
 type Apply = Box<dyn FnOnce(El) -> El>;
 
@@ -240,6 +278,10 @@ impl Acts {
     /// Queues a state-independent press handler receiving [`Tx`].
     pub fn press_tx_any(&mut self, f: impl Fn(&mut Tx) + 'static) {
         self.0.push(Box::new(move |e: El| e.on_press_tx_any(f)));
+    }
+    /// Queues a pre-erased [`TxHandler`] press handler (dropped when disabled).
+    pub fn press_handler(&mut self, handler: TxHandler) {
+        self.0.push(Box::new(move |e: El| e.on_press_handler(handler)));
     }
     /// Attaches all queued handlers to `e` when `enabled` is true; drops them when disabled.
     pub fn apply(self, mut e: El, enabled: bool) -> El {
@@ -279,6 +321,9 @@ pub fn root(base: El, overlays: impl IntoIterator<Item = El>) -> El {
         None => root,
     }
 }
+
+#[cfg(test)]
+mod erased_tests;
 
 #[cfg(test)]
 #[path = "headless_tests.rs"]
