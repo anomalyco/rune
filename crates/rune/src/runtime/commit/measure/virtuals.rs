@@ -471,37 +471,36 @@ impl Measurement<'_> {
         if !windowed_lists(el, path, scroll, bounds_xy, group, &mut lists) {
             return false;
         }
-        let prefix = format!("{path}/");
-        let under = self.virtuals.keys().filter(|k| k.starts_with(&prefix) || *k == path).count();
         // An outer memo that couldn't stay windowed these lists already: they apply as picked.
-        if under != lists.len() || lists.iter().any(|(p, ..)| self.windowed.contains_key(p)) {
+        if lists.iter().any(|(p, ..)| self.windowed.contains_key(p)) {
             return false;
         }
+        let Some(nested_candidates) = keeps::collect_nested_for_memo(self, path, &lists, tx.relayout) else {
+            return false;
+        };
         let mut all_kept = true;
         let mut kept = Vec::with_capacity(lists.len());
+        let mut outer_meta = Vec::with_capacity(if nested_candidates.is_empty() { 0 } else { lists.len() });
         for (list_path, list_el, list_scroll, list_bound_w, list_group) in lists {
             let Some(estimate) = list_el.cold.virtual_estimate else { return false };
             let held = self.virtuals.get(&list_path).is_some_and(|v| {
-                v.mounted.is_some()
-                    && v.selection.scope.group_path.as_deref() == list_group.as_deref()
-                    && v.row_reads.hold()
+                v.mounted.is_some() && v.selection.scope.group_path.as_deref() == list_group.as_deref() && v.row_reads.hold()
             });
             let w = self.window(list_el, &list_path, estimate, list_scroll.as_ref().map(OwnedScrollCtx::as_ref), list_bound_w, tx, force_all);
             let v = self.virtuals.get_mut(&list_path).expect("windowed");
             all_kept &= keeps::keeps_mounted(v, &list_path, held, w.same, self.focused);
             self.windowed.insert(list_path.clone(), w);
+            if !nested_candidates.is_empty() { outer_meta.push((list_path.clone(), list_scroll, list_group)); }
             kept.push(list_path);
         }
         if !all_kept {
             return false;
         }
-        let commits = self.commits;
-        for list_path in kept {
-            self.windowed.remove(&list_path);
-            let v = self.virtuals.get_mut(&list_path).expect("windowed");
-            let quiet = keeps::replay_kept_rows(v, &list_path, commits);
-            self.kept_lists.push((list_path, quiet));
-        }
+        let meta_refs: Vec<_> = outer_meta.iter().map(|(p, s, g)| keeps::OuterKeepMeta { path: p, scroll: s.as_ref().map(OwnedScrollCtx::as_ref), group: g.as_deref() }).collect();
+        let Some(kept_nested) = keeps::verify_nested_lists(self, &nested_candidates, &meta_refs, tx, force_all) else {
+            return false;
+        };
+        keeps::commit_kept_memo(self, kept, kept_nested);
         true
     }
 
@@ -510,35 +509,31 @@ impl Measurement<'_> {
     #[allow(clippy::too_many_arguments)]
     fn keeps_list_window(&mut self, el: &mut El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, el_bound_w: f32, tx: &Tx, force_all: bool, group: Option<&str>) -> bool {
         let Some(rows_id) = el.cold.virtual_rows.as_ref().map(|r| r.id) else { return false };
-        if force_all
-            || !matches!(self.pass, Pass::First)
-            || !crate::memo::flattened_list(rows_id.get())
-            || !crate::memo::el_flatten_reusable(el)
-        {
+        if force_all || !matches!(self.pass, Pass::First) || !crate::memo::flattened_list(rows_id.get()) || !crate::memo::el_flatten_reusable(el) {
             return false;
         }
-        let prefix = format!("{path}/");
-        if self.virtuals.keys().any(|k| k.starts_with(&prefix)) {
+        let Some(nested_candidates) = keeps::collect_nested_for_list(self, path, tx.relayout) else {
             return false;
-        }
+        };
         let list_group = if el.flags.has(ElFlags::SELECTION_GROUP) { Some(path) } else { group };
         let held = self.virtuals.get(path).is_some_and(|v| {
-            v.mounted.is_some()
-                && v.selection.scope.group_path.as_deref() == list_group
-                && v.row_reads.hold()
+            v.mounted.is_some() && v.selection.scope.group_path.as_deref() == list_group && v.row_reads.hold()
         });
         let w = match self.windowed.remove(path) {
             Some(w) => w,
             None => self.window(el, path, estimate, scroll, el_bound_w, tx, force_all),
         };
-        let commits = self.commits;
         let v = self.virtuals.get_mut(path).expect("windowed");
         if !keeps::keeps_mounted(v, path, held, w.same, self.focused) {
             self.windowed.insert(path.to_owned(), w);
             return false;
         }
-        let quiet = keeps::replay_kept_rows(v, path, commits);
-        self.kept_lists.push((path.to_owned(), quiet));
+        let meta = [keeps::OuterKeepMeta { path, scroll, group: list_group }];
+        let Some(kept_nested) = keeps::verify_nested_lists(self, &nested_candidates, &meta, tx, force_all) else {
+            self.windowed.insert(path.to_owned(), w);
+            return false;
+        };
+        keeps::commit_kept_single(self, path, kept_nested);
         el.cold_mut().virtual_flat = crate::el::VirtualFlat::Reuse(rows_id);
         true
     }
