@@ -281,6 +281,14 @@ impl SessionLockWire {
                 ))
     }
 
+    /// Marks this wire and its shared foreign `Connection` dead without calling into
+    /// `libwayland-client`, so dropping either skips all proxy teardown once `wl_display` fails
+    /// or is closed by winit.
+    pub(crate) fn mark_dead(&mut self) {
+        self.dead = true;
+        self.globals.mark_dead();
+    }
+
     /// True while `unlock_and_destroy` has been sent and `wl_display.sync` is still pending.
     pub(crate) fn is_unlocking(&self) -> bool {
         !self.dead && !self.globals.is_dead() && self.globals.session_lock().is_unlocking()
