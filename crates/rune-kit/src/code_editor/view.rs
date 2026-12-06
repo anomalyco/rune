@@ -1,11 +1,10 @@
 //! Element tree construction and handler wiring for [`super::CodeEditor`].
 
 use std::borrow::Cow;
-use std::rc::Rc;
 
-use rune::{El, MotionIntent, ScrollSpec, Span, Spring, TextEdit, TextHighlight, col, el, row};
-
-use super::bind::KeyFn;
+use rune::{
+    El, KeyHandler, MotionIntent, ScrollSpec, Span, Spring, TextEdit, TextHighlight, col, el, row,
+};
 use super::brackets::find_matching_bracket;
 use super::edit::{EditOptions, handle_code_key};
 use super::gutter::{
@@ -199,7 +198,7 @@ impl CodeEditor {
         }
 
         // Attach interactive handlers when enabled.
-        if !disabled && let Some(bind) = self.bind {
+        if !disabled {
             let edit_opts = EditOptions {
                 indent: self.indent,
                 indent_with_tab: self.indent_with_tab,
@@ -213,70 +212,68 @@ impl CodeEditor {
             let sel_for_key = self.on_selection.clone();
 
             if let Some(lens) = self.lens {
-                field = bind.edit(field, lens);
+                field = field.on_edit_handler(lens);
             }
             if let Some(f) = self.on_submit {
-                field = bind.submit(field, f);
+                field = field.on_submit_handler(f);
             }
-            if user_key.is_some() || (!read_only && lens_for_key.is_some()) {
-                let composed: KeyFn = Rc::new(move |s, ev, tx| {
-                    if let Some(hook) = &user_key && hook(s, ev, tx) {
+            if !read_only && let Some(lens) = lens_for_key {
+                let composed = KeyHandler::from_erased(move |mut s, ev, tx| {
+                    if let Some(hook) = &user_key && hook.call(s.reborrow(), ev, tx) {
                         return true;
                     }
-                    if read_only {
-                        return false;
-                    }
-                    let Some(lens) = &lens_for_key else { return false };
                     let (before_len, before_text_hash, before_sel) = {
-                        let e = lens(s);
+                        let e = lens.call(s.reborrow());
                         (e.text.len(), hash_of(&e.text), (e.anchor, e.focus))
                     };
-                    let handled = handle_code_key(lens(s), ev, edit_opts);
+                    let handled = handle_code_key(lens.call(s.reborrow()), ev, edit_opts);
                     if !handled {
                         return false;
                     }
                     let (text_changed, sel_changed) = {
-                        let e = lens(s);
+                        let e = lens.call(s.reborrow());
                         let tc = e.text.len() != before_len || hash_of(&e.text) != before_text_hash;
                         let sc = (e.anchor, e.focus) != before_sel;
                         (tc, sc)
                     };
                     if text_changed && let Some(f) = &change_for_key {
-                        f(s, tx);
+                        f.call(s.reborrow(), tx);
                     }
                     if sel_changed && let Some(f) = &sel_for_key {
-                        f(s, tx);
+                        f.call(s.reborrow(), tx);
                     }
                     true
                 });
-                field = bind.input_key(field, composed);
+                field = field.on_input_key_handler(composed);
+            } else if let Some(user_key) = user_key {
+                field = field.on_input_key_handler(user_key);
             }
             if let Some(f) = self.on_change {
-                field = bind.input_change(field, f);
+                field = field.on_input_change_handler(f);
             }
             if let Some(f) = self.on_selection {
-                field = bind.input_selection(field, f);
+                field = field.on_input_selection_handler(f);
             }
             if let Some(f) = self.on_input_press {
-                field = bind.input_press(field, f);
+                field = field.on_input_press_handler(f);
             }
             if let Some(f) = self.on_paste {
-                field = bind.input_paste(field, f);
+                field = field.on_input_paste_handler(f);
             }
             if let Some(f) = self.on_copy {
-                field = bind.input_copy(field, f);
+                field = field.on_input_copy_handler(f);
             }
             if let Some(f) = self.on_secondary {
-                field = bind.secondary_press(field, f);
+                field = field.on_secondary_press_local_handler(f);
             }
             if let Some((build_menu, pick_menu)) = self.field_menu {
-                field = bind.field_menu(field, build_menu, pick_menu);
+                field = field.field_menu_handler(build_menu, pick_menu);
             }
             if let Some(f) = self.on_blur {
-                field = bind.focus_lost(field, f);
+                field = field.on_focus_lost_handler(f);
             }
             if let Some(f) = self.on_focus_change {
-                field = bind.focus_change(field, f);
+                field = field.on_focus_change_handler(f);
             }
         }
 

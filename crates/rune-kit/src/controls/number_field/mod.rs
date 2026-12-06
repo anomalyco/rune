@@ -336,6 +336,21 @@ impl NumberField {
         self
     }
 
+    pub(crate) fn on_edit_lens(mut self, lens: NumberFieldLens) -> Self {
+        self.lens = Some(lens);
+        self
+    }
+
+    pub(crate) fn on_change_handler(mut self, handler: NumberFieldValueHandler) -> Self {
+        self.on_change = Some(handler);
+        self
+    }
+
+    pub(crate) fn on_commit_handler(mut self, handler: NumberFieldValueHandler) -> Self {
+        self.on_commit = Some(handler);
+        self
+    }
+
     /// Called whenever the accepted typed value changes (valid edits, clearing an optional field,
     /// stepping, commit clamping, or assistive `SetValue`).
     pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, Option<f64>) + 'static) -> Self {

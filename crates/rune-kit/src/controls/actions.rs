@@ -376,6 +376,10 @@ impl Button {
         self.acts.press_tx(f);
         self
     }
+    pub(crate) fn on_press_handler(mut self, handler: rune::TxHandler) -> Self {
+        self.acts.press_handler(handler);
+        self
+    }
 
     pub fn build(self, k: &Kit) -> El {
         #[allow(deprecated)]
@@ -621,6 +625,10 @@ impl IconButton {
     }
     pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.acts.press_tx(f);
+        self
+    }
+    pub(crate) fn on_press_handler(mut self, handler: rune::TxHandler) -> Self {
+        self.acts.press_handler(handler);
         self
     }
 
