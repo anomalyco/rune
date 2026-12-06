@@ -1,7 +1,8 @@
 //! Redrawing part of a frame: the renderer keeps the window's last frame in a texture of its own
 //! (`Retained`), redraws only the rectangles that changed into it, and copies it to the
 //! drawable (or blits it with a fullscreen triangle without filtering or blending when the
-//! drawable lacks `COPY_DST`, such as WebGL2). wgpu treats a drawable as holding nothing when
+//! drawable lacks `COPY_DST`, such as WebGL2, or on Metal to avoid the AGX blit-encoder pool).
+//! wgpu treats a drawable as holding nothing when
 //! it's acquired (a `LoadOp::Load` into it loads zeros), so the frame can't be drawn over the
 //! drawable itself; the copy or blit costs the GPU a few hundred microseconds where the whole
 //! frame's raster costs milliseconds.
@@ -14,7 +15,10 @@
 //! (`ActivePass::borrowed_within`), so what lands there is exactly what a whole frame draws there.
 
 mod cull;
+mod restore;
 use cull::{Cull, CullScratch, Runs, cycle_cull, rect_to_u32};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use restore::restore_via_copy;
 #[cfg(not(target_arch = "wasm32"))]
 use cull::{PresentBaseline, Units, backdrop_effects_fit_present, gather_bounds, patched_bounds, units};
 
@@ -74,7 +78,7 @@ pub(crate) enum KeptDraw {
 /// What the armed rectangles came to.
 pub(crate) type Drawn = Result<KeptDraw, &'static str>;
 
-/// Cached fullscreen blit pipeline for targets without `COPY_DST`.
+/// Cached fullscreen blit pipeline for targets without `COPY_DST` or preferring render-pass blit.
 struct Blit {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -197,10 +201,11 @@ pub(super) struct DamageState {
     /// The paint and target size `arm_loop` last found the units of, and them.
     #[cfg(not(target_arch = "wasm32"))]
     loop_units: PaintCache<Result<std::sync::Arc<Units>, &'static str>>,
-    /// Whether a run of the armed rectangles holds a layer's scope.
     layers_reached: bool,
+    use_copy: bool,
     clear: [f32; 4],
     drawn: Option<Drawn>,
+    last_restore: restore::RestoreRecord,
     /// The armed rectangles are a loop-only frame's (`arm_loop`), for `RUNE_LOOP_CHECK=2`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) looped: bool,
@@ -225,7 +230,7 @@ impl DamageState {
         self.armed.clear();
         self.armed.shrink_to_fit();
         self.scratch.clear_and_shrink();
-        (self.layers_reached, self.slots) = (false, Slots::Off);
+        (self.layers_reached, self.slots, self.use_copy, self.last_restore) = (false, Slots::Off, false, Default::default());
         #[cfg(not(target_arch = "wasm32"))]
         { (self.loop_units, self.pixel, self.looped, self.present_baseline) = (None, None, false, PresentBaseline::Stale); }
     }
@@ -239,8 +244,7 @@ fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, Dam
         if let Some(r) = d.retained.as_mut() { r.current = false; }
         d.armed.clear();
         d.runs = None;
-        d.layers_reached = false;
-        d.drawn = None;
+        (d.layers_reached, d.use_copy, d.drawn, d.last_restore) = (false, false, None, Default::default());
         #[cfg(not(target_arch = "wasm32"))]
         { d.present_baseline = PresentBaseline::Stale; }
         damage.clear_poison();
@@ -360,8 +364,7 @@ impl Renderer {
         d.armed.extend(rects.iter().take(MAX_RECTS).copied());
         let old_runs = d.runs.take();
         d.scratch.stash_runs(old_runs);
-        d.layers_reached = false;
-        d.clear = clear;
+        (d.layers_reached, d.use_copy, d.clear, d.last_restore) = (false, copy_dst, clear, Default::default());
         d.drawn = Some(Err("drawn by the compositor"));
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.begin_frame();
@@ -657,7 +660,7 @@ impl Renderer {
         } else {
             None
         };
-        let can_copy = dst.usage().contains(wgpu::TextureUsages::COPY_DST)
+        let can_copy = d.use_copy && dst.usage().contains(wgpu::TextureUsages::COPY_DST)
             && d.retained.as_ref().is_some_and(|k| k.texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
         let can_blit = !can_copy
             && d.blit.as_ref().is_some_and(|b| b.format == self.format)
@@ -782,6 +785,7 @@ impl Renderer {
         d.scratch.stash_runs(runs);
         #[cfg(not(target_arch = "wasm32"))]
         if pixel.is_some() { d.pixel = pixel; }
+        d.last_restore.record(can_copy);
         d.drawn = Some(Ok(if partial { KeptDraw::Partial } else { KeptDraw::Whole }));
         true
     }

@@ -1,0 +1,45 @@
+//! Policy for restoring the retained damage texture (`last frame`) into a presentation drawable.
+
+/// Uses `copy_texture_to_texture` when the target has `COPY_DST`, except on Metal where opening
+/// an `MTLBlitCommandEncoder` per frame makes Apple Silicon's AGX driver reserve ~135 MB of extra
+/// physical graphics memory outside Metal's own resource accounting (#4136, #3806).
+///
+/// On Metal, returning `false` routes retained-damage restore through the existing fullscreen
+/// exact-texel `Blit` render pipeline (`textureLoad`, no filtering, no blending), keeping every
+/// frame inside the render pass encoder while matching direct copies byte-for-byte.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) const fn restore_via_copy(usage: wgpu::TextureUsages, backend: wgpu::Backend) -> bool {
+    usage.contains(wgpu::TextureUsages::COPY_DST) && !matches!(backend, wgpu::Backend::Metal)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RestorePath {
+    Copy,
+    Blit,
+}
+
+/// Zero-sized in non-test builds; records which restore path `Renderer::draw_armed_with` executed.
+#[derive(Default)]
+pub(super) struct RestoreRecord(#[cfg(test)] Option<RestorePath>);
+
+impl RestoreRecord {
+    #[inline]
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(super) fn record(&mut self, copied: bool) {
+        #[cfg(test)]
+        {
+            self.0 = Some(if copied { RestorePath::Copy } else { RestorePath::Blit });
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn get(&self) -> Option<RestorePath> {
+        self.0
+    }
+}
+
+#[cfg(test)]
+#[path = "restore_tests.rs"]
+mod tests;
