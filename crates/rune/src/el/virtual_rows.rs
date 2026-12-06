@@ -679,6 +679,11 @@ impl RowSource {
         if let Some(deps) = &self.deps { deps.retain(live); }
     }
 
+    #[inline]
+    pub(crate) fn is_tracked(&self) -> bool {
+        self.tracked
+    }
+
     pub(crate) fn new<S: 'static>(
         count: usize,
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,

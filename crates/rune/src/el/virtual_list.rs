@@ -114,7 +114,7 @@ pub(crate) struct VirtualList {
     /// `El::no_scroll_anchor` on the virtual list or its scroll viewport: disables anchoring.
     pub no_anchor: bool,
     pub anchor: Option<(String, f32)>,
-    anchor_offset: Option<f32>,
+    pub(crate) anchor_offset: Option<f32>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
     /// The visible row range last sent to `El::on_visible_rows`.

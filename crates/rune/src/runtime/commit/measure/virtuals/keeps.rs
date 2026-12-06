@@ -126,6 +126,7 @@ pub(super) struct NestedSnapshot {
     after: f32,
     pinned_header: Option<usize>,
     anchor: Option<(String, f32)>,
+    anchor_offset: Option<f32>,
 }
 
 impl NestedSnapshot {
@@ -135,6 +136,7 @@ impl NestedSnapshot {
         v.after = self.after;
         v.pinned_header = self.pinned_header;
         v.anchor = self.anchor;
+        v.anchor_offset = self.anchor_offset;
     }
 }
 
@@ -270,6 +272,7 @@ pub(super) fn verify_nested_lists(
             after: v.after,
             pinned_header: v.pinned_header,
             anchor: v.anchor.take(),
+            anchor_offset: v.anchor_offset,
         };
         let budget = v.indexed && m.pass.spreads_rows() && !tx.commit.lands();
         let shown = std::mem::take(&mut v.shown);
@@ -344,11 +347,7 @@ fn precheck_nested(
         return None;
     }
     let rows = v.selection.pins.source().and_then(|s| s.rebuild())?;
-    if rows.count != v.keys.len() || rows.deps.is_none() || !v.row_reads.hold() {
-        return None;
-    }
-    let committed_cross = Some(if v.horizontal { inner_node.local.h } else { inner_node.local.w });
-    if !v.nested_heights_hold(env, committed_cross, m.state_unchanged) {
+    if rows.count != v.keys.len() || rows.deps.is_none() || !rows.is_tracked() || !v.row_reads.hold() {
         return None;
     }
     if v.is_grid() {
@@ -390,7 +389,18 @@ fn precheck_nested(
     {
         return None;
     }
-    if !ancestor_chain_valid(m, outer_idx, inner_idx, scroll_idx, v, scroll_spec, scroll_node, outer.scroll) {
+    let shared_scroll_cross_bound = ancestor_chain_valid(
+        m,
+        outer_idx,
+        inner_idx,
+        scroll_idx,
+        v,
+        scroll_spec,
+        scroll_node,
+        outer.scroll,
+    )?;
+    let committed_cross = Some(if v.horizontal { inner_node.local.h } else { inner_node.local.w });
+    if !v.nested_heights_hold(env, committed_cross, shared_scroll_cross_bound, m.state_unchanged) {
         return None;
     }
     if !m.state_unchanged && v.keys_version.is_none() {
@@ -415,6 +425,9 @@ fn precheck_nested(
     Some((raw_offset, held))
 }
 
+/// Validates the live ancestor chain from `inner_idx` up to `outer_idx`. Returns `Some(None)` when
+/// an independent inner `.scroll(..)` owns `v`, or `Some(Some(cross_bound))` when `v` shares
+/// `outer_scroll` (carrying the new frame's cross-axis bound for `nested_heights_hold`).
 #[allow(clippy::too_many_arguments)]
 fn ancestor_chain_valid(
     m: &super::Measurement<'_>,
@@ -425,7 +438,7 @@ fn ancestor_chain_valid(
     scroll_spec: crate::el::ScrollSpec,
     scroll_node: &super::Node,
     outer_scroll: Option<super::ScrollCtx<'_>>,
-) -> bool {
+) -> Option<Option<f32>> {
     let mut child = inner_idx;
     let mut steps = 0usize;
     let mut first_scroll: Option<usize> = None;
@@ -433,19 +446,15 @@ fn ancestor_chain_valid(
     loop {
         steps += 1;
         if steps > m.nodes.len() {
-            return false;
+            return None;
         }
-        let Some(p) = m.nodes[child].parent else {
-            return false;
-        };
-        let Some(pn) = m.nodes.get(p) else {
-            return false;
-        };
+        let p = m.nodes[child].parent?;
+        let pn = m.nodes.get(p)?;
         if pn.is_moved_stub()
             || pn.virtual_items
             || m.layout.mounted_node_index(pn.id.0) != Some(p)
         {
-            return false;
+            return None;
         }
         // Check `.scroll(..)` before `virtual_list`, matching `window_tree` where an element with
         // both starts a fresh non-nested `ScrollCtx` for its children.
@@ -453,16 +462,13 @@ fn ancestor_chain_valid(
             first_scroll = Some(p);
         }
         if pn.virtual_list {
-            let Some(row_key) = m.nodes[child].key.as_deref() else {
-                return false;
-            };
-            let Some(pv) = m.virtuals.get(&pn.path) else {
-                return false;
-            };
+            let row_key = m.nodes[child].key.as_deref()?;
+            let pv = m.virtuals.get(&pn.path)?;
             if !pv.shown.contains(row_key)
                 || !pv.index_of(row_key).is_some_and(|i| pv.is_mounted(i))
+                || !pv.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|r| r.is_tracked())
             {
-                return false;
+                return None;
             }
             if first_scroll.is_none() {
                 nested_before_scroll = true;
@@ -474,17 +480,21 @@ fn ancestor_chain_valid(
         child = p;
     }
     match first_scroll {
-        Some(fs) => fs == scroll_idx && nested_before_scroll == v.nested,
+        Some(fs) => (fs == scroll_idx && nested_before_scroll == v.nested).then_some(None),
         None => {
-            v.nested
-                && scroll_idx < outer_idx
-                && outer_scroll.is_some_and(|osc| {
-                    osc.path == v.scroll_path
-                        && osc.sticky == scroll_spec.stick_bottom
-                        && osc.axes == scroll_node.scroll_axes
-                        && osc.no_anchor == scroll_node.scroll_edges.no_anchor
-                        && osc.resize_proportion == scroll_node.scroll_edges.resize_proportion
-                })
+            if !v.nested || scroll_idx >= outer_idx {
+                return None;
+            }
+            let osc = outer_scroll?;
+            if osc.path != v.scroll_path
+                || osc.sticky != scroll_spec.stick_bottom
+                || osc.axes != scroll_node.scroll_axes
+                || osc.no_anchor != scroll_node.scroll_edges.no_anchor
+                || osc.resize_proportion != scroll_node.scroll_edges.resize_proportion
+            {
+                return None;
+            }
+            Some(Some(if v.horizontal { osc.bound } else { osc.bound_w }))
         }
     }
 }

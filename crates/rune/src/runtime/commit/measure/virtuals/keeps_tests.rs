@@ -737,3 +737,151 @@ fn deeply_nested_three_levels_keep_and_offscreen_focus_rebuilds_and_outer_sticky
     assert_eq!(std::mem::size_of::<El>(), 192);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
+
+#[test]
+fn nested_virtual_rows_inside_plain_memo_updates_on_raw_tracked_change() {
+    struct State {
+        counter: Tracked<u32>,
+        live_val: Tracked<u32>,
+        inner_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().children([
+            region("hdr", || text(format!("c={}", *s.counter)).h(20.0).font(TextStyle::new(12.0, 400.0))),
+            region("tl", || {
+                col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                    col().key("outer").w_full().growth(GrowthSpec::default()).virtual_rows(
+                        2,
+                        100.0,
+                        |_: &State, i| Cow::Owned(format!("o-{i}")),
+                        |_: &State, i| {
+                            if i == 0 {
+                                // Plain `memo` pauses `Tracked` recording (`RowSource::tracked == false`).
+                                memo("plain-card", 0u32, || {
+                                    col().w_full().h(100.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                                        col().key("inner").w_full().growth(GrowthSpec::default()).virtual_rows(
+                                            4,
+                                            20.0,
+                                            |_: &State, j| Cow::Owned(format!("r-{j}")),
+                                            |s: &State, j| {
+                                                s.inner_builds.set(s.inner_builds.get() + 1);
+                                                let v = if j == 0 { *s.live_val } else { 0 };
+                                                text(format!("Live={v}")).h(20.0).font(TextStyle::new(11.0, 400.0))
+                                            },
+                                        ),
+                                    )
+                                })
+                            } else {
+                                text("Other").h(30.0).font(TextStyle::new(11.0, 400.0))
+                            }
+                        },
+                    ),
+                )
+            }),
+        ])
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            counter: Tracked::new(0),
+            live_val: Tracked::new(1),
+            inner_builds: Rc::new(Cell::new(0)),
+        },
+        view,
+        (400.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    rt.update(|s, _| *s.counter += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(has_text(&rt, "Live=1"));
+
+    rt.state.inner_builds.set(0);
+    rt.update(|s, _| *s.live_val = 99);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.inner_builds.get() > 0, "untracked nested RowSource inside plain memo must not be reused across Tracked change");
+    assert!(has_text(&rt, "Live=99"), "nested virtual_rows inside plain memo must reflect updated Tracked value");
+}
+
+#[test]
+fn shared_scroll_cross_axis_bound_change_invalidates_nested_known_heights_same_frame() {
+    struct State {
+        counter: Tracked<u32>,
+        vp_w: Tracked<f32>,
+        outer_builds: Rc<Cell<usize>>,
+        inner_builds: Rc<Cell<usize>>,
+        height_calls: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let w = *s.vp_w;
+        col().w_full().h_full().children([
+            region("hdr", || text(format!("c={}", *s.counter)).h(20.0).font(TextStyle::new(12.0, 400.0))),
+            col().key("shared-vp").w(w).grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                region("tl", || {
+                    col().w_full().growth(GrowthSpec::default()).virtual_rows(
+                        1,
+                        100.0,
+                        |_: &State, _| Cow::Borrowed("o-0"),
+                        |s: &State, _| {
+                            s.outer_builds.set(s.outer_builds.get() + 1);
+                            col().w_full().child(
+                                col()
+                                    .key("shared-h")
+                                    .w_full()
+                                    .growth(GrowthSpec::default())
+                                    .virtual_rows(
+                                        12,
+                                        20.0,
+                                        |_: &State, j| Cow::Owned(format!("sh-{j}")),
+                                        |s: &State, j| {
+                                            s.inner_builds.set(s.inner_builds.get() + 1);
+                                            text(format!("SH {j}")).h(20.0).font(TextStyle::new(11.0, 400.0))
+                                        },
+                                    )
+                                    .virtual_row_heights(|s: &State, _| {
+                                        s.height_calls.set(s.height_calls.get() + 1);
+                                        Some(24.0)
+                                    })
+                                    .virtual_row_heights_version(1),
+                            )
+                        },
+                    )
+                }),
+            ),
+        ])
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            counter: Tracked::new(0),
+            vp_w: Tracked::new(400.0),
+            outer_builds: Rc::new(Cell::new(0)),
+            inner_builds: Rc::new(Cell::new(0)),
+            height_calls: Rc::new(Cell::new(0)),
+        },
+        view,
+        (480.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    rt.update(|s, _| *s.counter += 1);
+    rt.frame(1.0 / 60.0);
+
+    // Unrelated commit keeps outer, inner, and known-heights stamp.
+    rt.state.outer_builds.set(0);
+    rt.state.inner_builds.set(0);
+    rt.state.height_calls.set(0);
+    rt.update(|s, _| *s.counter += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.outer_builds.get(), 0);
+    assert_eq!(rt.state.inner_builds.get(), 0);
+    assert_eq!(rt.state.height_calls.get(), 0);
+
+    // Non-relayout explicit width change on the shared outer scroll container must invalidate on
+    // frame N (not frame N+1).
+    rt.update(|s, _| *s.vp_w = 280.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.height_calls.get() > 0, "shared outer scroll cross-axis bound change must re-sync virtual_row_heights on frame N");
+}

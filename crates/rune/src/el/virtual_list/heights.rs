@@ -210,6 +210,7 @@ impl VirtualList {
         &self,
         env: VirtualParkEnv,
         committed_cross: Option<f32>,
+        shared_scroll_cross_bound: Option<f32>,
         state_unchanged: bool,
     ) -> bool {
         if !self.heights_cache.has_callback {
@@ -221,10 +222,12 @@ impl VirtualList {
         let cross_bits = committed_cross
             .filter(|&c| c > 0.0 && c.is_finite())
             .map(norm_f32_bits);
-        let viewport_match = if self.horizontal {
+        let bounds_match = if self.horizontal {
             stamp.bound_bits.1 == env.viewport_bits.1
+                && shared_scroll_cross_bound.is_none_or(|b| stamp.bound_bits.0 == norm_f32_bits(b))
         } else {
             stamp.bound_bits.2 == env.viewport_bits.0
+                && shared_scroll_cross_bound.is_none_or(|b| stamp.bound_bits.1 == norm_f32_bits(b))
         };
         stamp.item_count == self.keys.len()
             && stamp.grid_cols == self.grid_cols
@@ -234,7 +237,7 @@ impl VirtualList {
             && stamp.languages_gen == env.languages_gen
             && stamp.icon_swap == env.icon_swap
             && stamp.text_epoch == env.text_epoch
-            && viewport_match
+            && bounds_match
             && cross_bits.is_some()
             && stamp.committed_cross_bits == cross_bits
             && (stamp.version.is_some() || state_unchanged)
