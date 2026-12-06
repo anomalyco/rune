@@ -552,6 +552,14 @@ fn scroll_to_glide_composes_hand_and_no_pre_jump_and_preserves_sizes() {
     });
     assert!(rt.frame(0.0));
     assert_eq!(scroll_state(&rt, "scroll").offset, 0.0, "hand + pre_jump(false) stays at 0 on frame(0.0)");
+    // rt.update rebuilt the view's on_scroll_offset closure while pre_jump(false) kept offset at 0,
+    // so the new handler's stationary frame(0.0) report is ScrollSource::None.
+    assert_eq!(
+        *rt.state.sources.borrow(),
+        [crate::ScrollSource::None],
+        "frame(0.0) without motion reports ScrollSource::None for the rebuilt handler",
+    );
+    rt.state.sources.borrow_mut().clear();
 
     for _ in 0..4 {
         assert!(rt.frame(DT));
@@ -562,9 +570,9 @@ fn scroll_to_glide_composes_hand_and_no_pre_jump_and_preserves_sizes() {
     rt.frame(DT);
     assert!(rt.state.clicks.is_empty(), "hand(true) cancels held press inside scrolled viewport");
     let sources = rt.state.sources.borrow().clone();
-    assert!(!sources.is_empty());
+    assert_eq!(sources.len(), 5, "every timed glide frame notifies on_scroll_offset: {sources:?}");
     assert!(
         sources.iter().all(|&src| src == crate::ScrollSource::Direct),
-        "hand(true) reports ScrollSource::Direct: {sources:?}",
+        "hand(true) reports ScrollSource::Direct on timed glide frames: {sources:?}",
     );
 }
