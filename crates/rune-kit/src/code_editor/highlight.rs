@@ -12,7 +12,7 @@ use crate::budget::Budget;
 use crate::syntax::{Highlighter, SyntaxTheme, hash_of};
 
 /// Maximum bytes retained in the resolved-span cache beyond the last two commits.
-const SPAN_CACHE_BYTES: usize = 2 << 20;
+const SPAN_CACHE_BYTES: usize = 1 << 20;
 
 /// A custom span highlighter callback returning [`rune::Span`] ranges for a buffer.
 pub type HighlightSpanFn = dyn Fn(&str) -> Vec<Span>;

@@ -37,7 +37,7 @@ fn dropped_thumbnails_sharing_page_with_persistent_image_are_reclaimed() {
     let bytes_after_rest: usize = atlas.pages.iter().map(|p| p.data.len()).sum();
     assert_eq!(atlas.pages.len(), 1);
     assert_eq!(atlas.slots.len(), 1, "rest must forget dropped thumbnails on shared pages");
-    assert_eq!(bytes_after_rest, 1024 * 128 * 4, "rest shrinks page 0 back to 128 rows (512 KiB)");
+    assert_eq!(bytes_after_rest, 1024 * IMAGE_PAGE_START_ROWS as usize * 4, "rest shrinks page 0 back to IMAGE_PAGE_START_ROWS (256 KiB)");
     assert_eq!(atlas.place(&persistent, [64.0; 2]), Some(persistent_placed));
     let [x, y, ..] = persistent_placed.rect;
     let off = ((y * atlas.pages[0].width + x) * 4) as usize;
@@ -68,7 +68,7 @@ fn variable_size_dropped_thumbnails_coalesce_empty_bands_without_growing_pages()
     atlas.rest();
     assert_eq!(atlas.pages.len(), 1);
     assert_eq!(atlas.slots.len(), 1);
-    assert_eq!(atlas.pages[0].height, 128);
+    assert_eq!(atlas.pages[0].height, IMAGE_PAGE_START_ROWS);
 }
 
 #[test]

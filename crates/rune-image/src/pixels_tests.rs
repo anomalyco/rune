@@ -795,14 +795,14 @@ fn empty_middle_shelf_page_frees_buffer_and_reuses_cleanly() {
     assert_eq!(atlas.pages[0].dirty, Some((0, atlas.pages[0].height)));
     assert_eq!(atlas.pages[2].dirty, Some((0, atlas.pages[2].height)));
 
-    // A new 64x64 image reuses the freed middle page at its initial 128-row height, while page 0
+    // A new 64x64 image reuses the freed middle page at its initial start-row height, while page 0
     // and page 2 keep their placed slots and pixels intact.
     let reused = Pixels::new();
     reused.set(64, 64, [77, 88, 99, 255].repeat(64 * 64));
     let reused_placed = atlas.place(&reused, [64.0; 2]).unwrap();
     assert_eq!(reused_placed.page, 1);
     assert_eq!(reused_placed.rect, [0, 0, 64, 64]);
-    assert_eq!(atlas.pages[1].height, 128);
+    assert_eq!(atlas.pages[1].height, crate::atlas::IMAGE_PAGE_START_ROWS);
     assert_eq!(&atlas.pages[1].data[..4], &[77, 88, 99, 255]);
     assert_eq!(atlas.place(&p0[0], [512.0; 2]), Some(p0_placed[0]));
     assert_eq!(atlas.place(&p2, [64.0; 2]), Some(p2_placed));

@@ -19,11 +19,11 @@ pub(crate) const CONTENDED_TURN_FRAMES: usize = 4;
 /// Idle timeout before the shared `rune-anim` thread exits and drops all open decoders.
 const IDLE_EXIT: Duration = Duration::from_secs(3);
 /// Most decoders kept open at once; opening another closes the least recently used.
-pub(crate) const MAX_DECODERS: usize = 32;
+pub(crate) const MAX_DECODERS: usize = 16;
 /// Most decoded canvas bytes open decoders hold at once; opening another closes the least
 /// recently used until it fits. A decoder bigger than this alone stays open by itself, since
 /// its animation can't play without it.
-pub(crate) const MAX_DECODER_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_DECODER_BYTES: usize = 64 * 1024 * 1024;
 /// Full-canvas RGBA buffers a codec keeps between frames: the composited canvas, and the
 /// previous one an APNG `dispose_op` restores.
 const CODEC_CANVASES: usize = 2;

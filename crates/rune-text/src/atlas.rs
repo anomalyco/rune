@@ -77,7 +77,7 @@ pub(super) struct AtlasGlyph {
 /// Steady-state shelf pages (page 0 + one secondary page for ping-pong eviction).
 pub(super) const MAX_STEADY_PAGES: usize = 2;
 /// Hard ceiling on total glyph atlas pages if a single frame or unframed loop overflows.
-pub(super) const MAX_OVERFLOW_PAGES: usize = 8;
+pub(super) const MAX_OVERFLOW_PAGES: usize = 6;
 /// Blank entries (spaces) a page eviction keeps: they sit on no page, so an eviction leaves them
 /// until there are more than this, then drops them all.
 pub(super) const MAX_BLANKS: usize = 2048;
@@ -85,7 +85,7 @@ pub(super) const MAX_BLANKS: usize = 2048;
 /// no page too, so an eviction leaves them until there are more than this, then drops them all.
 pub(super) const MAX_EMPTY_ICONS: usize = 1024;
 /// CPU byte budget for cached RGBA colour glyphs (`color_pixels`) before frame-boundary eviction.
-pub(super) const COLOR_GLYPH_BUDGET: usize = 16 * 1024 * 1024;
+pub(super) const COLOR_GLYPH_BUDGET: usize = 8 * 1024 * 1024;
 
 /// A shelf's use, relative to the frame now in progress: `LastFrame` means it drew a frame ago
 /// and has not been asked for anything since.

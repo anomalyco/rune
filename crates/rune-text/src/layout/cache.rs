@@ -165,20 +165,21 @@ impl<T> Entry<T> {
 const LAYOUT_PER_BYTE: usize = 64;
 const LAYOUT_BASE: usize = 2048;
 
-/// Heap bytes of layouts kept after the commits that used them, so a view shown again after a
+/// Heap bytes of `layouts` kept after the commits that used them, so a view shown again after a
 /// while (an inactive tab or a list returned to from a grid someone browsed) doesn't reshape:
-/// about 6,000 short labels or 256 KB of paragraphs. `TextSystem::rest` trims stale layouts when
+/// about 3,000 short labels or 128 KB of paragraphs. `TextSystem::rest` trims stale layouts when
 /// the window idles.
-pub(crate) const STALE_BYTES: usize = 16 << 20;
+pub(crate) const STALE_BYTES: usize = 8 << 20;
+/// Stale byte budget for by-paragraph editor layouts (`TextSystem::paragraphs`).
+pub(crate) const STALE_PARAGRAPH_BYTES: usize = 4 << 20;
+/// Stale byte budget for middle/tail-elided single-line labels (`TextSystem::elisions`).
+pub(crate) const STALE_ELISION_BYTES: usize = 2 << 20;
+/// Stale byte budget for inline `RunLayout` entries (`TextSystem::runs`).
+pub(crate) const STALE_RUN_BYTES: usize = 2 << 20;
 
-/// Drops what `cache` hasn't used in the last two commits once it outgrows [`STALE_BYTES`],
+/// Drops what `cache` hasn't used in the last two commits once it outgrows `budget` bytes,
 /// least recently used first. A view's layouts all share the commit it was last shown in, so
 /// that commit's are kept while the budget lasts rather than all dropped together.
-fn evict<T>(cache: &mut Cache<T>, g: u32) {
-    evict_to(cache, g, STALE_BYTES);
-}
-
-/// [`evict`] to `budget` bytes of stale layouts.
 fn evict_to<T>(cache: &mut Cache<T>, g: u32, budget: usize) {
     // Stale bytes are a subset of all cached bytes; skip the bucket scan when the whole cache fits.
     if cache.total_bytes() <= budget as u64 {
@@ -236,19 +237,19 @@ impl TextSystem {
             self.paragraphs.retain(|_, e| e.used == g || !gone.contains(&e.shape));
             self.superseded.clear();
         }
-        evict(&mut self.layouts, g);
-        evict(&mut self.paragraphs, g);
+        evict_to(&mut self.layouts, g, STALE_BYTES);
+        evict_to(&mut self.paragraphs, g, STALE_PARAGRAPH_BYTES);
         self.last_paragraphs = None;
         self.last_diff = None;
         self.line_scan = None;
-        // `superseded` and `evict` only remove entries; every mid-commit removal keeps `shapes`
+        // `superseded` and `evict_to` only remove entries; every mid-commit removal keeps `shapes`
         // consistent (`layout_live` checks `prev` still exists, and in-place re-break updates
         // `shape_key` to its new `key`), so skip scanning `shapes` when no layout left.
         if self.layouts.len() < layouts_before {
             retain_shapes(&mut self.shapes, &self.layouts);
         }
-        evict(&mut self.elisions, g);
-        evict(&mut self.runs, g);
+        evict_to(&mut self.elisions, g, STALE_ELISION_BYTES);
+        evict_to(&mut self.runs, g, STALE_RUN_BYTES);
         self.generation = g.wrapping_add(1);
     }
 

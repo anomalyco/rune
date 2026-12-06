@@ -16,9 +16,9 @@ use super::anim;
 use crate::{Icon, TextSystem};
 
 /// CPU bytes of colour icon images kept before images unused last frame are dropped.
-const BUDGET: usize = 4 * 1024 * 1024;
+const BUDGET: usize = 2 * 1024 * 1024;
 /// Images kept, those that failed to rasterize included, before those unused last frame are dropped.
-const MAX_IMAGES: usize = 1024;
+const MAX_IMAGES: usize = 512;
 
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 

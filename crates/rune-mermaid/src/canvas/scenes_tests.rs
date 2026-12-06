@@ -208,3 +208,31 @@ fn settled_epoch_allows_unchanged_and_cold_init_only() {
     assert_eq!(settled_epoch(0, 2), None);
     assert_eq!(settled_epoch(1 << 63, (1 << 63) + 1), None);
 }
+
+#[test]
+fn stale_scenes_evict_by_commit_age_on_insert() {
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    let mut commit = || {
+        rt.invalidate();
+        rt.frame(0.01);
+    };
+    let style = DiagramStyle::neutral(true);
+    let old_k = Lookup::new("graph TD\n  Old", &style, None, false);
+    let warm_k = Lookup::new("graph TD\n  Warm", &style, None, false);
+    let fresh_k = Lookup::new("graph TD\n  Fresh", &style, None, false);
+
+    commit();
+    let mut c = Cache::default();
+    c.insert(&old_k, none());
+    c.insert(&warm_k, none());
+    for step in 0..=STALE_COMMITS {
+        commit();
+        if step == STALE_COMMITS / 2 {
+            assert!(c.get(&warm_k).is_some());
+        }
+    }
+    c.insert(&fresh_k, none());
+    assert!(!c.contains(&old_k), "scene unused past STALE_COMMITS is evicted");
+    assert!(c.contains(&warm_k), "recently used scene stays cached");
+    assert!(c.contains(&fresh_k));
+}

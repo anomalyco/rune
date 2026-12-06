@@ -13,13 +13,13 @@ mod store_tests;
 /// Texels per row of the store's texture.
 #[doc(hidden)]
 pub const WIDTH: u32 = 1024;
-/// Rows the store may fill (64 MB of texels) before it starts again.
-const MAX_ROWS: u32 = 4096;
+/// Rows the store may fill (32 MiB of texels) before it starts again.
+const MAX_ROWS: u32 = 2048;
 /// Hard cap on entries in `OutlineStore::glyphs` (both outlined glyphs and cached `None` misses).
-const MAX_GLYPHS: usize = 65_536;
+const MAX_GLYPHS: usize = 32_768;
 /// Cap on cached `None` (empty/failed) entries before pruning them in place without invalidating
 /// live GPU outline records.
-const MAX_EMPTY_GLYPHS: usize = 16_384;
+const MAX_EMPTY_GLYPHS: usize = 8_192;
 
 /// A glyph outline: font, face index, glyph, variation coordinates, synthetic oblique, and the
 /// ppem its TrueType hints ran at (f32 bits; 0 for the design outline).
@@ -86,17 +86,8 @@ pub struct OutlineStore {
 
 impl Default for OutlineStore {
     fn default() -> Self {
-        OutlineStore {
-            texels: vec![[0; 4]; WIDTH as usize],
-            used: 1,
-            glyphs: Default::default(),
-            empty_glyphs: 0,
-            hints: Default::default(),
-            dirty: None,
-            full: false,
-            support: Support::Untried,
-            max_rows: MAX_ROWS,
-        }
+        // Grown lazily on first `push` so measure-only and non-outline text systems allocate 0 B.
+        Self::empty()
     }
 }
 

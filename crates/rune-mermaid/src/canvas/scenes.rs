@@ -19,9 +19,11 @@ use crate::layout::steady;
 use crate::{DiagramStyle, Hover, try_scene};
 
 /// Scenes kept at most.
-pub(crate) const CACHE_LEN: usize = 32;
+pub(crate) const CACHE_LEN: usize = 24;
 /// Estimated bytes of scenes kept, unless one scene alone is larger.
-pub(crate) const CACHE_BYTES: usize = 8 << 20;
+pub(crate) const CACHE_BYTES: usize = 4 << 20;
+/// Commits an unused scene stays cached during sustained drawing before active eviction.
+const STALE_COMMITS: u64 = 128;
 
 /// What a scene is kept by.
 #[derive(Clone, Copy)]
@@ -139,7 +141,10 @@ impl Cache {
 
     /// Keeps `built` for `k`, estimated at `bytes`, making room for it.
     pub(crate) fn insert_sized(&mut self, k: &Lookup<'_>, built: Built, bytes: usize) {
-        self.entries.retain(|e| !e.superseded_by(k));
+        let now = rune::commit_generation();
+        self.entries.retain(|e| {
+            !e.superseded_by(k) && !(now > 0 && e.commit > 0 && now.saturating_sub(e.commit) > STALE_COMMITS)
+        });
         self.recount();
         while !self.entries.is_empty() && (self.entries.len() >= CACHE_LEN || self.bytes + bytes > CACHE_BYTES) {
             let oldest = self.entries.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i);
