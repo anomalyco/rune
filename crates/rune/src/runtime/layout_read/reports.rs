@@ -12,10 +12,11 @@ impl RuntimeCore {
     }
 
     /// The host's window content moved to `origin`, its top-left in global screen points.
-    /// Queues `on_screen_layout` for the elements that moved with it; true when it queued any,
-    /// so the host draws a frame to deliver them. A window move is outside feedback, like a
-    /// scroll, so it reopens layout feedback (see the module docs).
+    /// Non-finite coordinates are ignored. Queues `on_screen_layout` for the elements that moved
+    /// with it; true when it queued any, so the host draws a frame to deliver them. A window move
+    /// is outside feedback, like a scroll, so it reopens layout feedback (see the module docs).
     pub(crate) fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
+        if !origin.0.is_finite() || !origin.1.is_finite() { return false; }
         if !self.host.set_window_origin(origin) { return false; }
         self.commit.step_feedback(FeedbackEvent::Reopened);
         self.report_rects(false, true)

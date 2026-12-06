@@ -199,8 +199,47 @@ impl<S: 'static> Runtime<S> {
         self.with_scoped_driver(|core, app| core.measure_content(app))
     }
 
+    /// The window's content top-left in global screen points (y down from the primary display's
+    /// top-left), defaulting to `(0.0, 0.0)` until set by a host or
+    /// [`set_window_origin`](Self::set_window_origin).
     #[inline(always)]
-    pub(crate) fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
+    pub fn window_origin(&self) -> (f32, f32) { self.core().host.window_origin() }
+
+    /// Tells the runtime that the host's window content moved to `origin`, its top-left in global
+    /// screen points (y down from the primary display's top-left; negative coordinates are valid
+    /// for displays positioned left of or above the primary display).
+    ///
+    /// Called by native hosts when a window opens or moves, and by headless tests exercising
+    /// [`El::on_screen_layout`](crate::El::on_screen_layout). Reopens layout feedback and queues
+    /// `on_screen_layout` callbacks for laid-out elements whose screen rect moved past half a
+    /// point (delivered on the next [`frame`](Self::frame), coalescing repeated moves before a
+    /// frame to the latest origin). Returns `true` when at least one callback was queued, so a
+    /// host knows to draw a frame. Unchanged or non-finite coordinates are ignored and return
+    /// `false`.
+    ///
+    /// This updates only the logical screen-point origin reported to `El::on_screen_layout`; call
+    /// [`set_window_pixels`](Self::set_window_pixels) as well when a test also reads physical
+    /// desktop-pixel coordinates such as [`Drag::screen_point`](crate::Drag::screen_point).
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// # fn view(_: &Option<[f32; 4]>, _: &mut Cx<Option<[f32; 4]>>) -> El {
+    /// #     el().key("root").w_full().h_full()
+    /// #         .on_screen_layout(|s: &mut Option<[f32; 4]>, r| *s = Some(r))
+    /// # }
+    /// let mut rt = Runtime::new(None, view, (200.0, 100.0), Env::new(true, 1.0));
+    /// assert_eq!(rt.window_origin(), (0.0, 0.0));
+    /// rt.frame(0.0);
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, Some([0.0, 0.0, 200.0, 100.0]));
+    ///
+    /// assert!(rt.set_window_origin((320.0, -140.0)));
+    /// assert_eq!(rt.window_origin(), (320.0, -140.0));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, Some([320.0, -140.0, 200.0, 100.0]));
+    /// ```
+    #[inline(always)]
+    pub fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
         self.core_mut().set_window_origin(origin)
     }
 }
