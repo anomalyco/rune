@@ -10,7 +10,7 @@ use winit::event::WindowEvent;
 use winit::keyboard::ModifiersState;
 
 use super::{
-    LatchedEvent, LatchedWakeAction, LostSurfaceAction, classify_latched_wake_event,
+    LatchedEvent, LatchedWakeAction, LostSurfaceAction, RecoverLossWake, classify_latched_wake_event,
     classify_latched_window_event, decide_lost_surface, publish_and_wake,
 };
 use crate::app::{SharedCore, WindowRequest};
@@ -65,7 +65,9 @@ fn installing_a_reattached_gpu_attaches_and_rearms_the_window_terminal_latch() {
     let gpu = Arc::new(Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty()).expect("display wgpu device"));
     let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut slot = None;
-    crate::window::host::create::install_gpu(&mut slot, &tl, Arc::clone(&gpu), renderer);
+    let mut recover_wake = RecoverLossWake::new(&shared);
+    crate::window::host::create::install_gpu(&mut slot, &tl, &mut recover_wake, true, Arc::clone(&gpu), renderer);
+    assert!(!recover_wake.is_armed(), "Terminal policy must not register a Recover wake hook");
     assert!(slot.as_ref().is_some_and(|(installed, _)| Arc::ptr_eq(installed, &gpu)));
 
     gpu.device.destroy();
@@ -800,4 +802,186 @@ fn finalize_present_retries_marks_loss_and_clears_on_healthy_present() {
     assert!(finalize_present_retries(false, &mut retries), "healthy present settles recovery");
     assert!(!retries.recovery_paint_due(false, false));
     assert_eq!(retries.failures(t0), 1, "healthy present does not reset loss count");
+}
+
+fn counted_shared() -> (Arc<SharedCore>, Arc<AtomicUsize>) {
+    let shared = Arc::new(SharedCore::default());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&wakes);
+    shared.connect(Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    wakes.store(0, Ordering::SeqCst);
+    let _initial = shared.take_window();
+    (shared, wakes)
+}
+
+#[test]
+fn recover_loss_wake_wakes_visible_window_once_and_skips_hidden_closed_dropped_and_terminal() {
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let gpu1 = Arc::new(
+        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+            .expect("display wgpu device 1"),
+    );
+    let gpu2 = Arc::new(
+        Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+            .expect("display wgpu device 2"),
+    );
+    let recover = TerminalLoss::new(GpuLossPolicy::Recover, None);
+
+    // 1. Visible Recover window: binding twice deduplicates cleanly.
+    let (visible_shared, visible_wakes) = counted_shared();
+    let mut visible_wake = RecoverLossWake::new(&visible_shared);
+    let mut slot = None;
+    for _ in 0..2 {
+        let renderer = Renderer::new(&gpu1.device, OFFSCREEN_FORMAT);
+        crate::window::host::create::install_gpu(
+            &mut slot,
+            &recover,
+            &mut visible_wake,
+            true,
+            Arc::clone(&gpu1),
+            renderer,
+        );
+    }
+    assert!(visible_wake.is_armed());
+    assert_eq!(gpu1.recover_wake_count(), 1);
+
+    // 2. Hidden Recover window (active = false): does not arm or wake while hidden.
+    let (hidden_shared, hidden_wakes) = counted_shared();
+    let mut hidden_wake = RecoverLossWake::new(&hidden_shared);
+    hidden_wake.bind(false, &recover, &gpu1);
+    assert!(!hidden_wake.is_armed());
+
+    // 3. Previously visible window that hid/closed via disconnect(): unregistered before loss.
+    let (closed_shared, closed_wakes) = counted_shared();
+    let mut closed_wake = RecoverLossWake::new(&closed_shared);
+    closed_wake.bind(true, &recover, &gpu1);
+    closed_wake.disconnect();
+    assert!(!closed_wake.is_armed());
+
+    // 4. Dropped RecoverLossWake: unregistered automatically on drop.
+    let (dropped_shared, dropped_wakes) = counted_shared();
+    {
+        let mut temp = RecoverLossWake::new(&dropped_shared);
+        temp.bind(true, &recover, &gpu1);
+    }
+
+    // 5. Dropped SharedCore: hook holds Weak and neither leaks SharedCore nor panics on loss.
+    let (weak_shared, weak_wake) = {
+        let (sc, _) = counted_shared();
+        let mut rw = RecoverLossWake::new(&sc);
+        rw.bind(true, &recover, &gpu1);
+        (Arc::downgrade(&sc), rw)
+    };
+    assert!(weak_shared.upgrade().is_none(), "RecoverLossWake must not pin SharedCore");
+
+    // 6. Terminal window: RecoverLossWake stays disarmed; TerminalLoss latch wakes exactly once.
+    let (term_shared, term_wakes) = counted_shared();
+    let mut term = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    let tw = Arc::clone(&term_wakes);
+    connect(&mut term, Arc::clone(&term_shared), Arc::new(move || { tw.fetch_add(1, Ordering::SeqCst); }));
+    let mut term_wake = RecoverLossWake::new(&term_shared);
+    let mut term_slot = None;
+    crate::window::host::create::install_gpu(
+        &mut term_slot,
+        &term,
+        &mut term_wake,
+        true,
+        Arc::clone(&gpu1),
+        Renderer::new(&gpu1.device, OFFSCREEN_FORMAT),
+    );
+    assert!(!term_wake.is_armed());
+
+    // 7. Reattached window: rebinding from gpu1 to gpu2 removes the hook on gpu1.
+    let (reattached_shared, reattached_wakes) = counted_shared();
+    let mut reattached_wake = RecoverLossWake::new(&reattached_shared);
+    reattached_wake.bind(true, &recover, &gpu1);
+    reattached_wake.bind(true, &recover, &gpu2);
+    assert_eq!(gpu2.recover_wake_count(), 1);
+
+    // Async loss of gpu1: only the live visible Recover window (and Terminal via its latch) wake once.
+    gpu1.device.destroy();
+    let _poll = rune_gpu::health::poll(&gpu1.device, wgpu::PollType::Poll);
+    assert_eq!(visible_wakes.load(Ordering::SeqCst), 1);
+    let reqs = visible_shared.take_window();
+    assert!(reqs.woken && !reqs.only_updates(), "Recover wake must force a non-quiet drain");
+    assert_eq!(hidden_wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(closed_wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(dropped_wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(term_wakes.load(Ordering::SeqCst), 1, "Terminal wakes once via its latch only");
+    assert_eq!(reattached_wakes.load(Ordering::SeqCst), 0, "reattached window ignores old GPU loss");
+    drop(weak_wake);
+
+    // Revealing the hidden window while it still holds the lost gpu1 wakes it immediately once.
+    hidden_wake.bind(true, &recover, &gpu1);
+    assert_eq!(hidden_wakes.load(Ordering::SeqCst), 1);
+    assert!(hidden_shared.take_window().woken);
+
+    // Losing the replacement gpu2 wakes the reattached window promptly once.
+    gpu2.device.destroy();
+    let _poll = rune_gpu::health::poll(&gpu2.device, wgpu::PollType::Poll);
+    assert_eq!(reattached_wakes.load(Ordering::SeqCst), 1);
+    assert!(reattached_shared.take_window().woken);
+}
+
+#[test]
+fn recover_wake_triggers_paint_work_and_preserves_wayland_recovery_retry() {
+    use crate::window::state::{WakeFacts, WakeWork};
+    use crate::window::surface::SurfaceRetries;
+
+    let (shared, wakes) = counted_shared();
+    shared.wake_app();
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    let reqs = shared.take_window();
+    // Even if a concurrent no-op `update_if` sets `had_updates = true`, `only_updates()` is false.
+    assert!(reqs.woken);
+    assert!(!reqs.only_updates());
+
+    assert_eq!(
+        WakeWork::of(
+            WakeFacts { window: true, visible: true, was_shown: true, quiet: false, ..Default::default() },
+            || false,
+        ),
+        WakeWork::Paint,
+    );
+    assert_eq!(
+        WakeWork::of(
+            WakeFacts { window: true, visible: false, was_shown: false, quiet: false, ..Default::default() },
+            || false,
+        ),
+        WakeWork::Nothing,
+    );
+    assert_eq!(
+        WakeWork::of(
+            WakeFacts { window: true, visible: true, was_shown: true, covered: true, quiet: false, ..Default::default() },
+            || false,
+        ),
+        WakeWork::CoveredFrame,
+    );
+
+    // Wayland #4077 end-of-turn recovery paint remains eligible when an idle Recover device is lost.
+    let retries = SurfaceRetries::default();
+    let mut shown = Life::Unopened;
+    assert!(shown.show());
+    assert!(super::recovery_paint_eligible(
+        true,
+        shown,
+        true,
+        false,
+        || false,
+        || retries.recovery_paint_due(true, false),
+        || false,
+    ));
+    assert!(!super::recovery_paint_eligible(
+        true,
+        shown,
+        false,
+        false,
+        || false,
+        || retries.recovery_paint_due(true, false),
+        || false,
+    ));
 }

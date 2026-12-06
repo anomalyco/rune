@@ -232,6 +232,7 @@ impl Host {
             }
             if !ends && let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); w.hide(); }
             crate::marks::mark("window.hidden");
+            self.recover_wake.disconnect();
             self.life.finish();
             if self.keeps_loop {
                 crate::quit::cleanup::on_main_host_finished();
@@ -317,6 +318,7 @@ impl Host {
     /// (`Host::replace_lost_surface`).
     pub(in crate::window) fn stop_showing(&mut self) {
         self.idle_inhibit.release();
+        self.recover_wake.disconnect();
         self.life.hide(crate::platform::reopen::stamp);
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         self.land_frame();
@@ -422,6 +424,7 @@ impl Host {
         {
             self.parked_gpu = None;
         }
+        self.recover_wake.disconnect();
         match self.gpu.take() {
             Some((gpu, mut renderer)) => {
                 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]

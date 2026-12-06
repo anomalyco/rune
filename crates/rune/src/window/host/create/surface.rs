@@ -42,6 +42,7 @@ impl Host {
         }
         drop(w.surface.take());
         self.frame_presented.reset();
+        self.recover_wake.disconnect();
         let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
             drop(renderer);
             gpu
@@ -163,7 +164,7 @@ impl Host {
         crate::render::surface_gpu(&gpu);
         // A Terminal window watches the new device as it did the old one (the CPU-first handover
         // switches a window to the GPU through here too).
-        install_gpu(&mut self.gpu, &self.terminal_loss, gpu, renderer);
+        install_gpu(&mut self.gpu, &self.terminal_loss, &mut self.recover_wake, self.life.shown(), gpu, renderer);
         self.sync_window_backdrop(true);
         Ok(())
     }
@@ -394,13 +395,17 @@ pub(in crate::window) fn evict_stale_gpu_pool(
 
 /// Installs a freshly made device as the window's GPU, attaching the window's terminal latch to it
 /// first so a loss on the new device latches (`GpuLossPolicy::Terminal`) and a latch detached by a
-/// clean release re-arms.
+/// clean release re-arms, and registering the one-shot `GpuLossPolicy::Recover` wake when the
+/// window is `active` (shown).
 pub(in crate::window) fn install_gpu(
     slot: &mut Option<(Arc<Gpu>, Renderer)>,
     terminal_loss: &TerminalLoss,
+    recover_wake: &mut crate::window::host::gpu_loss::RecoverLossWake,
+    active: bool,
     gpu: Arc<Gpu>,
     renderer: Renderer,
 ) {
     terminal_loss.attach_gpu(&gpu);
+    recover_wake.bind(active, terminal_loss, &gpu);
     *slot = Some((gpu, renderer));
 }

@@ -423,6 +423,7 @@ impl Host {
         self.app.close_shared_windows();
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
+        self.recover_wake.disconnect();
         self.life.finish();
         if !self.closed_for_quit_cleanup {
             self.closed_for_quit_cleanup = true;

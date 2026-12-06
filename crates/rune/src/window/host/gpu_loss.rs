@@ -11,7 +11,7 @@ use super::Host;
 use super::create::set_window_alpha;
 use crate::window::DriverBridge;
 use crate::app::{Activation, WindowRequest};
-use crate::render::loss_latch::{GpuFailureKind, GpuLossPolicy};
+use crate::render::loss_latch::{GpuFailureKind, GpuLossPolicy, TerminalLoss};
 use crate::render::SurfaceSetupError;
 use crate::window::chrome;
 use crate::window::file_drop::FileDrop;
@@ -37,7 +37,68 @@ pub(in crate::window) fn publish_and_wake(
     }
 }
 
+/// Per-window one-shot device-loss wake registration under [`GpuLossPolicy::Recover`].
+///
+/// Under [`GpuLossPolicy::Terminal`], the window's [`TerminalLoss`] latch already wakes the event
+/// loop, so `RecoverLossWake` registers nothing. Binding a new device, hiding or closing the
+/// window, releasing or parking the GPU, or dropping the host drops the prior [`RecoverWake`]
+/// guard so closed, hidden, or dropped windows never receive spurious wakes from a shared pooled
+/// [`Gpu`](crate::render::Gpu).
+pub(in crate::window) struct RecoverLossWake {
+    shared: Weak<crate::app::SharedCore>,
+    hook: Option<crate::render::RecoverWake>,
+}
+
+impl RecoverLossWake {
+    pub(in crate::window) fn new(shared: &Arc<crate::app::SharedCore>) -> Self {
+        Self {
+            shared: Arc::downgrade(shared),
+            hook: None,
+        }
+    }
+
+    /// Replaces any prior hook: registers a one-shot `SharedCore::wake_app` hook on `gpu` when
+    /// `active` (the window is shown) and the policy is [`GpuLossPolicy::Recover`].
+    pub(in crate::window) fn bind(
+        &mut self,
+        active: bool,
+        terminal_loss: &TerminalLoss,
+        gpu: &crate::render::Gpu,
+    ) {
+        self.hook = None;
+        if !active || terminal_loss.is_terminal() {
+            return;
+        }
+        let shared = self.shared.clone();
+        self.hook = Some(gpu.add_recover_wake(Arc::new(move || {
+            if let Some(shared) = shared.upgrade() {
+                shared.wake_app();
+            }
+        })));
+    }
+
+    /// Unregisters any active wake hook from the previously bound device.
+    pub(in crate::window) fn disconnect(&mut self) {
+        self.hook = None;
+    }
+
+    #[cfg(test)]
+    pub(in crate::window) fn is_armed(&self) -> bool {
+        self.hook.is_some()
+    }
+}
+
 impl Host {
+    /// Synchronizes this window's `Recover` device-loss wake hook with its current visibility and
+    /// installed GPU: registered only while shown under `Recover` with a live `self.gpu`.
+    pub(in crate::window) fn sync_recover_wake(&mut self) {
+        match self.gpu.as_ref() {
+            Some((gpu, _)) if self.life.shown() => {
+                self.recover_wake.bind(true, &self.terminal_loss, gpu);
+            }
+            _ => self.recover_wake.disconnect(),
+        }
+    }
     #[inline]
     pub(in crate::window) fn is_terminal_gpu_policy(&self) -> bool {
         self.terminal_loss.is_terminal()
@@ -169,6 +230,7 @@ impl Host {
             self.flush_wayland_external_links(None);
         }
         self.reset_frame_presented();
+        self.recover_wake.disconnect();
         self.gpu = None;
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
@@ -584,6 +646,7 @@ impl Drop for Host {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.flush_wayland_external_links(None);
         self.notify_window_released();
+        self.recover_wake.disconnect();
         self.terminal_loss.disconnect_wake();
         self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));
         // What a give-back left in flight on a device another window or overlay keeps gets one
