@@ -2,8 +2,8 @@
 //! roll, enter or leave, where each new one slides out from and when it rises.
 //!
 //! Keys must survive between builds, so each label remembers its last columns by its
-//! [`RollingText::new`](crate::RollingText::new) key (per thread, per key, bounded). Every
-//! build in one commit plans against the same previous label (`rune::memo::snapshot`), so a
+//! [`RollingText::new`](crate::RollingText::new) key (per thread, per runtime, per key, bounded).
+//! Every build in one commit plans against the same previous label (`rune::memo::snapshot`), so a
 //! discarded layout pass never consumes a change.
 
 use std::cell::RefCell;
@@ -113,7 +113,7 @@ impl Memory {
 
 #[derive(Default)]
 struct Store {
-    labels: HashMap<String, Memory>,
+    labels: HashMap<(u64, String), Memory>,
     tick: u64,
     bytes: usize,
 }
@@ -121,11 +121,16 @@ struct Store {
 impl Store {
     /// Drops the least recently built labels until both bounds hold, never `keep` (the label
     /// being built, so one label bigger than the byte bound is still remembered).
-    fn evict(&mut self, keep: &str) {
+    fn evict(&mut self, keep: &(u64, String)) {
         if self.labels.len() <= MAX_LABELS && self.bytes <= MAX_BYTES {
             return;
         }
-        let mut order: Vec<(u64, String)> = self.labels.iter().filter(|(k, _)| k.as_str() != keep).map(|(k, m)| (m.used, k.clone())).collect();
+        let mut order: Vec<(u64, (u64, String))> = self
+            .labels
+            .iter()
+            .filter(|(k, _)| *k != keep)
+            .map(|(k, m)| (m.used, k.clone()))
+            .collect();
         order.sort_unstable();
         // Down to three quarters, so the sort isn't paid on every new label.
         let (labels, bytes) = (MAX_LABELS * 3 / 4, MAX_BYTES * 3 / 4);
@@ -134,7 +139,7 @@ impl Store {
                 break;
             }
             if let Some(m) = self.labels.remove(&k) {
-                self.bytes -= m.bytes(&k);
+                self.bytes -= m.bytes(&k.1);
             }
         }
     }
@@ -154,16 +159,17 @@ pub(crate) fn stored() -> (usize, usize) {
 
 /// Plans this build of label `key` showing `text` and remembers it.
 pub(crate) fn plan(key: &str, text: &str, font: TextStyle, o: Opts) -> Plan {
+    let id = (rune::current_runtime_id(), key.to_owned());
     MEMORY.with(|m| {
         let mut store = m.borrow_mut();
         store.tick += 1;
         let tick = store.tick;
         let Store { labels, bytes, .. } = &mut *store;
-        let known = labels.contains_key(key);
-        let mem = labels.entry(key.to_owned()).or_default();
+        let known = labels.contains_key(&id);
+        let mem = labels.entry(id.clone()).or_default();
         mem.used = tick;
         if known {
-            *bytes -= mem.bytes(key);
+            *bytes -= mem.bytes(&id.1);
         }
         let previous = rune::memo::snapshot(key, mem);
         let mut next = (*previous).clone();
@@ -179,8 +185,8 @@ pub(crate) fn plan(key: &str, text: &str, font: TextStyle, o: Opts) -> Plan {
         // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
         next.cols = plan.cols.iter().map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() }).collect();
         *mem = next;
-        *bytes += mem.bytes(key);
-        store.evict(key);
+        *bytes += mem.bytes(&id.1);
+        store.evict(&id);
         plan
     })
 }

@@ -18,9 +18,9 @@ const THRESHOLD: f32 = 0.05;
 const TOLERANCE: f32 = 10.0;
 /// One frame at 60 Hz, as a browser's animation frame schedules each step.
 const FRAME: Duration = Duration::from_micros(16_667);
-/// The most strips kept between views; past it they're all dropped, and come back on their next
-/// commit.
-const KEPT: usize = 64;
+/// The most strips kept between views; past it idle entries are pruned first, and if still full
+/// the rest clear and come back on their next commit.
+pub(super) const KEPT: usize = 64;
 
 /// Where one strip's scroll viewport is and how far it has scrolled. Found while the view builds,
 /// where the runtime that draws it is known, and kept by the strip's handlers.
@@ -38,7 +38,10 @@ pub(super) fn view(key: &str) -> Rc<View> {
     VIEWS.with(|views| {
         let mut views = views.borrow_mut();
         if views.len() >= KEPT && !views.contains_key(&id) {
-            views.clear();
+            views.retain(|_, v| Rc::strong_count(v) > 1);
+            if views.len() >= KEPT {
+                views.clear();
+            }
         }
         views.entry(id).or_insert_with(|| Rc::new(View { pos: Cell::new(ScrollPos::default()), rect: Live::new([0.0; 4]) })).clone()
     })

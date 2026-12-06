@@ -578,3 +578,30 @@ fn code_view_builtin_syntax_highlighting_builds_cleanly() {
     assert_eq!(find_text(&rt, "gutter-numbers"), "1\n2\n3");
     assert_eq!(find_text(&rt, "code"), "fn main() {\n    let x = 42;\n}");
 }
+
+#[test]
+fn wrap_rows_registers_rest_hook_without_touching_wrap_widths() {
+    std::thread::spawn(|| {
+        let k = Kit::neutral(true);
+        let style = k.ty.mono;
+        let sample = "alpha beta gamma delta epsilon zeta eta theta";
+        let _ = visual_rows_per_logical_line(sample, 1, style, 80.0, false, None);
+        assert!(super::gutter::wrap_rows_bytes() > 0);
+
+        let mut rt = Runtime::new(
+            (),
+            |_, _: &mut Cx<()>| rune::el(),
+            (100.0, 50.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.rest();
+        assert_eq!(
+            super::gutter::wrap_rows_bytes(),
+            0,
+            "rest must clear WRAP_ROWS even if WRAP_WIDTHS was never initialized on this thread"
+        );
+    })
+    .join()
+    .expect("worker thread panicked");
+}

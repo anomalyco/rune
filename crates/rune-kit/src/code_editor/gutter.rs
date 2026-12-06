@@ -39,6 +39,7 @@ thread_local! {
         RefCell::new(HashMap::new())
     };
     static WRAP_ROWS: RefCell<Budget<u64, WrapRowsEntry>> = {
+        rune::register_thread_rest_hook(rest_gutter_caches);
         RefCell::new(Budget::new(WRAP_ROWS_BUDGET))
     };
 }
@@ -55,6 +56,11 @@ fn rest_gutter_caches() {
             c.rest();
         }
     }).ok();
+}
+
+#[cfg(test)]
+pub(super) fn wrap_rows_bytes() -> usize {
+    WRAP_ROWS.with_borrow(Budget::bytes)
 }
 
 pub(super) fn cached_wrap_width(runtime_id: u64, site: u64) -> Option<f32> {

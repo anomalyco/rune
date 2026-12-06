@@ -262,3 +262,52 @@ fn magnitude_trend_compares_padded_fractions_and_grouped_integers_accurately() {
     assert_eq!(mag("$1,234.50").trend(&mag("$1,234.501")), 1);
     assert_eq!(mag("$1,234.501").trend(&mag("$1,234.5")), -1);
 }
+
+#[test]
+fn memory_is_isolated_across_runtimes_on_the_same_thread() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct State {
+        text: &'static str,
+        last: Rc<RefCell<Option<memory::Plan>>>,
+    }
+
+    fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+        *s.last.borrow_mut() = Some(plan("shared-key", s.text));
+        rune::el()
+    }
+
+    let last_a = Rc::new(RefCell::new(None));
+    let last_b = Rc::new(RefCell::new(None));
+    let mut rt_a = rune::Runtime::new(
+        State { text: "10", last: last_a.clone() },
+        view,
+        (200.0, 50.0),
+        rune::Env::new(true, 1.0),
+    );
+    let mut rt_b = rune::Runtime::new(
+        State { text: "20", last: last_b.clone() },
+        view,
+        (200.0, 50.0),
+        rune::Env::new(true, 1.0),
+    );
+
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+    {
+        let pb = last_b.borrow();
+        let pb = pb.as_ref().expect("rt_b planned");
+        assert_eq!(wheel_of(pb, "n0d1").rolls, 0, "second runtime starts fresh instead of rolling from first runtime");
+        assert_eq!(wheel_of(pb, "n0d1").moved, 0);
+    }
+
+    rt_a.update(|s, _| s.text = "11");
+    rt_a.frame(1.0 / 60.0);
+    {
+        let pa = last_a.borrow();
+        let pa = pa.as_ref().expect("rt_a updated");
+        assert_eq!(wheel_of(pa, "n0d1").moved, 0, "first runtime remembers its own '1' instead of second runtime's '2'");
+        assert_eq!(wheel_of(pa, "n0d0").moved, 1);
+    }
+}

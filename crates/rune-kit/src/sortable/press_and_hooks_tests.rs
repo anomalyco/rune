@@ -768,3 +768,30 @@ fn virtual_layout_visible_rows_and_decorate_hooks_compose_without_breaking_drag(
     assert_eq!(rt.state.moves[0].from_index, 50);
     assert_eq!(rt.state.moves[0].to_index, 52);
 }
+
+#[test]
+fn measure_cache_retains_live_handles_when_evicting_idle_entries() {
+    std::thread::spawn(|| {
+        let live = super::measure::for_list("live-list");
+        for i in 0..super::measure::KEPT {
+            let _ = super::measure::for_list(&format!("idle-list-{i}"));
+        }
+        let again = super::measure::for_list("live-list");
+        assert!(
+            Rc::ptr_eq(&live, &again),
+            "live measure handle must not be evicted when idle entries can be pruned"
+        );
+        drop(again);
+        drop(live);
+
+        let mut pinned: Vec<_> = (0..super::measure::KEPT)
+            .map(|i| super::measure::for_list(&format!("pinned-list-{i}")))
+            .collect();
+        let _ = super::measure::for_list("overflow-list");
+        let fresh = super::measure::for_list("pinned-list-0");
+        assert!(!Rc::ptr_eq(&pinned[0], &fresh));
+        pinned.clear();
+    })
+    .join()
+    .expect("worker thread panicked");
+}

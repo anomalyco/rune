@@ -279,10 +279,61 @@ struct Row {
     tick: u64,
 }
 
-/// The rows [`super::collect`] built, the least recently built or waiting dropped first.
+/// Keyed by `(runtime_id, row_key)` with a borrowed `RowLookup` trait object so `version()` and
+/// repeated `set_waiting()` lookups never allocate a key.
+#[derive(Clone, PartialEq, Eq)]
+struct RowKey {
+    runtime: u64,
+    key: Rc<str>,
+}
+
+impl std::hash::Hash for RowKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_key().hash(state);
+    }
+}
+
+trait RowLookup {
+    fn as_key(&self) -> (u64, &str);
+}
+
+impl PartialEq for dyn RowLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_key() == other.as_key()
+    }
+}
+
+impl Eq for dyn RowLookup + '_ {}
+
+impl std::hash::Hash for dyn RowLookup + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_key().hash(state);
+    }
+}
+
+impl RowLookup for RowKey {
+    fn as_key(&self) -> (u64, &str) {
+        (self.runtime, &self.key)
+    }
+}
+
+impl RowLookup for (u64, &str) {
+    fn as_key(&self) -> (u64, &str) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn RowLookup + 'a> for RowKey {
+    fn borrow(&self) -> &(dyn RowLookup + 'a) {
+        self
+    }
+}
+
+/// The rows [`super::collect`] built, keyed per `(runtime_id, row_key)`, the least recently built
+/// or waiting dropped first.
 pub(super) struct Rows {
-    rows: HashMap<Rc<str>, Row>,
-    order: Lru<Rc<str>>,
+    rows: HashMap<RowKey, Row>,
+    order: Lru<RowKey>,
     max: usize,
 }
 
@@ -297,30 +348,30 @@ impl Rows {
         Rows { rows: HashMap::new(), order: Lru::new(), max: max.max(1) }
     }
 
-    /// Row `key` built again, drawing `waiting` while it rendered.
-    pub(super) fn set_waiting(&mut self, key: &str, waiting: Vec<(Arc<str>, u64)>) {
-        if let Some(row) = self.rows.get_mut(key) {
+    /// Row `(runtime, key)` built again, drawing `waiting` while it rendered.
+    pub(super) fn set_waiting(&mut self, runtime: u64, key: &str, waiting: Vec<(Arc<str>, u64)>) {
+        if let Some(row) = self.rows.get_mut(&(runtime, key) as &dyn RowLookup) {
             row.waiting = waiting;
-            row.tick = self.order.move_to(row.tick, || Rc::from(key));
+            row.tick = self.order.move_to(row.tick, || RowKey { runtime, key: Rc::from(key) });
             return;
         }
         while self.rows.len() >= self.max {
             let Some((_, oldest)) = self.order.pop_first() else { break };
             self.rows.remove(&oldest);
         }
-        let key: Rc<str> = Rc::from(key);
+        let key = RowKey { runtime, key: Rc::from(key) };
         let tick = self.order.push(key.clone());
         self.rows.insert(key, Row { waiting, version: 0, tick });
     }
 
-    /// Row `key`'s version, moved when `advance` says a source it waits on finished. A row still
-    /// waiting counts as used, so it isn't dropped before the finish it waits for.
-    pub(super) fn version(&mut self, key: &str, advance: impl FnOnce(&mut [(Arc<str>, u64)]) -> bool) -> u64 {
-        let Some(row) = self.rows.get_mut(key) else { return 0 };
+    /// Row `(runtime, key)`'s version, moved when `advance` says a source it waits on finished. A
+    /// row still waiting counts as used, so it isn't dropped before the finish it waits for.
+    pub(super) fn version(&mut self, runtime: u64, key: &str, advance: impl FnOnce(&mut [(Arc<str>, u64)]) -> bool) -> u64 {
+        let Some(row) = self.rows.get_mut(&(runtime, key) as &dyn RowLookup) else { return 0 };
         if row.waiting.is_empty() {
             return row.version;
         }
-        row.tick = self.order.move_to(row.tick, || Rc::from(key));
+        row.tick = self.order.move_to(row.tick, || RowKey { runtime, key: Rc::from(key) });
         if advance(&mut row.waiting) {
             row.version = row.version.wrapping_add(1);
         }
@@ -333,7 +384,7 @@ impl Rows {
     }
 
     #[cfg(test)]
-    pub(super) fn contains(&self, key: &str) -> bool {
-        self.rows.contains_key(key)
+    pub(super) fn contains(&self, runtime: u64, key: &str) -> bool {
+        self.rows.contains_key(&(runtime, key) as &dyn RowLookup)
     }
 }

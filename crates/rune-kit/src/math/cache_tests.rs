@@ -87,30 +87,30 @@ fn a_row_still_sees_a_finish_whose_record_was_dropped_and_moves_once() {
 fn rows_drop_only_the_least_recently_built_past_their_bound() {
     let mut r = Rows::with_limit(3);
     for k in ["a", "b", "c", "d"] {
-        r.set_waiting(k, Vec::new());
+        r.set_waiting(0, k, Vec::new());
     }
     assert_eq!(r.len(), 3);
-    assert!(!r.contains("a") && r.contains("b") && r.contains("d"));
-    r.set_waiting("b", Vec::new());
-    r.set_waiting("e", Vec::new());
-    assert!(!r.contains("c") && r.contains("b"), "building again counts as use");
+    assert!(!r.contains(0, "a") && r.contains(0, "b") && r.contains(0, "d"));
+    r.set_waiting(0, "b", Vec::new());
+    r.set_waiting(0, "e", Vec::new());
+    assert!(!r.contains(0, "c") && r.contains(0, "b"), "building again counts as use");
 }
 
 #[test]
 fn a_row_waiting_on_math_counts_as_used_when_its_version_is_read() {
     let mut r = Rows::with_limit(3);
-    r.set_waiting("w", vec![(Arc::from("s"), 0)]);
-    r.set_waiting("a", Vec::new());
-    r.set_waiting("b", Vec::new());
-    assert_eq!(r.version("w", |w| {
+    r.set_waiting(0, "w", vec![(Arc::from("s"), 0)]);
+    r.set_waiting(0, "a", Vec::new());
+    r.set_waiting(0, "b", Vec::new());
+    assert_eq!(r.version(0, "w", |w| {
         w[0].1 = 7;
         true
     }), 1);
-    assert_eq!(r.version("a", |_| unreachable!("a row with nothing waiting reads no finishes")), 0);
-    r.set_waiting("c", Vec::new());
-    assert!(r.contains("w") && !r.contains("a"));
-    assert_eq!(r.version("w", |_| false), 1);
-    assert_eq!(r.version("gone", |_| true), 0);
+    assert_eq!(r.version(0, "a", |_| unreachable!("a row with nothing waiting reads no finishes")), 0);
+    r.set_waiting(0, "c", Vec::new());
+    assert!(r.contains(0, "w") && !r.contains(0, "a"));
+    assert_eq!(r.version(0, "w", |_| false), 1);
+    assert_eq!(r.version(0, "gone", |_| true), 0);
 }
 
 #[test]
@@ -120,6 +120,106 @@ fn collect_keeps_the_newest_rows_instead_of_starting_over() {
     }
     ROWS.with_borrow(|rows| {
         assert_eq!(rows.len(), 4096);
-        assert!(rows.contains("row4999") && rows.contains("row904") && !rows.contains("row903"));
+        assert!(rows.contains(0, "row4999") && rows.contains(0, "row904") && !rows.contains(0, "row903"));
     });
+}
+
+#[test]
+fn rows_are_isolated_across_runtimes_on_the_same_thread() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        pending: Option<Arc<str>>,
+        last_version: Rc<Cell<u64>>,
+        collect_now: bool,
+    }
+
+    fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+        if s.collect_now {
+            collect("shared-math-row", || {
+                if let Some(src) = &s.pending {
+                    let seen = cache().lock().unwrap().finished.get(src);
+                    COLLECTING.with_borrow_mut(|stack| {
+                        stack.last_mut().expect("active collect frame").push((src.clone(), seen));
+                    });
+                }
+            });
+        }
+        s.last_version.set(version("shared-math-row"));
+        el()
+    }
+
+    let src_a: Arc<str> = Arc::from("iso-math-a");
+    let src_b: Arc<str> = Arc::from("iso-math-b");
+    let ver_a = Rc::new(Cell::new(0));
+    let ver_b = Rc::new(Cell::new(0));
+
+    let mut rt_a = rune::Runtime::new(
+        State { pending: Some(src_a.clone()), last_version: ver_a.clone(), collect_now: true },
+        view,
+        (200.0, 50.0),
+        rune::Env::new(true, 1.0),
+    );
+    let mut rt_b = rune::Runtime::new(
+        State { pending: Some(src_b.clone()), last_version: ver_b.clone(), collect_now: true },
+        view,
+        (200.0, 50.0),
+        rune::Env::new(true, 1.0),
+    );
+
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+    assert_eq!(ver_a.get(), 0);
+    assert_eq!(ver_b.get(), 0);
+
+    // Finish only rt_a's pending source; rt_a must advance while rt_b must stay at 0.
+    cache().lock().unwrap().finished.record(src_a);
+    rt_a.update(|s, _| s.collect_now = false);
+    rt_b.update(|s, _| s.collect_now = false);
+    rt_a.frame(1.0 / 60.0);
+    rt_b.frame(1.0 / 60.0);
+    assert_eq!(ver_a.get(), 1, "first runtime row must not be overwritten by second runtime");
+    assert_eq!(ver_b.get(), 0, "second runtime row must not advance on first runtime's source");
+}
+
+#[test]
+fn collect_pops_its_frame_when_closure_unwinds() {
+    let src_bad: Arc<str> = Arc::from("unwind-math-bad");
+    let src_good: Arc<str> = Arc::from("unwind-math-good");
+    let seen_bad = cache().lock().unwrap().finished.get(&src_bad);
+    let seen_good = cache().lock().unwrap().finished.get(&src_good);
+    let depth_before = COLLECTING.with_borrow(Vec::len);
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        collect("panicking-row", || {
+            COLLECTING.with_borrow_mut(|stack| {
+                stack.last_mut().expect("active collect frame").push((src_bad.clone(), seen_bad));
+            });
+            panic!("simulated build panic");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(COLLECTING.with_borrow(Vec::len), depth_before, "unwind must pop COLLECTING frame");
+
+    collect("outer-after-unwind", || {
+        let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            collect("inner-panicking-row", || {
+                COLLECTING.with_borrow_mut(|stack| {
+                    stack.last_mut().expect("inner frame").push((src_bad.clone(), seen_bad));
+                });
+                panic!("simulated inner panic");
+            });
+        }));
+        assert!(inner.is_err());
+        COLLECTING.with_borrow_mut(|stack| {
+            stack.last_mut().expect("outer frame").push((src_good.clone(), seen_good));
+        });
+    });
+    assert_eq!(COLLECTING.with_borrow(Vec::len), depth_before);
+
+    cache().lock().unwrap().finished.record(src_bad);
+    assert_eq!(version("outer-after-unwind"), 0);
+    cache().lock().unwrap().finished.record(src_good);
+    assert_eq!(version("outer-after-unwind"), 1);
 }

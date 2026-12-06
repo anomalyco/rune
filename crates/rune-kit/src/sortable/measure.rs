@@ -16,7 +16,7 @@ use super::virtual_rows::VirtualMeasure;
 
 /// Upper bound on cached list entries across views; once exceeded, stale entries clear and
 /// rebuild cleanly on their next commit.
-const KEPT: usize = 64;
+pub(super) const KEPT: usize = 64;
 
 pub(crate) struct MeasuredItem {
     pub id: String,
@@ -69,7 +69,10 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
     MEASURES.with(|map| {
         let mut map = map.borrow_mut();
         if map.len() >= KEPT && !map.contains_key(&id) {
-            map.clear();
+            map.retain(|_, m| Rc::strong_count(m) > 1);
+            if map.len() >= KEPT {
+                map.clear();
+            }
         }
         map.entry(id)
             .or_insert_with(|| {

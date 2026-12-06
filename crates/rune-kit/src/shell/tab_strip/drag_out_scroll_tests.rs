@@ -729,3 +729,30 @@ fn default_horizontal_strip_remains_equal_width_shrink_then_scroll() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rect_of(&rt, "t-a")[2], rect_of(&rt, "t-b")[2]);
 }
+
+#[test]
+fn auto_scroll_cache_retains_live_view_handles_when_evicting_idle_entries() {
+    std::thread::spawn(|| {
+        let live = super::auto_scroll::view("live-strip");
+        for i in 0..super::auto_scroll::KEPT {
+            let _ = super::auto_scroll::view(&format!("idle-strip-{i}"));
+        }
+        let again = super::auto_scroll::view("live-strip");
+        assert!(
+            std::rc::Rc::ptr_eq(&live, &again),
+            "live view handle must not be evicted when idle entries can be pruned"
+        );
+        drop(again);
+        drop(live);
+
+        let mut pinned: Vec<_> = (0..super::auto_scroll::KEPT)
+            .map(|i| super::auto_scroll::view(&format!("pinned-strip-{i}")))
+            .collect();
+        let _ = super::auto_scroll::view("overflow-strip");
+        let fresh = super::auto_scroll::view("pinned-strip-0");
+        assert!(!std::rc::Rc::ptr_eq(&pinned[0], &fresh));
+        pinned.clear();
+    })
+    .join()
+    .expect("worker thread panicked");
+}
