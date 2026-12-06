@@ -197,6 +197,7 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) ring_owners: std::cell::RefCell<RingOwners>,
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
     mounted_seen: HashSet<NodeId>,
+    mounted_seen_spare: HashSet<NodeId>,
     /// Commit generation at which `mounted_seen` was last completely synchronized.
     mounted_gen: u64,
     /// Whether layout feedback may still cause a commit (see `layout_read`).
@@ -244,6 +245,7 @@ impl CommitState {
             visible_fired: Fired::default(),
             ring_owners: std::cell::RefCell::default(),
             mounted_seen: HashSet::default(),
+            mounted_seen_spare: HashSet::default(),
             mounted_gen: 0,
             feedback: Default::default(),
             panic: Default::default(),
@@ -347,6 +349,7 @@ impl CommitState {
         self.visible_fired.rest();
         *self.ring_owners.get_mut() = RingOwners::default();
         shrink_set(&mut self.mounted_seen, 64);
+        shrink_set(&mut self.mounted_seen_spare, 64);
         shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
         shrink_set(&mut self.virtual_culled, 16);
@@ -508,13 +511,19 @@ impl CommitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn take_mounted_seen(&mut self) -> HashSet<NodeId> {
-        std::mem::take(&mut self.mounted_seen)
+    pub(in crate::runtime) fn take_mounted_seen(&mut self) -> (HashSet<NodeId>, HashSet<NodeId>) {
+        let prev = std::mem::take(&mut self.mounted_seen);
+        let mut next = std::mem::take(&mut self.mounted_seen_spare);
+        next.clear();
+        next.reserve(prev.len());
+        (prev, next)
     }
 
     #[inline]
-    pub(in crate::runtime) fn set_mounted_seen(&mut self, seen: HashSet<NodeId>) {
+    pub(in crate::runtime) fn set_mounted_seen(&mut self, seen: HashSet<NodeId>, mut prev: HashSet<NodeId>) {
         self.mounted_seen = seen;
+        prev.clear();
+        self.mounted_seen_spare = prev;
     }
 
     #[inline]

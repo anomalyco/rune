@@ -110,7 +110,7 @@ impl Host {
         // cannot take quiet-timer, loop-only, macOS satisfied-paint, or stale handover skips.
         self.idle = false;
         if let Some(l) = self.win.as_mut() {
-            l.presented = None;
+            crate::window::Presented::invalidate(&mut l.presented);
             l.timer_frame.no_longer_quiet();
             l.loop_frame.touched();
             #[cfg(target_os = "windows")]

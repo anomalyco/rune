@@ -428,7 +428,7 @@ impl Win {
     pub(in crate::window) fn rests(&self) -> bool {
         #[cfg(target_os = "macos")]
         if self.native.prime.presumes() { return false; }
-        self.presented.is_some()
+        Presented::is_valid(&self.presented)
     }
 
     /// The display link's next tick after `now`, while actively driving redraws.

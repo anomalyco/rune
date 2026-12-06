@@ -347,7 +347,7 @@ impl CompHost {
         // Advance host time, not rt.clock: rests() still examines the last poll's time.
         let clock = self.rt.frame.test_clock_mut().unwrap();
         clock.seek(clock.now().max(due));
-        let rests = self.idle && !composing(self.comp.as_deref()) && self.presented.is_some();
+        let rests = self.idle && !composing(self.comp.as_deref()) && Presented::is_valid(&self.presented);
         let frame = match rests.then(|| self.rt.resting_wake()).flatten() {
             Some(stale) => {
                 let frame = stale || self.rt.stale();
@@ -363,7 +363,7 @@ impl CompHost {
 #[test]
 fn a_still_compositor_s_window_rests_and_polls_its_timers_first() {
     let mut host = CompHost::new(Some(false), still);
-    assert!(host.idle && host.presented.is_some(), "a still compositor lets the window rest");
+    assert!(host.idle && Presented::is_valid(&host.presented), "a still compositor lets the window rest");
     let (frames, commits, polls) = (host.frames, host.rt.stats.commits, host.rt.state);
     for _ in 0..8 { assert!(!host.timer_wake(), "a poll that returns false builds and presents nothing"); }
     assert_eq!(host.frames, frames);
@@ -385,7 +385,7 @@ fn a_still_compositor_s_poll_that_changes_something_gets_one_frame() {
 #[test]
 fn an_animating_compositor_draws_every_frame() {
     let mut host = CompHost::new(Some(true), still);
-    assert!(!host.idle && host.presented.is_none(), "an animating compositor never rests");
+    assert!(!host.idle && !Presented::is_valid(&host.presented), "an animating compositor never rests");
     let (frames, polls) = (host.frames, host.rt.state);
     for _ in 0..5 { assert!(host.timer_wake()); }
     assert_eq!(host.frames - frames, 5);
@@ -402,7 +402,7 @@ fn a_compositor_s_frame_never_counts_as_unchanged() {
     assert!(!p.unchanged(&host.rt, &host.config, false, None));
     // A changed poll's quiet frame presents.
     let mut host = CompHost::new(Some(false), changed);
-    assert!(host.idle && host.presented.is_some());
+    assert!(host.idle && Presented::is_valid(&host.presented));
     assert!(host.timer_wake(), "a poll that changed nothing on screen still presents a compositor's frame");
 
     // Without a compositor, the same frame presents nothing.
@@ -419,7 +419,7 @@ fn a_compositor_that_starts_animating_while_the_window_rests_draws_its_next_time
     assert!(!host.timer_wake());
     host.comp_animates.set(true);
     assert!(host.timer_wake(), "a due timer draws once the compositor animates");
-    assert!(!host.idle && host.presented.is_none(), "and the window stops resting");
+    assert!(!host.idle && !Presented::is_valid(&host.presented), "and the window stops resting");
     host.comp_animates.set(false);
     assert!(host.timer_wake());
     assert!(!host.timer_wake(), "still again, it rests");
@@ -432,12 +432,12 @@ fn a_frame_that_leaves_work_for_the_next_does_not_settle() {
     // The compositor invalidated the view while drawing, as one ending its own motion may.
     host.rt.invalidate();
     let idle = Presented::settle(&mut host.presented, &host.rt, &host.config, false, None, true, true);
-    assert!(!idle && host.presented.is_none(), "a frame with a commit pending isn't idle");
+    assert!(!idle && !Presented::is_valid(&host.presented), "a frame with a commit pending isn't idle");
     host.frame(false);
-    assert!(host.idle && host.presented.is_some(), "the frame that commits it settles");
+    assert!(host.idle && Presented::is_valid(&host.presented), "the frame that commits it settles");
     // A frame the window may not rest on (hidden, or a trace counting frames) records nothing.
     let idle = Presented::settle(&mut host.presented, &host.rt, &host.config, false, None, false, true);
-    assert!(idle && host.presented.is_none());
+    assert!(idle && !Presented::is_valid(&host.presented));
 }
 
 /// The same frames, timers and settling with `App::on_frame_encoded` as without: a window

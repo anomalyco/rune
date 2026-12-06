@@ -492,7 +492,7 @@ impl Host {
                 if !requested && self.frame_hold.is_holding() {
                     self.idle = false;
                     if let Some(w) = self.win.as_mut() {
-                        w.presented = None;
+                        crate::window::Presented::invalidate(&mut w.presented);
                         w.timer_frame.no_longer_quiet();
                         w.loop_frame.touched();
                     }
@@ -753,6 +753,9 @@ impl Host {
     }
 
     fn give_back(&mut self, all: bool) {
+        if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
+            w.presented = None;
+        }
         if all && !self.launcher() {
             self.app.rt_mut().drop_images();
         }

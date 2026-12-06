@@ -2237,22 +2237,24 @@ impl crate::Queue for Queue {
         };
 
         profiling::scope!("IDXGISwapchain3::Present");
-        let dirty = core::mem::take(&mut sc.dirty);
-        if dirty.is_empty() {
+        let res = if sc.dirty.is_empty() {
             unsafe { sc.raw.Present(interval, flags) }
                 .ok()
-                .into_device_result("Present")?;
+                .into_device_result("Present")
         } else {
             let params = Dxgi::DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: dirty.len() as u32,
-                pDirtyRects: dirty.as_ptr().cast_mut(),
+                DirtyRectsCount: sc.dirty.len() as u32,
+                pDirtyRects: sc.dirty.as_ptr().cast_mut(),
                 pScrollRect: core::ptr::null_mut(),
                 pScrollOffset: core::ptr::null_mut(),
             };
-            unsafe { sc.raw.Present1(interval, flags, &params) }
+            let r = unsafe { sc.raw.Present1(interval, flags, &params) }
                 .ok()
-                .into_device_result("Present1")?;
-        }
+                .into_device_result("Present1");
+            sc.dirty.clear();
+            r
+        };
+        res?;
 
         Ok(())
     }

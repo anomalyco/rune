@@ -572,3 +572,112 @@ fn memo_with_secure_text_input_stays_non_reusable() {
         "memo holding a secure TextInput must not record a reusable flattened slice",
     );
 }
+
+#[test]
+fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard() {
+    use crate::{TextEdit, TextStyle, text_input};
+
+    struct App {
+        draft: TextEdit,
+        badge: u32,
+        header_h: f32,
+    }
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        let measured_h = cx.layout("hdr").map_or(20.0, |r| r[3]);
+        let has_caret = cx.caret("field").is_some();
+        col()
+            .w_full()
+            .child(col().key("hdr").w(120.0).h(s.header_h))
+            .child(text(&format!("b:{}:{measured_h:.0}:{}", s.badge, u8::from(has_caret))).key("badge"))
+            .child(memo("composer", 0u32, || {
+                let mut c = col().w(240.0).child(text("before").key("sib-before"));
+                for i in 0..8 {
+                    c = c.child(text(&format!("chip-{i}")).key(&format!("chip-{i}")));
+                }
+                c.child(text_input(&s.draft, TextStyle::new(13.0, 400.0)).key("field").w(180.0).h(28.0))
+                    .child(text("after").key("sib-after"))
+            }))
+    }
+    let path_ptr = |rt: &Runtime<App>, key: &str| -> usize {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect(key).path.as_ptr() as usize
+    };
+    let epoch_of = |rt: &Runtime<App>, key: &str| -> u32 {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect(key).epoch
+    };
+
+    let mut draft = TextEdit::new("hello");
+    draft.focused = true;
+    let mut rt = Runtime::new(App { draft, badge: 0, header_h: 20.0 }, view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.core().commit.memo.flattened.len(), 1);
+
+    let ptr_wrap = path_ptr(&rt, "composer");
+    let ptr_before = path_ptr(&rt, "sib-before");
+    let ptr_chip = path_ptr(&rt, "chip-5");
+    let ptr_after = path_ptr(&rt, "sib-after");
+    let ep_before = epoch_of(&rt, "sib-before");
+    let ep_after = epoch_of(&rt, "sib-after");
+    let ep_field0 = epoch_of(&rt, "field");
+
+    // 1. Small unrelated commit: non-input siblings move in place (same String buffer & epoch),
+    //    while the input node is cloned (epoch bumped) and the memo stays cached.
+    let builds0 = rt.commit.memo_builds();
+    rt.update(|s, _| s.badge += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo_builds(), builds0, "composer memo must be reused");
+    assert_eq!(rt.core().commit.memo.flattened.len(), 1, "single ReusedSpan keeps memo cached");
+    assert_eq!(path_ptr(&rt, "composer"), ptr_wrap, "memo root moved without cloning path");
+    assert_eq!(path_ptr(&rt, "sib-before"), ptr_before, "leading non-input sibling moved");
+    assert_eq!(path_ptr(&rt, "chip-5"), ptr_chip, "interior non-input sibling moved");
+    assert_eq!(path_ptr(&rt, "sib-after"), ptr_after, "trailing non-input sibling moved");
+    assert_eq!(epoch_of(&rt, "sib-before"), ep_before);
+    assert_eq!(epoch_of(&rt, "sib-after"), ep_after);
+    assert_ne!(epoch_of(&rt, "field"), ep_field0, "cloned input node bumps paint epoch");
+    assert!(rt.tree.nodes.iter().all(|n| !n.is_moved_stub()));
+
+    // 2. Direct layout-read change forces `settle_layout_reads` -> `discard_measured` ->
+    //    `restore_moved_nodes` -> re-measure on the mixed span (moved siblings + cloned input).
+    let ep_field1 = epoch_of(&rt, "field");
+    rt.update(|s, _| s.header_h = 48.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo_builds(), builds0, "memo stays reused across discard_measured rollback");
+    assert_eq!(rt.core().commit.memo.flattened.len(), 1);
+    assert_eq!(path_ptr(&rt, "composer"), ptr_wrap, "root restored and re-moved across discard_measured");
+    assert_eq!(path_ptr(&rt, "sib-before"), ptr_before, "leading sibling restored and re-moved");
+    assert_eq!(path_ptr(&rt, "chip-5"), ptr_chip, "interior sibling restored and re-moved");
+    assert_eq!(path_ptr(&rt, "sib-after"), ptr_after, "trailing sibling restored and re-moved");
+    assert_ne!(epoch_of(&rt, "field"), ep_field1);
+    assert!(rt.tree.nodes.iter().all(|n| !n.is_moved_stub()));
+    let field = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    assert!(field.input.as_ref().is_some_and(|i| i.edit.focused && i.edit.text == "hello"));
+
+    // 3. Explicit `restore_moved_nodes` rollback check on a raw mixed span leaves `old_nodes` intact.
+    let mut old_nodes = rt.tree.nodes.clone();
+    let span_start = old_nodes.iter().position(|n| n.key.as_deref() == Some("composer")).unwrap();
+    let span_end = old_nodes.iter().position(|n| n.key.as_deref() == Some("sib-after")).unwrap() + 1;
+    let span_len = span_end - span_start;
+    let input_rel = old_nodes[span_start..span_start + span_len]
+        .iter()
+        .position(|n| n.input.is_some())
+        .unwrap();
+    let old_input_epoch = old_nodes[span_start + input_rel].epoch;
+    let old_sib_ptr = old_nodes[span_start + 1].path.as_ptr() as usize;
+    let mut new_nodes = Vec::with_capacity(span_len);
+    for k in 0..span_len {
+        let slot = &mut old_nodes[span_start + k];
+        if slot.input.is_some() {
+            let mut copy = slot.clone();
+            copy.epoch = copy.epoch.wrapping_add(99);
+            new_nodes.push(copy);
+        } else {
+            new_nodes.push(Node::take_moved(slot));
+        }
+    }
+    assert!(old_nodes[span_start + 1].is_moved_stub());
+    assert!(!old_nodes[span_start + input_rel].is_moved_stub());
+    let span = [ReusedSpan { new_start: 0, old_start: span_start, len: span_len, same_path: true, moved: false }];
+    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &span, &[]);
+    assert!(old_nodes[span_start..span_start + span_len].iter().all(|n| !n.is_moved_stub()));
+    assert_eq!(old_nodes[span_start + 1].path.as_ptr() as usize, old_sib_ptr);
+    assert_eq!(old_nodes[span_start + input_rel].epoch, old_input_epoch, "cloned input kept intact in old_nodes");
+}

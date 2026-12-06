@@ -75,7 +75,7 @@ impl Host {
         // `RedrawRequested` in winit's queue. Skip it while resting with nothing changed so it
         // cannot bump a coasting display link back to `Active` for a duplicate frame.
         #[cfg(target_os = "macos")]
-        if satisfied && self.win.as_ref().is_some_and(|l| l.presented.is_some() && !l.has_urgent_admission()) {
+        if satisfied && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission()) {
             let rt = self.app.rt();
             if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && rt.host.window_frame.is_none() {
                 return;

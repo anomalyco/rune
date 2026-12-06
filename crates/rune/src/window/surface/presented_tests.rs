@@ -144,7 +144,7 @@ impl SurfaceHost {
         let due = self.rt.wake_deadline().expect("a timer is armed");
         let clock = self.rt.frame.test_clock_mut().unwrap();
         clock.seek(clock.now().max(due));
-        let rests = self.idle && self.presented.is_some();
+        let rests = self.idle && Presented::is_valid(&self.presented);
         let frame = match rests.then(|| self.rt.resting_wake()).flatten() {
             Some(stale) => {
                 let frame = stale || self.rt.stale();
@@ -160,7 +160,7 @@ impl SurfaceHost {
 #[test]
 fn quiet_timer_on_resting_window_with_unchanged_native_surface_skips_present_and_presents_on_change() {
     let mut host = SurfaceHost::new();
-    assert!(host.idle && host.presented.is_some(), "resting frame records Presented");
+    assert!(host.idle && Presented::is_valid(&host.presented), "resting frame records Presented");
     assert_eq!(host.rt.surfaces.len(), 1);
     assert_eq!(host.presents, 1);
 
@@ -227,7 +227,7 @@ fn presented_same_detects_every_native_surface_draw_property_change() {
         });
         assert!(host.timer_wake(), "{label} must present");
         assert_eq!(host.presents, before + 1, "{label} presents exactly once");
-        assert!(host.idle && host.presented.is_some(), "{label} settles after instant change");
+        assert!(host.idle && Presented::is_valid(&host.presented), "{label} settles after instant change");
         assert!(!host.timer_wake(), "{label} rests on the next unchanged timer wake");
         assert_eq!(host.presents, before + 1);
     };
@@ -262,16 +262,60 @@ fn presented_same_detects_every_native_surface_draw_property_change() {
 #[test]
 fn composed_or_unrested_native_surface_frame_never_blocks_next_present() {
     let mut host = SurfaceHost::new();
-    assert!(host.presented.is_some());
+    assert!(Presented::is_valid(&host.presented));
 
-    // When surfaces_pending is true during settle, rests is false so Presented is cleared even
+    // When surfaces_pending is true during settle, rests is false so Presented is invalidated even
     // though the window goes idle waiting for the pipeline build notification.
     let idle = Presented::settle(&mut host.presented, &host.rt, &host.config, false, None, false, false);
-    assert!(idle && host.presented.is_none(), "unrested frame (e.g. surfaces_pending) clears Presented");
+    assert!(idle && !Presented::is_valid(&host.presented), "unrested frame (e.g. surfaces_pending) invalidates Presented");
 
     // A composed frame clears stored surface stamps and never matches as unchanged.
     Presented::record(&mut host.presented, &host.rt, &host.config, true);
     let p = host.presented.as_ref().unwrap();
     assert!(p.surfaces.is_empty(), "composed frame clears recorded surface stamps");
     assert!(!p.same(&host.rt, &host.config), "composed frame never counts as same");
+}
+
+#[test]
+fn presented_retains_capacity_across_idle_moving_idle_transitions() {
+    let mut host = SurfaceHost::new();
+    assert!(Presented::is_valid(&host.presented));
+    let (inst_cap, inst_ptr, surf_cap, surf_ptr) = {
+        let p = host.presented.as_ref().unwrap();
+        assert!(!p.instances.is_empty() && !p.surfaces.is_empty());
+        (p.instances.capacity(), p.instances.as_ptr() as usize, p.surfaces.capacity(), p.surfaces.as_ptr() as usize)
+    };
+
+    // Idle -> moving: invalidated (not resting, never matches), but keeps Vec allocations alive.
+    let idle = Presented::settle(&mut host.presented, &host.rt, &host.config, true, None, true, false);
+    assert!(!idle);
+    assert!(!Presented::is_valid(&host.presented));
+    {
+        let p = host.presented.as_ref().expect("moving settle retains Presented allocation");
+        assert!(p.instances.is_empty() && p.surfaces.is_empty());
+        assert_eq!(p.instances.capacity(), inst_cap);
+        assert_eq!(p.instances.as_ptr() as usize, inst_ptr);
+        assert_eq!(p.surfaces.capacity(), surf_cap);
+        assert_eq!(p.surfaces.as_ptr() as usize, surf_ptr);
+        assert!(!p.same(&host.rt, &host.config));
+        assert!(!p.unchanged(&host.rt, &host.config, false, None));
+    }
+
+    // Moving -> idle: reuses existing buffers with zero reallocation.
+    let idle = Presented::settle(&mut host.presented, &host.rt, &host.config, false, None, true, false);
+    assert!(idle && Presented::is_valid(&host.presented));
+    {
+        let p = host.presented.as_ref().unwrap();
+        assert_eq!(p.instances.capacity(), inst_cap);
+        assert_eq!(p.instances.as_ptr() as usize, inst_ptr);
+        assert_eq!(p.surfaces.capacity(), surf_cap);
+        assert_eq!(p.surfaces.as_ptr() as usize, surf_ptr);
+        assert!(p.same(&host.rt, &host.config));
+        assert!(p.unchanged(&host.rt, &host.config, false, None));
+    }
+
+    // Never-settled `None` stays `None` on a moving frame (zero eager allocation).
+    let mut empty = None;
+    assert!(!Presented::settle(&mut empty, &host.rt, &host.config, true, None, true, false));
+    assert!(empty.is_none());
 }

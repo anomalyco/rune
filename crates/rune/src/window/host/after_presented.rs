@@ -165,7 +165,7 @@ impl Host {
         if let Some(w) = self.win.as_mut()
             && self.life.shown()
         {
-            if w.presented.is_some() && !self.app.rt().has_pending_after_presented() && !self.app.rt().has_pending_frame_captures() {
+            if crate::window::Presented::is_valid(&w.presented) && !self.app.rt().has_pending_after_presented() && !self.app.rt().has_pending_frame_captures() {
                 w.timer_frame.quiet();
             } else {
                 w.timer_frame.no_longer_quiet();
