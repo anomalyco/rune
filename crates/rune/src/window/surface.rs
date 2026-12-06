@@ -28,6 +28,8 @@ pub(in crate::window) mod presented;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod redraw;
 #[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) mod retries;
+#[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod setup;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod win;

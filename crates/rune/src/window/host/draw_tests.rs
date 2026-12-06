@@ -431,7 +431,7 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
     assert!(!finalize_present_retries(is_lost, &mut retries), "a lost present must return false");
     assert_eq!(
         apply_lost_present_core(
-            &retries, Policy::Automatic, true,
+            &mut retries, Policy::Automatic, true,
             &mut host.surface_ok, &mut host.presented, &mut host.backoff, &mut host.reports, &mut idle, now,
         ),
         LostPresent::Retry,
@@ -463,7 +463,7 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
         let is_lost = gpu.as_ref().is_none_or(Gpu::is_lost);
         assert!(!finalize_present_retries(is_lost, &mut retries));
         match apply_lost_present_core(
-            &retries, Policy::Automatic, true,
+            &mut retries, Policy::Automatic, true,
             &mut host.surface_ok, &mut host.presented, &mut host.backoff, &mut host.reports, &mut idle, now,
         ) {
             LostPresent::Retry => {
@@ -496,7 +496,9 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
         SurfaceStep::Replace { mode: GpuMode::Hardware, switched_to_software: false },
     );
     assert_eq!(recovering.failures(t0), 1);
+    assert!(recovering.recovery_paint_due(false, false), "replacement owes a healthy present");
     assert!(finalize_present_retries(false, &mut recovering));
+    assert!(!recovering.recovery_paint_due(false, false), "healthy present settles recovery");
     assert_eq!(recovering.failures(t0 + Duration::from_secs(10)), 1, "a single healthy frame must not reset losses");
     assert_eq!(recovering.failures(t0 + FORGIVE_LOSS), 0, "one loss is forgiven after 5 minutes");
 }

@@ -6,6 +6,126 @@ use crate::time::Instant;
 const MS: Duration = Duration::from_millis(1);
 
 #[test]
+fn recovery_paint_follows_pre_present_loss_backoff_replace_and_healthy_present() {
+    use crate::gpu::fallback::{FORGIVE_LOSS, GpuMode, Policy};
+    use crate::window::surface::{SurfaceRetries, SurfaceStep};
+
+    let t0 = crate::time::now();
+    let mut backoff = Backoff::default();
+    let mut retries = SurfaceRetries::for_mode(GpuMode::Hardware);
+
+    // Normal healthy frame: nothing owed, idempotent note_presented.
+    assert!(!retries.recovery_paint_due(false, false));
+    retries.note_presented();
+    retries.note_presented();
+    assert!(!retries.recovery_paint_due(false, false));
+
+    // GPU lost after `pre_present_notify()`: settle marks recovery owed and arms backoff.
+    retries.note_lost();
+    let due = t0 + 100 * MS;
+    backoff.step(BackoffEvent::At(due));
+    assert!(!retries.recovery_paint_due(true, backoff.waiting(t0)), "must wait out backoff");
+    assert!(!retries.recovery_paint_due(true, backoff.waiting(due - MS)));
+    assert!(retries.recovery_paint_due(true, backoff.waiting(due)), "due at backoff deadline");
+
+    // Repeated note_lost (e.g. post-present finalize + settle) is idempotent and does not bump failures.
+    retries.note_lost();
+    assert_eq!(retries.failures(due), 0);
+
+    // Backoff lapses and replacement attempt begins (`attempt` keeps recovery owed even once the
+    // new device reports `lost = false`, or if `reattach` failed leaving `self.gpu = None`).
+    backoff.step(BackoffEvent::Lapsed);
+    assert_eq!(
+        retries.attempt(due, Policy::Automatic, true),
+        SurfaceStep::Replace { mode: GpuMode::Hardware, switched_to_software: false },
+    );
+    assert_eq!(retries.failures(due), 1);
+    assert!(retries.recovery_paint_due(false, backoff.waiting(due)), "replacement owes a healthy present");
+
+    // Missed acquires on the replacement back off and re-arm at their deadline without dropping `needs_present`.
+    for missed in [Missed::Timeout, Missed::Occluded, Missed::Outdated, Missed::Unconfigured] {
+        backoff.step(BackoffEvent::Missed { missed, paced: false, now: due });
+        assert!(!retries.recovery_paint_due(false, backoff.waiting(due)), "{missed:?} must respect backoff");
+        let retry = backoff.deadline().expect("unpaced miss arms a retry deadline");
+        assert!(retries.recovery_paint_due(false, backoff.waiting(retry)), "{missed:?} re-arms at deadline");
+    }
+
+    // A second loss on the replacement before a healthy present keeps recovery owed.
+    retries.note_lost();
+    assert!(retries.recovery_paint_due(false, false));
+
+    // First healthy present clears the owed recovery paint while preserving failure decay until FORGIVE_LOSS.
+    retries.note_presented();
+    backoff.step(BackoffEvent::Presented);
+    assert!(!retries.recovery_paint_due(false, backoff.waiting(due)));
+    assert_eq!(retries.failures(due + Duration::from_secs(10)), 1);
+    assert_eq!(retries.failures(due + FORGIVE_LOSS), 0);
+}
+
+#[test]
+fn recovery_paint_is_due_for_async_loss_before_note_lost() {
+    use crate::window::surface::SurfaceRetries;
+
+    let now = crate::time::now();
+    let mut backoff = Backoff::default();
+    let retries = SurfaceRetries::default();
+    let due = now + 100 * MS;
+    backoff.step(BackoffEvent::At(due));
+    for (lost, at, paint) in [
+        (false, due, false),
+        (true, due - MS, false),
+        (true, due, true),
+    ] {
+        assert_eq!(retries.recovery_paint_due(lost, backoff.waiting(at)), paint, "lost={lost}, at={at:?}");
+    }
+}
+
+#[test]
+fn recovery_paint_requires_an_eligible_window_and_short_circuits() {
+    use crate::window::{host::gpu_loss::recovery_paint_eligible, state::{Cover, Life}};
+    use std::cell::Cell;
+
+    let mut shown = Life::default();
+    shown.show();
+    let mut covered = shown;
+    covered.cover(Cover::Surface, true);
+    for (wayland, life, exiting, recover, cpu, due, minimized, expected) in [
+        (true, shown, false, true, false, true, false, true),
+        (false, shown, false, true, false, true, false, false),
+        (true, covered, false, true, false, true, false, false),
+        (true, Life::Hidden { at: 0 }, false, true, false, true, false, false),
+        (true, Life::Finished, false, true, false, true, false, false),
+        (true, shown, true, true, false, true, false, false),
+        (true, shown, false, false, false, true, false, false),
+        (true, shown, false, true, true, true, false, false),
+        (true, shown, false, true, false, false, false, false),
+        (true, shown, false, true, false, true, true, false),
+    ] {
+        assert_eq!(
+            recovery_paint_eligible(wayland, life, recover, cpu, || exiting, || due, || minimized),
+            expected,
+        );
+    }
+
+    // Ineligible windows (non-Wayland, Terminal, CPU-drawn, hidden) and healthy Wayland windows
+    // must not query `minimized()`.
+    let queried_min = Cell::new(false);
+    assert!(!recovery_paint_eligible(
+        false, shown, true, false, || false, || true, || { queried_min.set(true); false },
+    ));
+    assert!(!recovery_paint_eligible(
+        true, shown, false, false, || false, || true, || { queried_min.set(true); false },
+    ));
+    assert!(!recovery_paint_eligible(
+        true, shown, true, true, || false, || true, || { queried_min.set(true); false },
+    ));
+    assert!(!recovery_paint_eligible(
+        true, shown, true, false, || false, || false, || { queried_min.set(true); false },
+    ));
+    assert!(!queried_min.get(), "minimized() must only be checked when a recovery paint is due");
+}
+
+#[test]
 fn an_occluded_miss_backs_off_until_a_frame_presents() {
     let t0 = crate::time::now();
     let mut backoff = Backoff::default();

@@ -318,6 +318,7 @@ impl Host {
     /// window whose paint the system keeps putting off behind another's paints now (`Redraw`).
     fn turn_ends_in_turn(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
         if self.poll_gpu_loss() { return; }
+        self.paint_wayland_recovery_if_due(event_loop, now);
         let Some(w) = &self.win else { return };
         let paints = cfg!(target_os = "windows") && self.life.uncovered() && !w.minimized();
         let (next, effect) = w.redraw.get().step(RedrawEvent::TurnEnds { now, paints });
@@ -789,34 +790,6 @@ impl Host {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) {
             wp.reset();
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(in crate::window) fn poll_dxgi_present(&mut self) {
-        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() {
-            if let Some(w) = self.win.as_mut() { w.native.dxgi_present.clear_waiting(); }
-            return;
-        }
-        let Some(w) = self.win.as_mut() else { return };
-        let Some(surface) = w.surface.as_ref() else { return };
-        let hz = super::draw::display_hz(w);
-        let mut after_comps = Vec::new();
-        let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, crate::time::now(), hz, &mut after_comps);
-        let outcomes: Vec<_> = after_comps.into_iter().map(|(seq, at)| (seq, crate::PresentedOutcome::Presented(at))).collect();
-        self.apply_drawable_after_presented(&outcomes);
-        if stopped { self.resolve_dxgi_after_presented_without_clock(); }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub(in crate::window) fn poll_wayland_present(&mut self) {
-        let waiting = self.frame_presented.wanted() || self.after_presented.has_in_flight_wayland_presentation();
-        let Some(wp) = self.win.as_mut().filter(|_| self.wayland).and_then(|w| w.native.wayland_present.as_mut()).filter(|wp| waiting || wp.needs_wake_on_read()) else { return };
-        let mut outcomes = Vec::new();
-        wp.poll_outcomes(&mut outcomes);
-        if !outcomes.is_empty() {
-            self.frame_presented.apply_completions(outcomes.iter().map(|&(seq, o)| (seq, o.presented_at())));
-            self.apply_wayland_after_presented(&outcomes);
         }
     }
 }

@@ -772,3 +772,32 @@ mod noop_tests {
         assert!(!should_present_after_submit(gpu3.is_lost(), false));
     }
 }
+
+#[test]
+fn finalize_present_retries_marks_loss_and_clears_on_healthy_present() {
+    use super::super::render::finalize_present_retries;
+    use crate::gpu::fallback::{GpuMode, Policy};
+    use crate::window::surface::{SurfaceRetries, SurfaceStep};
+
+    let t0 = crate::time::now();
+    let mut retries = SurfaceRetries::for_mode(GpuMode::Hardware);
+    assert!(finalize_present_retries(false, &mut retries));
+    assert!(!retries.recovery_paint_due(false, false));
+
+    // Device lost after `pre_present_notify()`: finalize marks a recovery present owed.
+    assert!(!finalize_present_retries(true, &mut retries));
+    assert!(retries.recovery_paint_due(false, false), "lost present must mark recovery owed");
+    assert_eq!(retries.failures(t0), 0, "finalize itself does not consume a replacement attempt");
+
+    // Replacement stays owed until a healthy present completes.
+    assert_eq!(
+        retries.attempt(t0, Policy::Automatic, true),
+        SurfaceStep::Replace { mode: GpuMode::Hardware, switched_to_software: false },
+    );
+    assert!(retries.recovery_paint_due(false, false));
+    assert!(!finalize_present_retries(true, &mut retries), "second lost present stays owed");
+    assert!(retries.recovery_paint_due(false, false));
+    assert!(finalize_present_retries(false, &mut retries), "healthy present settles recovery");
+    assert!(!retries.recovery_paint_due(false, false));
+    assert_eq!(retries.failures(t0), 1, "healthy present does not reset loss count");
+}
