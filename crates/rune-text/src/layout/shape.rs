@@ -762,6 +762,9 @@ impl TextSystem {
         let l = Rc::new(layout);
         if stamp_id {
             self.layout_ids.build(&l);
+        } else {
+            // Clear any stale stamp left at a reused heap address by a previously freed layout.
+            self.layout_ids.forget(&l);
         }
         if cache {
             self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key));
