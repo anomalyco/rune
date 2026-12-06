@@ -117,6 +117,24 @@ pub(crate) enum CameBack {
 }
 
 #[cfg(target_os = "windows")]
+impl CameBack {
+    /// Whether this wake belongs to a completed wait and should re-run the frame gate (`Ready` and
+    /// `Probe` draw; `TimedOut` re-checks GPU and swap-chain liveness and re-arms the wait).
+    #[inline]
+    pub(crate) const fn should_redraw(self) -> bool {
+        !matches!(self, Self::Stale)
+    }
+
+    /// Whether the swap chain stayed full past a wait timeout so queued user input should drain in
+    /// a zero-draw step without acquiring or presenting a drawable, keeping app state, focus, and
+    /// UI Automation current while preserving GPU swap-chain backpressure.
+    #[inline]
+    pub(crate) const fn should_drain_input(self) -> bool {
+        matches!(self, Self::TimedOut)
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl Slot {
     /// Whether a thread-pool wait is currently registered for swap-chain room.
     pub(crate) fn waiting(&self) -> bool {
