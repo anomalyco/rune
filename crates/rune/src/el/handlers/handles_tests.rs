@@ -858,3 +858,122 @@ fn a11y_action_handler_dedupes_by_id_and_ignores_empty_inputs() {
     assert_eq!(actions[0].label, "Open item");
     assert!(Rc::ptr_eq(&actions[0].handler, &h2.0));
 }
+
+#[test]
+fn tx_handler_try_new_matches_and_silently_skips_mismatched_state() {
+    #[derive(Default)]
+    struct App {
+        hits: usize,
+    }
+    #[derive(Default)]
+    struct Stage {
+        hits: usize,
+    }
+    #[derive(Default)]
+    struct Other {
+        hits: usize,
+    }
+
+    assert_eq!(size_of::<El>(), 192);
+    assert!(size_of::<Tx>() <= 400);
+    assert_eq!(size_of::<TxHandler>(), size_of::<Rc<dyn Fn()>>());
+
+    let side_effects = Rc::new(RefCell::new(0usize));
+    let se = side_effects.clone();
+    let app_h = TxHandler::try_new(move |s: &mut App, tx: &mut Tx| {
+        s.hits += 1;
+        *se.borrow_mut() += 1;
+        tx.live_only();
+    });
+    let stage_h = TxHandler::try_new(|s: &mut Stage, _| s.hits += 1);
+
+    let mut app = App::default();
+    let mut stage = Stage::default();
+    let mut other = Other::default();
+    let mut tx = Tx::default();
+
+    // Direct call on matching single-slot state invokes closure and passes `Tx`.
+    app_h.call(StateAccess::new(States::one(&mut app)), &mut tx);
+    assert_eq!(app.hits, 1);
+    assert_eq!(*side_effects.borrow(), 1);
+    assert!(tx.live_only);
+
+    // Direct call on mismatched single-slot state silently skips without panicking or touching `Tx`.
+    let mut tx = Tx::default();
+    app_h.call(StateAccess::new(States::one(&mut other)), &mut tx);
+    assert_eq!(app.hits, 1);
+    assert_eq!(other.hits, 0);
+    assert_eq!(*side_effects.borrow(), 1);
+    assert!(!tx.live_only);
+
+    // Two-slot `States::two` resolves both primary and secondary slots and skips absent types.
+    app_h.call(StateAccess::new(States::two(&mut app, &mut stage)), &mut tx);
+    stage_h.call(StateAccess::new(States::two(&mut app, &mut stage)), &mut tx);
+    stage_h.call(StateAccess::new(States::one(&mut app)), &mut tx);
+    assert_eq!(app.hits, 2);
+    assert_eq!(stage.hits, 1);
+
+    // Chained press handler: mismatched `try_new` skips, subsequent matching handler still runs.
+    let chained = el()
+        .on_press_handler(TxHandler::try_new(|s: &mut Stage, _| s.hits += 99))
+        .chain_on_press_handler(TxHandler::try_new(|s: &mut Other, _| s.hits += 1));
+    (chained.handlers.get().unwrap().on_press.as_ref().unwrap())(
+        States::one(&mut other),
+        &mut tx,
+    );
+    assert_eq!(stage.hits, 1);
+    assert_eq!(other.hits, 1);
+
+    // `on_focus_lost_handler` stores `try_new`'s single `Rc` directly without extra allocation.
+    let lost_h = TxHandler::try_new(|s: &mut App, _| s.hits += 1);
+    let lost_el = el().focusable(true).on_focus_lost_handler(lost_h.clone());
+    assert!(Rc::ptr_eq(lost_el.cold.focus.focus_lost.as_ref().unwrap(), &lost_h.0));
+
+    // End-to-end headless `Runtime`: focus loss runs on matching `Runtime<App>` and silently
+    // no-ops on mismatched `Runtime<Other>`.
+    let env = Env { system_dark: false, scale: 1.0 };
+    let mut rt_match = Runtime::new(
+        App::default(),
+        |_, _: &mut Cx<App>| {
+            col()
+                .size(200.0, 100.0)
+                .child(
+                    el().key("a")
+                        .size(100.0, 40.0)
+                        .focusable(true)
+                        .on_focus_lost_handler(TxHandler::try_new(|s: &mut App, _| s.hits += 1)),
+                )
+                .child(el().key("b").size(100.0, 40.0).focusable(true))
+        },
+        (200.0, 100.0),
+        env,
+    );
+    rt_match.frame(0.0);
+    click_key(&mut rt_match, "a");
+    click_key(&mut rt_match, "b");
+    assert_eq!(rt_match.state.hits, 1);
+
+    #[derive(Default)]
+    struct OtherTracked {
+        skipped: Rc<RefCell<usize>>,
+    }
+    fn mismatch_view(s: &OtherTracked, _: &mut Cx<OtherTracked>) -> El {
+        let sk = s.skipped.clone();
+        col()
+            .size(200.0, 100.0)
+            .child(
+                el().key("a")
+                    .size(100.0, 40.0)
+                    .focusable(true)
+                    .on_focus_lost_handler(TxHandler::try_new(move |_: &mut App, _| {
+                        *sk.borrow_mut() += 1;
+                    })),
+            )
+            .child(el().key("b").size(100.0, 40.0).focusable(true))
+    }
+    let mut rt_mismatch = Runtime::new(OtherTracked::default(), mismatch_view, (200.0, 100.0), env);
+    rt_mismatch.frame(0.0);
+    click_key(&mut rt_mismatch, "a");
+    click_key(&mut rt_mismatch, "b");
+    assert_eq!(*rt_mismatch.state.skipped.borrow(), 0);
+}

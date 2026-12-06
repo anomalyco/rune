@@ -234,9 +234,10 @@ impl El {
 
     /// [`El::on_focus_lost`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
     ///
-    /// Note that [`TxHandler::new`] panics on a state type mismatch; use
-    /// [`TxHandler::from_erased`] with [`StateAccess::cast`] if the handler should silently skip
-    /// when a playground stage has been dropped (matching [`El::on_focus_lost`]).
+    /// Note that [`TxHandler::new`] panics on a state type mismatch; use [`TxHandler::try_new`]
+    /// (or [`TxHandler::from_erased`] with [`StateAccess::cast`](crate::StateAccess::cast)) if
+    /// the handler should silently skip when a playground stage has been dropped or during a
+    /// state switch (matching [`El::on_focus_lost`]).
     #[inline]
     pub fn on_focus_lost_handler(mut self, handler: TxHandler) -> Self {
         self.cold_mut().focus.focus_lost = Some(handler.0);
