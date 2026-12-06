@@ -152,3 +152,83 @@ fn changing_one_sibling_skips_resting_siblings_without_drift() {
         assert_eq!(rt.color(na.id, P_FILL, na.vis.fill), fresh.color(nb.id, P_FILL, nb.vis.fill));
     }
 }
+
+#[test]
+fn finder_reuses_map_across_rewinds_and_resets_across_commits() {
+    struct ListState { ids: Vec<u32> }
+    fn list_view(s: &ListState, _: &mut Cx<ListState>) -> El {
+        col().w_full().h_full().children(s.ids.iter().map(|&k| {
+            el().key(format!("k-{k}")).w_full().h(16.0).fill(Color::WHITE)
+        }))
+    }
+    let mut rt = Runtime::new(ListState { ids: (0..200).collect() }, list_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut finder = Finder::default();
+
+    // Commit 1: an out-of-step lookup builds the map once; rewinding reuses it without rebuilding.
+    let old1_first = rt.tree.nodes[1].id;
+    let old1_last = rt.tree.nodes[200].id;
+    assert_eq!(finder.find(&rt.tree.nodes, old1_last), Some(200));
+    assert_eq!(finder.map_builds(), 1);
+    finder.rewind();
+    assert_eq!(finder.find(&rt.tree.nodes, old1_last), Some(200));
+    assert_eq!(finder.find(&rt.tree.nodes, old1_first), Some(1));
+    assert_eq!(finder.find(&rt.tree.nodes, NodeId(u64::MAX)), None);
+    assert_eq!(finder.map_builds(), 1, "rewind reuses the same map within one commit");
+    let cap_large = finder.map_capacity();
+    assert!(cap_large >= rt.tree.nodes.len());
+
+    // Commit 2 (similar size, reversed order): `reset()` clears stale entries and reuses allocation.
+    let removed_id = old1_first;
+    rt.update(|s, tx| {
+        s.ids = (1..200).rev().collect();
+        tx.instant();
+    });
+    rt.frame(1.0 / 120.0);
+    finder.reset();
+    assert_eq!(finder.find(&rt.tree.nodes, removed_id), None, "stale id from commit 1 is gone");
+    assert_eq!(finder.map_builds(), 2);
+    assert_eq!(finder.map_capacity(), cap_large, "bucket capacity reused across same-sized commits");
+    for (idx, n) in rt.tree.nodes.iter().enumerate() {
+        assert_eq!(finder.find(&rt.tree.nodes, n.id), Some(idx));
+    }
+
+    // Commit 3 (much smaller tree): rebuilding shrinks sparse >4x capacity automatically.
+    rt.update(|s, tx| {
+        s.ids = vec![10, 20];
+        tx.instant();
+    });
+    rt.frame(1.0 / 120.0);
+    finder.reset();
+    let tail = rt.tree.nodes.last().unwrap().id;
+    assert_eq!(finder.find(&rt.tree.nodes, tail), Some(rt.tree.nodes.len() - 1));
+    assert!(finder.map_capacity() < cap_large, "sparse capacity shrank from {cap_large} to {}", finder.map_capacity());
+}
+
+#[test]
+fn fold_limit_uses_old_nodes_index_when_node_index_shifted() {
+    struct FoldState { prefix: usize }
+    fn fold_view(s: &FoldState, _: &mut Cx<FoldState>) -> El {
+        let mut list = col().key("stack").w(200.0).h_full().growth(crate::GrowthSpec::default());
+        for i in 0..s.prefix {
+            list = list.child(el().key(format!("pre-{i}")).w_full().h(40.0).fill(Color::WHITE));
+        }
+        list = list.child(el().key("target").w_full().h(60.0).fill(Color::WHITE).fold_glide(Spring::new(0.18, 0.0)));
+        col().w_full().h_full().child(list)
+    }
+    let mut rt = Runtime::new(FoldState { prefix: 1 }, fold_view, (200.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let old_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("target")).unwrap();
+    let target_id = rt.tree.nodes[old_idx].id;
+    let mut finder = Finder::default();
+    let expected = rt.core().fold_limit(target_id, old_idx, &mut finder);
+    assert!(expected.is_finite(), "drawn target has finite fold_limit: {expected}");
+
+    // Simulate the mid-apply state where `node_index` points to a shifted index (> old_nodes.len())
+    // while `tree.nodes` and `paint.drawn` still hold the previous commit.
+    let shifted_hint = rt.tree.nodes.len() + 5;
+    rt.tree.node_index.insert(target_id, shifted_hint);
+    let mut finder2 = Finder::default();
+    let actual = rt.core().fold_limit(target_id, shifted_hint, &mut finder2);
+    assert_eq!(actual, expected, "fold_limit must look up old_nodes, not shifted new node_index");
+}

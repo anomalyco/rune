@@ -1,0 +1,227 @@
+use super::*;
+
+fn sib(old_idx: usize, old_start: f32, old_end: f32) -> SurvivingSibling {
+    SurvivingSibling {
+        old_idx,
+        new_idx: old_idx,
+        old_start,
+        old_end,
+        new_start: old_start,
+        new_end: old_end,
+        mid: 0.5 * (old_start + old_end),
+    }
+}
+
+fn assert_parity(siblings: &[SurvivingSibling], queries: &[(usize, f32, f32)], label: &str) {
+    let idx = SiblingIndex::new(siblings.to_vec());
+    assert!(
+        matches!(idx, SiblingIndex::Indexed { .. })
+            || siblings.len() <= SIBLING_INDEX_THRESHOLD
+            || !siblings.iter().all(|s| s.old_start.is_finite() && s.old_end.is_finite() && s.mid.is_finite()),
+        "{label}: expected indexed variant for {} finite siblings",
+        siblings.len(),
+    );
+    for &(oi, o_start, o_end) in queries {
+        let o_mid = 0.5 * (o_start + o_end);
+        for is_exiting in [false, true] {
+            for reverse in [false, true] {
+                let got = idx.neighbors(oi, o_start, o_mid, is_exiting, reverse);
+                let want = SiblingIndex::scan(siblings, oi, o_start, o_mid, is_exiting, reverse);
+                assert_eq!(
+                    got, want,
+                    "{label}: mismatch at oi={oi} [{o_start}, {o_end}] exiting={is_exiting} reverse={reverse}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sibling_index_matches_linear_scan_for_sorted_and_reversed_rows() {
+    let forward: Vec<_> = (0..32).map(|i| sib(i * 2, i as f32 * 24.0, (i as f32 + 1.0) * 24.0)).collect();
+    let reversed: Vec<_> = (0..32)
+        .map(|i| {
+            let x = (31 - i) as f32 * 24.0;
+            sib(i * 2, x, x + 24.0)
+        })
+        .collect();
+    let queries: Vec<_> = [
+        (0, -10.0, 0.0),
+        (1, 0.0, 24.0),
+        (15, 168.0, 192.0),
+        (16, 192.0, 192.0),
+        (31, 360.0 + 5e-5, 384.0 + 5e-5),
+        (31, 360.0 + 2e-4, 384.0 + 2e-4),
+        (65, 800.0, 824.0),
+    ]
+    .to_vec();
+    assert_parity(&forward, &queries, "forward-32");
+    assert_parity(&reversed, &queries, "reversed-32");
+}
+
+#[test]
+fn sibling_index_matches_linear_scan_with_overlaps_ties_and_signed_zero() {
+    // Wide spanning sibling (`[0, 500]`) whose midpoint sits strictly left of narrower siblings,
+    // plus stacked zero-width ties and `-0.0` / `+0.0` intervals.
+    let mut siblings = vec![
+        sib(1, 0.0, 500.0),
+        sib(2, -0.0, -0.0),
+        sib(5, 0.0, 0.0),
+        sib(8, -0.0, 0.0),
+        sib(10, 100.0, 120.0),
+        sib(14, 100.0, 120.0),
+        sib(18, 100.0, 120.0),
+        sib(12, 100.0, 120.0),
+        sib(20, 220.0, 260.0),
+        sib(22, 240.0, 240.0),
+        sib(25, 240.0, 240.0),
+        sib(28, 300.0, 400.0),
+        sib(30, 320.0, 340.0),
+        sib(32, 330.0, 330.0),
+        sib(35, 350.0, 390.0),
+        sib(40, 410.0, 420.0),
+        sib(44, 410.0, 420.0),
+        sib(48, 410.0, 420.0),
+        sib(50, 450.0, 480.0),
+        sib(55, 600.0, 620.0),
+    ];
+    let queries = vec![
+        (0, -10.0, -5.0),
+        (3, 0.0, 0.0),
+        (4, -0.0, 0.0),
+        (11, 100.0, 120.0),
+        (14, 100.0, 120.0),
+        (16, 100.0, 120.0),
+        (16, 110.0, 110.0),
+        (21, 240.0, 240.0),
+        (24, 240.0, 240.0),
+        (31, 330.0 - 1e-4, 330.0 - 1e-4),
+        (31, 330.0 + 1e-4, 330.0 + 1e-4),
+        (33, 330.0 + 1.5e-4, 330.0 + 1.5e-4),
+        (42, 410.0, 420.0),
+        (46, 410.0, 420.0),
+        (52, 490.0, 510.0),
+        (60, 700.0, 720.0),
+        (5, f32::NAN, 10.0),
+        (5, f32::INFINITY, f32::INFINITY),
+    ];
+    assert_parity(&siblings, &queries, "overlaps-and-ties");
+
+    // Non-finite sibling cleanly falls back to `Linear`.
+    siblings.push(sib(99, f32::NAN, 10.0));
+    assert!(matches!(SiblingIndex::new(siblings.clone()), SiblingIndex::Linear(_)));
+    assert_parity(&siblings, &queries, "non-finite-fallback");
+}
+
+#[test]
+fn sibling_index_seeded_fuzz_parity_over_many_overlapping_layouts() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u32 = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 32) as u32
+    };
+    for case in 0..80 {
+        let count = 17 + (next_u32() as usize % 40);
+        let mut siblings = Vec::with_capacity(count);
+        for _ in 0..count {
+            let old_idx = next_u32() as usize % 200;
+            // Small integer grid forces frequent exact overlaps, midpoint ties, and `abs_diff` ties.
+            let a = (next_u32() % 25) as f32 - 5.0;
+            let len = (next_u32() % 12) as f32;
+            siblings.push(sib(old_idx, a, a + len));
+        }
+        let mut queries = Vec::with_capacity(24);
+        for _ in 0..24 {
+            let oi = next_u32() as usize % 200;
+            let a = (next_u32() % 27) as f32 - 6.0;
+            let jitter = match next_u32() % 5 {
+                0 => -2e-4,
+                1 => -5e-5,
+                2 => 0.0,
+                3 => 5e-5,
+                _ => 2e-4,
+            };
+            let len = (next_u32() % 10) as f32;
+            queries.push((oi, a + jitter, a + len + jitter));
+        }
+        assert_parity(&siblings, &queries, &format!("fuzz-{case}"));
+    }
+}
+
+#[test]
+fn plan_hold_layout_collapses_matches_with_reentered_tail_sibling_and_many_siblings() {
+    use crate::{col, el, row};
+    struct State { drop_mid: bool, revive_tail: bool }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut r = row().key("strip").w(800.0).h(40.0);
+        for i in 0..24 {
+            if s.drop_mid && i == 12 {
+                continue;
+            }
+            if !s.revive_tail && i == 13 {
+                continue;
+            }
+            r = r.child(el().key(format!("c-{i}")).w(20.0).h(20.0).fill(Color::WHITE));
+        }
+        col().w_full().h_full().child(r)
+    }
+    let mut rt = Runtime::new(State { drop_mid: false, revive_tail: true }, view, (800.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 120.0) {}
+
+    // Start exiting sibling `c-13` so it sits in the `old_nodes[live_end..]` retained-exit tail.
+    rt.update(|s, _| s.revive_tail = false);
+    rt.frame(1.0 / 120.0);
+    let c13_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-13")).expect("c-13 exiting").id;
+    assert!(matches!(rt.scene.phase(c13_id), Some(PresencePhase::Exiting { .. })));
+
+    // Revive `c-13` while removing `c-12` in a 23-sibling flex strip (> 16 threshold).
+    rt.update(|s, _| {
+        s.revive_tail = true;
+        s.drop_mid = true;
+    });
+    rt.frame(1.0 / 120.0);
+    let c12 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-12")).expect("c-12 exiting");
+    assert!(c12.collapsing, "c-12 should collapse between c-11 and revived c-13");
+    assert_eq!(c12.local.w, 0.0);
+    // Seam should sit between `c-11`'s new right edge (12 * 20 = 240) and `c-13`'s new left edge (240).
+    assert!((c12.local.x - 240.0).abs() < 0.5, "unexpected collapse seam: {}", c12.local.x);
+}
+
+#[test]
+fn apply_reuses_shared_old_finder_across_two_out_of_step_commits() {
+    use crate::{col, el};
+    struct MoveState { order: Vec<u32>, wide: bool }
+    fn move_view(s: &MoveState, _: &mut Cx<MoveState>) -> El {
+        let w = if s.wide { 260.0 } else { 180.0 };
+        col().w_full().h_full().child(
+            col().key("held").w(w).h(400.0).hold_landing_width().children(s.order.iter().map(|&k| {
+                el().key(format!("row-{k}")).w_full().h(30.0).fill(Color::WHITE)
+            })),
+        )
+    }
+    let mut rt = Runtime::new(MoveState { order: (0..12).collect(), wide: false }, move_view, (300.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 120.0) {}
+
+    // Commit with hold_landing_width resize + offscreen unseen rows + reordered siblings exercises
+    // landing_holds, unseen_before_and_after, and apply's main loop in the same commit.
+    let before = rt.commit.apply_scratch.old_finder.map_builds();
+    rt.update(|s, _| {
+        s.order.reverse();
+        s.wide = true;
+    });
+    rt.frame(1.0 / 120.0);
+    let after1 = rt.commit.apply_scratch.old_finder.map_builds();
+    assert!(after1 - before <= 1, "at most one Finder map build per commit, got {}", after1 - before);
+
+    // Second out-of-step commit builds at most once more and clears `pruned` scratch.
+    rt.update(|s, _| {
+        s.order.rotate_left(3);
+        s.wide = false;
+    });
+    rt.frame(1.0 / 120.0);
+    let after2 = rt.commit.apply_scratch.old_finder.map_builds();
+    assert!(after2 - after1 <= 1, "at most one Finder map build on second commit, got {}", after2 - after1);
+    assert!(rt.commit.apply_scratch.pruned.is_empty(), "pruned scratch cleared after apply");
+}

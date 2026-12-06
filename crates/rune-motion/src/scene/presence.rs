@@ -104,6 +104,7 @@ impl Scene {
             dirty: false,
             paint_dirty: false,
             cascades: false,
+            retiring: false,
             world: Rect::ZERO,
             origin: Vec2::ZERO,
             last: None,
@@ -287,7 +288,8 @@ impl Scene {
                 Act::Anchor(a) => self.nodes[i].anchor = a,
                 Act::Reveal(r) => self.nodes[i].reveal = r,
                 Act::Retire => {
-                    if !self.to_remove.contains(&(i as u32)) {
+                    if !self.nodes[i].retiring {
+                        self.nodes[i].retiring = true;
                         self.to_remove.push(i as u32);
                     }
                 }

@@ -58,10 +58,15 @@ impl RuntimeCore {
     /// How tall growth row `id` can be, in its own points, before its bottom passes the bottom
     /// of its clip (a scroll's viewport, the window), from where and how big it last drew
     /// (`El::fold_glide`); unbounded before it draws.
-    pub(in crate::runtime) fn fold_limit(&self, id: NodeId) -> f32 {
+    pub(in crate::runtime) fn fold_limit(&self, id: NodeId, hint: usize, last: &mut paint_tracks::Finder) -> f32 {
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() { return f32::INFINITY; }
-        let Some(i) = self.tree.nodes.iter().position(|n| n.id == id) else { return f32::INFINITY };
         let Some(h) = self.motion.grows.get(&id).map(|g| g.h).filter(|&h| h > 0.5) else { return f32::INFINITY };
+        // During `apply`, `self.tree.nodes` holds the previous commit (matching `paint.drawn`)
+        // while `self.tree.node_index` already indexes the incoming `nodes`. Probe `hint` first to
+        // stay O(1) without forcing `last`'s map build on in-step commits, then use `last`.
+        let Some(i) = self.tree.nodes.get(hint).filter(|n| n.id == id).map(|_| hint)
+            .or_else(|| last.find(&self.tree.nodes, id))
+        else { return f32::INFINITY };
         let d = self.paint.drawn[i];
         let k = d[3] / h;
         if k.is_nan() || k <= 0.01 { return f32::INFINITY; }
@@ -144,7 +149,13 @@ impl RuntimeCore {
     /// build (out of sight or transparent), and none of its swept path lands in sight in this
     /// layout (in the window, inside its clips, not transparent). Empty when nothing non-skipped
     /// qualifies. Works in `scratch` and answers in its `unseen` buffer, taken.
-    pub(in crate::runtime) fn unseen_before_and_after(&self, nodes: &[Node], skip: &[memo_reuse::CleanApplySpan], scratch: &mut UnseenScratch) -> Vec<bool> {
+    pub(in crate::runtime) fn unseen_before_and_after(
+        &self,
+        nodes: &[Node],
+        skip: &[memo_reuse::CleanApplySpan],
+        scratch: &mut UnseenScratch,
+        last: &mut paint_tracks::Finder,
+    ) -> Vec<bool> {
         let UnseenScratch { seen, olds, inner, after, alpha, unseen } = scratch;
         unseen.clear();
         self.drew_nothing_into(seen);
@@ -159,7 +170,7 @@ impl RuntimeCore {
         });
         if !any_active_unseen && !mounts { return std::mem::take(unseen); }
         // Each new node's place in the last build, found walking both trees in step.
-        let mut last = paint_tracks::Finder::default();
+        last.rewind();
         olds.clear();
         olds.extend(nodes.iter().map(|n| last.find(&self.tree.nodes, n.id)));
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
