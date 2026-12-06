@@ -12,6 +12,11 @@ impl RuntimeCore {
             && std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent).any(|j| self.tree.nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()) && self.is_menu_modal(j))
     }
 
+    /// Wrapping counter incremented whenever keyboard focus moves to a different element path.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn focus_gen(&self) -> u64 { self.kbd.focus_gen }
+
     pub(crate) fn set_focus(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool) -> bool {
         let (changed, cb_changed) = self.set_focus_notifying(app, path, keyboard);
         changed || cb_changed
@@ -104,9 +109,10 @@ impl RuntimeCore {
         let (keep_entry, sync_all) = pass.flags();
         self.edit.on_input_focus_change(path.as_deref());
         let moved = self.kbd.focus.path() != path.as_deref();
+        let had_composition = moved && (self.composing(app) || self.app_ime_composing(app));
         // A field left mid-composition keeps what it showed, as a browser's does (Tab the input
         // method let through, a click on another control, `Tx::focus`).
-        if moved && self.focused_input().is_some() && self.composing(app) {
+        if had_composition && self.focused_input().is_some() {
             let mut tx = self.transaction(app);
             let finished = self.finish_field_composition(app, &mut tx);
             if finished && !tx.stays_local() {
@@ -211,7 +217,18 @@ impl RuntimeCore {
                 focus_machine::FocusEffect::Moved => {
                     self.kbd.focus_gen = self.kbd.focus_gen.wrapping_add(1);
                     self.ime_area = None;
-                    self.edit.ime_reset = true;
+                    // Only ask the host to cancel/restart IME when leaving an active composition,
+                    // on Android (InputMethodManager caches the prior field's buffer), or on
+                    // Linux/Unix (Wayland `zwp_text_input_v3` requires disable/enable/commit on
+                    // field-to-field focus moves even when idle).
+                    if had_composition
+                        || cfg!(any(
+                            target_os = "android",
+                            all(unix, not(target_os = "macos"), not(target_os = "ios")),
+                        ))
+                    {
+                        self.edit.ime_reset = true;
+                    }
                     self.edit.caret_blink.activity();
                     self.edit.blur_links();
                 }

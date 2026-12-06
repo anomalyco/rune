@@ -145,13 +145,20 @@ pub(crate) fn take_select(_window: &winit::window::Window) -> Option<std::ops::R
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub(crate) fn cancel(window: &winit::window::Window) {
-    use windows_sys::Win32::UI::Input::Ime::{CPS_CANCEL, ImmGetContext, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR};
+    use windows_sys::Win32::UI::Input::Ime::{
+        CPS_CANCEL, GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME,
+        ImmReleaseContext, NI_COMPOSITIONSTR,
+    };
     let Some(hwnd) = super::win32::hwnd(window) else { return };
     // SAFETY: `hwnd` is this thread's live window; a context it hands out is released here.
     unsafe {
         let himc = ImmGetContext(hwnd);
         if himc.is_null() { return; }
-        ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        // Mirror macOS's `hasMarkedText` guard: skip the IMM32/TSF cancel IPC when no
+        // composition string is open (negative values are `IMM_ERROR_*`).
+        if ImmGetCompositionStringW(himc, GCS_COMPSTR, std::ptr::null_mut(), 0) > 0 {
+            ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        }
         ImmReleaseContext(hwnd, himc);
     }
 }
