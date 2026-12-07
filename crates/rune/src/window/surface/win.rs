@@ -478,7 +478,7 @@ impl Win {
     }
 
     /// Records a submitted frame for display-link presentation-queue drain tracking, skipping
-    /// transactional, hidden, live-resize, unpaced, and non-vsync frames.
+    /// transactional, hidden, live-resize, unpaced, and non-FIFO-vsync frames.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn note_frame_submitted(
         &mut self,
@@ -495,7 +495,7 @@ impl Win {
             return;
         }
         if !hidden
-            && self.config.present_mode == wgpu::PresentMode::Fifo
+            && super::present_mode_tracks_fifo_drain(self.config.present_mode)
             && let (Some(seq), Some(target)) = (drawable, target)
         {
             pacing.note_submitted(seq, target, cpu_work);

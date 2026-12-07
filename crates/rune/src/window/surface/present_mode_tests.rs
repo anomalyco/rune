@@ -1,11 +1,11 @@
 
-#[cfg(not(target_os = "macos"))]
+use std::collections::VecDeque;
 use std::time::Duration;
 
 #[cfg(not(target_os = "macos"))]
 use super::{Redraw, RedrawEffect, RedrawEvent};
 use super::{
-    ALLOW_NO_VSYNC, pacing_for_present_mode, present_mode,
+    ALLOW_NO_VSYNC, pacing_for_present_mode, present_mode, present_mode_tracks_fifo_drain,
     present_mode_with,
 };
 
@@ -175,4 +175,119 @@ fn wayland_animation_redraw_loop_rearms_each_frame_without_dropping() {
     });
     assert_eq!(effect, RedrawEffect::None);
     assert_eq!(next, Redraw::Idle);
+}
+
+#[test]
+fn present_mode_tracks_fifo_drain_accepts_fifo_and_auto_vsync_only() {
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    let all_modes = [Fifo, AutoVsync, Immediate, Mailbox, AutoNoVsync, FifoRelaxed];
+    for mode in all_modes {
+        let expected = match mode {
+            Fifo | AutoVsync => true,
+            Immediate | Mailbox | AutoNoVsync | FifoRelaxed => false,
+        };
+        assert_eq!(
+            present_mode_tracks_fifo_drain(mode),
+            expected,
+            "unexpected PresentDrain eligibility for {mode:?}",
+        );
+    }
+
+    // Default macOS Metal config (`&[Fifo, Immediate]`, `vsync = true`) keeps `AutoVsync` on
+    // `SurfaceConfiguration` after `wgpu` resolves it to `Fifo` inside `configure`.
+    let macos_default = present_mode_with(&[Fifo, Immediate], false, true, true);
+    assert_eq!(macos_default, AutoVsync);
+    assert!(present_mode_tracks_fifo_drain(macos_default));
+
+    // `App::vsync(false)` on desktop selects `AutoNoVsync`, which disables display sync.
+    let macos_no_vsync = present_mode_with(&[Fifo, Immediate], false, false, true);
+    assert_eq!(macos_no_vsync, AutoNoVsync);
+    assert!(!present_mode_tracks_fifo_drain(macos_no_vsync));
+
+    // Frame-callback-paced Wayland `Mailbox` replaces queued frames rather than queueing FIFO.
+    let wayland_mailbox = present_mode_with(&[Mailbox, Fifo], true, true, true);
+    assert_eq!(wayland_mailbox, Mailbox);
+    assert!(!present_mode_tracks_fifo_drain(wayland_mailbox));
+}
+
+#[test]
+fn present_drain_arms_and_drains_for_auto_vsync_and_fifo_only() {
+    use crate::platform::display_link_machine::{DisplayLinkCore, Opportunity};
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    const PERIOD_60: Duration = Duration::from_nanos(1_000_000_000 / 60);
+    const JITTER: Duration = Duration::from_micros(100);
+    const LEAD: u64 = 2;
+    const FRAME_LATENCY: u64 = 2;
+
+    let run = |mode: wgpu::PresentMode| -> (u64, Duration) {
+        let t0 = crate::time::now();
+        let vsync_at = |idx: u64| t0 + Duration::from_nanos(PERIOD_60.as_nanos() as u64 * idx);
+        let mut core = DisplayLinkCore::new(PERIOD_60);
+        assert!(!core.start().is_empty(), "DisplayLinkCore must emit start effect");
+
+        let mut next_seq = 1u64;
+        let mut last_claimed_vsync = 0u64;
+        let mut queue: VecDeque<(u64, crate::time::Instant, u64)> = VecDeque::new();
+        let mut skips = 0u64;
+        let mut last_lag = Duration::ZERO;
+
+        for k in 1..=60u64 {
+            while let Some(&(seq, target, show_vsync)) = queue.front() {
+                if show_vsync > k {
+                    break;
+                }
+                assert!(queue.pop_front().is_some());
+                let shown = vsync_at(show_vsync) + JITTER;
+                last_lag = shown.saturating_duration_since(target);
+                core.note_presented(seq, Some(shown));
+            }
+            let now = vsync_at(k);
+            let target_vsync = k + LEAD;
+            let target = vsync_at(target_vsync);
+            match core.claim(Some(target), now) {
+                Opportunity::Tick(claimed) => {
+                    assert_eq!(claimed, target);
+                    let extra_depth = if k == 10 { FRAME_LATENCY } else { 0 };
+                    let cpu_work = Duration::from_millis(1);
+                    let seq = next_seq;
+                    next_seq += 1;
+                    let earliest = target_vsync + extra_depth;
+                    let show_vsync = earliest
+                        .max(last_claimed_vsync + 1)
+                        .min(target_vsync + FRAME_LATENCY + extra_depth);
+                    last_claimed_vsync = show_vsync;
+                    queue.push_back((seq, target, show_vsync));
+                    core.presented(now + cpu_work);
+                    if present_mode_tracks_fifo_drain(mode) {
+                        core.note_submitted(seq, target, cpu_work);
+                    }
+                }
+                Opportunity::Wait => skips += 1,
+                other => panic!("unexpected opportunity at tick {k} for {mode:?}: {other:?}"),
+            }
+        }
+        (skips, last_lag)
+    };
+
+    for mode in [AutoVsync, Fifo] {
+        let (skips, final_lag) = run(mode);
+        assert_eq!(
+            skips, FRAME_LATENCY,
+            "{mode:?} must arm PresentDrain and drain frame_latency({FRAME_LATENCY}) backlog",
+        );
+        assert!(
+            final_lag < Duration::from_millis(1),
+            "{mode:?} must return to steady ~0 ms lag after draining (got {final_lag:?})",
+        );
+    }
+
+    for mode in [Immediate, Mailbox, AutoNoVsync, FifoRelaxed] {
+        let (skips, _) = run(mode);
+        assert_eq!(
+            skips, 0,
+            "{mode:?} must stay excluded from PresentDrain and never skip ticks",
+        );
+    }
 }
