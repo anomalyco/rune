@@ -620,6 +620,9 @@ impl RuntimeCore {
     /// viewport in the chain to yield to.
     fn wheel_scroll_pick(&mut self, gesture: Attempt, ev: crate::WheelEvent, phased: bool, rubber_band: bool, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<(bool, f32, f32)> {
         let (mut dx, mut dy) = shift_scroll_delta(ev);
+        if !phased && let Some((target, mapped_dx)) = self.wheel_x_from_vertical(ev, start) {
+            return Some((self.scroll.wheel_lock.repick(gesture, Some(target)), mapped_dx, 0.0));
+        }
         if let Some(h) = self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
             return Some((h, dx, dy));
         }

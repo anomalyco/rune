@@ -163,6 +163,7 @@ pub(super) struct TabStripCore<'a> {
     pub close_tab_stop: bool,
     pub hover_none: bool,
     pub help_when_truncated: bool,
+    pub scroll_x_wheel: bool,
     pub busy: fn(&Kit) -> El,
     pub label: String,
     pub words: TabWords,
@@ -197,6 +198,7 @@ impl<'a> TabStripCore<'a> {
             close_tab_stop: false,
             hover_none: false,
             help_when_truncated: true,
+            scroll_x_wheel: true,
             busy: busy_ring,
             label: "Tabs".into(),
             words: TabWords::default(),
@@ -572,7 +574,7 @@ impl<'a> TabStripCore<'a> {
             col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing)
         } else {
             let list = rune_headless::tab_strip::aria_tab_list(row().key(st.list_key.clone()), self.label, None).gap(gap).center_y().children(tabs);
-            let scroll = row().key(st.scroll_key.clone()).h(st.row_height).shrink().min_w(0.0).scroll_x().scroll_fade(ScrollFade::strength(fade).linear().full_at(0.1)).child(list);
+            let scroll = row().key(st.scroll_key.clone()).h(st.row_height).shrink().min_w(0.0).scroll_x().scroll_x_wheel(self.scroll_x_wheel).scroll_fade(ScrollFade::strength(fade).linear().full_at(0.1)).child(list);
             let scroll = auto_scroll::watch(scroll, &st.auto);
             // It grows into the space it's given, so its width is what the tabs may share.
             row().key(self.key).grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(scroll).children(self.trailing)

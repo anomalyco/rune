@@ -292,6 +292,25 @@ impl El {
         self.cold_mut().scroll_edges.resize_proportion = enabled;
         self
     }
+    /// Opts a horizontal-only scroll viewport ([`El::scroll_x`]) into scrolling horizontally on an
+    /// unconsumed, non-precise, purely vertical mouse wheel (`dx == 0`, `dy != 0`, `!precise`,
+    /// without `Ctrl` or `Shift`). Defaults to `false` for Chromium parity.
+    ///
+    /// Wheel-down advances logically toward the end (later items) in both `Flow::Ltr` and
+    /// `Flow::Rtl`, using the normal wheel glide and curve. When the viewport does not overflow or
+    /// is already at its end in the wheel direction, the wheel chains to any enclosing vertical
+    /// scroller. Trackpad/precise gestures, `Shift`+wheel, `Ctrl`+wheel, and two-axis
+    /// ([`El::scroll_xy`]) viewports are unaffected.
+    #[inline]
+    pub fn scroll_x_wheel(mut self, enabled: bool) -> Self {
+        self.set_scroll_x_wheel(enabled);
+        self
+    }
+    /// [`El::scroll_x_wheel`] in place.
+    pub fn set_scroll_x_wheel(&mut self, enabled: bool) -> &mut Self {
+        self.cold_mut().scroll_edges.x_wheel = enabled;
+        self
+    }
     /// A wheel over this element turns the scroll viewport keyed `key` (or the nearest one
     /// containing it) instead of starting on what is drawn here: an overlay scroll bar's track,
     /// which draws over its viewport's edge but sits beside it in the tree, so a wheel there
@@ -704,6 +723,9 @@ pub(crate) struct ScrollEdges {
     /// Preserves vertical scroll proportion (`offset / max`) across viewport resizes for
     /// non-sticky, non-anchored viewports backed by `El::virtual_rows` + `El::virtual_row_heights`.
     pub(crate) resize_proportion: bool,
+    /// Opts a horizontal-only viewport (`El::scroll_x`) into scrolling sideways on plain vertical
+    /// non-precise mouse wheels (`El::scroll_x_wheel`).
+    pub(crate) x_wheel: bool,
     /// Explicit drag edge auto-scroll configuration (`None` = default for active payload drags).
     pub(crate) drag_auto_scroll: Option<DragAutoScroll>,
 }

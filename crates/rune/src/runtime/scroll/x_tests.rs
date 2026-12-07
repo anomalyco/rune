@@ -530,3 +530,216 @@ fn shift_turns_only_a_purely_vertical_wheel() {
     assert_eq!(wheel_delta_routed(LineDelta(0.0, 0.0), 2.0, true, LINE_POINTS), (0.0, 0.0, None));
     assert_eq!(wheel_delta_routed(trackpad, 2.0, true, LINE_POINTS), (-4.0, 10.0, None));
 }
+
+#[derive(Clone, Copy)]
+struct XWheelCfg {
+    width: f32,
+    dir: crate::Direction,
+    x_wheel: bool,
+    two_axis: bool,
+    inner_y: bool,
+}
+
+fn x_wheel_scene(s: &XWheelCfg, _: &mut Cx<XWheelCfg>) -> El {
+    let inner = if s.inner_y {
+        crate::col().key("inner_y").size(s.width, 100.0).scroll(crate::ScrollSpec::default())
+            .child(crate::el().w(s.width).h(400.0))
+    } else {
+        crate::el().w(s.width).h(if s.two_axis { 400.0 } else { 100.0 })
+    };
+    let strip = crate::col().key("strip").w_full().h(100.0).dir(s.dir);
+    let strip = if s.two_axis { strip.scroll_xy() } else { strip.scroll_x() };
+    let strip = strip.scroll_x_wheel(s.x_wheel).child(inner);
+    crate::col().key("page").size(300.0, 300.0).scroll(crate::ScrollSpec::default())
+        .child(crate::col().w_full().h(1000.0).child(strip))
+}
+
+fn node_id_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
+    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect(key).id
+}
+
+#[test]
+fn plain_scroll_x_defaults_to_false_and_chains_vertical_wheel() {
+    use crate::{Direction, WheelEvent};
+    let cfg = XWheelCfg { width: 900.0, dir: Direction::Ltr, x_wheel: false, two_axis: false, inner_y: false };
+    let mut rt = Runtime::new(cfg, x_wheel_scene, (300.0, 300.0), Env::default());
+    rt.frame(0.0);
+    let (strip, page) = (node_id_by_key(&rt, "strip"), node_id_by_key(&rt, "page"));
+
+    rt.wheel_event(WheelEvent::new(0.0, -60.0).at(50.0, 50.0).notch(true));
+    for _ in 0..40 { rt.frame(1.0 / 60.0); }
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0, "default El::scroll_x() must not consume vertical wheel");
+    assert!((rt.scroll.scrolls[&page].offset - 60.0).abs() < 0.1, "parent vertical scroller takes vertical wheel");
+}
+
+#[test]
+fn scroll_x_wheel_glides_horizontally_on_notched_vertical_wheel() {
+    use crate::{Direction, WheelEvent};
+    let cfg = XWheelCfg { width: 900.0, dir: Direction::Ltr, x_wheel: true, two_axis: false, inner_y: false };
+    let mut rt = Runtime::new(cfg, x_wheel_scene, (300.0, 300.0), Env::default());
+    rt.frame(0.0);
+    let (strip, page) = (node_id_by_key(&rt, "strip"), node_id_by_key(&rt, "page"));
+
+    rt.wheel_event(WheelEvent::new(0.0, -60.0).at(50.0, 50.0).notch(true));
+    assert!(matches!(rt.scroll.scrolls[&strip].x.motion, XMotion::Wheel(_)), "notched vertical wheel starts XMotion::Wheel glide");
+    for _ in 0..3 { rt.frame(1.0 / 60.0); }
+    let mid = rt.scroll.scrolls[&strip].x.offset;
+    assert!(mid > 0.0 && mid < 60.0, "expected mid-glide offset in (0, 60), got {mid}");
+    assert_eq!(rt.scroll.scrolls[&page].offset, 0.0);
+
+    // Consecutive notch within WHEEL_IDLE accumulates smoothly onto the glide target.
+    rt.wheel_event(WheelEvent::new(0.0, -60.0).at(50.0, 50.0).notch(true));
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    assert!((rt.scroll.scrolls[&strip].x.offset - 120.0).abs() < 0.1, "got {}", rt.scroll.scrolls[&strip].x.offset);
+    assert_eq!(rt.scroll.scrolls[&page].offset, 0.0);
+
+    // Wheel up scrolls back toward start.
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(50.0, 50.0).notch(true));
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    assert!((rt.scroll.scrolls[&strip].x.offset - 80.0).abs() < 0.1, "got {}", rt.scroll.scrolls[&strip].x.offset);
+    assert_eq!(rt.scroll.scrolls[&page].offset, 0.0);
+}
+
+#[test]
+fn scroll_x_wheel_rtl_advances_logically_toward_end_while_shift_keeps_physical() {
+    use crate::{Direction, Mods, WheelEvent};
+    let cfg = XWheelCfg { width: 900.0, dir: Direction::Rtl, x_wheel: true, two_axis: false, inner_y: false };
+    let mut rt = Runtime::new(cfg, x_wheel_scene, (300.0, 300.0), Env::default());
+    rt.frame(0.0);
+    let (strip, page) = (node_id_by_key(&rt, "strip"), node_id_by_key(&rt, "page"));
+
+    // Plain wheel-down (dy < 0) in RTL advances offset from 0 toward max (later items/tabs).
+    rt.wheel_event(WheelEvent::new(0.0, -80.0).at(50.0, 50.0).notch(true));
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    assert!((rt.scroll.scrolls[&strip].x.offset - 80.0).abs() < 0.1, "RTL wheel-down should increase logical offset, got {}", rt.scroll.scrolls[&strip].x.offset);
+    assert_eq!(rt.scroll.scrolls[&page].offset, 0.0);
+
+    // Shift+wheel-down keeps physical Chromium direction (decreasing offset in RTL).
+    let shift = Mods { shift: true, ..Mods::default() };
+    rt.wheel_event(WheelEvent::new(0.0, -30.0).at(50.0, 50.0).mods(shift));
+    assert!((rt.scroll.scrolls[&strip].x.offset - 50.0).abs() < 0.1, "Shift+wheel should keep physical direction in RTL, got {}", rt.scroll.scrolls[&strip].x.offset);
+
+    // Plain wheel-up (dy > 0) returns logically toward start (0).
+    rt.frame(1.0);
+    rt.wheel_event(WheelEvent::new(0.0, 50.0).at(50.0, 50.0));
+    assert!((rt.scroll.scrolls[&strip].x.offset - 0.0).abs() < 0.1);
+}
+
+#[test]
+fn scroll_x_wheel_chains_when_non_overflowing_at_ends_and_yields_to_inner_vertical() {
+    use crate::{Direction, WheelEvent};
+
+    // Non-overflowing strip (max == 0) hands off immediately to parent vertical scroller.
+    let fit = XWheelCfg { width: 200.0, dir: Direction::Ltr, x_wheel: true, two_axis: false, inner_y: false };
+    let mut rt = Runtime::new(fit, x_wheel_scene, (300.0, 300.0), Env::default());
+    rt.frame(0.0);
+    let (strip, page) = (node_id_by_key(&rt, "strip"), node_id_by_key(&rt, "page"));
+    rt.wheel_event(WheelEvent::new(0.0, -50.0).at(50.0, 50.0));
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0);
+    assert!((rt.scroll.scrolls[&page].offset - 50.0).abs() < 0.1);
+
+    // At either end in LTR and RTL, wheel chains to parent vertical scroller.
+    for dir in [Direction::Ltr, Direction::Rtl] {
+        let cfg = XWheelCfg { width: 900.0, dir, x_wheel: true, two_axis: false, inner_y: false };
+        let mut rt = Runtime::new(cfg, x_wheel_scene, (300.0, 300.0), Env::default());
+        rt.frame(0.0);
+        let (strip, page) = (node_id_by_key(&rt, "strip"), node_id_by_key(&rt, "page"));
+
+        // At start (offset = 0), wheel-up chains to parent vertical scroller.
+        rt.scroll.scrolls.get_mut(&page).unwrap().offset = 100.0;
+        rt.wheel_event(WheelEvent::new(0.0, 40.0).at(50.0, 50.0));
+        assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0);
+        assert!((rt.scroll.scrolls[&page].offset - 60.0).abs() < 0.1, "{dir:?}: start wheel-up should chain");
+
+        // At end (offset = max = 600), wheel-down chains to parent vertical scroller.
+        rt.frame(1.0);
+        rt.scroll.scrolls.get_mut(&strip).unwrap().x.offset = 600.0;
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).at(50.0, 50.0));
+        assert_eq!(rt.scroll.scrolls[&strip].x.offset, 600.0);
+        assert!((rt.scroll.scrolls[&page].offset - 100.0).abs() < 0.1, "{dir:?}: end wheel-down should chain");
+    }
+
+    // Immediate reversal after an unmoved wheel-up at start (0) must still scroll the strip right.
+    let cfg = XWheelCfg { width: 900.0, dir: Direction::Ltr, x_wheel: true, two_axis: false, inner_y: false };
+    let mut rt = Runtime::new(cfg, x_wheel_scene, (300.0, 300.0), Env::default());
+    rt.frame(0.0);
+    let (strip, page) = (node_id_by_key(&rt, "strip"), node_id_by_key(&rt, "page"));
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(50.0, 50.0));
+    rt.frame(0.02);
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(50.0, 50.0));
+    assert!((rt.scroll.scrolls[&strip].x.offset - 40.0).abs() < 0.1, "reversal after unmoved edge wheel should scroll strip");
+    assert_eq!(rt.scroll.scrolls[&page].offset, 0.0);
+
+    // Closer inner vertical scroller takes vertical wheel while it has room, then chains to strip.
+    let nested = XWheelCfg { width: 900.0, dir: Direction::Ltr, x_wheel: true, two_axis: false, inner_y: true };
+    let mut rt = Runtime::new(nested, x_wheel_scene, (300.0, 300.0), Env::default());
+    rt.frame(0.0);
+    let (inner_y, strip, page) = (node_id_by_key(&rt, "inner_y"), node_id_by_key(&rt, "strip"), node_id_by_key(&rt, "page"));
+    rt.wheel_event(WheelEvent::new(0.0, -50.0).at(50.0, 50.0));
+    assert!((rt.scroll.scrolls[&inner_y].offset - 50.0).abs() < 0.1);
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0);
+
+    rt.frame(1.0);
+    rt.scroll.scrolls.get_mut(&inner_y).unwrap().offset = rt.scroll.scrolls[&inner_y].max;
+    rt.wheel_event(WheelEvent::new(0.0, -50.0).at(50.0, 50.0));
+    assert!((rt.scroll.scrolls[&strip].x.offset - 50.0).abs() < 0.1, "exhausted inner vertical chains to opted-in strip");
+    assert_eq!(rt.scroll.scrolls[&page].offset, 0.0);
+}
+
+#[test]
+fn scroll_x_wheel_ignores_precise_ctrl_two_axis_and_consumed_on_wheel() {
+    use crate::{Direction, GesturePhase, Mods, WheelEvent};
+
+    // Precise trackpad (phased and unphased) and Ctrl+wheel do not remap to horizontal.
+    let cfg = XWheelCfg { width: 900.0, dir: Direction::Ltr, x_wheel: true, two_axis: false, inner_y: false };
+    let mut rt = Runtime::new(cfg, x_wheel_scene, (300.0, 300.0), Env::default());
+    rt.frame(0.0);
+    let (strip, page) = (node_id_by_key(&rt, "strip"), node_id_by_key(&rt, "page"));
+
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Began));
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Ended));
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0, "phased precise trackpad must not remap");
+    assert!((rt.scroll.scrolls[&page].offset - 40.0).abs() < 0.1);
+
+    rt.frame(1.0);
+    rt.wheel_event(WheelEvent::new(0.0, -25.0).at(50.0, 50.0).precise(true));
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0, "unphased precise wheel must not remap");
+    assert!((rt.scroll.scrolls[&page].offset - 65.0).abs() < 0.1);
+
+    rt.frame(1.0);
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    rt.wheel_event(WheelEvent::new(0.0, -30.0).at(50.0, 50.0).mods(ctrl));
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0, "Ctrl+wheel must not remap");
+
+    // Two-axis (scroll_xy) viewport does not remap vertical wheel even with scroll_x_wheel(true).
+    let xy = XWheelCfg { width: 900.0, dir: Direction::Ltr, x_wheel: true, two_axis: true, inner_y: false };
+    let mut rt = Runtime::new(xy, x_wheel_scene, (300.0, 300.0), Env::default());
+    rt.frame(0.0);
+    let strip = node_id_by_key(&rt, "strip");
+    rt.wheel_event(WheelEvent::new(0.0, -45.0).at(50.0, 50.0));
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0, "scroll_xy must never remap vertical wheel");
+    assert!((rt.scroll.scrolls[&strip].offset - 45.0).abs() < 0.1);
+
+    // Consumed on_wheel blocks remapping; declined on_wheel sees raw vertical delta then scrolls X.
+    #[derive(Default)]
+    struct H { consume: bool, seen: Vec<(f32, f32)> }
+    fn handled_view(_: &H, _: &mut Cx<H>) -> El {
+        crate::col().key("strip").size(300.0, 100.0).scroll_x().scroll_x_wheel(true)
+            .on_wheel(|s: &mut H, ev, _| { s.seen.push((ev.dx, ev.dy)); s.consume })
+            .child(crate::el().w(900.0).h(100.0))
+    }
+    let mut rt = Runtime::new(H { consume: true, seen: Vec::new() }, handled_view, (300.0, 100.0), Env::default());
+    rt.frame(0.0);
+    let strip = node_id_by_key(&rt, "strip");
+    rt.wheel_event(WheelEvent::new(0.0, -50.0).at(50.0, 50.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seen, [(0.0, -50.0)]);
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0);
+
+    rt.state.consume = false;
+    rt.frame(1.0);
+    rt.wheel_event(WheelEvent::new(0.0, -50.0).at(50.0, 50.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seen, [(0.0, -50.0), (0.0, -50.0)]);
+    assert!((rt.scroll.scrolls[&strip].x.offset - 50.0).abs() < 0.1);
+}

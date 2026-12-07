@@ -604,3 +604,54 @@ fn tab_item_window_drag_moves_and_zooms_window_while_keeping_close_middle_hover_
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.doubled, ["tab1"], "normal tab still fires on_double_click");
 }
+
+#[test]
+fn horizontal_tab_strip_scroll_x_wheel_defaults_on_and_allows_opt_out() {
+    use rune::{ScrollSpec, WheelEvent, el};
+
+    struct S {
+        scroll_x_wheel: Option<bool>,
+    }
+    fn strip_in_page(s: &S, _: &mut rune::Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let tabs = (0..12).map(|i| TabItem::new(format!("t{i}"), format!("Document Tab {i}")));
+        let mut strip = TabStrip::<S>::new("strip", TabOrientation::Horizontal)
+            .overflow(TabOverflow::Scroll { fade_width: 12.0 })
+            .tab_min_width(80.0)
+            .viewport_width(Some(240.0))
+            .tabs(tabs);
+        if let Some(enabled) = s.scroll_x_wheel {
+            strip = strip.scroll_x_wheel(enabled);
+        }
+        col()
+            .key("page")
+            .size(240.0, 120.0)
+            .scroll(ScrollSpec::default())
+            .child(col().w_full().h(500.0).child(strip.build(&k)).child(el().w_full().h(400.0)))
+    }
+    let tab0_rect = |rt: &rune::Runtime<S>| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t-t0")).expect("t-t0").rect
+    };
+
+    // Default (true): plain vertical wheel scrolls the overflowing horizontal strip sideways.
+    let mut rt = rune::Runtime::new(S { scroll_x_wheel: None }, strip_in_page, (240.0, 120.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let before = tab0_rect(&rt);
+    rt.wheel_event(WheelEvent::new(0.0, -60.0).at(before[0] + 10.0, before[1] + before[3] * 0.5).notch(true));
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    let after = tab0_rect(&rt);
+    assert!(after[0] < before[0] - 50.0, "default horizontal TabStrip should scroll sideways: before={before:?} after={after:?}");
+    assert!((after[1] - before[1]).abs() < 0.5, "enclosing page should stay vertically unmoved: before={before:?} after={after:?}");
+
+    // Opt-out (false): plain vertical wheel leaves the strip unmoved and scrolls the enclosing page.
+    let mut rt = rune::Runtime::new(S { scroll_x_wheel: Some(false) }, strip_in_page, (240.0, 120.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let before = tab0_rect(&rt);
+    rt.wheel_event(WheelEvent::new(0.0, -60.0).at(before[0] + 10.0, before[1] + before[3] * 0.5).notch(true));
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    let after = tab0_rect(&rt);
+    assert!((after[0] - before[0]).abs() < 0.5, "opted-out TabStrip should not scroll sideways: before={before:?} after={after:?}");
+    assert!(after[1] < before[1] - 50.0, "enclosing page should scroll vertically on opt-out: before={before:?} after={after:?}");
+}
