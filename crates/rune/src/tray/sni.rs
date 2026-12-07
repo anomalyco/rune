@@ -2,14 +2,14 @@
 //! its own session-bus connection and thread. The watcher is asked to show the item, again
 //! whenever a new watcher takes the name (a bar that starts later or restarts).
 use super::{
-    DBUSMENU_ROOT as ROOT, DbusMenu, DbusMenuValue, Handler, TrayError, TrayEvent, TrayIcon,
-    TrayItem, TraySpec,
+    DBUSMENU_ROOT as ROOT, DbusMenu, DbusMenuValue, Handler, MAX_SUBMENU_DEPTH, TrayError,
+    TrayEvent, TrayIcon, TrayItem, TraySpec,
     sni_state::{HostInput, HostState, classify_watcher_owner_change},
 };
 use crate::platform::portal;
 use async_channel::{Sender, unbounded};
 use futures_lite::{FutureExt, StreamExt};
-use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc}, thread::JoinHandle, time::Duration};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}, mpsc}, thread::JoinHandle, time::Duration};
 use zbus::{
     Connection, Proxy,
     object_server::SignalEmitter,
@@ -98,18 +98,51 @@ fn pixmaps_from_icon(icon: &TrayIcon) -> Result<Pixmaps, TrayError> {
 }
 
 fn properties(menu: &DbusMenu, id: i32) -> HashMap<String, OwnedValue> {
-    menu.properties(id).into_iter().map(|(k, v)| (k.into(), match v {
-        DbusMenuValue::StaticStr(s) => OwnedValue::from(Str::from_static(s)),
-        DbusMenuValue::Str(s) => OwnedValue::from(Str::from(s)),
-        DbusMenuValue::Bool(b) => OwnedValue::from(b),
-        DbusMenuValue::Int(i) => OwnedValue::from(i),
-    })).collect()
+    menu.properties(id)
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let value = match v {
+                DbusMenuValue::StaticStr(s) => OwnedValue::from(Str::from_static(s)),
+                DbusMenuValue::Str(s) => OwnedValue::from(Str::from(s)),
+                DbusMenuValue::Bool(b) => OwnedValue::from(b),
+                DbusMenuValue::Int(i) => OwnedValue::from(i),
+                DbusMenuValue::Shortcut(s) => OwnedValue::try_from(Value::from(s)).ok()?,
+            };
+            Some((k.into(), value))
+        })
+        .collect()
 }
-fn layout(menu: &DbusMenu, id: i32) -> Layout {
-    let children = if id == ROOT {
-        menu.ids().filter_map(|child| OwnedValue::try_from(Value::from(layout(menu, child))).ok()).collect()
-    } else { Vec::new() };
+fn layout_node(
+    menu: &DbusMenu,
+    id: i32,
+    recursion_depth: i32,
+    remaining_levels: usize,
+    visited: &mut HashSet<i32>,
+) -> Layout {
+    let children = if recursion_depth != 0 && remaining_levels > 0 && visited.insert(id) {
+        let next_depth = if recursion_depth < 0 { -1 } else { recursion_depth - 1 };
+        let out = menu
+            .children_of(id)
+            .iter()
+            .filter_map(|&child| {
+                let node = layout_node(menu, child, next_depth, remaining_levels - 1, visited);
+                OwnedValue::try_from(Value::from(node)).ok()
+            })
+            .collect();
+        visited.remove(&id);
+        out
+    } else {
+        Vec::new()
+    };
     (id, properties(menu, id), children)
+}
+fn layout_with_depth(menu: &DbusMenu, id: i32, recursion_depth: i32) -> Layout {
+    let mut visited = HashSet::new();
+    layout_node(menu, id, recursion_depth, MAX_SUBMENU_DEPTH + 1, &mut visited)
+}
+#[cfg(test)]
+fn layout(menu: &DbusMenu, id: i32) -> Layout {
+    layout_with_depth(menu, id, -1)
 }
 
 struct Item { model: Shared, on_event: Handler }
@@ -174,9 +207,9 @@ impl Menu {
 
 #[zbus::interface(name = "com.canonical.dbusmenu")]
 impl Menu {
-    fn get_layout(&self, parent_id: i32, _recursion_depth: i32, _property_names: Vec<String>) -> (u32, Layout) {
+    fn get_layout(&self, parent_id: i32, recursion_depth: i32, _property_names: Vec<String>) -> (u32, Layout) {
         let model = self.model.lock().unwrap();
-        (model.menu.revision(), layout(&model.menu, parent_id))
+        (model.menu.revision(), layout_with_depth(&model.menu, parent_id, recursion_depth))
     }
     fn get_group_properties(&self, ids: Vec<i32>, _property_names: Vec<String>) -> Vec<(i32, HashMap<String, OwnedValue>)> {
         let model = self.model.lock().unwrap();

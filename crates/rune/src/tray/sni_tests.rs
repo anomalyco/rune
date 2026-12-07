@@ -339,3 +339,103 @@ fn apply_host_input_unlocks_model_before_callback_deduplicates_and_catches_panic
     apply_host_input(&model, &panicking, HostInput::HostRegistered);
     assert_eq!(model.lock().unwrap().host.host_shown(), Some(true));
 }
+
+#[test]
+fn dbusmenu_wire_layout_encodes_nested_submenus_depth_and_aas_shortcuts() {
+    let sc_q: crate::Shortcut =
+        crate::Shortcut::parse_on("mod+q", crate::KeyPlatform::Linux).unwrap();
+    let sc_p: crate::Shortcut =
+        crate::Shortcut::parse_on("mod+shift+p", crate::KeyPlatform::Linux).unwrap();
+    let spec = TraySpec::new("t", "T", TrayIcon::rgba(1, 1, vec![1, 2, 3, 4])).menu(vec![
+        TrayItem::submenu(
+            "Recent",
+            vec![
+                TrayItem::action("doc1", "Alpha.md"),
+                TrayItem::check("pin", "Pin", true).key_equivalent(sc_p),
+            ],
+        ),
+        TrayItem::submenu("Empty", Vec::new()),
+        TrayItem::submenu("Locked", vec![TrayItem::action("secret", "Secret")]).enabled(false),
+        TrayItem::action("quit", "Quit").key_equivalent(sc_q),
+    ]);
+    let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        id: spec.id,
+        title: spec.title,
+        tooltip: spec.tooltip,
+        icon_name: spec.icon_name,
+        pixmaps,
+        menu: DbusMenu::new(spec.menu),
+        menu_on_primary_click: spec.menu_on_primary_click,
+        token: None,
+        host: HostState::Unknown,
+    }));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = events.clone();
+    let dbus_menu =
+        Menu { model: model.clone(), on_event: Arc::new(move |e| seen.lock().unwrap().push(e)) };
+
+    // recursion_depth = 0 returns only the requested node with no children.
+    let (_, (root_id, _, zero_children)) = dbus_menu.get_layout(ROOT, 0, Vec::new());
+    assert_eq!(root_id, ROOT);
+    assert!(zero_children.is_empty());
+
+    // recursion_depth = 1 returns direct children without expanding nested submenus.
+    let (_, (_, _, shallow_children)) = dbus_menu.get_layout(ROOT, 1, Vec::new());
+    assert_eq!(shallow_children.len(), 4);
+    let recent_shallow = Layout::try_from(shallow_children[0].try_clone().unwrap()).unwrap();
+    assert_eq!(
+        <&str>::try_from(recent_shallow.1.get("children-display").unwrap()).ok(),
+        Some("submenu")
+    );
+    assert!(recent_shallow.2.is_empty());
+
+    // Lazy fetch of a specific submenu node expands its children.
+    let recent_id = recent_shallow.0;
+    let (_, (fetched_id, _, recent_kids)) = dbus_menu.get_layout(recent_id, 1, Vec::new());
+    assert_eq!(fetched_id, recent_id);
+    assert_eq!(recent_kids.len(), 2);
+    let doc1_node = Layout::try_from(recent_kids[0].try_clone().unwrap()).unwrap();
+    let pin_node = Layout::try_from(recent_kids[1].try_clone().unwrap()).unwrap();
+    let pin_shortcut = pin_node.1.get("shortcut").expect("pin shortcut property");
+    assert_eq!(pin_shortcut.value_signature().to_string(), "aas");
+    assert_eq!(
+        Vec::<Vec<String>>::try_from(pin_shortcut.try_clone().unwrap()).unwrap(),
+        vec![vec!["Control".to_owned(), "Shift".to_owned(), "p".to_owned()]]
+    );
+
+    // Full recursive layout (-1) expands all levels and encodes Quit's shortcut as aas.
+    let (_, (_, _, full_children)) = dbus_menu.get_layout(ROOT, -1, Vec::new());
+    let empty_node = Layout::try_from(full_children[1].try_clone().unwrap()).unwrap();
+    assert_eq!(
+        <&str>::try_from(empty_node.1.get("children-display").unwrap()).ok(),
+        Some("submenu")
+    );
+    assert!(empty_node.2.is_empty());
+
+    let locked_node = Layout::try_from(full_children[2].try_clone().unwrap()).unwrap();
+    let secret_node = Layout::try_from(locked_node.2[0].try_clone().unwrap()).unwrap();
+
+    let quit_node = Layout::try_from(full_children[3].try_clone().unwrap()).unwrap();
+    let quit_shortcut = quit_node.1.get("shortcut").expect("quit shortcut property");
+    assert_eq!(quit_shortcut.value_signature().to_string(), "aas");
+    assert_eq!(
+        Vec::<Vec<String>>::try_from(quit_shortcut.try_clone().unwrap()).unwrap(),
+        vec![vec!["Control".to_owned(), "q".to_owned()]]
+    );
+
+    // Clicking nested enabled items dispatches; submenu headers & disabled-submenu items do not.
+    dbus_menu.clicked(recent_id, "clicked");
+    dbus_menu.clicked(doc1_node.0, "clicked");
+    dbus_menu.clicked(pin_node.0, "clicked");
+    dbus_menu.clicked(secret_node.0, "clicked");
+    dbus_menu.clicked(quit_node.0, "clicked");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            TrayEvent::Menu("doc1".into()),
+            TrayEvent::Menu("pin".into()),
+            TrayEvent::Menu("quit".into()),
+        ]
+    );
+}

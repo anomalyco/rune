@@ -1,5 +1,6 @@
 use super::*;
-use objc2_foundation::NSPoint;
+use objc2_app_kit::NSBitmapImageRep;
+use objc2_foundation::{NSPoint, NSSize};
 use std::{collections::VecDeque, sync::atomic::AtomicUsize};
 
 struct FakeStatusItem {
