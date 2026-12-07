@@ -182,6 +182,7 @@ impl RuntimeCore {
         let mut layers = std::mem::take(&mut self.paint.layer_scratch);
         layers.clear();
 
+        self.begin_versioned_shape_frame();
         self.prepare_dissolve();
 
         let paint_state_hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges);
@@ -480,15 +481,7 @@ impl RuntimeCore {
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
         self.prune_versioned_shape_slots();
-        if self.tree.has_versioned_shapes()
-            && self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live
-        {
-            for &i in &self.tree.versioned_shape_nodes {
-                if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
-                    sb.mark_live_painted();
-                }
-            }
-        }
+        self.finish_versioned_shape_frame();
         if self.paint.tracks_native_materials()
             && !self.paint.material_fallbacks.is_empty()
             && !self.paint.material_fallback_warned

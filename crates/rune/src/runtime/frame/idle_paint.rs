@@ -29,6 +29,7 @@ pub(in crate::runtime) struct IdlePaintStamp {
     atlas_resets: u64,
     icon_swap_id: u64,
     image_max_side: u32,
+    active_shape_hash: u64,
     caret_blink_stamp: u64,
     state_hash: u64,
 }
@@ -197,6 +198,21 @@ impl RuntimeCore {
             bh.write_u8(0);
         }
 
+        let mut active_shape_hash = 0u64;
+        if self.tree.has_versioned_shapes() {
+            let mut sh = rune_motion::Fx::default();
+            for &i in &self.tree.versioned_shape_nodes {
+                if let Some(n) = self.tree.nodes.get(i)
+                    && let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
+                    && sb.is_active()
+                {
+                    sh.write_u64(n.id.0);
+                    sh.write_u64(sb.current_rev());
+                }
+            }
+            active_shape_hash = sh.finish();
+        }
+
         IdlePaintStamp {
             commits: self.commit.commits,
             nodes_gen: self.tree.nodes_gen(),
@@ -213,6 +229,7 @@ impl RuntimeCore {
             atlas_resets: self.text.atlas.resets(),
             icon_swap_id: crate::text::icon::swap_id() as u64,
             image_max_side: crate::pixels::max_side(),
+            active_shape_hash,
             caret_blink_stamp: bh.finish(),
             state_hash: h.finish(),
         }
@@ -227,6 +244,7 @@ impl RuntimeCore {
             || !motion_clean
             || !self.frame.queue.is_empty()
             || !self.scene.changed().is_empty()
+            || self.has_dirty_active_shape()
         {
             return false;
         }
@@ -260,6 +278,7 @@ impl RuntimeCore {
         self.paint.fast.idle_stamp = if !animating
             && !build_anim
             && self.frame.queue.is_empty()
+            && !self.has_dirty_active_shape()
             && self.idle_paint_eligible()
             && !self.text.has_pending_smoothing_change()
             && self.images.all_shown_current()

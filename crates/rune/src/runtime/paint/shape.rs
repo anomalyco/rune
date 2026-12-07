@@ -331,3 +331,6 @@ mod tests;
 #[cfg(test)]
 #[path = "shape_rev_tests.rs"]
 mod rev_tests;
+#[cfg(test)]
+#[path = "shape_live_tests.rs"]
+mod live_tests;

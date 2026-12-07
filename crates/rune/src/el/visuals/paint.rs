@@ -358,6 +358,41 @@ impl El {
         self
     }
 
+    /// Paints a live, thread-safe [`LiveShape`](crate::LiveShape) over the element's fill and
+    /// under any text, updating without rebuilding or laying out the view.
+    ///
+    /// Calling [`LiveShape::set`](crate::LiveShape::set) or
+    /// [`LiveShape::update`](crate::LiveShape::update) (from a
+    /// [`Tx::live_only`](crate::Tx::live_only) handler or any background thread) wakes idle
+    /// windows and overlays, invalidates only this leaf (its ancestor path and any enclosing
+    /// [`El::cache`] layer), and leaves sibling subtrees reused.
+    pub fn live_shape(mut self, shape: &crate::LiveShape) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.shape = None;
+        cold.shape_builder = Some(Rc::new(crate::el::visual::ShapeBuilder::new_live_shape(shape.clone())));
+        self
+    }
+
+    /// Like [`Self::shape_with_rev`], re-building whenever `(size, scale)` **or** `rev` changes
+    /// with a cleared, capacity-recycled [`Shape`] buffer, except **active**: calling
+    /// [`LiveRev::bump`](crate::LiveRev::bump) (from a [`Tx::live_only`](crate::Tx::live_only)
+    /// handler or any background thread) wakes idle windows and overlays instead of holding
+    /// across quiet frames.
+    ///
+    /// Only this leaf (its ancestor path and any enclosing [`El::cache`] layer) repaints while
+    /// sibling subtrees stay reused. Do not call [`LiveRev::bump`](crate::LiveRev::bump) from
+    /// inside `build`.
+    pub fn shape_with_live(
+        mut self,
+        rev: &crate::LiveRev,
+        build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static,
+    ) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.shape = None;
+        cold.shape_builder = Some(Rc::new(crate::el::visual::ShapeBuilder::new_live_rev(rev.clone(), build)));
+        self
+    }
+
     /// A ring `offset` points outside the border box (CSS `outline` + `outline-offset`). Width
     /// and offset snap to device pixels as [`Self::border`]'s width does.
     pub fn outline(mut self, width: f32, offset: f32, color: Color) -> Self {

@@ -41,7 +41,12 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
         }
         && a.icon_inked == *icon_inked && a.icon_one_color == *icon_one_color && a.icon_stroke_scale == *icon_stroke_scale && a.icon_anim_rate == *icon_anim_rate && a.icon_playback == *icon_playback
         && opt_box_eq(&a.gradient, gradient) && opt_box_eq(&a.radial, radial)
-        && a.outline == *outline && opt_rc_eq(&a.shape, shape) && opt_rc_eq(&a.shape_builder, shape_builder)
+        && a.outline == *outline && opt_rc_eq(&a.shape, shape)
+        && match (&a.shape_builder, shape_builder) {
+            (None, None) => true,
+            (Some(sa), Some(sb)) => crate::el::ShapeBuilder::same_for_reuse(sa, sb),
+            _ => false,
+        }
         // A grid built again from the same rows is the same grid.
         && match (&a.grid, grid) {
             (None, None) => true,

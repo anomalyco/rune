@@ -227,6 +227,8 @@ impl Default for ShapeEmitArgs {
 struct PreparedSplice {
     node_idx: usize,
     slot_idx: usize,
+    rev: u64,
+    active: bool,
     painted: bool,
     new_overlaps: bool,
     abs_start: usize,
@@ -403,6 +405,8 @@ impl RuntimeCore {
                 patches.push(PreparedSplice {
                     node_idx: i,
                     slot_idx,
+                    rev: sb.current_rev(),
+                    active: sb.is_active(),
                     painted: false,
                     new_overlaps: false,
                     abs_start: 0,
@@ -427,7 +431,9 @@ impl RuntimeCore {
                 ok = false;
                 break;
             }
+            sb.clear_frame_rev();
             let new_shape = sb.resolve(slot.emit.shape_size, s, crate::el::PassiveShapeMode::Live);
+            let spliced_rev = sb.take_resolved_rev().unwrap_or_else(|| sb.current_rev());
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
             if slot.isolate_sensitive && new_overlaps != slot.had_overlaps {
                 ok = false;
@@ -477,6 +483,8 @@ impl RuntimeCore {
             patches.push(PreparedSplice {
                 node_idx: i,
                 slot_idx,
+                rev: spliced_rev,
+                active: sb.is_active(),
                 painted: true,
                 new_overlaps,
                 abs_start,
@@ -496,7 +504,9 @@ impl RuntimeCore {
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
         // Apply highest preorder index first so earlier `abs_start..abs_end` indices remain valid.
         patches.sort_unstable_by(|a, b| b.node_idx.cmp(&a.node_idx));
+        let mut any_active = false;
         for p in &patches {
+            any_active |= p.active;
             let new_slice = &scratch[p.scratch_start..p.scratch_end];
             if p.painted {
                 let old_len = p.abs_end - p.abs_start;
@@ -526,25 +536,26 @@ impl RuntimeCore {
                 if self.track_marks && p.mark != 0 && new_len > 0 {
                     self.paint.has_compositor_markers = true;
                 }
-                self.apply_keep_leaf_splice(p.node_idx, delta, new_slice);
+                self.apply_keep_leaf_splice(p.node_idx, delta, new_slice, p.rev);
             } else {
-                self.apply_keep_leaf_splice(p.node_idx, 0, &[]);
+                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev);
             }
+            if let Some(sb) = self
+                .tree
+                .nodes
+                .get(p.node_idx)
+                .and_then(|n| n.vis.cold.get())
+                .and_then(|vc| vc.shape_builder.as_ref())
+            {
+                sb.mark_live_painted_at(p.rev);
+            }
+        }
+        if any_active {
+            self.paint.fast.invalidate_idle();
         }
         // Advance `cycles.paint` so web `arm_cycle` / renderer `held_paint` never reuse a
         // pre-splice paint id. Safe because `had_painted_loop` and `animated_icons_shown` are false.
         self.paint.keep.cycles.begin(self.commit.commits);
-        for &i in &self.tree.versioned_shape_nodes {
-            if let Some(sb) = self
-                .tree
-                .nodes
-                .get(i)
-                .and_then(|n| n.vis.cold.get())
-                .and_then(|vc| vc.shape_builder.as_ref())
-            {
-                sb.mark_live_painted();
-            }
-        }
         scratch.clear();
         self.paint.fast.splice_scratch = scratch;
         #[cfg(test)]

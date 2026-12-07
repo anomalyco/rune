@@ -1,0 +1,309 @@
+//! Paint-time [`Shape`] builder and revision tracking for `El::shape_with`,
+//! `El::shape_with_rev`, `El::shape_with_live`, and `El::live_shape`.
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use crate::shape::Shape;
+
+/// How passive revisioned shapes (`El::shape_with_rev`) sample their revision cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PassiveShapeMode {
+    /// Main window paint pass: sample the current revision cell and recycle `cached` in place;
+    /// `finish_paint_frame` advances `last_painted_rev`.
+    #[default]
+    Live,
+    /// Quiet/speculative idle comparison: hold the last live-painted revision (falling back to the
+    /// current cell if never painted) so a pending bump never turns an `Unchanged` frame into `Drawn`.
+    Hold,
+    /// Off-screen pass (HTML export, subtree capture, drag preview): sample the current revision
+    /// cell (reusing `cached` on hit) without evicting a cached `last_painted_rev` entry or
+    /// advancing `last_painted_rev`.
+    Peek,
+}
+
+/// Paint-time [`Shape`] builder (`El::shape_with`, `El::shape_with_rev`, `El::shape_with_live`,
+/// `El::live_shape`, `canvas_with`, `canvas_with_live`, `canvas_live`), cached per
+/// `(size, scale, rev)` (or `rev` alone for `LiveShape`) so scrolling or unrelated repaints do
+/// not re-invoke the closure or re-clone the shape.
+type ShapeCacheEntry = (([u32; 3], u64), Rc<Shape>);
+type ShapeBuildFn = Box<dyn Fn([f32; 2], f32, Shape) -> Shape>;
+
+enum ShapeSource {
+    Static(ShapeBuildFn),
+    PassiveRev { rev: Rc<Cell<u64>>, build: ShapeBuildFn },
+    LiveRev { rev: crate::LiveRev, build: ShapeBuildFn },
+    LiveShape(crate::LiveShape),
+}
+
+pub(crate) struct ShapeBuilder {
+    source: ShapeSource,
+    /// Last revision observed by a main-window paint pass (`Live` for passive, `Live` or `Hold`
+    /// for active).
+    last_painted_rev: Cell<Option<u64>>,
+    /// Active revision snapshotted once in `begin_paint_frame` so `prepare_cache_layers`,
+    /// `keep_begin`, `keep_open`, and `resolve` observe one coherent revision across concurrent
+    /// background-thread updates.
+    frame_rev: Cell<Option<u64>>,
+    /// Exact revision materialized by `resolve` during the current paint/splice pass.
+    resolved_rev: Cell<Option<u64>>,
+    cached: RefCell<Option<ShapeCacheEntry>>,
+}
+
+impl std::fmt::Debug for ShapeBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShapeBuilder(..)")
+    }
+}
+
+impl ShapeBuilder {
+    fn from_source(source: ShapeSource) -> Self {
+        Self {
+            source,
+            last_painted_rev: Cell::new(None),
+            frame_rev: Cell::new(None),
+            resolved_rev: Cell::new(None),
+            cached: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn new(build: impl Fn([f32; 2], f32) -> Shape + 'static) -> Self {
+        Self::from_source(ShapeSource::Static(Box::new(move |size, scale, _| build(size, scale))))
+    }
+
+    pub(crate) fn new_rev(rev: Rc<Cell<u64>>, build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static) -> Self {
+        Self::from_source(ShapeSource::PassiveRev { rev, build: Box::new(build) })
+    }
+
+    pub(crate) fn new_live_rev(rev: crate::LiveRev, build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static) -> Self {
+        Self::from_source(ShapeSource::LiveRev { rev, build: Box::new(build) })
+    }
+
+    pub(crate) fn new_live_shape(shape: crate::LiveShape) -> Self {
+        Self::from_source(ShapeSource::LiveShape(shape))
+    }
+
+    #[inline]
+    pub(crate) fn is_versioned(&self) -> bool {
+        !matches!(self.source, ShapeSource::Static(_))
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self.source, ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_))
+    }
+
+    #[inline]
+    pub(crate) fn live_source(&self) -> Option<&std::sync::Arc<crate::live::Source>> {
+        match &self.source {
+            ShapeSource::LiveRev { rev, .. } => Some(&rev.source),
+            ShapeSource::LiveShape(shape) => Some(&shape.source),
+            ShapeSource::Static(_) | ShapeSource::PassiveRev { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn current_rev(&self) -> u64 {
+        match &self.source {
+            ShapeSource::Static(_) => 0,
+            ShapeSource::PassiveRev { rev, .. } => rev.get(),
+            ShapeSource::LiveRev { rev, .. } => rev.get(),
+            ShapeSource::LiveShape(shape) => shape.rev(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn effective_rev(&self, mode: PassiveShapeMode) -> u64 {
+        match &self.source {
+            ShapeSource::Static(_) => 0,
+            ShapeSource::PassiveRev { rev, .. } => match mode {
+                PassiveShapeMode::Live | PassiveShapeMode::Peek => rev.get(),
+                PassiveShapeMode::Hold => self.last_painted_rev.get().unwrap_or_else(|| rev.get()),
+            },
+            ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => match mode {
+                PassiveShapeMode::Peek => self.current_rev(),
+                PassiveShapeMode::Live | PassiveShapeMode::Hold => {
+                    self.frame_rev.get().unwrap_or_else(|| self.current_rev())
+                }
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.is_versioned() && self.last_painted_rev.get() != Some(self.current_rev())
+    }
+
+    #[inline]
+    pub(crate) fn is_dirty_active(&self) -> bool {
+        self.is_active() && self.last_painted_rev.get() != Some(self.current_rev())
+    }
+
+    #[inline]
+    pub(crate) fn begin_paint_frame(&self) {
+        self.resolved_rev.set(None);
+        if self.is_active() {
+            self.frame_rev.set(Some(self.current_rev()));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_frame_rev(&self) {
+        self.frame_rev.set(None);
+        self.resolved_rev.set(None);
+    }
+
+    #[inline]
+    pub(crate) fn take_resolved_rev(&self) -> Option<u64> {
+        self.resolved_rev.take()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn mark_live_painted(&self) {
+        if self.is_versioned() {
+            let rev = self.resolved_rev.take().unwrap_or_else(|| self.current_rev());
+            self.frame_rev.set(None);
+            self.last_painted_rev.set(Some(rev));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_live_painted_at(&self, rev: u64) {
+        if self.is_versioned() {
+            self.frame_rev.set(None);
+            self.resolved_rev.set(None);
+            self.last_painted_rev.set(Some(rev));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_live_painted_in_frame(&self, mode: PassiveShapeMode) {
+        let snapped = self.frame_rev.take();
+        let resolved = self.resolved_rev.take();
+        match &self.source {
+            ShapeSource::Static(_) => {}
+            ShapeSource::PassiveRev { rev, .. } => {
+                if mode == PassiveShapeMode::Live {
+                    self.last_painted_rev.set(Some(resolved.unwrap_or_else(|| rev.get())));
+                }
+            }
+            ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => {
+                if matches!(mode, PassiveShapeMode::Live | PassiveShapeMode::Hold) {
+                    // Use the frame snapshot so `last_painted_rev` stays aligned with `keep_begin`'s
+                    // `own_key` and never swallows a concurrent background-thread bump.
+                    self.last_painted_rev.set(Some(snapped.or(resolved).unwrap_or_else(|| self.current_rev())));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn same_for_reuse(a: &Rc<Self>, b: &Rc<Self>) -> bool {
+        Rc::ptr_eq(a, b)
+            || matches!(
+                (&a.source, &b.source),
+                (ShapeSource::LiveShape(x), ShapeSource::LiveShape(y))
+                    if std::sync::Arc::ptr_eq(&x.source, &y.source)
+            )
+    }
+
+    /// Carries `last_painted_rev` from `old` when a view rebuild swaps in a fresh builder bound
+    /// to the same revision handle (`Rc<Cell<u64>>`, `LiveRev`, or `LiveShape`), so a quiet no-op
+    /// rebuild does not drop the held revision.
+    #[inline]
+    pub(crate) fn carry_last_painted_from(&self, old: &Self) {
+        let same = match (&self.source, &old.source) {
+            (ShapeSource::PassiveRev { rev: a, .. }, ShapeSource::PassiveRev { rev: b, .. }) => Rc::ptr_eq(a, b),
+            (ShapeSource::LiveRev { rev: a, .. }, ShapeSource::LiveRev { rev: b, .. }) => {
+                std::sync::Arc::ptr_eq(&a.source, &b.source)
+            }
+            (ShapeSource::LiveShape(a), ShapeSource::LiveShape(b)) => std::sync::Arc::ptr_eq(&a.source, &b.source),
+            _ => false,
+        };
+        if self.last_painted_rev.get().is_none() && same {
+            self.last_painted_rev.set(old.last_painted_rev.get());
+        }
+    }
+
+    /// Resolves the cached shape for `(size, scale, rev)`. Intentionally does **not** update
+    /// `last_painted_rev` so off-screen passes (HTML export, drag preview, subtree snapshots)
+    /// never clear the window's pending revision; `finish_paint_frame` / splice are the sole writers.
+    pub(crate) fn resolve(&self, size: [f32; 2], scale: f32, mode: PassiveShapeMode) -> Option<Rc<Shape>> {
+        let is_live_shape = matches!(self.source, ShapeSource::LiveShape(_));
+        let record_resolved = match &self.source {
+            ShapeSource::Static(_) => false,
+            ShapeSource::PassiveRev { .. } => mode == PassiveShapeMode::Live,
+            ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => {
+                matches!(mode, PassiveShapeMode::Live | PassiveShapeMode::Hold)
+            }
+        };
+        let geom_key = if is_live_shape { [0; 3] } else { [size[0].to_bits(), size[1].to_bits(), scale.to_bits()] };
+        let rev = self.effective_rev(mode);
+        let key = (geom_key, rev);
+        let (prev, preserve_cached) = {
+            let mut cache = self.cached.borrow_mut();
+            if is_live_shape
+                && mode != PassiveShapeMode::Peek
+                && let Some(already) = self.resolved_rev.get()
+                && let Some((k, sh)) = cache.as_ref()
+                && *k == (geom_key, already)
+            {
+                return (!sh.is_empty()).then(|| Rc::clone(sh));
+            }
+            if let Some((k, sh)) = cache.as_ref()
+                && *k == key
+            {
+                if record_resolved {
+                    self.resolved_rev.set(Some(rev));
+                }
+                return (!sh.is_empty()).then(|| Rc::clone(sh));
+            }
+            // Off-screen Peek must not evict the cached last_painted_rev entry so a subsequent
+            // quiet Hold comparison still hits rev's frozen geometry instead of rebuilding live data.
+            let preserve = mode == PassiveShapeMode::Peek
+                && cache.as_ref().is_some_and(|((_, cached_rev), _)| self.last_painted_rev.get() == Some(*cached_rev));
+            if preserve { (None, true) } else { (cache.take(), false) }
+        };
+        // Borrow is dropped before invoking user closures or locking `LiveShape` (re-entrancy and
+        // unwind safe). Recycle both the `Rc` box and `Vec<Op>` allocation when uniquely owned.
+        let fill = |mut recycled: Shape| -> (u64, Shape) {
+            match &self.source {
+                ShapeSource::Static(build)
+                | ShapeSource::PassiveRev { build, .. }
+                | ShapeSource::LiveRev { build, .. } => (rev, build(size, scale, recycled)),
+                ShapeSource::LiveShape(live) => {
+                    let actual_rev = live.read_into(&mut recycled);
+                    (actual_rev, recycled)
+                }
+            }
+        };
+        let (actual_rev, rc) = match prev {
+            Some((_, mut prev_rc)) => match Rc::get_mut(&mut prev_rc) {
+                Some(sh_mut) => {
+                    sh_mut.clear();
+                    let recycled = std::mem::take(sh_mut);
+                    let (r, built) = fill(recycled);
+                    *sh_mut = built;
+                    (r, prev_rc)
+                }
+                None => {
+                    drop(prev_rc);
+                    let (r, built) = fill(Shape::new());
+                    (r, Rc::new(built))
+                }
+            },
+            None => {
+                let (r, built) = fill(Shape::new());
+                (r, Rc::new(built))
+            }
+        };
+        if record_resolved {
+            self.resolved_rev.set(Some(actual_rev));
+        }
+        let out = (!rc.is_empty()).then(|| Rc::clone(&rc));
+        if !preserve_cached {
+            *self.cached.borrow_mut() = Some(((geom_key, actual_rev), rc));
+        }
+        out
+    }
+}

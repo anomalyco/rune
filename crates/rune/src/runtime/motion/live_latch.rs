@@ -240,11 +240,13 @@ impl timer_wake::FrameState {
         let mut visit = |node: &Node| {
             let tc = node.text.as_ref().and_then(|t| t.cold.get());
             let text = tc.and_then(|c| c.live.as_ref()).map(|t| &t.source);
-            let pixels = node.vis.cold.get().and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
-            let has_shader_live = node.vis.cold.get().and_then(|v| v.shader.as_ref()).is_some_and(|s| s.has_live());
+            let vc = node.vis.cold.get();
+            let pixels = vc.and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
+            let shape_live = vc.and_then(|v| v.shape_builder.as_ref()).and_then(|sb| sb.live_source());
+            let has_shader_live = vc.and_then(|v| v.shader.as_ref()).is_some_and(|s| s.has_live());
             let has_live = node.cold.get().is_some_and(|c| !c.live.is_empty());
             let has_pill_pixels = tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image));
-            if !has_live && !has_shader_live && text.is_none() && pixels.is_none() && !has_pill_pixels {
+            if !has_live && !has_shader_live && text.is_none() && pixels.is_none() && shape_live.is_none() && !has_pill_pixels {
                 return;
             }
             // An element removed outright leaves the scene now but `nodes` only at the next
@@ -256,14 +258,11 @@ impl timer_wake::FrameState {
                 .into_iter()
                 .flat_map(|c| c.pills.iter())
                 .filter_map(|p| p.image.as_ref().or_else(|| p.bare.as_deref().and_then(|b| b.image.as_ref())).map(|px| &px.source));
-            let shader_live = node
-                .vis
-                .cold
-                .get()
+            let shader_live = vc
                 .and_then(|v| v.shader.as_ref())
                 .into_iter()
                 .flat_map(|s| s.live_sources());
-            for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(pill_pixels).chain(shader_live) {
+            for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(shape_live).chain(pill_pixels).chain(shader_live) {
                 self.live_subscriptions
                     .entry(SourceKey(source.id()))
                     .and_modify(|sub| sub.active.store(true, Ordering::Release))
