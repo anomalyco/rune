@@ -169,12 +169,9 @@ fn anchor_bounds_zoomed(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, 
     intersect_window(node_zoomed_rect(nodes, scrolls, virtuals, b, t, vp), vp)
 }
 
-/// How far an anchored overlay stays inside its bounds (window or `El::anchored_in` boundary).
-const MARGIN: f32 = 8.0;
-
 /// Where an anchored overlay of `size` goes next to `t` (x0, y0, x1, y1) inside `bounds`
 /// (x0, y0, x1, y1), flipped to the opposite side and alignment when it doesn't fit, then kept
-/// 8 points inside `bounds`. Returns `(x, y, resolved_side, resolved_align)`.
+/// `a.margin` points (default 8) inside `bounds`. Returns `(x, y, resolved_side, resolved_align)`.
 pub(crate) fn anchor_position(a: &Anchor, t: [f32; 4], size: (f32, f32), bounds: [f32; 4]) -> (f32, f32, Side, Align) {
     debug_assert!(t.iter().all(|v| v.is_finite()), "anchor_position called with non-finite target {t:?}");
     debug_assert!(bounds.iter().all(|v| v.is_finite()), "anchor_position called with non-finite bounds {bounds:?}");
@@ -182,9 +179,11 @@ pub(crate) fn anchor_position(a: &Anchor, t: [f32; 4], size: (f32, f32), bounds:
         return (bounds[0], bounds[1], a.side, a.align);
     }
     let (w, h) = size;
-    let margin = MARGIN;
-    let (left_min, top_min) = (bounds[0] + margin, bounds[1] + margin);
-    let (right_max, bottom_max) = (bounds[2] - margin, bounds[3] - margin);
+    let margin = a.effective_margin();
+    let mx = margin.min((bounds[2] - bounds[0]).max(0.0) * 0.5);
+    let my = margin.min((bounds[3] - bounds[1]).max(0.0) * 0.5);
+    let (left_min, top_min) = (bounds[0] + mx, bounds[1] + my);
+    let (right_max, bottom_max) = (bounds[2] - mx, bounds[3] - my);
     let along = |lo: f32, hi: f32, len: f32| match a.align {
         Align::Start => lo,
         Align::Center => (lo + hi - len) * 0.5,
@@ -251,9 +250,10 @@ pub(crate) fn anchor_position(a: &Anchor, t: [f32; 4], size: (f32, f32), bounds:
 /// side's on a tie), a little short of it so [`anchor_position`] puts the bounded overlay on
 /// that side.
 fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [f32; 4]) -> Option<f32> {
+    let margin = a.effective_margin();
     let (before, after) = match a.side {
-        Side::Top | Side::Bottom => (t[1] - a.gap - (bounds[1] + MARGIN), bounds[3] - MARGIN - (t[3] + a.gap)),
-        Side::Left | Side::Right => (t[0] - a.gap - (bounds[0] + MARGIN), bounds[2] - MARGIN - (t[2] + a.gap)),
+        Side::Top | Side::Bottom => (t[1] - a.gap - (bounds[1] + margin), bounds[3] - margin - (t[3] + a.gap)),
+        Side::Left | Side::Right => (t[0] - a.gap - (bounds[0] + margin), bounds[2] - margin - (t[2] + a.gap)),
     };
     let (own, other) = if matches!(a.side, Side::Top | Side::Left) { (before, after) } else { (after, before) };
     if len <= own || len <= other {
@@ -263,11 +263,12 @@ fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [f32; 4]) -> Option<f32>
 }
 
 /// The longest an `anchored_fit` overlay `cross_len` long may be along the cross axis inside
-/// `bounds`, or `None` when it already fits with [`MARGIN`] on both ends.
+/// `bounds`, or `None` when it already fits with the anchor's margin on both ends.
 fn cross_fit_bound(a: &Anchor, cross_len: f32, bounds: [f32; 4]) -> Option<f32> {
+    let margin = a.effective_margin();
     let room = match a.side {
-        Side::Top | Side::Bottom => bounds[2] - bounds[0] - 2.0 * MARGIN,
-        Side::Left | Side::Right => bounds[3] - bounds[1] - 2.0 * MARGIN,
+        Side::Top | Side::Bottom => bounds[2] - bounds[0] - 2.0 * margin,
+        Side::Left | Side::Right => bounds[3] - bounds[1] - 2.0 * margin,
     };
     let room = room.max(0.0);
     if cross_len <= room {
