@@ -66,6 +66,14 @@ mod native {
     // `main_queue::on_main`).
     unsafe impl Send for SendFetchBlock {}
 
+    impl SendFetchBlock {
+        /// Calls the underlying UIKit completion block on the main thread and consumes `self` so
+        /// closures capture the `Send` wrapper rather than the inner `!Send` `RcBlock` field.
+        fn call(self, raw: usize) {
+            self.0.call((raw,));
+        }
+    }
+
     /// Requests an APNs device token via `UIApplication.sharedApplication.registerForRemoteNotifications`.
     ///
     /// Safe to call from any thread: if called off UIKit's main thread, dispatches to the main
@@ -330,15 +338,15 @@ mod native {
         RemoteNotificationCompletion::new(move |result| {
             let raw = result.to_raw_uikit();
             if MainThreadMarker::new().is_some() {
-                let caught = catch_unwind(AssertUnwindSafe(|| {
-                    send_block.0.call((raw,));
+                let caught = catch_unwind(AssertUnwindSafe(move || {
+                    send_block.call(raw);
                 }));
                 if caught.is_err() {
                     eprintln!("rune: remote notification fetchCompletionHandler panicked");
                 }
             } else {
                 main_queue::on_main(move || {
-                    send_block.0.call((raw,));
+                    send_block.call(raw);
                 });
             }
         })
@@ -348,7 +356,7 @@ mod native {
     ///
     /// # Safety
     /// `device_token` must be null or a live `NSData *` passed by UIKit on the main thread.
-    pub(super) unsafe fn did_register_device_token(device_token: *mut AnyObject) {
+    pub(in crate::platform::ios) unsafe fn did_register_device_token(device_token: *mut AnyObject) {
         let caught = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: caller guarantees `device_token` is a live `NSData *` (or null) on the main
             // thread, read inside this autorelease pool.
@@ -364,7 +372,7 @@ mod native {
     ///
     /// # Safety
     /// `error` must be null or a live `NSError *` passed by UIKit on the main thread.
-    pub(super) unsafe fn did_fail_to_register(error: *mut AnyObject) {
+    pub(in crate::platform::ios) unsafe fn did_fail_to_register(error: *mut AnyObject) {
         let caught = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: caller guarantees `error` is a live `NSError *` (or null) on the main
             // thread, read inside this autorelease pool.
@@ -381,7 +389,7 @@ mod native {
     /// # Safety
     /// `user_info` must be null or a live `NSDictionary *` and `completion_handler` must be null or
     /// a valid Objective-C block matching `void (^)(UIBackgroundFetchResult)` on the main thread.
-    pub(super) unsafe fn did_receive_remote_notification(
+    pub(in crate::platform::ios) unsafe fn did_receive_remote_notification(
         user_info: *mut AnyObject,
         completion_handler: *mut Block<dyn Fn(usize)>,
     ) {
