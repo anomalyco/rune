@@ -23,6 +23,7 @@ mod spans;
 
 pub use labels::DiffLabel;
 pub use line_info::FoldRow;
+pub use look::DiffLook;
 pub(crate) use spans::expand_tabs;
 
 use actions::*;
