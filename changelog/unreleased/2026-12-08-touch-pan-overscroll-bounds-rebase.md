@@ -1,0 +1,1 @@
+- Scroll: rebased active touch and phased-trackpad pan origins via `inv_rubber_band` when scroll bounds change (or clamp under reduced motion) during `TouchEffect::Hold`, eliminating the discontinuous jump when a new page joins below a held bottom-overscroll drag across vertical and horizontal (LTR/RTL) viewports (reported by @sebastianarena, #4326).
