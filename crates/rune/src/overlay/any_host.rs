@@ -368,8 +368,10 @@ impl AnyHost for OverlayHost {
                 if let Some(window) = core.live_window() {
                     crate::platform::wayland::pointer::note_window_motion(window, position.x, position.y);
                 }
-                let input_scale = app.rt().input_scale();
-                let (x, y) = (position.x as f32 / input_scale, position.y as f32 / input_scale);
+                let Some((x, y)) = app.map_physical_point(position.x, position.y) else {
+                    core.native_pointer_leave(app);
+                    return;
+                };
                 #[cfg(target_os = "macos")]
                 if let Some(pointer) = core.native_pointer() { return core.native_moved(app, &pointer, x, y); }
                 core.cursor_moved(app, x, y);

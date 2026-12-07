@@ -55,6 +55,22 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| popup.cancel_core(rt, app));
     }
 
+    fn has_pointer_map(&mut self) -> bool {
+        self.driver(|_, app| app.has_pointer_map())
+    }
+
+    fn map_window_point(&mut self, x: f32, y: f32) -> Option<(f32, f32)> {
+        self.driver(|rt, app| rt.map_window_point(app, x, y))
+    }
+
+    fn map_physical_point(&mut self, x: f64, y: f64) -> Option<(f32, f32)> {
+        self.driver(|rt, app| rt.map_physical_point(app, x, y))
+    }
+
+    fn release_off_plane(&mut self, button: crate::PointerButton) -> bool {
+        self.driver(|rt, app| rt.release_off_plane(app, button))
+    }
+
     fn observe_pointer(&mut self, x: f32, y: f32) -> bool {
         self.driver(|rt, app| rt.observe_pointer(app, x, y))
     }

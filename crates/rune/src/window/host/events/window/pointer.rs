@@ -1,7 +1,7 @@
 //! Pointer and gesture input: moves, buttons, touches, wheel and magnify, and the drag-out they start.
 
 use super::*;
-use super::cursor_moved_core;
+use super::cursor_moved_physical_core;
 
 impl Host {
     pub(super) fn drops_promoted_touch(&mut self, event: &WindowEvent) -> bool {
@@ -20,7 +20,16 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
-        host_events::wheel(app.rt_mut(), delta, gesture_phase(phase), scale, self.mods);
+        let phase = gesture_phase(phase);
+        if app.has_pointer_map() && app.rt().pointer_left() {
+            match phase {
+                crate::GesturePhase::Began => app.rt_mut().wheel_began(),
+                crate::GesturePhase::Ended => app.rt_mut().wheel_ended(),
+                crate::GesturePhase::Moved => return,
+            }
+        } else {
+            host_events::wheel(app.rt_mut(), delta, phase, scale, self.mods);
+        }
         l.request_redraw();
         let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
     }
@@ -63,13 +72,12 @@ impl Host {
                 crate::platform::wayland::serial::wire::drain_window(&l.window);
             }
         }
-        let input_scale = app.rt().input_scale();
-        let (redraw, drag_out) = cursor_moved_core(
+        let (redraw, drag_out) = cursor_moved_physical_core(
             app,
             &mut l.timer_frame,
             &mut l.loop_frame,
-            position.x as f32 / input_scale,
-            position.y as f32 / input_scale,
+            position.x,
+            position.y,
         );
         // Deferred mouse drags on Linux cross the drag threshold during motion while the
         // original press serial is still current on Wayland.
@@ -176,38 +184,50 @@ impl Host {
         }
         let _activation = (state == ElementState::Pressed)
             .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
+        let pressed = state == ElementState::Pressed;
         let mut dispatched = false;
-        if let Some((x, y)) = button_at(app, &l.window) {
-            if state == ElementState::Pressed {
-                self.control_click = host_events::is_control_click(
-                    app.rt(),
-                    Some((x, y)),
-                    self.mods.control_key(),
-                    cfg!(target_os = "macos"),
-                );
-            }
-            dispatched = true;
-            match (state, self.control_click) {
-                (ElementState::Pressed, true) => app.rt_mut().secondary_down(x, y),
-                (ElementState::Released, true) => app.secondary_up(x, y),
-                (ElementState::Pressed, false) => {
-                    #[cfg(target_os = "macos")]
-                    app.rt_mut().set_native_titlebar_band(mac::native_titlebar_band(&l.window));
-                    app.pointer_down(x, y);
-                    crate::marks::input_handled(false);
-                    app.rt_mut().physical_input(crate::PhysicalInput::Modifiers(map_mods(self.mods)));
-                    // AppKit needs the drag started inside this mouse-down.
-                    if let Some(action) = app.rt_mut().take_titlebar_action() {
-                        l.run_titlebar_action(app.rt_mut(), action);
-                    }
-                    if let Some(edge) = app.rt_mut().take_resize_action() {
-                        let _ = l.drag_resize_window(edge);
-                    }
+        match button_at(app, &l.window, pressed) {
+            ButtonTarget::At(x, y) => {
+                if pressed {
+                    self.control_click = host_events::is_control_click(
+                        app.rt(),
+                        Some((x, y)),
+                        self.mods.control_key(),
+                        cfg!(target_os = "macos"),
+                    );
                 }
-                (ElementState::Released, false) => app.pointer_up(x, y),
+                dispatched = true;
+                match (state, self.control_click) {
+                    (ElementState::Pressed, true) => app.rt_mut().secondary_down(x, y),
+                    (ElementState::Released, true) => app.secondary_up(x, y),
+                    (ElementState::Pressed, false) => {
+                        #[cfg(target_os = "macos")]
+                        app.rt_mut().set_native_titlebar_band(mac::native_titlebar_band(&l.window));
+                        app.pointer_down(x, y);
+                        crate::marks::input_handled(false);
+                        app.rt_mut().physical_input(crate::PhysicalInput::Modifiers(map_mods(self.mods)));
+                        // AppKit needs the drag started inside this mouse-down.
+                        if let Some(action) = app.rt_mut().take_titlebar_action() {
+                            l.run_titlebar_action(app.rt_mut(), action);
+                        }
+                        if let Some(edge) = app.rt_mut().take_resize_action() {
+                            let _ = l.drag_resize_window(edge);
+                        }
+                    }
+                    (ElementState::Released, false) => app.pointer_up(x, y),
+                }
             }
-        } else if app.rt().pointer_mode().is_taken() {
-            let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Primary, state == ElementState::Pressed);
+            ButtonTarget::ReleaseOffPlane => {
+                let btn = if self.control_click { crate::PointerButton::Secondary } else { crate::PointerButton::Primary };
+                dispatched = app.release_off_plane(btn);
+                if !dispatched && app.rt().pointer_mode().is_taken() {
+                    let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Primary, false);
+                }
+            }
+            ButtonTarget::OffPlane if app.rt().pointer_mode().is_taken() => {
+                let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Primary, pressed);
+            }
+            ButtonTarget::OffPlane => {}
         }
         if state == ElementState::Released { self.control_click = false; }
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
@@ -225,19 +245,30 @@ impl Host {
         }
         let _activation = (state == ElementState::Pressed)
             .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
+        let pressed = state == ElementState::Pressed;
         let mut dispatched = false;
-        if let Some((x, y)) = button_at(app, &l.window) {
-            dispatched = true;
-            match state {
-                ElementState::Pressed => app.rt_mut().secondary_down(x, y),
-                ElementState::Released => app.secondary_up(x, y),
+        match button_at(app, &l.window, pressed) {
+            ButtonTarget::At(x, y) => {
+                dispatched = true;
+                match state {
+                    ElementState::Pressed => app.rt_mut().secondary_down(x, y),
+                    ElementState::Released => app.secondary_up(x, y),
+                }
+                // At the pointer, while it's still where the click was (on press for Wayland's
+                // button-press serial, on release for Windows and X11).
+                let rt = app.rt_mut();
+                if let Some(menu) = rt.take_window_menu() { chrome::window_menu(&l.window, menu, Some((x * rt.zoom(), y * rt.zoom()))); }
             }
-            // At the pointer, while it's still where the click was (on press for Wayland's
-            // button-press serial, on release for Windows and X11).
-            let rt = app.rt_mut();
-            if let Some(menu) = rt.take_window_menu() { chrome::window_menu(&l.window, menu, Some((x * rt.zoom(), y * rt.zoom()))); }
-        } else if app.rt().pointer_mode().is_taken() {
-            let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Secondary, state == ElementState::Pressed);
+            ButtonTarget::ReleaseOffPlane => {
+                dispatched = app.release_off_plane(crate::PointerButton::Secondary);
+                if !dispatched && app.rt().pointer_mode().is_taken() {
+                    let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Secondary, false);
+                }
+            }
+            ButtonTarget::OffPlane if app.rt().pointer_mode().is_taken() => {
+                let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Secondary, pressed);
+            }
+            ButtonTarget::OffPlane => {}
         }
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();
@@ -254,15 +285,27 @@ impl Host {
         }
         let _activation = (state == ElementState::Pressed)
             .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
+        let pressed = state == ElementState::Pressed;
+        let mapped_button = pointer_button(button);
         let mut dispatched = false;
-        if let Some((x, y)) = button_at(app, &l.window) {
-            dispatched = true;
-            match state {
-                ElementState::Pressed => app.button_down(x, y, pointer_button(button)),
-                ElementState::Released => app.button_up(x, y, pointer_button(button)),
+        match button_at(app, &l.window, pressed) {
+            ButtonTarget::At(x, y) => {
+                dispatched = true;
+                match state {
+                    ElementState::Pressed => app.button_down(x, y, mapped_button),
+                    ElementState::Released => app.button_up(x, y, mapped_button),
+                }
             }
-        } else if app.rt().pointer_mode().is_taken() {
-            let _ = app.rt_mut().record_raw_pointer_button(pointer_button(button), state == ElementState::Pressed);
+            ButtonTarget::ReleaseOffPlane => {
+                dispatched = app.release_off_plane(mapped_button);
+                if !dispatched && app.rt().pointer_mode().is_taken() {
+                    let _ = app.rt_mut().record_raw_pointer_button(mapped_button, false);
+                }
+            }
+            ButtonTarget::OffPlane if app.rt().pointer_mode().is_taken() => {
+                let _ = app.rt_mut().record_raw_pointer_button(mapped_button, pressed);
+            }
+            ButtonTarget::OffPlane => {}
         }
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();
@@ -455,18 +498,47 @@ fn begin_host_drag_out(
 /// the runtime no pointer, and winit reports no move for a cursor that hasn't moved since, so a
 /// click at the same spot after the menu closes would otherwise be lost. The pointer moves
 /// there first, so hover is under it as the press lands.
-fn button_at(app: &mut dyn WindowApp, window: &Window) -> Option<(f32, f32)> {
+enum ButtonTarget {
+    At(f32, f32),
+    ReleaseOffPlane,
+    OffPlane,
+}
+
+fn button_at(app: &mut dyn WindowApp, window: &Window, pressed: bool) -> ButtonTarget {
     #[cfg(target_os = "windows")]
     if let Some((x, y)) = crate::platform::win32::press_point::current(window) {
-        let input_scale = app.rt().input_scale();
-        let at = (x as f32 / input_scale, y as f32 / input_scale);
+        let Some(at) = app.map_physical_point(f64::from(x), f64::from(y)) else {
+            if pressed {
+                app.rt_mut().pointer_leave();
+                return ButtonTarget::OffPlane;
+            }
+            return ButtonTarget::ReleaseOffPlane;
+        };
         if app.rt().pointer() != Some(at) { app.pointer_move(at.0, at.1); }
-        return Some(at);
+        return ButtonTarget::At(at.0, at.1);
     }
-    if let Some(at) = app.rt().pointer() { return Some(at); }
-    let (x, y) = crate::input::drop_pointer::DropPointer::new().sample(window, app.rt().zoom())?;
+    if app.has_pointer_map() && app.rt().pointer_left() {
+        if !pressed {
+            return ButtonTarget::ReleaseOffPlane;
+        }
+        let Some((wx, wy)) = crate::input::drop_pointer::DropPointer::new().sample_window(window) else {
+            return ButtonTarget::OffPlane;
+        };
+        let Some((x, y)) = app.map_window_point(wx, wy) else {
+            return ButtonTarget::OffPlane;
+        };
+        app.pointer_move(x, y);
+        return ButtonTarget::At(x, y);
+    }
+    if let Some((x, y)) = app.rt().pointer() { return ButtonTarget::At(x, y); }
+    let Some((wx, wy)) = crate::input::drop_pointer::DropPointer::new().sample_window(window) else {
+        return if pressed { ButtonTarget::OffPlane } else { ButtonTarget::ReleaseOffPlane };
+    };
+    let Some((x, y)) = app.map_window_point(wx, wy) else {
+        return if pressed { ButtonTarget::OffPlane } else { ButtonTarget::ReleaseOffPlane };
+    };
     app.pointer_move(x, y);
-    Some((x, y))
+    ButtonTarget::At(x, y)
 }
 
 fn native_window_id(window: &Window) -> Option<u64> {

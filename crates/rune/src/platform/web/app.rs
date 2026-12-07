@@ -202,8 +202,24 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.pointer_move(app, x, y));
     }
 
+    pub(super) fn map_window_point(&mut self, x: f32, y: f32) -> Option<(f32, f32)> {
+        self.driver(|rt, app| rt.map_window_point(app, x, y))
+    }
+
     pub(super) fn observe_pointer(&mut self, x: f32, y: f32) -> bool {
         self.driver(|rt, app| rt.observe_pointer(app, x, y))
+    }
+
+    pub(super) fn observe_physical_pointer(&mut self, x: f64, y: f64) -> bool {
+        self.driver(|rt, app| rt.observe_physical_pointer(app, x, y))
+    }
+
+    pub(super) fn has_pointer_map(&mut self) -> bool {
+        self.driver(|_, app| app.has_pointer_map())
+    }
+
+    pub(super) fn release_off_plane(&mut self, button: crate::PointerButton) -> bool {
+        self.driver(|rt, app| rt.release_off_plane(app, button))
     }
 
     pub(super) fn mouse_button(

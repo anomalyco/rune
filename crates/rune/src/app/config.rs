@@ -41,6 +41,7 @@ pub(crate) fn normalize_wheel_line(points: f32) -> Option<f32> {
 pub(crate) type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
 
 pub(crate) struct RuntimeConfig<S: 'static> {
+    pub(crate) map_pointer: Option<crate::runtime::PointerMap<S>>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_key_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
@@ -92,6 +93,7 @@ impl<S: 'static> RuntimeConfig<S> {
 impl<S: 'static> Clone for RuntimeConfig<S> {
     fn clone(&self) -> Self {
         Self {
+            map_pointer: self.map_pointer.clone(),
             on_focus: self.on_focus,
             on_key_capture: self.on_key_capture,
             on_mods: self.on_mods,
@@ -129,6 +131,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
 impl<S: 'static> Default for RuntimeConfig<S> {
     fn default() -> Self {
         Self {
+            map_pointer: None,
             on_focus: None,
             on_key_capture: None,
             on_mods: None,
@@ -245,6 +248,7 @@ impl<S: 'static> Runtime<S> {
     /// Applies every runtime-level setting and callback collected by `App` or `ConfiguredOverlay`.
     pub(crate) fn configure(&mut self, config: RuntimeConfig<S>) {
         let RuntimeConfig {
+            map_pointer,
             on_focus,
             on_key_capture,
             on_mods,
@@ -277,6 +281,7 @@ impl<S: 'static> Runtime<S> {
             on_panic,
         } = config;
         self.core_mut().set_reveal_fps(reveal_fps);
+        self.hooks.map_pointer = map_pointer;
         self.hooks.on_focus = on_focus;
         self.hooks.on_key_capture = on_key_capture;
         self.hooks.on_mods = on_mods;
@@ -589,6 +594,7 @@ mod tests {
             el().key("btn").size(40.0, 20.0).focusable(true)
         });
         App::new(spec)
+            .map_pointer(|_, pt| Some(pt))
             .on_focus(|s, f, _| s.focus.push(f))
             .on_modifiers(|s, m, _| s.mods.push(m))
             .on_visibility(|s, v, _| s.visibility.push(v))
@@ -617,6 +623,7 @@ mod tests {
     fn headless_runtime_applies_every_runtime_config_field() {
         let _guard = crate::text::with_families("Inter", "ui-monospace");
         let mut rt = configured_app().headless_runtime((200.0, 120.0), Env::default());
+        assert!(rt.has_pointer_map());
         assert!(rt.hooks.on_focus.is_some());
         assert!(rt.hooks.on_mods.is_some());
         assert!(rt.hooks.on_visibility.is_some());
@@ -682,6 +689,7 @@ mod tests {
         assert_eq!(cfg.wheel_line, None);
         assert_eq!(cfg.trackpad_momentum, None);
         assert_eq!(cfg.test_id_attribute, None);
+        assert!(cfg.map_pointer.is_none());
         assert!(!cfg.recover_panics && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
         assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_file_drag.is_none() && cfg.on_ime.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
     }

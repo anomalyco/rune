@@ -33,7 +33,7 @@ impl DropPointer {
     }
 
     /// The pointer over `window`'s content, in window points.
-    fn sample_window(&self, window: &Window) -> Option<(f32, f32)> {
+    pub(crate) fn sample_window(&self, window: &Window) -> Option<(f32, f32)> {
         #[cfg(target_os = "macos")]
         {
             let view = crate::platform::macos::content_view(window)?;

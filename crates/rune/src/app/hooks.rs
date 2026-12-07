@@ -738,4 +738,30 @@ impl<S: 'static> App<S> {
         self.runtime.on_panic = Some(std::rc::Rc::new(f));
         self
     }
+
+    /// Maps pointer, wheel, and touch coordinates from logical window points (physical pixels
+    /// divided by `window_scale`, independent of `Cx::zoom`) to logical view points before hit
+    /// testing, returning `None` when the pointer is off the UI or occluded (for example, a UI
+    /// textured onto a tilted 3D plane in a compositor scene).
+    ///
+    /// Moving off-plane leaves hover when idle without redundant redraws; active presses, drags,
+    /// and touches release cleanly when released off-plane without sticking capture or firing
+    /// spurious clicks. Non-finite inputs and outputs are rejected as `None`. `to_window` (IME
+    /// rects, popups, menus, share anchors, hit regions), wheel deltas, and file drops continue
+    /// to use `Zoom`.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("3D UI", (800.0, 600.0), || (), |_, _| el()))
+    ///     .map_pointer(|_state, (x, y)| (x >= 100.0).then_some((x - 100.0, y)))
+    ///     .run();
+    /// ```
+    pub fn map_pointer(
+        mut self,
+        f: impl Fn(&S, (f32, f32)) -> Option<(f32, f32)> + 'static,
+    ) -> Self {
+        self.runtime.map_pointer = Some(std::rc::Rc::new(f));
+        self
+    }
 }
