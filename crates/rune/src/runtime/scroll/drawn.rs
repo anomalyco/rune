@@ -89,9 +89,9 @@ pub(crate) enum SnapPhase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SnapAnchor {
     commit_gen: u64,
-    drawn: f32,
+    drawn: f64,
     pinned: bool,
-    tail: Option<(NodeId, f32)>,
+    tail: Option<(NodeId, f64)>,
     settled: bool,
     virtual_before: f32,
 }
@@ -157,9 +157,9 @@ impl SnapPhase {
                         // Advance the stored anchor by the same delta so a commit that also
                         // pins the viewport does not absorb this shift a second time.
                         if let Some(a) = anchor {
-                            a.drawn += delta as f32;
+                            a.drawn += delta;
                             if let Some((_, y)) = &mut a.tail {
-                                *y += delta as f32;
+                                *y += delta;
                             }
                         }
                     }
@@ -171,7 +171,7 @@ impl SnapPhase {
             SnapEvent::Still { drawn } => match self {
                 SnapPhase::Active { phase_px, anchor, .. } => {
                     if let Some(a) = anchor {
-                        a.drawn = drawn;
+                        a.drawn = f64::from(drawn);
                     }
                     wrap_phase_px(*phase_px)
                 }
@@ -182,15 +182,17 @@ impl SnapPhase {
                     *self = SnapPhase::Unseen;
                     return 0.0;
                 }
+                let drawn64 = f64::from(drawn);
+                let tail64 = tail.map(|(id, y)| (id, f64::from(y)));
                 let next_anchor_from = |prev: Option<SnapAnchor>| {
                     if tail_settled {
-                        Some(SnapAnchor { commit_gen, drawn, pinned, tail, settled: true, virtual_before })
+                        Some(SnapAnchor { commit_gen, drawn: drawn64, pinned, tail: tail64, settled: true, virtual_before })
                     } else {
                         // Mark unsettled so once the animation finishes we re-capture a fresh
                         // (drawn, tail) pair rather than diffing against stale pre-growth Y.
                         Some(SnapAnchor {
                             commit_gen,
-                            drawn,
+                            drawn: drawn64,
                             pinned,
                             tail: prev.and_then(|a| a.settled.then_some(a.tail).flatten()),
                             settled: false,
@@ -221,24 +223,48 @@ impl SnapPhase {
                     SnapPhase::Active { scale: _, mut phase_px, pending_shift, anchor } => {
                         let s64 = f64::from(scale);
                         let mut delta_px = pending_shift * s64;
-                        if let Some(prev) = anchor && prev.commit_gen != commit_gen {
-                            let dbefore = f64::from(virtual_before) - f64::from(prev.virtual_before);
-                            if dbefore != 0.0 {
-                                // `row_dy[ci]` adds `+dbefore` into `pinh.rigid[1]`; cancel its
-                                // fractional pixel phase so sliding the virtual window never hops.
-                                delta_px -= dbefore * s64;
+                        if let Some(prev) = anchor {
+                            let mut prev_drawn = prev.drawn;
+                            if pending_shift != 0.0 {
+                                let residual = drawn64 - prev_drawn;
+                                // `grid(off + delta, s) - (grid(off, s) + delta)` is bounded by
+                                // 1/64 px; absorb that quantization residual so pure anchor shifts
+                                // telescope to `(drawn_k - drawn_0) * s`.
+                                if residual.abs() * s64 <= 1.0 / 64.0 + 1e-3 {
+                                    delta_px += residual * s64;
+                                    prev_drawn = drawn64;
+                                }
                             }
-                            if prev.settled
-                                && prev.pinned
-                                && pinned
-                                && tail_settled
-                                && let (Some((prev_id, prev_y)), Some((cur_id, cur_y))) = (prev.tail, tail)
-                                && prev_id == cur_id
-                            {
-                                let dy = f64::from(cur_y) - f64::from(prev_y);
-                                let dd = f64::from(drawn) - f64::from(prev.drawn);
-                                if dy * dd > 0.0 {
-                                    delta_px += dy.signum() * dy.abs().min(dd.abs()) * s64;
+                            if prev.commit_gen != commit_gen {
+                                let dbefore = f64::from(virtual_before) - f64::from(prev.virtual_before);
+                                if dbefore != 0.0 {
+                                    // `row_dy[ci]` adds `+dbefore` into `pinh.rigid[1]`; cancel
+                                    // its fractional pixel phase so sliding the virtual window
+                                    // never hops.
+                                    delta_px -= dbefore * s64;
+                                }
+                                if prev.settled
+                                    && prev.pinned
+                                    && pinned
+                                    && tail_settled
+                                    && let (Some((prev_id, prev_y)), Some((cur_id, cur_y))) = (prev.tail, tail64)
+                                    && prev_id == cur_id
+                                {
+                                    let dy = cur_y - prev_y;
+                                    let dd = drawn64 - prev_drawn;
+                                    if dy * dd > 0.0 {
+                                        // Stationary pinned reflow: `dy` and `dd` match up to
+                                        // 1/64 px quantization of `drawn` and `tail`. Absorb the
+                                        // actual `drawn` step `dd` instead of `min(|dy|, |dd|)` so
+                                        // repeated updates telescope `(drawn_k - drawn_0) * s`
+                                        // rather than ratcheting at non-dyadic scales like 1.8x.
+                                        let absorbed = if (dy - dd).abs() * s64 <= 1.0 / 32.0 + 1e-3 {
+                                            dd
+                                        } else {
+                                            dy.signum() * dy.abs().min(dd.abs())
+                                        };
+                                        delta_px += absorbed * s64;
+                                    }
                                 }
                             }
                         }

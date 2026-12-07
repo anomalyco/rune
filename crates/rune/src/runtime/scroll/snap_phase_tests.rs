@@ -460,3 +460,170 @@ fn detached_virtual_list_stays_pixel_stable_when_rows_above_reflow() {
         assert!(saw_shift, "scale {scale}: row 35 resize did not trigger detached anchor shift");
     }
 }
+
+#[test]
+fn snap_phase_does_not_ratchet_across_repeated_fractional_pinned_reflows() {
+    let tail = NodeId(42);
+    for scale in [1.0f32, 1.1, 1.25, 1.375, 1.5, 1.6, 1.75, 1.8, 1.875, 2.0] {
+        let mut sp = SnapPhase::default();
+        let base_off = 1366.375f32;
+        let base_y = 1644.25f32;
+        let d0 = grid(base_off, scale);
+        let p0 = sp.step(SnapEvent::Paint {
+            commit_gen: 1, drawn: d0, pinned: true, tail: Some((tail, base_y)),
+            tail_settled: true, virtual_before: 220.0, scale,
+        });
+        assert_eq!(p0, 0.0);
+        let base_rigid = crate::runtime::paint::pixel_snap::quantize_px((-d0 + 220.0) * scale + p0);
+        let base_frac = base_rigid.rem_euclid(1.0);
+
+        // 100 incremental 0.5 pt growths followed by 100 incremental 0.5 pt shrinks.
+        let mut h = 0.0f32;
+        let mut commit_gen = 1u64;
+        for delta in std::iter::repeat_n(0.5f32, 100).chain(std::iter::repeat_n(-0.5f32, 100)) {
+            h += delta;
+            commit_gen += 1;
+            let d = grid(base_off + h, scale);
+            let p = sp.step(SnapEvent::Paint {
+                commit_gen, drawn: d, pinned: true, tail: Some((tail, base_y + h)),
+                tail_settled: true, virtual_before: 220.0, scale,
+            });
+            let rigid = crate::runtime::paint::pixel_snap::quantize_px((-d + 220.0) * scale + p);
+            let frac = rigid.rem_euclid(1.0);
+            assert_eq!(
+                frac, base_frac,
+                "scale {scale} commit_gen {commit_gen} h {h}: rigid phase drifted {base_frac} -> {frac} (p={p})"
+            );
+        }
+
+        // Mixed reflow (+20 pt) + real viewport shrink (+10 pt => drawn +30 pt) still absorbs only +20 pt.
+        let before_drawn = grid(base_off + h, scale);
+        let p_before = sp.step(SnapEvent::Still { drawn: before_drawn });
+        let after_drawn = grid(base_off + h + 30.0, scale);
+        let p_mixed = sp.step(SnapEvent::Paint {
+            commit_gen: commit_gen + 1, drawn: after_drawn, pinned: true, tail: Some((tail, base_y + h + 20.0)),
+            tail_settled: true, virtual_before: 220.0, scale,
+        });
+        let want = wrap_phase_px(f64::from(p_before) + 20.0 * f64::from(scale));
+        assert!(
+            (p_mixed - want).abs() <= 1.0 / 64.0 + 1e-6,
+            "scale {scale}: mixed reflow + viewport shrink absorbed wrong phase ({p_mixed} vs {want})"
+        );
+    }
+}
+
+#[test]
+fn snap_phase_anchor_shift_telescopes_with_quantized_drawn_at_fractional_scales() {
+    let tail = NodeId(11);
+    for scale in [1.1f32, 1.6, 1.8] {
+        let mut sp = SnapPhase::default();
+        let base_off = 1366.375f32;
+        let base_y = 1644.25f32;
+        let d0 = grid(base_off, scale);
+        let _ = sp.step(SnapEvent::Paint {
+            commit_gen: 1, drawn: d0, pinned: false, tail: Some((tail, base_y)),
+            tail_settled: true, virtual_before: 0.0, scale,
+        });
+        let base_frac = crate::runtime::paint::pixel_snap::quantize_px(-d0 * scale).rem_euclid(1.0);
+        let mut h = 0.0f64;
+        for step in 1..=50u64 {
+            let delta = 0.5;
+            h += delta;
+            let _ = sp.step(SnapEvent::AnchorShift(delta));
+            let d = grid(base_off + h as f32, scale);
+            let p = sp.step(SnapEvent::Paint {
+                commit_gen: step + 1, drawn: d, pinned: false, tail: Some((tail, base_y + h as f32)),
+                tail_settled: true, virtual_before: 0.0, scale,
+            });
+            let frac = crate::runtime::paint::pixel_snap::quantize_px(-d * scale + p).rem_euclid(1.0);
+            assert_eq!(frac, base_frac, "scale {scale} step {step}: anchor shift phase drifted");
+        }
+    }
+}
+
+#[test]
+fn pinned_virtual_growth_list_keeps_unchanged_glyph_pixel_y_across_incremental_updates() {
+    // Regression test for anomalyco/rune#4256 (reported by @wanwanhhh): incremental spacer updates
+    // above unchanged text in a bottom-pinned virtual growth list must not shift glyph device Y by
+    // 1 px at fractional scales (especially 1.8x across 9 updates vs 1 update).
+    struct State { height: f32, snap: bool }
+
+    fn item(s: &State, i: usize) -> El {
+        match i {
+            0..=34 => el().h(44.0),
+            35 => col().w_full()
+                .child(el().h(28.0))
+                .child(el().key("changing").h(s.height))
+                .child(row().key("title").h(28.0).w_full().center_y()
+                    .child(text("Stable older row")))
+                .child(col().key("fixed").w_full().child(text("Unchanged detail")))
+                .child(el().h(32.0)),
+            _ => el().h(32.125),
+        }
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = col().key("rows").w_full().pixel_snap(s.snap)
+            .growth(GrowthSpec::default()).virtual_rows_append_only().instant_changes()
+            .virtual_rows_version(s.height.to_bits())
+            .virtual_rows(37, 44.0, |_: &State, i| format!("item-{i}").into(), item);
+        col().size(300.0, 420.0).pt(40.25).child(
+            col().size(300.0, 310.0).key("viewport")
+                .scroll(ScrollSpec::stick_bottom()).child(rows),
+        )
+    }
+
+    fn sample(r: &Runtime<State>) -> (f32, f32) {
+        assert_eq!(r.scroll_at_bottom("viewport"), Some(true));
+        let elems = r.elements();
+        let fixed = elems.iter().find(|e| e.key.as_deref() == Some("fixed")).unwrap();
+        assert!(fixed.visible[3] > 10.0);
+        let y = fixed.rect[1];
+        let glyph = r.instances.iter().find(|i| {
+            i.params[1] == KIND_GLYPH
+                && (y..y + fixed.rect[3]).contains(&((i.rect[1] + i.rect[3] / 2.0) / r.input_scale()))
+        }).unwrap();
+        (y, glyph.rect[1])
+    }
+
+    let check = |scale: f32, snap: bool, heights: &[f32]| -> (f32, f32) {
+        let mut r = Runtime::new(State { height: 0.0, snap }, view, (300.0, 420.0), Env::new(true, scale));
+        r.frame(0.0);
+        r.update(|_, tx| tx.scroll_to_bottom_instant("viewport"));
+        for _ in 0..8 { r.frame(1.0 / 120.0); }
+        let before = sample(&r);
+        let mut last = before;
+        for &height in heights {
+            r.update(move |s, _| s.height = height);
+            r.frame(0.0);
+            let after = sample(&r);
+            assert!(
+                (after.0 - before.0).abs() < 0.03125,
+                "scale {scale} snap={snap} h={height}: layout Y drifted {} -> {}",
+                before.0, after.0
+            );
+            assert_eq!(
+                after.1, before.1,
+                "scale {scale} snap={snap} ({} updates) h={height}: glyph device Y shifted {:?} -> {:?}",
+                heights.len(), last, after
+            );
+            assert_eq!(r.paint_keep_mismatches(), 0, "scale {scale} h={height}: PaintKeep mismatch");
+            last = after;
+        }
+        last
+    };
+
+    let heights = [1.0, 1.5, 2.0, 2.5, 3.5, 4.0, 4.5, 5.0, 5.5];
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 1.8, 2.0] {
+        let multi = check(scale, true, &heights);
+        let single = check(scale, true, &[5.5]);
+        assert_eq!(multi.1, single.1, "scale {scale}: 9-update glyph Y ({}) != 1-update ({})", multi.1, single.1);
+    }
+    let _ = check(1.8, false, &heights);
+
+    // Extended incremental sequence at non-dyadic scales verifies zero long-run drift.
+    let long: Vec<f32> = (1..=40).map(|k| k as f32 * 0.5).collect();
+    for scale in [1.1f32, 1.6, 1.8] {
+        let _ = check(scale, true, &long);
+    }
+}
