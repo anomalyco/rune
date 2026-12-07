@@ -85,8 +85,10 @@ pub(crate) fn compute(
 ///   compositor centers the overlay on the output.
 ///
 /// For edge placements (`OverlayPlacement::Edge` or `None`) with `layer.span_edge == true`:
-/// - `Top` / `Bottom` anchor to `Left | Right` with `inset` on both sides and `set_size(0, h)`.
-/// - `Left` / `Right` anchor to `Top | Bottom` with `inset` on top/bottom and `set_size(w, 0)`.
+/// - `Top` / `Bottom` anchor to `Left | Right` with `(left, right)` from `layer.span_insets` (or
+///   `(inset, inset)` when unset) and `set_size(0, h)`.
+/// - `Left` / `Right` anchor to `Top | Bottom` with `(top, bottom)` from `layer.span_insets` (or
+///   `(inset, inset)` when unset) and `set_size(w, 0)`.
 #[cfg_attr(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
@@ -160,52 +162,55 @@ pub(crate) fn compute_with(
         }
         Some(OverlayPlacement::Edge { edge, margin, align, inset }) => {
             let eff = Placement { size: at.size, edge, margin, align, inset };
-            edge_geometry(eff, layer.span_edge, output_area, exclusive_zone)
+            edge_geometry(eff, layer.span_edge, layer.span_insets, output_area, exclusive_zone)
         }
-        None => edge_geometry(at, layer.span_edge, output_area, exclusive_zone),
+        None => edge_geometry(at, layer.span_edge, layer.span_insets, output_area, exclusive_zone),
     }
 }
 
 fn edge_geometry(
     at: Placement,
     span_edge: bool,
+    span_insets: Option<(f32, f32)>,
     output_area: Option<(f32, f32)>,
     exclusive_zone: i32,
 ) -> LayerGeometry {
     let (margin, inset) = (round_margin(at.margin), round_margin(at.inset));
     let (w, h) = (non_zero_dim(at.size.0), non_zero_dim(at.size.1));
     if span_edge {
+        let (start_f, end_f) = crate::overlay::wayland_layer::resolve_span_insets(at.inset, span_insets);
+        let (start, end) = (round_margin(start_f), round_margin(end_f));
         return match at.edge {
             ScreenEdge::Top => LayerGeometry {
                 size: (0, h),
                 anchor: LayerAnchor { top: true, bottom: false, left: true, right: true },
-                margins: (margin, inset, 0, inset),
+                margins: (margin, end, 0, start),
                 exclusive_zone,
-                origin: Some((inset as f32, margin as f32)),
+                origin: Some((start as f32, margin as f32)),
             },
             ScreenEdge::Bottom => LayerGeometry {
                 size: (0, h),
                 anchor: LayerAnchor { top: false, bottom: true, left: true, right: true },
-                margins: (0, inset, margin, inset),
+                margins: (0, end, margin, start),
                 exclusive_zone,
                 origin: output_area.map(|(_, ah)| {
-                    (inset as f32, (ah - at.size.1.max(1.0) - margin as f32).round())
+                    (start as f32, (ah - at.size.1.max(1.0) - margin as f32).round())
                 }),
             },
             ScreenEdge::Left => LayerGeometry {
                 size: (w, 0),
                 anchor: LayerAnchor { top: true, bottom: true, left: true, right: false },
-                margins: (inset, 0, inset, margin),
+                margins: (start, 0, end, margin),
                 exclusive_zone,
-                origin: Some((margin as f32, inset as f32)),
+                origin: Some((margin as f32, start as f32)),
             },
             ScreenEdge::Right => LayerGeometry {
                 size: (w, 0),
                 anchor: LayerAnchor { top: true, bottom: true, left: false, right: true },
-                margins: (inset, margin, inset, 0),
+                margins: (start, margin, end, 0),
                 exclusive_zone,
                 origin: output_area.map(|(aw, _)| {
-                    ((aw - at.size.0.max(1.0) - margin as f32).round(), inset as f32)
+                    ((aw - at.size.0.max(1.0) - margin as f32).round(), start as f32)
                 }),
             },
         };

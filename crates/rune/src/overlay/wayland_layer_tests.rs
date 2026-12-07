@@ -96,24 +96,65 @@ fn compositor_sized_axes_and_content_sizing_strip_only_stretched_axes() {
 
 #[test]
 fn stretched_base_size_prefers_live_configured_size_then_output_span_minus_insets() {
-    // Before first configure: stretched width uses output width minus 2 * inset, not spec width.
+    // Before first configure: stretched width uses output width minus (start + end), not spec width.
     assert_eq!(
-        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 44.0), None, Some((1920.0, 1080.0)), 16.0),
+        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 44.0), None, Some((1920.0, 1080.0)), (16.0, 16.0)),
         (1888.0, 44.0),
     );
-    // After configure: stretched width uses compositor-assigned live width.
+    // Asymmetric positive insets subtract start + end.
     assert_eq!(
-        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 44.0), Some((1600.0, 44.0)), Some((1920.0, 1080.0)), 16.0),
+        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 44.0), None, Some((1920.0, 1080.0)), (38.0, 0.0)),
+        (1882.0, 44.0),
+    );
+    // Mixed positive/negative insets with positive sum subtract the net sum.
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::HEIGHT, (42.0, 200.0), None, Some((1920.0, 1080.0)), (50.0, -20.0)),
+        (42.0, 1050.0),
+    );
+    // Negative insets never inflate the pre-configure estimate past the output span.
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 42.0), None, Some((1920.0, 1080.0)), (-42.0, 0.0)),
+        (1920.0, 42.0),
+    );
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 42.0), None, Some((1920.0, 1080.0)), (-42.0, 10.0)),
+        (1920.0, 42.0),
+    );
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::HEIGHT, (42.0, 200.0), None, Some((1920.0, 1080.0)), (-42.0, -42.0)),
+        (42.0, 1080.0),
+    );
+    // Extreme finite sums do not overflow to infinity or NaN; huge positive sums floor to 1pt.
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 42.0), None, Some((1920.0, 1080.0)), (1200.0, 1200.0)),
+        (1.0, 42.0),
+    );
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 42.0), None, Some((1920.0, 1080.0)), (f32::MAX, f32::MAX)),
+        (1.0, 42.0),
+    );
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 42.0), None, Some((1920.0, 1080.0)), (-f32::MAX, -f32::MAX)),
+        (1920.0, 42.0),
+    );
+    // Non-finite raw inputs stay finite.
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 42.0), None, Some((1920.0, 1080.0)), (f32::NAN, 10.0)),
+        (1910.0, 42.0),
+    );
+    // After configure: stretched width uses compositor-assigned live width (even with negative insets).
+    assert_eq!(
+        stretched_base_size(CompositorSizedAxes::WIDTH, (200.0, 44.0), Some((1600.0, 44.0)), Some((1920.0, 1080.0)), (-42.0, 0.0)),
         (1600.0, 44.0),
     );
     // Vertical dock stretches height and preserves client width.
     assert_eq!(
-        stretched_base_size(CompositorSizedAxes::HEIGHT, (56.0, 200.0), None, Some((1920.0, 1080.0)), 10.0),
+        stretched_base_size(CompositorSizedAxes::HEIGHT, (56.0, 200.0), None, Some((1920.0, 1080.0)), (10.0, 10.0)),
         (56.0, 1060.0),
     );
     // Without live size or output area, falls back cleanly to canvas_size (floored to 1pt).
     assert_eq!(
-        stretched_base_size(CompositorSizedAxes::WIDTH, (0.0, 40.0), None, None, 0.0),
+        stretched_base_size(CompositorSizedAxes::WIDTH, (0.0, 40.0), None, None, (0.0, 0.0)),
         (1.0, 40.0),
     );
 }
@@ -313,11 +354,11 @@ fn span_edge_resize_keeps_configured_width_and_uses_output_span_before_configure
     bar.record_client_size(pre_cfg);
     assert_eq!(bar.canvas_size, (0.0, 47.0));
     assert_eq!(
-        stretched_base_size(CompositorSizedAxes::WIDTH, bar.canvas_size, None, Some((1920.0, 1080.0)), 8.0),
+        stretched_base_size(CompositorSizedAxes::WIDTH, bar.canvas_size, None, Some((1920.0, 1080.0)), (8.0, 8.0)),
         (1904.0, 47.0),
     );
     assert_eq!(
-        stretched_base_size(CompositorSizedAxes::WIDTH, bar.canvas_size, Some((0.0, 47.0)), Some((1920.0, 1080.0)), 8.0),
+        stretched_base_size(CompositorSizedAxes::WIDTH, bar.canvas_size, Some((0.0, 47.0)), Some((1920.0, 1080.0)), (8.0, 8.0)),
         (1904.0, 47.0),
     );
 
@@ -330,7 +371,7 @@ fn span_edge_resize_keeps_configured_width_and_uses_output_span_before_configure
     bar.at.size = next;
     assert_eq!(bar.canvas_size, (0.0, 47.0), "stretched axis keeps original client canvas_size");
     assert_eq!(
-        stretched_base_size(CompositorSizedAxes::WIDTH, bar.canvas_size, Some(bar.at.size), Some((1920.0, 1080.0)), 0.0),
+        stretched_base_size(CompositorSizedAxes::WIDTH, bar.canvas_size, Some(bar.at.size), Some((1920.0, 1080.0)), (0.0, 0.0)),
         (1920.0, 47.0),
     );
     assert_eq!(SurfaceScale::logical_destination(bar.at.size), (1920, 47));
@@ -428,4 +469,129 @@ fn span_edge_resize_covers_vertical_dock_content_sizing_fullscreen_edge_flip_and
     plain.at.size = plain_next;
     assert_eq!(SurfaceScale::logical_destination(plain.at.size), (320, 47));
     assert_eq!(compute_with(plain.at, plain.options.placement, plain.wayland_layer, Some((1920.0, 1080.0)), None).size, (320, 47));
+}
+
+#[test]
+fn configured_and_handle_span_insets_preserve_negative_ignore_non_finite_and_update_in_place() {
+    let app = AppSpec::new("host", (800.0, 600.0), || (), |_, _| el());
+
+    // Builder stores signed negative insets, normalizes -0.0, and ignores non-finite calls.
+    let (mut bar, handle) = Overlay::new(
+        OverlaySpec {
+            edge: ScreenEdge::Top,
+            inset: 12.0,
+            ..OverlaySpec::new("bar", (120.0, 42.0), |_: &(), _| el().w_full().h(42.0))
+        }
+        .options(OverlayOptions::default())
+        .span_edge(true)
+        .span_insets(-42.0, -0.0)
+        .span_insets(f32::NAN, 10.0)
+        .span_insets(10.0, f32::INFINITY)
+        .span_insets(f32::NEG_INFINITY, 0.0)
+        .sizing(ContentSizing::Fit),
+        (),
+        &app,
+    );
+    assert_eq!(bar.wayland_layer.span_insets, Some((-42.0, 0.0)));
+    assert!(bar.wayland_layer.span_insets.unwrap().1.is_sign_positive());
+
+    // Pre-configure fit_for_show clamps negative insets to the output width (1920, not 1962).
+    bar.last_work_area = Some((1920.0, 1080.0));
+    bar.fit_for_show();
+    assert_eq!(bar.at.size, (1920.0, 42.0));
+
+    // Positive asymmetric insets shrink the pre-configure estimate by start + end (1920 - 38 = 1882).
+    bar.wayland_layer.span_insets = Some((38.0, 0.0));
+    bar.fit_for_show();
+    assert_eq!(bar.at.size, (1882.0, 42.0));
+
+    // span_insets_for_placement never shrinks FullScreen or Rect even when span_insets is set.
+    let at = Placement { size: (0.0, 42.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 12.0 };
+    assert_eq!(span_insets_for_placement(at, None, None), (12.0, 12.0));
+    assert_eq!(span_insets_for_placement(at, None, Some((-42.0, 0.0))), (-42.0, 0.0));
+    assert_eq!(
+        span_insets_for_placement(
+            at,
+            Some(OverlayPlacement::Edge { edge: ScreenEdge::Bottom, margin: 0.0, align: Align::Start, inset: 9.0 }),
+            None,
+        ),
+        (9.0, 9.0),
+    );
+    assert_eq!(
+        span_insets_for_placement(at, Some(OverlayPlacement::FullScreen), Some((38.0, 12.0))),
+        (0.0, 0.0),
+    );
+    assert_eq!(
+        span_insets_for_placement(
+            at,
+            Some(OverlayPlacement::Rect { x: 0.0, y: 0.0, width: 200.0, height: 40.0 }),
+            Some((38.0, 12.0)),
+        ),
+        (0.0, 0.0),
+    );
+
+    // Handle queues valid values, ignores non-finite values without overwriting prior request,
+    // and supports clearing back to Edge::inset with None.
+    handle.set_span_insets(Some((-42.0, -0.0)));
+    handle.set_span_insets(Some((f32::NAN, 5.0)));
+    handle.set_span_insets(Some((5.0, f32::INFINITY)));
+    handle.set_span_insets(Some((f32::NEG_INFINITY, 5.0)));
+    {
+        let q = crate::sync::lock_unpoisoned(&bar.shared.core.requests);
+        assert_eq!(q.span_insets, Some(Some((-42.0, 0.0))));
+        assert!(q.span_insets.unwrap().unwrap().1.is_sign_positive());
+    }
+    handle.set_span_insets(None);
+    {
+        let q = crate::sync::lock_unpoisoned(&bar.shared.core.requests);
+        assert_eq!(q.span_insets, Some(None));
+    }
+
+    // Live span_insets updates never recreate the layer surface, even on protocol v1.
+    let primary = crate::DisplayTarget::Primary;
+    let set_req = crate::overlay::Requests { span_insets: Some(Some((-42.0, 0.0))), ..Default::default() };
+    let clear_req = crate::overlay::Requests { span_insets: Some(None), ..Default::default() };
+    assert!(!crate::overlay::input::should_recreate_layer(&primary, WaylandLayer::Top, false, &set_req, true));
+    assert!(!crate::overlay::input::should_recreate_layer(&primary, WaylandLayer::Top, false, &clear_req, true));
+
+    // WaylandLayerConfig::apply_requests updates in place, deduplicates identical values, rejects
+    // non-finite values, and resets cleanly to None.
+    let mut cfg = WaylandLayerConfig { span_edge: true, ..Default::default() };
+    assert_eq!(
+        cfg.apply_requests(None, None, None, Some(Some((-42.0, 0.0)))),
+        WaylandLayerDelta { changed: true, span_changed: false, insets_changed: true },
+    );
+    assert_eq!(cfg.span_insets, Some((-42.0, 0.0)));
+    // Identical (including -0.0) is a no-op.
+    assert_eq!(
+        cfg.apply_requests(None, None, None, Some(Some((-42.0, -0.0)))),
+        WaylandLayerDelta::default(),
+    );
+    // Non-finite is ignored and leaves (-42.0, 0.0) intact.
+    assert_eq!(
+        cfg.apply_requests(None, None, None, Some(Some((f32::NAN, 10.0)))),
+        WaylandLayerDelta::default(),
+    );
+    assert_eq!(cfg.span_insets, Some((-42.0, 0.0)));
+    // Clearing transitions back to None and reports changed + insets_changed.
+    assert_eq!(
+        cfg.apply_requests(None, None, None, Some(None)),
+        WaylandLayerDelta { changed: true, span_changed: false, insets_changed: true },
+    );
+    assert_eq!(cfg.span_insets, None);
+    // Clearing when already None is a no-op.
+    assert_eq!(
+        cfg.apply_requests(None, None, None, Some(None)),
+        WaylandLayerDelta::default(),
+    );
+
+    // Non-finite on a fresh builder leaves span_insets unset (None).
+    let (fresh, _) = Overlay::new(
+        OverlaySpec::new("fresh", (120.0, 42.0), |_: &(), _| el())
+            .options(OverlayOptions::default())
+            .span_insets(f32::NAN, 0.0),
+        (),
+        &app,
+    );
+    assert_eq!(fresh.wayland_layer.span_insets, None);
 }

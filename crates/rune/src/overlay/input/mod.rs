@@ -253,21 +253,14 @@ impl OverlayCore {
         let layer_was_visible = was_shown;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if recreate_layer { self.hide(app); }
-        let mut layer_changed = false;
-        let mut span_changed = false;
-        if let Some(layer) = requests.wayland_layer && layer != self.wayland_layer.layer {
-            self.wayland_layer.layer = layer;
-            layer_changed = true;
-        }
-        if let Some(zone) = requests.exclusive_zone && zone != self.wayland_layer.exclusive_zone {
-            self.wayland_layer.exclusive_zone = zone;
-            layer_changed = true;
-        }
-        if let Some(span) = requests.span_edge && span != self.wayland_layer.span_edge {
-            self.wayland_layer.span_edge = span;
-            layer_changed = true;
-            span_changed = true;
-        }
+        let layer_delta = self.wayland_layer.apply_requests(
+            requests.wayland_layer,
+            requests.exclusive_zone,
+            requests.span_edge,
+            requests.span_insets,
+        );
+        let layer_changed = layer_delta.changed;
+        let span_changed = layer_delta.span_changed;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if layer_changed && !recreate_layer {
             if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
@@ -331,7 +324,16 @@ impl OverlayCore {
             let newly_stretched = (next_stretched.width && !prev_stretched.width)
                 || (next_stretched.height && !prev_stretched.height);
             let sizing_mode_changed = self.sync_runtime_sizing(app.rt_mut());
-            if self.sizing_active() && (requests.size.is_some() || options_changed || span_changed || requests.edge.is_some() || sizing_mode_changed) {
+            let pre_configure_insets_changed =
+                layer_delta.insets_changed && next_stretched.any() && !self.has_live_wayland_layer_surface();
+            if self.sizing_active()
+                && (requests.size.is_some()
+                    || options_changed
+                    || span_changed
+                    || pre_configure_insets_changed
+                    || requests.edge.is_some()
+                    || sizing_mode_changed)
+            {
                 self.fit_for_show_with_live(app, Some(event_loop), self.has_live_wayland_layer_surface() && !newly_stretched);
                 self.dirty = true;
             } else if sizing_mode_changed {
@@ -345,8 +347,12 @@ impl OverlayCore {
             if newly_stretched && self.has_live_wayland_layer_surface() {
                 if let Some(monitor) = monitor(event_loop, &self.options.display) {
                     let area = super::placement::monitor_logical_area(event_loop, &monitor);
-                    let inset = super::wayland_layer::inset_for_placement(self.at, self.options.placement);
-                    let base = super::wayland_layer::stretched_base_size(next_stretched, self.canvas_size, None, Some(area), inset);
+                    let insets = super::wayland_layer::span_insets_for_placement(
+                        self.at,
+                        self.options.placement,
+                        self.wayland_layer.span_insets,
+                    );
+                    let base = super::wayland_layer::stretched_base_size(next_stretched, self.canvas_size, None, Some(area), insets);
                     if next_stretched.width { self.at.size.0 = base.0; }
                     if next_stretched.height { self.at.size.1 = base.1; }
                 }

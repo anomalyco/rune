@@ -823,7 +823,7 @@ fn catcher_follows_overlay_exclusive_zone_updates_live_and_subtracts_bands() -> 
         let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
         let (display, _) = display_for(&host);
         let opts = OverlayOptions { placement: opt_placement, ..Default::default() };
-        let cfg = WaylandLayerConfig { layer: WaylandLayer::Top, exclusive_zone: zone_policy, span_edge: false };
+        let cfg = WaylandLayerConfig { layer: WaylandLayer::Top, exclusive_zone: zone_policy, span_edge: false, span_insets: None };
         let mut layer = LayerSurface::new_with_layer_config(display, "card", placement(), true, &opts, cfg, Some(3), false)
             .expect("overlay layer");
         layer.configure_outside("card-catcher".into(), Some(OutsideArea::default()));
@@ -857,7 +857,7 @@ fn catcher_follows_overlay_exclusive_zone_updates_live_and_subtracts_bands() -> 
     let (display, _) = display_for(&host);
     let rect_place = Some(OverlayPlacement::Rect { x: 10.0, y: 10.0, width: 320.0, height: 240.0 });
     let opts = OverlayOptions { placement: rect_place, ..Default::default() };
-    let cfg = WaylandLayerConfig { layer: WaylandLayer::Top, exclusive_zone: ExclusiveZone::None, span_edge: false };
+    let cfg = WaylandLayerConfig { layer: WaylandLayer::Top, exclusive_zone: ExclusiveZone::None, span_edge: false, span_insets: None };
     let mut layer = LayerSurface::new_with_layer_config(display, "card", placement(), true, &opts, cfg, Some(3), false)
         .expect("overlay layer");
     layer.configure_outside("card-catcher".into(), Some(OutsideArea { holes: Vec::new(), bands: [0.0, 0.0, 10.0, 0.0] }));

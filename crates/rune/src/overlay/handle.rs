@@ -127,6 +127,16 @@ impl SharedCore {
     fn set_wayland_layer(&self, layer: crate::WaylandLayer) { self.request(|q| q.wayland_layer = Some(layer)); }
     fn set_exclusive_zone(&self, zone: crate::ExclusiveZone) { self.request(|q| q.exclusive_zone = Some(zone)); }
     fn set_span_edge(&self, span: bool) { self.request(|q| q.span_edge = Some(span)); }
+    fn set_span_insets(&self, insets: Option<(f32, f32)>) {
+        let next = match insets {
+            Some((start, end)) => match wayland_layer::sanitize_span_insets(start, end) {
+                Some(pair) => Some(pair),
+                None => return,
+            },
+            None => None,
+        };
+        self.request(|q| q.span_insets = Some(next));
+    }
     fn surface_stats(&self) -> crate::SurfaceStats { crate::frame::surface_stats::read(&self.stats) }
     fn show(&self) { self.request(|q| q.visibility = Some(Visibility::Show(Duration::ZERO))); }
     fn hide(&self) { self.request(|q| q.visibility = Some(Visibility::Hide(Duration::ZERO))); }
@@ -412,6 +422,19 @@ impl<T: 'static> OverlayHandle<T> {
     /// per-axis content sizing in place.
     #[inline(always)]
     pub fn set_span_edge(&self, span: bool) { self.shared.core.set_span_edge(span); }
+    /// Sets or clears independent perpendicular `(start, end)` margins (signed logical points) for
+    /// a [`ConfiguredOverlay::span_edge`](crate::ConfiguredOverlay::span_edge) overlay, updating
+    /// margins and any [`OutsideHoleFrame::Overlay`](crate::OutsideHoleFrame::Overlay) catcher
+    /// region in place without recreating the layer surface.
+    ///
+    /// On `Top` and `Bottom` edges, `start` is `left` and `end` is `right`; on `Left` and `Right`
+    /// edges, `start` is `top` and `end` is `bottom`. Signed negative values (such as
+    /// `Some((-42.0, 0.0))`) are preserved and rounded to `i32` for
+    /// `zwlr_layer_surface_v1.set_margin`. Pass `None` to reset both ends back to the edge
+    /// placement's scalar `inset`. Calls where either value is non-finite (`NaN` or `±inf`) are
+    /// ignored. Ignored on non-Wayland platforms and when `span_edge` is `false`.
+    #[inline(always)]
+    pub fn set_span_insets(&self, insets: Option<(f32, f32)>) { self.shared.core.set_span_insets(insets); }
 
     /// The overlay's frame counts: redraws, presents, failed drawable acquisitions, loop turns
     /// and pacing: current totals, and per-second rates updated once a second while it draws.

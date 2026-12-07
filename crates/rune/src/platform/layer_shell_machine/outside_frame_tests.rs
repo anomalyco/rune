@@ -381,3 +381,109 @@ fn ignore_exclusive_zone_and_multi_output_and_catcher_default_compat() {
     assert_eq!(catcher_own.hole_origin, (0.0, 0.0));
     assert_eq!(normalize_area((1920, 1080), catcher_own), vec![[1908, 0, 12, 1080], [10, 20, 100, 50]]);
 }
+
+#[test]
+fn span_insets_update_overlay_frame_origin_and_catcher_holes_across_all_edges() {
+    let catcher = (1878, 1038);
+    let base_cfg = WaylandLayerConfig {
+        exclusive_zone: ExclusiveZone::None,
+        span_edge: true,
+        ..Default::default()
+    };
+
+    // Multi-bar corner ownership: Top bar with margin = -42, span_insets = (-42, 0).
+    let top_cfg = WaylandLayerConfig { span_insets: Some((-42.0, 0.0)), ..base_cfg };
+    let (mut top_layout, zone) = layout_from(
+        edge_at(ScreenEdge::Top, Align::Center, (0.0, 42.0), -42.0, 12.0),
+        None,
+        top_cfg,
+        None,
+    );
+    assert_eq!(zone, 0);
+    assert_eq!(top_layout.margins, (-42, 0, 0, -42));
+    assert_eq!(top_layout.origin_in_catcher(catcher), (-42.0, -42.0));
+
+    // Bottom bar with asymmetric (38, 10) overrides inset 12; x origin uses start = 38.
+    let (bot_layout, _) = layout_from(
+        edge_at(ScreenEdge::Bottom, Align::Center, (0.0, 44.0), 8.0, 12.0),
+        None,
+        WaylandLayerConfig { span_insets: Some((38.0, 10.0)), ..base_cfg },
+        None,
+    );
+    assert_eq!(bot_layout.margins, (0, 10, 8, 38));
+    assert_eq!(bot_layout.origin_in_catcher(catcher), (38.0, 986.0));
+
+    // Left bar with asymmetric (38, 0); y origin uses start = 38.
+    let (left_layout, _) = layout_from(
+        edge_at(ScreenEdge::Left, Align::Start, (42.0, 0.0), -42.0, 10.0),
+        None,
+        WaylandLayerConfig { span_insets: Some((38.0, 0.0)), ..base_cfg },
+        None,
+    );
+    assert_eq!(left_layout.margins, (38, 0, 0, -42));
+    assert_eq!(left_layout.origin_in_catcher(catcher), (-42.0, 38.0));
+
+    // Right bar with negative start (-24, 16); y origin uses start = -24.
+    let (right_layout, _) = layout_from(
+        edge_at(ScreenEdge::Right, Align::End, (56.0, 0.0), 6.0, 10.0),
+        None,
+        WaylandLayerConfig { span_insets: Some((-24.0, 16.0)), ..base_cfg },
+        None,
+    );
+    assert_eq!(right_layout.margins, (-24, 6, 16, 0));
+    assert_eq!(right_layout.origin_in_catcher(catcher), (1816.0, -24.0));
+
+    // Live in-place span_insets update via record_place keeps configured_size (requested_size unchanged)
+    // and immediately shifts OutsideHoleFrame::Overlay hole translation in the catcher.
+    top_layout.record_configure(1920, 42);
+    let area = OutsideArea { holes: vec![[100.0, 50.0, 80.0, 24.0]], bands: [0.0; 4] };
+    let before = area_for_catcher(
+        raw_area(&area),
+        CatcherHoleContext {
+            frame: OutsideHoleFrame::Overlay,
+            layout: top_layout,
+            overlay_exclusive_zone: 0,
+            overlay_output: Some(1),
+        },
+        1,
+        catcher,
+    );
+    assert_eq!(before.hole_origin, (-42.0, -42.0));
+    assert_eq!(normalize_area(catcher, before), vec![[58, 8, 80, 24]]);
+
+    // Update span_insets to Some((20.0, 4.0)) in place.
+    let geom_next = compute_with(
+        edge_at(ScreenEdge::Top, Align::Center, (0.0, 42.0), -42.0, 12.0),
+        None,
+        WaylandLayerConfig { span_insets: Some((20.0, 4.0)), ..base_cfg },
+        None,
+        None,
+    );
+    top_layout.record_place(geom_next);
+    assert_eq!(top_layout.configured_size, (1920, 42));
+    assert_eq!(top_layout.origin_in_catcher(catcher), (20.0, -42.0));
+    let after = area_for_catcher(
+        raw_area(&area),
+        CatcherHoleContext {
+            frame: OutsideHoleFrame::Overlay,
+            layout: top_layout,
+            overlay_exclusive_zone: 0,
+            overlay_output: Some(1),
+        },
+        1,
+        catcher,
+    );
+    assert_eq!(normalize_area(catcher, after), vec![[120, 8, 80, 24]]);
+
+    // Clearing span_insets (None) falls back to scalar inset = 12 in place.
+    let geom_reset = compute_with(
+        edge_at(ScreenEdge::Top, Align::Center, (0.0, 42.0), -42.0, 12.0),
+        None,
+        base_cfg,
+        None,
+        None,
+    );
+    top_layout.record_place(geom_reset);
+    assert_eq!(top_layout.margins, (-42, 12, 0, 12));
+    assert_eq!(top_layout.origin_in_catcher(catcher), (12.0, -42.0));
+}

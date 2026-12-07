@@ -125,6 +125,7 @@ fn top_bar_sends_top_layer_full_width_zero_size_anchors_exclusive_zone_and_recei
         layer: WaylandLayer::Top,
         exclusive_zone: ExclusiveZone::Reserve(44),
         span_edge: true,
+        span_insets: None,
     };
     let mut layer = super::LayerSurface::new_with_layer_config(
         display,
@@ -170,6 +171,7 @@ fn top_bar_sends_top_layer_full_width_zero_size_anchors_exclusive_zone_and_recei
         layer: WaylandLayer::Overlay,
         exclusive_zone: ExclusiveZone::Ignore,
         span_edge: true,
+        span_insets: None,
     });
     layer.place(at);
     layer.commit();
@@ -179,6 +181,33 @@ fn top_bar_sends_top_layer_full_width_zero_size_anchors_exclusive_zone_and_recei
     assert_eq!(updated[2], WireRequest::SetSize { width: 0, height: 44 });
     assert_eq!(updated[3], WireRequest::SetAnchor(1 | 4 | 8));
     assert_eq!(updated[4], WireRequest::SetMargin { top: 0, right: 8, bottom: 0, left: 8 });
+
+    // Live asymmetric signed span_insets update sends set_margin in place without recreating.
+    layer.set_layer_config(WaylandLayerConfig {
+        layer: WaylandLayer::Overlay,
+        exclusive_zone: ExclusiveZone::Ignore,
+        span_edge: true,
+        span_insets: Some((-42.0, 0.0)),
+    });
+    layer.place(at);
+    layer.commit();
+    let asym = recv_n(&rx, 4);
+    assert_eq!(asym[0], WireRequest::SetExclusiveZone(-1));
+    assert_eq!(asym[1], WireRequest::SetSize { width: 0, height: 44 });
+    assert_eq!(asym[2], WireRequest::SetAnchor(1 | 4 | 8));
+    assert_eq!(asym[3], WireRequest::SetMargin { top: 0, right: 0, bottom: 0, left: -42 });
+
+    // Clearing span_insets restores symmetric inset (8, 8) in place.
+    layer.set_layer_config(WaylandLayerConfig {
+        layer: WaylandLayer::Overlay,
+        exclusive_zone: ExclusiveZone::Ignore,
+        span_edge: true,
+        span_insets: None,
+    });
+    layer.place(at);
+    layer.commit();
+    let cleared = recv_n(&rx, 4);
+    assert_eq!(cleared[3], WireRequest::SetMargin { top: 0, right: 8, bottom: 0, left: 8 });
 
     drop(layer);
     drop(host);
@@ -202,6 +231,7 @@ fn left_dock_sends_zero_height_and_v1_layer_shell_reports_no_live_set_layer() ->
         layer: WaylandLayer::Bottom,
         exclusive_zone: ExclusiveZone::Reserve(56),
         span_edge: true,
+        span_insets: None,
     };
     let mut layer = super::LayerSurface::new_with_layer_config(
         display,
@@ -245,6 +275,7 @@ fn left_dock_sends_zero_height_and_v1_layer_shell_reports_no_live_set_layer() ->
         layer: WaylandLayer::Top,
         exclusive_zone: ExclusiveZone::None,
         span_edge: true,
+        span_insets: None,
     });
     layer.place(at);
     layer.commit();

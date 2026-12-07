@@ -98,13 +98,93 @@ impl From<i32> for ExclusiveZone {
     }
 }
 
+/// Normalizes a `(start, end)` pair of signed logical-point insets for `span_edge(true)`:
+/// returns `None` if either component is non-finite (`NaN`, `±inf`), and canonicalizes `-0.0` to
+/// `0.0` while preserving signed finite values (including negative insets such as `-42.0`).
+#[inline]
+pub(crate) fn sanitize_span_insets(start: f32, end: f32) -> Option<(f32, f32)> {
+    if !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    let norm = |v: f32| if v == 0.0 { 0.0 } else { v };
+    Some((norm(start), norm(end)))
+}
+
+/// Resolves `(start, end)` perpendicular insets in logical points for a spanned edge overlay.
+/// Returns the sanitized `span_insets` override when present and finite; otherwise falls back to
+/// `(fallback_inset, fallback_inset)` (or `(0.0, 0.0)` if `fallback_inset` is non-finite).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) fn resolve_span_insets(
+    fallback_inset: f32,
+    span_insets: Option<(f32, f32)>,
+) -> (f32, f32) {
+    match span_insets.and_then(|(s, e)| sanitize_span_insets(s, e)) {
+        Some(pair) => pair,
+        None => {
+            let inset = if fallback_inset.is_finite() { fallback_inset } else { 0.0 };
+            (inset, inset)
+        }
+    }
+}
+
+/// What changed when applying one event-loop turn's Wayland layer-shell handle requests.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WaylandLayerDelta {
+    pub changed: bool,
+    pub span_changed: bool,
+    pub insets_changed: bool,
+}
+
 /// Owned Wayland layer-shell bar/dock configuration stored on `ConfiguredOverlay`,
 /// `OverlayCore`, and `LayerSurface`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct WaylandLayerConfig {
     pub layer: WaylandLayer,
     pub exclusive_zone: ExclusiveZone,
     pub span_edge: bool,
+    pub span_insets: Option<(f32, f32)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WaylandLayerConfig {
+    /// Applies one turn's queued layer-shell updates in place and reports which fields changed.
+    /// Non-finite `span_insets` components are ignored without clearing the existing value.
+    pub(crate) fn apply_requests(
+        &mut self,
+        layer: Option<WaylandLayer>,
+        exclusive_zone: Option<ExclusiveZone>,
+        span_edge: Option<bool>,
+        span_insets: Option<Option<(f32, f32)>>,
+    ) -> WaylandLayerDelta {
+        let mut delta = WaylandLayerDelta::default();
+        if let Some(layer) = layer && layer != self.layer {
+            self.layer = layer;
+            delta.changed = true;
+        }
+        if let Some(zone) = exclusive_zone && zone != self.exclusive_zone {
+            self.exclusive_zone = zone;
+            delta.changed = true;
+        }
+        if let Some(span) = span_edge && span != self.span_edge {
+            self.span_edge = span;
+            delta.changed = true;
+            delta.span_changed = true;
+        }
+        if let Some(insets) = span_insets {
+            let next = match insets {
+                Some((start, end)) => sanitize_span_insets(start, end).map(Some),
+                None => Some(None),
+            };
+            if let Some(next_insets) = next && next_insets != self.span_insets {
+                self.span_insets = next_insets;
+                delta.changed = true;
+                delta.insets_changed = true;
+            }
+        }
+        delta
+    }
 }
 
 /// Which logical axes the compositor sizes (via `set_size(0, h)`, `set_size(w, 0)`, or
@@ -151,36 +231,51 @@ impl CompositorSizedAxes {
     }
 }
 
-/// Side inset in logical points for an edge placement (used as both perpendicular margins when
-/// `span_edge` stretches an overlay along its edge).
+/// Perpendicular `(start, end)` insets in logical points for a stretched placement: edge
+/// placements use `span_insets` when set and finite, otherwise `(inset, inset)`; non-edge
+/// placements (such as `FullScreen`) always yield `(0.0, 0.0)`.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn inset_for_placement(at: Placement, placement: Option<OverlayPlacement>) -> f32 {
+pub(crate) fn span_insets_for_placement(
+    at: Placement,
+    placement: Option<OverlayPlacement>,
+    span_insets: Option<(f32, f32)>,
+) -> (f32, f32) {
     match placement {
-        Some(OverlayPlacement::Edge { inset, .. }) => inset,
-        None => at.inset,
-        _ => 0.0,
+        Some(OverlayPlacement::Edge { inset, .. }) => resolve_span_insets(inset, span_insets),
+        None => resolve_span_insets(at.inset, span_insets),
+        _ => (0.0, 0.0),
     }
 }
 
 /// Computes the base logical size `(width, height)` before content measurement or layout:
-/// compositor-stretched axes take `live_size` once configured (or the output's span
-/// `area - 2 * inset` before the first configure) rather than the spec's `canvas_size`, so
-/// wrapped text measures against the stretched width instead of a guessed spec width.
+/// compositor-stretched axes take `live_size` once configured (or the output's span minus
+/// `(insets.0 + insets.1).max(0.0)` before the first configure, clamped so negative insets never
+/// inflate the pre-configure estimate past the output span) rather than the spec's `canvas_size`,
+/// so wrapped text measures against the stretched width instead of a guessed spec width.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn stretched_base_size(
     stretched: CompositorSizedAxes,
     canvas_size: (f32, f32),
     live_size: Option<(f32, f32)>,
     area: Option<(f32, f32)>,
-    inset: f32,
+    insets: (f32, f32),
 ) -> (f32, f32) {
-    let inset = if inset.is_finite() { inset } else { 0.0 };
+    let start = if insets.0.is_finite() { f64::from(insets.0) } else { 0.0 };
+    let end = if insets.1.is_finite() { f64::from(insets.1) } else { 0.0 };
+    let inset_sum = (start + end).max(0.0);
+    let span_axis = |axis_len: f32, fallback: f32| {
+        if !axis_len.is_finite() {
+            return if fallback.is_finite() { fallback.max(1.0) } else { 1.0 };
+        }
+        let max_len = axis_len.max(1.0);
+        ((f64::from(axis_len) - inset_sum).max(1.0) as f32).min(max_len)
+    };
     let w = if stretched.width {
         if let Some((lw, _)) = live_size && lw.is_finite() && lw > 0.0 {
             lw.max(1.0)
         } else if let Some((aw, _)) = area {
-            (aw - 2.0 * inset).max(1.0)
+            span_axis(aw, canvas_size.0)
         } else {
             canvas_size.0.max(1.0)
         }
@@ -191,7 +286,7 @@ pub(crate) fn stretched_base_size(
         if let Some((_, lh)) = live_size && lh.is_finite() && lh > 0.0 {
             lh.max(1.0)
         } else if let Some((_, ah)) = area {
-            (ah - 2.0 * inset).max(1.0)
+            span_axis(ah, canvas_size.1)
         } else {
             canvas_size.1.max(1.0)
         }
@@ -252,6 +347,25 @@ impl<T: 'static> ConfiguredOverlay<T> {
     /// with [`OverlayHandle::set_span_edge`](crate::OverlayHandle::set_span_edge).
     pub fn span_edge(mut self, span: bool) -> Self {
         self.wayland_layer.span_edge = span;
+        self
+    }
+
+    /// Overrides the perpendicular `(start, end)` margins (signed logical points) used when
+    /// [`span_edge(true)`](Self::span_edge) stretches an edge-placed overlay across its anchored
+    /// [`ScreenEdge`].
+    ///
+    /// When unset (the default), both ends equal the edge placement's scalar `inset`. When set and
+    /// `span_edge` is `true`, `Top` and `Bottom` edges map `start` to `left` and `end` to `right`,
+    /// while `Left` and `Right` edges map `start` to `top` and `end` to `bottom`. Signed negative
+    /// values (such as `(-42.0, 0.0)`) are preserved and rounded to `i32` for
+    /// `zwlr_layer_surface_v1.set_margin`. Calls where either value is non-finite (`NaN` or `±inf`)
+    /// are ignored. Update or clear live with
+    /// [`OverlayHandle::set_span_insets`](crate::OverlayHandle::set_span_insets). Ignored on
+    /// non-Wayland platforms and when `span_edge` is `false`.
+    pub fn span_insets(mut self, start: f32, end: f32) -> Self {
+        if let Some(pair) = sanitize_span_insets(start, end) {
+            self.wayland_layer.span_insets = Some(pair);
+        }
         self
     }
 }

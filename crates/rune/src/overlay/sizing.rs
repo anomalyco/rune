@@ -583,13 +583,17 @@ impl super::OverlayCore {
         let base = match self.options.placement {
             Some(OverlayPlacement::Rect { width, height, .. }) => (width.max(1.0), height.max(1.0)),
             _ => {
-                let inset = super::wayland_layer::inset_for_placement(self.at, self.options.placement);
+                let insets = super::wayland_layer::span_insets_for_placement(
+                    self.at,
+                    self.options.placement,
+                    self.wayland_layer.span_insets,
+                );
                 super::wayland_layer::stretched_base_size(
                     stretched,
                     self.canvas_size,
                     use_live_stretched_axis.then_some(self.at.size),
                     work_area,
-                    inset,
+                    insets,
                 )
             }
         };
