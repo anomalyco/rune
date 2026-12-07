@@ -3117,8 +3117,42 @@ index 09ee3e9..4edbf3b 100644
  
          let device = create_instance_device()?;
          let dc = device.dc;
+diff --git a/src/metal/adapter.rs b/src/metal/adapter.rs
+index c9c48c3..2e20933 100644
+--- a/src/metal/adapter.rs
++++ b/src/metal/adapter.rs
+@@ -18,6 +18,21 @@ use crate::metal::QueueShared;
+ 
+ use super::{OsFeatures, TimestampQuerySupport};
+ 
++/// Caps the initial MSL version to 3.1 on legacy Metal 2 GPUs
++/// (`!device.supportsFamily(MTLGPUFamily::Metal3)`). On macOS 15+, Intel/AMD Metal 2 drivers
++/// (including OpenCore Legacy Patcher stacks) can expose a compiler that only accepts standards
++/// through `metal3.1` and rejects `-std=metal3.2` / `-std=metal4.0`.
++pub(super) fn cap_msl_version_for_device(
++    os_version: MTLLanguageVersion,
++    supports_metal3: bool,
++) -> MTLLanguageVersion {
++    if !supports_metal3 && os_version > MTLLanguageVersion::Version3_1 {
++        MTLLanguageVersion::Version3_1
++    } else {
++        os_version
++    }
++}
++
+ /// Check if a device's class has a given method in its method table.
+ ///
+ /// This mirrors the check that `objc2` performs internally (in debug builds)
+@@ -729,6 +744,7 @@ impl super::CapabilitiesQuery {
+         } else {
+             MTLLanguageVersion::Version1_0
+         };
++        let msl_version = cap_msl_version_for_device(msl_version, metal3);
+ 
+         Self {
+             msl_version,
 diff --git a/src/metal/device.rs b/src/metal/device.rs
-index d7287b9..9aac820 100644
+index d7287b9..fd9428d 100644
 --- a/src/metal/device.rs
 +++ b/src/metal/device.rs
 @@ -22,7 +22,7 @@ use objc2_metal::{
@@ -3130,7 +3164,235 @@ index d7287b9..9aac820 100644
  
  use super::{adapter::MAX_BUFFERS, conv, PassthroughShader, ShaderModuleSource};
  use crate::{auxil::map_naga_stage, DropCallback, DropGuard, TlasInstance};
-@@ -2001,8 +2001,7 @@ impl crate::Device for super::Device {
+@@ -158,6 +158,77 @@ const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> nt::VertexF
+     }
+ }
+ 
++fn msl_lang_tuple(version: MTLLanguageVersion) -> (u8, u8) {
++    match version {
++        #[allow(deprecated)]
++        MTLLanguageVersion::Version1_0 => (1, 0),
++        MTLLanguageVersion::Version1_1 => (1, 1),
++        MTLLanguageVersion::Version1_2 => (1, 2),
++        MTLLanguageVersion::Version2_0 => (2, 0),
++        MTLLanguageVersion::Version2_1 => (2, 1),
++        MTLLanguageVersion::Version2_2 => (2, 2),
++        MTLLanguageVersion::Version2_3 => (2, 3),
++        MTLLanguageVersion::Version2_4 => (2, 4),
++        MTLLanguageVersion::Version3_0 => (3, 0),
++        MTLLanguageVersion::Version3_1 => (3, 1),
++        MTLLanguageVersion::Version3_2 => (3, 2),
++        MTLLanguageVersion::Version4_0 => (4, 0),
++        // Newer version, fall back to 4.0
++        _ => (4, 0),
++    }
++}
++
++pub(super) fn next_lower_msl_version(version: MTLLanguageVersion) -> Option<MTLLanguageVersion> {
++    const LADDER: &[MTLLanguageVersion] = &[
++        MTLLanguageVersion::Version4_0,
++        MTLLanguageVersion::Version3_2,
++        MTLLanguageVersion::Version3_1,
++        MTLLanguageVersion::Version3_0,
++        MTLLanguageVersion::Version2_4,
++        MTLLanguageVersion::Version2_3,
++    ];
++    LADDER.iter().copied().find(|&candidate| candidate < version)
++}
++
++fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
++    let needle = needle.as_bytes();
++    if needle.is_empty() {
++        return true;
++    }
++    haystack
++        .as_bytes()
++        .windows(needle.len())
++        .any(|window| window.eq_ignore_ascii_case(needle))
++}
++
++pub(super) fn is_msl_version_rejection(error: &str) -> bool {
++    (contains_ascii_ignore_case(error, "invalid value")
++        && contains_ascii_ignore_case(error, "-std="))
++        || contains_ascii_ignore_case(error, "compiler failed to build request")
++        || (contains_ascii_ignore_case(error, "language version")
++            && (contains_ascii_ignore_case(error, "invalid")
++                || contains_ascii_ignore_case(error, "unsupported")
++                || contains_ascii_ignore_case(error, "not supported")))
++}
++
++pub(super) fn format_msl_fallback_error(
++    first: alloc::string::String,
++    tried_lower: &[MTLLanguageVersion],
++) -> alloc::string::String {
++    if tried_lower.is_empty() {
++        return first;
++    }
++    let list = tried_lower
++        .iter()
++        .map(|&version| {
++            let (major, minor) = msl_lang_tuple(version);
++            format!("{major}.{minor}")
++        })
++        .collect::<Vec<_>>()
++        .join(", ");
++    format!("{first} (also rejected MSL {list})")
++}
++
+ impl super::Device {
+     fn load_shader(
+         &self,
+@@ -188,24 +259,9 @@ impl super::Device {
+                     naga::proc::BoundsCheckPolicy::Unchecked
+                 };
+ 
+-                let options = naga::back::msl::Options {
+-                    lang_version: match self.shared.private_caps.msl_version {
+-                        #[allow(deprecated)]
+-                        MTLLanguageVersion::Version1_0 => (1, 0),
+-                        MTLLanguageVersion::Version1_1 => (1, 1),
+-                        MTLLanguageVersion::Version1_2 => (1, 2),
+-                        MTLLanguageVersion::Version2_0 => (2, 0),
+-                        MTLLanguageVersion::Version2_1 => (2, 1),
+-                        MTLLanguageVersion::Version2_2 => (2, 2),
+-                        MTLLanguageVersion::Version2_3 => (2, 3),
+-                        MTLLanguageVersion::Version2_4 => (2, 4),
+-                        MTLLanguageVersion::Version3_0 => (3, 0),
+-                        MTLLanguageVersion::Version3_1 => (3, 1),
+-                        MTLLanguageVersion::Version3_2 => (3, 2),
+-                        MTLLanguageVersion::Version4_0 => (4, 0),
+-                        // Newer version, fall back to 3.2
+-                        _ => (4, 0),
+-                    },
++                let start_version = self.shared.msl_version();
++                let mut naga_options = naga::back::msl::Options {
++                    lang_version: msl_lang_tuple(start_version),
+                     inline_samplers: Default::default(),
+                     spirv_cross_compatibility: false,
+                     fake_missing_bindings: false,
+@@ -254,40 +310,93 @@ impl super::Device {
+                     binding_array_length_map: layout.binding_array_length_map.clone(),
+                 };
+ 
+-                let (source, info) = naga::back::msl::write_string(
+-                    &module,
+-                    &module_info,
+-                    &options,
+-                    &pipeline_options,
+-                )
+-                .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("MSL: {e:?}")))?;
++                let mut candidate = start_version;
++                let mut first_error: Option<alloc::string::String> = None;
++                let mut tried_lower = Vec::new();
++                let (library, info) = loop {
++                    naga_options.lang_version = msl_lang_tuple(candidate);
++                    let (source, info) = match naga::back::msl::write_string(
++                        &module,
++                        &module_info,
++                        &naga_options,
++                        &pipeline_options,
++                    ) {
++                        Ok(translated) => translated,
++                        Err(e) => {
++                            let msg = match first_error {
++                                Some(first) => format_msl_fallback_error(first, &tried_lower),
++                                None => format!("MSL: {e:?}"),
++                            };
++                            return Err(crate::PipelineError::Linkage(stage_bit, msg));
++                        }
++                    };
+ 
+-                log::debug!(
+-                    "Naga generated shader for entry point '{}' and stage {:?}\n{}",
+-                    stage.entry_point,
+-                    naga_stage,
+-                    &source
+-                );
++                    log::debug!(
++                        "Naga generated shader for entry point '{}' and stage {:?}\n{}",
++                        stage.entry_point,
++                        naga_stage,
++                        &source
++                    );
+ 
+-                let options = MTLCompileOptions::new();
+-                options.setLanguageVersion(self.shared.private_caps.msl_version);
++                    let options = MTLCompileOptions::new();
++                    options.setLanguageVersion(candidate);
+ 
+-                // https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance
+-                if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
+-                    options.setPreserveInvariance(true);
+-                }
++                    // https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance
++                    if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
++                        options.setPreserveInvariance(true);
++                    }
+ 
+-                let library = self
+-                    .shared
+-                    .device
+-                    .newLibraryWithSource_options_error(
++                    match self.shared.device.newLibraryWithSource_options_error(
+                         &NSString::from_str(&source),
+                         Some(&options),
+-                    )
+-                    .map_err(|err| {
+-                        log::debug!("Naga generated shader:\n{source}");
+-                        crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
+-                    })?;
++                    ) {
++                        Ok(library) => {
++                            if candidate < start_version {
++                                self.shared.lower_msl_version(candidate);
++                            }
++                            break (library, info);
++                        }
++                        Err(err) => {
++                            let err_text = format!("{err}");
++                            let is_rejection = is_msl_version_rejection(&err_text);
++                            match &first_error {
++                                None if !is_rejection => {
++                                    log::debug!("Naga generated shader:\n{source}");
++                                    return Err(crate::PipelineError::Linkage(
++                                        stage_bit,
++                                        format!("Metal: {err_text}"),
++                                    ));
++                                }
++                                None => {
++                                    first_error = Some(format!("Metal: {err_text}"));
++                                }
++                                Some(first) if !is_rejection => {
++                                    log::debug!("Naga generated shader:\n{source}");
++                                    let (sm, sn) = msl_lang_tuple(start_version);
++                                    let (cm, cn) = msl_lang_tuple(candidate);
++                                    return Err(crate::PipelineError::Linkage(
++                                        stage_bit,
++                                        format!(
++                                            "Metal: {err_text} (after downgrading from MSL {sm}.{sn} to {cm}.{cn}; initial error: {first})"
++                                        ),
++                                    ));
++                                }
++                                Some(_) => {
++                                    tried_lower.push(candidate);
++                                }
++                            }
++                            let Some(next) = next_lower_msl_version(candidate) else {
++                                log::debug!("Naga generated shader:\n{source}");
++                                let msg = format_msl_fallback_error(
++                                    first_error.unwrap_or_else(|| format!("Metal: {err_text}")),
++                                    &tried_lower,
++                                );
++                                return Err(crate::PipelineError::Linkage(stage_bit, msg));
++                            };
++                            candidate = next;
++                        }
++                    }
++                };
+ 
+                 let ep_index = module
+                     .entry_points
+@@ -2001,8 +2110,7 @@ impl crate::Device for super::Device {
              None
          };
          Ok(super::Fence {
@@ -3140,7 +3402,7 @@ index d7287b9..9aac820 100644
              shared_event,
          })
      }
-@@ -2012,7 +2011,7 @@ impl crate::Device for super::Device {
+@@ -2012,7 +2120,7 @@ impl crate::Device for super::Device {
      }
  
      unsafe fn get_fence_value(&self, fence: &super::Fence) -> DeviceResult<crate::FenceValue> {
@@ -3149,7 +3411,7 @@ index d7287b9..9aac820 100644
      }
      unsafe fn wait(
          &self,
-@@ -2023,30 +2022,26 @@ impl crate::Device for super::Device {
+@@ -2023,30 +2131,26 @@ impl crate::Device for super::Device {
          let (ref mutex, ref condvar) = *fence.sync;
          let mut lock = mutex.lock();
  
@@ -3193,7 +3455,7 @@ index d7287b9..9aac820 100644
      }
  
 diff --git a/src/metal/mod.rs b/src/metal/mod.rs
-index e227590..21c4fec 100644
+index e227590..f764e30 100644
 --- a/src/metal/mod.rs
 +++ b/src/metal/mod.rs
 @@ -29,6 +29,7 @@ mod surface;
@@ -3204,7 +3466,54 @@ index e227590..21c4fec 100644
      string::{String, ToString as _},
      sync::Arc,
      vec::Vec,
-@@ -684,6 +685,21 @@ impl crate::Queue for Queue {
+@@ -397,6 +398,10 @@ struct AdapterShared {
+     device: Retained<ProtocolObject<dyn MTLDevice>>,
+     disabilities: PrivateDisabilities,
+     private_caps: PrivateCapabilities,
++    /// Highest MSL language version accepted by `device`'s compiler, initialized to
++    /// `private_caps.msl_version` and lowered monotonically if `newLibraryWithSource` rejects the
++    /// requested standard at runtime.
++    effective_msl_version: atomic::AtomicUsize,
+     private_texture_format_caps: PrivateTextureFormatCapabilities,
+     settings: Settings,
+     presentation_timer: time::PresentationTimer,
+@@ -415,9 +420,11 @@ impl AdapterShared {
+         log::debug!("{private_caps:#?}");
+         log::debug!("{private_texture_format_caps:#?}");
+ 
++        let effective_msl_version = atomic::AtomicUsize::new(private_caps.msl_version.0);
+         Self {
+             disabilities: PrivateDisabilities::new(&device),
+             private_caps,
++            effective_msl_version,
+             private_texture_format_caps,
+             device,
+             settings: Settings::default(),
+@@ -425,6 +432,23 @@ impl AdapterShared {
+         }
+     }
+ 
++    fn msl_version(&self) -> MTLLanguageVersion {
++        MTLLanguageVersion(self.effective_msl_version.load(atomic::Ordering::Relaxed))
++    }
++
++    fn lower_msl_version(&self, version: MTLLanguageVersion) {
++        let prev = self
++            .effective_msl_version
++            .fetch_min(version.0, atomic::Ordering::Relaxed);
++        if prev > version.0 {
++            log::warn!(
++                "Metal compiler rejected MSL {:?}; downgraded to {:?}",
++                MTLLanguageVersion(prev),
++                version
++            );
++        }
++    }
++
+     fn expose(
+         device: Retained<ProtocolObject<dyn MTLDevice>>,
+         instance_flags: wgt::InstanceFlags,
+@@ -684,6 +708,21 @@ impl crate::Queue for Queue {
          _surface_textures: &[&SurfaceTexture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
      ) -> Result<(), crate::DeviceError> {
@@ -3226,7 +3535,7 @@ index e227590..21c4fec 100644
          autoreleasepool(|_| {
              // Drain caller-staged waits onto a dedicated command buffer
              // committed before the user CBs.
-@@ -719,8 +735,10 @@ impl crate::Queue for Queue {
+@@ -719,8 +758,10 @@ impl crate::Queue for Queue {
                          .shared
                          .raw
                          .commandBufferWithUnretainedReferences()
@@ -3238,7 +3547,7 @@ index e227590..21c4fec 100644
                      for (event, value) in waits.drain(..) {
                          wait_cb.encodeWaitForEvent_value(event.as_ref(), value);
                      }
-@@ -735,12 +753,6 @@ impl crate::Queue for Queue {
+@@ -735,12 +776,6 @@ impl crate::Queue for Queue {
              }
  
              let extra_command_buffer = {
@@ -3251,7 +3560,7 @@ index e227590..21c4fec 100644
                  let raw = match command_buffers.last() {
                      Some(&cmd_buf) => cmd_buf.raw.clone(),
                      None => {
-@@ -749,17 +761,10 @@ impl crate::Queue for Queue {
+@@ -749,17 +784,10 @@ impl crate::Queue for Queue {
                          self.shared
                              .raw
                              .commandBufferWithUnretainedReferences()
@@ -3270,7 +3579,7 @@ index e227590..21c4fec 100644
  
                  if let Some(shared_event) = &signal_fence.shared_event {
                      raw.encodeSignalEvent_value(shared_event.as_ref(), signal_value);
-@@ -782,6 +787,7 @@ impl crate::Queue for Queue {
+@@ -782,6 +810,7 @@ impl crate::Queue for Queue {
              };
  
              for cmd_buffer in command_buffers {
@@ -3278,7 +3587,7 @@ index e227590..21c4fec 100644
                  cmd_buffer.raw.commit();
                  // One command buffer per `end_encoding` call moves from the
                  // "created but not yet submitted" bucket into the submitted
-@@ -794,6 +800,7 @@ impl crate::Queue for Queue {
+@@ -794,6 +823,7 @@ impl crate::Queue for Queue {
              }
  
              if let Some(raw) = extra_command_buffer {
@@ -3286,7 +3595,7 @@ index e227590..21c4fec 100644
                  raw.commit();
              }
              Ok(())
-@@ -1250,18 +1257,57 @@ impl crate::DynQuerySet for QuerySet {}
+@@ -1250,18 +1280,57 @@ impl crate::DynQuerySet for QuerySet {}
  unsafe impl Send for QuerySet {}
  unsafe impl Sync for QuerySet {}
  
@@ -3351,7 +3660,7 @@ index e227590..21c4fec 100644
  
  impl crate::DynFence for Fence {}
  
-@@ -1269,25 +1315,34 @@ unsafe impl Send for Fence {}
+@@ -1269,25 +1338,34 @@ unsafe impl Send for Fence {}
  unsafe impl Sync for Fence {}
  
  impl Fence {
@@ -3402,7 +3711,7 @@ index e227590..21c4fec 100644
      }
  
      pub fn raw_shared_event(&self) -> Option<&ProtocolObject<dyn MTLSharedEvent>> {
-@@ -1408,3 +1463,45 @@ pub enum OsType {
+@@ -1408,3 +1486,133 @@ pub enum OsType {
      Tvos,
      VisionOs,
  }
@@ -3446,6 +3755,94 @@ index e227590..21c4fec 100644
 +        // The loss and the fence's advance are one change: no read sees the value without it.
 +        assert!(f.get_latest().is_err());
 +        assert_eq!(f.sync.0.lock().completed, 1);
++    }
++}
++
++#[cfg(test)]
++mod msl_version_tests {
++    use super::*;
++
++    #[test]
++    fn metal3_keeps_os_version_and_metal2_caps_at_3_1() {
++        assert_eq!(
++            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version4_0, true),
++            MTLLanguageVersion::Version4_0,
++        );
++        assert_eq!(
++            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_2, true),
++            MTLLanguageVersion::Version3_2,
++        );
++        assert_eq!(
++            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version4_0, false),
++            MTLLanguageVersion::Version3_1,
++        );
++        assert_eq!(
++            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_2, false),
++            MTLLanguageVersion::Version3_1,
++        );
++        assert_eq!(
++            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_1, false),
++            MTLLanguageVersion::Version3_1,
++        );
++        assert_eq!(
++            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_0, false),
++            MTLLanguageVersion::Version3_0,
++        );
++        assert_eq!(
++            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version2_4, false),
++            MTLLanguageVersion::Version2_4,
++        );
++    }
++
++    #[test]
++    fn fallback_ladder_descends_to_2_3() {
++        assert_eq!(
++            device::next_lower_msl_version(MTLLanguageVersion::Version4_0),
++            Some(MTLLanguageVersion::Version3_2),
++        );
++        assert_eq!(
++            device::next_lower_msl_version(MTLLanguageVersion::Version3_2),
++            Some(MTLLanguageVersion::Version3_1),
++        );
++        assert_eq!(
++            device::next_lower_msl_version(MTLLanguageVersion::Version3_1),
++            Some(MTLLanguageVersion::Version3_0),
++        );
++        assert_eq!(
++            device::next_lower_msl_version(MTLLanguageVersion::Version3_0),
++            Some(MTLLanguageVersion::Version2_4),
++        );
++        assert_eq!(
++            device::next_lower_msl_version(MTLLanguageVersion::Version2_4),
++            Some(MTLLanguageVersion::Version2_3),
++        );
++        assert_eq!(
++            device::next_lower_msl_version(MTLLanguageVersion::Version2_3),
++            None,
++        );
++    }
++
++    #[test]
++    fn detects_msl_version_rejection_errors() {
++        assert!(device::is_msl_version_rejection(
++            "error: invalid value 'metal3.2' in '-std=metal3.2'"
++        ));
++        assert!(device::is_msl_version_rejection(
++            "Compiler failed to build request"
++        ));
++        assert!(device::is_msl_version_rejection(
++            "unsupported language version"
++        ));
++        assert!(!device::is_msl_version_rejection(
++            "program_source:1:1: error: use of undeclared identifier 'foo'"
++        ));
++        assert_eq!(
++            device::format_msl_fallback_error(
++                "Metal: invalid".into(),
++                &[MTLLanguageVersion::Version3_0, MTLLanguageVersion::Version2_4],
++            ),
++            "Metal: invalid (also rejected MSL 3.0, 2.4)",
++        );
 +    }
 +}
 diff --git a/src/vulkan/adapter.rs b/src/vulkan/adapter.rs

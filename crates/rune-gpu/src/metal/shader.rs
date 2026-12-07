@@ -55,6 +55,8 @@ pub(super) struct Compiled {
     pub(super) workgroup: [u32; 3],
     /// Byte size of each `var<workgroup>` global used by a compute entry point, in Naga's MSL parameter order.
     pub(super) workgroup_memory: Vec<u32>,
+    /// True when loaded from `builtin_native.metallib` so pipeline creation can retry from WGSL if rejected.
+    pub(super) from_builtin: bool,
 }
 
 /// One stage of a pipeline, as `compile` needs it.
@@ -185,15 +187,33 @@ pub(super) fn compile(shared: &Shared, stage: &Stage<'_>, resources: &msl::Entry
                 return Ok(compiled);
             }
             builtin::capture(ir, &point, resources, points, &key);
-            let (lang, version) = shared.msl;
-            let msl = translate(ir, &point, resources, points, lang)?;
-            let compile = MTLCompileOptions::new();
-            compile.setLanguageVersion(version);
-            compile.setPreserveInvariance(true);
-            let library = shared.device.newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&compile))
-                .map_err(|e| format!("{}: Metal: {}", msl.function, e.localizedDescription()))?;
+            let start = shared.msl_lang();
+            let ((library, msl), used) = crate::msl_version::compile_with_fallback(start, |lang| {
+                let msl = translate(ir, &point, resources, points, lang)
+                    .map_err(crate::msl_version::AttemptError::Translate)?;
+                let compile = MTLCompileOptions::new();
+                compile.setLanguageVersion(super::device::metal_language_version(lang));
+                compile.setPreserveInvariance(true);
+                let library = shared.device
+                    .newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&compile))
+                    .map_err(|e| {
+                        let raw = e.localizedDescription().to_string();
+                        let formatted = format!("{}: Metal: {raw}", msl.function);
+                        crate::msl_version::AttemptError::Compile { raw, formatted }
+                    })?;
+                Ok((library, msl))
+            })?;
+            if used < start {
+                shared.lower_msl_lang(used);
+            }
             let function = function(&library, &msl.function)?;
-            Ok(Compiled { function, sized: msl.sized, workgroup: msl.workgroup, workgroup_memory: msl.workgroup_memory })
+            Ok(Compiled {
+                function,
+                sized: msl.sized,
+                workgroup: msl.workgroup,
+                workgroup_memory: msl.workgroup_memory,
+                from_builtin: false,
+            })
         }
         ShaderModule::Library { library, entries } => {
             let library = library.as_ref().map_err(|e| format!("metallib: {e}"))?;
@@ -207,7 +227,7 @@ pub(super) fn compile(shared: &Shared, stage: &Stage<'_>, resources: &msl::Entry
                     _ => return Err(format!("no single {:?} entry point", stage.kind)),
                 },
             };
-            Ok(Compiled { function: function(library, name)?, sized: Vec::new(), workgroup: *workgroup, workgroup_memory: Vec::new() })
+            Ok(Compiled { function: function(library, name)?, sized: Vec::new(), workgroup: *workgroup, workgroup_memory: Vec::new(), from_builtin: false })
         }
     }
 }

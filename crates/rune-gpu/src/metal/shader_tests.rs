@@ -199,7 +199,7 @@ fn compile(device: &ProtocolObject<dyn MTLDevice>, case: &Case) -> Result<usize,
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&module)
         .map_err(|e| format!("validate: {}", e.emit_to_string(&case.source)))?;
-    let ((major, minor), version) = msl_version();
+    let ((major, minor), version) = msl_version(device);
     let limits = wgpu::Limits::default();
     let mut libraries = 0;
     for constants in &case.constants {

@@ -18,6 +18,21 @@ use crate::metal::QueueShared;
 
 use super::{OsFeatures, TimestampQuerySupport};
 
+/// Caps the initial MSL version to 3.1 on legacy Metal 2 GPUs
+/// (`!device.supportsFamily(MTLGPUFamily::Metal3)`). On macOS 15+, Intel/AMD Metal 2 drivers
+/// (including OpenCore Legacy Patcher stacks) can expose a compiler that only accepts standards
+/// through `metal3.1` and rejects `-std=metal3.2` / `-std=metal4.0`.
+pub(super) fn cap_msl_version_for_device(
+    os_version: MTLLanguageVersion,
+    supports_metal3: bool,
+) -> MTLLanguageVersion {
+    if !supports_metal3 && os_version > MTLLanguageVersion::Version3_1 {
+        MTLLanguageVersion::Version3_1
+    } else {
+        os_version
+    }
+}
+
 /// Check if a device's class has a given method in its method table.
 ///
 /// This mirrors the check that `objc2` performs internally (in debug builds)
@@ -729,6 +744,7 @@ impl super::CapabilitiesQuery {
         } else {
             MTLLanguageVersion::Version1_0
         };
+        let msl_version = cap_msl_version_for_device(msl_version, metal3);
 
         Self {
             msl_version,
