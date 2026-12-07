@@ -101,6 +101,7 @@ pub(crate) struct State {
     pub(crate) wake_timer: Option<Attempt>,
     wake_seq: Seq,
     pub(crate) prefs: SystemPrefs,
+    pub(crate) display_features: Vec<crate::DisplayFeature>,
     pub(crate) touches: TouchTracker,
     pub(crate) key_repeat: RepeatState,
     repeat_seq: Seq,
@@ -124,6 +125,7 @@ impl Default for State {
             wake_timer: None,
             wake_seq: Seq::default(),
             prefs: SystemPrefs::default(),
+            display_features: Vec::new(),
             touches: TouchTracker::default(),
             key_repeat: RepeatState::default(),
             repeat_seq: Seq::default(),
@@ -227,6 +229,7 @@ pub(crate) enum Event {
     SafeAreaChanged([f32; 4]),
     /// Host or keyboard observer reported bottom keyboard overlap in points.
     KeyboardInsetChanged(f32),
+    DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
     /// `traitCollectionDidChange:` reported a resolved light/dark style.
     TraitDarkChanged(bool),
     /// `tintColorDidChange` or `traitCollectionDidChange:` resolved light/dark UIKit tint color.
@@ -286,6 +289,7 @@ pub(crate) enum Effect {
     SetTextScale(f32),
     SetSafeArea([f32; 4]),
     SetKeyboardInset(f32),
+    SetDisplayFeatures(Vec<crate::DisplayFeature>),
     SetVisible(bool),
     SetActive(bool),
     TrimMemory {
@@ -433,6 +437,7 @@ fn attach_surface(
     state.surface = Surface::Attached { viewport, scale };
     effects.push(Effect::AttachSurface { viewport, scale });
     state.prefs.push_env(effects);
+    if !state.display_features.is_empty() { effects.push(Effect::SetDisplayFeatures(state.display_features.clone())); }
     if state.foreground {
         state.visible = true;
         effects.push(Effect::SetVisible(true));
@@ -579,6 +584,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         Event::KeyboardInsetChanged(raw) => {
             state.set_pref(&mut effects, Pref::KeyboardInset(insets::sanitize_keyboard_inset(raw)));
+        }
+        Event::DisplayFeaturesChanged(raw) => {
+            let clean: Vec<_> = raw.into_iter().map(crate::DisplayFeature::sanitized).collect();
+            if clean != state.display_features {
+                state.display_features = clean.clone();
+                effects.push(Effect::SetDisplayFeatures(clean));
+                if matches!(state.surface, Surface::Attached { .. }) { ensure_link_running(state, &mut effects); }
+            }
         }
         Event::TraitDarkChanged(dark) => state.set_pref(&mut effects, Pref::Dark(dark)),
         Event::TintChanged(accent) => state.set_pref(&mut effects, Pref::Accent(accent)),

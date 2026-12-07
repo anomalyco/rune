@@ -12,6 +12,9 @@
         android:label="Rune Hello"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:hasCode="true">
+        <uses-library
+            android:name="androidx.window.extensions"
+            android:required="false" />
         <activity
             android:name="dev.rune.RuneActivity"
             android:exported="true"

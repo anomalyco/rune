@@ -25,13 +25,14 @@ use crate::platform::android::ime_window::ImeWindow;
 use super::AndroidPage;
 
 /// Display, inset, and theme state shared across every page in the Android activity.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StackEnv {
     pub(crate) viewport: (f32, f32),
     pub(crate) scale: f32,
     pub(crate) dark: bool,
     pub(crate) safe_area: [f32; 4],
     pub(crate) keyboard_inset: f32,
+    pub(crate) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(crate) touch_long_press: Option<f64>,
 }
 
@@ -43,6 +44,7 @@ impl Default for StackEnv {
             dark: true,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
+            display_features: None,
             touch_long_press: None,
         }
     }
@@ -360,6 +362,7 @@ impl<S: 'static> TypedPage<S> {
         core.frame.set_record_events(false);
         core.set_safe_area(env.safe_area);
         core.set_keyboard_inset(env.keyboard_inset);
+        core.set_display_features(env.display_features.as_deref().unwrap_or(&[]).iter().copied());
         if let Some(secs) = env.touch_long_press {
             core.set_touch_long_press(secs);
         }
@@ -381,6 +384,7 @@ impl<S: 'static> TypedPage<S> {
             core.set_system_dark(dark);
             core.set_safe_area(env.safe_area);
             core.set_keyboard_inset(env.keyboard_inset);
+            core.set_display_features(env.display_features.as_deref().unwrap_or(&[]).iter().copied());
             core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
         }
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
@@ -428,7 +432,7 @@ impl<S: 'static> TypedPage<S> {
     pub(super) fn set_active_inner(&mut self, active: bool, env: StackEnv, wake: &Waker) {
         self.shared.set_visible(active);
         if active {
-            self.ensure_runtime_inner(env, wake);
+            self.ensure_runtime_inner(env.clone(), wake);
             self.sync_env_inner(env);
             if let Some(rt) = &mut self.rt {
                 rt.with_driver(&mut |core, app| {

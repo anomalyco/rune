@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use jni_sys::{
     JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jboolean, jfloat, jint,
-    jlong, jobject,
+    jintArray, jlong, jobject,
 };
 
 use crate::platform::android::bridge::{self, jni_clear_exception, jni_guard, jni_method};
@@ -56,6 +56,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
             jni_method(c"nativeFrame", c"()V", native_frame as *const () as *mut c_void),
             jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
+            jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
@@ -317,6 +318,39 @@ unsafe extern "system" fn native_insets(
             Event::InsetsChanged { safe_area_px: [top, right, bottom, left], keyboard_px: ime_bottom, scale: density },
             ptr::null_mut(),
         );
+    })
+}
+
+unsafe extern "system" fn native_display_features(
+    env: *mut JNIEnv, this: jobject, packed: jintArray, density: jfloat,
+) {
+    jni_guard((), || {
+        const MAX_PACKED_INTS: usize = 256 * crate::platform::android::machine::DISPLAY_FEATURE_STRIDE;
+        let raw = if packed.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: `env` and `packed` are valid JNI handles; `GetIntArrayRegion` writes `len` ints.
+            unsafe {
+                let len = (**env).GetArrayLength.map_or(0, |f| f(env, packed));
+                if len <= 0 {
+                    Vec::new()
+                } else {
+                    let count = (len as usize).min(MAX_PACKED_INTS);
+                    let mut buf = vec![0i32; count];
+                    if let Some(get_region) = (**env).GetIntArrayRegion {
+                        get_region(env, packed, 0, count as jni_sys::jsize, buf.as_mut_ptr());
+                        if jni_clear_exception(env) {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
+                    buf
+                }
+            }
+        };
+        let features = crate::platform::android::machine::decode_display_features(&raw, density);
+        let _ = dispatch(env, this, Event::DisplayFeaturesChanged(features), ptr::null_mut());
     })
 }
 

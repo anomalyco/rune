@@ -214,6 +214,9 @@ pub(crate) struct HostState {
     /// (`Runtime::set_keyboard_inset`), kept separate from `safe_area` so edge-drag bands stay
     /// bound to hardware bars and cutouts.
     pub(in crate::runtime) keyboard_inset: f32,
+    /// Host-supplied foldable display features (`Runtime::set_display_features`); `None` falls
+    /// back to `RUNE_DISPLAY_FEATURES` on desktop native targets or `&[]` elsewhere.
+    pub(in crate::runtime) display_features: Option<Rc<[crate::DisplayFeature]>>,
     /// Visible vertical band `(top, bottom)` of the host's visual viewport in window points when
     /// smaller than the layout viewport (e.g. an on-screen keyboard under `resizes-visual`), or
     /// `None` when the full layout viewport is visible.
@@ -333,6 +336,7 @@ impl HostState {
             tablet_setting_gen: 0,
             safe_area: None,
             keyboard_inset: 0.0,
+            display_features: None,
             visual_viewport_y: None,
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,

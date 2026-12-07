@@ -1,6 +1,7 @@
 //! View environment (`Env`), background wake handle (`Waker`) and view context (`Cx`).
 use super::*;
 
+pub(super) mod display_features;
 pub(super) mod provided;
 mod window;
 
@@ -137,6 +138,7 @@ pub(crate) struct CxCore {
     pub(super) app_drag_read: std::cell::Cell<u8>,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
+    pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
     pub(super) provided: Option<Rc<provided::ScopeNode>>,
@@ -230,6 +232,9 @@ impl CxCore {
     pub(crate) fn focus_color(&self) -> Color { self.system_accent.focus(self.env.system_dark) }
     pub(crate) fn safe_area(&self) -> [f32; 4] { self.safe_area }
     pub(crate) fn keyboard_inset(&self) -> f32 { self.keyboard_inset }
+    pub(crate) fn display_features(&self) -> &[display_features::DisplayFeature] {
+        self.display_features.as_deref().unwrap_or_else(|| display_features::default_display_features())
+    }
     pub(crate) fn hover_none(&self) -> bool {
         #[cfg(target_arch = "wasm32")]
         { crate::platform::web::hover_none() }

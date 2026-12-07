@@ -64,6 +64,7 @@ pub(super) trait IosApp {
     fn set_text_scale(&mut self, scale: f32);
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
+    fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
     fn set_visible(&mut self, visible: bool);
     fn set_active(&mut self, active: bool);
     /// Releases caches and invokes `on_rest` (and `on_memory_warning` when `memory_warning` is
@@ -136,6 +137,7 @@ pub(super) struct BoxedApp<S: 'static> {
     text_scale: f32,
     safe_area: [f32; 4],
     keyboard_inset: f32,
+    display_features: Vec<crate::DisplayFeature>,
     incoming: Listeners,
     remote_notifications: RemoteNotificationHost<S>,
 }
@@ -185,6 +187,7 @@ impl<S: 'static> BoxedApp<S> {
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
+            display_features: Vec::new(),
             incoming,
             remote_notifications,
         })
@@ -203,6 +206,7 @@ impl<S: 'static> BoxedApp<S> {
             rt.set_system_text_scale(self.text_scale);
             rt.set_safe_area(self.safe_area);
             rt.set_keyboard_inset(self.keyboard_inset);
+            rt.set_display_features(self.display_features.iter().copied());
         }
     }
 
@@ -355,6 +359,13 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.keyboard_inset = points;
         if let Some(host) = &mut self.host {
             host.runtime_mut().set_keyboard_inset(points);
+        }
+    }
+
+    fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {
+        self.display_features = features.clone();
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_display_features(features);
         }
     }
 

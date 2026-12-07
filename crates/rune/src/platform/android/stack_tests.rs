@@ -702,3 +702,23 @@ fn window_options_transparent_propagates_to_runtime_and_page_stack() {
     assert!(hud_core.transparent);
     assert_eq!(hud_core.clear_color(), [0.0; 4]);
 }
+
+#[test]
+fn display_features_sync_to_top_page_and_clear() {
+    let (mut stack, _) = make_stack();
+    stack.set_viewport((800.0, 700.0), 2.0);
+    let app = App::new(AppSpec::new("Fold", (800.0, 700.0), || (), |_, _| el().w_full().h_full()));
+    stack.set_initial(vec![WindowSpec::from_app("root", app).into()]);
+    let fold = crate::DisplayFeature::fold(
+        [400.0, 0.0, 0.0, 700.0],
+        crate::DisplayFeatureOrientation::Vertical,
+        crate::DisplayFeatureState::HalfOpened,
+    );
+    stack.set_display_features(vec![fold]);
+    stack.step_top_frame(0.0);
+    assert_eq!(stack.top_runtime_core().unwrap().display_features(), &[fold]);
+
+    stack.set_display_features(Vec::new());
+    stack.step_top_frame(1.0 / 60.0);
+    assert!(stack.top_runtime_core().unwrap().display_features().is_empty());
+}

@@ -98,4 +98,4 @@ pub use remote_notification::{
     handle_remote_notification, handle_remote_notification_token, register_remote_notifications,
 };
 #[cfg(target_os = "ios")]
-pub use view::{view, view_app};
+pub use view::{set_display_features, view, view_app};
