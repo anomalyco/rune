@@ -272,3 +272,401 @@ fn zoomed_window_hit_regions_round_outward_for_wayland_and_x11_surfaces() {
         assert_eq!(x11_hidpi, vec![(0, 0, 188, 38), (18, 7, 39, 20), (412, 15, 46, 30)]);
     }
 }
+
+use crate::overlay::OverlayApp;
+
+struct TestOverlayApp<'a, T: 'static>(&'a mut crate::runtime::Runtime<T>);
+
+impl<T: 'static> crate::overlay::OverlayApp for TestOverlayApp<'_, T> {
+    fn rt(&self) -> &crate::runtime::RuntimeCore { self.0.core() }
+    fn rt_mut(&mut self) -> &mut crate::runtime::RuntimeCore { self.0.core_mut() }
+    fn with_driver(&mut self, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver)) {
+        let (core, mut driver) = self.0.split_mut();
+        f(core, &mut driver);
+    }
+    fn has_poll(&self) -> bool { false }
+    fn run_setup(&mut self, _waker: crate::runtime::Waker) {}
+    fn notify_availability(&mut self, _availability: crate::overlay::Availability) -> bool { false }
+    fn notify_outside_press(&mut self, _button: crate::PointerButton) -> bool { false }
+    fn drain_updates(&mut self) -> (bool, bool) { (false, false) }
+    fn close_updates(&mut self) {}
+    fn take_after_hidden(&mut self) -> bool { false }
+    fn run_after_hidden(&mut self) -> bool { false }
+    fn drop_after_hidden(&mut self) {}
+    fn close_after_hidden(&mut self) {}
+    fn take_after_presented(&mut self) -> bool { false }
+    fn close_after_presented(&mut self) -> bool { false }
+    fn has_compositor(&self) -> bool { false }
+    fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }
+    fn compositor_animating(&self) -> bool { false }
+    fn render_compositor(&mut self, _args: crate::overlay::frame::OverlayRenderArgs<'_>) -> bool { false }
+    fn release_compositor_gpu(&mut self) {}
+}
+
+fn assert_point_near(actual: Option<(f32, f32)>, expected: (f32, f32), label: &str) {
+    let (ax, ay) = actual.unwrap_or_else(|| panic!("{label}: expected Some({expected:?}), got None"));
+    assert!(
+        (ax - expected.0).abs() < 1e-4 && (ay - expected.1).abs() < 1e-4,
+        "{label}: got ({ax}, {ay}), expected {expected:?}",
+    );
+}
+
+#[derive(Default)]
+struct PanelZoomState {
+    zoom: f32,
+    neighbour_clicks: u32,
+    target_clicks: u32,
+    corner_clicks: u32,
+    drags: Vec<(crate::Phase, bool, f32, f32)>,
+}
+
+fn panel_click_view(s: &PanelZoomState, cx: &mut Cx<PanelZoomState>) -> El {
+    cx.zoom(s.zoom);
+    crate::el()
+        .w_full()
+        .h_full()
+        // At zoom = 0.9, window point (90, 45) maps to view point (100, 50). Without zoom division,
+        // it would falsely hit `neighbour` [80..94, 40..60] instead of `target` [95..115, 45..65].
+        .child(
+            crate::el()
+                .key("neighbour")
+                .absolute(80.0, 40.0)
+                .size(14.0, 20.0)
+                .hit()
+                .on_press(|s: &mut PanelZoomState| s.neighbour_clicks += 1),
+        )
+        .child(
+            crate::el()
+                .key("target")
+                .absolute(95.0, 45.0)
+                .size(20.0, 20.0)
+                .hit()
+                .on_press(|s: &mut PanelZoomState| s.target_clicks += 1),
+        )
+        // Inside the 400x200 window's zoomed 444.44x222.22 view bounds at zoom = 0.9, yet beyond
+        // unzoomed (400, 200) window bounds.
+        .child(
+            crate::el()
+                .key("corner")
+                .absolute(410.0, 195.0)
+                .size(30.0, 20.0)
+                .hit()
+                .on_press(|s: &mut PanelZoomState| s.corner_clicks += 1),
+        )
+}
+
+fn panel_drag_view(s: &PanelZoomState, cx: &mut Cx<PanelZoomState>) -> El {
+    cx.zoom(s.zoom);
+    crate::el()
+        .w_full()
+        .h_full()
+        .hit()
+        .on_drag(|s: &mut PanelZoomState, drag, _| {
+            s.drags.push((drag.phase, drag.cancelled(), drag.x, drag.y));
+        })
+}
+
+fn make_panel_overlay(
+    zoom: f32,
+    input: OverlayInput,
+    view: fn(&PanelZoomState, &mut Cx<PanelZoomState>) -> El,
+) -> Overlay<PanelZoomState> {
+    let initial = PanelZoomState { zoom, ..Default::default() };
+    let app = AppSpec::new("panel-zoom", (400.0, 200.0), PanelZoomState::default, view);
+    let spec = OverlaySpec::new("panel-zoom", app.size, view)
+        .options(OverlayOptions { input, ..Default::default() });
+    let (mut overlay, _) = Overlay::new(spec, initial, &app);
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.rt.set_viewport(app.size, 2.0);
+    overlay.rt.frame(0.0);
+    overlay
+}
+
+#[test]
+fn to_view_scales_by_zoom_and_guards_degenerate_values() {
+    assert_eq!(super::to_view(Some((90.0, 45.0)), 1.0), Some((90.0, 45.0)));
+    assert_eq!(super::to_view(Some((0.0, 0.0)), 1.0), Some((0.0, 0.0)));
+    assert_eq!(super::to_view(Some((-12.5, 40.0)), 1.0), Some((-12.5, 40.0)));
+
+    assert_point_near(super::to_view(Some((90.0, 45.0)), 0.9), (100.0, 50.0), "zoom 0.9");
+    assert_point_near(super::to_view(Some((150.0, 75.0)), 1.5), (100.0, 50.0), "zoom 1.5");
+    assert_point_near(super::to_view(Some((290.0, 20.0)), 1.25), (232.0, 16.0), "zoom 1.25");
+
+    assert_eq!(super::to_view(None, 1.0), None);
+    assert_eq!(super::to_view(None, 0.9), None);
+    assert_eq!(super::to_view(None, 0.0), None);
+
+    for bad_zoom in [0.0_f32, -0.0, -0.9, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            super::to_view(Some((90.0, 45.0)), bad_zoom),
+            None,
+            "bad zoom {bad_zoom:?} must return None",
+        );
+    }
+
+    for bad_pt in [
+        (f32::NAN, 10.0),
+        (10.0, f32::NAN),
+        (f32::INFINITY, 10.0),
+        (10.0, f32::NEG_INFINITY),
+    ] {
+        assert_eq!(
+            super::to_view(Some(bad_pt), 1.0),
+            None,
+            "non-finite point {bad_pt:?} must return None at zoom 1.0",
+        );
+        assert_eq!(
+            super::to_view(Some(bad_pt), 0.9),
+            None,
+            "non-finite point {bad_pt:?} must return None at zoom 0.9",
+        );
+    }
+
+    assert_eq!(
+        super::to_view(Some((f32::MAX, 1.0)), 0.5),
+        None,
+        "overflowing division must return None",
+    );
+}
+
+#[test]
+fn native_left_before_position_and_turn_position_divide_by_zoom_at_0_9() {
+    // 1. native_left: window click (90, 45) at zoom 0.9 hits view (100, 50) (`target`), not `neighbour`.
+    let mut overlay = make_panel_overlay(0.9, OverlayInput::Regions, panel_click_view);
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.native_left_window(&mut app, None, true, Some((90.0, 45.0)));
+    }
+    assert_point_near(overlay.rt.pointer(), (100.0, 50.0), "press pointer at zoom 0.9");
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.native_left_window(&mut app, None, false, Some((90.0, 45.0)));
+    }
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.target_clicks, 1, "zoomed target should receive click");
+    assert_eq!(overlay.rt.state.neighbour_clicks, 0, "neighbour must not steal zoomed click");
+
+    // 2. Bottom-right control inside 400x200 window (window 382.5, 184.5 => view 425, 205).
+    let sampled = {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        let pos = overlay.core.turn_window_position(&mut app, None, Some((382.5, 184.5)));
+        if let Some((x, y)) = pos {
+            overlay.core.observe_pointer(&mut app, x, y);
+        }
+        pos
+    };
+    assert_point_near(sampled, (425.0, 205.0), "turn_position bottom-right at zoom 0.9");
+    assert_point_near(
+        overlay.rt.pointer(),
+        (425.0, 205.0),
+        "observe_pointer must accept zoomed view points past unzoomed window size",
+    );
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.native_left_window(&mut app, None, true, Some((382.5, 184.5)));
+        overlay.core.native_left_window(&mut app, None, false, Some((382.5, 184.5)));
+    }
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.corner_clicks, 1, "bottom-right corner control must click at zoom 0.9");
+
+    // Leaving past the right window edge (window 405 > 400 => view 450 > 444.44) triggers leave.
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        let pos = overlay.core.turn_window_position(&mut app, None, Some((405.0, 90.0)));
+        assert_point_near(pos, (450.0, 100.0), "outside right edge at zoom 0.9");
+        let (x, y) = pos.unwrap();
+        overlay.core.observe_pointer(&mut app, x, y);
+    }
+    assert_eq!(overlay.rt.pointer(), None, "pointer past zoomed view edge must leave");
+
+    // 3. before_position & lost release inside native_left both map lost points from window to view.
+    let mut drag_overlay = make_panel_overlay(0.9, OverlayInput::All, panel_drag_view);
+    {
+        let mut app = TestOverlayApp(&mut drag_overlay.rt);
+        drag_overlay.core.native_left_window(&mut app, None, true, Some((90.0, 45.0)));
+        drag_overlay.core.before_window_position(&mut app, None);
+        assert!(app.rt().pointer_captured(), "None lost release preserves capture");
+        drag_overlay.core.before_window_position(&mut app, Some((135.0, 63.0)));
+    }
+    drag_overlay.rt.frame(0.0);
+    assert!(!drag_overlay.rt.pointer_captured());
+    assert_eq!(drag_overlay.rt.state.drags.len(), 2);
+    assert_eq!(drag_overlay.rt.state.drags[0].0, crate::Phase::Down);
+    assert_point_near(
+        Some((drag_overlay.rt.state.drags[0].2, drag_overlay.rt.state.drags[0].3)),
+        (100.0, 50.0),
+        "drag down view point",
+    );
+    assert_eq!(drag_overlay.rt.state.drags[1].0, crate::Phase::Up);
+    assert!(drag_overlay.rt.state.drags[1].1, "lost release cancels drag");
+    assert_point_near(
+        Some((drag_overlay.rt.state.drags[1].2, drag_overlay.rt.state.drags[1].3)),
+        (150.0, 70.0),
+        "before_position lost release view point",
+    );
+
+    // Lost release delivered alongside a second press in native_left.
+    drag_overlay.rt.state.drags.clear();
+    {
+        let mut app = TestOverlayApp(&mut drag_overlay.rt);
+        drag_overlay.core.native_left_window(&mut app, None, true, Some((90.0, 45.0)));
+        drag_overlay.core.native_left_window(&mut app, Some((27.0, 18.0)), true, Some((180.0, 90.0)));
+    }
+    drag_overlay.rt.frame(0.0);
+    assert_eq!(drag_overlay.rt.state.drags.len(), 3);
+    assert_eq!(drag_overlay.rt.state.drags[1].0, crate::Phase::Up);
+    assert!(drag_overlay.rt.state.drags[1].1);
+    assert_point_near(
+        Some((drag_overlay.rt.state.drags[1].2, drag_overlay.rt.state.drags[1].3)),
+        (30.0, 20.0),
+        "native_left lost release view point",
+    );
+    assert_eq!(drag_overlay.rt.state.drags[2].0, crate::Phase::Down);
+    assert_point_near(
+        Some((drag_overlay.rt.state.drags[2].2, drag_overlay.rt.state.drags[2].3)),
+        (200.0, 100.0),
+        "native_left second press view point",
+    );
+
+    // Lost release delivered through turn_position clears capture at view coordinates and returns
+    // the sampled position in view coordinates.
+    drag_overlay.rt.state.drags.clear();
+    let turned = {
+        let mut app = TestOverlayApp(&mut drag_overlay.rt);
+        drag_overlay.core.turn_window_position(&mut app, Some((54.0, 27.0)), Some((90.0, 45.0)))
+    };
+    drag_overlay.rt.frame(0.0);
+    assert_point_near(turned, (100.0, 50.0), "turn_position sampled point");
+    assert!(!drag_overlay.rt.pointer_captured());
+    assert_eq!(drag_overlay.rt.state.drags.len(), 1);
+    assert_eq!(drag_overlay.rt.state.drags[0].0, crate::Phase::Up);
+    assert!(drag_overlay.rt.state.drags[0].1);
+    assert_point_near(
+        Some((drag_overlay.rt.state.drags[0].2, drag_overlay.rt.state.drags[0].3)),
+        (60.0, 30.0),
+        "turn_position lost release view point",
+    );
+}
+
+#[test]
+fn observe_pointer_leaves_outside_zoomed_in_view_bounds() {
+    // At zoom = 1.5, a 400x200 window exposes a 266.67x133.33 view.
+    let mut overlay = make_panel_overlay(1.5, OverlayInput::All, panel_click_view);
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        let inside = overlay.core.turn_window_position(&mut app, None, Some((150.0, 75.0))).unwrap();
+        assert_point_near(Some(inside), (100.0, 50.0), "zoom 1.5 inside");
+        overlay.core.observe_pointer(&mut app, inside.0, inside.1);
+    }
+    assert_point_near(overlay.rt.pointer(), (100.0, 50.0), "hovered inside zoomed-in view");
+
+    // Window point (420, 90) is outside the 400x200 window; its view point (280, 60) is < 400
+    // yet > 266.67, so observe_pointer must leave hover.
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        let outside = overlay.core.turn_window_position(&mut app, None, Some((420.0, 90.0))).unwrap();
+        assert_point_near(Some(outside), (280.0, 60.0), "zoom 1.5 outside");
+        overlay.core.observe_pointer(&mut app, outside.0, outside.1);
+    }
+    assert_eq!(overlay.rt.pointer(), None, "outside zoomed-in view bounds must leave");
+}
+
+#[test]
+fn panel_window_points_respect_custom_pointer_map_and_off_plane_release() {
+    let mut overlay = make_panel_overlay(0.9, OverlayInput::All, panel_click_view);
+    overlay.rt.set_pointer_map(|_, (wx, wy)| {
+        // Map x in [0, 200] shifted into `target` [95..115, 45..65]; treat x > 200 as off-plane.
+        (wx <= 200.0).then_some((wx + 50.0, wy + 25.0))
+    });
+
+    // Hover & press on-plane via map_pointer (window (55, 30) -> view (105, 55)).
+    let pos = {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.turn_window_position(&mut app, None, Some((55.0, 30.0)))
+    };
+    assert_eq!(pos, Some((105.0, 55.0)));
+
+    // Off-plane press must clear hover rather than click at a stale position.
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.observe_pointer(&mut app, 105.0, 55.0);
+        overlay.core.native_left_window(&mut app, None, true, Some((250.0, 30.0)));
+    }
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.pointer(), None);
+    assert!(!overlay.rt.pointer_captured());
+    assert_eq!(overlay.rt.state.target_clicks, 0);
+
+    // On-plane press followed by off-plane release releases capture cleanly without firing click.
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.native_left_window(&mut app, None, true, Some((55.0, 30.0)));
+        assert!(app.rt().pointer_captured());
+        overlay.core.native_left_window(&mut app, None, false, Some((250.0, 30.0)));
+    }
+    overlay.rt.frame(0.0);
+    assert!(!overlay.rt.pointer_captured());
+    assert_eq!(overlay.rt.state.target_clicks, 0);
+
+    // On-plane press followed by off-plane lost release also clears capture cleanly.
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.native_left_window(&mut app, None, true, Some((55.0, 30.0)));
+        assert!(app.rt().pointer_captured());
+        overlay.core.before_window_position(&mut app, Some((250.0, 30.0)));
+    }
+    overlay.rt.frame(0.0);
+    assert!(!overlay.rt.pointer_captured());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_pointer_state_stays_in_window_points_and_delivers_view_points_at_zoom_0_9() {
+    use crate::platform::macos::PointerState;
+
+    let mut overlay = make_panel_overlay(0.9, OverlayInput::Regions, panel_click_view);
+    let pointer = PointerState::new(OverlayInput::Regions, false);
+    let now = crate::time::now();
+    assert!(pointer.set_regions(&window_hit_regions(overlay.rt.core()), true, now));
+
+    // Window point (90, 45) sits inside zoomed `target` window rect [85.5..103.5, 40.5..58.5]
+    // and maps to view point (100, 50).
+    assert!(pointer.hit(90.0, 45.0), "PointerState hit-tests window points against window_hit_regions");
+    pointer.record_click(true, 90.0, 45.0);
+    overlay.native_left(&pointer, true);
+    assert_point_near(overlay.rt.pointer(), (100.0, 50.0), "macos native_left press at zoom 0.9");
+    pointer.record_click(false, 90.0, 45.0);
+    overlay.native_left(&pointer, false);
+    pointer.released();
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.target_clicks, 1);
+    assert_eq!(overlay.rt.state.neighbour_clicks, 0);
+
+    // Sampled bottom-right position via turn_position + observe_pointer.
+    assert!(pointer.read(0, now, (382.5, 184.5), true, false));
+    let sampled = overlay.turn_position(&pointer);
+    assert_point_near(sampled, (425.0, 205.0), "macos turn_position at zoom 0.9");
+    let (x, y) = sampled.unwrap();
+    overlay.observe_pointer(x, y);
+    assert_point_near(overlay.rt.pointer(), (425.0, 205.0), "macos observe_pointer bottom-right");
+
+    // Lost release sampled on PointerState before winit's next CursorMoved (already in view pts).
+    let mut drag_overlay = make_panel_overlay(0.9, OverlayInput::All, panel_drag_view);
+    let drag_ptr = PointerState::new(OverlayInput::All, false);
+    drag_ptr.record_click(true, 90.0, 45.0);
+    drag_overlay.native_left(&drag_ptr, true);
+    assert!(drag_ptr.read(0, now, (135.0, 63.0), true, false));
+    drag_ptr.record_click(true, 180.0, 45.0);
+    drag_overlay.native_moved(&drag_ptr, 200.0, 50.0);
+    drag_overlay.rt.frame(0.0);
+    let lost = drag_overlay
+        .rt
+        .state
+        .drags
+        .iter()
+        .find(|d| d.0 == crate::Phase::Up)
+        .copied()
+        .expect("expected cancelled drag Up");
+    assert!(lost.1, "lost release must be cancelled");
+    assert_point_near(Some((lost.2, lost.3)), (150.0, 70.0), "macos before_position view point");
+}
