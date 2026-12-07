@@ -61,10 +61,43 @@ impl Host {
         self.after_presented.rearm_wayland_presentation(seq);
     }
 
-    /// Applies completed Wayland `wp_presentation_feedback` outcomes to any waiting window
-    /// `after_presented` callbacks.
+    /// Schedules at most one follow-up redraw commit per batch when Wayland discards the last
+    /// tracked `wp_presentation_feedback` sequence on a live, shown window with no newer feedback
+    /// armed.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub(in crate::window) fn apply_wayland_after_presented(&mut self, outcomes: &[(u64, PresentedOutcome)]) {
+    fn maybe_retry_wayland_presentation(&mut self) {
+        if !self.wayland
+            || !self.life.shown()
+            || self.life.finished()
+            || self.life.covered()
+            || self.gpu_loss_failed()
+        {
+            return;
+        }
+        let Some(w) = self.win.as_mut() else { return };
+        let inner = w.window.inner_size();
+        if w.minimized() || inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        if !self.after_presented.claim_wayland_discard_retry() {
+            return;
+        }
+        crate::window::Presented::invalidate(&mut w.presented);
+        w.timer_frame.no_longer_quiet();
+        w.loop_frame.touched();
+        w.request_redraw();
+    }
+
+    /// Applies completed Wayland `wp_presentation_feedback` outcomes to any waiting window
+    /// `after_presented` callbacks. When `allow_retry` is true and the window stays shown,
+    /// schedules at most one bounded follow-up commit if a batch's last tracked sequence was
+    /// discarded with no newer feedback armed.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn apply_wayland_after_presented(
+        &mut self,
+        outcomes: &[(u64, PresentedOutcome)],
+        allow_retry: bool,
+    ) {
         if outcomes.is_empty() || self.after_presented.is_empty() {
             return;
         }
@@ -74,6 +107,9 @@ impl Host {
         }
         if !completed.is_empty() {
             self.deliver_window_after_presented(completed);
+        }
+        if allow_retry {
+            self.maybe_retry_wayland_presentation();
         }
     }
 
@@ -193,13 +229,18 @@ impl Host {
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn poll_wayland_present(&mut self) {
+        self.poll_wayland_present_with(true);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn poll_wayland_present_with(&mut self, allow_retry: bool) {
         let waiting = self.frame_presented.wanted() || self.after_presented.has_in_flight_wayland_presentation();
         let Some(wp) = self.win.as_mut().filter(|_| self.wayland).and_then(|w| w.native.wayland_present.as_mut()).filter(|wp| waiting || wp.needs_wake_on_read()) else { return };
         let mut outcomes = Vec::new();
         wp.poll_outcomes(&mut outcomes);
         if !outcomes.is_empty() {
             self.frame_presented.apply_completions(outcomes.iter().map(|&(seq, o)| (seq, o.presented_at())));
-            self.apply_wayland_after_presented(&outcomes);
+            self.apply_wayland_after_presented(&outcomes, allow_retry);
         }
     }
 }

@@ -211,7 +211,7 @@ impl Host {
         // While the window still shows its last frames.
         if let Some(trace) = &mut self.trace { trace.settle_presents(crate::frame::present_time::SETTLE); }
         if self.keep_running {
-            self.drain_frame_presented();
+            self.drain_frame_presented_with(false);
         } else {
             self.reset_frame_presented();
         }

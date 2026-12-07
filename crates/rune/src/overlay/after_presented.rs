@@ -123,6 +123,55 @@ impl OverlayCore {
         }
     }
 
+    /// Whether this overlay is currently shown and live enough to schedule a bounded follow-up
+    /// commit after Wayland discards its last tracked `wp_presentation_feedback` sequence.
+    #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    fn can_retry_wayland_presentation(&self) -> bool {
+        if self.closed || !self.presence.shown() || self.presence.occluded() {
+            return false;
+        }
+        if self.gpu.as_ref().is_some_and(|gpu| gpu.is_lost()) {
+            return false;
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(live) = self.surface.live() {
+            let live_ready = match &live.backing {
+                Backing::Layer(layer) => layer.can_present(),
+                Backing::Window(window) => {
+                    let inner = window.inner_size();
+                    !window.is_minimized().unwrap_or(false) && inner.width > 0 && inner.height > 0
+                }
+                #[cfg(x11)]
+                Backing::Xwayland(_) => false,
+            };
+            if !live_ready {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Schedules at most one follow-up commit per batch when Wayland discards the last tracked
+    /// `wp_presentation_feedback` sequence on a still-shown overlay with no newer feedback armed.
+    ///
+    /// Forgets the resting frame snapshot so a static overlay bypasses identical-frame skipping
+    /// and presents once with fresh `wp_presentation_feedback` armed. On an idle, occluded, or
+    /// DPMS-off output where the single retry is also discarded, the batch stays quietly in
+    /// `WaylandPresentationAwaitingCommit` without scheduling further redraws.
+    #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    fn maybe_retry_wayland_presentation(&mut self) {
+        if !self.can_retry_wayland_presentation() {
+            return;
+        }
+        if !self.after_presented.claim_wayland_discard_retry() {
+            return;
+        }
+        self.quiet.step(frame::QuietEvent::Forget);
+        self.dirty = true;
+        self.release_frame_hold();
+        self.shared.wake();
+    }
+
     /// Applies completed Wayland `wp_presentation_feedback` outcomes to waiting overlay callbacks.
     #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     pub(super) fn apply_wayland_presentation_outcomes(
@@ -140,6 +189,7 @@ impl OverlayCore {
         if !completed.is_empty() {
             self.deliver_after_presented(app, completed);
         }
+        self.maybe_retry_wayland_presentation();
     }
 
     /// Polls Wayland `wp_presentation_feedback` (when active) and ready next-turn waits,

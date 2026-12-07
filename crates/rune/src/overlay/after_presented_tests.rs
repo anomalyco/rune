@@ -315,3 +315,262 @@ fn callback_closing_overlay_hides_immediately_and_requeue_during_close_is_bounde
     assert!(overlay.rt.state.requeue_count > 0 && overlay.rt.state.requeue_count <= 64);
     assert!(!overlay.rt.core().has_pending_after_presented());
 }
+
+fn rest_static_overlay(overlay: &mut Overlay<State>, wakes: &AtomicUsize) {
+    let cfg = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        width: 40,
+        height: 20,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    let mut snap = None;
+    crate::window::Presented::record_core(&mut snap, overlay.rt.core(), &cfg, false);
+    overlay.quiet.step(super::super::frame::QuietEvent::Presented(snap));
+    overlay.dirty = false;
+    overlay.idle = true;
+    overlay.runtime_idle = true;
+    wakes.store(0, Ordering::Relaxed);
+}
+
+fn gate_turn(overlay: &Overlay<State>) -> super::super::frame::Turn {
+    super::super::frame::turn(
+        super::super::frame::Gate {
+            prewarm: false,
+            occluded: overlay.presence.occluded(),
+            awaiting_frame: false,
+            dirty: overlay.dirty || overlay.rt.core().has_pending_after_presented(),
+            idle: overlay.idle,
+            retry: None,
+            missed_this_turn: false,
+            held: overlay.frame_hold.is_holding(),
+        },
+        crate::time::now,
+    )
+}
+
+#[test]
+fn last_sequence_discard_on_visible_static_overlay_retries_once_and_completes_on_present() {
+    let (mut overlay, handle, wakes) = make_overlay();
+    overlay.mark_shown_for_test();
+    let scanout = crate::time::now() + Duration::from_millis(16);
+
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("static", outcome)));
+    overlay.sync_after_presented();
+    let ids = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids, Some(WaitKind::WaylandPresentation(1)));
+
+    // Static overlay rests with a cached presented snapshot and zero pending redraws.
+    rest_static_overlay(&mut overlay, &wakes);
+    assert!(overlay.quiet.presented().is_some());
+    assert_eq!(gate_turn(&overlay), super::super::frame::Turn::Rest);
+
+    // Last tracked feedback is discarded while the overlay stays shown: schedules exactly one
+    // follow-up commit and forgets the resting snapshot so identical-frame skip does not drop it.
+    overlay.apply_wayland_presentation_outcomes(&[(1, PresentedOutcome::Discarded)]);
+    assert!(overlay.rt.state.outcomes.is_empty(), "discard must not fabricate completion");
+    assert!(overlay.after_presented.has_pending_wayland_presentation());
+    assert!(!overlay.after_presented.has_in_flight_wayland_presentation());
+    assert!(overlay.dirty, "last-sequence discard must request a follow-up commit");
+    assert!(overlay.quiet.presented().is_none(), "must forget cached snapshot to bypass quiet skip");
+    assert_eq!(wakes.load(Ordering::Relaxed), 1, "must wake the event loop once");
+    assert_eq!(gate_turn(&overlay), super::super::frame::Turn::Draw);
+
+    // Follow-up commit re-arms feedback onto seq 2 and returns the overlay to rest.
+    assert_eq!(overlay.rearm_wayland_presentation_with(|| Some(2)), Some(2));
+    assert!(overlay.after_presented.has_in_flight_wayland_presentation());
+    rest_static_overlay(&mut overlay, &wakes);
+
+    // When the retry commit actually scans out, the pending callback completes with its timestamp.
+    overlay.apply_wayland_presentation_outcomes(&[(2, PresentedOutcome::Presented(Some(scanout)))]);
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![("static", PresentedOutcome::Presented(Some(scanout)))]
+    );
+    assert!(overlay.after_presented.is_empty());
+}
+
+#[test]
+fn retry_commit_also_discarded_stops_retrying_and_waits_for_real_commit() {
+    let (mut overlay, handle, wakes) = make_overlay();
+    overlay.mark_shown_for_test();
+    let later_scanout = crate::time::now() + Duration::from_millis(50);
+
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("dark_output", outcome)));
+    overlay.sync_after_presented();
+    let ids = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids, Some(WaitKind::WaylandPresentation(1)));
+    rest_static_overlay(&mut overlay, &wakes);
+
+    // First discard triggers the single bounded retry.
+    overlay.apply_wayland_presentation_outcomes(&[(1, PresentedOutcome::Discarded)]);
+    assert!(overlay.dirty);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+    // Retry commit arms seq 2 and rests again.
+    assert_eq!(overlay.rearm_wayland_presentation_with(|| Some(2)), Some(2));
+    rest_static_overlay(&mut overlay, &wakes);
+
+    // Retry commit is ALSO discarded (occluded / DPMS-off / dark output): NO second retry!
+    overlay.apply_wayland_presentation_outcomes(&[(2, PresentedOutcome::Discarded)]);
+    assert!(overlay.rt.state.outcomes.is_empty(), "must not fabricate Presented or Discarded");
+    assert!(overlay.after_presented.has_pending_wayland_presentation());
+    assert!(!overlay.after_presented.has_in_flight_wayland_presentation());
+    assert!(!overlay.dirty, "must not schedule a second retry commit on dark/idle output");
+    assert!(overlay.quiet.presented().is_some(), "must keep resting snapshot intact");
+    assert_eq!(wakes.load(Ordering::Relaxed), 0, "must not wake the event loop again");
+    assert_eq!(gate_turn(&overlay), super::super::frame::Turn::Rest);
+
+    // Later, a real commit happens (seq 3) and presents -> callback completes cleanly.
+    assert_eq!(overlay.rearm_wayland_presentation_with(|| Some(3)), Some(3));
+    overlay.apply_wayland_presentation_outcomes(&[(3, PresentedOutcome::Presented(Some(later_scanout)))]);
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![("dark_output", PresentedOutcome::Presented(Some(later_scanout)))]
+    );
+    assert!(overlay.after_presented.is_empty());
+}
+
+#[test]
+fn discard_with_newer_sequence_in_flight_does_not_schedule_redundant_retry() {
+    let (mut overlay, handle, wakes) = make_overlay();
+    overlay.mark_shown_for_test();
+    let scanout = crate::time::now() + Duration::from_millis(10);
+
+    // Case 1: superseding commit already pre-armed onto the same batch (seqs [1, 2]).
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("superseded", outcome)));
+    overlay.sync_after_presented();
+    let ids = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids, Some(WaitKind::WaylandPresentation(1)));
+    assert_eq!(overlay.rearm_wayland_presentation_with(|| Some(2)), Some(2));
+    rest_static_overlay(&mut overlay, &wakes);
+
+    overlay.apply_wayland_presentation_outcomes(&[(1, PresentedOutcome::Discarded)]);
+    assert!(overlay.rt.state.outcomes.is_empty());
+    assert!(overlay.after_presented.has_in_flight_wayland_presentation());
+    assert!(!overlay.dirty, "discard with seq 2 in flight must not schedule a redraw");
+    assert!(overlay.quiet.presented().is_some());
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+    assert_eq!(gate_turn(&overlay), super::super::frame::Turn::Rest);
+
+    // If seq 2 later presents, callback fires without ever spending a retry.
+    overlay.apply_wayland_presentation_outcomes(&[(2, PresentedOutcome::Presented(Some(scanout)))]);
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![("superseded", PresentedOutcome::Presented(Some(scanout)))]
+    );
+
+    // Case 2: batched outcomes in one poll where seq 3 discards and seq 4 presents.
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("batched", outcome)));
+    overlay.sync_after_presented();
+    let ids2 = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids2, Some(WaitKind::WaylandPresentation(3)));
+    assert_eq!(overlay.rearm_wayland_presentation_with(|| Some(4)), Some(4));
+    rest_static_overlay(&mut overlay, &wakes);
+
+    overlay.apply_wayland_presentation_outcomes(&[
+        (3, PresentedOutcome::Discarded),
+        (4, PresentedOutcome::Presented(Some(scanout))),
+    ]);
+    assert_eq!(
+        overlay.rt.state.outcomes.last(),
+        Some(&("batched", PresentedOutcome::Presented(Some(scanout))))
+    );
+    assert_eq!(wakes.load(Ordering::Relaxed), 0, "no retry wake when batch already presented");
+    assert!(overlay.after_presented.is_empty());
+}
+
+#[test]
+fn discard_on_hidden_fading_occluded_or_closing_overlay_does_not_schedule_retry() {
+    let now = crate::time::now();
+
+    // 1. Hidden overlay: discard after hide() finds empty tracker and never schedules a commit.
+    let (mut overlay, handle, wakes) = make_overlay();
+    overlay.mark_shown_for_test();
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("hidden", outcome)));
+    overlay.sync_after_presented();
+    let ids = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids, Some(WaitKind::WaylandPresentation(1)));
+    overlay.hide();
+    rest_static_overlay(&mut overlay, &wakes);
+    overlay.apply_wayland_presentation_outcomes(&[(1, PresentedOutcome::Discarded)]);
+    assert!(!overlay.dirty);
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+    // 2. Hidden presence with a tracked batch still present must NOT schedule a retry.
+    let (mut overlay, handle, wakes) = make_overlay();
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("not_shown", outcome)));
+    overlay.sync_after_presented();
+    let ids = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids, Some(WaitKind::WaylandPresentation(2)));
+    rest_static_overlay(&mut overlay, &wakes);
+    overlay.apply_wayland_presentation_outcomes(&[(2, PresentedOutcome::Discarded)]);
+    assert!(!overlay.dirty, "hidden overlay must not request a retry commit");
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+    // 3. Fading-out (closing) overlay must NOT schedule a retry.
+    let (mut overlay, handle, wakes) = make_overlay();
+    overlay.mark_shown_for_test();
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("fading", outcome)));
+    overlay.sync_after_presented();
+    let ids = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids, Some(WaitKind::WaylandPresentation(3)));
+    overlay.presence = super::super::presence::Presence::FadingOut {
+        until: now + Duration::from_millis(120),
+        length: Duration::from_millis(120),
+        occluded: false,
+    };
+    rest_static_overlay(&mut overlay, &wakes);
+    overlay.apply_wayland_presentation_outcomes(&[(3, PresentedOutcome::Discarded)]);
+    assert!(!overlay.dirty, "fading-out overlay must not request a retry commit");
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+    // 4. Occluded overlay must NOT schedule a retry.
+    let (mut overlay, handle, wakes) = make_overlay();
+    overlay.mark_shown_for_test();
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("occluded", outcome)));
+    overlay.sync_after_presented();
+    let ids = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids, Some(WaitKind::WaylandPresentation(4)));
+    overlay.presence = super::super::presence::Presence::Shown { occluded: true };
+    rest_static_overlay(&mut overlay, &wakes);
+    overlay.apply_wayland_presentation_outcomes(&[(4, PresentedOutcome::Discarded)]);
+    assert!(!overlay.dirty, "occluded overlay must not request a retry commit");
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+    // 5. Delivered callback calling tx.close_window() hides the overlay in the same poll,
+    //    discarding the remaining awaiting batch without scheduling any retry commit.
+    let (mut overlay, handle, wakes) = make_overlay();
+    overlay.mark_shown_for_test();
+    handle.after_presented(|s, outcome, tx| {
+        s.outcomes.push(("closer", outcome));
+        tx.close_window();
+    });
+    overlay.sync_after_presented();
+    let ids_close = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids_close, Some(WaitKind::WaylandPresentation(5)));
+    handle.after_presented(|s, outcome, _| s.outcomes.push(("other", outcome)));
+    overlay.sync_after_presented();
+    let ids_other = overlay.rt.core_mut().take_after_presented();
+    overlay.record_overlay_presented(ids_other, Some(WaitKind::WaylandPresentation(6)));
+    rest_static_overlay(&mut overlay, &wakes);
+
+    overlay.apply_wayland_presentation_outcomes(&[
+        (5, PresentedOutcome::Presented(Some(now))),
+        (6, PresentedOutcome::Discarded),
+    ]);
+    assert!(!overlay.presence.drawing(), "tx.close_window() hid the overlay");
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![
+            ("closer", PresentedOutcome::Presented(Some(now))),
+            ("other", PresentedOutcome::Discarded),
+        ]
+    );
+    assert!(overlay.after_presented.is_empty());
+    assert_eq!(wakes.load(Ordering::Relaxed), 0, "closing callback must not schedule a retry wake");
+}
