@@ -6,11 +6,13 @@
 //! keeps the discrete GPU out of runtime suspend and adds startup latency and memory.
 //!
 //! This module decides — via a single pure function [`decide`] — whether to try
-//! `VK_LUNARG_direct_driver_loading` (exclusive mode) for the compositor's kernel driver alone,
-//! or to take today's unlimited `wgpu::Instance::new` path unchanged. On any doubt (override
-//! environment variable, debug/validation flags, unpatched `wgpu-hal`, missing extension, unknown
-//! kernel driver, unreadable/malformed/oversized matching manifest, or no matching adapter), it
-//! falls back completely to today's unlimited path.
+//! `VK_LUNARG_direct_driver_loading` (exclusive mode) for the display server's kernel driver
+//! alone (from `zwp_linux_dmabuf_v1` feedback on Wayland, or DRI3 `Open` on the root window on
+//! X11), or to take today's unlimited `wgpu::Instance::new` path unchanged. On any doubt
+//! (override environment variable, debug/validation flags, unpatched `wgpu-hal`, missing
+//! extension, unknown kernel driver, missing/failing DRI3, unreadable/malformed/oversized
+//! matching manifest, or no matching adapter), it falls back completely to today's unlimited
+//! path.
 //!
 //! Manifest discovery runs at most once during instance creation (never on the UI thread during
 //! frames) and enforces strict bounds on directories, directory entries, manifest files, and bytes
@@ -98,7 +100,8 @@ pub(crate) struct DirectDriverInput<'a> {
     pub hal_hook_available: bool,
     /// Whether the Vulkan loader is eligible to support `VK_LUNARG_direct_driver_loading`.
     pub loader_extension_supported: bool,
-    /// Kernel driver name of the Wayland compositor's main DRM device, if known.
+    /// Kernel driver name of the display server's DRM device (Wayland dmabuf main device or X11
+    /// DRI3 render node), if known.
     pub compositor_driver: Option<&'a str>,
     /// Candidate ICD library paths parsed from matching manifests.
     pub candidate_libraries: &'a [PathBuf],
@@ -547,10 +550,133 @@ pub(crate) fn is_direct_driver_instance(instance: &wgpu::Instance) -> bool {
     direct_vulkan::is_direct_driver_instance(instance)
 }
 
+/// Active Linux display-server session selected from process environment variables, matching
+/// `winit`'s backend priority (`WAYLAND_DISPLAY` / `WAYLAND_SOCKET` first, then `DISPLAY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum DisplaySession {
+    Wayland,
+    X11,
+    None,
+}
+
+/// Classifies the Linux display session from `lookup`, treating empty environment variables as
+/// unset (matching `winit`, so `WAYLAND_DISPLAY=` with a non-empty `DISPLAY` selects X11).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn select_display_session(
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> DisplaySession {
+    let non_empty = |name: &str| lookup(name).is_some_and(|val| !val.is_empty());
+    if non_empty("WAYLAND_DISPLAY") || non_empty("WAYLAND_SOCKET") {
+        DisplaySession::Wayland
+    } else if non_empty("DISPLAY") {
+        DisplaySession::X11
+    } else {
+        DisplaySession::None
+    }
+}
+
+/// Dispatches to the matching display-server DRM device probe for `session`.
+///
+/// On [`DisplaySession::Wayland`], `probe_x11` is never called even if `probe_wayland` returns
+/// `None`, avoiding spawning an on-demand XWayland server during native Wayland startup.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn resolve_display_device<D>(
+    session: DisplaySession,
+    probe_wayland: impl FnOnce() -> Option<D>,
+    probe_x11: impl FnOnce() -> Option<D>,
+) -> Option<D> {
+    match session {
+        DisplaySession::Wayland => probe_wayland(),
+        DisplaySession::X11 => probe_x11(),
+        DisplaySession::None => None,
+    }
+}
+
+/// Validates a DRI3 `QueryVersion` + `Open` reply and `fstat(fd)` result (matching Mesa's
+/// `wsi_dri3_open`): requires DRI3 major version >= 1, `nfd == 1`, and a character-device fd.
+#[cfg_attr(not(all(target_os = "linux", x11)), allow(dead_code))]
+pub(crate) const fn dri3_reply_rdev(
+    major_version: u32,
+    nfd: u8,
+    is_char_device: bool,
+    rdev: u64,
+) -> Option<u64> {
+    if major_version >= 1 && nfd == 1 && is_char_device {
+        Some(rdev)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(target_os = "linux", x11))]
+mod x11_dri3 {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::dri3::ConnectionExt as _;
+
+    /// Queries the X server's DRM render device `st_rdev` via DRI3 `Open` on the default
+    /// screen's root window (`provider = None`, as Mesa's `wsi_dri3_open` does) over a
+    /// short-lived `x11rb` connection. Returns `None` if connecting fails, DRI3 is absent or
+    /// below 1.0, `Open` fails or returns `nfd != 1` (Xvfb, remote X11, NVIDIA proprietary
+    /// Xorg), or the returned descriptor is not a character device.
+    pub(super) fn main_device_rdev() -> Option<u64> {
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let version = conn.dri3_query_version(1, 0).ok()?.reply().ok()?;
+        if version.major_version < 1 {
+            return None;
+        }
+        let reply = conn.dri3_open(root, x11rb::NONE).ok()?.reply().ok()?;
+        if reply.nfd != 1 {
+            return None;
+        }
+        // Transfer ownership of the `OwnedFd` to `File` for safe `fstat` and immediate close on drop.
+        let file = std::fs::File::from(reply.device_fd);
+        let meta = file.metadata().ok()?;
+        super::dri3_reply_rdev(
+            version.major_version,
+            reply.nfd,
+            meta.file_type().is_char_device(),
+            meta.rdev(),
+        )
+    }
+}
+
+/// The X11 server's DRM render device, queried once per process via DRI3 `Open` and sysfs.
+/// Always returns `None` when built without the `x11` feature (Wayland-only builds).
+#[cfg(target_os = "linux")]
+fn x11_display_device() -> Option<crate::gpu::pick::CompositorDevice> {
+    #[cfg(x11)]
+    {
+        static DEVICE: std::sync::OnceLock<Option<crate::gpu::pick::CompositorDevice>> =
+            std::sync::OnceLock::new();
+        DEVICE
+            .get_or_init(|| {
+                x11_dri3::main_device_rdev()
+                    .and_then(crate::gpu::pick::compositor_device_from_dev_t)
+            })
+            .clone()
+    }
+    #[cfg(not(x11))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn display_server_device() -> Option<crate::gpu::pick::CompositorDevice> {
+    resolve_display_device(
+        select_display_session(rune_core::env::var_os),
+        crate::gpu::pick::compositor_device,
+        x11_display_device,
+    )
+}
+
 /// Builds a Linux `wgpu::Instance`: tries `VK_LUNARG_direct_driver_loading` (exclusive mode)
-/// for the Wayland compositor's kernel driver when [`decide`] permits it, accepts it only when
-/// its adapters include the compositor's PCI device (or any non-CPU adapter on non-PCI SoCs),
-/// and otherwise falls back cleanly to `build_unlimited`.
+/// for the display server's kernel driver (Wayland dmabuf feedback or X11 DRI3 `Open`) when
+/// [`decide`] permits it, accepts it only when its adapters include that PCI device (or any
+/// non-CPU adapter on non-PCI SoCs), and otherwise falls back cleanly to `build_unlimited`.
 #[cfg(target_os = "linux")]
 pub(crate) fn create_linux_instance(
     backends: wgpu::Backends,
@@ -570,7 +696,7 @@ pub(crate) fn create_linux_instance(
         && !app_power_preference
         && hal_hook_available
     {
-        crate::gpu::pick::compositor_device()
+        display_server_device()
     } else {
         None
     };

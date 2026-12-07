@@ -618,31 +618,54 @@ fn gpu_log() -> bool {
     rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0")
 }
 
-/// The Wayland compositor's DRM main device, queried once per process from
-/// `zwp_linux_dmabuf_v1` and sysfs.
+/// A Linux display server's DRM device (PCI address and kernel driver), resolved via sysfs
+/// from Wayland `zwp_linux_dmabuf_v1` feedback or an X11 DRI3 `Open` render-node fd.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompositorDevice {
     /// PCI address (`/sys/dev/char/<maj>:<min>/device`), lowercased; `None` on non-PCI SoCs.
     pub pci: Option<String>,
     /// Kernel driver name (file name of `/sys/dev/char/<maj>:<min>/device/driver`), e.g.
-    /// `"i915"`, `"xe"`, `"amdgpu"`, `"nvidia"`, `"msm"`, `"panthor"`.
+    /// `"i915"`, `"xe"`, `"amdgpu"`, `"nvidia"`, `"msm"`, `"panthor"`, `"v3d"`.
     pub driver: Option<String>,
 }
 
-/// The compositor's main DRM device (PCI address and kernel driver), asked once per process.
+/// Parses sysfs symlink targets for `/sys/dev/char/<maj>:<min>/device` and `.../device/driver`
+/// into a [`CompositorDevice`], returning `None` when neither link yields a value.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn compositor_device_from_links(
+    device_link: Option<&std::path::Path>,
+    driver_link: Option<&std::path::Path>,
+) -> Option<CompositorDevice> {
+    let pci = device_link.and_then(pci_address);
+    let driver = driver_link.and_then(driver_name);
+    (pci.is_some() || driver.is_some()).then_some(CompositorDevice { pci, driver })
+}
+
+#[cfg(target_os = "linux")]
+fn compositor_device_from_numbers(major: u32, minor: u32) -> Option<CompositorDevice> {
+    let device_link = std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device")).ok();
+    let driver_link =
+        std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device/driver")).ok();
+    compositor_device_from_links(device_link.as_deref(), driver_link.as_deref())
+}
+
+/// Resolves a Linux character-device `dev_t` (such as `fstat(fd).st_rdev` from X11 DRI3 `Open`)
+/// through the same `/sys/dev/char/<maj>:<min>` lookup used for Wayland dmabuf feedback.
+#[cfg(target_os = "linux")]
+pub fn compositor_device_from_dev_t(dev: u64) -> Option<CompositorDevice> {
+    let (major, minor) = dev_numbers(&dev.to_ne_bytes())?;
+    compositor_device_from_numbers(major, minor)
+}
+
+/// The Wayland compositor's main DRM device (PCI address and kernel driver), asked once per
+/// process.
 #[cfg(target_os = "linux")]
 pub fn compositor_device() -> Option<CompositorDevice> {
     static DEVICE: std::sync::OnceLock<Option<CompositorDevice>> = std::sync::OnceLock::new();
     DEVICE
         .get_or_init(|| {
             let (major, minor) = dev_numbers(&dmabuf::main_device()?)?;
-            let pci = std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device"))
-                .ok()
-                .and_then(|link| pci_address(&link));
-            let driver = std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device/driver"))
-                .ok()
-                .and_then(|link| driver_name(&link));
-            (pci.is_some() || driver.is_some()).then_some(CompositorDevice { pci, driver })
+            compositor_device_from_numbers(major, minor)
         })
         .clone()
 }
@@ -732,7 +755,7 @@ mod dmabuf {
     /// connection of our own. None off Wayland or before `zwp_linux_dmabuf_v1` version 4.
     /// Version 6 stops sending the main device, so Rune binds at most 5.
     pub(super) fn main_device() -> Option<Vec<u8>> {
-        std::env::var_os("WAYLAND_DISPLAY")?;
+        rune_core::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty())?;
         let conn = Connection::connect_to_env().ok()?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn).ok()?;
         let dmabuf = globals.bind::<ZwpLinuxDmabufV1, _, _>(&queue.handle(), 4..=5, ()).ok()?;
