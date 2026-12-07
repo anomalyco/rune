@@ -395,6 +395,21 @@ impl ImageAtlas {
         self.slots.contains_key(&(pixels.id, level))
     }
 
+    /// Whether every image slot drawn in the last frame still matches its live backing storage's
+    /// generation, remains on frame 0 (static), and needs no overflow relocation.
+    #[doc(hidden)]
+    pub fn all_shown_current(&self) -> bool {
+        self.slots.iter().all(|(&(id, _), s)| {
+            !s.shown
+                || (s.frame == 0
+                    && !s.relocate
+                    && !self.starts.contains_key(&id)
+                    && s.live
+                        .upgrade()
+                        .is_some_and(|i| i.generation.load(Ordering::Acquire) == s.generation))
+        })
+    }
+
     /// Forgets dropped images everywhere, images on untouched pages above page 0, and oldest
     /// unshown slots past `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` / `IMAGE_ATLAS_MAX_PAGES`,
     /// freeing their shelf spans and emptying pages left with zero slots.

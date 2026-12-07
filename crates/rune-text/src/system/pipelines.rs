@@ -34,6 +34,13 @@ impl TextSystem {
     /// How glyphs rasterise and place ([`FontSmoothing`]).
     pub fn font_smoothing(&self) -> FontSmoothing { self.requested }
 
+    /// Whether the next `begin_frame_pinned` will switch `smoothing` to match `requested` and `lcd_ok()`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_pending_smoothing_change(&mut self) -> bool {
+        self.requested.lcd() && self.requested.drawn(self.lcd_ok()) != self.smoothing
+    }
+
     /// What the atlas quads of a still, unscaled text depend on besides its layout, origin and
     /// inks: the atlas's clock (a page evicted or added moves masks), the shaped epoch (fonts,
     /// fallbacks, or language changed), and how glyphs rasterise. Quads emitted under one key can

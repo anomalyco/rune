@@ -3,6 +3,7 @@ use super::*;
 
 pub(in crate::runtime) mod drain;
 mod hidden;
+pub(in crate::runtime) mod idle_paint;
 mod latch;
 mod motion;
 mod mount;
@@ -281,7 +282,7 @@ impl RuntimeCore {
         self.fire_touch_hold(app);
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
-        let (wake, _marked) = crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);
+        let (wake, spell_marked) = crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);
         if let Some(at) = wake
             && let Some(delay) = Tx::wake_delay(at, self.clock)
         {
@@ -552,7 +553,11 @@ impl RuntimeCore {
         self.sync_app_drag_preview(app, self.commit.commits != commits0);
         let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
+        self.paint.fast.frame_quiet = !ran && !handler_ran && !pointer_hover && !drag_cancelled
+            && !ran_layout && !read_moved && !spell_marked && !live_woke && !live_pending
+            && !live_animating && !self.settled && self.commit.commits == commits0;
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating;
+        self.paint.fast.frame_quiet = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
         }

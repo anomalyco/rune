@@ -178,6 +178,7 @@ impl RuntimeCore {
             dropped = true;
         }
         if dropped || has_memo_pixels {
+            self.paint.fast.invalidate_idle();
             self.commit.dirty = true;
         }
     }
@@ -187,6 +188,7 @@ impl RuntimeCore {
     /// The next visible frame places what it draws again.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_hidden_masks(&mut self) {
+        self.paint.fast.invalidate_idle();
         self.motion.clear_flights();
         self.text.release_masks();
         self.paint.text_quads.clear();

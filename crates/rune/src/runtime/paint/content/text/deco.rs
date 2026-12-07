@@ -298,6 +298,7 @@ impl RuntimeCore {
                 && rect[1] + rect[3] > shown[0] && rect[1] < shown[1];
             if visible && let Some((image, next)) = self.images.place_at(&pixels, [rect[2], rect[3]], Some(now)) {
                 if let Some(at) = next {
+                    self.paint.fast.had_unkeepable_image = true;
                     inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
                 }
                 self.instances.push(Instance {
@@ -341,6 +342,7 @@ impl RuntimeCore {
                     && rect[1] + rect[3] > shown[0] && rect[1] < shown[1];
                 if visible && let Some((image, next)) = self.images.place_at(pixels, [rect[2], rect[3]], Some(now)) {
                     if let Some(at) = next {
+                        self.paint.fast.had_unkeepable_image = true;
                         inline_image_wake = Some(inline_image_wake.map_or(at, |prev| prev.min(at)));
                     }
                     self.instances.push(Instance {

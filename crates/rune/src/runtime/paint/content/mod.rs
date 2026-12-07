@@ -3,6 +3,7 @@
 pub(in crate::runtime) mod clip;
 pub(in crate::runtime::paint) mod icon;
 mod shape;
+pub(in crate::runtime) mod shape_patch;
 mod text;
 
 pub(in crate::runtime) use text::GradientGlyphCache;
