@@ -346,3 +346,257 @@ fn scripted_secondary_drag_reaches_on_drag_and_suppresses_secondary_press() {
     assert!((last.3[0] - 80.0).abs() < 1e-3 && (last.3[1] - 20.0).abs() < 1e-3, "got {:?}", last.3);
     assert!(rt.state.secondary_canvas.is_empty());
 }
+
+#[derive(Default)]
+struct MultiClickState {
+    drags: Vec<(Phase, PointerButton, u32, bool)>,
+    double_presses: u32,
+    secondary_presses: u32,
+    presses: Vec<PointerButton>,
+}
+
+fn multi_click_view(_: &MultiClickState, _: &mut Cx<MultiClickState>) -> El {
+    el().key("root")
+        .size(300.0, 200.0)
+        .child(
+            el().key("canvas")
+                .absolute(0.0, 0.0)
+                .size(120.0, 100.0)
+                .pointer_buttons([PointerButton::Secondary, PointerButton::Middle, PointerButton::Back])
+                .on_press_tx(|s: &mut MultiClickState, tx| s.presses.push(tx.button()))
+                .on_double_press(|s: &mut MultiClickState| s.double_presses += 1)
+                .on_secondary_press(|s: &mut MultiClickState, _, _| s.secondary_presses += 1)
+                .on_drag(|s: &mut MultiClickState, d: &mut Drag, tx| {
+                    s.drags.push((d.phase, tx.button(), d.clicks, d.cancelled()));
+                }),
+        )
+        .child(
+            el().key("other")
+                .absolute(140.0, 0.0)
+                .size(120.0, 100.0)
+                .pointer_buttons([PointerButton::Secondary, PointerButton::Middle])
+                .on_drag(|s: &mut MultiClickState, d: &mut Drag, tx| {
+                    s.drags.push((d.phase, tx.button(), d.clicks, d.cancelled()));
+                }),
+        )
+        .child(
+            el().key("primary-only")
+                .absolute(0.0, 110.0)
+                .size(120.0, 80.0)
+                .on_secondary_press(|s: &mut MultiClickState, _, _| s.secondary_presses += 1)
+                .on_drag(|s: &mut MultiClickState, d: &mut Drag, tx| {
+                    s.drags.push((d.phase, tx.button(), d.clicks, d.cancelled()));
+                }),
+        )
+}
+
+fn click_button(rt: &mut Runtime<MultiClickState>, button: PointerButton, x: f32, y: f32, dt: f64) -> (u32, u32) {
+    rt.state.drags.clear();
+    match button {
+        PointerButton::Primary => {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        }
+        PointerButton::Secondary => {
+            rt.secondary_down(x, y);
+            rt.secondary_up(x, y);
+        }
+        other => {
+            rt.button_down(x, y, other);
+            rt.button_up(x, y, other);
+        }
+    }
+    rt.frame(dt);
+    assert_eq!(rt.state.drags.len(), 2, "expected Down + Up for {button:?}, got {:?}", rt.state.drags);
+    assert_eq!(rt.state.drags[0].0, Phase::Down);
+    assert_eq!(rt.state.drags[0].1, button);
+    assert_eq!(rt.state.drags[1].0, Phase::Up);
+    assert_eq!(rt.state.drags[1].1, button);
+    (rt.state.drags[0].2, rt.state.drags[1].2)
+}
+
+#[test]
+fn drag_clicks_counts_runs_for_primary_secondary_middle_and_back_with_expiry() {
+    let mut rt = Runtime::new(MultiClickState::default(), multi_click_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.double_click_interval = 0.3;
+    rt.frame(0.0);
+
+    for button in [
+        PointerButton::Primary,
+        PointerButton::Secondary,
+        PointerButton::Middle,
+        PointerButton::Back,
+    ] {
+        // Wait past interval so each button starts from a clean clock gap.
+        rt.frame(1.0);
+        // Single, double, triple, quadruple click chained within interval and <= 4 pt of prior press.
+        assert_eq!(click_button(&mut rt, button, 20.0, 20.0, 0.2), (1, 1), "{button:?} click 1");
+        assert_eq!(click_button(&mut rt, button, 24.0, 20.0, 0.2), (2, 2), "{button:?} click 2 at exact slop");
+        assert_eq!(click_button(&mut rt, button, 28.0, 24.0, 0.2), (3, 3), "{button:?} click 3 chains from last");
+        assert_eq!(click_button(&mut rt, button, 28.0, 24.0, 0.05), (4, 4), "{button:?} click 4");
+
+        // Time expiry resets to 1.
+        rt.frame(0.35);
+        assert_eq!(click_button(&mut rt, button, 28.0, 24.0, 0.05), (1, 1), "{button:?} time expiry");
+
+        // Distance expiry (> 4 pt on an axis) resets to 1.
+        assert_eq!(click_button(&mut rt, button, 32.5, 24.0, 0.05), (1, 1), "{button:?} x slop expiry");
+        assert_eq!(click_button(&mut rt, button, 32.5, 28.5, 0.05), (1, 1), "{button:?} y slop expiry");
+
+        // Moving to another element resets to 1.
+        assert_eq!(click_button(&mut rt, button, 32.5, 28.5, 0.05), (2, 2), "{button:?} double before switch");
+        if button != PointerButton::Back {
+            assert_eq!(click_button(&mut rt, button, 180.0, 20.0, 0.05), (1, 1), "{button:?} other element");
+            assert_eq!(click_button(&mut rt, button, 32.5, 28.5, 0.05), (1, 1), "{button:?} back to canvas");
+        }
+    }
+
+    // `on_double_press` stays strictly primary-only.
+    assert!(rt.state.double_presses >= 1, "primary double press must still fire");
+    rt.state.double_presses = 0;
+    rt.frame(1.0);
+    assert_eq!(click_button(&mut rt, PointerButton::Middle, 20.0, 20.0, 0.05), (1, 1));
+    assert_eq!(click_button(&mut rt, PointerButton::Middle, 20.0, 20.0, 0.05), (2, 2));
+    assert_eq!(click_button(&mut rt, PointerButton::Secondary, 20.0, 20.0, 0.05), (1, 1));
+    assert_eq!(click_button(&mut rt, PointerButton::Secondary, 20.0, 20.0, 0.05), (2, 2));
+    assert_eq!(rt.state.double_presses, 0, "non-primary double clicks must not fire on_double_press");
+    assert!(rt.state.secondary_presses >= 2, "stationary secondary double-clicks keep firing on_secondary_press");
+    assert!(!rt.state.presses.contains(&PointerButton::Secondary), "secondary clicks never invoke on_press");
+}
+
+#[test]
+fn drag_clicks_resets_when_alternating_buttons_or_hitting_non_drag_targets() {
+    let mut rt = Runtime::new(MultiClickState::default(), multi_click_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.double_click_interval = 0.5;
+    rt.frame(0.0);
+
+    // Direct alternation on the same element always reports 1.
+    assert_eq!(click_button(&mut rt, PointerButton::Primary, 30.0, 30.0, 0.05), (1, 1));
+    assert_eq!(click_button(&mut rt, PointerButton::Secondary, 30.0, 30.0, 0.05), (1, 1));
+    assert_eq!(click_button(&mut rt, PointerButton::Primary, 30.0, 30.0, 0.05), (1, 1));
+    assert_eq!(click_button(&mut rt, PointerButton::Middle, 30.0, 30.0, 0.05), (1, 1));
+    assert_eq!(click_button(&mut rt, PointerButton::Secondary, 30.0, 30.0, 0.05), (1, 1));
+    assert_eq!(click_button(&mut rt, PointerButton::Middle, 30.0, 30.0, 0.05), (1, 1));
+    assert_eq!(rt.state.double_presses, 0, "alternating buttons breaks pending primary double-press");
+
+    // Multi-click run on one button resets cleanly when switching to another.
+    assert_eq!(click_button(&mut rt, PointerButton::Middle, 30.0, 30.0, 0.05), (2, 2));
+    assert_eq!(click_button(&mut rt, PointerButton::Secondary, 30.0, 30.0, 0.05), (1, 1));
+    assert_eq!(click_button(&mut rt, PointerButton::Secondary, 30.0, 30.0, 0.05), (2, 2));
+    assert_eq!(click_button(&mut rt, PointerButton::Primary, 30.0, 30.0, 0.05), (1, 1));
+    assert_eq!(click_button(&mut rt, PointerButton::Primary, 30.0, 30.0, 0.05), (2, 2));
+
+    // Intervening click on empty viewport space resets middle and secondary runs.
+    rt.frame(1.0);
+    assert_eq!(click_button(&mut rt, PointerButton::Middle, 30.0, 30.0, 0.05), (1, 1));
+    rt.pointer_down(290.0, 190.0);
+    rt.pointer_up(290.0, 190.0);
+    rt.frame(0.05);
+    assert_eq!(click_button(&mut rt, PointerButton::Middle, 30.0, 30.0, 0.05), (1, 1));
+
+    // Intervening non-drag secondary/middle press on a primary-only element resets primary run.
+    rt.frame(1.0);
+    assert_eq!(click_button(&mut rt, PointerButton::Primary, 30.0, 140.0, 0.05), (1, 1));
+    rt.secondary_down(30.0, 140.0);
+    rt.secondary_up(30.0, 140.0);
+    rt.frame(0.05);
+    assert_eq!(click_button(&mut rt, PointerButton::Primary, 30.0, 140.0, 0.05), (1, 1));
+    rt.button_down(30.0, 140.0, PointerButton::Middle);
+    rt.button_up(30.0, 140.0, PointerButton::Middle);
+    rt.frame(0.05);
+    assert_eq!(click_button(&mut rt, PointerButton::Primary, 30.0, 140.0, 0.05), (1, 1));
+
+    // Chorded press of another button while holding middle breaks the click run.
+    rt.frame(1.0);
+    rt.button_down(30.0, 30.0, PointerButton::Middle);
+    rt.pointer_down(30.0, 30.0);
+    rt.pointer_up(30.0, 30.0);
+    rt.button_up(30.0, 30.0, PointerButton::Middle);
+    rt.frame(0.05);
+    assert_eq!(click_button(&mut rt, PointerButton::Middle, 30.0, 30.0, 0.05), (1, 1));
+
+    // Touch long-press secondary reports clicks == 1 and breaks any prior mouse secondary run.
+    rt.frame(1.0);
+    assert_eq!(click_button(&mut rt, PointerButton::Secondary, 30.0, 30.0, 0.05), (1, 1));
+    rt.state.drags.clear();
+    rt.core_mut().secondary_down_touch(30.0, 30.0);
+    rt.secondary_up(30.0, 30.0);
+    rt.frame(0.05);
+    assert!(rt.state.drags.iter().all(|d| d.2 == 1), "touch long-press secondary must report clicks == 1: {:?}", rt.state.drags);
+    assert_eq!(click_button(&mut rt, PointerButton::Secondary, 30.0, 30.0, 0.05), (1, 1));
+}
+
+#[test]
+fn drag_clicks_persists_across_down_move_up_and_resets_after_dragging_past_slop() {
+    let mut rt = Runtime::new(MultiClickState::default(), multi_click_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.double_click_interval = 0.5;
+    rt.frame(0.0);
+
+    for button in [PointerButton::Primary, PointerButton::Secondary, PointerButton::Middle] {
+        rt.frame(1.0);
+        // Click 1: stationary.
+        assert_eq!(click_button(&mut rt, button, 20.0, 20.0, 0.05), (1, 1), "{button:?}");
+
+        // Click 2: small jitter within CLICK_SLOP keeps clicks == 2 on Down/Move/Up AND keeps run alive.
+        rt.state.drags.clear();
+        rt.button_down(20.0, 20.0, button);
+        rt.pointer_move(23.0, 22.0);
+        rt.button_up(23.0, 22.0, button);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.drags,
+            [
+                (Phase::Down, button, 2, false),
+                (Phase::Move, button, 2, false),
+                (Phase::Up, button, 2, false),
+            ],
+            "{button:?} click 2 within slop"
+        );
+
+        // Click 3: drags past CLICK_SLOP — Down/Move/Up all report 3, secondary menu suppressed, next click resets to 1.
+        rt.state.drags.clear();
+        let sec_before = rt.state.secondary_presses;
+        rt.button_down(23.0, 22.0, button);
+        rt.pointer_move(40.0, 22.0);
+        rt.pointer_move(60.0, 35.0);
+        rt.button_up(60.0, 35.0, button);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.drags,
+            [
+                (Phase::Down, button, 3, false),
+                (Phase::Move, button, 3, false),
+                (Phase::Move, button, 3, false),
+                (Phase::Up, button, 3, false),
+            ],
+            "{button:?} triple-click drag"
+        );
+        if button == PointerButton::Secondary {
+            assert_eq!(rt.state.secondary_presses, sec_before, "secondary triple-click drag suppresses menu");
+        }
+        assert_eq!(click_button(&mut rt, button, 23.0, 22.0, 0.05), (1, 1), "{button:?} reset after drag past slop");
+
+        // Escape cancel on a double-click drag preserves clicks == 2 on cancelled Phase::Up.
+        rt.state.drags.clear();
+        rt.button_down(23.0, 22.0, button);
+        rt.pointer_move(50.0, 22.0);
+        rt.frame(0.05);
+        rt.physical_key_input(
+            crate::PhysicalInput::Key {
+                key: crate::PhysicalKeyCode::Escape,
+                mods: crate::Mods::default(),
+                pressed: true,
+                repeat: false,
+                text: None,
+                consumed_mods: Default::default(),
+            },
+            KeyEvent { key: crate::Key::Escape, mods: crate::Mods::default() },
+            None,
+        );
+        rt.frame(0.05);
+        assert_eq!(rt.state.drags.first(), Some(&(Phase::Down, button, 2, false)));
+        assert_eq!(rt.state.drags.last(), Some(&(Phase::Up, button, 2, true)));
+        rt.button_up(50.0, 22.0, button);
+        rt.frame(0.05);
+    }
+}

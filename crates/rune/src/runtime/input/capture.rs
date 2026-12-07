@@ -661,8 +661,8 @@ impl PointerState {
     pub(super) fn clear_tint(&mut self) { self.tint = Tint::Up; self.hover_dirty = true; }
 
     #[inline]
-    pub(super) fn press_click(&mut self, path: &str, now: f64, at: (f32, f32), interval: f64) -> u32 {
-        self.press_clicks.press(path, now, at, interval)
+    pub(super) fn press_click(&mut self, path: &str, button: PointerButton, now: f64, at: (f32, f32), interval: f64) -> u32 {
+        self.press_clicks.press_button(path, button, now, at, interval)
     }
 
     #[inline]

@@ -196,13 +196,14 @@ impl RuntimeCore {
         self.pointer.note_button_down(crate::PointerButton::Secondary);
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
-        if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { return; }
+        if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { self.pointer.clear_press_clicks(); return; }
         let activation = (!touch).then(|| self.classify_mouse_press());
         if starts_gesture { self.queue_any_press(crate::PointerButton::Secondary, x, y, touch, activation); }
         self.release_hover_hold();
         self.kbd.focus.step(focus_machine::FocusEvent::Pointed);
         self.dismiss_help();
         if let Some(i) = self.modal_blocking_point(x, y) {
+            self.pointer.clear_press_clicks();
             self.pointer.clear_tint();
             let modal = self.tree.nodes[i].handlers.modal.as_ref();
             let can_dismiss_outside = modal.is_some_and(|m| m.outside && m.dismiss.is_some());
@@ -245,24 +246,32 @@ impl RuntimeCore {
     /// ancestor under (x, y) opted into `PointerButton::Secondary` via [`El::pointer_buttons`]
     /// and has `on_drag`.
     fn secondary_drag_down(&mut self, x: f32, y: f32, touch: bool, activation: Option<crate::PressActivation>) -> bool {
-        if self.pointer.press.is_held() { return false; }
+        if self.pointer.press.is_held() {
+            self.pointer.clear_press_clicks();
+            return false;
+        }
         let hit = self.hit.top_hit(|id, r| self.hit_contains(id, r, x, y))
             .and_then(|id| self.tree.node_index.get(&id).copied());
         let Some(di) = std::iter::successors(hit, |&i| self.tree.nodes[i].parent)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
             .find(|&i| self.drags_with(i, crate::PointerButton::Secondary))
         else {
+            self.pointer.clear_press_clicks();
             return false;
         };
-        let n = &self.tree.nodes[di];
-        let d = self.down_drag(di, x, y, 1, touch);
-        let path = n.path.clone();
-        let drag_handler = n.handlers.on_drag.clone();
+        let now = self.now_clock();
+        let path = self.tree.nodes[di].path.clone();
+        let clicks = if touch {
+            self.pointer.clear_press_clicks();
+            1
+        } else {
+            self.pointer.press_click(&path, crate::PointerButton::Secondary, now, (x, y), self.double_click_interval)
+        };
+        let d = self.down_drag(di, x, y, clicks, touch);
+        let drag_handler = self.tree.nodes[di].handlers.on_drag.clone();
         if drag_handler.is_some() {
             self.frame.queue.push_press(Action::Drag(path.clone(), d, crate::PointerButton::Secondary), activation);
         }
-        self.pointer.clear_press_clicks();
-        let now = self.now_clock();
         let mut held = capture::Held::new(path, d, crate::PointerButton::Secondary, (x, y), now, false, None)
             .drag_handler(drag_handler)
             .activation(activation);

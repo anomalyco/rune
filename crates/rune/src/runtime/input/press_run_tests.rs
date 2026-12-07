@@ -28,3 +28,46 @@ fn clearing_or_moving_away_ends_the_run() {
     run.clear();
     assert_eq!(run.press("a", 0.3, (0.0, 0.0), 0.5), 1);
 }
+
+#[test]
+fn press_button_counts_per_button_and_resets_when_switching_buttons() {
+    use crate::PointerButton;
+
+    let mut run = PressRun::default();
+    for button in [
+        PointerButton::Primary,
+        PointerButton::Secondary,
+        PointerButton::Middle,
+        PointerButton::Back,
+    ] {
+        run.clear();
+        assert_eq!(run.press_button("canvas", button, 0.0, (10.0, 10.0), 0.5), 1, "{button:?}");
+        assert_eq!(run.press_button("canvas", button, 0.2, (12.0, 11.0), 0.5), 2, "{button:?}");
+        assert_eq!(run.press_button("canvas", button, 0.4, (14.0, 12.0), 0.5), 3, "{button:?}");
+    }
+
+    run.clear();
+    assert_eq!(run.press_button("canvas", PointerButton::Primary, 0.0, (10.0, 10.0), 0.5), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Secondary, 0.1, (10.0, 10.0), 0.5), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Primary, 0.2, (10.0, 10.0), 0.5), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Middle, 0.3, (10.0, 10.0), 0.5), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Middle, 0.4, (10.0, 10.0), 0.5), 2);
+    assert_eq!(run.press_button("canvas", PointerButton::Secondary, 0.45, (10.0, 10.0), 0.5), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Secondary, 0.5, (10.0, 10.0), 0.5), 2);
+    assert_eq!(run.press_button("canvas", PointerButton::Middle, 0.55, (10.0, 10.0), 0.5), 1);
+}
+
+#[test]
+fn press_button_resets_on_element_time_and_distance_expiry() {
+    use crate::PointerButton;
+
+    let mut run = PressRun::default();
+    for button in [PointerButton::Secondary, PointerButton::Middle] {
+        run.clear();
+        assert_eq!(run.press_button("a", button, 0.0, (10.0, 10.0), 0.3), 1);
+        assert_eq!(run.press_button("b", button, 0.1, (10.0, 10.0), 0.3), 1);
+        assert_eq!(run.press_button("b", button, 0.45, (10.0, 10.0), 0.3), 1);
+        assert_eq!(run.press_button("b", button, 0.55, (10.0 + CLICK_SLOP, 10.0), 0.3), 2);
+        assert_eq!(run.press_button("b", button, 0.65, (10.0 + 2.0 * CLICK_SLOP + 0.5, 10.0), 0.3), 1);
+    }
+}
