@@ -5,8 +5,8 @@ use std::rc::Rc;
 use rune::{El, LayoutHandler, Live, ScrollSpec, Spring, Tx, col, el, text};
 
 use super::handlers::{
-    DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler, StateAccess,
-    wire_item_handlers,
+    CanDropOntoFn, DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler,
+    StateAccess, wire_item_handlers,
 };
 pub use super::items::{
     DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup,
@@ -15,8 +15,9 @@ pub use super::items::{
 };
 use super::items::{
     DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, ItemStyleCtx, ScrollWrapOptions,
-    attach_drop_indicator, attach_item_press_handlers, build_ghost_el, collect_selected_ids_from,
-    flat_static_layout, grouped_static_layout, style_item_inner, wrap_with_scroll,
+    apply_item_slot_a11y, attach_drop_indicator, attach_item_press_handlers, build_ghost_el,
+    collect_selected_ids_from, flat_static_layout, grouped_static_layout, style_item_inner,
+    wrap_with_scroll,
 };
 use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::layout::SortableLayout;
@@ -51,6 +52,7 @@ pub(super) enum ListContent<S: 'static> {
 pub struct SortableList<S: 'static> {
     key: String,
     label: Option<String>,
+    tree: bool,
     pub(super) content: ListContent<S>,
     pub(super) virtual_opts: VirtualOptions<S>,
     gap: f32,
@@ -70,6 +72,7 @@ pub struct SortableList<S: 'static> {
     on_move: Option<MoveHandler<S>>,
     on_move_multi: Option<MultiMoveHandler<S>>,
     on_drop_onto: Option<DropOntoHandler<S>>,
+    can_drop_onto: Option<CanDropOntoFn<S>>,
     on_drag_start: Option<DragStartHandler<S>>,
     labels: Option<LabelsFn>,
 }
@@ -80,6 +83,7 @@ impl<S: 'static> SortableList<S> {
         Self {
             key: key.into(),
             label: None,
+            tree: false,
             content: ListContent::Flat(Vec::new()),
             virtual_opts: VirtualOptions::default(),
             gap: 4.0,
@@ -99,6 +103,7 @@ impl<S: 'static> SortableList<S> {
             on_move: None,
             on_move_multi: None,
             on_drop_onto: None,
+            can_drop_onto: None,
             on_drag_start: None,
             labels: None,
         }
@@ -107,6 +112,14 @@ impl<S: 'static> SortableList<S> {
     /// Accessible label for the list container.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// Switches container and item roles together between `"list"`/`"listitem"` (default `false`)
+    /// and `"tree"`/`"treeitem"` (`true`). Pair with [`SortableItem::level`],
+    /// [`SortableItem::expanded`], and optional [`SortableItem::position_in_set`].
+    pub fn tree(mut self, tree: bool) -> Self {
+        self.tree = tree;
         self
     }
 
@@ -256,6 +269,15 @@ impl<S: 'static> SortableList<S> {
         self
     }
 
+    /// Evaluates `f(state, dragged_ids, target_id)` live during target resolution (`Phase::Move`
+    /// and `Phase::Up` refresh) in both eager and virtual modes to allow or reject dropping onto
+    /// `target_id`. Enables drop-onto checks automatically while honoring per-item
+    /// `SortableItem::allow_drop_onto(false)` opt-outs.
+    pub fn can_drop_onto(mut self, f: impl Fn(&S, &[String], &str) -> bool + 'static) -> Self {
+        self.can_drop_onto = Some(Rc::new(f));
+        self
+    }
+
     /// Overrides the spring used for sibling displacement and drop settling in
     /// [`SortableDragPresentation::Lift`] (defaults to `kit.motion.control`).
     pub fn motion(mut self, spring: Spring) -> Self {
@@ -308,7 +330,7 @@ impl<S: 'static> SortableList<S> {
     }
 
     /// Called when a single- or multi-item pointer drag is released on the middle band of an item
-    /// with drop-onto enabled (via [`Self::allow_drop_onto`] or [`SortableItem::allow_drop_onto`]).
+    /// with drop-onto enabled (via [`Self::allow_drop_onto`], [`Self::can_drop_onto`], or [`SortableItem::allow_drop_onto`]).
     ///
     /// Does not invoke [`Self::on_move`] or [`Self::on_move_multi`].
     pub fn on_drop_onto(mut self, f: impl Fn(&mut S, SortableDropOnto) + 'static) -> Self {
@@ -388,6 +410,7 @@ impl<S: 'static> SortableList<S> {
             let built = build_virtual_list(
                 VirtualBuildArgs {
                     list_key: self.key.clone(),
+                    tree: self.tree,
                     gap: self.gap,
                     keyboard_mode: self.keyboard_mode,
                     presentation: self.presentation,
@@ -398,6 +421,7 @@ impl<S: 'static> SortableList<S> {
                     on_move: self.on_move,
                     on_move_multi: self.on_move_multi,
                     on_drop_onto: self.on_drop_onto,
+                    can_drop_onto: self.can_drop_onto,
                     on_drag_start: self.on_drag_start,
                     labels: self.labels,
                     measure: measure.clone(),
@@ -409,7 +433,7 @@ impl<S: 'static> SortableList<S> {
             );
             let mut list = col()
                 .key(self.key.clone())
-                .role("list")
+                .role(if self.tree { "tree" } else { "list" })
                 .w_full()
                 .gap(self.group_gap)
                 .motion(list_spring)
@@ -496,7 +520,7 @@ impl<S: 'static> SortableList<S> {
 
         let mut list = col()
             .key(self.key.clone())
-            .role("list")
+            .role(if self.tree { "tree" } else { "list" })
             .w_full()
             .gap(self.group_gap)
             .motion(list_spring)
@@ -664,8 +688,9 @@ impl<S: 'static> SortableList<S> {
             SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Indicator => true,
         };
 
+        let default_drop_onto = self.allow_drop_onto || self.can_drop_onto.is_some();
         for (index, item) in items.into_iter().enumerate() {
-            let allow_drop_onto = item.allow_drop_onto.unwrap_or(self.allow_drop_onto);
+            let allow_drop_onto = item.allow_drop_onto.unwrap_or(default_drop_onto);
             let rect = Live::new([0.0; 4]);
             measured_items.push(MeasuredItem {
                 id: item.id.clone(),
@@ -707,15 +732,13 @@ impl<S: 'static> SortableList<S> {
                 k,
             );
 
-            let mut slot = el()
-                .key(item_key(&self.key, &item.id))
-                .role("listitem")
-                .label(item.label.clone())
-                .focus_selected(item.selected)
-                .position_in_set(index + 1, count)
-                .w_full()
-                .drawn_rect_into(&rect)
-                .child(inner);
+            let mut slot = apply_item_slot_a11y(
+                el().key(item_key(&self.key, &item.id)), self.tree, item.label.clone(),
+                item.selected, item.level, item.expanded, item.position_in_set, (index + 1, count),
+            )
+            .w_full()
+            .drawn_rect_into(&rect)
+            .child(inner);
 
             slot = attach_item_press_handlers(slot, item.on_press, item.on_double_press);
 
@@ -734,6 +757,7 @@ impl<S: 'static> SortableList<S> {
                         item_id: item.id,
                         item_label: item.label,
                         drag_ids,
+                        draggable: item.draggable,
                         held,
                         is_kbd_lifted,
                         keyboard_mode: self.keyboard_mode,
@@ -742,6 +766,7 @@ impl<S: 'static> SortableList<S> {
                         on_move: &self.on_move,
                         on_move_multi: &self.on_move_multi,
                         on_drop_onto: &self.on_drop_onto,
+                        can_drop_onto: &self.can_drop_onto,
                         on_drag_start: &self.on_drag_start,
                         labels: &self.labels,
                         measure,

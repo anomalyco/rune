@@ -116,6 +116,28 @@ impl SortableState {
         }
     }
 
+    pub(crate) fn resolve_gap_only_virtual(
+        &mut self,
+        point_y: f32,
+        resolve_gap: impl FnOnce(usize, &str, &[String], f32) -> ResolvedDragTarget,
+    ) {
+        if let SortablePhase::PointerDragging { item_id, from_index, target, .. } = &mut self.phase
+        {
+            match resolve_gap(*from_index, item_id, &self.dragged_ids, point_y) {
+                ResolvedDragTarget::Gap { target: resolved, noop } => {
+                    self.target_noop = noop;
+                    self.drop_onto = None;
+                    *target = resolved;
+                }
+                ResolvedDragTarget::OntoItem { target_id, target_group } => {
+                    self.target_noop = true;
+                    self.drop_onto = Some(DropOntoTarget { target_id, target_group });
+                    *target = None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn step_pointer_move_virtual(
         &mut self,
         point: [f32; 2],

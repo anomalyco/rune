@@ -10,7 +10,7 @@ use super::auto_scroll::{AutoScrollConfig, MAX_AUTO_SCROLL_DT, can_auto_scroll, 
 use super::labels::LabelsFn;
 use super::layout::{
     ResolvedDragTarget, SortableLayout, find_item_rect, is_multi_move_noop,
-    multi_gap_to_destination_index, resolve_drag_target_with_drop_onto,
+    multi_gap_to_destination_index, resolve_drag_target, resolve_drag_target_with_drop_onto,
 };
 pub(crate) use super::types::PointerCommit;
 use super::types::{DropOntoTarget, ReleaseGuard};
@@ -511,6 +511,39 @@ impl SortableState {
     ) {
         if point[0].is_finite() && point[1].is_finite() {
             let _ = self.update_pointer_drag_target(point, false, layout, drop_onto_flags);
+        }
+    }
+
+    /// Removes the pending drop-onto target candidate so a live `can_drop_onto` predicate can be
+    /// evaluated against `&S` without exposing an unvalidated target.
+    pub(super) fn take_drop_onto_candidate(&mut self) -> Option<DropOntoTarget> {
+        self.drop_onto.take()
+    }
+
+    /// Restores a `can_drop_onto`-approved drop-onto candidate onto the active pointer drag.
+    pub(super) fn restore_drop_onto_candidate(&mut self, candidate: DropOntoTarget) {
+        if let SortablePhase::PointerDragging { target, .. } = &mut self.phase {
+            self.target_noop = true;
+            self.drop_onto = Some(candidate);
+            *target = None;
+        }
+    }
+
+    /// Falls back to gap / group-header target resolution after `can_drop_onto` rejects an item.
+    pub(crate) fn resolve_gap_only(&mut self, point: [f32; 2], layout: &SortableLayout) {
+        if let SortablePhase::PointerDragging { from_group, from_index, target, .. } =
+            &mut self.phase
+        {
+            let (resolved, noop) = resolve_drag_target(
+                layout,
+                from_group.as_deref(),
+                *from_index,
+                &self.dragged_ids,
+                point[1],
+            );
+            self.target_noop = noop;
+            self.drop_onto = None;
+            *target = resolved;
         }
     }
 
