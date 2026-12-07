@@ -41,8 +41,8 @@ impl SyntaxTheme {
         s[Syntax::Function as usize] = paint(255.0);
         s[Syntax::Property as usize] = paint(15.0);
         s[Syntax::Punctuation as usize] = c.text_muted;
-        s[Syntax::Inserted as usize] = c.success.icon;
-        s[Syntax::Deleted as usize] = c.danger.icon;
+        s[Syntax::Inserted as usize] = k.role_color(crate::TextRole::Added);
+        s[Syntax::Deleted as usize] = k.role_color(crate::TextRole::Removed);
         s[Syntax::Heading as usize] = paint(335.0);
         s[Syntax::Link as usize] = paint(225.0);
         s[Syntax::Operator as usize] = c.text_muted.mix(c.text_base, 0.5);

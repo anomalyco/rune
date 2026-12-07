@@ -299,6 +299,8 @@ pub use tokens::kit::Motion;
 pub use tokens::kit::Palette;
 pub use tokens::kit::Radius;
 pub use tokens::kit::StateColors;
+pub use tokens::kit::TextRole;
+pub use tokens::kit::TextRoles;
 pub use tokens::kit::Type;
 pub use tokens::metrics::ButtonMetrics;
 pub use tokens::metrics::BySize;

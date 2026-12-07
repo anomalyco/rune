@@ -146,8 +146,8 @@ impl Look {
             header_bg: c.layer_01,
             hover: k.alpha(c.text_base, if dark { 0.06 } else { 0.035 }),
             hover_motion: k.motion.hover,
-            add: tints(c.success.icon, c.success.fg),
-            del: tints(c.danger.icon, c.danger.fg),
+            add: tints(k.role_color(crate::TextRole::Added), k.roles.added.unwrap_or(c.success.fg)),
+            del: tints(k.role_color(crate::TextRole::Removed), k.roles.removed.unwrap_or(c.danger.fg)),
             gap_bg: tint(bg, info, if dark { 0.1 } else { 0.06 }),
             empty_bg: tint(bg, c.text_base, if dark { 0.03 } else { 0.025 }),
             selected: tint(bg, info, if dark { 0.2 } else { 0.14 }),
@@ -161,7 +161,7 @@ impl Look {
             version: 0,
         };
         let mut h = std::hash::DefaultHasher::new();
-        for c in [look.bg, look.text, look.add.bar, look.del.bar, look.accent, look.header_bg] {
+        for c in [look.bg, look.text, look.add.bar, look.add.count, look.del.bar, look.del.count, look.accent, look.header_bg] {
             [c.r, c.g, c.b, c.a].map(f32::to_bits).hash(&mut h);
         }
         look.font.hash(&mut h);
@@ -206,3 +206,7 @@ impl Look {
         (digits as f32 * self.adv + 16.0).ceil()
     }
 }
+
+#[cfg(test)]
+#[path = "look_tests.rs"]
+mod tests;

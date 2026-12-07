@@ -249,6 +249,7 @@ fn build(dark: bool) -> Kit {
         popover_escape: false,
         forced: None,
         metrics: rune_kit::Metrics::default(),
+        roles: rune_kit::TextRoles::default(),
     }
 }
 
