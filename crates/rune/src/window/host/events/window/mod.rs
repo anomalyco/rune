@@ -22,6 +22,10 @@ impl Host {
         if crate::window::host::window_script::drops(self.window_script.is_some(), &event) {
             return;
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if matches!(event, WindowEvent::Destroyed) {
+            self.cancel_wayland_flash();
+        }
         if self.poll_gpu_loss() {
             match crate::window::host::gpu_loss::classify_latched_window_event(&event) {
                 crate::window::host::gpu_loss::LatchedEvent::Close => self.close_requested(event_loop),

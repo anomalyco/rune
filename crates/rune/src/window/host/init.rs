@@ -117,6 +117,7 @@ pub(super) struct HostInit {
     pub(super) fit_height: bool,
     pub(super) float_on_open: bool,
     pub(super) app_id: Option<String>,
+    pub(super) flash_wait: Option<std::time::Duration>,
     pub(super) transient: crate::window::spec::TransientSpec,
     pub(super) open_inactive: bool,
     pub(super) open_as: crate::windows::OpenAs,
@@ -198,6 +199,7 @@ impl Host {
             app.open, app.keep_running, app.release_gpu, app.prewarm_effects, app.fit_content_height, app.float_on_open,
         );
         let app_id = app.app_id.take();
+        let flash_wait = app.flash_wait;
         let transient = std::mem::take(&mut app.transient);
         let (open_inactive, open_as, chrome, titlebar, resize_edges) = (app.open_inactive, app.open_as, app.chrome, app.titlebar, app.resize_edges);
         let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_reopen, on_power, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
@@ -331,6 +333,7 @@ impl Host {
             fit_height,
             float_on_open,
             app_id,
+            flash_wait,
             transient,
             open_inactive,
             open_as,
@@ -399,6 +402,7 @@ impl Host {
             fit_height,
             float_on_open,
             app_id,
+            flash_wait,
             transient,
             open_inactive,
             open_as,
@@ -572,6 +576,9 @@ impl Host {
             open_at_start,
             float_on_open,
             app_id,
+            flash_wait,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            deferred_flash_close: Default::default(),
             transient,
             open_inactive,
             reopen,

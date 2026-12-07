@@ -158,6 +158,12 @@ pub(in crate::window) struct Host {
     /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     pub(in crate::window) app_id: Option<String>,
+    /// `App::flash_wait`: bounded Wayland wait for `flash(true)` before programmatic close/quit.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(in crate::window) flash_wait: Option<std::time::Duration>,
+    /// Deferred programmatic close waiting for an in-flight Wayland `flash(true)` confirmation.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) deferred_flash_close: crate::platform::wayland::flash::CloseDefer,
     pub(in crate::window) transient: crate::window::spec::TransientSpec,
     /// `App::open_inactive`: the first open leaves focus where it is.
     pub(in crate::window) open_inactive: bool,

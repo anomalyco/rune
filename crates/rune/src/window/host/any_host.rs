@@ -46,6 +46,8 @@ impl AnyHost for Host {
         false
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn reconcile_wayland_flash(&mut self, el: &ActiveEventLoop, mode: crate::platform::wayland::flash::FlashReconcile) -> bool { self.in_turn(|h| h.reconcile_wayland_flash_in_turn(el, mode)) }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn primary_selection_lost(&mut self) {
         #[cfg(target_os = "linux")]
         self.app.rt_mut().primary_selection_lost();

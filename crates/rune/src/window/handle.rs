@@ -368,7 +368,7 @@ impl WindowHandle {
     /// pacing; no-op when closed, headless, or on web (`false` still clears live hidden windows).
     /// Windows flashes twice (`FLASHW_TRAY`, skipped when foreground or in Focus Assist) and stops
     /// on `false` (`FLASHW_STOP`); elsewhere uses winit's `request_user_attention(Informational)` /
-    /// `None` (macOS Dock bounce, X11 urgency hint, Wayland `xdg_activation_v1` attention).
+    /// `None` (macOS Dock, X11 urgency, Wayland `xdg_activation_v1`; see [`App::flash_wait`](crate::App::flash_wait)).
     pub fn flash(&self, on: bool) {
         #[cfg(not(target_arch = "wasm32"))]
         self.send(move |slot| WakeEvent::Flash(slot, on));

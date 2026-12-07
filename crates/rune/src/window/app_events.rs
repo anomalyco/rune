@@ -541,6 +541,7 @@ impl Windows {
     /// logout does: the OS may end the process next. With `hide`, every window leaves the screen
     /// first, so the quit looks done the moment it starts and the hooks run unseen.
     pub(super) fn quit(&mut self, event_loop: &ActiveEventLoop, ending: bool, hide: bool) {
+        self.cancel_wayland_flash_for_session_end(event_loop);
         let was_cleanup_active = self.quit_cleanup.is_active();
         let cleanup_step = abort_quit_cleanup_hosts(&mut self.quit_cleanup);
         if quit_hosts(
@@ -686,10 +687,14 @@ impl Windows {
     /// The app was reopened: every `on_reopen` hook runs, then, unless one handled it or the
     /// app is an accessory, the default brings back a window when none shows (`reopen::target`).
     pub(super) fn reopen(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let flash_quit_pending = self.deferred_flash_quit.is_pending();
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let flash_quit_pending = false;
         if should_suppress_reopen(
             crate::quit::quitting(),
             event_loop.exiting(),
-            self.quit_cleanup.is_active(),
+            self.quit_cleanup.is_active() || flash_quit_pending,
         ) {
             #[cfg(target_os = "linux")]
             crate::open_url::instance::reopen_done();

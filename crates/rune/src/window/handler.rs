@@ -382,6 +382,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // is reconciled before the loop sleeps.
             if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays() || host.has_pending_focus_window())
                 || crate::quit::cleanup::has_pending_quit()
+                || this.needs_wayland_flash_cleanup()
             {
                 this.cleanup(event_loop);
             }
@@ -456,6 +457,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             return;
         }
         let _handling = crate::quit::handling();
+        self.reset_wayland_flash_wait();
         self.quit_cleanup.on_exiting();
         crate::marks::mark("loop.exiting");
         #[cfg(not(target_arch = "wasm32"))]

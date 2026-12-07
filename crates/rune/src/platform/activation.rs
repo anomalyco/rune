@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use wayland_backend::client::{Backend, ObjectId, WaylandError};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -36,6 +37,11 @@ use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::drop::watch::destroy_globals;
 use crate::time::Instant;
 
+mod flash;
+mod slot;
+
+pub(crate) use slot::ActivatorSlot;
+
 /// Result of one activation action or non-blocking poll step for a Wayland window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -49,6 +55,7 @@ pub(crate) enum Outcome {
 enum TokenOwner {
     Window(Attempt),
     ExternalLink(Attempt),
+    Flash(Attempt),
 }
 
 #[derive(Default)]
@@ -57,6 +64,8 @@ struct QueueState {
     seats: HashMap<u32, WlSeat>,
     completed_window: Vec<(Attempt, String)>,
     completed_links: Vec<(Attempt, String)>,
+    completed_flash_tokens: Vec<(Attempt, String)>,
+    completed_flash_syncs: Vec<Attempt>,
     tearing_down: bool,
 }
 
@@ -142,6 +151,7 @@ impl Dispatch<XdgActivationTokenV1, TokenOwner> for QueueState {
             match *owner {
                 TokenOwner::Window(attempt) => state.completed_window.push((attempt, token)),
                 TokenOwner::ExternalLink(attempt) => state.completed_links.push((attempt, token)),
+                TokenOwner::Flash(attempt) => state.completed_flash_tokens.push((attempt, token)),
             }
         }
     }
@@ -211,106 +221,6 @@ impl Wire for TokenWire<'_> {
     }
 }
 
-/// Per-window Wayland `xdg_activation_v1` slot: unbound until first activation, then either
-/// bound or marked unavailable so compositors without `xdg_activation_v1` never repeat roundtrips.
-#[derive(Default)]
-pub(crate) enum ActivatorSlot {
-    #[default]
-    Unbound,
-    Ready(Box<Activator>),
-    Unavailable,
-}
-
-impl ActivatorSlot {
-    fn ensure(&mut self, window: &Window) -> Option<&mut Activator> {
-        if matches!(self, Self::Unbound) {
-            *self = match Activator::new(window) {
-                Some(activator) => Self::Ready(Box::new(activator)),
-                None => Self::Unavailable,
-            };
-        }
-        match self {
-            Self::Ready(activator) => Some(activator),
-            Self::Unbound | Self::Unavailable => None,
-        }
-    }
-
-    pub(crate) fn request_activation(
-        &mut self,
-        window: &Window,
-        token: Option<String>,
-        input: Option<(InputContext, Option<ObjectId>)>,
-        app_id: Option<&str>,
-        allow_async_token: bool,
-        now: Instant,
-    ) -> Outcome {
-        let no_explicit_token = token.is_none();
-        let Some(activator) = self.ensure(window) else {
-            return if no_explicit_token { Outcome::RequestAttention } else { Outcome::Handled };
-        };
-        activator.request_activation(token, input, app_id, allow_async_token, now)
-    }
-
-    pub(crate) fn request_external_link(
-        &mut self,
-        window: &Window,
-        link: Link,
-        input: Option<(InputContext, Option<ObjectId>)>,
-        allow_async_token: bool,
-        now: Instant,
-    ) -> Vec<(Link, Option<String>)> {
-        if !allow_async_token {
-            return vec![(link, None)];
-        }
-        let Some(activator) = self.ensure(window) else {
-            return vec![(link, None)];
-        };
-        activator.request_external_link(link, input, allow_async_token, now)
-    }
-
-    pub(crate) fn poll(&mut self, now: Instant) -> Outcome {
-        match self {
-            Self::Ready(activator) => activator.poll(now),
-            Self::Unbound | Self::Unavailable => Outcome::Handled,
-        }
-    }
-
-    pub(crate) fn poll_external_links(&mut self, now: Instant) -> Vec<(Link, Option<String>)> {
-        match self {
-            Self::Ready(activator) => activator.poll_external_links(now),
-            Self::Unbound | Self::Unavailable => Vec::new(),
-        }
-    }
-
-    pub(crate) fn flush_external_links(&mut self) -> Vec<(Link, Option<String>)> {
-        match self {
-            Self::Ready(activator) => activator.flush_external_links(),
-            Self::Unbound | Self::Unavailable => Vec::new(),
-        }
-    }
-
-    pub(crate) fn cancel(&mut self) {
-        if let Self::Ready(activator) = self {
-            activator.cancel();
-        }
-    }
-
-    pub(crate) fn needs_wake_on_read(&self) -> bool {
-        matches!(self, Self::Ready(activator) if activator.needs_wake_on_read())
-    }
-
-    pub(crate) fn has_pending_events(&self) -> bool {
-        matches!(self, Self::Ready(activator) if activator.has_pending_events())
-    }
-
-    pub(crate) fn deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Ready(activator) => activator.deadline(),
-            Self::Unbound | Self::Unavailable => None,
-        }
-    }
-}
-
 /// One window's activation binding, made on first use and kept with the window.
 pub(crate) struct Activator {
     conn: Connection,
@@ -324,6 +234,9 @@ pub(crate) struct Activator {
     pending_token: Option<(Attempt, XdgActivationTokenV1)>,
     link_queue: ExternalLinkQueue<Link>,
     pending_link_tokens: Vec<(Attempt, XdgActivationTokenV1)>,
+    flash_machine: crate::platform::wayland::flash::State,
+    pending_flash_token: Option<(Attempt, XdgActivationTokenV1)>,
+    pending_flash_sync: Option<(Attempt, WlCallback)>,
     dead: bool,
 }
 
@@ -387,6 +300,9 @@ impl Activator {
             pending_token: None,
             link_queue: ExternalLinkQueue::default(),
             pending_link_tokens: Vec::new(),
+            flash_machine: crate::platform::wayland::flash::State::Idle,
+            pending_flash_token: None,
+            pending_flash_sync: None,
             dead: false,
         })
     }
@@ -742,8 +658,9 @@ impl Activator {
         self.apply_effects(effects, None, None)
     }
 
-    /// Cancels any in-flight token request without activating or requesting user attention.
+    /// Cancels any in-flight activation or flash request without requesting user attention.
     pub fn cancel(&mut self) {
+        self.cancel_flash();
         if !self.machine.is_pending() {
             return;
         }
@@ -752,7 +669,10 @@ impl Activator {
     }
 
     pub fn needs_wake_on_read(&self) -> bool {
-        (self.machine.is_pending() || self.link_queue.has_pending()) && !self.dead
+        (self.machine.is_pending()
+            || self.link_queue.has_pending()
+            || self.flash_machine.is_pending())
+            && !self.dead
     }
 
     pub fn has_pending_events(&self) -> bool {
@@ -760,10 +680,10 @@ impl Activator {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        match (self.machine.deadline(), self.link_queue.deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [self.machine.deadline(), self.link_queue.deadline(), self.flash_machine.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 
@@ -781,6 +701,7 @@ impl Drop for Activator {
         for (_, token) in self.pending_link_tokens.drain(..) {
             token.destroy();
         }
+        self.drop_flash_proxies();
         let seats: Vec<WlSeat> = self.state.seats.drain().map(|(_, s)| s).collect();
         for seat in seats {
             release_seat(&self.conn, seat);
