@@ -32,7 +32,7 @@ index 621eea4..fd5a64e 100644
          })
      }
 diff --git a/src/dx12/command.rs b/src/dx12/command.rs
-index 9e90e26..b0a7c9b 100644
+index 9e90e26..ffd8251 100644
 --- a/src/dx12/command.rs
 +++ b/src/dx12/command.rs
 @@ -19,6 +19,168 @@ use crate::{
@@ -111,8 +111,8 @@ index 9e90e26..b0a7c9b 100644
 +/// allocation forever (for example, NVIDIA `nvwgf2umx.dll` keeps multi-MiB
 +/// driver slabs committed after a single busy frame). Releasing all
 +/// encoder-owned command-list references and the allocator lets the driver
-+/// return that memory once no external references (such as `Queue::submit`'s
-+/// `temp_lists` scratch slot before the next submit) remain.
++/// return that memory immediately (`Queue::submit` clears its `temp_lists`
++/// scratch slot right after `ExecuteCommandLists` returns).
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub(super) enum AllocatorTrimState {
 +    /// Normal steady-state or growing usage: reuse the current allocator.
@@ -222,7 +222,7 @@ index 9e90e26..b0a7c9b 100644
          while self.pass.dirty_root_elements != 0 {
              let list = self.list.as_ref().unwrap();
              let index = self.pass.dirty_root_elements.trailing_zeros();
-@@ -383,28 +549,139 @@ impl super::CommandEncoder {
+@@ -383,28 +549,140 @@ impl super::CommandEncoder {
  
          (t, buffer)
      }
@@ -288,8 +288,9 @@ index 9e90e26..b0a7c9b 100644
 +                    }
 +                    self.intermediate_copy_bufs.clear();
 +                    // Drop all encoder-owned command-list references bound to the old
-+                    // allocator BEFORE replacing `self.allocator` (note `Queue::submit`
-+                    // retains cloned refs in `temp_lists` until the next submit).
++                    // allocator BEFORE replacing `self.allocator` (`Queue::submit` clears
++                    // its temporary cloned refs in `temp_lists` right after
++                    // `ExecuteCommandLists` returns).
 +                    for cmd_buf in command_buffers {
 +                        drop(cmd_buf);
 +                    }
@@ -368,7 +369,7 @@ index 9e90e26..b0a7c9b 100644
                  self.device.CreateCommandList(
                      0,
                      Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
-@@ -412,7 +689,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -412,7 +690,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      None,
                  )
              }
@@ -383,7 +384,7 @@ index 9e90e26..b0a7c9b 100644
          };
  
          if let Some(label) = label {
-@@ -425,28 +708,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -425,28 +709,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
          self.end_of_pass_timer_query = None;
  
          self.list = Some(list);
@@ -426,7 +427,7 @@ index 9e90e26..b0a7c9b 100644
      }
  
      unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
-@@ -501,6 +789,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -501,6 +790,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      .unwrap()
                      .ResourceBarrier(&self.temp.barriers)
              };
@@ -435,7 +436,7 @@ index 9e90e26..b0a7c9b 100644
          }
      }
  
-@@ -600,19 +890,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -600,19 +891,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      .unwrap()
                      .ResourceBarrier(&self.temp.barriers)
              };
@@ -460,7 +461,7 @@ index 9e90e26..b0a7c9b 100644
      }
  
      unsafe fn copy_buffer_to_buffer<T>(
-@@ -624,6 +919,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -624,6 +920,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          T: Iterator<Item = crate::BufferCopy>,
      {
          let list = self.list.as_ref().unwrap();
@@ -468,7 +469,7 @@ index 9e90e26..b0a7c9b 100644
          for r in regions {
              unsafe {
                  list.CopyBufferRegion(
-@@ -634,7 +930,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -634,7 +931,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      r.size.get(),
                  )
              };
@@ -478,7 +479,7 @@ index 9e90e26..b0a7c9b 100644
      }
  
      unsafe fn copy_texture_to_texture<T>(
-@@ -647,6 +945,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -647,6 +946,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          T: Iterator<Item = crate::TextureCopy>,
      {
          let list = self.list.as_ref().unwrap();
@@ -486,7 +487,7 @@ index 9e90e26..b0a7c9b 100644
  
          for r in regions {
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
-@@ -676,7 +975,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -676,7 +976,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      Some(&src_box),
                  )
              };
@@ -496,7 +497,7 @@ index 9e90e26..b0a7c9b 100644
      }
  
      unsafe fn copy_buffer_to_texture<T>(
-@@ -688,6 +989,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -688,6 +990,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          T: Iterator<Item = crate::BufferTextureCopy>,
      {
          let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
@@ -504,7 +505,7 @@ index 9e90e26..b0a7c9b 100644
  
          for naive_copy_region in regions {
              let is_offset_aligned = naive_copy_region.buffer_layout.offset % offset_alignment == 0;
-@@ -744,7 +1046,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -744,7 +1047,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      Some(&src_box),
                  )
              };
@@ -514,7 +515,7 @@ index 9e90e26..b0a7c9b 100644
      }
  
      unsafe fn copy_texture_to_buffer<T>(
-@@ -781,6 +1085,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -781,6 +1086,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe {
                  list.CopyTextureRegion(&dst_location, 0, 0, 0, &src_location, Some(&src_box))
              };
@@ -522,7 +523,7 @@ index 9e90e26..b0a7c9b 100644
          };
  
          let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
-@@ -1399,7 +1704,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1399,7 +1705,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              .special_constants
              .as_ref()
              .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
@@ -531,7 +532,7 @@ index 9e90e26..b0a7c9b 100644
              .draw;
          unsafe {
              self.list.as_ref().unwrap().ExecuteIndirect(
-@@ -1438,7 +1743,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1438,7 +1744,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              .special_constants
              .as_ref()
              .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
@@ -540,7 +541,7 @@ index 9e90e26..b0a7c9b 100644
              .draw_indexed;
          unsafe {
              self.list.as_ref().unwrap().ExecuteIndirect(
-@@ -1460,7 +1765,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1460,7 +1766,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          self.prepare_dispatch([0; 3]);
          let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 =
              self.list.as_ref().unwrap().cast().unwrap();
@@ -549,7 +550,7 @@ index 9e90e26..b0a7c9b 100644
              panic!("Feature `MESH_SHADING` not enabled");
          };
          unsafe {
-@@ -1478,7 +1783,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1478,7 +1784,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          unsafe { self.prepare_draw(0, 0) };
          unsafe {
              self.list.as_ref().unwrap().ExecuteIndirect(
@@ -558,7 +559,7 @@ index 9e90e26..b0a7c9b 100644
                  max_count,
                  &buffer.resource,
                  offset,
-@@ -1498,7 +1803,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1498,7 +1804,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          unsafe { self.prepare_draw(0, 0) };
          unsafe {
              self.list.as_ref().unwrap().ExecuteIndirect(
@@ -567,7 +568,7 @@ index 9e90e26..b0a7c9b 100644
                  max_count,
                  &buffer.resource,
                  offset,
-@@ -1518,7 +1823,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1518,7 +1824,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          self.prepare_dispatch([0; 3]);
          let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 =
              self.list.as_ref().unwrap().cast().unwrap();
@@ -576,7 +577,7 @@ index 9e90e26..b0a7c9b 100644
              panic!("Feature `MESH_SHADING` not enabled");
          };
          unsafe {
-@@ -1598,7 +1903,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1598,7 +1904,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              .special_constants
              .as_ref()
              .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
@@ -585,7 +586,7 @@ index 9e90e26..b0a7c9b 100644
              .dispatch;
          unsafe {
              self.list.as_ref().unwrap().ExecuteIndirect(
-@@ -1866,3 +2171,395 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1866,3 +2172,523 @@ impl crate::CommandEncoder for super::CommandEncoder {
          unreachable!("Ray tracing pipelines not supported")
      }
  }
@@ -979,6 +980,134 @@ index 9e90e26..b0a7c9b 100644
 +        assert!(encoder.shared.drain.is_removed());
 +        assert_eq!(encoder.allocator.as_raw(), recreated_ptr);
 +        assert_eq!(encoder.free_lists.len(), spike_lists);
++    }
++
++    #[test]
++    fn temp_lists_clear_hysteresis_avoids_churn_and_shrinks_after_spike() {
++        let floor = super::super::TEMP_LISTS_RETAIN_CAPACITY;
++        let mut lists: Vec<Option<Direct3D12::ID3D12CommandList>> = Vec::new();
++
++        // Steady small submit stays below floor and is never shrunk.
++        lists.resize_with(8, || None);
++        let small_cap = lists.capacity();
++        super::super::clear_temp_lists(&mut lists);
++        assert!(lists.is_empty());
++        assert_eq!(lists.capacity(), small_cap);
++
++        // Steady submit right above floor (70 in cap 128) does not thrash.
++        lists.reserve_exact(128);
++        lists.resize_with(70, || None);
++        let mid_cap = lists.capacity();
++        super::super::clear_temp_lists(&mut lists);
++        assert!(lists.is_empty());
++        assert_eq!(lists.capacity(), mid_cap);
++
++        // Hysteresis holds capacity while usage is above cap / 4 (32 * 4 == 128).
++        lists.resize_with(32, || None);
++        super::super::clear_temp_lists(&mut lists);
++        assert!(lists.is_empty());
++        assert_eq!(lists.capacity(), mid_cap);
++
++        // Dropping below cap / 4 shrinks back to the retained floor.
++        lists.resize_with(4, || None);
++        super::super::clear_temp_lists(&mut lists);
++        assert!(lists.is_empty());
++        assert!(lists.capacity() <= floor);
++
++        // Massive spike steps down smoothly to 2x usage, then back to floor on empty submit.
++        lists.reserve_exact(1024);
++        lists.resize_with(1000, || None);
++        super::super::clear_temp_lists(&mut lists);
++        assert!(lists.is_empty());
++        assert!(lists.capacity() >= 1000);
++
++        lists.resize_with(100, || None);
++        super::super::clear_temp_lists(&mut lists);
++        assert!(lists.is_empty());
++        assert!(lists.capacity() <= 200);
++
++        super::super::clear_temp_lists(&mut lists);
++        assert!(lists.is_empty());
++        assert!(lists.capacity() <= floor);
++    }
++
++    #[test]
++    fn dx12_queue_submit_clears_temp_lists_and_shrinks_after_spike() {
++        use crate::{CommandEncoder as _, Device as _, Queue as _};
++        let Some((_instance, open, mut encoder)) = open_test_encoder() else {
++            return;
++        };
++
++        // SAFETY: creating a fence on a live DX12 device with no external handles.
++        let fence = unsafe { open.device.create_fence() }.unwrap();
++        let mut fence_value = 0u64;
++
++        let submit_and_reset = |encoder: &mut super::super::CommandEncoder,
++                                lists: usize,
++                                fence_value: &mut u64| {
++            let mut buffers = Vec::with_capacity(lists);
++            for _ in 0..lists {
++                // SAFETY: encoder is closed before `begin_encoding` and open before `end_encoding`.
++                unsafe {
++                    encoder.begin_encoding(None).unwrap();
++                    buffers.push(encoder.end_encoding().unwrap());
++                }
++            }
++            let refs: Vec<&super::super::CommandBuffer> = buffers.iter().collect();
++            *fence_value += 1;
++            // SAFETY: all command buffers belong to `open.device` and are closed.
++            unsafe {
++                open.queue
++                    .submit(&refs, &[], (&fence, *fence_value))
++                    .unwrap();
++            }
++            // `temp_lists` must drop all cloned COM refs immediately after `submit` returns,
++            // before waiting for the GPU or submitting another frame.
++            assert!(
++                open.queue.temp_lists.lock().is_empty(),
++                "Queue::temp_lists must be empty right after ExecuteCommandLists returns"
++            );
++            // SAFETY: queue is live and idle wait retires all submitted command buffers.
++            unsafe { open.queue.wait_for_idle() }.unwrap();
++            // SAFETY: GPU execution has completed and all buffers are returned.
++            unsafe { encoder.reset_all(buffers.into_iter()) };
++        };
++
++        let floor = super::super::TEMP_LISTS_RETAIN_CAPACITY;
++        let spike_lists = floor + 16;
++        let initial_ptr = encoder.allocator.as_raw();
++        submit_and_reset(&mut encoder, spike_lists, &mut fence_value);
++        assert!(open.queue.temp_lists.lock().capacity() >= spike_lists);
++
++        // Next small submit clears and shrinks `temp_lists` capacity back to `floor`.
++        submit_and_reset(&mut encoder, 1, &mut fence_value);
++        assert!(open.queue.temp_lists.lock().capacity() <= floor);
++
++        // Complete cooldown across submitted frames so the final frame recreates the allocator
++        // with zero `ID3D12CommandList` refs left in `Queue::temp_lists`.
++        for _ in 2..=COOLDOWN_RESETS {
++            submit_and_reset(&mut encoder, 1, &mut fence_value);
++        }
++        assert_ne!(encoder.allocator.as_raw(), initial_ptr);
++        assert!(encoder.free_lists.is_empty());
++        assert!(open.queue.temp_lists.lock().is_empty());
++
++        // On a removed device, `submit` returns `DeviceError::Lost` and leaves `temp_lists` empty.
++        // SAFETY: encoder is closed before `begin_encoding` and open before `end_encoding`.
++        let buf = unsafe {
++            encoder.begin_encoding(None).unwrap();
++            encoder.end_encoding().unwrap()
++        };
++        open.queue.drain.mark_removed();
++        fence_value += 1;
++        // SAFETY: `buf` is closed and owned by this test; `drain` is marked removed.
++        let err = unsafe { open.queue.submit(&[&buf], &[], (&fence, fence_value)) };
++        assert!(matches!(err, Err(crate::DeviceError::Lost)));
++        assert!(open.queue.temp_lists.lock().is_empty());
++        // SAFETY: `buf` was never submitted after removal.
++        unsafe { encoder.reset_all(core::iter::once(buf)) };
++        // SAFETY: fence is no longer referenced by any submission.
++        unsafe { open.device.destroy_fence(fence) };
 +    }
 +}
 diff --git a/src/dx12/dcomp.rs b/src/dx12/dcomp.rs
@@ -1456,7 +1585,7 @@ index fdb63bc..62e0a77 100644
 +    }
 +}
 diff --git a/src/dx12/mod.rs b/src/dx12/mod.rs
-index 285d635..082fb02 100644
+index 285d635..eacb518 100644
 --- a/src/dx12/mod.rs
 +++ b/src/dx12/mod.rs
 @@ -92,7 +92,7 @@ mod suballocation;
@@ -1984,10 +2113,30 @@ index 285d635..082fb02 100644
          });
  
          Ok(())
-@@ -1768,6 +2130,14 @@ impl crate::Surface for Surface {
+@@ -1768,6 +2130,34 @@ impl crate::Surface for Surface {
      }
  }
  
++/// Rune: retained `Queue::temp_lists` slot capacity floor after a burst submit.
++/// Normal frames submit a handful of command lists; a spike above this ceiling shrinks
++/// with hysteresis once usage drops below a quarter of allocated capacity.
++const TEMP_LISTS_RETAIN_CAPACITY: usize = 64;
++
++/// Rune: clears `Queue::temp_lists` immediately after `ExecuteCommandLists` returns so no
++/// cloned `ID3D12CommandList` COM reference stays pinned across an idle pause (which would
++/// otherwise retain a recreated `ID3D12CommandAllocator` until the next submit), and shrinks
++/// oversized capacity with 4x/2x hysteresis to avoid realloc churn on workloads near the floor.
++fn clear_temp_lists(temp_lists: &mut Vec<Option<Direct3D12::ID3D12CommandList>>) {
++    let used = temp_lists.len();
++    temp_lists.clear();
++    let shrink_trigger = used
++        .saturating_mul(4)
++        .max(TEMP_LISTS_RETAIN_CAPACITY);
++    if temp_lists.capacity() > shrink_trigger {
++        temp_lists.shrink_to(used.saturating_mul(2).max(TEMP_LISTS_RETAIN_CAPACITY));
++    }
++}
++
 +impl Queue {
 +    fn device_removed(&self) -> bool {
 +        let mut device: Option<Direct3D12::ID3D12Device> = None;
@@ -1999,10 +2148,14 @@ index 285d635..082fb02 100644
  impl crate::Queue for Queue {
      type A = Api;
  
-@@ -1777,6 +2147,18 @@ impl crate::Queue for Queue {
+@@ -1777,12 +2167,20 @@ impl crate::Queue for Queue {
          _surface_textures: &[&Texture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
      ) -> Result<(), crate::DeviceError> {
+-        let mut temp_lists = self.temp_lists.lock();
+-        temp_lists.clear();
+-        for cmd_buf in command_buffers {
+-            temp_lists.push(Some(cmd_buf.raw.clone().into()));
 +        // Rune: skip `ExecuteCommandLists` once removed. On software adapters with drain markers,
 +        // also check `idle_fence` so a removal before the first poll does not queue untracked
 +        // lists; hardware adapters pay only the atomic load (zero COM calls or marker reads).
@@ -2013,12 +2166,14 @@ index 285d635..082fb02 100644
 +        {
 +            self.drain.mark_removed();
 +            return Err(crate::DeviceError::Lost);
-+        }
+         }
+ 
++        let mut temp_lists = self.temp_lists.lock();
 +
-         let mut temp_lists = self.temp_lists.lock();
-         temp_lists.clear();
-         for cmd_buf in command_buffers {
-@@ -1790,25 +2172,48 @@ impl crate::Queue for Queue {
+         // Drain caller-staged waits before ExecuteCommandLists so the
+         // GPU queue blocks on each foreign signal before running our
+         // command lists. D3D12 queue commands are FIFO - Wait calls
+@@ -1790,25 +2188,64 @@ impl crate::Queue for Queue {
          {
              let mut waits = self.pending_waits.lock();
              for (fence, value) in waits.drain(..) {
@@ -2038,6 +2193,15 @@ index 285d635..082fb02 100644
 +            return Err(crate::DeviceError::Lost);
 +        }
 +
++        // Rune: populate after wait/drain checks so early `DeviceError::Lost` returns never
++        // clone or retain `ID3D12CommandList` COM refs in `temp_lists`.
++        temp_lists.clear();
++        temp_lists.extend(
++            command_buffers
++                .iter()
++                .map(|cmd_buf| Some(cmd_buf.raw.clone().into())),
++        );
++
          {
              profiling::scope!("ID3D12CommandQueue::ExecuteCommandLists");
              unsafe { self.raw.ExecuteCommandLists(&temp_lists) }
@@ -2045,6 +2209,13 @@ index 285d635..082fb02 100644
  
 -        unsafe { self.raw.Signal(&signal_fence.raw, signal_value) }
 -            .into_device_result("Signal fence")?;
++        // Rune: per the D3D12 spec, `ExecuteCommandLists` reads `ppCommandLists` synchronously
++        // during the call and takes internal runtime/queue ownership for GPU execution. The
++        // caller's `command_buffers` slice still owns a live ref for every list, so dropping our
++        // temporary clones here only decrements refcount from >= 2 to >= 1 (safe even on a
++        // removed WARP device) and prevents pinning a recreated `ID3D12CommandAllocator`.
++        clear_temp_lists(&mut temp_lists);
++
 +        if let Err(err) =
 +            unsafe { self.raw.Signal(&signal_fence.raw, signal_value) }.into_device_result("Signal fence")
 +        {
@@ -2072,33 +2243,35 @@ index 285d635..082fb02 100644
              }
          }
  
-@@ -1838,9 +2243,22 @@ impl crate::Queue for Queue {
+@@ -1838,9 +2275,24 @@ impl crate::Queue for Queue {
          };
  
          profiling::scope!("IDXGISwapchain3::Present");
 -        unsafe { sc.raw.Present(interval, flags) }
 -            .ok()
 -            .into_device_result("Present")?;
-+        let dirty = core::mem::take(&mut sc.dirty);
-+        if dirty.is_empty() {
++        let res = if sc.dirty.is_empty() {
 +            unsafe { sc.raw.Present(interval, flags) }
 +                .ok()
-+                .into_device_result("Present")?;
++                .into_device_result("Present")
 +        } else {
 +            let params = Dxgi::DXGI_PRESENT_PARAMETERS {
-+                DirtyRectsCount: dirty.len() as u32,
-+                pDirtyRects: dirty.as_ptr().cast_mut(),
++                DirtyRectsCount: sc.dirty.len() as u32,
++                pDirtyRects: sc.dirty.as_ptr().cast_mut(),
 +                pScrollRect: core::ptr::null_mut(),
 +                pScrollOffset: core::ptr::null_mut(),
 +            };
-+            unsafe { sc.raw.Present1(interval, flags, &params) }
++            let r = unsafe { sc.raw.Present1(interval, flags, &params) }
 +                .ok()
-+                .into_device_result("Present1")?;
-+        }
++                .into_device_result("Present1");
++            sc.dirty.clear();
++            r
++        };
++        res?;
  
          Ok(())
      }
-@@ -1851,18 +2269,51 @@ impl crate::Queue for Queue {
+@@ -1851,18 +2303,51 @@ impl crate::Queue for Queue {
      }
  
      unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {

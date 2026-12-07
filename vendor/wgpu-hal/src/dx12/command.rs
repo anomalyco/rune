@@ -91,8 +91,8 @@ impl SubmissionStats {
 /// allocation forever (for example, NVIDIA `nvwgf2umx.dll` keeps multi-MiB
 /// driver slabs committed after a single busy frame). Releasing all
 /// encoder-owned command-list references and the allocator lets the driver
-/// return that memory once no external references (such as `Queue::submit`'s
-/// `temp_lists` scratch slot before the next submit) remain.
+/// return that memory immediately (`Queue::submit` clears its `temp_lists`
+/// scratch slot right after `ExecuteCommandLists` returns).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AllocatorTrimState {
     /// Normal steady-state or growing usage: reuse the current allocator.
@@ -611,8 +611,9 @@ impl super::CommandEncoder {
                     }
                     self.intermediate_copy_bufs.clear();
                     // Drop all encoder-owned command-list references bound to the old
-                    // allocator BEFORE replacing `self.allocator` (note `Queue::submit`
-                    // retains cloned refs in `temp_lists` until the next submit).
+                    // allocator BEFORE replacing `self.allocator` (`Queue::submit` clears
+                    // its temporary cloned refs in `temp_lists` right after
+                    // `ExecuteCommandLists` returns).
                     for cmd_buf in command_buffers {
                         drop(cmd_buf);
                     }
@@ -2561,5 +2562,133 @@ mod allocator_trim_tests {
         assert!(encoder.shared.drain.is_removed());
         assert_eq!(encoder.allocator.as_raw(), recreated_ptr);
         assert_eq!(encoder.free_lists.len(), spike_lists);
+    }
+
+    #[test]
+    fn temp_lists_clear_hysteresis_avoids_churn_and_shrinks_after_spike() {
+        let floor = super::super::TEMP_LISTS_RETAIN_CAPACITY;
+        let mut lists: Vec<Option<Direct3D12::ID3D12CommandList>> = Vec::new();
+
+        // Steady small submit stays below floor and is never shrunk.
+        lists.resize_with(8, || None);
+        let small_cap = lists.capacity();
+        super::super::clear_temp_lists(&mut lists);
+        assert!(lists.is_empty());
+        assert_eq!(lists.capacity(), small_cap);
+
+        // Steady submit right above floor (70 in cap 128) does not thrash.
+        lists.reserve_exact(128);
+        lists.resize_with(70, || None);
+        let mid_cap = lists.capacity();
+        super::super::clear_temp_lists(&mut lists);
+        assert!(lists.is_empty());
+        assert_eq!(lists.capacity(), mid_cap);
+
+        // Hysteresis holds capacity while usage is above cap / 4 (32 * 4 == 128).
+        lists.resize_with(32, || None);
+        super::super::clear_temp_lists(&mut lists);
+        assert!(lists.is_empty());
+        assert_eq!(lists.capacity(), mid_cap);
+
+        // Dropping below cap / 4 shrinks back to the retained floor.
+        lists.resize_with(4, || None);
+        super::super::clear_temp_lists(&mut lists);
+        assert!(lists.is_empty());
+        assert!(lists.capacity() <= floor);
+
+        // Massive spike steps down smoothly to 2x usage, then back to floor on empty submit.
+        lists.reserve_exact(1024);
+        lists.resize_with(1000, || None);
+        super::super::clear_temp_lists(&mut lists);
+        assert!(lists.is_empty());
+        assert!(lists.capacity() >= 1000);
+
+        lists.resize_with(100, || None);
+        super::super::clear_temp_lists(&mut lists);
+        assert!(lists.is_empty());
+        assert!(lists.capacity() <= 200);
+
+        super::super::clear_temp_lists(&mut lists);
+        assert!(lists.is_empty());
+        assert!(lists.capacity() <= floor);
+    }
+
+    #[test]
+    fn dx12_queue_submit_clears_temp_lists_and_shrinks_after_spike() {
+        use crate::{CommandEncoder as _, Device as _, Queue as _};
+        let Some((_instance, open, mut encoder)) = open_test_encoder() else {
+            return;
+        };
+
+        // SAFETY: creating a fence on a live DX12 device with no external handles.
+        let fence = unsafe { open.device.create_fence() }.unwrap();
+        let mut fence_value = 0u64;
+
+        let submit_and_reset = |encoder: &mut super::super::CommandEncoder,
+                                lists: usize,
+                                fence_value: &mut u64| {
+            let mut buffers = Vec::with_capacity(lists);
+            for _ in 0..lists {
+                // SAFETY: encoder is closed before `begin_encoding` and open before `end_encoding`.
+                unsafe {
+                    encoder.begin_encoding(None).unwrap();
+                    buffers.push(encoder.end_encoding().unwrap());
+                }
+            }
+            let refs: Vec<&super::super::CommandBuffer> = buffers.iter().collect();
+            *fence_value += 1;
+            // SAFETY: all command buffers belong to `open.device` and are closed.
+            unsafe {
+                open.queue
+                    .submit(&refs, &[], (&fence, *fence_value))
+                    .unwrap();
+            }
+            // `temp_lists` must drop all cloned COM refs immediately after `submit` returns,
+            // before waiting for the GPU or submitting another frame.
+            assert!(
+                open.queue.temp_lists.lock().is_empty(),
+                "Queue::temp_lists must be empty right after ExecuteCommandLists returns"
+            );
+            // SAFETY: queue is live and idle wait retires all submitted command buffers.
+            unsafe { open.queue.wait_for_idle() }.unwrap();
+            // SAFETY: GPU execution has completed and all buffers are returned.
+            unsafe { encoder.reset_all(buffers.into_iter()) };
+        };
+
+        let floor = super::super::TEMP_LISTS_RETAIN_CAPACITY;
+        let spike_lists = floor + 16;
+        let initial_ptr = encoder.allocator.as_raw();
+        submit_and_reset(&mut encoder, spike_lists, &mut fence_value);
+        assert!(open.queue.temp_lists.lock().capacity() >= spike_lists);
+
+        // Next small submit clears and shrinks `temp_lists` capacity back to `floor`.
+        submit_and_reset(&mut encoder, 1, &mut fence_value);
+        assert!(open.queue.temp_lists.lock().capacity() <= floor);
+
+        // Complete cooldown across submitted frames so the final frame recreates the allocator
+        // with zero `ID3D12CommandList` refs left in `Queue::temp_lists`.
+        for _ in 2..=COOLDOWN_RESETS {
+            submit_and_reset(&mut encoder, 1, &mut fence_value);
+        }
+        assert_ne!(encoder.allocator.as_raw(), initial_ptr);
+        assert!(encoder.free_lists.is_empty());
+        assert!(open.queue.temp_lists.lock().is_empty());
+
+        // On a removed device, `submit` returns `DeviceError::Lost` and leaves `temp_lists` empty.
+        // SAFETY: encoder is closed before `begin_encoding` and open before `end_encoding`.
+        let buf = unsafe {
+            encoder.begin_encoding(None).unwrap();
+            encoder.end_encoding().unwrap()
+        };
+        open.queue.drain.mark_removed();
+        fence_value += 1;
+        // SAFETY: `buf` is closed and owned by this test; `drain` is marked removed.
+        let err = unsafe { open.queue.submit(&[&buf], &[], (&fence, fence_value)) };
+        assert!(matches!(err, Err(crate::DeviceError::Lost)));
+        assert!(open.queue.temp_lists.lock().is_empty());
+        // SAFETY: `buf` was never submitted after removal.
+        unsafe { encoder.reset_all(core::iter::once(buf)) };
+        // SAFETY: fence is no longer referenced by any submission.
+        unsafe { open.device.destroy_fence(fence) };
     }
 }

@@ -2130,6 +2130,26 @@ impl crate::Surface for Surface {
     }
 }
 
+/// Rune: retained `Queue::temp_lists` slot capacity floor after a burst submit.
+/// Normal frames submit a handful of command lists; a spike above this ceiling shrinks
+/// with hysteresis once usage drops below a quarter of allocated capacity.
+const TEMP_LISTS_RETAIN_CAPACITY: usize = 64;
+
+/// Rune: clears `Queue::temp_lists` immediately after `ExecuteCommandLists` returns so no
+/// cloned `ID3D12CommandList` COM reference stays pinned across an idle pause (which would
+/// otherwise retain a recreated `ID3D12CommandAllocator` until the next submit), and shrinks
+/// oversized capacity with 4x/2x hysteresis to avoid realloc churn on workloads near the floor.
+fn clear_temp_lists(temp_lists: &mut Vec<Option<Direct3D12::ID3D12CommandList>>) {
+    let used = temp_lists.len();
+    temp_lists.clear();
+    let shrink_trigger = used
+        .saturating_mul(4)
+        .max(TEMP_LISTS_RETAIN_CAPACITY);
+    if temp_lists.capacity() > shrink_trigger {
+        temp_lists.shrink_to(used.saturating_mul(2).max(TEMP_LISTS_RETAIN_CAPACITY));
+    }
+}
+
 impl Queue {
     fn device_removed(&self) -> bool {
         let mut device: Option<Direct3D12::ID3D12Device> = None;
@@ -2160,10 +2180,6 @@ impl crate::Queue for Queue {
         }
 
         let mut temp_lists = self.temp_lists.lock();
-        temp_lists.clear();
-        for cmd_buf in command_buffers {
-            temp_lists.push(Some(cmd_buf.raw.clone().into()));
-        }
 
         // Drain caller-staged waits before ExecuteCommandLists so the
         // GPU queue blocks on each foreign signal before running our
@@ -2187,10 +2203,26 @@ impl crate::Queue for Queue {
             return Err(crate::DeviceError::Lost);
         }
 
+        // Rune: populate after wait/drain checks so early `DeviceError::Lost` returns never
+        // clone or retain `ID3D12CommandList` COM refs in `temp_lists`.
+        temp_lists.clear();
+        temp_lists.extend(
+            command_buffers
+                .iter()
+                .map(|cmd_buf| Some(cmd_buf.raw.clone().into())),
+        );
+
         {
             profiling::scope!("ID3D12CommandQueue::ExecuteCommandLists");
             unsafe { self.raw.ExecuteCommandLists(&temp_lists) }
         }
+
+        // Rune: per the D3D12 spec, `ExecuteCommandLists` reads `ppCommandLists` synchronously
+        // during the call and takes internal runtime/queue ownership for GPU execution. The
+        // caller's `command_buffers` slice still owns a live ref for every list, so dropping our
+        // temporary clones here only decrements refcount from >= 2 to >= 1 (safe even on a
+        // removed WARP device) and prevents pinning a recreated `ID3D12CommandAllocator`.
+        clear_temp_lists(&mut temp_lists);
 
         if let Err(err) =
             unsafe { self.raw.Signal(&signal_fence.raw, signal_value) }.into_device_result("Signal fence")
