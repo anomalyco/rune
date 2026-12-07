@@ -329,16 +329,20 @@ pub(in crate::runtime) fn emit_line_fills(instances: &mut Vec<Instance>, fills: 
         let Some((t0, b0)) = layout.line_span(fill.start as usize, fill.end as usize, line_px) else {
             continue;
         };
-        let top = origin[1] + t0 * tk;
-        let bot = origin[1] + b0 * tk;
+        let ox = fill.outset_x * s * tk;
+        let oy = fill.outset_y * s * tk;
+        let top = origin[1] + t0 * tk - oy;
+        let bot = origin[1] + b0 * tk + oy;
         let height = bot - top;
         if height <= 0.0 || top + glide[1] >= clip[3] || bot + glide[1] <= clip[1] {
             continue;
         }
+        let fill_x = x0 - ox;
+        let fill_w = box_w + 2.0 * ox;
         if let Some(bg) = fill.bg {
-            let radius = (fill.radius * s * tk).min(box_w.min(height) * 0.5);
+            let radius = (fill.radius * s * tk).min(fill_w.min(height) * 0.5);
             instances.push(rect_inst(
-                [x0 + glide[0], top + glide[1], box_w, height],
+                [fill_x + glide[0], top + glide[1], fill_w, height],
                 premul(bg, o, srgb),
                 radius,
                 clip,
@@ -350,7 +354,7 @@ pub(in crate::runtime) fn emit_line_fills(instances: &mut Vec<Instance>, fills: 
             let inset_y = (if tk == 1.0 { (2.0 * s).round() } else { 2.0 * s * tk }).min(height * 0.25);
             let bar_h = (height - 2.0 * inset_y).max(1.0).min(height);
             instances.push(rect_inst(
-                [x0 + glide[0], top + inset_y + glide[1], bar_w, bar_h],
+                [fill_x + glide[0], top + inset_y + glide[1], bar_w, bar_h],
                 premul(color, o, srgb),
                 bar_w * 0.5,
                 clip,
