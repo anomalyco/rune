@@ -53,7 +53,7 @@ pub(in crate::runtime) struct ModalScope {
 /// Sequential Tab-order sort key for node `i`: positive `tab_index` values ascending before
 /// document-order (`tab_index <= 0`) nodes, tie-broken by tree index.
 #[inline]
-fn tab_sort_key(nodes: &[Node], i: usize) -> (i32, usize) {
+pub(in crate::runtime) fn tab_sort_key(nodes: &[Node], i: usize) -> (i32, usize) {
     let n = nodes[i].focus.order;
     (if n > 0 { n } else { i32::MAX }, i)
 }
@@ -183,7 +183,7 @@ fn is_landmark(nodes: &[Node], i: usize) -> bool {
 }
 
 /// Node `j` is node `i` or inside it.
-fn path_inside(nodes: &[Node], j: usize, i: usize) -> bool {
+pub(in crate::runtime) fn path_inside(nodes: &[Node], j: usize, i: usize) -> bool {
     let (p, root) = (nodes[j].path.as_str(), nodes[i].path.as_str());
     p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
 }

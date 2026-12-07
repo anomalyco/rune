@@ -218,7 +218,7 @@ fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold
         directional, selected, reveal_selected, selected_row, preserve_on_press, ring, ring_radius,
         within, ring_off, flat_within, within_keyboard, ring_for, default, press_on_return, highlight,
         fill, border, follows, return_to, below, hover_below, wheel_dismiss, set_value, step,
-        step_limit, key_up, key, key_preview, caret_browsing,
+        step_limit, key_up, key, key_preview, caret_browsing, caret_row_stops,
     } = &**b;
     a.physical.is_some() == physical.is_some()
         && a.focus_lost.is_some() == focus_lost.is_some()
@@ -259,6 +259,7 @@ fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold
         && a.key.is_some() == key.is_some()
         && a.key_preview.is_some() == key_preview.is_some()
         && a.caret_browsing == *caret_browsing
+        && a.caret_row_stops == *caret_row_stops
 }
 
 fn same_modal(a: &Option<crate::el::ModalSpec>, b: &Option<crate::el::ModalSpec>) -> bool {

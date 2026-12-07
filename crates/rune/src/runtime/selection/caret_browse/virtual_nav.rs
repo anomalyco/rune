@@ -45,13 +45,18 @@ impl RuntimeCore {
         out
     }
 
-    /// Mounted selectable text nodes belonging to `host` inside row `row_key` of `list_path`.
-    fn mounted_row_texts(&self, host: usize, list_path: &str, row_key: &str) -> Vec<usize> {
-        let Some(list_node) = self.live(list_path) else {
-            return Vec::new();
-        };
+    /// Mounted direct row node for `row_key` inside virtual list `list_path`, if live.
+    pub(super) fn mounted_row_node(&self, list_path: &str, row_key: &str) -> Option<usize> {
+        let list_node = self.live(list_path)?;
         let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
-        let Some(row_node) = self.tree.direct_child_by_path(list_node, self.tree.nodes.len(), &row_path) else {
+        self.tree
+            .direct_child_by_path(list_node, self.tree.nodes.len(), &row_path)
+            .filter(|&r| !self.subtree_exiting(r))
+    }
+
+    /// Mounted selectable text nodes belonging to `host` inside row `row_key` of `list_path`.
+    pub(super) fn mounted_row_texts(&self, host: usize, list_path: &str, row_key: &str) -> Vec<usize> {
+        let Some(row_node) = self.mounted_row_node(list_path, row_key) else {
             return Vec::new();
         };
         let row_end = self.tree.subtree_end(row_node);
@@ -514,7 +519,7 @@ impl RuntimeCore {
         }
     }
 
-    fn scroll_and_mount_virtual_row(
+    pub(super) fn scroll_and_mount_virtual_row(
         &mut self,
         app: &mut dyn AppDriver,
         list_path: &str,

@@ -84,6 +84,10 @@ pub(crate) struct FocusSpec {
     /// [`crate::El::caret_browsing`]: opt-in keyboard caret browsing on selectable text or a
     /// `selection_group(true)` container.
     pub caret_browsing: bool,
+    /// [`crate::El::caret_row_stops`]: opt-in per-row `Tab` / `Shift+Tab` caret stops inside a
+    /// `selection_group(true).caret_browsing(true)` host, interleaved with each row's focusable
+    /// controls and inline links.
+    pub caret_row_stops: bool,
 }
 
 impl crate::cold::Empty for FocusSpec {
@@ -127,6 +131,7 @@ impl crate::cold::Empty for FocusSpec {
         key: None,
         key_preview: None,
         caret_browsing: false,
+        caret_row_stops: false,
     };
 }
 
@@ -337,6 +342,40 @@ impl El {
     pub fn tab_always(mut self, enabled: bool) -> Self {
         if enabled || !self.cold.focus.is_empty() {
             self.cold_mut().focus.tab_always = enabled;
+        }
+        self
+    }
+    /// Gives each selectable message/row inside a [`El::selection_group`] with
+    /// [`El::caret_browsing`] its own `Tab` / `Shift+Tab` caret stop while keeping keyboard focus
+    /// on the group host and preserving cross-row `Shift`-arrow / `Home` / `End` / `PageUp` /
+    /// `PageDown` selection and copy (including `virtual_document_copy`).
+    ///
+    /// - `Tab` and `Shift+Tab` are focus traversal only: when a selection is active, `Tab`
+    ///   collapses to its trailing edge before moving forward and `Shift+Tab` collapses to its
+    ///   leading edge before moving backward.
+    /// - Focusable controls and inline links inside a mounted row are interleaved immediately after
+    ///   that row's caret stop in document order (and visited in reverse on `Shift+Tab`).
+    /// - Inside `virtual_rows` / `virtualize` lists, unmounted rows are scrolled in and mounted on
+    ///   demand, and non-selectable rows without focusable controls are skipped.
+    /// - Publishes the landed row's caret via AccessKit `TextSelection` (offset 0 on the row's
+    ///   first text run) and sets `active_descendant` on the host when no explicit
+    ///   [`El::active_descendant`] is set (plus the web accessibility focus proxy mirror).
+    ///
+    /// Off (`false`) by default so single-stop `caret_browsing(true)` documents stay unchanged.
+    ///
+    /// ```
+    /// use rune::{El, col, text};
+    ///
+    /// let _transcript: El = col()
+    ///     .selection_group(true)
+    ///     .caret_browsing(true)
+    ///     .caret_row_stops(true)
+    ///     .child(text("First message").selectable(true))
+    ///     .child(text("Second message").selectable(true));
+    /// ```
+    pub fn caret_row_stops(mut self, on: bool) -> Self {
+        if on || !self.cold.focus.is_empty() {
+            self.cold_mut().focus.caret_row_stops = on;
         }
         self
     }

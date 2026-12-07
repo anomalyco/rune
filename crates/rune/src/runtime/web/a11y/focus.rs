@@ -21,6 +21,7 @@ impl RuntimeCore {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (
             self.tree.nodes[h].id.0,
+            self.a11y_caret_active_descendant(h).map(|r| self.tree.nodes[r].id.0),
             self.tree.nodes[ai].path.as_str(),
             a,
             self.tree.nodes[fi].path.as_str(),
@@ -62,6 +63,7 @@ impl RuntimeCore {
                         {
                             o.insert("fti".into(), json!(ti));
                         }
+                        self.web_attach_caret_selection(i, o);
                     }
                     item.to_string()
                 }
@@ -156,10 +158,16 @@ impl RuntimeCore {
         if let Some(cc) = aria.column_count { o.insert("cc".into(), json!(cc)); }
         if let Some(ri) = aria.row_index { o.insert("ri".into(), json!(ri)); }
         if let Some(ci) = aria.column_index { o.insert("ci".into(), json!(ci)); }
+        self.web_attach_caret_selection(i, &mut o);
+        Value::Object(o)
+    }
+
+    fn web_attach_caret_selection(&self, host: usize, o: &mut serde_json::Map<String, Value>) {
+        let n = &self.tree.nodes[host];
         if n.input.is_none() && self.is_caret_browsing_node(n) {
             o.insert("ro".into(), json!(true));
             if let Some((h, ai, a_byte, fi, f_byte)) = self.caret_browse_endpoints()
-                && h == i
+                && h == host
                 && let (Some(a_spec), Some(f_spec)) = (self.tree.nodes[ai].text.as_deref(), self.tree.nodes[fi].text.as_deref())
             {
                 let a_u16 = clean_slice(a_spec, 0, a_byte).encode_utf16().count();
@@ -172,6 +180,5 @@ impl RuntimeCore {
                 }));
             }
         }
-        Value::Object(o)
     }
 }

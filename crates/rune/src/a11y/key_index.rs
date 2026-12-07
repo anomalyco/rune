@@ -101,7 +101,9 @@ impl<'a> Relations<'a> {
     /// Indexed equivalent of [`RuntimeCore::a11y_active_descendant`]: `i`'s own subtree first,
     /// falling back to `live_named(None, key)`.
     pub(super) fn active_descendant(&self, rt: &RuntimeCore, i: usize) -> Option<usize> {
-        let key = rt.tree.nodes[i].a11y.more.as_deref()?.active.as_deref()?;
+        let Some(key) = rt.tree.nodes[i].a11y.more.as_deref().and_then(|m| m.active.as_deref()) else {
+            return rt.a11y_caret_active_descendant(i);
+        };
         let index = self.get_index(rt);
         let end = index.ends[i];
         index
