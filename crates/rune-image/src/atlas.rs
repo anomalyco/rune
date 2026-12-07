@@ -399,10 +399,11 @@ impl ImageAtlas {
     /// generation, remains on frame 0 (static), and needs no overflow relocation.
     #[doc(hidden)]
     pub fn all_shown_current(&self) -> bool {
-        self.slots.values().all(|s| {
+        self.slots.iter().all(|(&(id, _), s)| {
             !s.shown
                 || (s.frame == 0
                     && !s.relocate
+                    && !self.starts.contains_key(&id)
                     && s.live
                         .upgrade()
                         .is_some_and(|i| i.generation.load(Ordering::Acquire) == s.generation))

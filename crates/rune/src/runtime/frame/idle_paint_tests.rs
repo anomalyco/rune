@@ -128,6 +128,7 @@ fn quiet_repaint_splices_dirty_versioned_shape_bit_identically_across_len_transi
             |r| r.frame(0.065),
         );
         let paint_after_hold = rt.core().paint_count();
+        let build_gen_after_hold = rt.core().tree.build_gen;
         assert_eq!(paint_after_hold, paint_before + 1, "Hold step paints once");
         assert!(rt.core().has_dirty_versioned_shape());
 
@@ -138,9 +139,14 @@ fn quiet_repaint_splices_dirty_versioned_shape_bit_identically_across_len_transi
             "rev={next_rev}: expected fast in-place splice without second full build"
         );
         assert_eq!(
+            rt.core().tree.build_gen,
+            build_gen_after_hold,
+            "rev={next_rev}: splice must not execute a second full build()"
+        );
+        assert_eq!(
             rt.core().paint_count(),
-            paint_after_hold,
-            "rev={next_rev}: splice must not trigger a second full PaintKeep cycle"
+            paint_after_hold + 1,
+            "rev={next_rev}: splice must advance cycles.paint for web/renderer cache safety"
         );
         assert!(!rt.core().has_dirty_versioned_shape());
 
@@ -632,5 +638,272 @@ fn quiet_repaint_splice_shifts_subsequent_surface_and_shader_indices() {
         rt.core().element_shaders()[0].layer_instance,
         tail_idx,
         "ElementShaderDraw::layer_instance must shift back by -delta"
+    );
+}
+#[test]
+fn quiet_repaint_inside_opacity_layer_falls_back_cleanly_across_empty_transitions() {
+    struct St {
+        tick: u32,
+        rev: Rc<Cell<u64>>,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let rev = Rc::clone(&st.rev);
+        let chart = crate::memo("opacity-chart", 0u8, move || {
+            let r = Rc::clone(&rev);
+            el().key("chart")
+                .size(100.0, 24.0)
+                .shape_with_rev(rev, move |[_w, h], _, sh| draw_bars(r.get(), h, sh))
+        });
+        col()
+            .key("root")
+            .size(200.0, 120.0)
+            .child(el().key("hdr").size(20.0 + st.tick as f32, 12.0).fill(BG))
+            // `open_node_layers` resets `pinh.paint_opacity = 1.0` inside this isolated layer;
+            // `in_open_layer` must track `!layers.is_empty()` so 0 <-> 1 and 0 <-> 4 transitions
+            // fall back cleanly instead of skipping/corrupting layer folding.
+            .child(col().key("fade-wrap").size(100.0, 24.0).opacity(0.5).child(chart))
+    }
+
+    // Start empty (rev 4 -> 0 bars), then 0 -> 1 (rev 0), 1 -> 0 (rev 4), 0 -> 4 (rev 1), 4 -> 0 (rev 4).
+    let rev = Rc::new(Cell::new(4u64));
+    let mut rt = Runtime::new(
+        St { tick: 0, rev: Rc::clone(&rev) },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().set_paint_keep_force_copy(true);
+    rt.frame(0.0);
+
+    for (step, next_rev) in [0u64, 4, 1, 4].into_iter().enumerate() {
+        let tick = (step + 1) as u32;
+        rev.set(next_rev);
+        rt.update(|st, tx| {
+            tx.instant();
+            st.tick = tick;
+        });
+        RuntimeCore::with_passive_shape_mode_in(
+            &mut rt,
+            Runtime::core_mut,
+            PassiveShapeMode::Hold,
+            |r| r.frame(0.06),
+        );
+        assert!(rt.core_mut().repaint_dirty_versioned_shapes());
+        assert!(
+            !rt.core().paint.fast.last_repaint_spliced,
+            "step={step} rev={next_rev}: empty/single transition inside opacity(0.5) must fall back"
+        );
+        assert!(!rt.core().has_dirty_versioned_shape());
+
+        let mut fresh = Runtime::new(
+            St { tick, rev: Rc::new(Cell::new(next_rev)) },
+            view,
+            (200.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        fresh.frame(0.0);
+        assert_bit_identical(&rt, &fresh, &format!("opacity layer step={step} rev={next_rev}"));
+    }
+
+    rt.core_mut().set_paint_keep_force_copy(false);
+    rt.frame(0.016);
+    assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
+}
+
+#[test]
+fn quiet_idle_skip_invalidates_on_web_page_scroll() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("doc")
+            .size(200.0, 1200.0)
+            .child(el().key("top").size(200.0, 60.0).fill(BAR_A))
+            .child(el().key("mid").size(200.0, 60.0).fill(BAR_B))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().page_mode();
+    let _ = rt.core_mut().set_band(200.0, 200.0);
+    assert!(!rt.frame(0.0));
+    let y0 = rt.core().instances[0].rect[1];
+    let paints0 = rt.core().paint_count();
+
+    // Unchanged quiet frame in page mode skips build.
+    let anim = RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| r.frame(0.06),
+    );
+    assert!(!anim);
+    assert_eq!(rt.core().paint_count(), paints0, "unchanged page-mode quiet frame skips build");
+
+    // `set_page_scroll` changes `host.page.top` / `root_y_offset()` without a commit: must repaint!
+    assert!(rt.core_mut().set_page_scroll(30.0));
+    let _ = RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| r.frame(0.016),
+    );
+    assert_eq!(
+        rt.core().paint_count(),
+        paints0 + 1,
+        "set_page_scroll must invalidate IdlePaintStamp and repaint"
+    );
+    assert!(
+        (rt.core().instances[0].rect[1] - (y0 - 30.0)).abs() < 1e-3,
+        "scrolled top instance must move by -30 px (y0={y0}, now={})",
+        rt.core().instances[0].rect[1]
+    );
+}
+
+#[test]
+fn quiet_repaint_splice_preserves_non_srgb_theme_scope() {
+    struct St {
+        tick: u32,
+        rev: Rc<Cell<u64>>,
+        observed: Rc<Cell<Option<bool>>>,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let rev = Rc::clone(&st.rev);
+        let observed = Rc::clone(&st.observed);
+        let chart = crate::memo("blend-chart", 0u8, move || {
+            let r = Rc::clone(&rev);
+            let obs = Rc::clone(&observed);
+            el().key("chart")
+                .size(80.0, 20.0)
+                .shape_with_rev(rev, move |[_w, h], _, sh| {
+                    let srgb = crate::theme::blends_srgb();
+                    obs.set(Some(srgb));
+                    let c = crate::theme::for_blend(
+                        Color { r: 0.2, g: 0.7, b: 0.4, a: 0.5 },
+                        BG,
+                    );
+                    sh.rect([0.0, 0.0, 12.0 + r.get() as f32 * 8.0, h], c)
+                })
+        });
+        col()
+            .key("root")
+            .size(160.0, 80.0)
+            .child(el().key("hdr").size(16.0 + st.tick as f32, 10.0).fill(BG))
+            .child(chart)
+    }
+
+    let rev = Rc::new(Cell::new(0u64));
+    let observed = Rc::new(Cell::new(None));
+    let mut rt = Runtime::new(
+        St { tick: 0, rev: Rc::clone(&rev), observed: Rc::clone(&observed) },
+        view,
+        (160.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().paint.set_srgb_blend(false);
+    rt.core_mut().set_paint_keep_force_copy(true);
+    rt.frame(0.0);
+    assert_eq!(observed.get(), Some(false));
+
+    observed.set(None);
+    rev.set(1);
+    rt.update(|st, tx| {
+        tx.instant();
+        st.tick = 1;
+    });
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| r.frame(0.05),
+    );
+    assert_eq!(observed.get(), None, "Hold must not invoke memoized shape builder");
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
+    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert_eq!(
+        observed.get(),
+        Some(false),
+        "spliced Live resolve must execute inside theme::scope(false)"
+    );
+
+    let fresh_obs = Rc::new(Cell::new(None));
+    let mut fresh = Runtime::new(
+        St { tick: 1, rev: Rc::new(Cell::new(1)), observed: Rc::clone(&fresh_obs) },
+        view,
+        (160.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    fresh.core_mut().paint.set_srgb_blend(false);
+    fresh.frame(0.0);
+    assert_bit_identical(&rt, &fresh, "spliced srgb_blend(false)");
+}
+
+#[test]
+fn quiet_repaint_fallback_preserves_drawn_rect_wrote_and_rotates_image_shown() {
+    struct St {
+        tick: u32,
+        px: Pixels,
+        rev: Rc<Cell<u64>>,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let rev = Rc::clone(&st.rev);
+        // Non-leaf shape_with_rev forces the fallback `self.build()` path.
+        let chart = el()
+            .key("chart-parent")
+            .size(80.0, 20.0)
+            .shape_with_rev(Rc::clone(&rev), move |[_w, h], _, sh| {
+                sh.rect([0.0, 0.0, 10.0 + rev.get() as f32 * 6.0, h], BAR_A)
+            })
+            .child(el().key("kid").size(6.0, 6.0).fill(BAR_B));
+        col()
+            .key("root")
+            .size(160.0, 80.0)
+            .child(el().key("hdr").size(16.0 + st.tick as f32, 10.0).fill(BG))
+            .child(el().key("img").size(12.0, 12.0).pixels(&st.px))
+            .child(chart)
+    }
+
+    let px = Pixels::new();
+    px.set(4, 4, [20, 180, 90, 255].repeat(16));
+    let rev = Rc::new(Cell::new(0u64));
+    let mut rt = Runtime::new(
+        St { tick: 0, px: px.clone(), rev: Rc::clone(&rev) },
+        view,
+        (160.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    rev.set(1);
+    rt.update(|st, tx| {
+        tx.instant();
+        st.tick = 1;
+    });
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| r.frame(0.05),
+    );
+    // Simulate a Hold pass whose `write_drawn_rects()` latched a changed rect.
+    rt.core_mut().paint.drawn_rect_wrote = true;
+    // Evict `px`'s atlas slot so fallback `self.build()` must freshly place it (`touched = true`, `shown = false`).
+    rt.core_mut().images.end_frame();
+    rt.core_mut().images.rest();
+    assert!(!rt.core().images.has_slot(&px, 0));
+
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
+    assert!(!rt.core().paint.fast.last_repaint_spliced);
+    assert!(
+        rt.core().paint.drawn_rect_wrote,
+        "fallback repaint must preserve drawn_rect_wrote instead of clearing it via begin_frame()"
+    );
+    assert!(rt.core().images.has_slot(&px, 0));
+    // `images.end_frame()` must have rotated `px`'s newly placed slot from `touched` -> `shown`,
+    // so an immediate `images.rest()` retains it instead of evicting it.
+    rt.core_mut().images.rest();
+    assert!(
+        rt.core().images.has_slot(&px, 0),
+        "fallback repaint must call images.end_frame() so newly placed slots stay shown across rest()"
     );
 }

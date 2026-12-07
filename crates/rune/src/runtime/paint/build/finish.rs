@@ -92,6 +92,8 @@ pub(super) struct NodeFinish<'a> {
     pub(super) node_turn: Option<Turn>,
     pub(super) turn_index: u32,
     pub(super) growth_bottom: Option<f32>,
+    pub(super) in_open_layer: bool,
+    pub(super) own_faded: bool,
 }
 
 impl RuntimeCore {
@@ -225,7 +227,7 @@ impl RuntimeCore {
             group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
             hit_press_off, press_off_by, anchor, anchor_to, blur, m, visible, isolate, in_cache,
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
-            own_turn, node_turn, turn_index, growth_bottom,
+            own_turn, node_turn, turn_index, growth_bottom, in_open_layer, own_faded,
         } = d;
             let eff_brightness = {
                 let n = &self.tree.nodes[i];
@@ -291,8 +293,6 @@ impl RuntimeCore {
                 self.marks.resize(self.instances.len(), mark);
             }
             if self.tree.has_versioned_shapes() {
-                let own_faded = effective_opacity < pinh.opacity - 1e-6 || p.opacity < 1.0;
-                let in_open_layer = pinh.paint_opacity < 1.0 || pcold.blur > 0.0 || isolate;
                 self.finish_versioned_shape_slot(i, eff_brightness, fade, fade_origin, clip, rounded.map(|(_, rad)| rad), mark, isolate, own_faded, in_open_layer);
             }
             let n = &self.tree.nodes[i];

@@ -113,6 +113,11 @@ impl RuntimeCore {
             self.text.smoothing,
         )
             .hash(&mut h);
+        (self.text.font_smoothing(), self.host.page.is_some()).hash(&mut h);
+        let (page_win_top, page_win_h) = self.page_window();
+        for v in [self.root_y_offset(), self.page_scroll_y(), page_win_top, page_win_h] {
+            h.write_u32(v.to_bits());
+        }
         for c in self.clear_color() {
             h.write_u32(c.to_bits());
         }
@@ -228,7 +233,10 @@ impl RuntimeCore {
         let Some(prev) = self.paint.fast.idle_stamp else {
             return false;
         };
-        if !self.idle_paint_eligible() || !self.images.all_shown_current() {
+        if !self.idle_paint_eligible()
+            || self.text.has_pending_smoothing_change()
+            || !self.images.all_shown_current()
+        {
             return false;
         }
         let cur = self.compute_idle_paint_stamp();
@@ -253,6 +261,7 @@ impl RuntimeCore {
             && !build_anim
             && self.frame.queue.is_empty()
             && self.idle_paint_eligible()
+            && !self.text.has_pending_smoothing_change()
             && self.images.all_shown_current()
         {
             Some(self.compute_idle_paint_stamp())

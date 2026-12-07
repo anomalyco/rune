@@ -784,6 +784,7 @@ impl RuntimeCore {
                 hit_press_off, press_off_by, anchor, anchor_to, blur, m, visible, isolate,
                 in_cache, open_cache, skip_paint, is_flight, raised, own_scale_moving,
                 scale_motion, cover, own_turn, node_turn, turn_index, growth_bottom,
+                in_open_layer: !layers.is_empty(), own_faded: paint_own < 1.0 || cycle_iso,
             });
         }
         self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient)

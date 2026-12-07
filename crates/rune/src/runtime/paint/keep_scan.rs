@@ -583,6 +583,13 @@ impl state::PaintState {
         bits
     }
 
+    /// Advances `PaintKeep::frame` without clearing `drawn_rect_wrote`, preserving
+    /// `layout_settle_pending()` across same-frame Hold -> Live fallback repaints.
+    #[inline]
+    pub(in crate::runtime) fn advance_keep_frame(&mut self) {
+        self.keep.frame += 1;
+    }
+
     #[inline]
     pub(in crate::runtime) fn record_idle_skip_hits(&mut self, node_count: usize) {
         self.keep.frame_hits = node_count.min(u32::MAX as usize) as u32;

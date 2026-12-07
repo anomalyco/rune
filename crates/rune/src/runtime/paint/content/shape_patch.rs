@@ -335,6 +335,8 @@ impl RuntimeCore {
             || !self.paint.keep.is_recording()
             || self.paint.fast.last_build_tree_order
             || self.paint.fast.last_build_interaction
+            || self.paint.fast.had_painted_loop
+            || self.paint.animated_icons_shown()
             || !self.motion.flights().is_empty()
             || !self.motion.flying.is_empty()
             || self.tree.has_raise
@@ -346,6 +348,10 @@ impl RuntimeCore {
         {
             return false;
         }
+        let (_paint_time, _blend) = (
+            crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint),
+            crate::theme::scope(self.paint.srgb_blend),
+        );
         let s = self.env.scale;
         let scale_bits = s.to_bits();
         let srgb = self.paint.srgb_blend;
@@ -487,14 +493,9 @@ impl RuntimeCore {
             return false;
         }
 
-        let (_paint_time, _blend) = (
-            crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint),
-            crate::theme::scope(self.paint.srgb_blend),
-        );
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
         // Apply highest preorder index first so earlier `abs_start..abs_end` indices remain valid.
         patches.sort_unstable_by(|a, b| b.node_idx.cmp(&a.node_idx));
-        let mut any_delta = false;
         for p in &patches {
             let new_slice = &scratch[p.scratch_start..p.scratch_end];
             if p.painted {
@@ -504,7 +505,6 @@ impl RuntimeCore {
                 if delta == 0 {
                     self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
                 } else {
-                    any_delta = true;
                     self.instances.splice(p.abs_start..p.abs_end, new_slice.iter().copied());
                     if self.track_marks {
                         self.marks.splice(p.abs_start..p.abs_end, repeat_n(p.mark, new_len));
@@ -531,9 +531,9 @@ impl RuntimeCore {
                 self.apply_keep_leaf_splice(p.node_idx, 0, &[]);
             }
         }
-        if any_delta {
-            self.paint.keep.cycles.other_deadline();
-        }
+        // Advance `cycles.paint` so web `arm_cycle` / renderer `held_paint` never reuse a
+        // pre-splice paint id. Safe because `had_painted_loop` and `animated_icons_shown` are false.
+        self.paint.keep.cycles.begin(self.commit.commits);
         for &i in &self.tree.versioned_shape_nodes {
             if let Some(sb) = self
                 .tree

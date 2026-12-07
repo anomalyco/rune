@@ -65,14 +65,11 @@ impl RuntimeCore {
         // not mutate interaction tracks via `scene.set`. Without advancing `keep.frame`,
         // `keep_begin` sees `second == true` and repaints the entire window from scratch.
         if !self.paint.fast.last_build_interaction {
-            self.paint.begin_frame();
+            self.paint.advance_keep_frame();
         }
         self.paint.keep.frame_hits = 0;
         self.paint.keep.frame_misses = 0;
         let build_anim = self.build();
-        if was_idle && self.motion.flights().is_empty() {
-            self.record_idle_paint_stamp(self.animating, build_anim);
-        }
         if !self.motion.flights().is_empty() {
             let _ = self.paint.draw_text_flights(
                 self.motion.flights_mut(),
@@ -89,6 +86,10 @@ impl RuntimeCore {
             if self.track_marks {
                 self.marks.resize(self.instances.len(), 0);
             }
+        }
+        self.images.end_frame();
+        if was_idle && self.motion.flights().is_empty() {
+            self.record_idle_paint_stamp(self.animating, build_anim);
         }
         if let Some(at) = self.paint.icon_anim_wake() {
             self.wake_for_icon_anim(at);
