@@ -546,7 +546,7 @@ fn rejects_non_uri_list_unregistered_surface_non_file_uris_and_oversized_payload
     assert_eq!(state, State::Rejected { offer: 90 });
     assert_eq!(step_vec(&mut seq, &mut state, Event::Leave), vec![Effect::DestroyOffer(90), Effect::Flush]);
 
-    // Unregistered surface.
+    // Owned surface muted by an outgoing `!within_app` drag (explicit reject).
     let eff = step_vec(&mut seq, &mut state, Event::Enter {
         serial: 4,
         surface: 999,
@@ -741,6 +741,129 @@ fn parse_uri_list_handles_rfc2483_encoding_and_rejects_invalid_entries() {
         PathBuf::from("/tmp/café#1.png"),
         PathBuf::from("/tmp/query.rs"),
     ]);
+}
+
+#[test]
+fn foreign_enter_never_rejects_destroys_on_leave_and_keeps_offer_past_drop_until_next_enter() {
+    let mut seq = Seq::default();
+    let mut state = State::Idle;
+
+    // Entering an unowned surface emits zero accept / set_actions / flush effects (#4240).
+    assert!(step_vec(&mut seq, &mut state, Event::EnterForeign { offer: Some(200) }).is_empty());
+    assert_eq!(state, State::Foreign { offer: 200, dropped: false });
+
+    // Motion, action updates, feedback, and unrelated window unregister are no-ops on foreign drags.
+    assert!(step_vec(&mut seq, &mut state, Event::Motion { x: 42.0, y: 18.0 }).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::OfferSourceActions { offer: 200, actions: DragOperations::COPY }).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::OfferAction { offer: 200, action: SelectedAction::Copy }).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::SetFeedback { surface: 10, token: 1, accepted: false, actions: 0, preferred: 0 }).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::FinishAsk { surface: 10, token: 1, action: None }).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::UnregisterWindow { surface: 10, token: 1 }).is_empty());
+    assert_eq!(state, State::Foreign { offer: 200, dropped: false });
+
+    // Leaving before drop destroys the foreign offer cleanly without leaking.
+    assert_eq!(step_vec(&mut seq, &mut state, Event::Leave), vec![Effect::DestroyOffer(200), Effect::Flush]);
+    assert_eq!(state, State::Idle);
+
+    // Dropping on a foreign surface keeps the offer alive across Drop and the post-drop Leave
+    // so wlroots does not cancel the sibling wl_data_device's active transfer.
+    assert!(step_vec(&mut seq, &mut state, Event::EnterForeign { offer: Some(201) }).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::Drop).is_empty());
+    assert_eq!(state, State::Foreign { offer: 201, dropped: true });
+    assert!(step_vec(&mut seq, &mut state, Event::Drop).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::Leave).is_empty());
+    assert_eq!(state, State::Foreign { offer: 201, dropped: true });
+
+    // Next foreign enter destroys the previous dropped offer and tracks the new one without rejecting.
+    assert_eq!(
+        step_vec(&mut seq, &mut state, Event::EnterForeign { offer: Some(202) }),
+        vec![Effect::DestroyOffer(201), Effect::Flush],
+    );
+    assert_eq!(state, State::Foreign { offer: 202, dropped: false });
+
+    // Entering a registered window replaces and destroys the foreign offer, then accepts normally.
+    let enter_own = step_vec(&mut seq, &mut state, Event::Enter {
+        serial: 9, surface: 10, target: Some(1), x: 5.0, y: 6.0, offer: Some(uri_offer(203, 3)),
+    });
+    assert_eq!(enter_own[0], Effect::DestroyOffer(202));
+    assert_eq!(enter_own[1], Effect::Flush);
+    assert!(enter_own.iter().any(|e| matches!(e, Effect::AcceptOffer { offer: 203, mime: Some(_), .. })));
+
+    // Dropping onto a foreign surface followed by seat/controller teardown destroys the offer.
+    let to_foreign = step_vec(&mut seq, &mut state, Event::EnterForeign { offer: Some(204) });
+    assert!(to_foreign.iter().any(|e| matches!(e, Effect::DestroyOffer(203))));
+    assert!(!to_foreign.iter().any(|e| matches!(e, Effect::AcceptOffer { offer: 204, .. } | Effect::SetActions { offer: 204, .. })));
+    assert!(step_vec(&mut seq, &mut state, Event::Drop).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::Leave).is_empty());
+    assert_eq!(step_vec(&mut seq, &mut state, Event::Gone), vec![Effect::DestroyOffer(204), Effect::Flush]);
+    assert_eq!(state, State::Idle);
+
+    // Foreign enter with offer: None stays Idle (and cleans up any prior dropped foreign offer).
+    assert!(step_vec(&mut seq, &mut state, Event::EnterForeign { offer: None }).is_empty());
+    assert_eq!(state, State::Idle);
+    assert!(step_vec(&mut seq, &mut state, Event::EnterForeign { offer: Some(205) }).is_empty());
+    assert!(step_vec(&mut seq, &mut state, Event::Drop).is_empty());
+    assert_eq!(
+        step_vec(&mut seq, &mut state, Event::EnterForeign { offer: None }),
+        vec![Effect::DestroyOffer(205), Effect::Flush],
+    );
+    assert_eq!(state, State::Idle);
+}
+
+#[test]
+fn foreign_enter_ends_registered_window_hover_and_keeps_registered_rejection_and_clipboard_pending() {
+    let mut seq = Seq::default();
+    let mut state = State::Idle;
+    let mut offers = OfferSet::default();
+
+    // Pending clipboard selection offer announced on the same device must stay intact when a drag
+    // offer is claimed for a foreign surface.
+    assert_eq!(offers.insert(500, 3), None);
+    offers.add_mime(500, "text/plain;charset=utf-8");
+    assert_eq!(offers.insert(300, 3), None);
+    offers.add_mime(300, "text/uri-list");
+    let hover_info = offers.take(300).expect("drag offer 300");
+
+    // Mixed window + overlay app: drag hovers registered window first.
+    let enter_eff = step_vec(&mut seq, &mut state, Event::Enter {
+        serial: 1, surface: 10, target: Some(7), x: 1.0, y: 2.0, offer: Some(hover_info),
+    });
+    assert!(enter_eff.iter().any(|e| matches!(e, Effect::StartRead { offer: 300, .. })));
+    let attempt = seq.current();
+    let read_eff = step_vec(&mut seq, &mut state, Event::ReadComplete {
+        attempt, outcome: ReadOutcome::Bytes(b"file:///tmp/demo.txt\n".to_vec()),
+    });
+    assert!(read_eff.iter().any(|e| matches!(e, Effect::EnqueueStep { surface: 10, token: 7, step: FileStep::EnterWith { .. } })));
+
+    // Drag moves from registered window onto unowned layer-shell overlay: ends window hover and
+    // destroys the old window offer without sending accept/set_actions for the foreign offer.
+    assert_eq!(offers.insert(301, 3), None);
+    offers.add_mime(301, "text/plain");
+    let foreign_id = offers.take(301).expect("foreign offer 301").id;
+    let cross_eff = step_vec(&mut seq, &mut state, Event::EnterForeign { offer: Some(foreign_id) });
+    assert_eq!(cross_eff, vec![
+        Effect::EnqueueStep { surface: 10, token: 7, step: FileStep::Leave },
+        Effect::DestroyOffer(300),
+        Effect::Flush,
+    ]);
+    assert_eq!(state, State::Foreign { offer: 301, dropped: false });
+
+    // Clipboard selection offer 500 is still intact in OfferSet.
+    let selection = offers.take(500).expect("clipboard offer 500 preserved");
+    assert!(selection.text_mime.is_some());
+
+    // Drag returns to registered window with an unsupported MIME -> still explicitly rejected.
+    let rej_eff = step_vec(&mut seq, &mut state, Event::Enter {
+        serial: 2, surface: 10, target: Some(7), x: 3.0, y: 4.0, offer: Some(non_uri_offer(302, 3)),
+    });
+    assert_eq!(rej_eff, vec![
+        Effect::DestroyOffer(301),
+        Effect::Flush,
+        Effect::AcceptOffer { offer: 302, serial: 2, mime: None },
+        Effect::SetActions { offer: 302, actions: DND_ACTION_NONE, preferred: DND_ACTION_NONE },
+        Effect::Flush,
+    ]);
+    assert_eq!(state, State::Rejected { offer: 302 });
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

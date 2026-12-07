@@ -86,9 +86,6 @@ pub(super) struct DndState {
     drop_state: DropState,
     pending_offers: OfferSet,
     offers: HashMap<OfferId, WlDataOffer>,
-    /// Offer received on `wl_data_device.enter` for a foreign surface (another window/overlay or
-    /// the outside catcher). Destroyed on `leave`/replacement without calling `accept(None)`.
-    foreign_offer: Option<OfferId>,
     drop_seq: Seq,
     readers: HashMap<Attempt, ActiveReader>,
     read_reply_tx: mpsc::Sender<ReadReply>,
@@ -117,7 +114,6 @@ impl Default for DndState {
             drop_state: DropState::Idle,
             pending_offers: OfferSet::default(),
             offers: HashMap::new(),
-            foreign_offer: None,
             drop_seq: Seq::default(),
             readers: HashMap::new(),
             read_reply_tx,
@@ -164,18 +160,9 @@ impl DndState {
     }
 
     fn destroy_offer(&mut self, offer_id: OfferId) {
-        if self.foreign_offer == Some(offer_id) {
-            self.foreign_offer = None;
-        }
         if let Some(offer) = self.offers.remove(&offer_id) {
             offer.destroy();
             self.needs_flush = true;
-        }
-    }
-
-    fn clear_foreign_offer(&mut self) {
-        if let Some(offer_id) = self.foreign_offer.take() {
-            self.destroy_offer(offer_id);
         }
     }
 
@@ -358,7 +345,6 @@ impl DndState {
 
         let _ = drop_machine::step(&mut self.drop_seq, &mut self.drop_state, DropEvent::Gone);
         ActiveReader::cancel_and_join_all(self.readers.drain().map(|(_, r)| r));
-        self.foreign_offer = None;
         for _ in self.pending_offers.drain_ids() {}
         for (_, offer) in self.offers.drain() {
             offer.destroy();
@@ -384,7 +370,6 @@ impl DndState {
             report_done(done, DragOutcome::Cancelled);
         }
         ActiveReader::cancel_and_join_all(self.readers.drain().map(|(_, r)| r));
-        self.foreign_offer = None;
         for _ in self.pending_offers.drain_ids() {}
         for (_, offer) in self.offers.drain() {
             std::mem::forget(offer);
@@ -502,14 +487,9 @@ impl Dispatch<WlDataDevice, ()> for State {
                 let offer_info = offer_id.and_then(|oid| state.dnd.pending_offers.take(oid));
                 match routing {
                     EnterRouting::ForeignSurface => {
-                        state.dnd.clear_foreign_offer();
-                        state.step_drop(DropEvent::Leave);
-                        if let Some(oid) = offer_id {
-                            state.dnd.foreign_offer = Some(oid);
-                        }
+                        state.step_drop(DropEvent::EnterForeign { offer: offer_info.map(|o| o.id) });
                     }
                     EnterRouting::RejectOwnSurface | EnterRouting::AcceptOwnSurface => {
-                        state.dnd.clear_foreign_offer();
                         let target = (routing == EnterRouting::AcceptOwnSurface)
                             .then_some(LAYER_SURFACE_TOKEN);
                         state.step_drop(DropEvent::Enter {
@@ -527,11 +507,9 @@ impl Dispatch<WlDataDevice, ()> for State {
                 state.step_drop(DropEvent::Motion { x: x as f32, y: y as f32 });
             }
             wl_data_device::Event::Leave => {
-                state.dnd.clear_foreign_offer();
                 state.step_drop(DropEvent::Leave);
             }
             wl_data_device::Event::Drop => {
-                state.dnd.clear_foreign_offer();
                 state.step_drop(DropEvent::Drop);
             }
             wl_data_device::Event::Selection { id } => {

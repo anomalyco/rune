@@ -5,257 +5,24 @@
 //! routing rule runs unit tests headless on every host without a Wayland compositor.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::Duration;
 
-use super::text::{TextEncoding, TextMime, decode_drop_text, record_text_mime};
+use super::text::{TextMime, decode_drop_text};
 pub(crate) use super::text::MAX_TEXT_DROP_BYTES;
+pub(crate) use super::types::{
+    DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, HoverPayload,
+    MAX_URI_LIST_BYTES, OfferId, OfferInfo, OfferSet, ReadKind, ReadPhase, SelectedAction,
+    SurfaceId, URI_LIST_MIME, WindowMap, WindowToken, drag_operations_from_wayland_mask,
+    wayland_actions_from_feedback, wayland_bit_from_operation,
+};
+#[cfg(test)]
+pub(crate) use super::types::{
+    DROP_READ_TIMEOUT, ENTER_READ_TIMEOUT, MAX_PENDING_OFFERS, wayland_mask_from_drag_operations,
+};
 use crate::drag_out::{DragOperation, DragOperations};
-use crate::el::DropFeedback;
 use crate::machine::{Attempt, Effects, Seq};
 use crate::window::FileStep;
 
-pub(crate) const URI_LIST_MIME: &str = "text/uri-list";
-/// Hard upper bound on a single `text/uri-list` transfer (1 MiB).
-pub(crate) const MAX_URI_LIST_BYTES: usize = 1024 * 1024;
-/// Eager enter-read timeout before treating the source as deferring writes until `drop`.
-pub(crate) const ENTER_READ_TIMEOUT: Duration = Duration::from_millis(500);
-/// Post-drop fallback pipe-read timeout before giving up on a silent peer.
-pub(crate) const DROP_READ_TIMEOUT: Duration = Duration::from_millis(2_000);
-/// Cap on unclaimed `wl_data_offer` proxies retained between `data_offer` and `enter`/`selection`.
-pub(crate) const MAX_PENDING_OFFERS: usize = 16;
-
-/// Wayland wire object ID of a `wl_data_offer`.
-pub(crate) type OfferId = u32;
-
-/// Wayland wire object ID of a `wl_surface`.
-pub(crate) type SurfaceId = u32;
-
-/// Monotonic token distinguishing one window registration from a later window whose `wl_surface`
-/// reuses the same wire object ID.
-pub(crate) type WindowToken = u64;
-
-/// Which drag phase requested a pipe read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadPhase {
-    Enter,
-    Drop,
-}
-
-impl ReadPhase {
-    pub(crate) fn timeout(self) -> Duration {
-        match self {
-            Self::Enter => ENTER_READ_TIMEOUT,
-            Self::Drop => DROP_READ_TIMEOUT,
-        }
-    }
-}
-
 pub(crate) use crate::platform::wayland::pipe::ReadOutcome;
-
-/// Bit values of `wl_data_device_manager.dnd_action` from the Wayland core protocol.
-pub(crate) const DND_ACTION_NONE: u32 = 0;
-pub(crate) const DND_ACTION_COPY: u32 = 1;
-pub(crate) const DND_ACTION_MOVE: u32 = 2;
-pub(crate) const DND_ACTION_ASK: u32 = 4;
-
-/// Decodes a `wl_data_offer.source_actions` bitmask into [`DragOperations`].
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-pub(crate) fn drag_operations_from_wayland_mask(bits: u32) -> DragOperations {
-    let mut ops = DragOperations::NONE;
-    if bits & DND_ACTION_COPY != 0 { ops |= DragOperations::COPY; }
-    if bits & DND_ACTION_MOVE != 0 { ops |= DragOperations::MOVE; }
-    if bits & DND_ACTION_ASK != 0 { ops |= DragOperations::ASK; }
-    ops
-}
-
-/// Encodes [`DragOperations`] into a Wayland `dnd_action` bitmask (Wayland has no Link action).
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-pub(crate) fn wayland_mask_from_drag_operations(ops: DragOperations) -> u32 {
-    let mut mask = DND_ACTION_NONE;
-    if ops.contains(DragOperation::Copy) { mask |= DND_ACTION_COPY; }
-    if ops.contains(DragOperation::Move) { mask |= DND_ACTION_MOVE; }
-    if ops.contains(DragOperation::Ask) { mask |= DND_ACTION_ASK; }
-    mask
-}
-
-/// Encodes a single [`DragOperation`] into its Wayland `dnd_action` bit (`0` for `Link`).
-pub(crate) fn wayland_bit_from_operation(op: DragOperation) -> u32 {
-    match op {
-        DragOperation::Copy => DND_ACTION_COPY,
-        DragOperation::Move => DND_ACTION_MOVE,
-        DragOperation::Ask => DND_ACTION_ASK,
-        DragOperation::Link => DND_ACTION_NONE,
-    }
-}
-
-/// Computes `(actions, preferred)` for `wl_data_offer.set_actions` from [`DropFeedback`],
-/// guaranteeing `preferred` is either `DND_ACTION_NONE` or a single bit present in `actions`.
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-pub(crate) fn wayland_actions_from_feedback(feedback: &DropFeedback) -> (u32, u32) {
-    let actions = wayland_mask_from_drag_operations(feedback.accepted_operations());
-    let preferred = feedback
-        .operation()
-        .map(wayland_bit_from_operation)
-        .filter(|&bit| bit != DND_ACTION_NONE && (actions & bit) != 0)
-        .unwrap_or(DND_ACTION_NONE);
-    (actions, preferred)
-}
-
-/// Selected drag-and-drop action reported by `wl_data_offer.action` (protocol v3+).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SelectedAction {
-    /// No action received yet, `none` (`0`), or an unknown/multi-bit mask.
-    #[default]
-    None,
-    /// Concrete `copy` action.
-    Copy,
-    /// Concrete `move` action.
-    Move,
-    /// Non-final `ask` action; calling `wl_data_offer.finish` while `Ask` is selected raises a
-    /// fatal `invalid_finish` protocol error under `wl_data_offer` v3+.
-    Ask,
-}
-
-impl SelectedAction {
-    /// Decodes a `wl_data_offer.action` wire bitmask. Per spec only a single action bit or `0`
-    /// is valid; combined or unknown bits map to `None`.
-    pub(crate) fn from_wayland_mask(bits: u32) -> Self {
-        match bits {
-            DND_ACTION_COPY => Self::Copy,
-            DND_ACTION_MOVE => Self::Move,
-            DND_ACTION_ASK => Self::Ask,
-            _ => Self::None,
-        }
-    }
-
-    pub(crate) fn wayland_bit(self) -> u32 {
-        match self {
-            Self::None => DND_ACTION_NONE,
-            Self::Copy => DND_ACTION_COPY,
-            Self::Move => DND_ACTION_MOVE,
-            Self::Ask => DND_ACTION_ASK,
-        }
-    }
-
-    pub(crate) fn to_drag_operation(self) -> Option<DragOperation> {
-        match self {
-            Self::None => None,
-            Self::Copy => Some(DragOperation::Copy),
-            Self::Move => Some(DragOperation::Move),
-            Self::Ask => Some(DragOperation::Ask),
-        }
-    }
-
-    /// Whether the Wayland v3+ protocol considers this a concrete final action (as opposed to
-    /// `None` or `Ask`, which cannot be finished without raising `invalid_finish`).
-    pub(crate) fn is_final_action(self) -> bool {
-        matches!(self, Self::Copy | Self::Move)
-    }
-
-    /// Whether a copy-only drop target may complete the drop and send `wl_data_offer.finish`.
-    #[cfg(test)]
-    pub(crate) fn allows_copy_finish(self) -> bool {
-        matches!(self, Self::Copy)
-    }
-}
-
-/// Metadata collected for a `wl_data_offer` between `wl_data_device.data_offer` and `enter`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OfferInfo {
-    pub(crate) id: OfferId,
-    pub(crate) version: u32,
-    pub(crate) has_uri_list: bool,
-    pub(crate) text_mime: Option<TextMime>,
-    pub(crate) source_actions: Option<DragOperations>,
-    pub(crate) selected_action: SelectedAction,
-}
-
-/// Payload held while hovering over a registered Wayland surface.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum HoverPayload {
-    /// Resolved local filesystem paths from `text/uri-list`.
-    Files(Vec<PathBuf>),
-    /// Accepted plain-text MIME; its pipe is read on `wl_data_device.drop`.
-    Text(TextMime),
-}
-
-impl HoverPayload {
-    fn accepted_mime(&self) -> Cow<'static, str> {
-        match self {
-            Self::Files(_) => Cow::Borrowed(URI_LIST_MIME),
-            Self::Text(t) => Cow::Owned(t.mime.clone()),
-        }
-    }
-}
-
-/// What an in-flight `StartRead` pipe transfer is decoding.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ReadKind {
-    UriList { fallback_text: Option<TextMime> },
-    Text { encoding: TextEncoding, hover_emitted: bool },
-}
-
-/// Bounded queue of `wl_data_offer` objects announced by `wl_data_device.data_offer` that have
-/// not yet been claimed by `enter` or `selection`.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct OfferSet {
-    pending: Vec<OfferInfo>,
-}
-
-impl OfferSet {
-    /// Records a newly announced offer. If the table is already at `MAX_PENDING_OFFERS`, evicts
-    /// and returns the oldest unclaimed offer ID so the caller can destroy it.
-    pub(crate) fn insert(&mut self, id: OfferId, version: u32) -> Option<OfferId> {
-        let evicted = (self.pending.len() >= MAX_PENDING_OFFERS).then(|| self.pending.remove(0).id);
-        self.pending.push(OfferInfo {
-            id,
-            version,
-            has_uri_list: false,
-            text_mime: None,
-            source_actions: None,
-            selected_action: SelectedAction::None,
-        });
-        evicted
-    }
-
-    /// Records a `wl_data_offer.offer` MIME type on a pending offer.
-    pub(crate) fn add_mime(&mut self, id: OfferId, mime: &str) {
-        let Some(entry) = self.pending.iter_mut().find(|o| o.id == id) else { return };
-        if mime == URI_LIST_MIME {
-            entry.has_uri_list = true;
-        } else {
-            record_text_mime(&mut entry.text_mime, mime);
-        }
-    }
-
-    /// Records a `wl_data_offer.source_actions` bitmask on a pending offer.
-    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    pub(crate) fn set_source_actions(&mut self, id: OfferId, actions: DragOperations) {
-        if let Some(entry) = self.pending.iter_mut().find(|o| o.id == id) {
-            entry.source_actions = Some(actions);
-        }
-    }
-
-    /// Records a `wl_data_offer.action` update on a pending offer.
-    pub(crate) fn set_action(&mut self, id: OfferId, action: SelectedAction) {
-        if let Some(entry) = self.pending.iter_mut().find(|o| o.id == id) {
-            entry.selected_action = action;
-        }
-    }
-
-    /// Removes and returns a pending offer by ID.
-    pub(crate) fn take(&mut self, id: OfferId) -> Option<OfferInfo> {
-        let idx = self.pending.iter().position(|o| o.id == id)?;
-        Some(self.pending.remove(idx))
-    }
-
-    /// Drains all unclaimed pending offer IDs for teardown.
-    pub(crate) fn drain_ids(&mut self) -> Vec<OfferId> {
-        self.pending.drain(..).map(|o| o.id).collect()
-    }
-}
 
 /// Active drag-and-drop mode on one `wl_data_device`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -263,9 +30,14 @@ pub(crate) enum State {
     /// No drag is over any window owned by this controller.
     #[default]
     Idle,
-    /// An offer arrived that does not carry local files (or entered an unregistered surface); kept
-    /// alive until `leave` or replacement so its proxy is destroyed cleanly.
+    /// An offer arrived on an owned surface without supported MIMEs (or muted by an outgoing
+    /// `!within_app` drag); explicitly rejected and kept alive until `leave` or replacement.
     Rejected { offer: OfferId },
+    /// An offer arrived on a surface not owned by this `wl_data_device` (e.g. a layer-shell
+    /// overlay or sibling device on the same connection). Never send `accept` or `set_actions`;
+    /// destroy on pre-drop `leave`, or keep past `drop` and its immediate post-drop `leave` until
+    /// the next `enter` or teardown so wlroots does not cancel the owning device's transfer.
+    Foreign { offer: OfferId, dropped: bool },
     /// Accepted `text/uri-list` on `enter` and eagerly reading the pipe on a background worker.
     Fetching {
         offer: OfferId,
@@ -344,8 +116,10 @@ pub(crate) enum State {
 /// Events stepping one `wl_data_device`'s drag state machine.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
-    /// `wl_data_device.enter` for `surface` at logical surface-local `(x, y)`.
-    /// `target` is `Some(token)` when `surface` belongs to a registered window.
+    /// `wl_data_device.enter` for a surface owned by this device at logical surface-local `(x, y)`.
+    /// `target` is `Some(token)` when drops may be accepted, or `None` to reject explicitly on an
+    /// owned surface (e.g. muted outgoing `!within_app` drag or disabled overlay input). Use
+    /// [`Self::EnterForeign`] for surfaces not owned by this device.
     Enter {
         serial: u32,
         surface: SurfaceId,
@@ -354,6 +128,9 @@ pub(crate) enum Event {
         y: f32,
         offer: Option<OfferInfo>,
     },
+    /// `wl_data_device.enter` for a surface not owned by this device (e.g. a layer-shell overlay
+    /// or sibling surface managed by another `wl_data_device` on the same connection).
+    EnterForeign { offer: Option<OfferId> },
     /// `wl_data_device.motion` at logical surface-local `(x, y)`.
     Motion { x: f32, y: f32 },
     /// `wl_data_device.leave`.
@@ -459,7 +236,7 @@ fn start_text_read(offer: OfferId, mime: String, attempt: Attempt) -> Effect {
 fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool) {
     match old {
         State::Idle => {}
-        State::Rejected { offer } | State::Deferred { offer, .. } | State::AwaitingFinish { offer, .. } => {
+        State::Rejected { offer } | State::Foreign { offer, .. } | State::Deferred { offer, .. } | State::AwaitingFinish { offer, .. } => {
             effects.push(Effect::DestroyOffer(offer));
             effects.push(Effect::Flush);
         }
@@ -489,6 +266,15 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
 /// Advances `state` by `event` and returns the ordered effects to execute.
 pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Effect> {
     match event {
+        Event::EnterForeign { offer } => {
+            let mut effects = Effects::none();
+            let old = std::mem::take(state);
+            tear_down_active(&mut effects, old, true);
+            if let Some(offer) = offer {
+                *state = State::Foreign { offer, dropped: false };
+            }
+            effects
+        }
         Event::Enter { serial, surface, target, x, y, offer } => {
             let mut effects = Effects::none();
             let old = std::mem::take(state);
@@ -570,11 +356,12 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
                     },
                 })
             }
-            State::Idle | State::Rejected { .. } | State::Dropping { .. } | State::AwaitingFinish { .. } => Effects::none(),
+            State::Idle | State::Rejected { .. } | State::Foreign { .. } | State::Dropping { .. } | State::AwaitingFinish { .. } => Effects::none(),
         },
         Event::Leave => match state {
-            // Compositors may send `leave` immediately after `drop`; keep waiting for read / Ask finish.
-            State::Idle | State::Dropping { .. } | State::AwaitingFinish { .. } => Effects::none(),
+            // Compositors may send `leave` immediately after `drop`; keep waiting for read / Ask finish,
+            // and keep a dropped foreign offer alive so wlroots does not cancel the sibling's transfer.
+            State::Idle | State::Foreign { dropped: true, .. } | State::Dropping { .. } | State::AwaitingFinish { .. } => Effects::none(),
             _ => {
                 let mut effects = Effects::none();
                 let old = std::mem::take(state);
@@ -585,6 +372,10 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
         Event::Drop => match std::mem::take(state) {
             State::Idle => Effects::none(),
             State::Rejected { offer } => Effects::two(Effect::DestroyOffer(offer), Effect::Flush),
+            State::Foreign { offer, .. } => {
+                *state = State::Foreign { offer, dropped: true };
+                Effects::none()
+            }
             State::Hovering { offer, version, source_actions, selected_action, sent_accepted, sent_actions, surface, token, pos, payload, .. } => {
                 if !sent_accepted || !can_deliver_drop(version, selected_action, sent_actions) {
                     let mut effects = Effects::one(Effect::EnqueueStep { surface, token, step: FileStep::Leave });
@@ -926,70 +717,6 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             tear_down_active(&mut effects, old, false);
             effects
         }
-    }
-}
-
-/// Registered Wayland window surfaces and their pending `FileStep` queues, keyed by `wl_surface`
-/// object ID and guarded by a monotonic `WindowToken`.
-#[derive(Default)]
-pub(crate) struct WindowMap {
-    next_token: u64,
-    windows: HashMap<SurfaceId, WindowEntry>,
-}
-
-struct WindowEntry {
-    token: WindowToken,
-    steps: Vec<FileStep>,
-}
-
-impl WindowMap {
-    /// Registers `surface` and returns its unique token. Replaces any stale entry for the same
-    /// surface ID.
-    pub(crate) fn register(&mut self, surface: SurfaceId) -> WindowToken {
-        self.next_token = self.next_token.wrapping_add(1).max(1);
-        let token = self.next_token;
-        self.windows.insert(surface, WindowEntry { token, steps: Vec::new() });
-        token
-    }
-
-    /// Removes `surface` only if its current token still matches `token`, so an older guard
-    /// dropping late cannot remove a newer window reusing the same surface ID.
-    pub(crate) fn unregister(&mut self, surface: SurfaceId, token: WindowToken) -> bool {
-        if self.windows.get(&surface).is_some_and(|w| w.token == token) {
-            self.windows.remove(&surface);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Returns the active token for `surface`, if registered.
-    pub(crate) fn token(&self, surface: SurfaceId) -> Option<WindowToken> {
-        self.windows.get(&surface).map(|w| w.token)
-    }
-
-    /// Appends `step` to `surface` if its token still matches, coalescing consecutive
-    /// `FileStep::Move` events to keep only the latest point.
-    pub(crate) fn push(&mut self, surface: SurfaceId, token: WindowToken, step: FileStep) -> bool {
-        let Some(entry) = self.windows.get_mut(&surface).filter(|w| w.token == token) else {
-            return false;
-        };
-        match (&step, entry.steps.last_mut()) {
-            (FileStep::Move(pos), Some(FileStep::Move(prev))) => { *prev = *pos; return true; }
-            (FileStep::MoveWith { .. }, Some(prev @ FileStep::MoveWith { .. })) => { *prev = step; return true; }
-            _ => {}
-        }
-        entry.steps.push(step);
-        true
-    }
-
-    /// Drains pending `FileStep`s for `surface`.
-    pub(crate) fn take(&mut self, surface: SurfaceId) -> Vec<FileStep> {
-        self.windows.get_mut(&surface).map(|w| std::mem::take(&mut w.steps)).unwrap_or_default()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.windows.is_empty()
     }
 }
 
