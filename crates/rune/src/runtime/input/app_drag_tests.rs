@@ -250,7 +250,7 @@ fn same_window_drag_hover_enter_over_leave_and_drop_delivery() {
     rt.frame(5.0 / 60.0);
     assert_eq!(rt.app_drag_hovered().as_deref(), Some("outer"));
 
-    // 4. Release on outer target: Leave fires, then on_payload_drop, then on_payload_drag_end(Dropped).
+    // 4. Release on outer target: on_payload_drop fires before Leave, then on_payload_drag_end(Dropped).
     rt.pointer_up(285.0, 190.0);
     rt.frame(6.0 / 60.0);
     assert!(!rt.is_app_dragging());
@@ -821,4 +821,165 @@ fn app_drag_screen_point_and_covered_move_or_release_suppress_local_targets() {
     assert!(!rt.is_app_dragging());
     assert!(rt.state.drops.is_empty());
     assert_eq!(rt.state.ends, [PayloadDragOutcome::Cancelled]);
+}
+
+#[test]
+fn drop_runs_before_hover_leave_and_clears_after_drop_or_cancel() {
+    let _g = DragTestGuard::acquire();
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Ev {
+        Enter(usize),
+        Over(usize),
+        Drop(Option<usize>),
+        Leave,
+        End(PayloadDragOutcome),
+    }
+
+    struct OrderState {
+        accept: bool,
+        incoming_slot: Option<usize>,
+        log: Vec<Ev>,
+    }
+
+    fn slot_from_x(x: f32) -> usize {
+        (x / 50.0).floor().clamp(0.0, 3.0) as usize
+    }
+
+    fn view(_: &OrderState, _: &mut Cx<OrderState>) -> El {
+        el().size(400.0, 200.0)
+            .child(
+                el().key("src")
+                    .absolute(10.0, 10.0)
+                    .size(80.0, 60.0)
+                    .drag_payload(CardId(1))
+                    .on_payload_drag_end(|s: &mut OrderState, out, _| s.log.push(Ev::End(out))),
+            )
+            .child(
+                el().key("dst")
+                    .absolute(120.0, 40.0)
+                    .size(200.0, 100.0)
+                    .accepts_payload(|s: &OrderState, p| s.accept && p.is::<CardId>())
+                    .on_payload_hover(|s: &mut OrderState, h, _| match h.phase() {
+                        PayloadHoverPhase::Enter => {
+                            let slot = slot_from_x(h.point().expect("enter point").x);
+                            s.incoming_slot = Some(slot);
+                            s.log.push(Ev::Enter(slot));
+                        }
+                        PayloadHoverPhase::Over => {
+                            let slot = slot_from_x(h.point().expect("over point").x);
+                            s.incoming_slot = Some(slot);
+                            s.log.push(Ev::Over(slot));
+                        }
+                        PayloadHoverPhase::Leave => {
+                            s.incoming_slot = None;
+                            s.log.push(Ev::Leave);
+                        }
+                    })
+                    .on_payload_drop_as(|s: &mut OrderState, _: &CardId, _, _| {
+                        s.log.push(Ev::Drop(s.incoming_slot));
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        OrderState { accept: true, incoming_slot: None, log: Vec::new() },
+        view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Same-window mouse drop: Enter -> Over -> Drop(Some(slot)) -> Leave -> End(Dropped).
+    rt.pointer_down(30.0, 30.0);
+    rt.pointer_move(140.0, 80.0); // local x = 20 -> slot 0
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(240.0, 80.0); // local x = 120 -> slot 2
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.incoming_slot, Some(2));
+    rt.pointer_up(240.0, 80.0);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(
+        rt.state.log,
+        [Ev::Enter(0), Ev::Over(2), Ev::Drop(Some(2)), Ev::Leave, Ev::End(PayloadDragOutcome::Dropped)]
+    );
+    assert_eq!(rt.state.incoming_slot, None, "terminal Leave must clear hover state after drop");
+    assert_eq!(rt.app_drag_hovered(), None);
+
+    // 2. Same-frame pointer_move + pointer_up over already-hovered target keeps active slot.
+    rt.state.log.clear();
+    rt.pointer_down(30.0, 30.0);
+    rt.pointer_move(190.0, 80.0); // local x = 70 -> slot 1
+    rt.frame(4.0 / 60.0);
+    rt.pointer_move(195.0, 80.0);
+    rt.pointer_up(195.0, 80.0);
+    rt.frame(5.0 / 60.0);
+    assert_eq!(
+        rt.state.log,
+        [Ev::Enter(1), Ev::Drop(Some(1)), Ev::Leave, Ev::End(PayloadDragOutcome::Dropped)]
+    );
+    assert_eq!(rt.state.incoming_slot, None);
+
+    // 3. Declined drop (accepts_payload turns false before release): Leave fires, no Drop.
+    rt.state.log.clear();
+    rt.pointer_down(30.0, 30.0);
+    rt.pointer_move(240.0, 80.0);
+    rt.frame(6.0 / 60.0);
+    assert_eq!(rt.state.incoming_slot, Some(2));
+    rt.state.accept = false;
+    rt.pointer_up(240.0, 80.0);
+    rt.frame(7.0 / 60.0);
+    assert_eq!(rt.state.log, [Ev::Enter(2), Ev::Leave, Ev::End(PayloadDragOutcome::Cancelled)]);
+    assert_eq!(rt.state.incoming_slot, None);
+    rt.state.accept = true;
+
+    // 4. Outside release while hovered: Leave fires, no Drop, ReleasedOutside.
+    rt.state.log.clear();
+    rt.pointer_down(30.0, 30.0);
+    rt.pointer_move(290.0, 80.0); // local x = 170 -> slot 3
+    rt.frame(8.0 / 60.0);
+    assert_eq!(rt.state.incoming_slot, Some(3));
+    rt.pointer_up(500.0, 80.0);
+    rt.frame(9.0 / 60.0);
+    assert_eq!(
+        rt.state.log,
+        [Ev::Enter(3), Ev::Leave, Ev::End(PayloadDragOutcome::ReleasedOutside { screen: None })]
+    );
+    assert_eq!(rt.state.incoming_slot, None);
+
+    // 5. Escape cancellation while hovered: Leave fires, no Drop, Escaped.
+    rt.state.log.clear();
+    rt.pointer_down(30.0, 30.0);
+    rt.pointer_move(190.0, 80.0);
+    rt.frame(10.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.pointer_up(190.0, 80.0);
+    rt.frame(11.0 / 60.0);
+    assert_eq!(rt.state.log, [Ev::Enter(1), Ev::Leave, Ev::End(PayloadDragOutcome::Escaped)]);
+    assert_eq!(rt.state.incoming_slot, None);
+
+    // 6. Cross-window drop: Window B observes Drop(Some(slot)) before Leave; Window A gets End.
+    let mut rt_a = Runtime::new(SourceWin::default(), source_win_view, (300.0, 200.0), Env::new(true, 1.0));
+    let mut rt_b = Runtime::new(
+        OrderState { accept: true, incoming_slot: None, log: Vec::new() },
+        view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+    rt_a.pointer_down(30.0, 30.0);
+    rt_a.pointer_move(60.0, 30.0);
+    rt_a.frame(1.0 / 60.0);
+    rt_a.pointer_leave();
+    rt_b.pointer_move(140.0, 80.0); // slot 0
+    rt_b.frame(1.0 / 60.0);
+    rt_b.pointer_move(290.0, 80.0); // slot 3
+    rt_b.frame(2.0 / 60.0);
+    rt_b.pointer_up(290.0, 80.0);
+    rt_b.frame(3.0 / 60.0);
+    rt_a.frame(3.0 / 60.0);
+    assert_eq!(rt_b.state.log, [Ev::Enter(0), Ev::Over(3), Ev::Drop(Some(3)), Ev::Leave]);
+    assert_eq!(rt_b.state.incoming_slot, None);
+    assert_eq!(rt_a.state.ended, [PayloadDragOutcome::Dropped]);
 }

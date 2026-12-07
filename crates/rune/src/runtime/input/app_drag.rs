@@ -646,7 +646,7 @@ impl RuntimeCore {
             }
             AppDragAction::HoverLeave => self.clear_app_drag_hover(app, tx),
             AppDragAction::Drop { id, payload, at, outside, screen, source_window, source_path } => {
-                let mut ran = self.clear_app_drag_hover(app, tx);
+                let mut ran = false;
                 let outcome = if outside {
                     log_event!(self, "app-drag-release-outside");
                     PayloadDragOutcome::ReleasedOutside { screen }
@@ -669,6 +669,7 @@ impl RuntimeCore {
                         PayloadDragOutcome::Cancelled
                     }
                 };
+                ran |= self.clear_app_drag_hover(app, tx);
                 if source_window == self.pointer.app_drag.window_id {
                     ran |= self.deliver_app_drag_end(app, &source_path, outcome, tx);
                 } else {

@@ -729,3 +729,90 @@ fn default_horizontal_strip_remains_equal_width_shrink_then_scroll() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rect_of(&rt, "t-a")[2], rect_of(&rt, "t-b")[2]);
 }
+
+#[test]
+fn payload_drop_reads_tab_drag_incoming_slot_before_leave_clears_it() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct IncomingTab(u32);
+
+    #[derive(Default)]
+    struct DropState {
+        drag: TabDragState,
+        dropped_slots: Vec<Option<usize>>,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &DropState, _: &mut rune::Cx<DropState>) -> rune::El {
+        let k = Kit::neutral(true);
+        let strip = TabStrip::<DropState>::new("strip", TabOrientation::Horizontal)
+            .tabs([
+                TabItem::new("a", "Alpha"),
+                TabItem::new("b", "Beta"),
+                TabItem::new("c", "Gamma"),
+            ])
+            .drag_state(&s.drag, |s: &mut DropState| &mut s.drag)
+            .viewport_width(Some(360.0))
+            .build(&k)
+            .on_payload_hover(|s: &mut DropState, h, _| {
+                if h.left() {
+                    s.drag.set_incoming(None);
+                    s.log.push("leave");
+                } else if let Some(pt) = h.point() {
+                    s.drag.set_incoming(Some([pt.window_x, pt.window_y]));
+                    s.log.push(if h.entered() { "enter" } else { "over" });
+                }
+            })
+            .on_payload_drop_as(|s: &mut DropState, _: &IncomingTab, _, _| {
+                s.dropped_slots.push(s.drag.incoming_slot());
+                s.log.push("drop");
+            });
+        col()
+            .size(400.0, 140.0)
+            .child(
+                el().key("drag-src")
+                    .size(80.0, 40.0)
+                    .drag_payload(IncomingTab(9)),
+            )
+            .child(strip)
+    }
+
+    let mut rt = rune::Runtime::new(
+        DropState::default(),
+        view,
+        (400.0, 140.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let tab_b = rect_of(&rt, "t-b");
+    let drop_x = tab_b[0] + tab_b[2] * 0.75;
+    let drop_y = tab_b[1] + tab_b[3] * 0.5;
+
+    // Hover onto the strip so TabStrip opens its incoming gap and populates incoming_slot().
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_move(drop_x, drop_y);
+    rt.frame(2.0 / 60.0);
+    let expected_slot = rt.state.drag.incoming_slot();
+    assert!(expected_slot.is_some(), "expected open incoming gap before drop");
+
+    // Release over the strip: on_payload_drop_as sees the open incoming_slot(), then Leave clears it.
+    rt.pointer_up(drop_x, drop_y);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.dropped_slots, [expected_slot]);
+    assert_eq!(rt.state.drag.incoming_slot(), None, "Leave after drop must close incoming gap");
+    assert_eq!(rt.state.log, ["enter", "drop", "leave"]);
+
+    // Cancelling outside still fires Leave and clears incoming_slot() without dropping.
+    rt.state.log.clear();
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_move(drop_x, drop_y);
+    rt.frame(4.0 / 60.0);
+    assert!(rt.state.drag.incoming_slot().is_some());
+    rt.pointer_up(500.0, 500.0);
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.state.dropped_slots.len(), 1);
+    assert_eq!(rt.state.drag.incoming_slot(), None);
+    assert_eq!(rt.state.log, ["enter", "leave"]);
+}

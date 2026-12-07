@@ -235,6 +235,7 @@ fn dock_hover_uses_live_only_when_unchanged_suppresses_self_drop_and_applies_dro
     rt.pointer_up(305.0, 182.0);
     rt.frame(5.0 / 60.0);
     assert_eq!(rt.state.drops.len(), 1);
+    assert_eq!(rt.state.hover_events.last(), Some(&None), "Dock::on_hover must emit None via terminal Leave after drop");
     assert_eq!(rt.state.layout.panes(), vec![&Pane(2), &Pane(1)]);
     assert!(find_el(&rt, "ws-preview").is_none());
     assert!(matches!(

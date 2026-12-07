@@ -28,6 +28,9 @@ struct ListBoard {
     secondary: Vec<u32>,
     starts: Vec<u32>,
     hovers: Vec<(PayloadHoverPhase, u32)>,
+    active_hover: Option<u32>,
+    drop_seen_hover: Vec<Option<u32>>,
+    events: Vec<&'static str>,
     drops: Vec<u32>,
     ends: Vec<PayloadDragOutcome>,
     allow_drag: bool,
@@ -60,7 +63,10 @@ fn board_view(s: &ListBoard, _: &mut Cx<ListBoard>) -> El {
                         st.starts.push(id.0);
                     }
                 })
-                .on_payload_drag_end(|st: &mut ListBoard, outcome, _| st.ends.push(outcome));
+                .on_payload_drag_end(|st: &mut ListBoard, outcome, _| {
+                    st.events.push("end");
+                    st.ends.push(outcome);
+                });
             item = if i == 1 {
                 item.on_drag_payload(move |st: &ListBoard| {
                     st.allow_drag.then(|| DragPayload::new(RowId(i)))
@@ -81,9 +87,25 @@ fn board_view(s: &ListBoard, _: &mut Cx<ListBoard>) -> El {
         .on_payload_hover(|st: &mut ListBoard, ev, _| {
             if let Some(id) = ev.payload().downcast_ref::<RowId>() {
                 st.hovers.push((ev.phase(), id.0));
+                match ev.phase() {
+                    PayloadHoverPhase::Enter => {
+                        st.active_hover = Some(id.0);
+                        st.events.push("enter");
+                    }
+                    PayloadHoverPhase::Over => {
+                        st.active_hover = Some(id.0);
+                        st.events.push("over");
+                    }
+                    PayloadHoverPhase::Leave => {
+                        st.active_hover = None;
+                        st.events.push("leave");
+                    }
+                }
             }
         })
         .on_payload_drop_as::<ListBoard, RowId>(|st, id, _, _| {
+            st.drop_seen_hover.push(st.active_hover);
+            st.events.push("drop");
             st.drops.push(id.0);
         });
     let mut root = row().size(360.0, 200.0).child(list).child(target);
@@ -193,6 +215,9 @@ fn touch_long_press_lifts_drag_payload_inside_scroll_and_drops_outside() {
     assert_eq!(rt.wake_deadline(), None);
     assert_eq!(scroll_y(&rt, "list"), 0.0);
     assert_eq!(rt.state.drops, [0]);
+    assert_eq!(rt.state.drop_seen_hover, [Some(0)], "touch drop must observe active hover before Leave");
+    assert_eq!(rt.state.active_hover, None, "terminal Leave must clear active hover after touch drop");
+    assert_eq!(rt.state.events, ["enter", "over", "drop", "leave", "end"]);
     assert_eq!(rt.state.ends, [PayloadDragOutcome::Dropped]);
     assert_eq!(rt.state.hovers.last(), Some(&(PayloadHoverPhase::Leave, 0)));
     assert!(rt.state.taps.is_empty(), "lifted drag must not fire on_press");
