@@ -11,6 +11,7 @@ use crate::el::ElFlags;
 use crate::states::downcast;
 
 mod erased;
+mod estimates;
 
 impl El {
     /// Window keyed rows of a growth stack inside a vertical scroll viewport.

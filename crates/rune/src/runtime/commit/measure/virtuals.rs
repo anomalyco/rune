@@ -404,7 +404,9 @@ impl Measurement<'_> {
         v.set_estimate(estimate);
         let committed_cross = list.map(|li| if horizontal { self.nodes[li].local.h } else { self.nodes[li].local.w });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
-        let heights_changed = v.sync_known_heights_checked(el.cold.virtual_row_heights.as_ref(), state, heights_key, same, appended_from, !restored && (self.state_unchanged || !self.pass.trusts_estimates()));
+        let allow_skip = !restored && (self.state_unchanged || !self.pass.trusts_estimates());
+        let heights_changed = v.sync_known_heights_checked(el.cold.virtual_row_heights.as_ref(), state, heights_key, same, appended_from, allow_skip);
+        let estimates_changed = v.sync_row_estimates_checked(el.cold.virtual_row_estimates.as_ref(), state, crate::el::virtual_list::KnownHeightsKey { version: el.cold.virtual_row_estimates_version, ..heights_key }, same, appended_from, allow_skip);
         v.anchor = anchor;
         let owned = self.scroll_requests.owns(scroll_path);
         let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)
@@ -435,7 +437,7 @@ impl Measurement<'_> {
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
-        if self.hold_windows && !restored && same && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
+        if self.hold_windows && !restored && same && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
             v.select(offset, pinned, budget.then_some(&shown));
@@ -447,7 +449,7 @@ impl Measurement<'_> {
         }
         v.shown = shown;
         Window {
-            same: same && !sticky_changed && !grid_cols_changed && !heights_changed,
+            same: same && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed,
             renamed: renamed_children,
             pad_start: v.pad_start() + v.before,
             pad_end: v.pad_end() + v.after,
