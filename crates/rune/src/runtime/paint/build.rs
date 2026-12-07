@@ -54,9 +54,8 @@ impl RuntimeCore {
             self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
             self.keep_open(i, glyph_count);
             let n = &self.tree.nodes[i];
-            if n.material.is_some() {
-                self.paint.has_materials = true;
-            }
+            if n.material.is_some() { self.paint.has_materials = true; }
+            if n.vis.surface.is_some() { self.paint.fast.had_any_surface = true; }
             let Some(mut p) = self.scene.presented(n.id) else { continue };
             let presented_y = p.rect.y;
             let mut pinh = n.parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
@@ -737,6 +736,7 @@ impl RuntimeCore {
                 visible
             };
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && paint_visible;
+            if painted && (n.looping.is_some() || loop_value.is_some()) { self.paint.fast.had_painted_loop = true; }
             debug_assert!(!pinh.anchor_hidden(), "anchored overlay {:?} reached paint without a resolved anchor", n.path);
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.
             if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::video::fold_unpulled(video_signature, surface); }

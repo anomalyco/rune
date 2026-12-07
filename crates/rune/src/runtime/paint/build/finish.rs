@@ -189,6 +189,7 @@ impl RuntimeCore {
 
         let flying = !self.motion.flying.is_empty();
         let tree_order = self.paint.needs_tree_order(&self.tree, &self.scene, flying);
+        self.paint.fast.begin_build(tree_order);
         let default_ring = self.default_ring_owner();
         self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
         let active_cache: Option<ActiveCache> = None;
@@ -271,7 +272,6 @@ impl RuntimeCore {
                 clip
             };
             self.clip_text_instances(i, text_start, (r, r_paint_exact), sc, text_clip, fade, fade_origin);
-            let n = &self.tree.nodes[i];
             if let Some((_, radii)) = rounded {
                 for (idx, instance) in self.instances[primitive_start..].iter_mut().enumerate() {
                     if glyphs_clear && text_start.is_some_and(|ts| primitive_start + idx >= ts) { continue; }
@@ -290,6 +290,12 @@ impl RuntimeCore {
                 }
                 self.marks.resize(self.instances.len(), mark);
             }
+            if self.tree.has_versioned_shapes() {
+                let own_faded = effective_opacity < pinh.opacity - 1e-6 || p.opacity < 1.0;
+                let in_open_layer = pinh.paint_opacity < 1.0 || pcold.blur > 0.0 || isolate;
+                self.finish_versioned_shape_slot(i, eff_brightness, fade, fade_origin, clip, rounded.map(|(_, rad)| rad), mark, isolate, own_faded, in_open_layer);
+            }
+            let n = &self.tree.nodes[i];
             // A scroll viewport clips its content with a hard edge unless it sets soft ones.
             if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
                 let outer = [clip, fade, fade_origin];
@@ -447,6 +453,9 @@ impl RuntimeCore {
             if self.tree.has_sticky {
                 self.fade_below_header(i, s);
             }
+            if matches!(self.paint.node_image, paint_keep::NodeImage::Unkeepable) {
+                self.paint.fast.had_unkeepable_image = true;
+            }
             self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, effective_opacity }));
     }
 
@@ -470,6 +479,7 @@ impl RuntimeCore {
         }
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
+        self.prune_versioned_shape_slots();
         if self.tree.has_versioned_shapes()
             && self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live
         {
@@ -518,7 +528,9 @@ impl RuntimeCore {
         // commit that moved the indices left keyboard focus hover (`El::hover_group`) to
         // this pass too.
         let interaction = (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || !self.pointer.active_tracks_empty() || self.pointer.captured()) && self.update_interaction(held);
-        self.frame.queue.len() > queued || interaction
+        let build_changed = self.frame.queue.len() > queued || interaction;
+        self.paint.fast.last_build_interaction = build_changed;
+        build_changed
     }
 
     #[inline]

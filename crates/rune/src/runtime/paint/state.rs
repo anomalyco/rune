@@ -158,6 +158,8 @@ pub(crate) struct PaintState {
     /// While `paint_rank` is kept: this frame's icons drawn through their transparent one-texel
     /// apron (`icon_inst` off the pixel grid), by atlas place (`apron_key`), for the gate's raster.
     pub(super) icon_aprons: Vec<[u32; 3]>,
+    /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
+    pub(in crate::runtime) fast: super::content::shape_patch::PaintFastState,
     /// Still texts that copied their quads, for tests.
     #[cfg(test)]
     pub(super) quads_copied: u64,
@@ -249,6 +251,7 @@ impl PaintState {
             material_fallback_warned: false,
             paint_rank: None,
             icon_aprons: Vec::new(),
+            fast: super::content::shape_patch::PaintFastState::default(),
             #[cfg(test)]
             quads_copied: 0,
         }
@@ -256,83 +259,10 @@ impl PaintState {
 
     #[inline]
     pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, tree: &types::TreeState) {
-        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
-        let nf = (live_nodes.saturating_mul(2)).max(64);
-        shrink_vec(&mut self.inh_scratch, nf);
-        shrink_vec(&mut self.inh_cold, 32);
-        shrink_vec(&mut self.drawn, nf);
-        shrink_vec(&mut self.element_shaders, 16);
-        shrink_vec(&mut self.row_dy, nf);
-        shrink_vec(&mut self.row_h, nf);
-        shrink_vec(&mut self.row_mask, nf);
-        self.edge_top.retain(|id, _| tree.node_index.contains_key(id));
-        shrink_map(&mut self.edge_top, 32);
-        shrink_vec(&mut self.drawn_scale, nf);
-        shrink_vec(&mut self.seen, nf);
-        shrink_vec(&mut self.turn_scratch, 16);
-        shrink_vec(&mut self.unturned_drawn, 16);
-        shrink_vec(&mut self.self_origin_delta, 16);
-        shrink_vec(&mut self.offset_snap_now, 16);
-        shrink_vec(&mut self.row_lifts, 16);
-        shrink_vec(&mut self.layer_paint_order, 32);
-        shrink_vec(&mut self.lifted_anchors, 16);
-        shrink_vec(&mut self.dissolve_scratch, 32);
-        shrink_clear(&mut self.glyph_scratch, 64);
-        shrink_clear(&mut self.deco_scratch, 32);
-        shrink_clear(&mut self.pill_icons_scratch, 16);
-        shrink_clear(&mut self.pill_images_scratch, 16);
-        shrink_clear(&mut self.bare_scratch, 16);
-        shrink_clear(&mut self.bare_all_scratch, 16);
-        shrink_clear(&mut self.pages_scratch, 16);
-        shrink_clear(&mut self.quad_inst_scratch, 64);
-        shrink_clear(&mut self.extra_carets_scratch, 8);
-        for v in [&mut self.order_first, &mut self.order_next, &mut self.order_base_rank] { shrink_clear(v, 32); }
-        for v in [&mut self.order_lifted, &mut self.order_above] { shrink_clear(v, 16); }
-        shrink_clear(&mut self.order_ranks, 32);
-        shrink_clear(&mut self.order_lifted_pos, 32);
-        shrink_vec(&mut self.layer_scratch, 32);
-        shrink_vec(&mut self.cache_live_scratch, 32);
-        shrink_vec(&mut self.cache_check_scratch, 32);
-        shrink_vec(&mut self.cache_paint_scratch, 32);
-        shrink_vec(&mut self.cache_inside_scratch, 32);
-        shrink_vec(&mut self.materials, 16);
-        shrink_vec(&mut self.web_images, 16);
-        shrink_vec(&mut self.wayland_material_blurs, 16);
-        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        shrink_vec(&mut self.windows_material_draws, 16);
-        shrink_vec(&mut self.material_fallbacks, 16);
-        if let Some(rank) = self.paint_rank.as_mut() {
-            shrink_vec(rank, nf);
-        }
-        shrink_vec(&mut self.icon_aprons, 16);
-        shrink_map(&mut self.node_caches, 16);
-        shrink_map(&mut self.text_rows, 16);
-        shrink_map(&mut self.static_scales, 16);
-        shrink_map(&mut self.icon_anim_clocks, 16);
-        shrink_map(&mut self.last_anchor_targets, 16);
-        self.unresolved_anchor_warnings.retain(|(path, _)| {
-            tree.path_ids.get(path).is_some_and(|id| tree.node_index.contains_key(id))
-        });
-        while self.unresolved_anchor_warnings.len() > MAX_UNRESOLVED_ANCHOR_WARNINGS {
-            let Some(victim) = self.unresolved_anchor_warnings.iter().next().cloned() else { break };
-            self.unresolved_anchor_warnings.remove(&victim);
-        }
-        shrink_set(&mut self.unresolved_anchor_warnings, 16);
-        self.pixel_snap.rest(&tree.node_index);
-        self.text_quads.rest(|id| tree.node_index.contains_key(&id));
-        self.gradient_glyphs.rest();
-        self.keep.rest(live_nodes, live_inst);
+        paint_keep::rest_paint_state(self, live_nodes, live_inst, tree);
     }
 
-    pub(in crate::runtime) fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
-        if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
-            return false;
-        }
-        if self.unresolved_anchor_warnings.len() >= MAX_UNRESOLVED_ANCHOR_WARNINGS {
-            return false;
-        }
-        self.unresolved_anchor_warnings.insert((path.to_owned(), key.to_owned()))
-    }
+
 
     #[cfg(test)]
     pub(in crate::runtime) fn reserve_element_shaders_for_test(&mut self, additional: usize) {
@@ -838,20 +768,7 @@ impl PaintState {
         &self.materials
     }
 
-    #[inline]
-    pub(in crate::runtime) fn clear_web_images(&mut self) {
-        self.web_images.clear();
-    }
 
-    #[inline]
-    pub(crate) fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) {
-        self.web_images.push(draw);
-    }
-
-    #[inline]
-    pub(crate) fn web_images(&self) -> &[crate::web_image::WebImageDraw] {
-        &self.web_images
-    }
 
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     #[inline]

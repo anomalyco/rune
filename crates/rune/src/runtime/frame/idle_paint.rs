@@ -1,0 +1,267 @@
+//! Zero-allocation paint-pass skip for completely unchanged resting timer frames
+//! (`Gate::QuietTimer` / [`crate::el::PassiveShapeMode::Hold`]).
+//!
+//! When an idle window wakes solely for a background poll timer (e.g. `tab_hibernate.poll`) that
+//! neither mutates app state nor lands a commit, animation, scroll, focus, pointer, selection,
+//! image, font, or caret-blink change, skipping `self.build()` avoids walking the entire node tree
+//! and repainting unkeepable containers (`scroll`, `input`, `links`, ancestor chains) only for
+//! `Presented::unchanged_core` to discard the identical instances.
+
+use std::hash::{Hash, Hasher};
+
+use super::*;
+
+/// Compact snapshot of every external paint input read by [`RuntimeCore::build`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct IdlePaintStamp {
+    commits: u64,
+    nodes_gen: u64,
+    node_count: usize,
+    build_gen: u64,
+    live_text_gen: u64,
+    composition_gen: u64,
+    touch_selection_rev: u64,
+    scale_bits: u32,
+    viewport_bits: [u32; 2],
+    window_scale_bits: u32,
+    text_emit_key: u64,
+    atlas_rasterized: u64,
+    atlas_resets: u64,
+    icon_swap_id: u64,
+    image_max_side: u32,
+    caret_blink_stamp: u64,
+    state_hash: u64,
+}
+
+impl RuntimeCore {
+    /// Whether the last completed paint pass left the runtime free of any time-varying or
+    /// externally-polled paint inputs, so a subsequent quiet frame with an identical
+    /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
+    fn idle_paint_eligible(&self) -> bool {
+        let interaction_active = self.pointer.pos.is_some()
+            || self.kbd.focus.keyboard()
+            || !self.pointer.active_tracks_empty()
+            || self.pointer.captured();
+        // A future hard-blink caret wake (`BlinkEffect::WakeAt`) lives in `motion.loop_wake`.
+        // Permit skipping while `self.clock < due` and the sole armed wake matches `caret_blink.due()`,
+        // keeping the armed wake intact across skipped quiet frames.
+        let loop_wake_ok = match self.motion.loop_wake() {
+            None => true,
+            Some((due, _)) => {
+                self.clock < due
+                    && self
+                        .edit
+                        .caret_blink
+                        .due()
+                        .is_some_and(|(_, blink_due)| (due - blink_due).abs() < 1e-6)
+            }
+        };
+        self.tree.built
+            && self.tree.built_matches()
+            && self.paint.idle_paint_state_ready()
+            && !self.tracing()
+            && !raster_check::on()
+            && self.motion.rewind().is_none()
+            && self.motion.flights().is_empty()
+            && self.motion.flying.is_empty()
+            && !self.motion.loops_active()
+            && loop_wake_ok
+            && !self.motion.launches().placeholder_fading(self.t, self.reduced_motion)
+            && !self.scene.store().running()
+            && self.scene.exiting().is_empty()
+            && !self.text_fill_due()
+            && !self.paint.fast.had_any_surface
+            && self.surfaces.is_empty()
+            && !self.paint.fast.had_unkeepable_image
+            && !self.paint.fast.had_painted_loop
+            && !self.paint.fast.last_build_interaction
+            && !self.paint.videos_active()
+            && !self.paint.animated_icons()
+            && !self.paint.animated_icons_shown()
+            && self.paint.icon_anim_wake().is_none()
+            && !self.paint.shader_clocks_active()
+            && !self.paint.scale_settling()
+            && !self.paint.drawn_rect_wrote
+            && !self.edit.caret_blink.is_pulsing()
+            && !self.edit.app_ime_composing()
+            && !self.scroll.requests.has_keeps()
+            && (!interaction_active || !self.pointer.hover_dirty)
+            && !self.pointer.captured()
+            && !self.pointer.hover_delays.waiting()
+            && !self.tooltip_waiting()
+            && !self.pointer.press_repeat_waiting()
+            && !self.drag_ends_pending()
+            && !self.pointer.autoscroll_armed()
+            && !self.edit.selectable.edge.running()
+            && crate::app_drag::peek_global().is_none()
+    }
+
+    fn compute_idle_paint_stamp(&self) -> IdlePaintStamp {
+        let mut h = rune_motion::Fx::default();
+        (
+            self.paint.srgb_blend,
+            self.transparent,
+            self.track_marks,
+            self.reduced_motion,
+            self.host.system_reduced_transparency,
+            self.env.system_dark,
+            self.host.window_focused,
+            self.host.nonactivating_overlay,
+            self.host.window_resting,
+            self.paint.material_flags_bits(),
+            self.paint.max_native_materials(),
+            self.text.smoothing,
+        )
+            .hash(&mut h);
+        for c in self.clear_color() {
+            h.write_u32(c.to_bits());
+        }
+        self.kbd.focus.path().hash(&mut h);
+        (
+            self.kbd.focus.keyboard(),
+            self.kbd.focus.shown(),
+            self.kbd.focus.entered_by_keys(),
+            self.kbd.focus.hovered(),
+            self.default_ring_owner(),
+            self.active_modal(),
+            self.commit.defaults.force_focus_rings,
+        )
+            .hash(&mut h);
+        if let Some(ring) = self.commit.defaults.focus_ring {
+            let c = ring.color;
+            [ring.width, ring.offset, c.r, c.g, c.b, c.a].map(f32::to_bits).hash(&mut h);
+        }
+        self.commit.defaults.marks.hash(&mut h);
+        self.pointer.left().hash(&mut h);
+        if let Some((x, y)) = self.pointer.pos {
+            h.write_u8(1);
+            h.write_u32(x.to_bits());
+            h.write_u32(y.to_bits());
+        } else {
+            h.write_u8(0);
+        }
+        self.pointer.hovered.hash(&mut h);
+        self.pointer.hover_within.hash(&mut h);
+        self.edit.link_focus().hash(&mut h);
+        matches!(self.edit.selectable.affinity, parley::Affinity::Upstream).hash(&mut h);
+        if let Some(sel) = self.edit.selectable.phase.selection() {
+            h.write_u8(1);
+            sel.path.hash(&mut h);
+            sel.content.len().hash(&mut h);
+            sel.anchor.hash(&mut h);
+            sel.focus.hash(&mut h);
+            sel.between.hash(&mut h);
+            if let Some(far) = sel.far.as_ref() {
+                h.write_u8(1);
+                far.path.hash(&mut h);
+                far.content.len().hash(&mut h);
+            } else {
+                h.write_u8(0);
+            }
+        } else {
+            h.write_u8(0);
+        }
+        let mut scroll_mix = 0u64;
+        for (&id, st) in &self.scroll.scrolls {
+            let mut sh = rune_motion::Fx::default();
+            sh.write_u64(id.0);
+            sh.write_u64(st.offset.to_bits());
+            sh.write_u64(st.x.offset.to_bits());
+            sh.write_u32(st.held as u32);
+            sh.write_u32(st.slack.height().to_bits());
+            scroll_mix = scroll_mix.wrapping_add(sh.finish());
+        }
+        for (path, &off) in &self.edit.input_scroll {
+            let mut sh = rune_motion::Fx::default();
+            path.hash(&mut sh);
+            sh.write_u32(off.to_bits());
+            scroll_mix = scroll_mix.wrapping_add(sh.finish());
+        }
+        h.write_u64(scroll_mix);
+
+        let mut bh = rune_motion::Fx::default();
+        bh.write_u64(self.edit.caret_blink.paint_stamp());
+        self.caret_blink_eligible().hash(&mut bh);
+        self.caret_window_focused().hash(&mut bh);
+        if let Some(timing) = self.host.system_caret_blink {
+            let (on, off) = timing.as_secs_pair();
+            bh.write_u8(1);
+            bh.write_u64(on.to_bits());
+            bh.write_u64(off.to_bits());
+        } else {
+            bh.write_u8(0);
+        }
+
+        IdlePaintStamp {
+            commits: self.commit.commits,
+            nodes_gen: self.tree.nodes_gen(),
+            node_count: self.tree.nodes.len(),
+            build_gen: self.tree.build_gen,
+            live_text_gen: self.frame.live_text_gen,
+            composition_gen: self.edit.composition_gen,
+            touch_selection_rev: self.edit.touch_selection_rev,
+            scale_bits: self.env.scale.to_bits(),
+            viewport_bits: [self.viewport.0.to_bits(), self.viewport.1.to_bits()],
+            window_scale_bits: self.window_scale().to_bits(),
+            text_emit_key: self.text.emit_key(),
+            atlas_rasterized: self.text.atlas.rasterized(),
+            atlas_resets: self.text.atlas.resets(),
+            icon_swap_id: crate::text::icon::swap_id() as u64,
+            image_max_side: crate::pixels::max_side(),
+            caret_blink_stamp: bh.finish(),
+            state_hash: h.finish(),
+        }
+    }
+
+    /// Attempts to skip [`RuntimeCore::build`] during a quiet resting timer step
+    /// ([`crate::el::PassiveShapeMode::Hold`]) when every input to the paint pass is identical
+    /// to the last completed build.
+    pub(super) fn try_skip_idle_build(&mut self, motion_clean: bool) -> bool {
+        if self.paint.passive_shape_mode != crate::el::PassiveShapeMode::Hold
+            || !self.paint.fast.frame_quiet
+            || !motion_clean
+            || !self.frame.queue.is_empty()
+            || !self.scene.changed().is_empty()
+        {
+            return false;
+        }
+        let Some(prev) = self.paint.fast.idle_stamp else {
+            return false;
+        };
+        if !self.idle_paint_eligible() || !self.images.all_shown_current() {
+            return false;
+        }
+        let cur = self.compute_idle_paint_stamp();
+        if cur != prev {
+            return false;
+        }
+        if let Some(after) = self.text.mask_cache_frame(false) {
+            self.schedule_wakes([after]);
+        }
+        self.paint.record_idle_skip_hits(self.tree.nodes.len());
+        self.motion.set_anim_sources(0);
+        #[cfg(test)]
+        {
+            self.paint.fast.idle_build_skips += 1;
+        }
+        true
+    }
+
+    /// Updates the cached [`IdlePaintStamp`] after a full [`RuntimeCore::build`] completes.
+    pub(in crate::runtime) fn record_idle_paint_stamp(&mut self, animating: bool, build_anim: bool) {
+        self.paint.fast.idle_stamp = if !animating
+            && !build_anim
+            && self.frame.queue.is_empty()
+            && self.idle_paint_eligible()
+            && self.images.all_shown_current()
+        {
+            Some(self.compute_idle_paint_stamp())
+        } else {
+            None
+        };
+    }
+}
+
+#[cfg(test)]
+#[path = "idle_paint_tests.rs"]
+mod tests;

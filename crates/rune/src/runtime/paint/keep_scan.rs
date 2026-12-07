@@ -449,6 +449,252 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, ranged: &[bool]) -> bool {
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
 }
 
+impl PaintKeep {
+    #[inline]
+    pub(in crate::runtime::paint) fn is_recording(&self) -> bool {
+        self.recording
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn recs_len(&self) -> usize {
+        self.recs.len()
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn recording_header(&self, i: usize) -> Option<(u32, u64)> {
+        self.recording.then(|| self.recs.get(i).map(|r| (r.inst[0], r.inh))).flatten()
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint) fn leaf_splice_info(&self, i: usize) -> Option<(NodeId, u32, [u32; 2], u64, bool)> {
+        let r = self.recs.get(i)?;
+        Some((r.id, r.end, r.inst, r.inh, r.keep))
+    }
+
+    /// Releases excess capacity in `PaintKeep`'s stale swap buffers and live record arrays at rest
+    /// while keeping the last paint's `recs`/`shift`/`pages` intact for the next paint.
+    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize) {
+        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
+        let nf = (live_nodes.saturating_mul(2)).max(64);
+        let inf = (live_inst.saturating_mul(2)).max(128);
+        shrink_vec(&mut self.recs, nf);
+        shrink_vec(&mut self.shift, nf);
+        shrink_vec(&mut self.pages, 64);
+        shrink_vec(&mut self.images, 64);
+        shrink_vec(&mut self.moved, 64);
+        shrink_clear(&mut self.prev, nf);
+        shrink_clear(&mut self.prev_shift, nf);
+        shrink_clear(&mut self.prev_pages, 64);
+        shrink_clear(&mut self.prev_images, 64);
+        shrink_clear(&mut self.instances, inf);
+        shrink_clear(&mut self.marks, inf);
+        shrink_clear(&mut self.hits, nf);
+        shrink_clear(&mut self.wheel, nf);
+        shrink_clear(&mut self.overlay, 32);
+        shrink_clear(&mut self.help, 32);
+        shrink_clear(&mut self.drop, 32);
+        shrink_clear(&mut self.drawn, nf);
+        shrink_clear(&mut self.drawn_scale, nf);
+        shrink_clear(&mut self.seen, nf);
+        shrink_clear(&mut self.inh, nf);
+        shrink_clear(&mut self.inh_cold, 32);
+        shrink_clear(&mut self.sticky_frame, 32);
+        shrink_clear(&mut self.moved_at, nf);
+        shrink_clear(&mut self.old, nf);
+        self.fits_stamp = None;
+        self.base_cache = None;
+        shrink_clear(&mut self.end, nf);
+        shrink_clear(&mut self.clean, nf);
+        shrink_clear(&mut self.fits, nf);
+        shrink_clear(&mut self.ranged, nf);
+        shrink_clear(&mut self.own_at, nf);
+        shrink_clear(&mut self.keep_at, nf);
+        shrink_clear(&mut self.open, 64);
+        self.by_id.clear();
+        shrink_map(&mut self.by_id, nf);
+        shrink_clear(&mut self.verify, nf);
+        shrink_clear(&mut self.verify_shift, nf);
+        self.cycles.rest();
+    }
+}
+
+impl RuntimeCore {
+    /// Updates `PaintKeep` recorded instance ranges, leaf `own` key, and conservative `ShiftRec`
+    /// bounds after splicing `new_insts` into leaf node `i` (with net length change `delta`).
+    pub(in crate::runtime::paint) fn apply_keep_leaf_splice(
+        &mut self,
+        i: usize,
+        delta: isize,
+        new_insts: &[Instance],
+    ) {
+        let new_own = own_key(self, i);
+        let k = &mut self.paint.keep;
+        if delta != 0 {
+            for (r_idx, rec) in k.recs.iter_mut().enumerate() {
+                if r_idx < i {
+                    if rec.end as usize > i {
+                        rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
+                    }
+                } else if r_idx == i {
+                    rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
+                } else {
+                    rec.inst[0] = (rec.inst[0] as isize + delta) as u32;
+                    rec.inst[1] = (rec.inst[1] as isize + delta) as u32;
+                }
+            }
+        }
+        k.recs[i].own = new_own;
+        if !new_insts.is_empty() {
+            let mut extra = k.shift[i].bounds;
+            for q in new_insts {
+                extra = shift::union_bounds(extra, shift::reach(q));
+            }
+            if extra != k.shift[i].bounds {
+                k.shift[i].bounds = extra;
+                let mut cur = self.tree.nodes[i].parent;
+                while let Some(p) = cur {
+                    k.shift[p].bounds = shift::union_bounds(k.shift[p].bounds, extra);
+                    cur = self.tree.nodes[p].parent;
+                }
+            }
+        }
+    }
+}
+
+/// Releases excess scratch and cache capacity on `PaintState` when a window or overlay rests.
+impl state::PaintState {
+    #[inline]
+    pub(in crate::runtime) fn idle_paint_state_ready(&self) -> bool {
+        !self.keep.off_once
+            && self.keep.moved.is_empty()
+            && self.paint_rank.is_none()
+            && self.element_shaders.is_empty()
+            && self.scale_frame.is_none()
+            && !self.pixel_snap.easing()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn material_flags_bits(&self) -> u8 {
+        let mut bits = (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1);
+        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+        {
+            bits |= (self.windows_acrylic_materials as u8) << 2;
+        }
+        bits
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn record_idle_skip_hits(&mut self, node_count: usize) {
+        self.keep.frame_hits = node_count.min(u32::MAX as usize) as u32;
+        self.keep.frame_misses = 0;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_web_images(&mut self) {
+        self.web_images.clear();
+    }
+
+    #[inline]
+    pub(crate) fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) {
+        self.web_images.push(draw);
+    }
+
+    #[inline]
+    pub(crate) fn web_images(&self) -> &[crate::web_image::WebImageDraw] {
+        &self.web_images
+    }
+
+    pub(in crate::runtime) fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
+        if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
+            return false;
+        }
+        if self.unresolved_anchor_warnings.len() >= state::MAX_UNRESOLVED_ANCHOR_WARNINGS {
+            return false;
+        }
+        self.unresolved_anchor_warnings.insert((path.to_owned(), key.to_owned()))
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn push_element_shader_for_test(&mut self, draw: crate::render::ElementShaderDraw) {
+        self.element_shaders.push(draw);
+    }
+}
+
+pub(in crate::runtime::paint) fn rest_paint_state(
+    ps: &mut state::PaintState,
+    live_nodes: usize,
+    live_inst: usize,
+    tree: &types::TreeState,
+) {
+    use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
+    let nf = (live_nodes.saturating_mul(2)).max(64);
+    shrink_vec(&mut ps.inh_scratch, nf);
+    shrink_vec(&mut ps.inh_cold, 32);
+    shrink_vec(&mut ps.drawn, nf);
+    shrink_vec(&mut ps.element_shaders, 16);
+    shrink_vec(&mut ps.row_dy, nf);
+    shrink_vec(&mut ps.row_h, nf);
+    shrink_vec(&mut ps.row_mask, nf);
+    ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
+    shrink_map(&mut ps.edge_top, 32);
+    shrink_vec(&mut ps.drawn_scale, nf);
+    shrink_vec(&mut ps.seen, nf);
+    shrink_vec(&mut ps.turn_scratch, 16);
+    shrink_vec(&mut ps.unturned_drawn, 16);
+    shrink_vec(&mut ps.self_origin_delta, 16);
+    shrink_vec(&mut ps.offset_snap_now, 16);
+    shrink_vec(&mut ps.row_lifts, 16);
+    shrink_vec(&mut ps.layer_paint_order, 32);
+    shrink_vec(&mut ps.lifted_anchors, 16);
+    shrink_vec(&mut ps.dissolve_scratch, 32);
+    shrink_clear(&mut ps.glyph_scratch, 64);
+    shrink_clear(&mut ps.deco_scratch, 32);
+    shrink_clear(&mut ps.pill_icons_scratch, 16);
+    shrink_clear(&mut ps.pill_images_scratch, 16);
+    shrink_clear(&mut ps.bare_scratch, 16);
+    shrink_clear(&mut ps.bare_all_scratch, 16);
+    shrink_clear(&mut ps.pages_scratch, 16);
+    shrink_clear(&mut ps.quad_inst_scratch, 64);
+    shrink_clear(&mut ps.extra_carets_scratch, 8);
+    for v in [&mut ps.order_first, &mut ps.order_next, &mut ps.order_base_rank] { shrink_clear(v, 32); }
+    for v in [&mut ps.order_lifted, &mut ps.order_above] { shrink_clear(v, 16); }
+    shrink_clear(&mut ps.order_ranks, 32);
+    shrink_clear(&mut ps.order_lifted_pos, 32);
+    shrink_vec(&mut ps.layer_scratch, 32);
+    shrink_vec(&mut ps.cache_live_scratch, 32);
+    shrink_vec(&mut ps.cache_check_scratch, 32);
+    shrink_vec(&mut ps.cache_paint_scratch, 32);
+    shrink_vec(&mut ps.cache_inside_scratch, 32);
+    shrink_vec(&mut ps.materials, 16);
+    shrink_vec(&mut ps.web_images, 16);
+    shrink_vec(&mut ps.wayland_material_blurs, 16);
+    #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+    shrink_vec(&mut ps.windows_material_draws, 16);
+    shrink_vec(&mut ps.material_fallbacks, 16);
+    if let Some(rank) = ps.paint_rank.as_mut() {
+        shrink_vec(rank, nf);
+    }
+    shrink_vec(&mut ps.icon_aprons, 16);
+    shrink_map(&mut ps.node_caches, 16);
+    shrink_map(&mut ps.text_rows, 16);
+    shrink_map(&mut ps.static_scales, 16);
+    shrink_map(&mut ps.icon_anim_clocks, 16);
+    shrink_map(&mut ps.last_anchor_targets, 16);
+    ps.unresolved_anchor_warnings.retain(|(path, _)| {
+        tree.path_ids.get(path).is_some_and(|id| tree.node_index.contains_key(id))
+    });
+    while ps.unresolved_anchor_warnings.len() > state::MAX_UNRESOLVED_ANCHOR_WARNINGS {
+        let Some(victim) = ps.unresolved_anchor_warnings.iter().next().cloned() else { break };
+        ps.unresolved_anchor_warnings.remove(&victim);
+    }
+    shrink_set(&mut ps.unresolved_anchor_warnings, 16);
+    ps.pixel_snap.rest(&tree.node_index);
+    ps.text_quads.rest(|id| tree.node_index.contains_key(&id));
+    ps.gradient_glyphs.rest();
+    ps.fast.rest(tree);
+    ps.keep.rest(live_nodes, live_inst);
+}
+
 #[cfg(test)]
 #[path = "keep_scan_tests.rs"]
 mod tests;

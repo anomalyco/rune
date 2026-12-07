@@ -392,6 +392,34 @@ impl CaretBlink {
         }
     }
 
+    /// Hash of the discrete visible blink phase and target fingerprint (used by idle-paint skip
+    /// to detect any hard-blink flip or target change without allocating).
+    #[inline]
+    pub(in crate::runtime) fn paint_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rune_motion::Fx::default();
+        match self.state {
+            BlinkState::Inactive => h.write_u8(0),
+            BlinkState::Visible { target, attempt, .. } => {
+                h.write_u8(1);
+                (target.node.0, target.anchor, target.focus, target.upstream, target.text_len, target.around_hash, target.extra_hash, attempt).hash(&mut h);
+            }
+            BlinkState::Hidden { target, attempt, .. } => {
+                h.write_u8(2);
+                (target.node.0, target.anchor, target.focus, target.upstream, target.text_len, target.around_hash, target.extra_hash, attempt).hash(&mut h);
+            }
+            BlinkState::Pulsing { target, alpha, .. } => {
+                h.write_u8(3);
+                (target.node.0, target.anchor, target.focus, alpha.to_bits()).hash(&mut h);
+            }
+            BlinkState::Resting { target } => {
+                h.write_u8(4);
+                (target.node.0, target.anchor, target.focus, target.upstream, target.text_len, target.around_hash, target.extra_hash).hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
     #[cfg(test)]
     pub(crate) fn state(&self) -> BlinkState {
         self.state
