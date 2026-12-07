@@ -552,6 +552,10 @@ impl El {
 
     /// Observes an accepted in-app [`DragPayload`] entering, moving over, and leaving this
     /// target, with local pointer coordinates and the dragged payload in [`PayloadHover`].
+    ///
+    /// On drop, [`El::on_payload_drop`] runs before the terminal [`PayloadHoverPhase::Leave`]
+    /// notification (followed by [`El::on_payload_drag_end`]), so hover-tracked target state
+    /// remains readable during drop while hover highlights still clear afterward.
     pub fn on_payload_hover<S: 'static>(
         mut self,
         f: impl Fn(&mut S, &PayloadHover, &mut Tx) + 'static,

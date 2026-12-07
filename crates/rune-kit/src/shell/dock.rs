@@ -596,7 +596,6 @@ impl<'a, Id: Clone + PartialEq + 'static> Dock<'a, Id> {
         if let Some(on_drop_cb) = self.on_drop.take() {
             root_el = root_el.on_payload_drop_handler(PayloadDropHandler::from_erased(
                 move |state: StateAccess<'_>, payload: &DragPayload, pt: PointerEvent, tx: &mut Tx| {
-                    let _cleared = rt.hovered.borrow_mut().take();
                     let Some(target) = resolve_pointer_target(&snap, &rt, pt, zones) else { return };
                     if let Some(src_fn) = &source_id
                         && let Some(src) = src_fn(payload)
