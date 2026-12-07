@@ -1,9 +1,10 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
 
-use super::render::{build_row_el, header_row};
+use super::render::{HeaderCellFn, RowHeightFn, build_row_el, header_row, resolve_header_fn, resolve_row_height};
 use super::tree::{self, DEFAULT_TREE_INDENT, NestingFn, RowTreeBind, ToggleFn, TreeKeyCtx, TreeVisuals};
 use super::window::{self, BandParams, ColumnPlan};
 use super::{Cell, KeyOutcome, SortDir, TableColumn, TableState, TableStyle, Width};
@@ -33,6 +34,7 @@ pub(super) struct RowSpec {
     pub(super) focus: Color,
     pub(super) hover_motion: Option<(Anim, Anim)>,
     pub(super) tree: Option<TreeVisuals>,
+    pub(super) auto_row_height: bool,
 }
 
 pub(super) trait TableBind {
@@ -53,7 +55,10 @@ pub(super) struct TableHandlers<S> {
     len: LenFn<S>,
     row_id: RowIdFn<S>,
     cell: Option<CellFn<S>>,
+    pub(super) header_cell: Option<HeaderCellFn<S>>,
     row: Option<RowFn<S>>,
+    pub(super) row_heights: Option<RowHeightFn<S>>,
+    pub(super) row_heights_version: Option<u64>,
     pub(super) row_nesting: Option<NestingFn<S>>,
     on_sort: Option<SortFn<S>>,
     on_select: Option<RowActFn<S>>,
@@ -131,10 +136,14 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         let (get, get_mut, len, row_id) = (self.get.clone(), self.get_mut.clone(), self.len.clone(), self.row_id.clone());
         let (cell, row_hook, sel, open) = (self.cell.clone(), self.row.clone(), self.on_select.clone(), self.on_open.clone());
         let (row_nesting, on_toggle) = (self.row_nesting.clone(), self.on_toggle.clone());
+        let (row_heights, row_heights_version) = (self.row_heights.clone(), self.row_heights_version);
+        let row_heights_build = row_heights.clone();
         let row_height = spec.style.row_height;
+        let auto_row_height = spec.auto_row_height;
         let build_row = move |s: &S, i: usize| -> El {
             let st = get(s);
             let id = row_id(s, i);
+            let resolved_h = resolve_row_height(row_heights_build.as_ref().map(|f| f(s, i)), auto_row_height, row_height);
             let focus_gm = get_mut.clone();
             let bind_toggle = |chev: El| match &row_nesting {
                 Some(nf) => tree::bind_chevron_toggle(chev, i, len.clone(), row_id.clone(), nf.clone(), on_toggle.clone()),
@@ -145,6 +154,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
                 st,
                 &id,
                 i,
+                resolved_h,
                 &spec,
                 &|col| cell.as_ref().map_or_else(|| Cell::text(""), |f| f(s, i, col)),
                 &|el, col_id, in_base| {
@@ -189,7 +199,14 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             r
         };
         let key = self.row_id.clone();
-        rows.virtual_rows(count, row_height, move |s: &S, i| key(s, i), build_row)
+        let mut rows = rows.virtual_rows(count, row_height, move |s: &S, i| key(s, i), build_row);
+        if let Some(heights) = row_heights {
+            rows = rows.virtual_row_heights(move |s: &S, i| heights(s, i));
+            if let Some(version) = row_heights_version {
+                rows = rows.virtual_row_heights_version(version);
+            }
+        }
+        rows
     }
 
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El {
@@ -261,6 +278,7 @@ enum TableScrollBar {
 
 pub(super) struct TableCore {
     columns: Vec<TableColumn>,
+    pub(super) header_els: HashMap<String, El>,
     zebra: bool,
     stick_bottom: bool,
     cursor_outline: bool,
@@ -270,6 +288,7 @@ pub(super) struct TableCore {
     virtual_columns: bool,
     frozen_columns: usize,
     virtual_overscan: Option<(f32, f32)>,
+    pub(super) auto_row_height: bool,
     pub(super) tree_column: Option<String>,
     pub(super) tree_indent: f32,
     style: Option<TableStyle>,
@@ -293,18 +312,18 @@ impl Layout {
 }
 
 impl TableCore {
-    fn header(self, state: &TableState, k: &Kit, bind: &dyn TableBind) -> El {
+    fn header(self, state: &TableState, k: &Kit, bind: &dyn TableBind, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
         let style = self.style.unwrap_or_else(|| TableStyle::from_kit(k));
         let layout = Layout::new(self.columns, state);
         let plan = ColumnPlan::all(&layout.columns, self.virtual_columns || self.frozen_columns > 0);
-        header_row(k, state, &layout, &plan, &style, bind)
+        header_row(k, state, &layout, &plan, &style, bind, custom_header)
     }
 
-    fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind, has_nesting: bool) -> El {
+    fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind, has_nesting: bool, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
         let TableCore {
-            columns, zebra, stick_bottom, cursor_outline, scroll_wide, scroll_bar,
+            columns, header_els: _, zebra, stick_bottom, cursor_outline, scroll_wide, scroll_bar,
             selectable_cells, virtual_columns, frozen_columns, virtual_overscan,
-            tree_column, tree_indent, style, name,
+            auto_row_height, tree_column, tree_indent, style, name,
         } = self;
         let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
         let bar_style = match scroll_bar {
@@ -335,7 +354,7 @@ impl TableCore {
             &pinned,
         ));
         let col_count = layout.columns.len();
-        let header = header_row(k, state, &layout, &plan, &style, bind);
+        let header = header_row(k, state, &layout, &plan, &style, bind, custom_header);
         let Layout { columns, sizes, .. } = layout;
         let tree = has_nesting.then(|| tree::resolve_tree_visuals(k, &columns, tree_column.as_deref(), tree_indent));
         let rows_base = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(selectable_cells);
@@ -345,7 +364,7 @@ impl TableCore {
             RowSpec {
                 cols: columns, sizes, plan: Rc::clone(&plan), style, bg: k.c.bg_base,
                 zebra, cursor_outline, selectable_cells, selection: k.selection(),
-                focus: k.c.border_focus, hover_motion: k.motion.hover, tree,
+                focus: k.c.border_focus, hover_motion: k.motion.hover, tree, auto_row_height,
             },
         );
         if let Some((overscan, edge)) = virtual_overscan {
@@ -440,11 +459,12 @@ impl<S: 'static> Table<S> {
         row_id: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
     ) -> Self {
         Table {
-            core: TableCore { columns: Vec::new(), zebra: false, stick_bottom: false, cursor_outline: true, scroll_wide: false, scroll_bar: TableScrollBar::None, selectable_cells: false, virtual_columns: false, frozen_columns: 0, virtual_overscan: None, tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None },
+            core: TableCore { columns: Vec::new(), header_els: HashMap::new(), zebra: false, stick_bottom: false, cursor_outline: true, scroll_wide: false, scroll_bar: TableScrollBar::None, selectable_cells: false, virtual_columns: false, frozen_columns: 0, virtual_overscan: None, auto_row_height: false, tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None },
             handlers: TableHandlers {
                 get: Rc::new(get), get_mut: Rc::new(get_mut), len: Rc::new(len), row_id: Rc::new(row_id),
-                cell: None, row: None, row_nesting: None, on_sort: None, on_select: None, on_open: None,
-                on_toggle: None, on_header_secondary_press: None, on_column_fit: None, on_reorder: None,
+                cell: None, header_cell: None, row: None, row_heights: None, row_heights_version: None, row_nesting: None,
+                on_sort: None, on_select: None, on_open: None, on_toggle: None,
+                on_header_secondary_press: None, on_column_fit: None, on_reorder: None,
             },
         }
     }
@@ -759,16 +779,20 @@ impl<S: 'static> Table<S> {
     ///     list = list.child(r);
     /// }
     /// ```
-    pub fn header(self, s: &S, k: &Kit) -> El {
+    pub fn header(mut self, s: &S, k: &Kit) -> El {
         let state = (self.handlers.get)(s);
-        self.core.header(state, k, &self.handlers)
+        let mut header_els = std::mem::take(&mut self.core.header_els);
+        let mut custom = resolve_header_fn(&mut header_els, self.handlers.header_cell.as_ref(), s, k);
+        self.core.header(state, k, &self.handlers, &mut custom)
     }
 
     /// The table, filling the height its parent gives it.
-    pub fn build(self, s: &S, k: &Kit) -> El {
+    pub fn build(mut self, s: &S, k: &Kit) -> El {
         let state = (self.handlers.get)(s);
         let count = (self.handlers.len)(s);
-        self.core.build(state, count, k, &self.handlers, self.handlers.row_nesting.is_some())
+        let mut header_els = std::mem::take(&mut self.core.header_els);
+        let mut custom = resolve_header_fn(&mut header_els, self.handlers.header_cell.as_ref(), s, k);
+        self.core.build(state, count, k, &self.handlers, self.handlers.row_nesting.is_some(), &mut custom)
     }
 }
 

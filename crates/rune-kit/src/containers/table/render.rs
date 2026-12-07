@@ -1,17 +1,67 @@
 //! Header and body row rendering for [`Table`](super::Table).
 
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use rune::{Align, Color, Cursor, El, el, icon, row, text};
 
 use super::tree::{self, RowTreeBind, TreeVisuals};
-use super::view::{Layout, RowSpec, TableBind};
+use super::view::{Layout, RowSpec, Table, TableBind};
 use super::window::{self, ColumnItem, ColumnPlan};
 use super::{Cell, CellContent, SortDir, TableColumn, TableState, TableStyle, Width};
 use crate::Kit;
 
+pub(super) type HeaderCellFn<S> = Rc<dyn Fn(&S, &str, &Kit) -> Option<El>>;
+pub(super) type RowHeightFn<S> = Rc<dyn Fn(&S, usize) -> Option<f32>>;
+
+/// Resolved vertical sizing applied to a single mounted body row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum RowHeight {
+    /// Fixed height in points (`.h(h)` on the row, `.h_full()` on cells).
+    Fixed(f32),
+    /// Content-measured height with a minimum floor (`.min_h(min)` on the row; cells stretch to
+    /// the tallest sibling so opaque frozen-column fills cover the full row height).
+    Auto { min: f32 },
+}
+
+/// Computes the vertical sizing mode for a body row from an optional per-row height override
+/// (`None` when no `virtual_row_heights` callback is attached, `Some(None)` when it returned
+/// `None`, `Some(Some(h))` when it returned a height), `auto_row_height`, and `style.row_height`.
+pub(super) fn resolve_row_height(
+    override_height: Option<Option<f32>>,
+    auto_row_height: bool,
+    default_row_height: f32,
+) -> RowHeight {
+    match override_height {
+        None if auto_row_height => RowHeight::Auto { min: default_row_height },
+        None => RowHeight::Fixed(default_row_height),
+        Some(h) => match h.filter(|v| v.is_finite()).map(|v| v.max(0.0)) {
+            Some(px) if !auto_row_height => RowHeight::Fixed(px),
+            Some(px) => RowHeight::Auto { min: px },
+            None => RowHeight::Auto { min: default_row_height },
+        },
+    }
+}
+
+/// Builds a lazy per-column custom header resolver giving `header_el` precedence over
+/// `header_cell`, invoked only for mounted columns.
+pub(super) fn resolve_header_fn<'a, S>(
+    header_els: &'a mut HashMap<String, El>,
+    header_cell: Option<&'a HeaderCellFn<S>>,
+    s: &'a S,
+    k: &'a Kit,
+) -> impl FnMut(&str) -> Option<El> + 'a {
+    move |col_id| header_els.remove(col_id).or_else(|| header_cell.and_then(|f| f(s, col_id, k)))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_row_el(
     st: &TableState,
     id: &str,
     i: usize,
+    row_height: RowHeight,
     spec: &RowSpec,
     cell: &dyn Fn(&str) -> Cell,
     bind_focus: &dyn Fn(El, &str, bool) -> El,
@@ -25,9 +75,17 @@ pub(super) fn build_row_el(
         spec.plan.grid_coords.then_some(i + 1),
         row_tree.as_ref().map(|rt| rt.nesting),
     )
-    .w_full()
-    .h(style.row_height)
-    .center_y();
+    .w_full();
+    let stretch_cells = match row_height {
+        RowHeight::Fixed(h) => {
+            r = r.h(h).center_y();
+            false
+        }
+        RowHeight::Auto { min } => {
+            r = r.min_h(min);
+            true
+        }
+    };
     let frozen_fill = if selected {
         r = r.fill(style.selected);
         window::opaque_over(spec.bg, style.selected)
@@ -51,7 +109,7 @@ pub(super) fn build_row_el(
         && rt.nesting.is_spanned()
     {
         if let Some(c) = spec.cols.get(tv.column_index) {
-            let mut el = spanned_cell_el(c, cell(&c.id), spec, tv, rt)
+            let mut el = spanned_cell_el(c, cell(&c.id), stretch_cells, spec, tv, rt)
                 .key(c.id.clone())
                 .column_span(spec.cols.len());
             if spec.plan.grid_coords {
@@ -72,7 +130,7 @@ pub(super) fn build_row_el(
             &ColumnItem::Col { index: j, sticky_left, frozen_last, in_base_window } => {
                 let c = &spec.cols[j];
                 let col_tree = row_tree.as_ref().filter(|_| spec.tree.is_some_and(|tv| tv.column_index == j));
-                let mut el = cell_el(c, spec.sizes[j], cell(&c.id), spec, col_tree).key(c.id.clone());
+                let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree).key(c.id.clone());
                 if spec.plan.grid_coords {
                     el = el.column_index(j + 1);
                 }
@@ -123,20 +181,28 @@ fn cell_inner(c: &TableColumn, cell: Cell, style: &TableStyle, selectable: bool,
     }
 }
 
-fn cell_el(c: &TableColumn, w: Width, cell: Cell, spec: &RowSpec, row_tree: Option<&RowTreeBind<'_>>) -> El {
+fn cell_el(c: &TableColumn, w: Width, cell: Cell, stretch: bool, spec: &RowSpec, row_tree: Option<&RowTreeBind<'_>>) -> El {
     let style = &spec.style;
     let inner = cell_inner(c, cell, style, spec.selectable_cells, spec.selection);
-    let base = justify(sized(rune_headless::table::aria_cell(row(), true, None, None).h_full().px(style.cell_pad).center_y().clip_soft(0.0), c, w), c.align);
+    let mut cell_box = rune_headless::table::aria_cell(row(), true, None, None);
+    if !stretch {
+        cell_box = cell_box.h_full();
+    }
+    let base = justify(sized(cell_box.px(style.cell_pad).center_y().clip_soft(0.0), c, w), c.align);
     match (row_tree, &spec.tree) {
         (Some(rt), Some(tv)) => tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner),
         _ => base.child(inner),
     }
 }
 
-fn spanned_cell_el(c: &TableColumn, cell: Cell, spec: &RowSpec, tv: &TreeVisuals, rt: &RowTreeBind<'_>) -> El {
+fn spanned_cell_el(c: &TableColumn, cell: Cell, stretch: bool, spec: &RowSpec, tv: &TreeVisuals, rt: &RowTreeBind<'_>) -> El {
     let style = &spec.style;
     let inner = cell_inner(c, cell, style, spec.selectable_cells, spec.selection);
-    let base = justify(rune_headless::table::aria_cell(row(), true, None, None).w_full().h_full().px(style.cell_pad).center_y().clip_soft(0.0), c.align);
+    let mut cell_box = rune_headless::table::aria_cell(row(), true, None, None).w_full();
+    if !stretch {
+        cell_box = cell_box.h_full();
+    }
+    let base = justify(cell_box.px(style.cell_pad).center_y().clip_soft(0.0), c.align);
     tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner)
 }
 
@@ -147,6 +213,7 @@ pub(super) fn header_row(
     plan: &ColumnPlan,
     style: &TableStyle,
     bind: &dyn TableBind,
+    custom_header: &mut dyn FnMut(&str) -> Option<El>,
 ) -> El {
     let (columns, sizes) = (&layout.columns, &layout.sizes);
     let (dragged, held) = (state.dragged_column(), state.holding_column());
@@ -169,18 +236,30 @@ pub(super) fn header_row(
         };
         let c = &columns[j];
         let sorted = state.sort().filter(|(id, _)| *id == c.id).map(|(_, d)| d);
-        let title = text(c.title.clone())
-            .key("title")
-            .font(style.header_font)
-            .color(if sorted.is_some() { style.text } else { style.header_text })
-            .truncate()
-            .shrink()
-            .min_w(0.0)
-            .help_when_truncated(c.title.clone());
-        let mut inner = row().key("inner").gap(2.0).center_y().min_w(0.0).shrink().child(title).a11y_hidden();
-        if let Some(d) = sorted {
+        let custom = custom_header(&c.id);
+        let is_custom = custom.is_some();
+        let mut inner = if let Some(content) = custom {
+            justify(row().key("inner").gap(2.0).center_y().min_w(0.0).grow(1.0).shrink(), c.align).child(content)
+        } else {
+            let title = text(c.title.clone())
+                .key("title")
+                .font(style.header_font)
+                .color(if sorted.is_some() { style.text } else { style.header_text })
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .help_when_truncated(c.title.clone());
+            row().key("inner").gap(2.0).center_y().min_w(0.0).shrink().child(title).a11y_hidden()
+        };
+        if let Some(d) = sorted
+            && (!is_custom || c.sortable)
+        {
             let glyph = if d == SortDir::Ascending { k.glyph.chevron_up } else { k.glyph.chevron_down };
-            inner = inner.child(icon(glyph, 14.0).key("sort").color(style.text));
+            let mut chev = icon(glyph, 14.0).key("sort").color(style.text);
+            if is_custom {
+                chev = chev.a11y_hidden();
+            }
+            inner = inner.child(chev);
         }
         let mut cell = justify(
             sized(
@@ -232,4 +311,109 @@ fn resize_handle(c: TableColumn, rule: Color, last: bool, bind: &dyn TableBind) 
         .justify_center()
         .cursor(Cursor::ResizeColumn);
     bind.bind_resize(handle, c).child(line)
+}
+
+impl<S: 'static> Table<S> {
+    /// Replaces the inner title content of mounted column headers with a custom element returned
+    /// by `f(state, col_id, kit)`, keeping [`TableColumn`] non-generic.
+    ///
+    /// Return `Some(el)` to render custom content (such as `Select::build_trigger(k)` paired with
+    /// `Select::build_overlay(k, &mut layer)`), or `None` to fall back to the default plain title.
+    /// Under [`Self::virtual_columns`]`(true)`, `f` runs only for mounted visible columns.
+    ///
+    /// Custom header content omits `.a11y_hidden()` so interactive controls remain accessible while
+    /// preserving the `columnheader` role, accessible label, resize handles, secondary press,
+    /// column reorder drags, and the sort chevron when [`TableColumn::sortable`] is set. Per-column
+    /// elements registered via [`Self::header_el`] take precedence over `header_cell`.
+    ///
+    /// ```
+    /// use std::borrow::Cow;
+    /// use rune::text;
+    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+    ///
+    /// struct App { rows: Vec<String>, table: TableState }
+    /// let app = App { rows: vec!["a".into()], table: TableState::new() };
+    /// let k = Kit::neutral(true);
+    /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+    ///     .column(TableColumn::new("c0", "Column 0"))
+    ///     .column(TableColumn::new("c1", "Column 1"))
+    ///     .header_cell(|_s, col, _k| (col == "c0").then(|| text("Mapped")))
+    ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i]))
+    ///     .build(&app, &k);
+    /// ```
+    pub fn header_cell(mut self, f: impl Fn(&S, &str, &Kit) -> Option<El> + 'static) -> Self {
+        self.handlers.header_cell = Some(Rc::new(f));
+        self
+    }
+
+    /// Sets an eager custom header element for `column` (by column id), useful for single-pass
+    /// controls such as `Select::new(...).build(k, &mut layer)`.
+    ///
+    /// Follows the same accessibility, resize-handle, secondary-press, and sortable-chevron rules
+    /// as [`Self::header_cell`]. Calling `header_el` more than once for the same column id replaces
+    /// the previous element, and `header_el` takes precedence over [`Self::header_cell`] for that
+    /// column.
+    pub fn header_el(mut self, column: impl Into<String>, el: El) -> Self {
+        self.core.header_els.insert(column.into(), el);
+        self
+    }
+
+    /// Supplies per-row known heights in points, forwarding to [`El::virtual_row_heights`] so the
+    /// scrollbar extent, visible-row window, and jump targets stay accurate before offscreen rows
+    /// mount.
+    ///
+    /// Return either an `f32` or an `Option<f32>`:
+    /// - `Some(h)` (finite, clamped to `>= 0.0`) fixes the mounted row to `.h(h)` by default, or
+    ///   sets `.min_h(h)` when [`Self::auto_row_height`]`(true)` is also enabled.
+    /// - `None` (or non-finite values) lets the mounted row auto-measure from its content with
+    ///   `.min_h(style.row_height)` while using `style.row_height` as the unvisited estimate.
+    ///
+    /// Pair with [`Self::virtual_row_heights_version`] on large tables so steady frames skip
+    /// rescanning offscreen rows.
+    ///
+    /// ```
+    /// use std::borrow::Cow;
+    /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+    ///
+    /// struct Row { id: String, height: Option<f32> }
+    /// struct App { rows: Vec<Row>, table: TableState }
+    /// let app = App { rows: vec![Row { id: "r0".into(), height: Some(48.0) }], table: TableState::new() };
+    /// let k = Kit::neutral(true);
+    /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].id.as_str()))
+    ///     .column(TableColumn::new("name", "Name"))
+    ///     .cell(|s: &App, i, _| Cell::text(&s.rows[i].id))
+    ///     .virtual_row_heights(|s: &App, i| s.rows[i].height)
+    ///     .build(&app, &k);
+    /// ```
+    pub fn virtual_row_heights<H: Into<Option<f32>>>(
+        mut self,
+        height: impl Fn(&S, usize) -> H + 'static,
+    ) -> Self {
+        self.handlers.row_heights = Some(Rc::new(move |s, i| height(s, i).into()));
+        self
+    }
+
+    /// Forwards a version hash to [`El::virtual_row_heights_version`] so steady frames skip the
+    /// `0..count` height scan when `version` (along with row count, keys, scale, cross-axis size,
+    /// and any tracked reads inside the callback) is unchanged. Bump `version` whenever any
+    /// existing row's known height changes.
+    pub fn virtual_row_heights_version(mut self, version: impl Hash) -> Self {
+        let mut h = DefaultHasher::new();
+        version.hash(&mut h);
+        self.handlers.row_heights_version = Some(h.finish());
+        self
+    }
+
+    /// Lets mounted body rows grow to fit wrapped or multi-line cell content without requiring a
+    /// [`Self::virtual_row_heights`] callback (default `false`).
+    ///
+    /// When `true`, rows size with `.min_h(style.row_height)` (or `.min_h(h)` when
+    /// [`Self::virtual_row_heights`] returns `Some(h)`) instead of a fixed `.h(..)`, and cells
+    /// stretch vertically to the tallest cell in the row so opaque frozen-column fills cover the
+    /// full row height. Unvisited rows use `style.row_height` (or the callback's `Some(h)`) as
+    /// their initial estimate until mounted and measured.
+    pub fn auto_row_height(mut self, on: bool) -> Self {
+        self.core.auto_row_height = on;
+        self
+    }
 }
