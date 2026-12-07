@@ -216,6 +216,8 @@ tx_cold_fields! {
             cancel_pointer: bool,
             /// `Tx::recover_panic`: clears this window's panic-recovery fallback state.
             recover_panic: bool,
+            /// `Tx::register_remote_notifications`: calls `UIApplication.registerForRemoteNotifications` on iOS.
+            register_remote_notifications: bool,
         }
 
         later {

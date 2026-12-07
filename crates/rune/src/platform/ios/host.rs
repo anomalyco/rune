@@ -65,10 +65,11 @@ pub(super) fn should_assign_default_scene_delegate(
 #[allow(unsafe_code)]
 mod native {
     use std::cell::RefCell;
-    use std::ffi::{CStr, c_char, c_int};
+    use std::ffi::{CStr, c_char, c_int, c_void};
     use std::ptr;
     use std::sync::Mutex;
 
+    use block2::Block;
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol};
     use objc2::{
@@ -87,6 +88,7 @@ mod native {
     use crate::platform::ios::driver::{BoxedApp, IosApp};
     use crate::platform::ios::links;
     use crate::platform::ios::machine::Event;
+    use crate::platform::ios::remote_notification;
     use crate::platform::ios::view::{create_rune_view, step_view_retained};
 
     #[link(name = "UIKit", kind = "framework")]
@@ -128,6 +130,11 @@ mod native {
     unsafe impl Send for MainThreadApp {}
 
     static PENDING_APP: Mutex<Option<MainThreadApp>> = Mutex::new(None);
+
+    fn settle_incoming() {
+        crate::open_url::incoming::settle();
+        crate::app::remote_notification::settle();
+    }
 
     fn has_scene_manifest() -> bool {
         let Some(bundle_cls) = AnyClass::get(c"NSBundle") else {
@@ -283,24 +290,24 @@ mod native {
                     AppLaunchStep::LegacyWindow(pending) => pending,
                 };
                 let Some(MainThreadApp(app)) = pending else {
-                    crate::open_url::incoming::settle();
+                    settle_incoming();
                     return Bool::YES;
                 };
                 // SAFETY: running on UIKit's main thread inside `didFinishLaunchingWithOptions:`.
                 unsafe {
                     let bounds = main_screen_bounds();
                     let Some(window_cls) = AnyClass::get(c"UIWindow") else {
-                        crate::open_url::incoming::settle();
+                        settle_incoming();
                         return Bool::NO;
                     };
                     let window_alloc: *mut AnyObject = msg_send![window_cls, alloc];
                     let window_raw: *mut AnyObject = msg_send![window_alloc, initWithFrame: bounds];
                     let Some(window) = Retained::from_raw(window_raw) else {
-                        crate::open_url::incoming::settle();
+                        settle_incoming();
                         return Bool::NO;
                     };
                     if attach_root_rune_view(&window, app, bounds).is_none() {
-                        crate::open_url::incoming::settle();
+                        settle_incoming();
                         return Bool::NO;
                     }
                     let window_to_show = window.clone();
@@ -308,7 +315,7 @@ mod native {
                     drop(old_window);
                     let _: () = msg_send![&*window_to_show, makeKeyAndVisible];
                 }
-                crate::open_url::incoming::settle();
+                settle_incoming();
                 Bool::YES
             }
 
@@ -343,6 +350,43 @@ mod native {
             ) -> Bool {
                 // SAFETY: UIKit delivers a live `NSUserActivity *` on the main thread.
                 Bool::new(unsafe { links::handle_user_activity(activity) })
+            }
+
+            #[unsafe(method(application:didRegisterForRemoteNotificationsWithDeviceToken:))]
+            fn did_register_for_remote_notifications(
+                &self,
+                _app: *mut AnyObject,
+                device_token: *mut AnyObject,
+            ) {
+                // SAFETY: UIKit delivers a live `NSData *` device token on the main thread.
+                unsafe { remote_notification::did_register_device_token(device_token) };
+            }
+
+            #[unsafe(method(application:didFailToRegisterForRemoteNotificationsWithError:))]
+            fn did_fail_to_register_for_remote_notifications(
+                &self,
+                _app: *mut AnyObject,
+                error: *mut AnyObject,
+            ) {
+                // SAFETY: UIKit delivers a live `NSError *` on the main thread.
+                unsafe { remote_notification::did_fail_to_register(error) };
+            }
+
+            #[unsafe(method(application:didReceiveRemoteNotification:fetchCompletionHandler:))]
+            fn did_receive_remote_notification(
+                &self,
+                _app: *mut AnyObject,
+                user_info: *mut AnyObject,
+                completion_handler: *mut Block<dyn Fn(usize)>,
+            ) {
+                // SAFETY: UIKit delivers a live `NSDictionary *` and
+                // `void (^)(UIBackgroundFetchResult)` completion block on the main thread.
+                unsafe {
+                    remote_notification::did_receive_remote_notification(
+                        user_info,
+                        completion_handler,
+                    );
+                }
             }
         }
     );
@@ -464,7 +508,7 @@ mod native {
                     }
 
                     if took_pending {
-                        crate::open_url::incoming::settle();
+                        settle_incoming();
                     }
                 }
             }
@@ -545,12 +589,33 @@ mod native {
         }
     }
 
+    /// Forces registration of Rune's `UIApplicationDelegate` Objective-C class and returns its
+    /// `Class` pointer so an app can attach extra delegate selectors (for example via
+    /// `class_addMethod`) before calling [`crate::App::run`] / [`crate::run`], without relying on
+    /// the class name or waiting for the first frame.
+    ///
+    /// Selectors already implemented by Rune remain owned by Rune (`class_addMethod` returns `NO`
+    /// for existing selectors without replacing them): `init`, `window`, `setWindow:`,
+    /// `application:didFinishLaunchingWithOptions:`,
+    /// `application:configurationForConnectingSceneSession:options:`,
+    /// `application:openURL:options:`,
+    /// `application:continueUserActivity:restorationHandler:`,
+    /// `application:didRegisterForRemoteNotificationsWithDeviceToken:`,
+    /// `application:didFailToRegisterForRemoteNotificationsWithError:`, and
+    /// `application:didReceiveRemoteNotification:fetchCompletionHandler:`.
+    ///
+    /// `UNUserNotificationCenter.delegate` is untouched and remains free for the app to own.
+    pub fn app_delegate_class() -> *const c_void {
+        (RuneAppDelegate::class() as *const AnyClass).cast::<c_void>()
+    }
+
     /// Starts UIKit's `UIApplicationMain` event loop hosting `app` in a full-screen `RuneView`.
     pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
         if MainThreadMarker::new().is_none() {
             return Err("rune: iOS apps must call rune::run / App::run on the main thread".into());
         }
         crate::open_url::incoming::prepare();
+        crate::app::remote_notification::prepare();
         *crate::sync::lock_unpoisoned(&PENDING_APP) = Some(MainThreadApp(BoxedApp::new(app)));
         // Force class + protocol registration before UIKit looks up delegate classes by name.
         let _app_cls = RuneAppDelegate::class();
@@ -574,5 +639,7 @@ mod native {
     }
 }
 
+#[cfg(target_os = "ios")]
+pub use native::app_delegate_class;
 #[cfg(target_os = "ios")]
 pub(crate) use native::run;

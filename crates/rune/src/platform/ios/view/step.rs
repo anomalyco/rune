@@ -281,6 +281,7 @@ unsafe fn run_event(
                 inner.scroll_top.teardown();
             }
         }
+        let is_wake = matches!(ev, Event::Wake);
         let effects = machine::step(&mut inner.state, ev);
         for effect in effects {
             match effect {
@@ -482,6 +483,9 @@ unsafe fn run_event(
                     inner.app.shutdown();
                 }
             }
+        }
+        if is_wake && !inner.state.can_draw() && !inner.state.destroyed {
+            inner.app.drain_background_remote_notifications();
         }
     }
     pending
