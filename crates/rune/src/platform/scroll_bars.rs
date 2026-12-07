@@ -444,7 +444,7 @@ mod win {
     /// Reads `Windows.UI.ViewManagement.UISettings::AutoHideScrollBars` directly.
     #[cfg(test)]
     pub(super) fn read_ui_settings() -> Option<bool> {
-        let settings = windows::UI::ViewManagement::UISettings::new().ok()?;
+        let settings = crate::platform::win32::winrt::new_ui_settings().ok()?;
         settings.AutoHideScrollBars().ok()
     }
 
@@ -473,7 +473,7 @@ mod win {
         use windows::Foundation::TypedEventHandler;
         use windows::UI::ViewManagement::{UISettings, UISettingsAutoHideScrollBarsChangedEventArgs};
 
-        let Ok(settings) = UISettings::new() else { return };
+        let Ok(settings) = crate::platform::win32::winrt::new_ui_settings() else { return };
         // `AutoHideScrollBars` requires `IUISettings5` (Windows 10 1809 / build 17763+); on older
         // builds `cast::<IUISettings5>` returns `E_NOINTERFACE` and we stay on the registry +
         // `WM_SETTINGCHANGE` path.
