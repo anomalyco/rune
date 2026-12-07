@@ -291,9 +291,7 @@ mod win {
     }
 
     pub(super) fn read() -> Option<SystemAccent> {
-        // `windows-core` automatically initializes the implicit process MTA (`CoIncrementMTAUsage`)
-        // when `RoGetActivationFactory` reports `CO_E_NOTINITIALIZED`.
-        let settings = windows::UI::ViewManagement::UISettings::new().ok()?;
+        let settings = crate::platform::win32::winrt::new_ui_settings().ok()?;
         read_from(&settings)
     }
 
@@ -344,7 +342,7 @@ mod win {
         use windows::UI::ViewManagement::UISettings;
         use windows::core::IInspectable;
 
-        let Ok(settings) = UISettings::new() else { return };
+        let Ok(settings) = crate::platform::win32::winrt::new_ui_settings() else { return };
         if let Some(accent) = read_from(&settings)
             && CACHE.store(accent)
         {

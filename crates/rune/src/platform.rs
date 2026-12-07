@@ -81,5 +81,8 @@ pub(crate) mod win32_drop_target_session;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/layered.rs"]
 pub(crate) mod win32_layered;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/winrt.rs"]
+pub(crate) mod win32_winrt;
 #[cfg(any(test, x11))]
 pub(crate) mod x11;

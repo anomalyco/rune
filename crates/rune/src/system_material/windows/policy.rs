@@ -138,7 +138,7 @@ mod imp {
         if !STARTED.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(settings) = UISettings::new()
+        if let Ok(settings) = crate::platform::win32::winrt::new_ui_settings()
             && let Ok(enabled) = settings.AdvancedEffectsEnabled()
         {
             ADVANCED_EFFECTS.store(enabled, Ordering::Release);
@@ -206,7 +206,7 @@ mod imp {
     }
 
     fn init_ui_settings() -> Option<UISettings> {
-        let settings = UISettings::new().ok()?;
+        let settings = crate::platform::win32::winrt::new_ui_settings().ok()?;
         if let Ok(enabled) = settings.AdvancedEffectsEnabled() {
             ADVANCED_EFFECTS.store(enabled, Ordering::Release);
         }
@@ -226,6 +226,7 @@ mod imp {
     }
 
     fn init_composition_capabilities() -> Option<CompositionCapabilities> {
+        crate::platform::win32::winrt::ensure_anchored();
         let caps = CompositionCapabilities::GetForCurrentView().ok()?;
         let supported = caps.AreEffectsSupported().unwrap_or(true);
         let fast = caps.AreEffectsFast().unwrap_or(true);

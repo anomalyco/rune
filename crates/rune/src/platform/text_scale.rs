@@ -210,7 +210,7 @@ mod win {
     /// Reads `Windows.UI.ViewManagement.UISettings::TextScaleFactor` directly.
     #[cfg(test)]
     pub(super) fn read_ui_settings() -> Option<f32> {
-        let settings = windows::UI::ViewManagement::UISettings::new().ok()?;
+        let settings = crate::platform::win32::winrt::new_ui_settings().ok()?;
         settings.TextScaleFactor().ok().and_then(from_f64)
     }
 
@@ -233,7 +233,7 @@ mod win {
         use windows::UI::ViewManagement::UISettings;
         use windows::core::IInspectable;
 
-        let Ok(settings) = UISettings::new() else { return };
+        let Ok(settings) = crate::platform::win32::winrt::new_ui_settings() else { return };
         if let Ok(factor) = settings.TextScaleFactor()
             && let Some(scale) = from_f64(factor)
             && store(scale)
