@@ -694,6 +694,41 @@ impl RuntimeCore {
         (target, k, bounds)
     }
 
+    /// Variant of [`Self::anchored_inh`] for isolated scaled paint passes where `drawn` holds
+    /// geometry scaled by `scale_ratio = target_scale / self.env.scale`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn anchored_inh_scaled(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) {
+        let tracked = |m: &Node| if m.scale_track { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
+        let base_k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
+        let d = self.paint.drawn[j];
+        let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
+            let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, j, self.viewport);
+            let mut r = if base_k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, j, t, self.viewport) };
+            let dy = self.root_y_offset();
+            r[1] += dy;
+            r[3] += dy;
+            r.map(|v| v * scale_ratio)
+        };
+        let vp = (self.viewport.0 * scale_ratio, self.viewport.1 * scale_ratio);
+        let bounds = match boundary_index_live(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, |idx| self.subtree_exiting(idx)) {
+            None => [0.0, 0.0, vp.0, vp.1],
+            Some(b) => {
+                let bd = self.paint.drawn[b];
+                let raw = if bd != [0.0; 4] { [bd[0], bd[1], bd[0] + bd[2], bd[1] + bd[3]] } else {
+                    let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, b, self.viewport);
+                    let mut r = node_zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, b, t, self.viewport);
+                    let dy = self.root_y_offset();
+                    r[1] += dy;
+                    r[3] += dy;
+                    r.map(|v| v * scale_ratio)
+                };
+                intersect_window(raw, vp)
+            }
+        };
+        let k = (base_k * scale_ratio).max(MIN_ZOOM);
+        self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
+    }
+
     /// Places anchored overlay `i` against a resolved `(target, k, bounds)` rect, zoom and bounds.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn anchored_inh_at(&self, i: usize, a: &Anchor, target: [f32; 4], k: f32, bounds: [f32; 4], motion: ScaleMotion, p: &rune_motion::Presented, pinh: &mut Inh, pcold: &mut InhCold) {

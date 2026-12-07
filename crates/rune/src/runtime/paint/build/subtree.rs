@@ -85,7 +85,7 @@ pub(super) fn collect_subtree_order(
 /// Computes the isolated parent inheritance for `root_idx`: preserves ancestor scale, hover-group
 /// and press state, and layout offsets, while clearing ancestor clips, fades, blur, opacity
 /// isolation, cache flags, and turns so the subtree renders cleanly on its own.
-fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
+pub(super) fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
     let mut pinh = core.tree.nodes[root_idx]
         .parent
         .and_then(|pr| core.paint.inh_scratch.get(pr).copied())

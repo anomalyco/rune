@@ -83,7 +83,7 @@ pub(in crate::runtime::paint) struct PendingShapeSlot {
 #[derive(Default)]
 pub(in crate::runtime) struct PaintFastState {
     shape_slots: Vec<VersionedShapeSlot>,
-    pub(super) pending_shape_slot: Option<PendingShapeSlot>,
+    pub(in crate::runtime::paint) pending_shape_slot: Option<PendingShapeSlot>,
     splice_scratch: Vec<Instance>,
     pub(in crate::runtime) had_any_surface: bool,
     pub(in crate::runtime) had_unkeepable_image: bool,

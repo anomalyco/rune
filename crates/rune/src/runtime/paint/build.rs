@@ -6,6 +6,7 @@ mod finish;
 mod layers;
 pub(in crate::runtime) mod pose;
 mod primitives;
+pub(in crate::runtime) mod scaled;
 pub(in crate::runtime) mod subtree;
 
 impl RuntimeCore {

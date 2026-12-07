@@ -288,7 +288,13 @@ impl ScaleMotion {
             ScaleMotion::Live => 2.0f32.powf((sc.max(1e-4).log2() * 4.0).round() * 0.25),
             ScaleMotion::Moving => rest,
         };
-        if (1.0 / 16.0..=4.0).contains(&k) { k } else { 1.0 }
+        if self == ScaleMotion::Still {
+            if k.is_finite() && k > 0.0 { k.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
+        } else if (1.0 / 16.0..=4.0).contains(&k) {
+            k
+        } else {
+            1.0
+        }
     }
 }
 

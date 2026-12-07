@@ -91,6 +91,7 @@ mod node_lists;
 use node_index::NodeIndex;
 mod paint;
 pub(crate) use paint::build::drag_preview::PreparedDragPreview;
+pub use paint::ScaledPaint;
 pub(crate) use paint::SubtreeCapture;
 mod paint_probe;
 pub(crate) mod panic_recovery;
