@@ -655,3 +655,126 @@ fn horizontal_tab_strip_scroll_x_wheel_defaults_on_and_allows_opt_out() {
     assert!((after[0] - before[0]).abs() < 0.5, "opted-out TabStrip should not scroll sideways: before={before:?} after={after:?}");
     assert!(after[1] < before[1] - 50.0, "enclosing page should scroll vertically on opt-out: before={before:?} after={after:?}");
 }
+
+#[test]
+fn horizontal_tab_strip_reveal_clears_edge_fade_and_clamps_ends() {
+    #[derive(Clone, Copy)]
+    struct Cfg {
+        dir: rune::Direction,
+        viewport: f32,
+        tabs: usize,
+        overflow: Option<TabOverflow>,
+    }
+    fn strip_view(cfg: &Cfg, _: &mut rune::Cx<Cfg>) -> El {
+        let k = Kit::neutral(true);
+        let tabs = (0..cfg.tabs).map(|i| TabItem::new(format!("tab{i}"), format!("Tab {i}")));
+        let mut strip = TabStrip::<Cfg>::new("strip", TabOrientation::Horizontal)
+            .tabs(tabs)
+            .viewport_width(Some(cfg.viewport));
+        if let Some(policy) = cfg.overflow {
+            strip = strip.overflow(policy);
+        }
+        col().size(cfg.viewport, 80.0).dir(cfg.dir).child(strip.build(&k))
+    }
+    fn rect(rt: &rune::Runtime<Cfg>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+            .rect
+    }
+    fn reveal(rt: &mut rune::Runtime<Cfg>, tab_key: &'static str) {
+        rt.update(move |_, tx| tx.scroll_into_view_in("strip", tab_key));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+    fn setup(cfg: Cfg) -> rune::Runtime<Cfg> {
+        let mut rt = rune::Runtime::new(cfg, strip_view, (cfg.viewport, 80.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    // 1. Default horizontal overflow (24 pt fade) in both LTR and RTL.
+    let default_fade = TabOverflow::HORIZONTAL_DEFAULT.fade();
+    assert_eq!(default_fade, 24.0);
+    for rtl in [false, true] {
+        let dir = if rtl { rune::Direction::Rtl } else { rune::Direction::Ltr };
+        let mut rt = setup(Cfg { dir, viewport: 300.0, tabs: 16, overflow: None });
+        let vp = rect(&rt, "strip-scroll");
+        let (vp_l, vp_r) = (vp[0], vp[0] + vp[2]);
+
+        // Reveal an off-screen middle tab toward the trailing edge.
+        reveal(&mut rt, "t-tab11");
+        let mid_end = rect(&rt, "t-tab11");
+        let trailing_gap = if rtl { mid_end[0] - vp_l } else { vp_r - (mid_end[0] + mid_end[2]) };
+        assert!(
+            trailing_gap >= default_fade - 0.5 && trailing_gap <= default_fade + 0.5,
+            "{dir:?}: middle tab trailing gap should match fade ({default_fade}), got {trailing_gap} (vp={vp:?}, tab={mid_end:?})"
+        );
+
+        // Reveal the very last tab: clamps flush to max (no overshoot past trailing edge).
+        reveal(&mut rt, "t-tab15");
+        let last = rect(&rt, "t-tab15");
+        let last_gap = if rtl { last[0] - vp_l } else { vp_r - (last[0] + last[2]) };
+        assert!(
+            last_gap.abs() <= 0.5,
+            "{dir:?}: last tab should clamp flush to trailing edge, got gap {last_gap} (vp={vp:?}, tab={last:?})"
+        );
+
+        // Reveal a middle tab back toward the leading edge.
+        reveal(&mut rt, "t-tab3");
+        let mid_start = rect(&rt, "t-tab3");
+        let leading_gap = if rtl { vp_r - (mid_start[0] + mid_start[2]) } else { mid_start[0] - vp_l };
+        assert!(
+            leading_gap >= default_fade - 0.5 && leading_gap <= default_fade + 0.5,
+            "{dir:?}: middle tab leading gap should match fade ({default_fade}), got {leading_gap} (vp={vp:?}, tab={mid_start:?})"
+        );
+
+        // Reveal the very first tab: clamps flush to 0 (leading edge).
+        reveal(&mut rt, "t-tab0");
+        let first = rect(&rt, "t-tab0");
+        let first_gap = if rtl { vp_r - (first[0] + first[2]) } else { first[0] - vp_l };
+        assert!(
+            first_gap.abs() <= 0.5,
+            "{dir:?}: first tab should clamp flush to leading edge, got gap {first_gap} (vp={vp:?}, tab={first:?})"
+        );
+    }
+
+    // 2. Zero fade stops revealed middle tabs flush with the viewport edges.
+    let zero_fade = TabOverflow::ShrinkThenScroll { min_width: 60.0, max_width: 60.0, pinned_width: 36.0, fade_width: 0.0 };
+    let mut rt = setup(Cfg { dir: rune::Direction::Ltr, viewport: 240.0, tabs: 10, overflow: Some(zero_fade) });
+    let vp = rect(&rt, "strip-scroll");
+    reveal(&mut rt, "t-tab5");
+    let r5 = rect(&rt, "t-tab5");
+    assert!(((vp[0] + vp[2]) - (r5[0] + r5[2])).abs() <= 0.5, "fade=0 trailing flush: vp={vp:?} tab={r5:?}");
+    reveal(&mut rt, "t-tab9");
+    reveal(&mut rt, "t-tab2");
+    let r2 = rect(&rt, "t-tab2");
+    assert!((r2[0] - vp[0]).abs() <= 0.5, "fade=0 leading flush: vp={vp:?} tab={r2:?}");
+
+    // 3. Tab wider than viewport - 2 * fade splits the remaining space without oscillating.
+    let wide_fit = TabOverflow::ShrinkThenScroll { min_width: 180.0, max_width: 180.0, pinned_width: 36.0, fade_width: 24.0 };
+    let mut rt = setup(Cfg { dir: rune::Direction::Ltr, viewport: 200.0, tabs: 5, overflow: Some(wide_fit) });
+    let vp = rect(&rt, "strip-scroll");
+    reveal(&mut rt, "t-tab2");
+    let first_r = rect(&rt, "t-tab2");
+    assert!((first_r[0] - vp[0] - 10.0).abs() <= 0.5, "splits remaining margin on left: vp={vp:?} tab={first_r:?}");
+    assert!(((vp[0] + vp[2]) - (first_r[0] + first_r[2]) - 10.0).abs() <= 0.5, "splits remaining margin on right: vp={vp:?} tab={first_r:?}");
+    reveal(&mut rt, "t-tab2");
+    let second_r = rect(&rt, "t-tab2");
+    assert!((second_r[0] - first_r[0]).abs() <= 0.5, "repeated reveal stays stable: first={first_r:?} second={second_r:?}");
+
+    // 4. Tab wider than viewport clamps margin to 0 and stays put on repeated reveal.
+    let oversized = TabOverflow::ShrinkThenScroll { min_width: 240.0, max_width: 240.0, pinned_width: 36.0, fade_width: 24.0 };
+    let mut rt = setup(Cfg { dir: rune::Direction::Ltr, viewport: 200.0, tabs: 5, overflow: Some(oversized) });
+    let vp = rect(&rt, "strip-scroll");
+    reveal(&mut rt, "t-tab2");
+    let over_r = rect(&rt, "t-tab2");
+    assert!(((vp[0] + vp[2]) - (over_r[0] + over_r[2])).abs() <= 0.5, "oversized trailing align: vp={vp:?} tab={over_r:?}");
+    reveal(&mut rt, "t-tab2");
+    let over_r2 = rect(&rt, "t-tab2");
+    assert!((over_r2[0] - over_r[0]).abs() <= 0.5, "oversized repeated reveal stays stable: first={over_r:?} second={over_r2:?}");
+}
