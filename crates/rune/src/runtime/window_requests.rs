@@ -138,6 +138,12 @@ pub(crate) struct HostState {
     pub(crate) defer_open_urls: bool,
     /// External links queued for the Wayland window host to launch once `defer_open_urls` is set.
     pending_open_urls: Vec<crate::open_url::Link>,
+    /// True when at least one external link was refused during an offscreen turn.
+    offscreen_urls_refused: bool,
+    /// `Tx::open_url_then` callbacks refused during an offscreen turn, drained inside the same turn.
+    offscreen_url_refusals: Vec<crate::open_url::OpenedFn>,
+    /// File dialog ids refused during an offscreen turn (including concurrent or while-busy asks).
+    offscreen_file_dialog_refusals: Vec<u64>,
     /// Pop-up menus asked for (`Tx::popup_menu`) and not yet answered, oldest first.
     pub(in crate::runtime) popups: popup_dispatch::Popups,
     /// Opt-in (`App::in_window_popup_menus`) routing pop-up and field menus to `on_popup_menu` / `on_field_menu` on macOS and Windows too.
@@ -299,6 +305,9 @@ impl HostState {
             open_urls_natively: false,
             defer_open_urls: false,
             pending_open_urls: Vec::new(),
+            offscreen_urls_refused: false,
+            offscreen_url_refusals: Vec::new(),
+            offscreen_file_dialog_refusals: Vec::new(),
             popups: Default::default(),
             in_window_popup_menus: false,
             popup_fallback: Default::default(),
@@ -389,6 +398,19 @@ impl HostState {
     pub(crate) fn take_pending_open_urls(&mut self) -> Vec<crate::open_url::Link> {
         std::mem::take(&mut self.pending_open_urls)
     }
+
+    #[inline]
+    pub(crate) fn note_offscreen_url_refused(&mut self) { self.offscreen_urls_refused = true; }
+    #[inline]
+    pub(crate) fn take_offscreen_urls_refused(&mut self) -> bool { std::mem::take(&mut self.offscreen_urls_refused) }
+    #[inline]
+    pub(crate) fn push_offscreen_url_refusal(&mut self, callback: crate::open_url::OpenedFn) { self.offscreen_url_refusals.push(callback); }
+    #[inline]
+    pub(crate) fn take_offscreen_url_refusals(&mut self) -> Vec<crate::open_url::OpenedFn> { std::mem::take(&mut self.offscreen_url_refusals) }
+    #[inline]
+    pub(crate) fn push_offscreen_file_dialog_refusal(&mut self, id: u64) { self.offscreen_file_dialog_refusals.push(id); }
+    #[inline]
+    pub(crate) fn take_offscreen_file_dialog_refusals(&mut self) -> Vec<u64> { std::mem::take(&mut self.offscreen_file_dialog_refusals) }
 
     /// Takes the schemes `AppHandle::register_url_scheme` asked to claim that this runtime
     /// didn't claim: all of them in a headless run or test, none in a window.

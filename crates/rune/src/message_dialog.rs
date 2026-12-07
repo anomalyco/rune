@@ -330,7 +330,7 @@ impl MessageDialog {
     /// In headless runs and tests this never spawns OS UI and returns
     /// [`MessageResult::Unsupported`].
     pub fn try_show(&self) -> MessageResult {
-        if headless() {
+        if headless() || crate::compose::offscreen_dialogs_suppressed() {
             return MessageResult::Unsupported;
         }
         system::show(self)

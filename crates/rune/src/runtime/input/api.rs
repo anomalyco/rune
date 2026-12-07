@@ -756,6 +756,15 @@ impl<S: 'static> Runtime<S> {
     }
     #[inline(always)]
     pub(crate) fn refuse_file_dialog(&mut self, why: &str) { self.core_mut().refuse_file_dialog(why); }
+
+    /// Refuses native dialogs queued by an offscreen gesture. A dialog already shown by the
+    /// normal host keeps its owner. Returns whether a dialog, deferred link, or system window
+    /// menu was refused.
+    pub fn refuse_offscreen_dialogs(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _guard = crate::compose::suppress_offscreen_dialogs();
+        self.with_scoped_driver(|core, app| core.refuse_offscreen_requests(app, true))
+    }
     #[inline(always)]
     pub(crate) fn cancel_file_dialogs(&mut self) {
         self.with_scoped_driver(|core, app| core.cancel_file_dialogs(app));
