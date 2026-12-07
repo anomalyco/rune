@@ -682,7 +682,7 @@ impl El {
     pub fn live_rect(mut self, value: impl Into<crate::live::Binding<[f32; 4]>>) -> Self {
         self.bind_live(crate::live::Bound::new(value, crate::live::Property::Rect)); self
     }
-    fn bind_live(&mut self, bound: crate::live::Bound) {
+    pub(crate) fn bind_live(&mut self, bound: crate::live::Bound) {
         if let Some(old) = self.cold_mut().live.iter_mut().find(|b| b.property == bound.property) { *old = bound; }
         else { self.cold_mut().live.push(bound); }
     }

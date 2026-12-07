@@ -202,23 +202,30 @@ impl TextSystem {
             });
         }
         let indented = has_indented_blocks || !pills.is_empty() || !padded_boxes.is_empty();
+        let plain_single = align == Alignment::Start && !fit && !pretty && !indented && inline_boxes.is_empty()
+            && spec.line_layouts.is_empty() && no_wrap.is_empty() && hanging_indent == crate::HangingIndent::None && text_indent == 0.0;
         let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, text, blocks, spec.code_block, text_indent, hanging_indent, spec.line_layouts, indented, style.size, scale, max_width, wrap_anywhere, pretty, &no_wrap, fit.then_some(-justify::BASE_EM * style.size * scale));
         if cache
             && let Some(prev) = self.shapes.get(&shape_key).copied()
-            && let Some(Entry { value: shaped, used, .. }) = self.layouts.get(&prev)
+            && let Some(entry) = self.layouts.get_mut(&prev)
         {
+            if plain_single && entry.fits_single_line(max_width) {
+                entry.used = g;
+                return entry.value.clone();
+            }
             self.rebroken += 1;
             let _break_time = crate::profile::TextScope::enter();
             // One this commit hasn't used and nothing else holds moves to the new width and
             // re-breaks in place; otherwise the shaped runs are copied.
-            let (moves, mut l) = (*used != g && Rc::strong_count(shaped) == 1, shaped.clone());
+            let (moves, mut l) = (entry.used != g && Rc::strong_count(&entry.value) == 1, entry.value.clone());
             if moves { self.layouts.remove(&prev); self.glyph_cache.forget(&l); }
             let layout = Rc::make_mut(&mut l);
             break_lines(layout);
             layout.align(align, justify::alignment(fit));
             // Re-broken, in place or as a copy: whatever it draws now is its own.
             self.layout_ids.build(&l);
-            self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key));
+            let adv = super::cache::single_line_advance(&l, text, plain_single);
+            self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key).with_single_line_adv(adv));
             self.shapes.insert(shape_key, key);
             return l;
         }
@@ -763,7 +770,8 @@ impl TextSystem {
             self.layout_ids.forget(&l);
         }
         if cache {
-            self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key));
+            let adv = super::cache::single_line_advance(&l, text, plain_single);
+            self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key).with_single_line_adv(adv));
             self.shapes.insert(shape_key, key);
         }
         if let Some(shared) = shared {

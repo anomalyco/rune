@@ -352,6 +352,9 @@ pub struct Scene {
     #[cfg(test)]
     pub(super) force_full_present: bool,
     out: Vec<Presented>,
+    /// Subset of `out` node ids whose paint-visible pose changed (or whose own tracks/props were
+    /// marked dirty), skipping descendants cascaded from an ancestor whose origin stayed still.
+    paint_changed: Vec<NodeId>,
     /// What [`Scene::present`] presented after the motion trace wrote its frame, for the next.
     late: Vec<Presented>,
     /// Nodes currently in [`Phase::Exiting`], in no fixed order.
@@ -395,6 +398,7 @@ impl Scene {
             #[cfg(test)]
             force_full_present: false,
             out: Vec::new(),
+            paint_changed: Vec::new(),
             late: Vec::new(),
             exiting: Vec::new(),
             exited: Carry::new(),

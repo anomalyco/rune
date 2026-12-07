@@ -40,6 +40,28 @@ impl El {
     pub fn set_size(&mut self, w: f32, h: f32) -> &mut Self {
         self.set_w(w).set_h(h)
     }
+    /// Bind the element's laid-out width in logical points to a [`Live<f32>`](crate::Live)
+    /// (also accepts [`Live::smooth`](crate::Live::smooth) / [`&Tween<f32>`](crate::Tween)).
+    ///
+    /// Updating the value inside a [`Tx::live_only`](crate::Tx::live_only) handler (or from
+    /// another thread) patches only this element's Taffy width and runs layout, text reflow,
+    /// scroll clamping, anchored overlays and paint in place—skipping `view()`, flattening and
+    /// `apply()`. Unlike [`live_w_frac`](Self::live_w_frac), siblings reflow and wrapped text
+    /// rebreaks smoothly. Values clamp to `0.0..=1_000_000.0` points (`NaN` writes to `Live<f32>`
+    /// are ignored so the last valid width stands; non-finite decoded values are also ignored). When `view()` runs normally
+    /// later (for example on drag release), layout reconciles cleanly with no jump.
+    pub fn live_width(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::Width));
+        self
+    }
+    /// Bind the element's laid-out height in logical points to a [`Live<f32>`](crate::Live)
+    /// (also accepts [`Live::smooth`](crate::Live::smooth) / [`&Tween<f32>`](crate::Tween)).
+    ///
+    /// See [`live_width`](Self::live_width) for sanitization, reflow and reconciliation semantics.
+    pub fn live_height(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::Height));
+        self
+    }
     /// Width over height, as CSS `aspect-ratio`: with one side set (or stretched by the parent)
     /// the other follows; a box with both sides set ignores it. A picture that sets only one
     /// side already takes its image's ratio ([`pixels`](Self::pixels)); use this for video or

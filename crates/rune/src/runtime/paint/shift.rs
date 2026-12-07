@@ -78,8 +78,11 @@ pub(super) struct ShiftPlan {
     pub(super) ddy_px: f32,
     pub(super) shift_x: f32,
     pub(super) shift_y: f32,
+    pub(super) old_outer_clip: [f32; 4],
+    pub(super) old_outer_paint_clip: [f32; 4],
     pub(super) outer_clip: [f32; 4],
     pub(super) outer_paint_clip: [f32; 4],
+    pub(super) clip_changed: bool,
     pub(super) outer_group_rect: [f32; 4],
     pub(super) group_rect_moved: bool,
     pub(super) inh_base: u64,
@@ -98,11 +101,13 @@ pub(super) fn is_pow2_scale(s: f32) -> bool {
 }
 
 #[inline(always)]
-pub(in crate::runtime) fn inh_key_from_base(base: u64, origin: [f32; 4], group_rect: [f32; 4]) -> u64 {
+pub(in crate::runtime) fn inh_key_from_base(base: u64, origin: [f32; 4], group_rect: [f32; 4], clip: [f32; 4], paint_clip: [f32; 4]) -> u64 {
     let mut h = rune_motion::Fx::default();
     h.write_u64(base);
     bits(&mut h, &origin);
     bits(&mut h, &group_rect);
+    bits(&mut h, &clip);
+    bits(&mut h, &paint_clip);
     h.finish()
 }
 
@@ -245,9 +250,15 @@ pub(super) fn plan(
     if rt.tree.has_sticky && rt.scroll.holding() {
         return None;
     }
+    let (old_outer_clip, old_outer_paint_clip) = match rt.tree.nodes[i].parent {
+        Some(p) => { let ph = k.inh[o - (i - p)]; (ph.clip, ph.paint_clip) }
+        None => (pinh.clip, pinh.paint_clip),
+    };
+    let clip_axes = super::reclip::changed_axes(old_outer_clip, pinh.clip, old_outer_paint_clip, pinh.paint_clip);
+    let clip_changed = clip_axes != 0;
     let ddx = pinh.dx - sr.origin[0];
     let ddy = pinh.dy - sr.origin[1];
-    if (ddx == 0.0 && ddy == 0.0) || !ddx.is_finite() || !ddy.is_finite() {
+    if (ddx == 0.0 && ddy == 0.0 && !clip_changed) || !ddx.is_finite() || !ddy.is_finite() {
         return None;
     }
     if (pinh.rigid[0] - sr.origin[2]) != ddx || (pinh.rigid[1] - sr.origin[3]) != ddy {
@@ -339,6 +350,9 @@ pub(super) fn plan(
             }
         }
         let mut safe = intersect(intersect(pinh.clip, vis_clip), vp);
+        if clip_changed {
+            safe = super::reclip::safe_with_old(safe, old_outer_clip, old_outer_paint_clip);
+        }
         // Keep clear of inherited soft-edge fades on both paint and hit channels.
         for (fade, origin) in [(pcold.paint_fade, pcold.paint_fade_origin), (pcold.fade, pcold.fade_origin)] {
             let w = fade.map(soft_edges::fade_extent);
@@ -349,17 +363,17 @@ pub(super) fn plan(
         }
         if let Some((mask, radii)) = pcold.rounded {
             let e = radii.map(crate::render::corner_extent);
-            if ddx != 0.0 {
+            if ddx != 0.0 || (clip_axes & 1) != 0 {
                 safe[0] = safe[0].max(mask[0] + e[0].max(e[3]));
                 safe[2] = safe[2].min(mask[2] - e[1].max(e[2]));
             }
-            if ddy != 0.0 {
+            if ddy != 0.0 || (clip_axes & 2) != 0 {
                 safe[1] = safe[1].max(mask[1] + e[0].max(e[1]));
                 safe[3] = safe[3].min(mask[3] - e[2].max(e[3]));
             }
         }
         let pad = 3.0;
-        if ddy != 0.0 {
+        if ddy != 0.0 || (clip_axes & 2) != 0 {
             let lo = safe[1] + pad;
             let hi = safe[3] - pad;
             if sr.bounds[1] < lo || sr.bounds[3] > hi
@@ -369,7 +383,7 @@ pub(super) fn plan(
                 return None;
             }
         }
-        if ddx != 0.0 {
+        if ddx != 0.0 || (clip_axes & 1) != 0 {
             let lo = safe[0] + pad;
             let hi = safe[2] - pad;
             if sr.bounds[0] < lo || sr.bounds[2] > hi
@@ -390,8 +404,11 @@ pub(super) fn plan(
         ddy_px,
         shift_x,
         shift_y,
+        old_outer_clip,
+        old_outer_paint_clip,
         outer_clip: pinh.clip,
         outer_paint_clip: vis_clip,
+        clip_changed,
         outer_group_rect: pcold.group_rect,
         group_rect_moved,
         inh_base,
@@ -403,9 +420,13 @@ pub(super) fn plan(
 #[inline(always)]
 fn shift_instance(q: &mut Instance, plan: &ShiftPlan) {
     // Every point it places (segment ends, a wrapped image's placement, an outline glyph's
-    // pen); an inner clip moves below, the outer one stays.
-    q.translate_geometry(plan.shift_x, plan.shift_y);
-    if (plan.flags & INNER_CLIP) != 0 {
+    // pen); an inner clip moves below, the outer one updates when its ancestor resized.
+    if plan.shift_x != 0.0 || plan.shift_y != 0.0 {
+        q.translate_geometry(plan.shift_x, plan.shift_y);
+    }
+    if plan.clip_changed {
+        super::reclip::patch_instance_clip(q, plan.old_outer_paint_clip, plan.outer_paint_clip, (plan.flags & INNER_CLIP) != 0, plan.shift_x, plan.shift_y);
+    } else if (plan.flags & INNER_CLIP) != 0 {
         if plan.shift_x != 0.0 {
             if q.clip[0] != plan.outer_paint_clip[0] { q.clip[0] += plan.shift_x; }
             if q.clip[2] != plan.outer_paint_clip[2] { q.clip[2] += plan.shift_x; }
@@ -575,8 +596,10 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
                 next_idx
             };
         }
-        if has_clip {
-            if plan.mode == ShiftMode::Visible {
+        if has_clip || plan.clip_changed {
+            if plan.mode == ShiftMode::Visible && plan.clip_changed {
+                super::reclip::patch_inh_clips(&mut h.clip, &mut h.paint_clip, plan.old_outer_clip, plan.outer_clip, plan.old_outer_paint_clip, plan.outer_paint_clip, has_clip, plan.shift_x, plan.shift_y);
+            } else if plan.mode == ShiftMode::Visible {
                 if plan.shift_x != 0.0 {
                     if h.clip[0] != plan.outer_clip[0] { h.clip[0] += plan.shift_x; }
                     if h.clip[2] != plan.outer_clip[2] { h.clip[2] += plan.shift_x; }
@@ -627,7 +650,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
             ps.inh_base = plan.inh_base;
             plan.inh_full
         } else if !has_clip && !has_hover && !plan.group_rect_moved {
-            inh_key_from_base(ps.inh_base, ps.origin, plan.outer_group_rect)
+            inh_key_from_base(ps.inh_base, ps.origin, plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip)
         } else {
             let parent_idx = rt.tree.nodes[idx].parent.unwrap();
             let mut cpinh = rt.paint.inh_scratch[parent_idx];
@@ -667,21 +690,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
     k.kept += len;
 }
 
-/// Fractional-scale rounding tolerance for `check_shifted`: preserves the `1e-4` pt floor near
-/// the origin and scales by 4 `f32` ULPs of the dominant coordinate magnitude so ordinary rounding
-/// on large coordinates does not false-trip while real subpixel shifts remain rejected.
-#[inline(always)]
-fn near_coord(a: f32, b: f32, ref_mag: f32) -> bool {
-    if !a.is_finite() || !b.is_finite() { return false; }
-    let mag = a.abs().max(b.abs()).max(if ref_mag.is_finite() { ref_mag.abs() } else { 0.0 });
-    let ulp = if mag < f32::MAX { mag.next_up() - mag } else { mag - mag.next_down() };
-    (a - b).abs() <= 1e-4_f32.max(4.0 * ulp)
-}
-
-#[inline(always)]
-fn near_rect(a: [f32; 4], b: [f32; 4], ref_r: [f32; 4], pow2: bool) -> bool {
-    if pow2 { (0..4).all(|e| a[e].is_finite() && a[e] == b[e]) } else { (0..4).all(|e| near_coord(a[e], b[e], ref_r[e])) }
-}
+use super::reclip::{near_coord, near_rect};
 
 /// Debug builds: verifies that freshly painting subtree `r` matched what `copy_shifted` would
 /// have produced from `o`.

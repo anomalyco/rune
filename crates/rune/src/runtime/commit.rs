@@ -61,6 +61,7 @@ pub(crate) mod path;
 pub(super) mod prune;
 #[cfg(test)]
 mod prune_tests;
+pub(super) mod live_size;
 pub(super) mod relayout;
 pub(super) mod remount;
 pub(super) mod text_layout;

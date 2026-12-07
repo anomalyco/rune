@@ -555,6 +555,22 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     } else {
         0
     };
+    if parent.is_some()
+        && let Some(c) = el.as_el().cold.get()
+        && !c.live.is_empty()
+    {
+        let mut live_w = None;
+        let mut live_h = None;
+        for b in &c.live {
+            match b.property {
+                crate::live::Property::Width => live_w = b.peek_f32().and_then(super::live_size::sanitize_live_size),
+                crate::live::Property::Height => live_h = b.peek_f32().and_then(super::live_size::sanitize_live_size),
+                _ => {}
+            }
+        }
+        if let Some(w) = live_w { el.style_mut(&mut s).set_width(length(w)); }
+        if let Some(h) = live_h { el.style_mut(&mut s).set_height(length(h)); }
+    }
     let (key, mut handlers, mut text, vis, cold, style, children) = el.finish(s);
     if selection_off { crate::el::apply_selection_off(&mut text, &mut handlers); }
     let extra_children = if let Some(bind) = on_path {

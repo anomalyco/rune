@@ -271,7 +271,7 @@ pub(super) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &[[f3
     h.write_u64(inh_base);
     bits(&mut h, &band);
     let base = h.finish();
-    let full = shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect);
+    let full = shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip);
     (full, base)
 }
 
@@ -813,6 +813,8 @@ impl RuntimeCore {
 pub(super) mod cycle;
 #[path = "keep_scan.rs"]
 mod scan;
+#[path = "reclip.rs"]
+mod reclip;
 #[path = "shift.rs"]
 mod shift;
 #[path = "slide.rs"]

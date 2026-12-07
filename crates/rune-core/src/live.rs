@@ -425,11 +425,16 @@ pub enum LatchOp {
 
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Property { Opacity, Offset, Scale, Rotation, Fill, Rect, Blur, Trim, TextColor, Border, Shadow, GradientTop, GradientBottom, RangeValue, IconProgress, WidthFrac, HeightFrac }
+pub enum Property { Opacity, Offset, Scale, Rotation, Fill, Rect, Blur, Trim, TextColor, Border, Shadow, GradientTop, GradientBottom, RangeValue, IconProgress, WidthFrac, HeightFrac, Width, Height }
 impl Property {
     /// A colour: it moves paint only, never geometry.
     pub fn is_color(self) -> bool {
         matches!(self, Property::Fill | Property::TextColor | Property::Border | Property::Shadow | Property::GradientTop | Property::GradientBottom)
+    }
+    /// A layout dimension (`El::live_width` / `El::live_height`): patches the node's Taffy style
+    /// and runs an in-place relayout without rebuilding the view.
+    pub fn is_layout_size(self) -> bool {
+        matches!(self, Property::Width | Property::Height)
     }
 }
 #[doc(hidden)]

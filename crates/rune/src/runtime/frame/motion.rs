@@ -96,6 +96,15 @@ impl RuntimeCore {
         if exited {
             self.prune_exited();
         }
+        if self.frame.live_size_springs {
+            let anim_size = self.apply_animated_live_sizes(app);
+            if anim_size.relaid_out {
+                self.scene.present();
+            }
+            if anim_size.needs_virtual_commit {
+                self.commit.relayout = true;
+            }
+        }
         land_group_fades(&mut self.scene, &mut self.tree.nodes, &self.tree.node_index);
         let mut gate_flipped = self.motion.release_settled_gates(&self.scene);
         let (pruned, prune_flipped) = self.motion.prune_landed_flights(&self.scene, self.tracing());
@@ -136,7 +145,7 @@ impl RuntimeCore {
             animating = sources != 0;
             self.scene.present();
         }
-        self.paint.record_moved(self.scene.changed().iter().map(|p| p.node));
+        self.paint.record_moved(self.scene.paint_changed().iter().copied());
         let filled_text = self.fill_text();
         if filled_text { animating = true; sources |= AnimSource::TEXT_FILL; }
         if self.caret_blink_eligible() {

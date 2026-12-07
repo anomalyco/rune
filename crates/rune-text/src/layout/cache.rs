@@ -150,13 +150,50 @@ pub(crate) struct Entry<T> {
     shape: u64,
     /// The `Tx::prepare_text` pass that made it, numbered from 1; 0 when a view made it.
     prepared: u32,
+    /// For plain, start-aligned, LTR, single-line layouts with no hard breaks or indents:
+    /// the line's full advance in device px; `NaN` when not reusable across wider `max_width`s.
+    /// Occupies the existing 4-byte tail padding after `prepared`.
+    single_line_adv: f32,
 }
+
+/// Safety margin (device px) above a single line's full advance before reusing across widths,
+/// so boundary widths within 1/64 px still run Parley's exact line breaker.
+const SINGLE_LINE_MARGIN: f32 = 1.0 / 64.0;
 
 impl<T> Entry<T> {
     pub(crate) fn new(value: T, used: u32, text_len: usize, shape: u64) -> Self {
         let cost = (text_len * LAYOUT_PER_BYTE + LAYOUT_BASE).min(u32::MAX as usize) as u32;
-        Entry { value, used, cost, shape, prepared: 0 }
+        Entry { value, used, cost, shape, prepared: 0, single_line_adv: f32::NAN }
     }
+
+    #[inline]
+    pub(crate) fn with_single_line_adv(mut self, adv: f32) -> Self {
+        self.single_line_adv = adv;
+        self
+    }
+
+    /// True when this entry is an unwrapped plain start-aligned LTR single line that still fits
+    /// without wrapping at `max_width`, so its layout, `LayoutId` and glyph cache stay valid.
+    #[inline]
+    pub(crate) fn fits_single_line(&self, max_width: Option<f32>) -> bool {
+        self.single_line_adv.is_finite()
+            && max_width.is_none_or(|mw| mw >= self.single_line_adv + SINGLE_LINE_MARGIN)
+    }
+}
+
+/// Computes the reusable single-line advance for `layout`, or `f32::NAN` when width-sensitive.
+#[inline]
+pub(crate) fn single_line_advance(layout: &Layout<Ink>, text: &str, eligible: bool) -> f32 {
+    if !eligible || layout.is_rtl() || layout.len() != 1 || text.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+        return f32::NAN;
+    }
+    let Some(line) = layout.get(0) else { return f32::NAN };
+    let m = line.metrics();
+    if line.text_range() != (0..text.len()) || m.offset != 0.0 || m.indent != 0.0 {
+        return f32::NAN;
+    }
+    let adv = layout.full_width().max(layout.width()).max(m.advance);
+    if adv.is_finite() && adv >= 0.0 { adv } else { f32::NAN }
 }
 
 /// Heap bytes a layout holds per byte of its text, and on top of that. A freshly shaped

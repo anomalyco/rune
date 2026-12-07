@@ -446,6 +446,8 @@ pub(super) fn carry_live_bindings(
                         crate::live::Property::IconProgress => { scene.store_mut().remove(old.id, P_ICON_PROGRESS); }
                         crate::live::Property::WidthFrac => { scene.store_mut().remove(old.id, P_W_FRAC); }
                         crate::live::Property::HeightFrac => { scene.store_mut().remove(old.id, P_H_FRAC); }
+                        crate::live::Property::Width => { scene.store_mut().remove(old.id, P_LIVE_W); }
+                        crate::live::Property::Height => { scene.store_mut().remove(old.id, P_LIVE_H); }
                         _ => {}
                     }
                 }
