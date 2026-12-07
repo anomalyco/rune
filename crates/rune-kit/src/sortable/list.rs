@@ -711,6 +711,7 @@ impl<S: 'static> SortableList<S> {
                 .key(item_key(&self.key, &item.id))
                 .role("listitem")
                 .label(item.label.clone())
+                .focus_selected(item.selected)
                 .position_in_set(index + 1, count)
                 .w_full()
                 .drawn_rect_into(&rect)

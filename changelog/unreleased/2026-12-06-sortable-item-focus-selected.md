@@ -1,0 +1,1 @@
+- `rune-kit`: `SortableList` now forwards `SortableItem::selected` (and `SortableList::virtual_selected` in virtualized lists) to `El::focus_selected` on each rendered `listitem` slot so assistive technology and `ElementInfo::item_selected` reflect selected sortable items (#4158, reported by @Orkunnnn).

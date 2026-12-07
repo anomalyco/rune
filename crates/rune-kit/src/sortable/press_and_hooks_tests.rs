@@ -768,3 +768,134 @@ fn virtual_layout_visible_rows_and_decorate_hooks_compose_without_breaking_drag(
     assert_eq!(rt.state.moves[0].from_index, 50);
     assert_eq!(rt.state.moves[0].to_index, 52);
 }
+
+#[test]
+fn sortable_item_selected_sets_a11y_selected_on_listitem_slots() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Mode {
+        Flat,
+        Grouped,
+        VirtualItem,
+        VirtualPredicate,
+        ReadOnlyDisabledKeyboard,
+    }
+
+    struct SelApp {
+        mode: Mode,
+        selected: Vec<&'static str>,
+        sortable: SortableState,
+    }
+
+    fn make_item(id: &str, selected: bool) -> SortableItem {
+        SortableItem::new(id, id, el().w_full().h(32.0).child(text(id))).selected(selected)
+    }
+
+    fn view(s: &SelApp, _: &mut Cx<SelApp>) -> El {
+        let k = Kit::neutral(true);
+        let ids = ["a", "b", "c"];
+        let mut list = SortableList::new("sellist").gap(4.0);
+        match s.mode {
+            Mode::Flat => {
+                list = list
+                    .items(ids.iter().map(|id| make_item(id, s.selected.contains(id))))
+                    .state(&s.sortable, |s: &mut SelApp| &mut s.sortable);
+            }
+            Mode::Grouped => {
+                list = list
+                    .groups([
+                        SortableGroup::new("g1", "Group 1").items([
+                            make_item("a", s.selected.contains(&"a")),
+                            make_item("b", s.selected.contains(&"b")),
+                        ]),
+                        SortableGroup::new("g2", "Group 2")
+                            .items([make_item("c", s.selected.contains(&"c"))]),
+                    ])
+                    .state(&s.sortable, |s: &mut SelApp| &mut s.sortable);
+            }
+            Mode::VirtualItem => {
+                list = list
+                    .virtual_rows(
+                        ids.len(),
+                        32.0,
+                        move |_: &SelApp, i| Cow::Borrowed(ids[i]),
+                        move |s: &SelApp, i| make_item(ids[i], s.selected.contains(&ids[i])),
+                    )
+                    .state(&s.sortable, |s: &mut SelApp| &mut s.sortable);
+            }
+            Mode::VirtualPredicate => {
+                list = list
+                    .virtual_rows(
+                        ids.len(),
+                        32.0,
+                        move |_: &SelApp, i| Cow::Borrowed(ids[i]),
+                        move |_: &SelApp, i| make_item(ids[i], false),
+                    )
+                    .virtual_selected(move |s: &SelApp, i| s.selected.contains(&ids[i]))
+                    .state(&s.sortable, |s: &mut SelApp| &mut s.sortable);
+            }
+            Mode::ReadOnlyDisabledKeyboard => {
+                list = list
+                    .keyboard_mode(SortableKeyboardMode::Disabled)
+                    .items(ids.iter().map(|id| make_item(id, s.selected.contains(id))));
+            }
+        }
+        col().size(240.0, 220.0).child(list.build(&k))
+    }
+
+    fn assert_selection(rt: &Runtime<SelApp>, expected: &[(&str, bool)], mode: Mode) {
+        let tree = rt.accessibility_tree();
+        let elems = rt.elements();
+        for &(id, want_selected) in expected {
+            let node = tree
+                .nodes
+                .iter()
+                .find_map(|(_, n)| {
+                    (n.role() == rune::accesskit::Role::ListItem && n.label() == Some(id))
+                        .then_some(n)
+                })
+                .unwrap_or_else(|| panic!("missing listitem {id:?} in mode {mode:?}"));
+            let want_a11y = want_selected.then_some(true);
+            assert_eq!(
+                node.is_selected(),
+                want_a11y,
+                "a11y is_selected mismatch for {id:?} in mode {mode:?}"
+            );
+            let key = item_key("sellist", id);
+            let el_info = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key.as_str()))
+                .unwrap_or_else(|| panic!("missing element {key:?} in mode {mode:?}"));
+            assert_eq!(
+                el_info.item_selected, want_selected,
+                "ElementInfo::item_selected mismatch for {id:?} in mode {mode:?}"
+            );
+        }
+    }
+
+    for mode in [
+        Mode::Flat,
+        Mode::Grouped,
+        Mode::VirtualItem,
+        Mode::VirtualPredicate,
+        Mode::ReadOnlyDisabledKeyboard,
+    ] {
+        let mut rt = Runtime::new(
+            SelApp { mode, selected: vec!["b"], sortable: SortableState::new() },
+            view,
+            (240.0, 220.0),
+            Env::new(true, 1.0),
+        );
+        step_frames(&mut rt, 2);
+        assert_selection(&rt, &[("a", false), ("b", true), ("c", false)], mode);
+
+        // Toggling selection updates both AccessKit selected state and ElementInfo::item_selected.
+        rt.update(|s, _| s.selected = vec!["a", "c"]);
+        step_frames(&mut rt, 2);
+        assert_selection(&rt, &[("a", true), ("b", false), ("c", true)], mode);
+
+        // Clearing selection returns all listitems to unselected default (None in AccessKit).
+        rt.update(|s, _| s.selected.clear());
+        step_frames(&mut rt, 2);
+        assert_selection(&rt, &[("a", false), ("b", false), ("c", false)], mode);
+    }
+}

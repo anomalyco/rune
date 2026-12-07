@@ -141,9 +141,10 @@ impl<S: 'static> SortableList<S> {
         self
     }
 
-    /// Supplies an offscreen selection predicate for multi-item drags in [`Self::virtual_rows`]
-    /// mode so [`Self::on_move_multi`] includes selected rows scrolled outside the mounted window
-    /// without allocating an ID `Vec` every frame.
+    /// Supplies an offscreen selection predicate for [`Self::virtual_rows`] mode so
+    /// [`Self::on_move_multi`] includes selected rows scrolled outside the mounted window without
+    /// allocating an ID `Vec` every frame, and mounted rows forward selection to
+    /// [`El::focus_selected`] on their `listitem` slot for accessibility.
     ///
     /// Evaluated on mounted rows and scanned once across `0..count` on pointer down when starting
     /// a drag from a selected row. May be called before or after [`Self::virtual_rows`].
@@ -388,6 +389,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
             .key(item_key(&build_list_key, &item_id))
             .role("listitem")
             .label(item.label.clone())
+            .focus_selected(is_selected)
             .position_in_set(index + 1, count)
             .w_full()
             .drawn_rect_into(&rect)
