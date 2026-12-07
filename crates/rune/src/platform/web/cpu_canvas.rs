@@ -206,6 +206,7 @@ impl CpuCanvas {
                 }
             },
         };
+        self.painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
         self.last_degraded = degraded;
         let put = crate::time::Instant::now();
         let plan = self.painter.upload_plan(&painted, (w, h));

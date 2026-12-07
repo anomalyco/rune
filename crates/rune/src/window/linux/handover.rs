@@ -262,6 +262,11 @@ impl SurfaceMode {
         }
     }
 
+    /// Mutable access to the active CPU painter for rest/trim layer-cache reclamation.
+    pub(in crate::window) fn cpu_painter_mut(&mut self) -> Option<&mut crate::render::cpu_boot::CpuPainter> {
+        self.cpu().map(|c| &mut c.painter)
+    }
+
     /// The one point where a window goes from the CPU to the GPU: its CPU frames are retired, and
     /// from here nothing of the CPU's reaches the display. Only a window whose GPU was being made
     /// switches; its try's number comes back.

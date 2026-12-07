@@ -470,7 +470,10 @@ impl RuntimeCore {
     /// the GPU drops (`Backing::Gpu`), so a window that falls back to the CPU gets them again.
     #[inline]
     pub fn set_renderer_kind(&mut self, kind: crate::RendererKind) {
-        if self.host.set_renderer_kind(kind) { self.commit.dirty = true; }
+        if self.host.set_renderer_kind(kind) {
+            self.commit.dirty = true;
+            self.text.atlas.resident_caches.clear();
+        }
         self.images.set_backing(if kind.is_cpu() { crate::pixels::Backing::Cpu } else { crate::pixels::Backing::Gpu });
     }
 

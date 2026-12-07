@@ -37,7 +37,7 @@ use crate::window::{WakeEvent, sync_screen_origin_core};
 /// knows what the buffer last held.
 pub(in crate::window) struct Cpu {
     buffer: Buffer,
-    painter: CpuPainter,
+    pub(super) painter: CpuPainter,
     /// What the window has of the buffer.
     pub(super) shown: Shown,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
@@ -444,6 +444,9 @@ impl FrameHost for CpuWindowFrame<'_> {
         };
         match paint_result {
             Ok(painted) => {
+                if !handing_over {
+                    painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
+                }
                 let captures = rt.take_frame_captures();
                 if !captures.is_empty() {
                     crate::frame::capture::capture_cpu_buffer(
@@ -474,6 +477,9 @@ impl FrameHost for CpuWindowFrame<'_> {
                             let stride = dib.stride();
                             match painter.paint(&degraded_scene, &mut Target::with_stride(dib.bytes(), width, height, stride)) {
                                 Ok(painted) => {
+                                    if !handing_over {
+                                        painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
+                                    }
                                     *last_frame = CpuLastFrame::Degraded;
                                     let captures = rt.take_frame_captures();
                                     if !captures.is_empty() {

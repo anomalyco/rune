@@ -176,6 +176,13 @@ impl Host {
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
+        {
+            let rt = self.app.rt_mut();
+            if !rt.text.atlas.resident_caches.is_empty() {
+                rt.text.atlas.resident_caches.clear();
+                rt.invalidate();
+            }
+        }
         let size = w.window.inner_size();
         let SurfaceMode::Cpu { cpu, .. } = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!() };
         match handover {

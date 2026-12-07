@@ -430,5 +430,10 @@ pub(crate) fn cpu_takes_atlases_back(rt: &mut RuntimeCore) {
     crate::render::cpu_boot::attach_text(atlas);
     atlas.refill_gpu_masks();
     atlas.invalidate();
+    let had_caches = !atlas.resident_caches.is_empty();
+    atlas.resident_caches.clear();
     rt.images.invalidate();
+    if had_caches {
+        rt.invalidate();
+    }
 }

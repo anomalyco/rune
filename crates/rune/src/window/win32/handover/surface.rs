@@ -87,6 +87,15 @@ impl SurfaceMode {
     /// Whether the CPU renderer draws this window's frames now.
     pub(in crate::window) fn cpu_draws(&self) -> bool { matches!(self, SurfaceMode::Cpu { .. } | SurfaceMode::HandingOver { .. }) }
 
+    /// Mutable access to the active CPU painter for rest/trim layer-cache reclamation (skipped
+    /// during `HandingOver`, when the GPU renderer owns `resident_caches`).
+    pub(in crate::window) fn cpu_painter_mut(&mut self) -> Option<&mut crate::render::cpu_boot::CpuPainter> {
+        match self {
+            SurfaceMode::Cpu { cpu, .. } => Some(&mut cpu.painter),
+            SurfaceMode::Gpu | SurfaceMode::HandingOver { .. } | SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => None,
+        }
+    }
+
     /// The visual a handed-over window's swap chain goes on.
     pub(in crate::window) fn visual(&self) -> Option<*mut std::ffi::c_void> {
         match self {
