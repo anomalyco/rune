@@ -6,6 +6,7 @@ pub(crate) mod hover_card;
 pub(crate) mod menu;
 pub(crate) mod overlay;
 pub mod popover;
+pub(crate) mod popover_widget;
 pub(crate) mod popup_list;
 mod popup_menu;
 pub(crate) mod select;
