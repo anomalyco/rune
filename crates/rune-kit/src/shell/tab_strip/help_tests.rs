@@ -111,10 +111,12 @@ fn horizontal_scroll_auto_help_only_when_truncated_or_hidden() {
     let (tx, ty) = center(tiny_lbl.rect);
     assert_eq!(hover_tip(&mut rt, tx, ty), None);
 
-    // Capped long inactive & active labels show their full title tooltip over the label rect.
+    // Capped long inactive & active labels surface their tooltip on the whole tab slot, not only the label node.
+    let long_slot = elem_by_key(&rt, "t-long");
     let long_lbl = child_by_suffix(&rt, "t-long", "/label");
     assert!(long_lbl.text_cut);
-    assert_eq!(long_lbl.help.as_deref(), Some(LONG));
+    assert_eq!(long_lbl.help, None);
+    assert_eq!(long_slot.help.as_deref(), Some(LONG));
     let (lx, ly) = center(long_lbl.rect);
     assert_eq!(hover_tip(&mut rt, lx, ly).as_deref(), Some(LONG));
 
@@ -498,4 +500,322 @@ fn strip_toggle_and_inline_editor_suppress_auto_help_and_lazy_tabs_match() {
     let lz_muted = child_by_suffix(&rt, "t-lz-muted", "/label");
     assert!(lz_muted.text_cut);
     assert_eq!(hover_tip(&mut rt, center(lz_muted.rect).0, center(lz_muted.rect).1), None);
+}
+
+#[test]
+fn truncated_title_tooltip_covers_whole_tab_pill_and_ignores_non_truncated() {
+    const LONG: &str = "Very Long Tab Title That Truncates Across The Pill";
+    const LONG_SUB: &str = "workspace/packages/very-long-vertical-subtitle-path";
+
+    struct S {
+        borderline: String,
+    }
+
+    fn view(s: &S, _: &mut rune::Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let scroll = TabStrip::new("scroll", TabOrientation::Horizontal)
+            .overflow(TabOverflow::Scroll { fade_width: 16.0 })
+            .tab_max_width(140.0)
+            .on_close(|_: &mut S, _, _| {})
+            .tabs([
+                TabItem::new("s-short", "Home").avatar(
+                    row()
+                        .key("pill")
+                        .w(16.0)
+                        .child(rune::text("Avatar Text That Truncates").key("label").truncate().shrink()),
+                ),
+                TabItem::new("s-long", LONG).icon(k.glyph.check),
+                TabItem::new("a/b%c", LONG).closable(false),
+            ])
+            .build(&k);
+        let shrink = TabStrip::new("shrink", TabOrientation::Horizontal)
+            .overflow(TabOverflow::ShrinkThenScroll {
+                min_width: 140.0,
+                max_width: 140.0,
+                pinned_width: 36.0,
+                fade_width: 16.0,
+            })
+            .active(Some("k-active"))
+            .on_close(|_: &mut S, _, _| {})
+            .tabs([
+                TabItem::new("k-short", "Ok"),
+                TabItem::new("k-border", s.borderline.as_str()).icon(k.glyph.check),
+                TabItem::new("k-active", LONG).icon(k.glyph.check),
+            ])
+            .build(&k);
+        let vert = TabStrip::new("vert", TabOrientation::Vertical)
+            .on_close(|_: &mut S, _, _| {})
+            .tabs([
+                TabItem::new("v-title-only", LONG).subtitle("ok"),
+                TabItem::new("v-sub-only", "Short").subtitle(LONG_SUB),
+                TabItem::new("v-both", LONG).subtitle(LONG_SUB),
+            ])
+            .build(&k);
+        col()
+            .w(700.0)
+            .h(280.0)
+            .gap(8.0)
+            .child(row().w_full().h(32.0).help("Parent strip tip").child(scroll))
+            .child(row().w_full().h(32.0).child(shrink))
+            .child(col().w(150.0).h(180.0).child(vert))
+    }
+
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    let k = Kit::neutral(true);
+    let borderline = borderline_title(&k, 85.0, 99.0);
+    let mut rt = rune::Runtime::new(
+        S { borderline: borderline.clone() },
+        view,
+        (700.0, 280.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let probe_points = |slot: [f32; 4], avatar: [f32; 4]| {
+        [
+            ("left padding", slot[0] + 2.0, slot[1] + slot[3] * 0.5),
+            ("top padding", slot[0] + slot[2] * 0.5, slot[1] + 2.0),
+            ("bottom padding", slot[0] + slot[2] * 0.5, slot[1] + slot[3] - 2.0),
+            ("leading icon/avatar", center(avatar).0, center(avatar).1),
+            ("trailing area", slot[0] + slot[2] - 3.0, slot[1] + slot[3] * 0.5),
+        ]
+    };
+
+    // Truncated horizontal Scroll tab shows tooltip across the whole pill.
+    let s_long = elem_by_key(&rt, "t-s-long");
+    let s_long_av = child_by_suffix(&rt, "t-s-long", "/avatar");
+    for (name, x, y) in probe_points(s_long.rect, s_long_av.rect) {
+        assert_eq!(hover_tip(&mut rt, x, y).as_deref(), Some(LONG), "s-long over {name}");
+    }
+
+    // Escaped tab id containing `/` and `%` still resolves `pill/title` over its avatar.
+    let escaped = elem_by_key(&rt, "t-a/b%c");
+    assert_eq!(escaped.help.as_deref(), Some(LONG));
+    assert_eq!(hover_tip(&mut rt, escaped.rect[0] + 2.0, escaped.rect[1] + 14.0).as_deref(), Some(LONG));
+    assert_eq!(hover_tip(&mut rt, escaped.rect[0] + escaped.rect[2] - 2.0, escaped.rect[1] + 14.0).as_deref(), Some(LONG));
+
+    // Short tab with a truncated text keyed `label` inside its custom avatar must NOT false-trigger,
+    // and falls through to the parent container's tooltip.
+    let s_short = elem_by_key(&rt, "t-s-short");
+    assert_eq!(s_short.help, None);
+    let s_short_av = child_by_suffix(&rt, "t-s-short", "/avatar");
+    assert_eq!(
+        hover_tip(&mut rt, center(s_short_av.rect).0, center(s_short_av.rect).1).as_deref(),
+        Some("Parent strip tip")
+    );
+
+    // Non-truncated ShrinkThenScroll tab stays silent across the entire pill.
+    let k_short = elem_by_key(&rt, "t-k-short");
+    let k_short_av = child_by_suffix(&rt, "t-k-short", "/avatar");
+    for (name, x, y) in probe_points(k_short.rect, k_short_av.rect) {
+        assert_eq!(hover_tip(&mut rt, x, y), None, "k-short over {name}");
+    }
+
+    // Borderline inactive ShrinkThenScroll tab fits at rest (no slot help), then truncates in
+    // hovered/label under hover — even when hovering only the padding, leading icon, or trailing area!
+    rt.pointer_move(-10.0, -10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(elem_by_key(&rt, "t-k-border").help, None);
+    let k_border = elem_by_key(&rt, "t-k-border");
+    let k_border_av = child_by_suffix(&rt, "t-k-border", "/avatar");
+    for (name, x, y) in probe_points(k_border.rect, k_border_av.rect) {
+        assert_eq!(hover_tip(&mut rt, x, y).as_deref(), Some(borderline.as_str()), "k-border over {name}");
+    }
+
+    // Active truncated ShrinkThenScroll tab covers the whole pill too.
+    let k_active = elem_by_key(&rt, "t-k-active");
+    let k_active_av = child_by_suffix(&rt, "t-k-active", "/avatar");
+    for (name, x, y) in probe_points(k_active.rect, k_active_av.rect) {
+        assert_eq!(hover_tip(&mut rt, x, y).as_deref(), Some(LONG), "k-active over {name}");
+    }
+
+    // Vertical two-line tabs: pill outside subtitle checks ONLY title truncation; subtitle stays on subtitle row.
+    let vt_av = child_by_suffix(&rt, "t-v-title-only", "/avatar");
+    let vt_sub = child_by_suffix(&rt, "t-v-title-only", "/subtitle");
+    assert_eq!(hover_tip(&mut rt, center(vt_av.rect).0, center(vt_av.rect).1).as_deref(), Some(LONG));
+    assert_eq!(hover_tip(&mut rt, center(vt_sub.rect).0, center(vt_sub.rect).1).as_deref(), Some(LONG));
+
+    let vs_av = child_by_suffix(&rt, "t-v-sub-only", "/avatar");
+    let vs_sub = child_by_suffix(&rt, "t-v-sub-only", "/subtitle");
+    assert!(vs_sub.text_cut);
+    assert_eq!(hover_tip(&mut rt, center(vs_av.rect).0, center(vs_av.rect).1), None);
+    assert_eq!(hover_tip(&mut rt, center(vs_sub.rect).0, center(vs_sub.rect).1).as_deref(), Some(LONG_SUB));
+
+    let vb_av = child_by_suffix(&rt, "t-v-both", "/avatar");
+    let vb_sub = child_by_suffix(&rt, "t-v-both", "/subtitle");
+    assert_eq!(hover_tip(&mut rt, center(vb_av.rect).0, center(vb_av.rect).1).as_deref(), Some(LONG));
+    assert_eq!(hover_tip(&mut rt, center(vb_sub.rect).0, center(vb_sub.rect).1).as_deref(), Some(LONG_SUB));
+}
+
+#[test]
+fn help_detail_composes_with_truncation_and_help_stays_full_override() {
+    const LONG: &str = "Very Long Drawing Document Title That Truncates";
+    const SUB: &str = "very/deeply/nested/workspace/project/directory";
+    const PATH: &str = "/docs/architecture/diagram.excalidraw";
+
+    struct S {
+        tab_w: f32,
+        borderline: String,
+        edit: TextEdit,
+    }
+
+    fn view(s: &S, _: &mut rune::Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let strip = TabStrip::new("main", TabOrientation::Horizontal)
+            .overflow(TabOverflow::ShrinkThenScroll {
+                min_width: s.tab_w,
+                max_width: s.tab_w,
+                pinned_width: 36.0,
+                fade_width: 16.0,
+            })
+            .on_close(|_: &mut S, _, _| {})
+            .tabs([
+                TabItem::new("pin", "Pinned Sketch").pinned(true).help_detail(PATH),
+                TabItem::new("short", "Plan").help_detail(PATH),
+                TabItem::new("border", s.borderline.as_str()).help_detail(PATH),
+                TabItem::new("long", LONG).help_detail(PATH),
+                TabItem::new("empty-detail", LONG).help_detail(""),
+                TabItem::new("empty-title", "").help_detail(PATH),
+                TabItem::new("override-1", LONG).help("Full override").help_detail(PATH),
+                TabItem::new("override-2", LONG).help_detail(PATH).help("Full override"),
+                TabItem::new("suppressed", LONG).help_detail(PATH).help(""),
+                TabItem::new("decorated", LONG).help_detail(PATH).decorate(|e, _| e.help("Decorate wins")),
+                TabItem::new("editing", LONG)
+                    .help_detail(PATH)
+                    .editor(text_input(&s.edit, k.ty.ui_compact).key("ed-in")),
+            ])
+            .build(&k);
+        let opt_out = TabStrip::<S>::new("off", TabOrientation::Horizontal)
+            .help_when_truncated(false)
+            .overflow(TabOverflow::ShrinkThenScroll {
+                min_width: 140.0,
+                max_width: 140.0,
+                pinned_width: 36.0,
+                fade_width: 16.0,
+            })
+            .tabs([
+                TabItem::new("off-pin", "Pinned Off").pinned(true).help_detail(PATH),
+                TabItem::new("off-long", LONG).help_detail(PATH),
+            ])
+            .build(&k);
+        let vert = TabStrip::<S>::new("vert", TabOrientation::Vertical)
+            .tabs([
+                TabItem::new("v-short", "Short").subtitle(SUB).help_detail(PATH),
+                TabItem::new("v-long", LONG).subtitle(SUB).help_detail(PATH),
+            ])
+            .build(&k);
+        col()
+            .w(1800.0)
+            .h(260.0)
+            .gap(8.0)
+            .child(row().w_full().h(32.0).child(strip))
+            .child(row().w(400.0).h(32.0).child(opt_out))
+            .child(col().w(150.0).h(120.0).child(vert))
+    }
+
+    let k = Kit::neutral(true);
+    let borderline = borderline_title(&k, 85.0, 99.0);
+    let mut rt = rune::Runtime::new(
+        S { tab_w: 140.0, borderline: borderline.clone(), edit: TextEdit::new("rename") },
+        view,
+        (1800.0, 260.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // Pinned (hidden title): always prepends full title row above detail.
+    let pin = elem_by_key(&rt, "t-pin");
+    assert_eq!(pin.help.as_deref(), Some("Pinned Sketch\n/docs/architecture/diagram.excalidraw"));
+    assert_eq!(
+        hover_tip(&mut rt, center(pin.rect).0, center(pin.rect).1).as_deref(),
+        Some("Pinned Sketch\n/docs/architecture/diagram.excalidraw")
+    );
+
+    // Non-truncated Full tab: shows only detail across the whole pill.
+    let short_slot = elem_by_key(&rt, "t-short");
+    assert_eq!(short_slot.help.as_deref(), Some(PATH));
+    assert_eq!(hover_tip(&mut rt, short_slot.rect[0] + 2.0, short_slot.rect[1] + 14.0).as_deref(), Some(PATH));
+    let short_lbl = child_by_suffix(&rt, "t-short", "/hovered/label");
+    assert_eq!(hover_tip(&mut rt, center(short_lbl.rect).0, center(short_lbl.rect).1).as_deref(), Some(PATH));
+
+    // Borderline tab: at rest shows only detail; while hovered (even over padding/avatar), prepends title!
+    rt.pointer_move(-10.0, -10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(elem_by_key(&rt, "t-border").help.as_deref(), Some(PATH));
+    let border_slot = elem_by_key(&rt, "t-border");
+    let expected_border = format!("{borderline}\n{PATH}");
+    assert_eq!(
+        hover_tip(&mut rt, border_slot.rect[0] + 2.0, border_slot.rect[1] + 14.0).as_deref(),
+        Some(expected_border.as_str())
+    );
+    assert_eq!(elem_by_key(&rt, "t-border").help.as_deref(), Some(expected_border.as_str()));
+
+    // Truncated Full tab: prepends full title row above detail across whole pill.
+    let long_slot = elem_by_key(&rt, "t-long");
+    let expected_long = format!("{LONG}\n{PATH}");
+    assert_eq!(long_slot.help.as_deref(), Some(expected_long.as_str()));
+    assert_eq!(hover_tip(&mut rt, long_slot.rect[0] + 2.0, long_slot.rect[1] + 14.0).as_deref(), Some(expected_long.as_str()));
+    assert_eq!(hover_tip(&mut rt, long_slot.rect[0] + long_slot.rect[2] - 3.0, long_slot.rect[1] + 14.0).as_deref(), Some(expected_long.as_str()));
+
+    // Empty detail `""` does NOT suppress auto-help or append a blank row.
+    let empty_det = elem_by_key(&rt, "t-empty-detail");
+    assert_eq!(empty_det.help.as_deref(), Some(LONG));
+    assert_eq!(hover_tip(&mut rt, center(empty_det.rect).0, center(empty_det.rect).1).as_deref(), Some(LONG));
+
+    // Empty title `""` does NOT prepend a blank row above detail.
+    let empty_title = elem_by_key(&rt, "t-empty-title");
+    assert_eq!(empty_title.help.as_deref(), Some(PATH));
+    assert_eq!(hover_tip(&mut rt, center(empty_title.rect).0, center(empty_title.rect).1).as_deref(), Some(PATH));
+
+    // `TabItem::help(...)` remains a full override (#3932), independent of builder order, and `""` suppresses both.
+    for key in ["t-override-1", "t-override-2"] {
+        let r = elem_by_key(&rt, key).rect;
+        assert_eq!(hover_tip(&mut rt, center(r).0, center(r).1).as_deref(), Some("Full override"), "{key}");
+    }
+    let sup = elem_by_key(&rt, "t-suppressed");
+    assert_eq!(sup.help, None);
+    assert_eq!(hover_tip(&mut rt, center(sup.rect).0, center(sup.rect).1), None);
+
+    // `decorate(|e, _| e.help(...))` cleanly replaces `help_detail` + truncation gating.
+    let dec = elem_by_key(&rt, "t-decorated");
+    assert_eq!(hover_tip(&mut rt, center(dec.rect).0, center(dec.rect).1).as_deref(), Some("Decorate wins"));
+
+    // Inline editor suppresses auto-title prepending while keeping detail.
+    let ed = elem_by_key(&rt, "t-editing");
+    assert_eq!(ed.help.as_deref(), Some(PATH));
+
+    // `help_when_truncated(false)` keeps detail without prepending title on pinned or truncated tabs.
+    let off_pin = elem_by_key(&rt, "t-off-pin");
+    assert_eq!(hover_tip(&mut rt, center(off_pin.rect).0, center(off_pin.rect).1).as_deref(), Some(PATH));
+    let off_long = elem_by_key(&rt, "t-off-long");
+    assert_eq!(hover_tip(&mut rt, center(off_long.rect).0, center(off_long.rect).1).as_deref(), Some(PATH));
+
+    // Vertical two-line tabs: detail composes with title outside subtitle; truncated subtitle stays on subtitle row.
+    let vs_av = child_by_suffix(&rt, "t-v-short", "/avatar");
+    let vs_sub = child_by_suffix(&rt, "t-v-short", "/subtitle");
+    assert_eq!(hover_tip(&mut rt, center(vs_av.rect).0, center(vs_av.rect).1).as_deref(), Some(PATH));
+    assert_eq!(hover_tip(&mut rt, center(vs_sub.rect).0, center(vs_sub.rect).1).as_deref(), Some(SUB));
+
+    let vl_av = child_by_suffix(&rt, "t-v-long", "/avatar");
+    let vl_sub = child_by_suffix(&rt, "t-v-long", "/subtitle");
+    assert_eq!(hover_tip(&mut rt, center(vl_av.rect).0, center(vl_av.rect).1).as_deref(), Some(expected_long.as_str()));
+    assert_eq!(hover_tip(&mut rt, center(vl_sub.rect).0, center(vl_sub.rect).1).as_deref(), Some(SUB));
+
+    // Compact (56 pt) and IconOnly (36 pt): hidden title prepends title row above detail even on short titles.
+    for w in [56.0_f32, 36.0] {
+        rt.update(|s, _| s.tab_w = w);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        let short_c = elem_by_key(&rt, "t-short");
+        assert_eq!(
+            hover_tip(&mut rt, short_c.rect[0] + 10.0, short_c.rect[1] + 14.0).as_deref(),
+            Some("Plan\n/docs/architecture/diagram.excalidraw"),
+            "width={w}"
+        );
+    }
 }

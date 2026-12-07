@@ -296,6 +296,8 @@ impl El {
             cold.help = (!text.is_empty()).then_some(text);
             cold.help_icons.clear();
             cold.help_cut = false;
+            cold.help_cut_target = None;
+            cold.help_cut_rest = 0;
         }
         self
     }
@@ -304,6 +306,37 @@ impl El {
     pub fn help_when_truncated(self, text: impl Into<String>) -> Self {
         let mut e = self.help(text);
         e.cold_mut().help_cut = true;
+        e
+    }
+    /// Internal companion to [`Self::help_when_truncated`] for composite controls (such as
+    /// `TabStrip`): checks the most visible live text node inside the descendant at exact relative
+    /// key path `target` (e.g. `"pill/title"`). When `detail` is `Some` and non-empty, `detail`
+    /// always shows, with `title` prepended as the first [`Self::help_row`] while `target` is cut.
+    #[doc(hidden)]
+    pub fn help_when_descendant_truncated(
+        self,
+        target: impl Into<String>,
+        title: impl Into<String>,
+        detail: Option<&str>,
+    ) -> Self {
+        let target = target.into();
+        let title = title.into();
+        let detail = detail.filter(|d| !d.is_empty());
+        if target.is_empty() || title.is_empty() {
+            return match detail {
+                Some(d) => self.help(d),
+                None => self,
+            };
+        }
+        let rest_offset = if detail.is_some() { title.len() + HELP_ROW.len_utf8() } else { 0 };
+        let mut e = self.help(title);
+        if let Some(d) = detail {
+            e = e.help_row(d);
+        }
+        let cold = e.cold_mut();
+        cold.help_cut = true;
+        cold.help_cut_target = Some(target);
+        cold.help_cut_rest = rest_offset;
         e
     }
     /// Another row under this element's [`El::help`] tooltip, as a web tooltip lists two
