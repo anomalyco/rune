@@ -271,7 +271,7 @@ pub(super) enum TouchInput {
     SecondDown { id: u64, pos: (f32, f32), targets: TwoFingerTargets },
     Move { id: u64, pos: (f32, f32), time: f64, slop: Option<SlopResolution> },
     End { id: u64, pos: (f32, f32), time: f64, cancelled: bool },
-    HoldFired,
+    HoldFired { lift_drag: bool },
     CancelEdge,
 }
 
@@ -385,17 +385,15 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
             *state = TouchState::Idle;
             Effects::none()
         }
-        (TouchState::Single(mut f), TouchInput::HoldFired) if f.mode.hold_eligible() => {
+        (TouchState::Single(mut f), TouchInput::HoldFired { lift_drag }) if f.mode.hold_eligible() => {
             let (origin, scroll, was_window_drag) =
                 (f.origin, f.mode.scroll(), f.mode == Mode::WindowDragPending);
-            f.mode = Mode::Menu;
+            f.mode = if lift_drag { Mode::Drag } else { Mode::Menu };
             *state = TouchState::Single(f);
             let mut effects = Effects::none();
             effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
-            if was_window_drag {
-                effects.push(TouchEffect::ClearTitlebar);
-            }
-            effects.push(TouchEffect::CommitHold { origin });
+            if was_window_drag { effects.push(TouchEffect::ClearTitlebar); }
+            if !lift_drag { effects.push(TouchEffect::CommitHold { origin }); }
             effects
         }
         (TouchState::Single(mut f), TouchInput::CancelEdge) if matches!(f.mode, Mode::Edge { .. }) => {
@@ -444,6 +442,7 @@ fn step_single_move(
         let horizontal_bias = dx.abs() > dy.abs();
         let res = slop.unwrap_or(SlopResolution { press_drags: false, drag_axis: None, across: None, claim: None });
         if res.press_drags && res.drag_axis.is_none_or(|want_x| want_x == horizontal_bias) {
+            effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
             f.mode = Mode::Drag;
         } else if res.press_drags {
             effects.push(TouchEffect::CancelDrag);
