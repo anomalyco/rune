@@ -569,6 +569,24 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.outside_layer = Some(layer);
         self
     }
+    /// Selects the coordinate frame for [`OutsideArea::holes`](crate::OutsideArea::holes) on the
+    /// Wayland outside-press catcher (default
+    /// [`OutsideHoleFrame::Catcher`](crate::OutsideHoleFrame::Catcher)).
+    ///
+    /// Requires [`Self::outside`]. With
+    /// [`OutsideHoleFrame::Overlay`](crate::OutsideHoleFrame::Overlay), holes are measured from
+    /// the overlay's own top-left corner in compositor logical points and translated into the
+    /// catcher's frame from the overlay's anchors, margins, and size whenever both share the same
+    /// layout box (`exclusive_zone` `0` or `-1`). Translated holes are clipped only to the
+    /// catcher's bounds (not the overlay's own box), so negative or extended coordinates can
+    /// exclude adjacent controls. [`OutsideArea::bands`](crate::OutsideArea::bands) stay in the
+    /// catcher's frame either way, and holes still apply only to the overlay's own output. Under
+    /// [`ExclusiveZone::Reserve`](crate::ExclusiveZone::Reserve) (positive zone), overlay-local
+    /// holes are ignored while `bands` still apply. Ignored on other platforms.
+    pub fn outside_hole_frame(mut self, frame: crate::OutsideHoleFrame) -> Self {
+        self.outside_hole_frame = frame;
+        self
+    }
 }
 
 impl<T: 'static> OverlaySpec<T> {
@@ -584,7 +602,7 @@ impl<T: 'static> OverlaySpec<T> {
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None, wide_color: false, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
-            outside_namespace: None, outside_all_outputs: false, outside_layer: None, on_outside_press: None,
+            outside_namespace: None, outside_all_outputs: false, outside_layer: None, outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
             wayland_surface: WaylandSurface::Layer,
         }

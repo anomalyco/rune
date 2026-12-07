@@ -7,7 +7,8 @@ use crate::machine::Effects;
 use crate::PointerButton;
 
 /// Borrowed view of an [`OutsideArea`](crate::OutsideArea)'s click-through holes and CSS
-/// `[top, right, bottom, left]` edge bands in catcher-local logical output/window points.
+/// `[top, right, bottom, left]` edge bands in logical output/window points, with an optional
+/// `(ox, oy)` translation applied to `holes` before rounding and clipping to the catcher bounds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
@@ -16,6 +17,7 @@ use crate::PointerButton;
 pub(crate) struct AreaRef<'a> {
     pub holes: &'a [[f32; 4]],
     pub bands: [f32; 4],
+    pub hole_origin: (f64, f64),
 }
 
 /// Resolves the catcher's `zwlr_layer_surface_v1.set_exclusive_zone` value from the owning
@@ -61,13 +63,7 @@ pub(crate) const fn catcher_follows_overlay_layer(
     layer_override.is_none()
 }
 
-/// Returns the click-through exclusions for the catcher on `target_output`: `area.holes` apply
-/// only to the overlay's own output (`overlay_output == Some(target_output)`), while `area.bands`
-/// apply to every output.
-#[cfg_attr(
-    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
-    allow(dead_code)
-)]
+#[cfg(test)]
 #[inline]
 pub(crate) const fn area_for_output<'a>(
     area: AreaRef<'a>,
@@ -76,7 +72,28 @@ pub(crate) const fn area_for_output<'a>(
 ) -> AreaRef<'a> {
     match overlay_output {
         Some(own) if own == target_output => area,
-        _ => AreaRef { holes: &[], bands: area.bands },
+        _ => AreaRef { holes: &[], bands: area.bands, hole_origin: (0.0, 0.0) },
+    }
+}
+
+/// Resolves click-through exclusions for a catcher of `catcher_size` on `target_output`: `bands`
+/// always stay in the catcher's frame on every output, while `holes` apply only on the overlay's
+/// own output, translated into the catcher's frame under `OutsideHoleFrame::Overlay` (or dropped
+/// under positive `ExclusiveZone::Reserve(n)`).
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) fn area_for_catcher<'a>(
+    area: AreaRef<'a>,
+    ctx: super::placement::CatcherHoleContext,
+    target_output: u32,
+    catcher_size: (u32, u32),
+) -> AreaRef<'a> {
+    match ctx.origin_for(target_output, catcher_size) {
+        Some(hole_origin) => AreaRef { holes: area.holes, bands: area.bands, hole_origin },
+        None => AreaRef { holes: &[], bands: area.bands, hole_origin: (0.0, 0.0) },
     }
 }
 
@@ -101,31 +118,45 @@ pub(crate) fn target_outputs(
     out
 }
 
-/// Grows a catcher-local hole `[x, y, width, height]` (logical output/window points) outward to
-/// whole points and clips it to `[0, 0, bounds.0, bounds.1]`. Returns `None` for non-finite,
+/// Translates `hole` (`[x, y, width, height]` in logical points) by `origin`, grows it outward to
+/// whole points, and clips it only to `[0, 0, bounds.0, bounds.1]`. Returns `None` for non-finite,
 /// non-positive, or out-of-bounds holes.
 #[cfg_attr(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
 )]
-pub(crate) fn grow_hole(hole: [f32; 4], bounds: (u32, u32)) -> Option<[i32; 4]> {
+pub(crate) fn grow_hole_at(hole: [f32; 4], origin: (f64, f64), bounds: (u32, u32)) -> Option<[i32; 4]> {
     let [x, y, w, h] = hole;
+    let (ox, oy) = origin;
     if bounds.0 == 0 || bounds.1 == 0 {
         return None;
     }
-    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || !ox.is_finite()
+        || !oy.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
         return None;
     }
     let max_w = i64::from(bounds.0.min(i32::MAX as u32));
     let max_h = i64::from(bounds.1.min(i32::MAX as u32));
-    let x0 = (f64::from(x).floor()).clamp(0.0, max_w as f64) as i64;
-    let y0 = (f64::from(y).floor()).clamp(0.0, max_h as f64) as i64;
-    let x1 = (f64::from(x) + f64::from(w)).ceil().clamp(0.0, max_w as f64) as i64;
-    let y1 = (f64::from(y) + f64::from(h)).ceil().clamp(0.0, max_h as f64) as i64;
+    let x0 = (ox + f64::from(x)).floor().clamp(0.0, max_w as f64) as i64;
+    let y0 = (oy + f64::from(y)).floor().clamp(0.0, max_h as f64) as i64;
+    let x1 = (ox + f64::from(x) + f64::from(w)).ceil().clamp(0.0, max_w as f64) as i64;
+    let y1 = (oy + f64::from(y) + f64::from(h)).ceil().clamp(0.0, max_h as f64) as i64;
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
     Some([x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32])
+}
+
+#[cfg(test)]
+pub(crate) fn grow_hole(hole: [f32; 4], bounds: (u32, u32)) -> Option<[i32; 4]> {
+    grow_hole_at(hole, (0.0, 0.0), bounds)
 }
 
 #[cfg_attr(
@@ -142,7 +173,7 @@ fn grow_band(thickness: f32, max_axis: i64) -> Option<i32> {
 
 /// Converts CSS `[top, right, bottom, left]` click-through edge bands (logical output/window
 /// points) into whole-point rectangles clipped to `[0, 0, bounds.0, bounds.1]`. Each positive
-/// finite band is grown inward via `ceil` (matching [`grow_hole`]'s outward rounding) and
+/// finite band is grown inward via `ceil` (matching [`grow_hole_at`]'s outward rounding) and
 /// clamped to `bounds` without underflow; non-finite or non-positive values are omitted.
 #[cfg_attr(
     not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
@@ -177,13 +208,13 @@ pub(crate) fn normalize_area(bounds: (u32, u32), area: AreaRef<'_>) -> Vec<[i32;
     let mut out = Vec::with_capacity(area.holes.len() + band_count);
     // Emit edge bands before interior holes so subtraction trims the outer frame first.
     out.extend(band_rects.into_iter().flatten());
-    out.extend(area.holes.iter().filter_map(|&hole| grow_hole(hole, bounds)));
+    out.extend(area.holes.iter().filter_map(|&hole| grow_hole_at(hole, area.hole_origin, bounds)));
     out
 }
 
 #[cfg(test)]
 pub(crate) fn normalize_holes(bounds: (u32, u32), holes: &[[f32; 4]]) -> Vec<[i32; 4]> {
-    normalize_area(bounds, AreaRef { holes, bands: [0.0; 4] })
+    normalize_area(bounds, AreaRef { holes, bands: [0.0; 4], hole_origin: (0.0, 0.0) })
 }
 
 /// Computes disjoint positive-area `[x, y, width, height]` rectangles in logical points covering
@@ -243,7 +274,7 @@ pub(crate) fn subtract_area(bounds: (u32, u32), area: AreaRef<'_>) -> Vec<[i32; 
 
 #[cfg(test)]
 pub(crate) fn subtract_holes(bounds: (u32, u32), holes: &[[f32; 4]]) -> Vec<[i32; 4]> {
-    subtract_area(bounds, AreaRef { holes, bands: [0.0; 4] })
+    subtract_area(bounds, AreaRef { holes, bands: [0.0; 4], hole_origin: (0.0, 0.0) })
 }
 
 /// Merges adjacent `[x0, y0, x1, y1]` rectangles sharing an exact edge to keep `wl_region` compact.
@@ -783,3 +814,7 @@ pub(crate) fn step_gesture(
 #[cfg(test)]
 #[path = "outside_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "outside_frame_tests.rs"]
+mod frame_tests;

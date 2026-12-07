@@ -459,6 +459,9 @@ pub(in crate::overlay) struct OverlayCore {
     /// Optional fixed `WaylandLayer` for catchers (`ConfiguredOverlay::outside_layer`).
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(in crate::overlay) outside_layer: Option<crate::WaylandLayer>,
+    /// Coordinate frame for `OutsideArea::holes` (`ConfiguredOverlay::outside_hole_frame`).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::overlay) outside_hole_frame: crate::OutsideHoleFrame,
     /// Wayland surface role from `ConfiguredOverlay::wayland`.
     pub(in crate::overlay) wayland_surface: crate::WaylandSurface,
     /// Latest requested outside-press catcher area from `OverlayHandle::set_outside`.
@@ -609,6 +612,7 @@ impl OverlayCore {
             outside_namespace: None,
             outside_all_outputs: false,
             outside_layer: None,
+            outside_hole_frame: crate::OutsideHoleFrame::Catcher,
             wayland_surface: crate::WaylandSurface::Layer,
             outside_area: None,
             closed: false,

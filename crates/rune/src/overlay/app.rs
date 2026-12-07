@@ -448,7 +448,7 @@ fn build_parts<T: 'static>(
         spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
         wheel_glide, wheel_curve, wheel_line, trackpad_momentum, in_window_popup_menus, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
-        outside_namespace, outside_all_outputs, outside_layer, on_outside_press, wayland_layer, wayland_surface,
+        outside_namespace, outside_all_outputs, outside_layer, outside_hole_frame, on_outside_press, wayland_layer, wayland_surface,
     } = configured;
     let inherited = InheritedOverlaySettings {
         font_smoothing: font_smoothing.is_none(),
@@ -516,6 +516,7 @@ fn build_parts<T: 'static>(
     core.outside_namespace = outside_namespace;
     core.outside_all_outputs = outside_all_outputs;
     core.outside_layer = outside_layer;
+    core.outside_hole_frame = outside_hole_frame;
     core.wayland_surface = wayland_surface;
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
     let after_presented_slot = AfterPresentedSlot::new(shared.clone());
