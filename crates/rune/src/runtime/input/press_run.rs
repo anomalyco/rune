@@ -14,9 +14,10 @@ pub(in crate::runtime) fn follows(then: f64, was: (f32, f32), now: f64, point: (
     now - then <= interval && within_slop(was, point)
 }
 
-/// The run's last press: its element, time (clock seconds), window point and count.
+/// The run's last press: its element, button, time (clock seconds), window point and count.
 struct Last {
     path: String,
+    button: crate::PointerButton,
     at: f64,
     point: (f32, f32),
     count: u32,
@@ -28,17 +29,34 @@ pub(in crate::runtime) struct PressRun {
 }
 
 impl PressRun {
-    /// Counts a press on `path` at `now`: one more than the last press when that was on the same
-    /// element and the press [`follows`] it, else 1.
+    /// Counts a primary press on `path` at `now`: one more than the last press when that was
+    /// also primary on the same element and the press [`follows`] it, else 1.
     pub(in crate::runtime) fn press(&mut self, path: &str, now: f64, point: (f32, f32), interval: f64) -> u32 {
+        self.press_button(path, crate::PointerButton::Primary, now, point, interval)
+    }
+
+    /// Counts a press of `button` on `path` at `now`: one more than the last press when that was
+    /// the same button on the same element and the press [`follows`] it, else 1.
+    pub(in crate::runtime) fn press_button(
+        &mut self,
+        path: &str,
+        button: crate::PointerButton,
+        now: f64,
+        point: (f32, f32),
+        interval: f64,
+    ) -> u32 {
         match &mut self.last {
-            Some(last) if last.path == path && follows(last.at, last.point, now, point, interval) => {
+            Some(last)
+                if last.path == path
+                    && last.button == button
+                    && follows(last.at, last.point, now, point, interval) =>
+            {
                 (last.at, last.point) = (now, point);
                 last.count += 1;
                 last.count
             }
             _ => {
-                self.last = Some(Last { path: path.to_owned(), at: now, point, count: 1 });
+                self.last = Some(Last { path: path.to_owned(), button, at: now, point, count: 1 });
                 1
             }
         }

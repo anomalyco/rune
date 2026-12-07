@@ -116,8 +116,9 @@ impl RuntimeCore {
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Primary);
         // A press ends a middle-click autoscroll, and does nothing else.
-        if self.pointer.autoscroll_press(crate::PointerButton::Primary) { self.pointer.pos = Some((x, y)); return false; }
+        if self.pointer.autoscroll_press(crate::PointerButton::Primary) { self.pointer.clear_press_clicks(); self.pointer.pos = Some((x, y)); return false; }
         if self.pointer.press.held().is_some_and(|h| h.button != crate::PointerButton::Primary) {
+            self.pointer.clear_press_clicks();
             self.pointer.pos = Some((x, y));
             return false;
         }
@@ -155,6 +156,7 @@ impl RuntimeCore {
             self.edit.clear_input_click();
         }
         if let Some(i) = self.modal_blocking_point(x, y) {
+            self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
             if self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some()) {
                 self.frame.queue.push_press(Action::Dismiss(self.tree.nodes[i].path.clone()), activation);
@@ -162,6 +164,7 @@ impl RuntimeCore {
             return false;
         }
         if target.is_none() && self.point_in_any_modal(x, y) {
+            self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
             return false;
         }
@@ -174,6 +177,7 @@ impl RuntimeCore {
             }
         }
         let Some(ti) = target else {
+            self.pointer.clear_press_clicks();
             let now = self.input_clock();
             self.host.titlebar.press_empty(now, x, y, self.double_click_interval);
             if !touch && self.kbd.focus.path().is_some() && !self.armed_marker_in_focused_caret_host() {
@@ -186,6 +190,7 @@ impl RuntimeCore {
         // Any press breaks a pending pair unless it's the second press of it.
         let pending = self.pointer.press.take_first();
         if self.bare_drag_region(ti) {
+            self.pointer.clear_press_clicks();
             let now = self.input_clock();
             let defer = !touch && self.host.titlebar.defer_mouse_drag();
             self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer);
@@ -195,13 +200,14 @@ impl RuntimeCore {
             return true;
         }
         if let Some(edge) = self.bare_resize_edge(ti) {
+            self.pointer.clear_press_clicks();
             self.host.titlebar.press_resize(edge);
             return false;
         }
         self.host.titlebar.other_press();
         let now = self.now_clock();
         let n = &self.tree.nodes[ti];
-        let clicks = self.pointer.press_click(&n.path, now, (x, y), self.double_click_interval);
+        let clicks = self.pointer.press_click(&n.path, crate::PointerButton::Primary, now, (x, y), self.double_click_interval);
         let second = n.handlers.on_double_press.is_some() && pending.is_some_and(|first| {
             first.path == n.path && press_run::follows(first.at, first.point, now, (x, y), self.double_click_interval)
         });
