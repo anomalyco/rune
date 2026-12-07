@@ -389,7 +389,7 @@ fn headless_step_and_presented_time_walk_every_frame_of_real_mp4_and_clamp() {
 
 /// The parked list is process-wide: these tests take turns so each sees only its own clips.
 #[cfg(target_os = "macos")]
-static PARKED_TESTS: Mutex<()> = Mutex::new(());
+pub(super) static PARKED_TESTS: Mutex<()> = Mutex::new(());
 
 /// `play()` on a parked clip only unparks it on its next pull or edit on the main thread;
 /// until then, parking others must not release it.

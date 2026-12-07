@@ -148,5 +148,93 @@ fn main() {
     sim_a.pause();
     sim_b.pause();
     drop(kept_paused);
+
+    // 6. Issue #4176: virtual-list scroll up then back down across 3 kept-alive Players with a
+    // paused-on-screen dwell before each play(). Every play must advance within 1.5 s.
+    let rot_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/quadrants-rot90.mp4");
+    let feed_paths = [
+        clip_path.as_path(),
+        if rot_path.is_file() { rot_path.as_path() } else { clip_path.as_path() },
+        clip_path.as_path(),
+    ];
+    let feed: Vec<Player> = feed_paths.iter().map(Player::file).collect();
+    for p in &feed {
+        p.set_looping(true);
+    }
+    let start_limit = Duration::from_millis(1500);
+    let order = [0usize, 1, 2, 2, 1, 0, 0, 1, 2, 1, 0];
+    for (step_idx, &idx) in order.iter().enumerate() {
+        let clip = &feed[idx];
+        // Paused on-screen dwell pulls (also releases the previously paused off-screen video early).
+        for _ in 0..4 {
+            pull(clip, &wake);
+            pump(0.015);
+        }
+        let time_before = clip.time();
+        let rev_before = clip.surface().revision();
+        clip.play();
+        wait_until(
+            &format!("feed handoff step {step_idx} clip {idx} advances within 1.5s"),
+            clip,
+            &wake,
+            start_limit,
+            || {
+                clip.state() == PlayerState::Playing
+                    && (clip.time() - time_before).abs() > 0.08
+                    && clip.surface().revision() > rev_before
+            },
+        );
+        // Let it advance slightly further before scrolling off-screen without another pull.
+        for _ in 0..3 {
+            pump(0.015);
+            pull(clip, &wake);
+        }
+        clip.pause();
+    }
+    drop(feed);
+
+    // 7. Issue #4176: seek(t) right after creating a fresh Player, pause-dwell (poster pull),
+    // then play(). Playback must start at/after the target frame (not reset to 0.0 or earlier).
+    for trial in 0..4 {
+        let target = 0.50;
+        let fresh = Player::file(&clip_path);
+        fresh.seek(target);
+        for _ in 0..4 {
+            pull(&fresh, &wake);
+            pump(0.015);
+        }
+        assert!(
+            (fresh.time() - target).abs() < 1e-3,
+            "trial {trial}: time() drifted during paused dwell: {}",
+            fresh.time()
+        );
+        fresh.play();
+        wait_until(
+            &format!("trial {trial} seek-on-create plays from >= {target}"),
+            &fresh,
+            &wake,
+            limit,
+            || {
+                fresh.state() == PlayerState::Playing
+                    && !fresh.is_seeking()
+                    && fresh.presented_time().is_some_and(|t| t >= target - 0.02)
+                    && fresh.time() >= target - 0.02
+            },
+        );
+        let started_at = fresh.time();
+        assert!(
+            started_at >= target - 0.02,
+            "trial {trial}: resumed short of {target}: {started_at}"
+        );
+        wait_until(
+            &format!("trial {trial} seek-on-create advances past {target}"),
+            &fresh,
+            &wake,
+            limit,
+            || fresh.time() > target + 0.1 || fresh.state() == PlayerState::Ended,
+        );
+        fresh.pause();
+    }
+
     println!("two_players_macos: ok");
 }
