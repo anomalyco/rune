@@ -38,3 +38,18 @@ fn scroll_resize_proportion_builder_toggles_without_growing_el_or_tx() {
     assert_eq!(std::mem::size_of::<crate::El>(), 192);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
+
+#[test]
+fn scroll_x_wheel_builder_toggles_without_growing_el_or_tx() {
+    let plain = crate::el().scroll_x();
+    assert!(!plain.cold.scroll_edges.x_wheel);
+
+    let mut enabled = plain.scroll_x_wheel(true);
+    assert!(enabled.cold.scroll_edges.x_wheel);
+
+    enabled.set_scroll_x_wheel(false);
+    assert!(!enabled.cold.scroll_edges.x_wheel);
+
+    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}

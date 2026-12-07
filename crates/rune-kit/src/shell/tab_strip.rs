@@ -650,6 +650,11 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// The overflow policy (default [`TabOverflow::HORIZONTAL_DEFAULT`] or
     /// [`TabOverflow::VERTICAL_DEFAULT`]).
     pub fn overflow(mut self, policy: TabOverflow) -> Self { self.core.overflow = Some(policy); self }
+    /// Whether an unconsumed plain vertical mouse wheel scrolls an overflowing horizontal strip
+    /// sideways (default `true`; ignored on vertical strips). Pass `false` to opt out and let
+    /// plain vertical wheels pass through to enclosing vertical scrollers (see
+    /// [`El::scroll_x_wheel`]).
+    pub fn scroll_x_wheel(mut self, enabled: bool) -> Self { self.core.scroll_x_wheel = enabled; self }
     /// Minimum width (points) for unpinned horizontal tabs under [`TabOverflow::Scroll`] (default
     /// `28.0`, matching [`TabOverflow::HORIZONTAL_DEFAULT`]). Ignored for vertical strips and
     /// [`TabOverflow::ShrinkThenScroll`], whose variant carries its own bounds. When greater than

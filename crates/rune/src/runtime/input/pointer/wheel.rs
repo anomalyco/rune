@@ -88,6 +88,64 @@ impl RuntimeCore {
         })
     }
 
+    /// For an unconsumed, non-precise, purely vertical mouse wheel (`!precise`, no `Ctrl` or
+    /// `Shift`, `dx == 0`, `dy != 0`), returns the innermost live, reachable horizontal-only
+    /// viewport opted into [`crate::El::scroll_x_wheel`] that has logical room in `dy`'s direction,
+    /// together with the physical `dx` to pass to horizontal scrolling (inverted in `Flow::Rtl` so
+    /// wheel-down advances logically toward the end).
+    ///
+    /// Stops at any closer vertical scroller with room and defers to an active vertical wheel run
+    /// so an opted-in strip sliding under a stationary cursor cannot hijack page scrolling.
+    pub(in crate::runtime) fn wheel_x_from_vertical(
+        &mut self,
+        ev: crate::WheelEvent,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) -> Option<(NodeId, f32)> {
+        if ev.precise || ev.mods.ctrl || ev.mods.shift || ev.dx != 0.0 || ev.dy == 0.0 || !ev.dy.is_finite() {
+            return None;
+        }
+        let now = self.now_clock();
+        if self.scroll.wheel_vertical_run(now, ev.x, ev.y, ev.dy, ev.mods, false).is_some_and(|id| {
+            self.tree.node_index.get(&id).is_some_and(|&i| self.is_scroll_viewport(i, false))
+        }) {
+            return None;
+        }
+        let mut at = match start {
+            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(ev.x, ev.y),
+        };
+        let mut handed = false;
+        while let Some(i) = at {
+            let n = &self.tree.nodes[i];
+            if n.scroll.is_some() && !self.subtree_exiting(i) && self.allowed(i)
+                && let Some(st) = self.scroll.scrolls.get(&n.id)
+            {
+                if n.scroll_axes == crate::el::ScrollAxes::X && n.scroll_edges.x_wheel {
+                    let cur = match st.x.motion { XMotion::Wheel(c) => c.target(), _ => st.x.offset };
+                    let has_room = st.x.max > 0.0 && if ev.dy < 0.0 { cur + 0.5 < st.x.max } else { cur > 0.5 };
+                    if has_room {
+                        let mapped_dx = match st.x.flow {
+                            crate::el::Flow::Ltr => ev.dy,
+                            crate::el::Flow::Rtl => -ev.dy,
+                        };
+                        return Some((n.id, mapped_dx));
+                    }
+                } else if n.scroll_axes.y() {
+                    let cur = st.mode.wheel().map_or(st.offset, |c| c.target());
+                    let has_room = if ev.dy > 0.0 { cur > 0.0 } else { cur < st.max };
+                    if has_room {
+                        return None;
+                    }
+                }
+            }
+            let hand = (!handed).then(|| n.wheel_scrolls.as_deref()).flatten()
+                .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
+            handed |= hand.is_some();
+            at = hand.or(n.parent);
+        }
+        None
+    }
+
     /// The vertical viewport a delta `dy` at (x, y) starts a run on: from where a gesture there
     /// starts (`Self::chain_start`: the topmost hit, or a scroll view inside it) up its ancestors,
     /// the first that can still move that way, as Chromium chains a wheel's scroll. One at its end
