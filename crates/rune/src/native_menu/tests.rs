@@ -548,6 +548,246 @@ fn menu_guard_drop_and_hub_recover_when_mutexes_are_poisoned_during_unwind() {
     assert_eq!(fire(&shared, "rec"), Ok(()));
 }
 
+fn motion_view(open: &bool, _: &mut crate::Cx<bool>) -> crate::El {
+    crate::col()
+        .size(200.0, 200.0)
+        .children(open.then(|| {
+            el().key("tab")
+                .size(100.0, 40.0)
+                .transition(rune_motion::Transition::opacity())
+        }))
+        .child(el().key("row").size(100.0, 40.0))
+}
+
+fn motion_runtime(initial: bool) -> crate::Runtime<bool> {
+    let mut rt = crate::Runtime::new(
+        initial,
+        motion_view,
+        (200.0, 200.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.motion.enable_motion_needs_cause();
+    rt.frame.enable_trace_channels(true);
+    let _first_animating = rt.frame(0.0);
+    assert_eq!(rt.commit.take_commit_kind(), Some("unprompted"));
+    rt
+}
+
+fn motion_app() -> App<bool> {
+    App::new(AppSpec::new("motion-menu", (200.0, 200.0), || true, motion_view))
+}
+
+fn drain_into_runtime(app: &App<bool>, rt: &mut crate::Runtime<bool>) -> bool {
+    let mut updated = false;
+    for update in app.shared.take().updates {
+        updated |= rt.update_if(update);
+    }
+    updated
+}
+
+fn element(rt: &crate::Runtime<bool>, key: &str) -> Option<crate::ElementInfo> {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
+}
+
+#[test]
+fn dispatch_typed_commits_as_animated_for_exit_and_enter() {
+    let app = motion_app()
+        .menu_item(
+            MenuItem::with_action("Close", |open: &mut bool, _| *open = false)
+                .id("close")
+                .menu("File")
+                .key_equivalent("mod+w".parse().unwrap()),
+        )
+        .menu_item(MenuItem::new("Open", |open: &mut bool, _| *open = true).id("open").menu("File"))
+        .menu_item(
+            MenuItem::submenu(
+                "Tabs",
+                [MenuItem::with_action("Close Nested", |open: &mut bool, _| *open = false)
+                    .id("close-nested")],
+            )
+            .menu("File"),
+        );
+    let _guard = MenuGuard::attach(&app.shared, true);
+    let mut rt = motion_runtime(true);
+    assert_eq!(element(&rt, "tab").unwrap().opacity, 1.0);
+
+    // Closing a tab via an app-defined menu item animates out instead of snapping unprompted.
+    fire(&app.shared, "close").unwrap();
+    assert!(drain_into_runtime(&app, &mut rt));
+    let animating = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.take_commit_kind(), Some("animate"));
+    assert!(animating, "menu close should keep animating through exit transition");
+    let exiting = element(&rt, "tab").expect("tab stays mounted during exit fade");
+    assert!(
+        exiting.opacity > 0.0 && exiting.opacity < 1.0,
+        "expected mid-fade exit opacity, got {}",
+        exiting.opacity
+    );
+
+    // Advance until settled so the tab unmounts and the sibling row lands at y = 0.
+    for _ in 0..240 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert!(element(&rt, "tab").is_none(), "tab should unmount once exit completes");
+    assert_eq!(element(&rt, "row").unwrap().rect[1], 0.0);
+
+    // Opening via `MenuItem::new` animates both opacity entrance and sibling layout spring.
+    fire(&app.shared, "open").unwrap();
+    assert!(drain_into_runtime(&app, &mut rt));
+    let animating = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.take_commit_kind(), Some("animate"));
+    assert!(animating, "menu open should animate entrance and sibling reflow");
+    let entering = element(&rt, "tab").expect("tab mounted");
+    assert!(entering.opacity < 1.0, "expected entrance fade, got {}", entering.opacity);
+    let row = element(&rt, "row").unwrap();
+    assert!(
+        row.rect[1] < row.target[1] - 1.0,
+        "expected sibling layout spring behind target: rect={:?} target={:?}",
+        row.rect,
+        row.target
+    );
+
+    // Settle and verify nested submenu leaves also animate.
+    for _ in 0..240 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    fire(&app.shared, "close-nested").unwrap();
+    assert!(drain_into_runtime(&app, &mut rt));
+    assert!(rt.frame(1.0 / 120.0));
+    assert_eq!(rt.commit.take_commit_kind(), Some("animate"));
+    let nested_exit = element(&rt, "tab").expect("submenu close should animate exit");
+    assert!(nested_exit.opacity > 0.0 && nested_exit.opacity < 1.0);
+}
+
+#[test]
+fn dispatch_typed_respects_explicit_instant_and_settle_opt_out() {
+    let app = motion_app()
+        .menu_item(
+            MenuItem::with_action("Close Instant", |open: &mut bool, tx| {
+                *open = false;
+                tx.instant();
+            })
+            .id("close-instant"),
+        )
+        .menu_item(
+            MenuItem::with_action("Open Then Animate", |open: &mut bool, tx| {
+                *open = true;
+                tx.instant();
+                tx.animated();
+            })
+            .id("open-reanimated"),
+        )
+        .menu_item(
+            MenuItem::with_action("Close Settle", |open: &mut bool, tx| {
+                *open = false;
+                tx.settle();
+            })
+            .id("close-settle"),
+        )
+        .menu_item(MenuItem::new("Open Normal", |open: &mut bool, _| *open = true).id("open-normal"));
+    let _guard = MenuGuard::attach(&app.shared, true);
+    let mut rt = motion_runtime(true);
+
+    // Explicit `tx.instant()` inside a menu handler snaps opacity and layout immediately.
+    fire(&app.shared, "close-instant").unwrap();
+    assert!(drain_into_runtime(&app, &mut rt));
+    let animating = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.take_commit_kind(), Some("instant"));
+    assert!(!animating, "explicit tx.instant() must snap immediately");
+    assert!(element(&rt, "tab").is_none_or(|t| t.opacity == 0.0));
+    let row = element(&rt, "row").unwrap();
+    assert_eq!(row.rect[1], row.target[1]);
+    assert_eq!(row.rect[1], 0.0);
+
+    // Last call wins: `tx.instant()` followed by `tx.animated()` animates again.
+    fire(&app.shared, "open-reanimated").unwrap();
+    assert!(drain_into_runtime(&app, &mut rt));
+    assert!(rt.frame(1.0 / 120.0));
+    assert_eq!(rt.commit.take_commit_kind(), Some("animate"));
+    assert!(element(&rt, "tab").unwrap().opacity < 1.0);
+
+    // Explicit `tx.settle()` mid-animation snaps and lands running motion.
+    fire(&app.shared, "close-settle").unwrap();
+    assert!(drain_into_runtime(&app, &mut rt));
+    let animating = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.take_commit_kind(), Some("settle"));
+    assert!(!animating, "explicit tx.settle() must land all running motion");
+    assert!(element(&rt, "tab").is_none_or(|t| t.opacity == 0.0));
+    assert_eq!(element(&rt, "row").unwrap().rect[1], 0.0);
+
+    // Co-draining an explicit `tx.instant()` handler with a normal menu pick still snaps.
+    app.handle().update(|_, tx| tx.instant());
+    fire(&app.shared, "open-normal").unwrap();
+    assert!(drain_into_runtime(&app, &mut rt));
+    let animating = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.take_commit_kind(), Some("instant"));
+    assert!(!animating, "another handler's tx.instant() in the same frame still wins");
+    assert_eq!(element(&rt, "tab").unwrap().opacity, 1.0);
+    assert_eq!(element(&rt, "row").unwrap().rect[1], 40.0);
+}
+
+#[test]
+fn background_app_handle_update_remains_unprompted_unless_animated() {
+    let app = motion_app();
+    let _guard = MenuGuard::attach(&app.shared, true);
+    let handle = app.handle();
+    let mut rt = motion_runtime(true);
+
+    // Plain background `AppHandle::update` remains unprompted and snaps.
+    handle.update(|open, _| *open = false);
+    assert!(drain_into_runtime(&app, &mut rt));
+    let animating = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.take_commit_kind(), Some("unprompted"));
+    assert!(!animating, "background update without tx.animated() must remain unprompted");
+    assert!(element(&rt, "tab").is_none_or(|t| t.opacity == 0.0));
+    assert_eq!(element(&rt, "row").unwrap().rect[1], 0.0);
+
+    // Opting in with `tx.animated()` on `AppHandle::update` still animates.
+    handle.update(|open, tx| {
+        *open = true;
+        tx.animated();
+    });
+    assert!(drain_into_runtime(&app, &mut rt));
+    let animating = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.take_commit_kind(), Some("animate"));
+    assert!(animating);
+    assert!(element(&rt, "tab").unwrap().opacity < 1.0);
+    let row = element(&rt, "row").unwrap();
+    assert!(row.rect[1] < row.target[1] - 1.0);
+}
+
+#[test]
+fn stale_menu_dispatch_does_not_animate_co_drained_background_update() {
+    let app = motion_app().menu_item(
+        MenuItem::new("Close", |open: &mut bool, _| *open = false).id("close"),
+    );
+    let _guard = MenuGuard::attach(&app.shared, true);
+    let handle = app.handle();
+    let mut rt = motion_runtime(true);
+
+    // Queue a menu pick, then replace the menu before drain so the queued pick is stale.
+    fire(&app.shared, "close").unwrap();
+    handle
+        .set_menu([MenuItem::new("Other", |_, _| {}).id("other")])
+        .unwrap();
+    // Queue an unprompted background update in the same turn.
+    handle.update(|open, _| *open = false);
+
+    assert!(drain_into_runtime(&app, &mut rt));
+    let animating = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.take_commit_kind(), Some("unprompted"));
+    assert!(
+        !animating,
+        "stale menu dispatch must not call tx.animated() or animate a co-drained background update"
+    );
+    assert!(element(&rt, "tab").is_none_or(|t| t.opacity == 0.0));
+    assert_eq!(element(&rt, "row").unwrap().rect[1], 0.0);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_replacing_the_jump_menu_detaches_the_old_menus_items() { crate::testing::on_main(); }
