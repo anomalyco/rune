@@ -674,3 +674,265 @@ fn dense_cached_canvas_pan_and_zoom_skips_binning_and_rerasterizing_inner_primit
     assert_eq!(st.hits, 10);
     assert_eq!(st.rasterized_primitives, N as u64, "zero inner primitives re-rasterized across 10 pan/zoom frames");
 }
+
+#[test]
+fn elided_cache_hit_survives_dirty_image_degraded_atlas_reset_and_fade_stops() {
+    let text = TextSystem::default();
+    let mut images = ImageAtlas::default();
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; 64 * 64 * 4];
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // Seed an image slot whose `dirty` rows are never cleared (CPU-only windows never upload to GPU).
+    let img_px = crate::Pixels::from_rgba(4, 4, [255u8, 64, 0, 255].repeat(16));
+    let slot = images.place(&img_px, [16.0, 16.0]).expect("place image");
+    assert!(images.pages[slot.page].dirty.is_some(), "CPU-only image page keeps dirty rows");
+    let img_inst = Instance {
+        rect: [8.0, 8.0, 16.0, 16.0],
+        fill: [1.0; 4],
+        uv: slot.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        params: [slot.page as f32, KIND_IMAGE, 0.0, 1.0],
+        ..Instance::zeroed()
+    };
+    let full = cache_scope(
+        50,
+        9001,
+        [8.0, 8.0, 32.0, 24.0],
+        NO_CLIP,
+        LayerSpec::default(),
+        &[
+            rect_inst([8.0, 8.0, 32.0, 24.0], [0.2, 0.8, 0.3, 1.0], NO_CLIP),
+            img_inst,
+        ],
+    );
+    painter.paint(&Scene::new(&full, &text.atlas, &images, (64, 64), clear), &mut Target::new(&mut buf, 64, 64)).unwrap();
+    let expected_img = [buf[(12 * 64 + 12) * 4], buf[(12 * 64 + 12) * 4 + 1], buf[(12 * 64 + 12) * 4 + 2], buf[(12 * 64 + 12) * 4 + 3]];
+    let expected_rect = [buf[(12 * 64 + 32) * 4], buf[(12 * 64 + 32) * 4 + 1], buf[(12 * 64 + 32) * 4 + 2], buf[(12 * 64 + 32) * 4 + 3]];
+    assert_eq!(expected_img, [0, 64, 255, 255]);
+    assert_eq!(painter.layer_cache_stats().misses, 1);
+
+    // Elided frame (`!has_children`) translated while simultaneously:
+    //   1. `ImagePage::dirty` is still `Some(...)`,
+    //   2. `scene.degraded` flips `false -> true -> false`,
+    //   3. `scene.atlas_resets` bumps,
+    //   4. `scene.fade_stops` changes.
+    // None of these may reject the elided hit or blank/strobe the cached layer!
+    for (step, (degraded, resets, stops)) in [
+        (false, 0u64, [0.0f32, 0.0]),
+        (true, 0, [0.0, 0.0]),
+        (true, 3, [0.25, 0.75]),
+        (false, 7, [0.5, 1.0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dx = (step as f32 + 1.0) * 4.0;
+        let elided = cache_scope(50, 9001, [8.0 + dx, 8.0, 32.0, 24.0], NO_CLIP, LayerSpec::default(), &[]);
+        let mut scene = Scene::new(&elided, &text.atlas, &images, (64, 64), clear)
+            .degraded(degraded)
+            .fade_stops(stops);
+        scene.atlas_resets = resets;
+        painter.paint(&scene, &mut Target::new(&mut buf, 64, 64)).unwrap();
+        let ix = (12 + dx as usize) * 4 + 12 * 64 * 4;
+        let rx = (32 + dx as usize) * 4 + 12 * 64 * 4;
+        assert_eq!(&buf[ix..ix + 4], &expected_img, "step {step}: elided layer image pixel must not blank");
+        assert_eq!(&buf[rx..rx + 4], &expected_rect, "step {step}: elided layer rect pixel must not blank");
+        let st = painter.layer_cache_stats();
+        assert_eq!(st.entries, 1, "step {step}: elided entry stays resident");
+        assert_eq!(st.misses, 1, "step {step}: no extra miss on elided hit");
+        assert_eq!(st.hits, step as u64 + 1, "step {step}: elided hit counted");
+    }
+}
+
+#[test]
+fn layer_with_inner_backdrop_blur_or_degraded_modifiers_is_not_cached() {
+    let text = TextSystem::default();
+    let images = ImageAtlas::default();
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; 64 * 64 * 4];
+    let mut resident = HashMap::new();
+    let clear = [0.1, 0.2, 0.3, 1.0];
+
+    // 1. Inner `BackdropBlur` painted in degraded mode must NOT be cached or marked resident.
+    let blur_inst = Instance {
+        rect: [10.0, 10.0, 20.0, 20.0],
+        fill: [1.0, 1.0, 1.0, 0.5],
+        clip: NO_CLIP,
+        params: [6.0, crate::render::KIND_BACKDROP_BLUR, 0.0, 1.0],
+        ..Instance::zeroed()
+    };
+    let with_blur = cache_scope(
+        61,
+        1,
+        [8.0, 8.0, 32.0, 32.0],
+        NO_CLIP,
+        LayerSpec::default(),
+        &[rect_inst([8.0, 8.0, 32.0, 32.0], [0.8, 0.1, 0.1, 1.0], NO_CLIP), blur_inst],
+    );
+    let s1 = Scene::new(&with_blur, &text.atlas, &images, (64, 64), clear).degraded(true);
+    painter.paint(&s1, &mut Target::new(&mut buf, 64, 64)).unwrap();
+    painter.sync_resident_caches(&mut resident);
+    assert_eq!(painter.layer_cache_stats().entries, 0, "inner BackdropBlur must not be cached");
+    assert!(resident.is_empty(), "inner BackdropBlur must not enter resident_caches");
+
+    // 2. Blurred outer `Kind::Layer` (`params[2] > 0`) in degraded mode must NOT be cached.
+    let blurred_scope = cache_scope(
+        62,
+        1,
+        [8.0, 8.0, 32.0, 32.0],
+        NO_CLIP,
+        LayerSpec { blur: 4.0, ..Default::default() },
+        &[rect_inst([8.0, 8.0, 32.0, 32.0], [0.1, 0.8, 0.1, 1.0], NO_CLIP)],
+    );
+    let s2 = Scene::new(&blurred_scope, &text.atlas, &images, (64, 64), clear).degraded(true);
+    painter.paint(&s2, &mut Target::new(&mut buf, 64, 64)).unwrap();
+    painter.sync_resident_caches(&mut resident);
+    assert_eq!(painter.layer_cache_stats().entries, 0, "degraded blurred layer must not be cached");
+    assert!(resident.is_empty());
+
+    // 3. Turned outer `Kind::Layer` (`border[1] != 0`) in degraded mode must NOT be cached.
+    let mut turned_scope = cache_scope(
+        63,
+        1,
+        [8.0, 8.0, 32.0, 32.0],
+        NO_CLIP,
+        LayerSpec::default(),
+        &[rect_inst([8.0, 8.0, 32.0, 32.0], [0.1, 0.1, 0.8, 1.0], NO_CLIP)],
+    );
+    turned_scope[0] = turned_scope[0].turned(0.4, [24.0, 24.0]);
+    let s3 = Scene::new(&turned_scope, &text.atlas, &images, (64, 64), clear).degraded(true);
+    painter.paint(&s3, &mut Target::new(&mut buf, 64, 64)).unwrap();
+    painter.sync_resident_caches(&mut resident);
+    assert_eq!(painter.layer_cache_stats().entries, 0, "degraded turned layer must not be cached");
+    assert!(resident.is_empty());
+}
+
+#[test]
+fn cached_layer_under_ancestor_turning_0_to_90_stays_visible() {
+    fn view(angle: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
+        el().size(96.0, 96.0)
+            .fill(Color::BLACK)
+            .padding(24.0)
+            .child(
+                el().size(48.0, 48.0)
+                    .live_rotation(angle)
+                    .child(
+                        el().size(48.0, 48.0)
+                            .cache()
+                            .fill(Color { r: 0.9, g: 0.2, b: 0.1, a: 1.0 }),
+                    ),
+            )
+    }
+
+    let angle = Live::new(0.0f32);
+    let mut rt = Runtime::new(angle.clone(), view, (96.0, 96.0), Env::new(true, 1.0));
+    rt.set_renderer_kind(crate::RendererKind::Cpu);
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; 96 * 96 * 4];
+
+    // Frame 1 at 0°: populates CPU layer cache & `resident_caches`.
+    rt.frame(0.0);
+    {
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (96, 96), rt.clear_color());
+        painter.paint(&scene, &mut Target::new(&mut buf, 96, 96)).unwrap();
+    }
+    painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
+    assert_eq!(painter.layer_cache_stats().entries, 1, "cached upright at 0°");
+    assert!(!rt.text.atlas.resident_caches.is_empty());
+    let center = (48 * 96 + 48) * 4;
+    assert!(buf[center + 2] > 200, "red center visible at 0°");
+
+    // Frame 2: ancestor rotates to 90° (`FRAC_PI_2`) -> must NOT elide child under CPU turned layer!
+    angle.set(std::f32::consts::FRAC_PI_2);
+    rt.frame(0.016);
+    {
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (96, 96), rt.clear_color());
+        assert_eq!(scene.needs_gpu(), None, "quarter turn paints on CpuPainter");
+        painter.paint(&scene, &mut Target::new(&mut buf, 96, 96)).unwrap();
+    }
+    assert!(buf[center + 2] > 200, "cached child under 90° turned ancestor must stay visible, not blank: {:?}", &buf[center..center + 4]);
+}
+
+#[test]
+fn evict_lru_preserves_inactive_warm_entries_when_active_plus_needed_exceeds_budget() {
+    let text = TextSystem::default();
+    let images = ImageAtlas::default();
+    let mut painter = CpuPainter::new(1);
+    // Budget fits two 32x32 layers (8192 bytes). A 48x32 layer is 6144 bytes.
+    painter.set_cache_budget(8192);
+    let mut buf = vec![0u8; 128 * 64 * 4];
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    let a = cache_scope(1, 1, [0.0, 0.0, 32.0, 32.0], NO_CLIP, LayerSpec::default(), &[rect_inst([0.0, 0.0, 32.0, 32.0], [1.0, 0.0, 0.0, 1.0], NO_CLIP)]);
+    let b = cache_scope(2, 1, [32.0, 0.0, 32.0, 32.0], NO_CLIP, LayerSpec::default(), &[rect_inst([32.0, 0.0, 32.0, 32.0], [0.0, 1.0, 0.0, 1.0], NO_CLIP)]);
+    let mut ab = a.clone();
+    ab.extend_from_slice(&b);
+    painter.paint(&Scene::new(&ab, &text.atlas, &images, (128, 64), clear), &mut Target::new(&mut buf, 128, 64)).unwrap();
+    assert_eq!(painter.layer_cache_stats().entries, 2);
+
+    // Frame 2: A is active (4096 B), B is inactive warm (4096 B), and C needs 6144 B.
+    // `active_bytes (4096) + needed (6144) = 10240 > 8192`, so C cannot fit even after dropping B.
+    // Pre-check must keep warm B intact instead of evicting it uselessly!
+    let c = cache_scope(3, 1, [64.0, 0.0, 48.0, 32.0], NO_CLIP, LayerSpec::default(), &[rect_inst([64.0, 0.0, 48.0, 32.0], [0.0, 0.0, 1.0, 1.0], NO_CLIP)]);
+    let mut ac = a.clone();
+    ac.extend_from_slice(&c);
+    painter.paint(&Scene::new(&ac, &text.atlas, &images, (128, 64), clear), &mut Target::new(&mut buf, 128, 64)).unwrap();
+    let mut resident = HashMap::new();
+    painter.sync_resident_caches(&mut resident);
+    assert!(resident.contains_key(&1), "active A kept");
+    assert!(resident.contains_key(&2), "inactive warm B must NOT be evicted when C cannot fit");
+    assert!(!resident.contains_key(&3), "C fell back to per-tile rendering");
+    assert_eq!(&buf[(10 * 128 + 80) * 4..][..4], &[255, 0, 0, 255], "C still rendered via fallback");
+}
+
+#[test]
+fn cpu_takes_atlases_back_invalidates_runtime_when_resident_caches_were_nonempty() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| el().size(32.0, 32.0).fill(Color::WHITE),
+        (32.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.core().stale(), "clean after frame");
+    rt.core_mut().text.atlas.resident_caches.insert(123, 456);
+    crate::window::cpu_takes_atlases_back(rt.core_mut());
+    assert!(rt.core().text.atlas.resident_caches.is_empty(), "resident_caches cleared");
+    assert!(rt.core().stale(), "runtime must be invalidated when resident_caches were present before atlas.invalidate()");
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn warm_frame_with_elided_scope_does_not_poison_gpu_cache() {
+    let Some(gpu) = crate::render::Gpu::test_headless() else { return };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let size = (64u32, 64u32);
+    let mut renderer = crate::render::Renderer::new(&gpu.device, format);
+
+    // 1. Warm with a CPU-elided `[Kind::Layer, Kind::LayerEnd]` scope carrying `(node=77, sig=88)`.
+    let elided = cache_scope(77, 88, [8.0, 8.0, 32.0, 32.0], NO_CLIP, LayerSpec::default(), &[]);
+    crate::window::warm_frame::warm_frame(&gpu, &mut renderer, format, true, size, &elided);
+
+    // 2. Real first GPU frame with the full un-elided red rect under the SAME `(node=77, sig=88)`:
+    //    must rasterize the rect instead of hitting an empty poisoned warm-frame texture!
+    let full = cache_scope(
+        77,
+        88,
+        [8.0, 8.0, 32.0, 32.0],
+        NO_CLIP,
+        LayerSpec::default(),
+        &[rect_inst([8.0, 8.0, 32.0, 32.0], [1.0, 0.0, 0.0, 1.0], NO_CLIP)],
+    );
+    let mut atlas = crate::text::Atlas::new();
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &full, size);
+    assert_eq!(renderer.layer_stats().extra_passes, 1, "GPU must rasterize the un-elided cache instead of hitting poisoned warm texture");
+    let target = crate::render::Offscreen::with_format(&gpu.device, size.0, size.1, format);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    target.copy(&mut enc);
+    renderer.submit(&gpu.queue, enc);
+    let px = target.read(&gpu.device);
+    let at = (20 * 64 + 20) * 4;
+    assert_eq!(&px[at..at + 4], &[0, 0, 255, 255], "GPU rendered solid red BGRA pixel, not empty poisoned cache");
+}

@@ -90,7 +90,7 @@ mod linux;
 #[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
 mod macos;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-mod warm_frame;
+pub(crate) mod warm_frame;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod wayland_wake;
 #[cfg(target_os = "windows")]

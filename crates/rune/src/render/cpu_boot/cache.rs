@@ -66,13 +66,13 @@ pub(crate) struct LayerCacheStats {
 }
 
 /// Scene-wide switches that alter the pixels rasterized inside an offscreen layer.
-/// (`lcd` is always `false` inside layers; `native_surfaces` / `compositor` do not affect them.)
+/// (`lcd` is always `false` inside layers; `degraded` is never read by the rasterizer, and
+/// `native_surfaces` / `compositor` do not alter eligible cached scopes.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CacheFlags {
     srgb_blend: bool,
     smoothing: Option<FontSmoothing>,
     fade_stops: [u32; 2],
-    degraded: bool,
 }
 
 impl CacheFlags {
@@ -82,7 +82,6 @@ impl CacheFlags {
             srgb_blend: scene.srgb_blend,
             smoothing: scene.smoothing,
             fade_stops: [scene.fade_stops[0].to_bits(), scene.fade_stops[1].to_bits()],
-            degraded: scene.degraded,
         }
     }
 }
@@ -357,6 +356,10 @@ impl LayerCache {
                 skip_until = l.end;
                 continue;
             }
+            let inner = &scene.instances[l.begin as usize + 1..l.end as usize];
+            if scope_needs_gpu(scene, begin, inner) {
+                continue;
+            }
             let Some((w, h)) = target_size(l.edges) else { continue };
             if w > MAX_CACHE_DIM || h > MAX_CACHE_DIM {
                 continue;
@@ -371,7 +374,6 @@ impl LayerCache {
             if !self.evict_lru_for(needed, stamp) {
                 continue;
             }
-            let inner = &scene.instances[l.begin as usize + 1..l.end as usize];
             let has_glyphs = inner.iter().any(|i| i.kind() == Some(Kind::Glyph));
             let image_hash = inner_image_hash(scene, inner);
             let d = [-l.edges[0] as f32, -l.edges[1] as f32];
@@ -439,6 +441,15 @@ impl LayerCache {
     }
 
     fn evict_lru_for(&mut self, needed: u64, stamp: u64) -> bool {
+        let active_bytes: u64 = self
+            .entries
+            .iter()
+            .filter(|e| e.last_used == stamp)
+            .map(CacheEntry::bytes)
+            .sum();
+        if active_bytes.saturating_add(needed) > self.budget {
+            return false;
+        }
         while self.bytes.saturating_add(needed) > self.budget {
             let Some(oldest) = self
                 .entries
@@ -476,6 +487,25 @@ fn target_size(edges: [i32; 4]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// Whether this scope or its children use any GPU-only / degradable feature that must not be
+/// baked into a retained CPU layer bitmap (e.g. an inner `BackdropBlur` would see `layer_depth == 0`
+/// inside `scene.part` and blur the layer's own transparent buffer instead of being skipped, and a
+/// degraded blur/turn would freeze an unblurred/unrotated raster).
+fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> bool {
+    if !scene.srgb_blend || begin.params[2] != 0.0 || begin.border[1] != 0.0 {
+        return true;
+    }
+    inner.iter().any(|inst| match inst.kind() {
+        Some(Kind::BackdropBlur) => true,
+        Some(Kind::Layer) => {
+            inst.params[2] != 0.0
+                || (inst.border[1] != 0.0 && super::bin::quarter(inst).is_none())
+        }
+        Some(Kind::Effect) => scene.compositor,
+        _ => false,
+    })
+}
+
 fn is_valid(
     entry: &CacheEntry,
     scene: &Scene<'_>,
@@ -484,6 +514,12 @@ fn is_valid(
     flags: CacheFlags,
     has_children: bool,
 ) -> bool {
+    if !has_children {
+        // Elided `El::cache()` scope from `RuntimeCore`: baked pixels stay valid across
+        // `ImagePage::dirty` (never cleared on CPU-only windows), `atlas_resets`, `fade_stops`,
+        // and `scene.degraded` flips. Mirrors GPU `render/layers/plan.rs`.
+        return true;
+    }
     if entry.flags != flags {
         return false;
     }
@@ -491,25 +527,15 @@ fn is_valid(
         return false;
     }
     if let Some(want_hash) = entry.image_hash {
-        if has_children {
-            let inner = &scene.instances[l.begin as usize + 1..l.end as usize];
-            if inner_image_hash(scene, inner) != Some(want_hash) {
-                return false;
-            }
-        } else if scene.images.iter().any(|p| p.dirty.is_some()) {
+        let inner = &scene.instances[l.begin as usize + 1..l.end as usize];
+        if inner_image_hash(scene, inner) != Some(want_hash) {
             return false;
         }
     }
-    if has_children {
-        let rx = begin.rect[2] / entry.width as f32;
-        let ry = begin.rect[3] / entry.height as f32;
-        if !(SCALE_RATIO_MIN..=SCALE_RATIO_MAX).contains(&rx)
-            || !(SCALE_RATIO_MIN..=SCALE_RATIO_MAX).contains(&ry)
-        {
-            return false;
-        }
-    }
-    true
+    let rx = begin.rect[2] / entry.width as f32;
+    let ry = begin.rect[3] / entry.height as f32;
+    (SCALE_RATIO_MIN..=SCALE_RATIO_MAX).contains(&rx)
+        && (SCALE_RATIO_MIN..=SCALE_RATIO_MAX).contains(&ry)
 }
 
 fn inner_image_hash(scene: &Scene<'_>, inner: &[Instance]) -> Option<u64> {

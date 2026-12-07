@@ -89,6 +89,16 @@ impl Renderer {
         }
     }
 
+    /// Clears `cache` identity tags on all live and retained layer targets while keeping their GPU
+    /// textures allocated and warm (`window::warm_frame`), so a CPU-elided cached scope drawn offscreen
+    /// during warm-up cannot poison the GPU cache with an empty texture.
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    pub(crate) fn clear_layer_cache_tags(&mut self) {
+        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained) {
+            t.cache = None;
+        }
+    }
+
     /// Drops the layer blur's pipelines and every target's blur scratch (`breaker`).
     pub(in crate::render) fn drop_layer_blur(&mut self) {
         self.layers.blur = None;
