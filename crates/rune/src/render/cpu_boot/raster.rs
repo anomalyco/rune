@@ -345,7 +345,13 @@ impl Painter<'_, '_> {
                 self.shaded(i, kind, r, &clip, None);
             }
             Some(Kind::BackdropBlur) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.backdrop(i, r, &clip); }
-            Some(Kind::Effect) | None => {}
+            Some(Kind::Effect) => {
+                if let Some(fb) = i.effect_fallback_rect() {
+                    let clip = Clip::of_stops(&fb, self.scene.fade_stops);
+                    self.shaded(&fb, Kind::Rect, r, &clip, interior(&fb));
+                }
+            }
+            None => {}
         }
     }
 

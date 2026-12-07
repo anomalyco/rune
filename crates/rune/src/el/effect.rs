@@ -1,5 +1,17 @@
 //! Effect slots (`El::effect`): places in the painter stream a compositor paints into.
-use crate::El;
+use crate::{Color, El};
+
+/// Fallback fill and border painted in an effect slot's place when no GPU compositor can run
+/// (`El::effect_fallback`, `El::effect_fallback_border`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct EffectFallback {
+    /// Straight linear fallback fill colour (`Color::TRANSPARENT` draws no fill).
+    pub fill: Color,
+    /// Fallback border width in points (`0.0` draws no border).
+    pub border_width: f32,
+    /// Straight linear fallback border colour (`Color::TRANSPARENT` draws no border).
+    pub border_color: Color,
+}
 
 /// An effect slot's settings (`El::effect` and its builders).
 #[derive(Clone, Copy, Debug, Default)]
@@ -12,6 +24,8 @@ pub(crate) struct EffectSlot {
     pub applies_opacity: bool,
     /// The app's payload (`El::effect_data`).
     pub data: [f32; 4],
+    /// Optional fallback paint for CPU painters that cannot run `Compositor::render`.
+    pub fallback: Option<EffectFallback>,
 }
 
 impl PartialEq for EffectSlot {
@@ -21,6 +35,7 @@ impl PartialEq for EffectSlot {
             && self.backdrop == o.backdrop
             && self.applies_opacity == o.applies_opacity
             && self.data.map(f32::to_bits) == o.data.map(f32::to_bits)
+            && self.fallback == o.fallback
     }
 }
 
@@ -104,6 +119,47 @@ impl El {
     /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
     pub fn effect_data(mut self, data: [f32; 4]) -> Self {
         self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default).data = data;
+        self
+    }
+    /// Sets the fallback fill painted in this effect slot's place whenever a renderer cannot run
+    /// a GPU compositor — including the web CPU 2D canvas (browsers without WebGPU or hardware
+    /// WebGL2), degraded CPU-first frames while the GPU starts up, CPU overlays, and
+    /// `Tx::capture_subtree`. The fallback honours the slot's rect, corner radii (including
+    /// `El::continuous_corners`), horizontal `El::slant`, clip, rounded clip, soft edge fade,
+    /// and opacity (including `El::effect_applies_opacity`).
+    ///
+    /// Ignored on the GPU path (`Renderer::draw` / `Renderer::draw_with`), so transparent areas
+    /// of a compositor's shader output never show the fallback underneath. When a compositor is
+    /// registered under CPU-first startup, the slot still reports `NeedsGpu::Effect` so hardware
+    /// GPU hand-over proceeds and replaces the fallback once ready.
+    ///
+    /// Combine with [`Self::effect_fallback_border`] to also stroke a fallback border.
+    /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
+    ///
+    /// ```
+    /// use rune::{Color, effect, oklch};
+    /// const BUTTON_FX: u32 = 1;
+    /// let slot = effect(BUTTON_FX)
+    ///     .radius(12.0)
+    ///     .effect_fallback(oklch(0.55, 0.2, 260.0))
+    ///     .effect_fallback_border(1.0, Color::WHITE.alpha(0.25));
+    /// # let _ = slot;
+    /// ```
+    pub fn effect_fallback(mut self, fill: Color) -> Self {
+        let slot = self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default);
+        slot.fallback.get_or_insert_with(EffectFallback::default).fill = fill;
+        self
+    }
+    /// Sets the fallback border (`width` in points, snapped to device pixels like [`Self::border`])
+    /// painted in this effect slot's place whenever a renderer cannot run a GPU compositor. May be
+    /// used alone (transparent fill) or chained with [`Self::effect_fallback`] in either order.
+    /// Ignored on the GPU path. Non-finite or negative widths clamp to `0.0`.
+    /// Makes the element an effect slot if it isn't one yet (tag 0 unless `El::effect` sets one).
+    pub fn effect_fallback_border(mut self, width: f32, color: Color) -> Self {
+        let slot = self.vis.cold_mut().effect.get_or_insert_with(EffectSlot::default);
+        let fb = slot.fallback.get_or_insert_with(EffectFallback::default);
+        fb.border_width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+        fb.border_color = color;
         self
     }
 }

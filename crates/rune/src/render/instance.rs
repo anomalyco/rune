@@ -243,7 +243,10 @@ pub const KIND_RADIAL: f32 = Kind::Radial.as_f32();
 /// (`EffectSite::opacity`) when `El::effect_applies_opacity(true)` is set. `border[0]` and `border[1]` hold the low
 /// and high 16 bits of its `El::effect` tag as exact floats (`EffectSite::mark`), `border[2]` holds
 /// the horizontal box slant tangent (`El::slant(radians).tan()`, `EffectSite::slant`), and `uv` its
-/// `El::effect_data` payload, bit for bit (`EffectSite::data`).
+/// `El::effect_data` payload, bit for bit (`EffectSite::data`). When `El::effect_fallback` or
+/// `El::effect_fallback_border` specifies a visible CPU fallback paint, `fill[0..3]` hold tagged
+/// exact 24-bit integer sRGB RGBA8 values and `border[3]` holds the snapped border width in device
+/// pixels (all `0.0` when unset); ignored by the GPU uber shader and compositor hook.
 pub const KIND_EFFECT: f32 = Kind::Effect.as_f32();
 /// A backdrop blur (`El::backdrop_blur`). Like an effect slot it rasterizes nothing itself in
 /// the uber shader; the renderer stops there, copies and blurs what is below, and draws the blur
@@ -479,6 +482,106 @@ impl Instance {
         if matches!(self.kind(), Some(Kind::Effect)) { self.border[2] } else { 0.0 }
     }
 
+    /// Packs an effect slot's CPU fallback paint (`El::effect_fallback` /
+    /// `El::effect_fallback_border`) into the unused `fill[0..3]` and `border[3]` fields of a
+    /// `Kind::Effect` record as exact non-negative 24-bit integer floats (zero NaN/denormal
+    /// hazards). Returns `([0.0; 3], 0.0)` when neither fill nor border is visible so plain
+    /// effect slots stay byte-identical.
+    pub(crate) fn pack_effect_fallback(
+        fill: crate::Color,
+        border_width_px: f32,
+        border_color: crate::Color,
+    ) -> ([f32; 3], f32) {
+        let f = color_to_srgb_u8(fill);
+        let bw = if border_width_px.is_finite() && border_width_px > 0.0 {
+            border_width_px
+        } else {
+            0.0
+        };
+        let b = if bw > 0.0 { color_to_srgb_u8(border_color) } else { [0; 4] };
+        let bw = if b[3] > 0 { bw } else { 0.0 };
+        if f[3] == 0 && bw == 0.0 {
+            return ([0.0; 3], 0.0);
+        }
+        let fill_rgb = u32::from(f[0]) | (u32::from(f[1]) << 8) | (u32::from(f[2]) << 16);
+        let border_rgb = u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16);
+        let alphas = EFFECT_FALLBACK_TAG | u32::from(f[3]) | (u32::from(b[3]) << 8);
+        ([fill_rgb as f32, border_rgb as f32, alphas as f32], bw)
+    }
+
+    /// Reconstructs the `Kind::Rect` fallback instance for a `Kind::Effect` slot carrying a
+    /// packed CPU fallback (`Self::pack_effect_fallback`), or `None` when unset, empty, or
+    /// transparent. Colours are expanded to premultiplied sRGB scaled by the slot's paint opacity
+    /// (`self.fill[3]`), preserving `rect`, signed `radii`, horizontal `slant`, `clip`, and
+    /// `fade`.
+    #[inline]
+    pub(crate) fn effect_fallback_rect(&self) -> Option<Instance> {
+        if !matches!(self.kind(), Some(Kind::Effect)) {
+            return None;
+        }
+        if self.rect[2] <= 0.0 || self.rect[3] <= 0.0 {
+            return None;
+        }
+        let tag_f = self.fill[2];
+        if !tag_f.is_finite()
+            || tag_f < EFFECT_FALLBACK_TAG as f32
+            || tag_f > (EFFECT_FALLBACK_TAG | 0xFFFF) as f32
+            || tag_f.fract() != 0.0
+        {
+            return None;
+        }
+        let alphas = tag_f as u32;
+        if (alphas & EFFECT_FALLBACK_MASK) != EFFECT_FALLBACK_TAG {
+            return None;
+        }
+        let opacity = self.fill[3].clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return None;
+        }
+        let fa8 = alphas & 0xFF;
+        let ba8 = (alphas >> 8) & 0xFF;
+        let bw = if self.border[3].is_finite() && self.border[3] > 0.0 && ba8 > 0 {
+            self.border[3]
+        } else {
+            0.0
+        };
+        if fa8 == 0 && bw == 0.0 {
+            return None;
+        }
+        let decode = |rgb_f: f32, a8: u32| -> [f32; 4] {
+            if a8 == 0 || !rgb_f.is_finite() || rgb_f < 0.0 {
+                return [0.0; 4];
+            }
+            let rgb = (rgb_f as u32) & 0x00FF_FFFF;
+            let a = (a8 as f32 / 255.0) * opacity;
+            [
+                ((rgb & 0xFF) as f32 / 255.0) * a,
+                (((rgb >> 8) & 0xFF) as f32 / 255.0) * a,
+                (((rgb >> 16) & 0xFF) as f32 / 255.0) * a,
+                a,
+            ]
+        };
+        let fill = decode(self.fill[0], fa8);
+        let border = if bw > 0.0 { decode(self.fill[1], ba8) } else { [0.0; 4] };
+        let slant = self.border[2];
+        let uv = if slant.is_finite() && slant != 0.0 {
+            let max_t = self.rect[2] / self.rect[3];
+            [slant.clamp(-max_t, max_t), 0.0, 0.0, -1.0]
+        } else {
+            [0.0; 4]
+        };
+        Some(Instance {
+            rect: self.rect,
+            radii: self.radii,
+            fill,
+            border,
+            params: [bw, KIND_RECT, 0.0, opacity],
+            uv,
+            clip: self.clip,
+            fade: self.fade,
+        })
+    }
+
     /// Scales only the colour and opacity fields of this instance by `opacity`, leaving
     /// non-colour payloads (outline glyph records, wrapped-image placement rects, layer pivots,
     /// effect marks, wrap modes, etc.) untouched. Mirrors `crates/rune-gpu/src/springs.wgsl`.
@@ -496,6 +599,24 @@ impl Instance {
         if f.uv { self.uv = self.uv.map(|v| v * opacity); }
         if f.params_w { self.params[3] *= opacity; }
     }
+}
+
+/// Sentinel tag in bits `16..24` of `fill[2]` on `KIND_EFFECT` records carrying a CPU fallback
+/// (`0x00A5_0000..=0x00A5_FFFF < 2^24`, exact in `f32`). Prevents normalized `0.0..=1.0` floats
+/// in synthetic `KIND_EFFECT` test fixtures from being misread as a fallback.
+const EFFECT_FALLBACK_TAG: u32 = 0x00A5_0000;
+const EFFECT_FALLBACK_MASK: u32 = 0x00FF_0000;
+
+#[inline]
+fn color_to_srgb_u8(c: crate::Color) -> [u8; 4] {
+    let enc = |v: f32| {
+        if !v.is_finite() {
+            return 0;
+        }
+        (rune_motion::srgb_encode(v.clamp(0.0, 1.0)) * 255.0).round() as u8
+    };
+    let a = if c.a.is_finite() { (c.a.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 };
+    [enc(c.r), enc(c.g), enc(c.b), a]
 }
 
 /// An effect slot's `El::effect` tag, from the two exact 16-bit floats in `border` (`KIND_EFFECT`).

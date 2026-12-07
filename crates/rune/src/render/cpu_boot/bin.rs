@@ -299,7 +299,14 @@ impl Bins {
         self.cols = cols;
         self.rows = rows;
         self.bounds.clear();
-        self.bounds.extend(scene.instances.iter().map(|i| pixel_bounds(i, w as i32, h as i32)));
+        self.bounds.extend(scene.instances.iter().map(|i| {
+            let b = pixel_bounds(i, w as i32, h as i32);
+            if b[2] == 0 && let Some(fb) = i.effect_fallback_rect() {
+                fb.pixel_bounds(w as i32, h as i32)
+            } else {
+                b
+            }
+        }));
         plan_layers_into(scene.instances, (w, h), &mut self.layers, &mut self.scope, &mut scratch.open);
         // Within a layer drawn to its own target or scissored flat, nothing reaches past its
         // bounds; inside a target of its own, nothing stands in for what's under the layer.
@@ -515,8 +522,13 @@ pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
 /// The region a box kind paints in one colour, if it's opaque there: the interior of a
 /// `KIND_RECT` (inside its border, when it has one) whose colour there has alpha 1.
 pub(super) fn opaque_box(i: &Instance) -> Option<Solid> {
-    if i.kind() != Some(Kind::Rect) || i.fill[3] < 1.0 { return None; }
-    interior(i)
+    if i.kind() == Some(Kind::Rect) {
+        return (i.fill[3] >= 1.0).then(|| interior(i)).flatten();
+    }
+    if let Some(fb) = i.effect_fallback_rect() && fb.fill[3] >= 1.0 {
+        return interior(&fb);
+    }
+    None
 }
 
 /// Where a `KIND_RECT` or `KIND_GRADIENT` paints its fill whole, over nothing of its border.

@@ -47,11 +47,41 @@ pub(in crate::window) fn warm_instances(instances: &[crate::render::Instance]) -
         .map(|i| {
             let mut i = *i;
             match i.kind() {
-                Some(Kind::Image | Kind::Effect) => i.params[1] = KIND_RECT,
+                Some(Kind::Image) => i.params[1] = KIND_RECT,
+                Some(Kind::Effect) => {
+                    i.params[1] = KIND_RECT;
+                    i.fill = [0.0, 0.0, 0.0, i.fill[3]];
+                    i.border = [0.0; 4];
+                }
                 Some(Kind::Glyph) => i.params[2] = 0.0,
                 _ => {}
             }
             i
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::warm_instances;
+    use crate::Color;
+    use crate::render::{Instance, KIND_EFFECT, KIND_RECT, NO_CLIP};
+    use bytemuck::Zeroable;
+
+    #[test]
+    fn warm_instances_scrubs_effect_fallback_payload() {
+        let (packed, bw) = Instance::pack_effect_fallback(Color::WHITE, 2.0, Color::BLACK);
+        let fx = Instance {
+            rect: [0.0, 0.0, 32.0, 32.0],
+            fill: [packed[0], packed[1], packed[2], 0.75],
+            border: [1.0, 0.0, 0.2, bw],
+            params: [0.0, KIND_EFFECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        };
+        let warmed = warm_instances(&[fx]);
+        assert_eq!(warmed[0].params[1], KIND_RECT);
+        assert_eq!(warmed[0].fill, [0.0, 0.0, 0.0, 0.75]);
+        assert_eq!(warmed[0].border, [0.0; 4]);
+    }
 }
