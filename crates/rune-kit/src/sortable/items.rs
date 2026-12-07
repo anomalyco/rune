@@ -18,6 +18,11 @@ pub(crate) const DIMMED_ROW_OPACITY: f32 = 0.45;
 pub(crate) const DROP_TARGET_FILL_ALPHA: f32 = 0.14;
 /// Focus-border width in points for highlighted drop targets (group headers and drop-onto items).
 pub(crate) const DROP_TARGET_BORDER_WIDTH: f32 = 1.5;
+/// Inset focus-ring stroke width in points matching `ListRow`.
+const SLOT_FOCUS_RING_WIDTH: f32 = 2.0;
+/// Inset focus-ring offset in points matching `ListRow` so clipped scroll viewports do not clip
+/// `w_full()` sortable slots.
+const SLOT_FOCUS_RING_OFFSET: f32 = -2.0;
 
 /// How a pointer-dragged item is presented while dragging in a [`SortableList`](super::SortableList).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -197,9 +202,13 @@ impl SortableItem {
         self
     }
 
-    /// Runs when this row is clicked without dragging past click slop, installed directly on the
-    /// sortable item slot alongside `on_drag` so single clicks, double clicks, and drags in any
-    /// direction share one `"listitem"` target without adding an extra Tab stop.
+    /// Runs when this row is clicked without dragging past click slop, or activated via
+    /// keyboard `Enter` / `Space` whenever keyboard reordering does not claim those keys
+    /// (for example under `AltArrowsOnly`, `Disabled`, non-draggable items, or read-only lists).
+    /// Installed directly on the sortable item slot alongside `on_drag` (marking the slot
+    /// focusable with `El::press_on_return`) so single clicks, double clicks, keyboard
+    /// activation, and drags share one `"listitem"` / `"treeitem"` target without adding an
+    /// extra Tab stop.
     pub fn on_press<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
         self.on_press_tx(move |s: &mut S, _| f(s))
     }
@@ -247,18 +256,31 @@ pub(crate) fn apply_item_slot_a11y(
     slot
 }
 
+/// Applies the kit's inset focus ring (matching `ListRow`) to a focusable sortable slot or
+/// keyboard-lifted virtual container so keyboard focus stays visible inside clipped viewports.
+pub(crate) fn apply_slot_focus_ring(slot: El, k: &Kit) -> El {
+    k.focus_ring(slot, SLOT_FOCUS_RING_WIDTH, SLOT_FOCUS_RING_OFFSET)
+}
+
 /// Attaches optional slot-level press and double-press handlers while keeping the slot's
-/// `"listitem"` or `"treeitem"` role intact.
+/// `"listitem"` or `"treeitem"` role intact, and applies the kit's inset focus ring when the
+/// slot is focusable via `on_press` or keyboard reordering.
 pub(crate) fn attach_item_press_handlers(
     mut slot: El,
     on_press: Option<TxHandler>,
     on_double_press: Option<TxHandler>,
+    kbd_focusable: bool,
+    k: &Kit,
 ) -> El {
+    let has_press = on_press.is_some();
     if let Some(h) = on_press {
-        slot = slot.on_press_handler(h);
+        slot = slot.focusable(true).press_on_return().on_press_handler(h);
     }
     if let Some(h) = on_double_press {
         slot = slot.on_double_press_handler(h);
+    }
+    if has_press || kbd_focusable {
+        slot = apply_slot_focus_ring(slot, k);
     }
     slot
 }

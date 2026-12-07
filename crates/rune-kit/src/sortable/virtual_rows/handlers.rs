@@ -11,7 +11,7 @@ use super::super::auto_scroll::{can_auto_scroll, can_auto_scroll_axis, compute_a
 use super::super::handlers::{
     CanDropOntoFn, DragStartHandler, DropOntoHandler, MoveHandler, MultiMoveHandler, StateAccess,
 };
-use super::super::items::{SortableDragPresentation, item_key};
+use super::super::items::{SortableDragPresentation, apply_slot_focus_ring, item_key};
 use super::super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::super::machine::{
     PointerCommit, SLOP, SortableEffect, SortableKeyboardMode, SortableMove, SortableMultiMove,
@@ -20,6 +20,7 @@ use super::super::machine::{
 use super::super::measure::SortableMeasure;
 use super::measure::{VirtualDragSnapshot, multi_move_from_ids};
 use super::{RowBuildFn, RowDraggableFn, RowIdFn, RowSelectedFn};
+use crate::Kit;
 
 /// Shared handlers and configuration cloned once per virtual list build.
 pub(crate) struct VirtualCtx<S: 'static> {
@@ -229,11 +230,12 @@ pub(crate) fn wire_virtual_container_handlers<S: 'static>(
     mut list: El,
     ctx: &Rc<VirtualCtx<S>>,
     is_kbd_lifted: bool,
+    k: &Kit,
 ) -> El {
     if !is_kbd_lifted || ctx.keyboard_mode == SortableKeyboardMode::Disabled {
         return list;
     }
-    list = list.focusable(true);
+    list = apply_slot_focus_ring(list.focusable(true), k);
     {
         let ctx = ctx.clone();
         list = list.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
