@@ -521,61 +521,6 @@ impl RuntimeCore {
         self.node_index(path).map(|i| &self.tree.nodes[i])
     }
 
-    /// `El::on_key_preview` handlers on the focused element's allowed ancestors and the focused
-    /// element itself, outermost first (DOM capture-phase `keydown` / WPF `PreviewKeyDown`).
-    /// Runs for focused text fields too (including one scrolled out of a virtual list), stops at
-    /// an active modal or inert boundary, and never runs on key-up.
-    pub(in crate::runtime) fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let i = match self.focused_index() {
-            Some(i) if self.can_focus(i) || (self.is_active_modal(i) && self.reachable(i)) => i,
-            None if self.focused_input().is_some() => {
-                let Some(path) = self.kbd.focus.path() else { return false };
-                let Some(anc) = std::iter::successors(path.rsplit_once('/').map(|(head, _)| head), |p| p.rsplit_once('/').map(|(head, _)| head))
-                    .find_map(|p| self.node_index(p))
-                else {
-                    return false;
-                };
-                if !self.reachable(anc) { return false; }
-                anc
-            }
-            _ => return false,
-        };
-        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
-            .filter_map(|j| Some((j, self.tree.nodes[j].focus.key_preview.clone()?)))
-            .collect();
-        handlers.reverse();
-        for (j, f) in handlers {
-            if Tx::took(f(app.states(), ev, tx), tx) {
-                if self.is_node_local_only(j) { tx.local_only = true; }
-                return true;
-            }
-        }
-        false
-    }
-
-    /// `El::on_key` handlers on the focused element and its ancestors, innermost first. A
-    /// focused text field's keys stay its own.
-    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let Some(i) = self.focused_index() else { return false };
-        if !self.can_focus(i) || self.focused_input().is_some() { return false; }
-        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
-            .filter_map(|j| Some((j, self.tree.nodes[j].focus.key.clone()?)))
-            .collect();
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow == crate::el::Flow::Rtl);
-        let mut took = false;
-        for (j, f) in handlers {
-            if Tx::took(f(app.states(), ev, tx), tx) {
-                if self.is_node_local_only(j) { tx.local_only = true; }
-                took = true;
-                break;
-            }
-        }
-        tx.key_rtl = rtl;
-        took
-    }
-
     pub(in crate::runtime) fn focused_input(&self) -> Option<&InputSpec> {
         let path = self.kbd.focus.path()?;
         self.node(path).and_then(|n| n.input.as_deref()).or_else(|| self.commit.virtual_inputs.get(path).map(Box::as_ref))

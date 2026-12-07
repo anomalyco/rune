@@ -60,6 +60,10 @@ pub struct Tx {
     pub(crate) key_fallback: Option<crate::KeyFallback>,
     /// `Tx::key_direction`.
     pub(crate) key_rtl: bool,
+    /// `Tx::key_on_focused`: whether the active element key handler sits directly on the focused
+    /// element itself (not an ancestor, not a window-level handler, and not a focused text input
+    /// or inline link).
+    pub(crate) key_on_focused: bool,
     /// `Tx::drag_repeat`.
     pub(crate) drag_repeat: bool,
     /// `Tx::input_time`.

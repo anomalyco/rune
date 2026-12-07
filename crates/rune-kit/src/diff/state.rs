@@ -203,10 +203,18 @@ pub struct DiffState {
     view_w: std::cell::Cell<f32>,
     /// The height the view draws a code line at (its code font's line height).
     line_h: std::cell::Cell<f32>,
+    /// Last built view's root key and virtual rows path prefix, for scoping `DiffState::key`.
+    view_scope: RefCell<ViewScope>,
     visible: usize,
     /// The visible file last reported to the app.
     reported: Option<usize>,
     nav: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ViewScope {
+    pub(super) root: String,
+    pub(super) rows: String,
 }
 
 impl std::fmt::Debug for DiffState {
@@ -251,6 +259,7 @@ impl DiffState {
             view_w: std::cell::Cell::new(0.0),
             line_h: std::cell::Cell::new(LINE_H),
             text_scale: std::cell::Cell::new(1.0),
+            view_scope: RefCell::new(ViewScope::default()),
             visible: 0,
             reported: None,
             nav: None,
@@ -520,5 +529,7 @@ impl DiffState {
     }
 }
 
+#[cfg(test)]
+mod key_tests;
 #[cfg(test)]
 mod tests;
