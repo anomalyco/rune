@@ -667,6 +667,22 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
     k.kept += len;
 }
 
+/// Fractional-scale rounding tolerance for `check_shifted`: preserves the `1e-4` pt floor near
+/// the origin and scales by 4 `f32` ULPs of the dominant coordinate magnitude so ordinary rounding
+/// on large coordinates does not false-trip while real subpixel shifts remain rejected.
+#[inline(always)]
+fn near_coord(a: f32, b: f32, ref_mag: f32) -> bool {
+    if !a.is_finite() || !b.is_finite() { return false; }
+    let mag = a.abs().max(b.abs()).max(if ref_mag.is_finite() { ref_mag.abs() } else { 0.0 });
+    let ulp = if mag < f32::MAX { mag.next_up() - mag } else { mag - mag.next_down() };
+    (a - b).abs() <= 1e-4_f32.max(4.0 * ulp)
+}
+
+#[inline(always)]
+fn near_rect(a: [f32; 4], b: [f32; 4], ref_r: [f32; 4], pow2: bool) -> bool {
+    if pow2 { (0..4).all(|e| a[e].is_finite() && a[e] == b[e]) } else { (0..4).all(|e| near_coord(a[e], b[e], ref_r[e])) }
+}
+
 /// Debug builds: verifies that freshly painting subtree `r` matched what `copy_shifted` would
 /// have produced from `o`.
 pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: ShiftPlan) {
@@ -694,26 +710,23 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
             bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&expected))
         });
         if !same { differ.push("instances"); }
-        let near_rect = |a: [f32; 4], b: [f32; 4]| {
-            if pow2 { a == b } else { (0..4).all(|e| (a[e] - b[e]).abs() <= 1e-4) }
-        };
         let (ah, bh) = (&rt.hit.hits[range(now.hits)], &k.hits[range(was.hits)]);
-        if ah.len() != bh.len() || ah.iter().zip(bh).any(|(&(id1, r1), &(id2, r2))| id1 != id2 || !near_rect(r1, shift_hit(r2, &plan))) {
+        if ah.len() != bh.len() || ah.iter().zip(bh).any(|(&(id1, r1), &(id2, r2))| id1 != id2 || !near_rect(r1, shift_hit(r2, &plan), r2, pow2)) {
             differ.push("hits");
         }
         let (aw, bw) = (&rt.hit.wheel_hits[range(now.wheel)], &k.wheel[range(was.wheel)]);
-        if aw.len() != bw.len() || aw.iter().zip(bw).any(|(&(id1, r1), &(id2, r2))| id1 != id2 || !near_rect(r1, shift_hit(r2, &plan))) {
+        if aw.len() != bw.len() || aw.iter().zip(bw).any(|(&(id1, r1), &(id2, r2))| id1 != id2 || !near_rect(r1, shift_hit(r2, &plan), r2, pow2)) {
             differ.push("wheel hits");
         }
         let (ahe, bhe) = (&rt.hit.help_hits[range(now.help)], &k.help[range(was.help)]);
         if ahe.len() != bhe.len() || ahe.iter().zip(bhe).any(|(&(id1, r1, s1, l1), &(id2, r2, s2, l2))| {
-            id1 != id2 || !near_rect(r1, shift_hit(r2, &plan)) || s1 - now.hits[0] as usize != s2 - was.hits[0] as usize || l1 != l2
+            id1 != id2 || !near_rect(r1, shift_hit(r2, &plan), r2, pow2) || s1 - now.hits[0] as usize != s2 - was.hits[0] as usize || l1 != l2
         }) {
             differ.push("help hits");
         }
         let (ad, bd) = (&rt.hit.drop_hits[range(now.drop)], &k.drop[range(was.drop)]);
         if ad.len() != bd.len() || ad.iter().zip(bd).any(|(&(id1, r1, s1), &(id2, r2, s2))| {
-            id1 != id2 || !near_rect(r1, shift_hit(r2, &plan)) || s1 - now.hits[0] as usize != s2 - was.hits[0] as usize
+            id1 != id2 || !near_rect(r1, shift_hit(r2, &plan), r2, pow2) || s1 - now.hits[0] as usize != s2 - was.hits[0] as usize
         }) {
             differ.push("drop hits");
         }
@@ -734,13 +747,16 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
         } else {
             None
         };
-        let b = shift_drawn(k.drawn[old_idx], &h, &plan, s, pow2, unsnapped);
+        let old = k.drawn[old_idx];
+        let b = shift_drawn(old, &h, &plan, s, pow2, unsnapped);
+        let rx = (a[0] + a[2]).abs().max((b[0] + b[2]).abs()).max(old[0].abs() + old[2].abs());
+        let ry = (a[1] + a[3]).abs().max((b[1] + b[3]).abs()).max(old[1].abs() + old[3].abs());
         if snap_off {
-            if on_grid { a != b } else { (0..4).any(|e| (a[e] - b[e]).abs() > 1e-4) }
+            if on_grid { a != b } else { !near_rect(a, b, [old[0], old[1], rx, ry], false) }
         } else if pow2 {
             a != b
         } else {
-            a[0] != b[0] || a[1] != b[1] || (a[2] - b[2]).abs() > 1e-4 || (a[3] - b[3]).abs() > 1e-4
+            a[0] != b[0] || a[1] != b[1] || !near_coord(a[2], b[2], rx) || !near_coord(a[3], b[3], ry)
         }
     });
     if drawn_differ || rt.paint.drawn_scale[r..r + len] != k.drawn_scale[o..o + len] || rt.paint.seen[r..r + len] != k.seen[o..o + len] {
@@ -751,7 +767,7 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
             let a = rt.scroll.sticky_frame[r + d];
             let sf = k.sticky_frame[o + d];
             let b = [sf[0], sf[1], sf[2] + plan.ddy, sf[3] + plan.ddy, sf[4], sf[5], sf[6] + plan.ddx, sf[7] + plan.ddx];
-            if pow2 { a != b } else { (0..8).any(|e| a[e] != b[e] && (a[e] - b[e]).abs() > 1e-4) }
+            if pow2 { a != b } else { (0..8).any(|e| a[e] != b[e] && !near_coord(a[e], b[e], sf[e])) }
         });
         if sticky_differ { differ.push("sticky frames"); }
     }
