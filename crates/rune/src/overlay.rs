@@ -1075,9 +1075,13 @@ impl OverlayCore {
             let rect = sizing::local_rect_for(at, self.options.placement, area, mode);
             let mut next = (rect[2], rect[3]);
             if stretched.any() && !matches!(self.options.placement, Some(OverlayPlacement::FullScreen)) {
-                let inset = wayland_layer::inset_for_placement(self.at, self.options.placement);
+                let insets = wayland_layer::span_insets_for_placement(
+                    self.at,
+                    self.options.placement,
+                    self.wayland_layer.span_insets,
+                );
                 let live_size = self.has_live_wayland_layer_surface().then_some(self.at.size);
-                let base = wayland_layer::stretched_base_size(stretched, next, live_size, Some(area), inset);
+                let base = wayland_layer::stretched_base_size(stretched, next, live_size, Some(area), insets);
                 if stretched.width { next.0 = base.0; }
                 if stretched.height { next.1 = base.1; }
             }
