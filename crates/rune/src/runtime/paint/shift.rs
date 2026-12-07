@@ -775,7 +775,7 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
     if now.glyphs[1] - now.glyphs[0] != was.glyphs[1] - was.glyphs[0] { differ.push("glyph count"); }
     if k.pages[range(now.pages)] != k.prev_pages[range(was.pages)] { differ.push("atlas pages"); }
     if k.images[range(now.images)] != k.prev_images[range(was.images)] { differ.push("held images"); }
-    if !differ.is_empty() {
+    if !differ.is_empty() && !(plan.mode == ShiftMode::Visible && rt.held_images_raced(was.images, &differ)) {
         let path = rt.tree.nodes[r].path.as_str();
         rt.paint.keep.record_mismatch(true, path, &differ);
     }
