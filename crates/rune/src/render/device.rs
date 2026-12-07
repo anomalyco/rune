@@ -124,7 +124,22 @@ impl Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_picked_once(mut instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
+    fn try_picked_once(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
+        let mut pending = Vec::new();
+        let result = Self::try_picked_once_locked(instance, surface, wanted, translucent, presented, &mut pending);
+        emit_device_fallbacks(pending);
+        result
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_picked_once_locked(
+        mut instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        wanted: wgpu::Features,
+        translucent: bool,
+        presented: bool,
+        pending: &mut Vec<(rune_core::diagnostic::DiagnosticCode, String)>,
+    ) -> Result<Gpu, String> {
         use crate::gpu::fallback::{self, Candidate, Effect, Event, Failure, Policy, State};
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
@@ -173,10 +188,12 @@ impl Gpu {
                         Ok((device, queue)) => {
                             let info = adapters[index].get_info();
                             let first_error = state.first_error().unwrap_or("");
-                            eprintln!(
-                                "rune: {} ({:?}) made no device ({first_error}); falling back to {} ({:?}, {:?})",
+                            let msg = format!(
+                                "{} ({:?}) made no device ({first_error}); falling back to {} ({:?}, {:?})",
                                 first_info.name, first_info.backend, info.name, info.backend, info.device_type
                             );
+                            eprintln!("rune: {msg}");
+                            pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
                             crate::native_surface::note_device(&device, draws_surfaces);
                             return Ok(Gpu::made(instance, adapters[index].clone(), device, queue, draws_surfaces));
                         }
@@ -190,7 +207,9 @@ impl Gpu {
                         if surface.is_none() && !widened && policy == Policy::Automatic && Self::is_direct_driver_instance(&instance) {
                             widened = true;
                             Self::mark_direct_vulkan_bypassed();
-                            eprintln!("rune: direct Vulkan driver made no device ({error}); retrying with all installed Vulkan drivers");
+                            let msg = format!("direct Vulkan driver made no device ({error}); retrying with all installed Vulkan drivers");
+                            eprintln!("rune: {msg}");
+                            pending.push((rune_core::diagnostic::DiagnosticCode::GpuDirectVulkanFallback, msg));
                             // Already holding `GPU_INIT`; build/fetch the unlimited instance directly.
                             instance = Self::wgpu_instance_on(Self::default_backends(), true);
                             let ordered;
@@ -689,6 +708,19 @@ impl Gpu {
     pub(super) fn enumerate_adapters_serialized(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         pollster::block_on(instance.enumerate_adapters(Self::default_backends()))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn emit_device_fallbacks(pending: Vec<(rune_core::diagnostic::DiagnosticCode, String)>) {
+    for (code, message) in pending {
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            code,
+            None,
+            &message,
+        );
     }
 }
 

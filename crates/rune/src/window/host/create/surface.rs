@@ -252,10 +252,7 @@ impl Host {
         let mode = match step {
             SurfaceStep::Replace { mode, switched_to_software } => {
                 if switched_to_software {
-                    eprintln!(
-                        "rune: the GPU device was lost {SURFACE_TRIES} times within {} minutes; falling back to the software adapter",
-                        crate::gpu::fallback::FORGIVE_LOSS.as_secs() / 60,
-                    );
+                    report_software_fallback(self.app.rt().window_key());
                 }
                 mode
             }
@@ -283,7 +280,7 @@ impl Host {
                 if let Some(w) = self.win.as_mut() { w.surface_retries.note_replace_failed(now); }
                 match self.win.as_ref().and_then(|w| w.surface_retries.retry(now, policy, software_available)) {
                     Some(at) => {
-                        eprintln!("rune: could not replace the window's GPU surface, trying again: {}", err.message);
+                        report_surface_replace_retry(self.app.rt().window_key(), &err.message);
                         if let Some(w) = self.win.as_mut() {
                             w.surface_ok = false;
                             w.backoff_step(BackoffEvent::At(at));
@@ -302,7 +299,7 @@ impl Host {
     /// surface go. An app sees `window_error` and can `open` the window again.
     pub(in crate::window) fn give_up_surface(&mut self, reason: String) -> bool {
         self.assert_no_live_frame_texture();
-        eprintln!("rune: {reason}");
+        report_surface_give_up(self.app.rt().window_key(), &reason);
         self.record_live_window_state();
         self.stop_showing();
         self.wind_down();
@@ -408,4 +405,85 @@ pub(in crate::window) fn install_gpu(
     terminal_loss.attach_gpu(&gpu);
     recover_wake.bind(active, terminal_loss, &gpu);
     *slot = Some((gpu, renderer));
+}
+
+fn report_software_fallback(window: Option<&str>) {
+    let msg = format!(
+        "the GPU device was lost {SURFACE_TRIES} times within {} minutes; falling back to the software adapter",
+        crate::gpu::fallback::FORGIVE_LOSS.as_secs() / 60,
+    );
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::GpuSoftwareFallback,
+        window,
+        &msg,
+    );
+}
+
+fn report_surface_replace_retry(window: Option<&str>, error: &str) {
+    let msg = format!("could not replace the window's GPU surface, trying again: {error}");
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::GpuSurfaceReplaceRetry,
+        window,
+        &msg,
+    );
+}
+
+fn report_surface_give_up(window: Option<&str>, reason: &str) {
+    eprintln!("rune: {reason}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Fatal,
+        rune_core::diagnostic::DiagnosticCode::GpuSurfaceGiveUp,
+        window,
+        reason,
+    );
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn surface_recovery_sites_emit_window_scoped_diagnostics() {
+        let tid = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _guard = crate::tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid {
+                sink.lock().unwrap().push(diag.clone());
+            }
+        });
+
+        report_software_fallback(Some("main"));
+        report_surface_replace_retry(Some("inspector"), "DXGI_ERROR_DEVICE_REMOVED");
+        report_surface_give_up(Some("main"), "the window's GPU surface was lost 3 times; giving up");
+
+        let list = seen.lock().unwrap();
+        assert_eq!(list.len(), 3);
+
+        assert_eq!(list[0].subsystem(), crate::DiagnosticSubsystem::Gpu);
+        assert_eq!(list[0].severity(), crate::DiagnosticSeverity::Degraded);
+        assert_eq!(list[0].code(), crate::DiagnosticCode::GpuSoftwareFallback);
+        assert_eq!(list[0].window(), Some("main"));
+        assert!(list[0].message().contains("falling back to the software adapter"));
+
+        assert_eq!(list[1].subsystem(), crate::DiagnosticSubsystem::Gpu);
+        assert_eq!(list[1].severity(), crate::DiagnosticSeverity::Error);
+        assert_eq!(list[1].code(), crate::DiagnosticCode::GpuSurfaceReplaceRetry);
+        assert_eq!(list[1].window(), Some("inspector"));
+        assert!(list[1].message().contains("DXGI_ERROR_DEVICE_REMOVED"));
+
+        assert_eq!(list[2].subsystem(), crate::DiagnosticSubsystem::Gpu);
+        assert_eq!(list[2].severity(), crate::DiagnosticSeverity::Fatal);
+        assert_eq!(list[2].code(), crate::DiagnosticCode::GpuSurfaceGiveUp);
+        assert_eq!(list[2].window(), Some("main"));
+        assert!(list[2].message().contains("giving up"));
+    }
 }

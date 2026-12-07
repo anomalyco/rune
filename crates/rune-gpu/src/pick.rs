@@ -597,7 +597,15 @@ fn log(pick: Pick, adapters: Option<usize>) -> Pick {
 
 /// A pick that found no adapter, said always: the device it was for won't be made.
 fn log_failure(error: &str) {
-    eprintln!("rune: no GPU: {error}");
+    let msg = format!("no GPU: {error}");
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::GpuNoAdapter,
+        None,
+        &msg,
+    );
 }
 
 fn gpu_log() -> bool {

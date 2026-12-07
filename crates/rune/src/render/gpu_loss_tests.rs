@@ -634,3 +634,99 @@ fn recover_wake_fires_once_across_mark_lost_notify_removed_and_destroy() {
     let _poll = rune_gpu::health::poll(&gpu2.device, wgpu::PollType::Poll);
     assert_eq!(wakes2.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn print_once_emits_uncaptured_error_diagnostics_mutes_at_cap_and_catches_hook_panic() {
+    let tid = std::thread::current().id();
+    let panic_tap = crate::tap_diagnostics(move |_| {
+        if std::thread::current().id() == tid {
+            panic!("simulated panicking diagnostic hook inside uncaptured-error path");
+        }
+    });
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _tap = crate::tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push(diag.clone());
+        }
+    });
+
+    let printed = std::sync::Mutex::new(super::Printed::default());
+    // Duplicate of first message is printed and emitted only once.
+    super::print_once(&printed, "err-0".into());
+    super::print_once(&printed, "err-0".into());
+    for i in 1..super::PRINTED {
+        super::print_once(&printed, format!("err-{i}"));
+    }
+    // Overflow beyond PRINTED emits one DiagnosticsMuted notice, then stays silent.
+    super::print_once(&printed, "err-overflow-1".into());
+    super::print_once(&printed, "err-overflow-2".into());
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), super::PRINTED + 1);
+    for (i, diag) in list[..super::PRINTED].iter().enumerate() {
+        assert_eq!(diag.subsystem(), crate::DiagnosticSubsystem::Gpu);
+        assert_eq!(diag.severity(), crate::DiagnosticSeverity::Error);
+        assert_eq!(diag.code(), crate::DiagnosticCode::GpuUncapturedError);
+        assert_eq!(diag.window(), None);
+        assert!(diag.message().contains(&format!("err-{i}")));
+    }
+    let mute = list.last().expect("mute diagnostic");
+    assert_eq!(mute.code(), crate::DiagnosticCode::DiagnosticsMuted);
+    assert_eq!(mute.severity(), crate::DiagnosticSeverity::Degraded);
+    assert!(mute.message().contains("distinct GPU errors went uncaptured"));
+    drop(list);
+    drop(panic_tap);
+}
+
+#[test]
+fn report_device_lost_skips_intentional_clean_drop_and_emits_unintentional_loss() {
+    let tid = std::thread::current().id();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _tap = crate::tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push(diag.clone());
+        }
+    });
+
+    super::report_device_lost(true, wgpu::DeviceLostReason::Destroyed, "clean window close");
+    super::report_device_lost(false, wgpu::DeviceLostReason::Unknown, "TDR reset");
+    super::report_device_lost(false, wgpu::DeviceLostReason::Destroyed, "   ");
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].subsystem(), crate::DiagnosticSubsystem::Gpu);
+    assert_eq!(list[0].severity(), crate::DiagnosticSeverity::Error);
+    assert_eq!(list[0].code(), crate::DiagnosticCode::GpuDeviceLost);
+    assert_eq!(list[0].window(), None);
+    assert_eq!(list[0].message(), "the GPU device was lost (Unknown): TDR reset");
+    assert_eq!(list[1].code(), crate::DiagnosticCode::GpuDeviceLost);
+    assert_eq!(list[1].message(), "the GPU device was lost (Destroyed)");
+}
+
+#[test]
+fn device_destroy_callback_emits_diagnostic_and_survives_panicking_hook() {
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let gpu = Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty())
+        .expect("display wgpu device");
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_cb = Arc::clone(&seen);
+    let _panic_tap = crate::tap_diagnostics(|diag| {
+        if diag.code() == crate::DiagnosticCode::GpuDeviceLost {
+            panic!("simulated panic in set_device_lost_callback diagnostic hook");
+        }
+    });
+    let _tap = crate::tap_diagnostics(move |diag| {
+        if diag.code() == crate::DiagnosticCode::GpuDeviceLost {
+            seen_cb.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    gpu.device.destroy();
+    let _poll = rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll);
+    assert!(gpu.is_lost());
+    assert!(seen.load(Ordering::SeqCst) >= 1, "expected GpuDeviceLost diagnostic on destroy");
+}
