@@ -1,0 +1,1 @@
+- Added `Menu::boundary(key)` in `rune-kit` to confine an open menu's surface flipping, clamping, and fitting to a keyed element via `El::anchored_in` (such as the safe area left free by system bars and an on-screen keyboard), leaving submenus and default window-bounded placement unchanged; passing `""` clears a previously set boundary (#4206; thanks `@pascalandr`).

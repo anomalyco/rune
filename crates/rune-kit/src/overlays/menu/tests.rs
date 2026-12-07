@@ -682,3 +682,64 @@ fn styled_menu_matches_headless_menu_roles_keys_and_disabled_skip() {
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.open, "Escape dismisses open menu");
 }
+
+#[test]
+fn boundary_keeps_open_menu_inside_keyed_area_and_empty_clears_it() {
+    #[derive(Clone, Copy)]
+    struct State {
+        boundary: Option<&'static str>,
+        clear_after: bool,
+        split: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut menu = Menu::new("m").open(true).at(20.0, 150.0);
+        if let Some(b) = s.boundary {
+            menu = menu.boundary(b);
+        }
+        if s.clear_after {
+            menu = menu.boundary("");
+        }
+        for i in 0..6 {
+            menu = menu.item(MenuItem::new(format!("Item {i}")).key(format!("m-item-{i}")));
+        }
+        let mut body = el().key("body").w_full().h_full().child(el().key("free").w_full().h(180.0));
+        if s.split {
+            menu.build_overlay(&k, &mut layer);
+        } else {
+            body = body.child(menu.build(&k, &mut layer));
+        }
+        root(body, layer)
+    }
+
+    fn menu_rect(state: State) -> [f32; 4] {
+        let rt = settled(state, view, (300.0, 300.0));
+        rt.elements()
+            .into_iter()
+            .find(|e| e.role == "menu")
+            .expect("open menu")
+            .rect
+    }
+
+    // Default (unset boundary): 6-item menu opened at y = 150 reaches below the 180 px area.
+    let unbounded = menu_rect(State { boundary: None, clear_after: false, split: false });
+    assert!(unbounded[1] + unbounded[3] > 180.5, "unbounded menu should extend below 180 px, got {unbounded:?}");
+
+    // With boundary("free"): stays inside the [0, 180] keyed area (via both build and build_overlay).
+    let bounded = menu_rect(State { boundary: Some("free"), clear_after: false, split: false });
+    assert!(bounded[1] >= -0.5, "bounded menu top should stay within boundary, got {bounded:?}");
+    assert!(bounded[1] + bounded[3] <= 180.5, "bounded menu bottom should stay within 180 px, got {bounded:?}");
+
+    let bounded_split = menu_rect(State { boundary: Some("free"), clear_after: false, split: true });
+    assert_eq!(bounded_split, bounded, "split build_overlay should apply the same boundary as build");
+
+    // Passing an empty string clears a previously configured boundary, restoring default placement.
+    let cleared = menu_rect(State { boundary: Some("free"), clear_after: true, split: false });
+    assert_eq!(cleared, unbounded, "empty boundary should restore default window clamping");
+
+    // A missing boundary key falls back to full-window placement.
+    let missing = menu_rect(State { boundary: Some("no-such-area"), clear_after: false, split: false });
+    assert_eq!(missing, unbounded, "missing boundary key should fall back to window clamping");
+}

@@ -164,6 +164,8 @@ pub struct Menu {
     look: Look,
     /// Keys given to separators, by entry index; the rest are keyed `sep{index}`.
     sep_keys: Vec<(usize, String)>,
+    /// Element keyed here bounds where the open menu may go (`El::anchored_in`).
+    boundary: Option<String>,
 }
 
 /// A menu's own padding, separator spacing, inner border and backdrop; `None` keeps the theme's.
@@ -205,6 +207,7 @@ impl Menu {
             secondary_repost: None,
             look: Look::default(),
             sep_keys: Vec::new(),
+            boundary: None,
         }
     }
     /// Accessible name for the open menu (`role="menu"`, ARIA `aria-label`), matching
@@ -368,6 +371,24 @@ impl Menu {
     /// A context menu: open at a window point (where the secondary press landed).
     pub fn at(mut self, x: f32, y: f32) -> Self {
         self.at = Some((x, y));
+        self
+    }
+    /// Keeps the open menu inside the element keyed `key` (intersected with the window) when it
+    /// flips, aligns, clamps, and fits ([`El::anchored_in`](rune::El::anchored_in)) — for example
+    /// the safe area left free by system bars and an on-screen keyboard. Submenus are unchanged.
+    ///
+    /// Passing an empty string clears any previously configured boundary and returns to clamping
+    /// against the full window (matching [`PopupList::boundary`](crate::PopupList::boundary)).
+    /// Falls back to the window when no element with `key` is mounted.
+    ///
+    /// ```
+    /// use rune_kit::Menu;
+    ///
+    /// let _menu = Menu::new("actions").boundary("safe-area");
+    /// ```
+    pub fn boundary(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.boundary = (!key.is_empty()).then_some(key);
         self
     }
     /// Presses outside and Escape close the menu. While open it holds keyboard focus.
@@ -598,8 +619,14 @@ impl Menu {
         });
         let return_to = self.focus_return.take().unwrap_or(anchor_key);
         let wheel_outside = self.modal_wheel_outside;
+        let boundary = self.boundary.take();
         let surface = self.surface(k, &tree, &mut subs).focus_return(return_to);
         push_anchored_modal(k, layer, dismiss, surface, &key, placement, gutter, wheel_outside);
+        if let Some(boundary) = boundary
+            && let Some(surface) = layer.pop()
+        {
+            layer.push(surface.anchored_in(boundary));
+        }
         layer.extend(subs);
     }
 
