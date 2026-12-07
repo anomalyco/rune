@@ -58,7 +58,10 @@ impl NodeLists {
             }
             if n.text.as_ref().is_some_and(|t| t.cold.live.is_some())
                 || n.cold.get().is_some_and(|c| !c.live.is_empty())
-                || n.vis.cold.get().is_some_and(|v| v.shader.as_ref().is_some_and(|s| s.has_live()))
+                || n.vis.cold.get().is_some_and(|v| {
+                    v.shader.as_ref().is_some_and(|s| s.has_live())
+                        || v.shape_builder.as_ref().is_some_and(|sb| sb.is_active())
+                })
             { put(8, i); }
         }
     }

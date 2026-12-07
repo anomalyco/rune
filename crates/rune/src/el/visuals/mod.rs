@@ -7,6 +7,7 @@ mod image;
 mod interaction;
 mod motion;
 mod paint;
+pub(crate) mod shape_builder;
 
 /// A CSS-style box shadow. Outer shadows draw behind the element; `inset` ones draw inside its
 /// shape, over the fill. A zero-blur, zero-offset outer shadow with a spread is a ring outside

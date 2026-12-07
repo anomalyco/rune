@@ -127,9 +127,7 @@ pub use text_spec::TextSpec;
 pub use text_spec::TextStroke;
 pub(crate) use tx::{Commit, FocusAsk, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
 pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
-#[cfg(test)]
-pub(crate) use visual::ShapeBuilder;
-pub(crate) use visual::{PaintContain, PassiveShapeMode, VisualFlags};
+pub(crate) use visual::{PaintContain, PassiveShapeMode, ShapeBuilder, VisualFlags};
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, RadialGradient};
 pub use visuals::{Outline, RadialRadius, Shadow};
@@ -562,6 +560,27 @@ pub fn canvas(shape: Shape) -> El {
 /// and the window's device `scale` on the frame it paints; size it like any element.
 pub fn canvas_with(build: impl Fn([f32; 2], f32) -> Shape + 'static) -> El {
     let mut e = base(FlexDirection::Row).shape_with(build);
+    e.role = RoleTag::IMAGE;
+    e
+}
+
+/// An element whose [`Shape`] follows a live, thread-safe [`LiveShape`](crate::LiveShape)
+/// handle without rebuilding or laying out the view; size it like any element.
+pub fn canvas_live(shape: &crate::LiveShape) -> El {
+    let mut e = base(FlexDirection::Row).live_shape(shape);
+    e.role = RoleTag::IMAGE;
+    e
+}
+
+/// An element whose [`Shape`] is built from its laid-out size `[width, height]` (in points),
+/// device `scale`, and a cleared, capacity-recycled [`Shape`] buffer whenever `(size, scale)`
+/// changes or `rev` is bumped via [`LiveRev::bump`](crate::LiveRev::bump); size it like any
+/// element.
+pub fn canvas_with_live(
+    rev: &crate::LiveRev,
+    build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static,
+) -> El {
+    let mut e = base(FlexDirection::Row).shape_with_live(rev, build);
     e.role = RoleTag::IMAGE;
     e
 }

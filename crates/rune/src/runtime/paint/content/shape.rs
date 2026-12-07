@@ -27,8 +27,8 @@ impl RuntimeCore {
         f(guard.host)
     }
 
-    /// Whether any mounted `El::shape_with_rev` node has a passive revision newer than its last
-    /// `Live` paint pass. O(1) when the tree has no versioned shapes.
+    /// Whether any mounted versioned shape (`El::shape_with_rev`, `El::shape_with_live`,
+    /// `El::live_shape`) has a revision newer than its last painted pass. O(1) when absent.
     #[inline]
     pub(crate) fn has_dirty_versioned_shape(&self) -> bool {
         self.tree.versioned_shape_nodes.iter().any(|&i| {
@@ -39,6 +39,61 @@ impl RuntimeCore {
                 .and_then(|vc| vc.shape_builder.as_ref())
                 .is_some_and(|sb| sb.is_dirty())
         })
+    }
+
+    /// Whether any mounted **active** live shape (`El::live_shape` / `El::shape_with_live`) has a
+    /// revision newer than its last painted pass. Passive `El::shape_with_rev` nodes are excluded
+    /// so quiet/speculative idle skips hold passive bumps unchanged.
+    #[inline]
+    pub(crate) fn has_dirty_active_shape(&self) -> bool {
+        self.tree.versioned_shape_nodes.iter().any(|&i| {
+            self.tree
+                .nodes
+                .get(i)
+                .and_then(|n| n.vis.cold.get())
+                .and_then(|vc| vc.shape_builder.as_ref())
+                .is_some_and(|sb| sb.is_dirty_active())
+        })
+    }
+
+    /// Whether a `loop_step` fast path must yield for a dirty shape under the current
+    /// [`crate::el::PassiveShapeMode`]: any versioned shape in `Live`, active shapes in `Hold`.
+    #[inline]
+    pub(in crate::runtime) fn has_dirty_shape_for_mode(&self) -> bool {
+        if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live {
+            self.has_dirty_versioned_shape()
+        } else {
+            self.has_dirty_active_shape()
+        }
+    }
+
+    /// Snapshots active shape revisions once before `prepare_cache_layers` and `keep_begin` so a
+    /// concurrent background-thread update cannot skew keys within a single `build()` pass.
+    #[inline]
+    pub(in crate::runtime::paint) fn begin_versioned_shape_frame(&self) {
+        if !self.tree.has_versioned_shapes() {
+            return;
+        }
+        for &i in &self.tree.versioned_shape_nodes {
+            if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
+                sb.begin_paint_frame();
+            }
+        }
+    }
+
+    /// Advances `last_painted_rev` for versioned shapes observed during this paint pass (`Live`
+    /// for passive shapes, `Live` or `Hold` for active `LiveShape` / `LiveRev`).
+    #[inline]
+    pub(in crate::runtime::paint) fn finish_versioned_shape_frame(&self) {
+        if !self.tree.has_versioned_shapes() {
+            return;
+        }
+        let mode = self.paint.passive_shape_mode;
+        for &i in &self.tree.versioned_shape_nodes {
+            if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
+                sb.mark_live_painted_in_frame(mode);
+            }
+        }
     }
 
     /// Repaints in [`crate::el::PassiveShapeMode::Live`] when a quiet/speculative step decided it

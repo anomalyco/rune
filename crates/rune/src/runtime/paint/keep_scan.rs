@@ -298,6 +298,7 @@ fn own_key_with(
     has_modal: bool,
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
+    rev_override: Option<u64>,
     i: usize,
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
@@ -313,14 +314,14 @@ fn own_key_with(
         && let Some(sb) = rt.tree.nodes[i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
         && sb.is_versioned()
     {
-        h.write_u64(sb.effective_rev(passive_shape_mode));
+        h.write_u64(rev_override.unwrap_or_else(|| sb.effective_rev(passive_shape_mode)));
     }
     h.finish()
 }
 
 #[inline]
 pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
-    let own = own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, i);
+    let own = own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i);
     let k = &rt.paint.keep;
     let fit = k.fits[i] && dynamic_ok_with(rt, ctx, i, &k.ranged);
     (own, fit)
@@ -387,14 +388,7 @@ pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize) {
 
 /// The per-node rows, dissolve flags and modal membership paint reads besides the node.
 pub(super) fn own_key(rt: &RuntimeCore, i: usize) -> u64 {
-    own_key_with(
-        rt,
-        rt.tree.has_dissolve,
-        rt.active_modal().is_some(),
-        rt.tree.has_versioned_shapes(),
-        rt.paint.passive_shape_mode,
-        i,
-    )
+    own_key_with(rt, rt.tree.has_dissolve, rt.active_modal().is_some(), rt.tree.has_versioned_shapes(), rt.paint.passive_shape_mode, None, i)
 }
 
 /// What a node's own fields say: paint reads nothing for it that changes without a new epoch
@@ -526,8 +520,17 @@ impl RuntimeCore {
         i: usize,
         delta: isize,
         new_insts: &[Instance],
+        spliced_rev: u64,
     ) {
-        let new_own = own_key(self, i);
+        let new_own = own_key_with(
+            self,
+            self.tree.has_dissolve,
+            self.active_modal().is_some(),
+            self.tree.has_versioned_shapes(),
+            self.paint.passive_shape_mode,
+            Some(spliced_rev),
+            i,
+        );
         let k = &mut self.paint.keep;
         if delta != 0 {
             for (r_idx, rec) in k.recs.iter_mut().enumerate() {
