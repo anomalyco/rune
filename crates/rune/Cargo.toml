@@ -264,7 +264,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-x11rb = { version = "0.13", optional = true, features = ["shape", "xinput", "randr", "allow-unsafe-code", "dl-libxcb"] }
+x11rb = { version = "0.13", optional = true, features = ["shape", "xinput", "randr", "dri3", "allow-unsafe-code", "dl-libxcb"] }
 xkbcommon-dl = "0.4.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]

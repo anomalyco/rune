@@ -33,9 +33,55 @@ fn drm_driver_links_give_their_kernel_driver_name() {
     assert_eq!(driver_name(Path::new("../../../../bus/pci/drivers/xe")).as_deref(), Some("xe"));
     assert_eq!(driver_name(Path::new("../../../../bus/pci/drivers/amdgpu")).as_deref(), Some("amdgpu"));
     assert_eq!(driver_name(Path::new("../../../../bus/platform/drivers/panthor")).as_deref(), Some("panthor"));
+    assert_eq!(driver_name(Path::new("../../../../bus/platform/drivers/v3d")).as_deref(), Some("v3d"));
     assert_eq!(driver_name(Path::new("../../../../bus/virtio/drivers/virtio_gpu")).as_deref(), Some("virtio_gpu"));
     assert_eq!(driver_name(Path::new("")), None);
     assert_eq!(driver_name(Path::new("/")), None);
+}
+
+#[test]
+fn compositor_device_from_links_handles_pci_soc_and_missing_targets() {
+    use super::{CompositorDevice, compositor_device_from_links};
+
+    // Standard PCI GPU (both links resolve).
+    assert_eq!(
+        compositor_device_from_links(
+            Some(Path::new("../../../0000:01:00.0")),
+            Some(Path::new("../../../../bus/pci/drivers/amdgpu")),
+        ),
+        Some(CompositorDevice {
+            pci: Some("0000:01:00.0".to_owned()),
+            driver: Some("amdgpu".to_owned()),
+        })
+    );
+
+    // Non-PCI SoC (e.g. Raspberry Pi 5 X11 DRI3 renderD128 -> v3d): pci is None, driver is kept.
+    assert_eq!(
+        compositor_device_from_links(
+            Some(Path::new("../../../1002000000.v3d")),
+            Some(Path::new("../../../../bus/platform/drivers/v3d")),
+        ),
+        Some(CompositorDevice {
+            pci: None,
+            driver: Some("v3d".to_owned()),
+        })
+    );
+
+    // PCI-only without a driver symlink still yields a device record.
+    assert_eq!(
+        compositor_device_from_links(Some(Path::new("../../../0000:00:02.0")), None),
+        Some(CompositorDevice {
+            pci: Some("0000:00:02.0".to_owned()),
+            driver: None,
+        })
+    );
+
+    // Neither link resolves -> None (triggers graceful fallback).
+    assert_eq!(compositor_device_from_links(None, None), None);
+    assert_eq!(
+        compositor_device_from_links(Some(Path::new("../../../simple-framebuffer.0")), Some(Path::new("/"))),
+        None
+    );
 }
 
 #[test]
