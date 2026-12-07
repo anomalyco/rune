@@ -1,6 +1,7 @@
 //! Parked paused player pool: keeps at most `PARKED_PLAYERS` native players for fast resume
 //! and evicts the oldest without dropping clip owners while holding the pool lock.
 
+use super::pip_state::{PipPhase, evictable_guard};
 use crate::lock::lock;
 use crate::video::phases::{Event, SEEK_PATIENCE, Settle, Stage, step};
 use crate::video::{Control, Kind, Shared};
@@ -23,8 +24,13 @@ static PARKED: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 /// - Paused videos in `Stage::Ready` with an in-flight `Settle::Seeking` are evictable when the
 ///   seek started while playing (`seek_from_play`, e.g. a resume seek or loop restart interrupted
 ///   by scrolling off-screen) or once it ages past [`SEEK_PATIENCE`].
-pub(in crate::video) fn evictable_with(c: &Control, seek_from_play: bool, now: Instant) -> bool {
-    if c.playing() || !c.stage.has_player() {
+pub(in crate::video) fn evictable_with(
+    c: &Control,
+    seek_from_play: bool,
+    pip: PipPhase,
+    now: Instant,
+) -> bool {
+    if !evictable_guard(!c.playing() && c.stage.has_player(), pip) {
         return false;
     }
     if c.kind != Kind::Video {
@@ -89,8 +95,9 @@ fn release_clips(clips: Vec<Arc<Shared>>, now: Instant) {
         let player = {
             let mut native = lock(&clip.native);
             let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
+            let pip = native.pip.phase();
             let mut ctl = lock(&clip.ctl);
-            if !evictable_with(&ctl, seek_from_play, now) {
+            if !evictable_with(&ctl, seek_from_play, pip, now) {
                 continue;
             }
             step(&mut ctl, Event::Parked);
@@ -149,9 +156,10 @@ fn take_other_parked_videos_inner(active: &Arc<Shared>, remove_active: bool, now
             let action = match clip.native.try_lock() {
                 Ok(native) => {
                     let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
+                    let pip = native.pip.phase();
                     match clip.ctl.try_lock() {
-                        Ok(c) if evictable_with(&c, seek_from_play, now) => Action::Release,
-                        Ok(c) if c.playing() => Action::DropFromList,
+                        Ok(c) if evictable_with(&c, seek_from_play, pip, now) => Action::Release,
+                        Ok(c) if c.playing() || pip.pins_player() => Action::DropFromList,
                         Ok(c) if !c.stage.has_player() => Action::DropFromList,
                         // Fresh paused seek/step or currently locked: leave parked so it is
                         // neither torn down mid-turn nor forgotten.
@@ -189,8 +197,11 @@ fn take_other_parked_videos_inner(active: &Arc<Shared>, remove_active: bool, now
 /// Parks `shared` and returns the clips to release: the oldest past `PARKED_PLAYERS`. A clip
 /// that plays again (before its next pull unparks it) leaves the list and is never released.
 pub(in crate::video) fn parked_with(shared: &Arc<Shared>) -> Vec<Arc<Shared>> {
-    // A clip being edited on another thread right now counts as playing.
-    let playing = |clip: &Shared| clip.ctl.try_lock().map_or(true, |c| c.playing());
+    // A clip being edited on another thread or pinned by PiP counts as active (never evicted).
+    let pinned = |clip: &Shared| {
+        clip.native.try_lock().map_or(true, |n| n.pip.pins_player())
+            || clip.ctl.try_lock().map_or(true, |c| c.playing())
+    };
     // Every upgrade outlives PARKED: dropping the last owner here would run the clip's
     // destructor, its app waker captures possibly playing another parked clip and re-entering
     // unpark. The buffer is taken out for the pass, so it keeps its capacity and a pass over a
@@ -199,7 +210,7 @@ pub(in crate::video) fn parked_with(shared: &Arc<Shared>) -> Vec<Arc<Shared>> {
     let mut parked = lock(&PARKED);
     parked.retain(|w| match w.upgrade() {
         Some(clip) => {
-            let keep = Arc::ptr_eq(&clip, shared) || !playing(&clip);
+            let keep = Arc::ptr_eq(&clip, shared) || !pinned(&clip);
             held.push(clip);
             #[cfg(test)]
             kept();

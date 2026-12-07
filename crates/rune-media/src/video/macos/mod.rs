@@ -3,6 +3,8 @@
 
 mod asset;
 mod park;
+mod pip;
+mod pip_state;
 mod playback;
 mod port;
 mod probe;
@@ -12,6 +14,7 @@ pub(super) use asset::extension;
 #[cfg(test)]
 pub(crate) use asset::test_frames;
 pub(super) use asset::{decode, open_thumbnails, probe};
+pub(super) use pip::{can_enter_picture_in_picture, exit_picture_in_picture, is_picture_in_picture, request_picture_in_picture};
 pub(super) use self::probe::probe_info;
 #[cfg(test)]
 pub(super) use park::{
@@ -54,6 +57,7 @@ pub(crate) struct Native {
     /// Consecutive in-place `AVPlayer` recreations carried across the teardown frame so a corrupt
     /// local video hits `MAX_STALL_RECREATES` instead of looping forever.
     pub(super) pending_recreates: u8,
+    pub(super) pip: Arc<pip::PipSlot>,
 }
 
 /// Audio AVFoundation can't read, decoded once on the load worker (or a headless probe) to a WAV
@@ -124,6 +128,7 @@ pub(super) struct Objects {
     pub(super) end_observer: Option<Retained<objc2::runtime::AnyObject>>,
     /// Set when `item` posts `AVPlayerItemDidPlayToEndTimeNotification`; cleared on seek/start.
     pub(super) ended: Arc<AtomicBool>,
+    pip: Option<pip::PipController>,
 }
 
 impl Player {
@@ -518,7 +523,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         }
         turn::reconcile(&mut c, &mut Av::new(shared, &mut native, Some(mtm), None), now);
         let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
-        (c.playing(), park::evictable_with(&c, seek_from_play, now))
+        (c.playing(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now))
     };
     drop(native);
     // Register paused clips immediately so ones scrolled off screen (never pulled again) are
@@ -621,10 +626,13 @@ pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
 /// `live`: the player's own position is the one to read (`Control::live`).
 #[allow(unsafe_code)]
 pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
-    if !live || shared.kind != Kind::Audio || MainThreadMarker::new().is_none() {
+    if !live || MainThreadMarker::new().is_none() {
         return None;
     }
     let native = shared.native.try_lock().ok()?;
+    if shared.kind != Kind::Audio && !native.pip.is_active() {
+        return None;
+    }
     let p = native.player.as_ref()?;
     // SAFETY: on the main thread (checked above) under `shared.native` lock; `player` is a live `AVPlayer`.
     let time = asset::seconds(unsafe { p.objects.as_ref()?.player.currentTime() });
@@ -662,7 +670,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
         let turn = turn::turn(&mut c, &mut av, now);
         (turn, av.asked, av.recreate, av.resume_at)
     };
-    if recreate && c.playing() && !c.failed() && MainThreadMarker::new().is_some() {
+    if recreate && !native.pip.pins_player() && c.playing() && !c.failed() && MainThreadMarker::new().is_some() {
         let old = native.player.take();
         if let Some(p) = &old {
             native.pending_recreates = p.stalls.recreates();
@@ -709,7 +717,7 @@ fn finish(
         Turn::Loading => true,
         Turn::Finished => {
             let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
-            let (active, should_park) = (c.active(), park::evictable_with(&c, seek_from_play, now));
+            let (active, should_park) = (c.active(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now));
             drop(c);
             drop(native);
             if should_park { park::park(shared) } else { park::unpark(shared) }

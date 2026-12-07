@@ -498,39 +498,71 @@ impl Player {
         }
     }
 
-    /// Requests browser Picture-in-Picture for this video clip on web (`wasm32`, `web-video`).
+    /// Whether this video clip can enter Picture-in-Picture on the current platform.
     ///
-    /// Dispatches `HTMLVideoElement.requestPictureInPicture()` synchronously so calling it from a
-    /// click or key handler preserves transient user activation, lazily creating the detached
-    /// `<video>` element when needed. Missing APIs, disabled Picture-in-Picture, audio clips,
-    /// headless runs, failed clips, and rejected promises are ignored without panicking.
+    /// - **macOS:** `true` when `AVPictureInPictureController.isPictureInPictureSupported` is
+    ///   enabled, the clip is a non-failed video in a windowed run, and its lazily attached
+    ///   controller currently reports `isPictureInPicturePossible`. Stays `true` while active if
+    ///   the controller remains possible so toggle controls can stay visible.
+    /// - **Web (`wasm32`, `web-video`):** `true` when `document.pictureInPictureEnabled` is
+    ///   `true`, `video.disablePictureInPicture` is not set, and `requestPictureInPicture` is
+    ///   exposed.
+    /// - Always `false` on unsupported platforms (Windows, Linux, web without `web-video`), for
+    ///   [`Player::audio`], in headless runs, and on failed clips.
+    pub fn can_enter_picture_in_picture(&self) -> bool {
+        #[cfg(any(target_os = "macos", all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            backend::can_enter_picture_in_picture(&self.shared)
+        }
+        #[cfg(not(any(target_os = "macos", all(target_arch = "wasm32", feature = "web-video"))))]
+        {
+            false
+        }
+    }
+
+    /// Requests Picture-in-Picture for this video clip on macOS (`AVKit`) and web (`wasm32`,
+    /// `web-video`).
     ///
-    /// No-op on non-web platforms.
+    /// - **macOS:** attaches an `AVPictureInPictureController` to the clip's existing `AVPlayer`
+    ///   session so playback, audio, and position carry over continuously while the floating
+    ///   system window is open (even when the inline view stops drawing). If the controller is
+    ///   still preparing, the request starts automatically once `isPictureInPicturePossible` turns
+    ///   `true`. Playback is pinned against parked-player eviction and inline stall recreation
+    ///   while Picture-in-Picture is starting or active.
+    /// - **Web (`wasm32`, `web-video`):** dispatches `HTMLVideoElement.requestPictureInPicture()`
+    ///   synchronously so calling it from a click or key handler preserves transient user
+    ///   activation, lazily creating the detached `<video>` element when needed.
+    ///
+    /// Missing APIs, disabled Picture-in-Picture, audio clips, headless runs, failed clips, and
+    /// rejected promises are ignored without panicking. No-op on unsupported platforms.
     pub fn request_picture_in_picture(&self) {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(any(target_os = "macos", all(target_arch = "wasm32", feature = "web-video")))]
         backend::request_picture_in_picture(&self.shared);
     }
 
-    /// Exits browser Picture-in-Picture if this clip's `<video>` element is currently the active
-    /// Picture-in-Picture element. Missing APIs and rejected promises are ignored cleanly.
+    /// Exits Picture-in-Picture if this video clip is currently active (or cancels a pending start
+    /// request on macOS). Supported on macOS (`AVKit`) and web (`wasm32`, `web-video`).
     ///
-    /// No-op on non-web platforms or for [`Player::audio`].
+    /// Missing APIs and rejected promises are ignored cleanly. No-op on unsupported platforms or
+    /// for [`Player::audio`].
     pub fn exit_picture_in_picture(&self) {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(any(target_os = "macos", all(target_arch = "wasm32", feature = "web-video")))]
         backend::exit_picture_in_picture(&self.shared);
     }
 
-    /// Whether this video clip is currently in browser Picture-in-Picture mode.
+    /// Whether this video clip is currently in Picture-in-Picture mode on macOS (`AVKit`) or web
+    /// (`wasm32`, `web-video`).
     ///
-    /// Updated from `enterpictureinpicture` and `leavepictureinpicture` events (never
-    /// optimistically), waking views when state changes. Always `false` on non-web platforms or
-    /// for [`Player::audio`].
+    /// Updated from `AVPictureInPictureControllerDelegate` callbacks on macOS and
+    /// `enterpictureinpicture` / `leavepictureinpicture` events on web (never optimistically),
+    /// waking views when state changes. Always `false` on unsupported platforms, in headless runs,
+    /// or for [`Player::audio`].
     pub fn is_picture_in_picture(&self) -> bool {
-        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        #[cfg(any(target_os = "macos", all(target_arch = "wasm32", feature = "web-video")))]
         {
             backend::is_picture_in_picture(&self.shared)
         }
-        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        #[cfg(not(any(target_os = "macos", all(target_arch = "wasm32", feature = "web-video"))))]
         {
             false
         }

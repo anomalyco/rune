@@ -167,6 +167,7 @@ fn stall_tracker_nudges_recreates_with_cap_and_ignores_remote_buffering() {
         raw_item_time: Some(current),
         duration: 71.0,
         did_play_to_end: false,
+        pip_active: false,
         now,
     };
 
@@ -483,6 +484,7 @@ impl Port for MockAv {
                     raw_item_time: self.last_raw_item_time,
                     duration: self.meta.duration,
                     did_play_to_end: self.ended,
+                    pip_active: false,
                     now: self.now,
                 }) {
                     StallAction::None => {}
@@ -514,6 +516,7 @@ impl Port for MockAv {
                     raw_item_time: self.last_raw_item_time,
                     duration: self.meta.duration,
                     did_play_to_end: self.ended,
+                    pip_active: false,
                     now: self.now,
                 }) {
                     StallAction::Recreate => {
@@ -954,7 +957,7 @@ fn floor_query_selection_backward_seek_early_unlock_and_preroll_cap() {
         let a = tracker.observe(StallSample {
             is_local_video: true, desired_rate: 1.0, current: 0.0,
             raw_item_time: Some(-100.0 + i as f64 * 0.1), duration: 60.0,
-            did_play_to_end: false, now: t0 + Duration::from_millis(i * 100),
+            did_play_to_end: false, pip_active: false, now: t0 + Duration::from_millis(i * 100),
         });
         assert_eq!(a, StallAction::None);
     }
@@ -962,7 +965,7 @@ fn floor_query_selection_backward_seek_early_unlock_and_preroll_cap() {
     assert_eq!(
         tracker.observe(StallSample {
             is_local_video: true, desired_rate: 1.0, current: 0.0, raw_item_time: Some(-90.0),
-            duration: 60.0, did_play_to_end: false, now: after,
+            duration: 60.0, did_play_to_end: false, pip_active: false, now: after,
         }),
         StallAction::Recreate
     );

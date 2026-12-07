@@ -434,6 +434,23 @@ pub(super) fn classify_pip_access(
     classify_element_access(playback_enabled, failed, has_element)
 }
 
+/// Whether a web clip can enter Picture-in-Picture given DOM capability flags.
+pub(super) const fn can_enter_pip(
+    kind: Kind,
+    playback_enabled: bool,
+    failed: bool,
+    doc_pip_enabled: bool,
+    video_pip_disabled: bool,
+    has_request_method: bool,
+) -> bool {
+    matches!(kind, Kind::Video)
+        && playback_enabled
+        && !failed
+        && doc_pip_enabled
+        && !video_pip_disabled
+        && has_request_method
+}
+
 /// Updates cached Picture-in-Picture state from a browser event, returning `true` when it changed.
 pub(super) fn apply_pip_state(current: &mut bool, active: bool) -> bool {
     if *current == active {

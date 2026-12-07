@@ -445,6 +445,53 @@ pub(in super::super) fn active_text_cue(shared: &Shared) -> Option<String> {
     super::state::join_active_cues(crate::lock::lock(&shared.native).tracks.active_cues())
 }
 
+fn has_request_pip_method(video: Option<&web_sys::HtmlVideoElement>, window: &web_sys::Window) -> bool {
+    if let Some(video) = video {
+        return js_sys::Reflect::get(video.as_ref(), &JsValue::from_str("requestPictureInPicture"))
+            .ok()
+            .is_some_and(|v| v.is_instance_of::<js_sys::Function>());
+    }
+    let Ok(ctor) = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("HTMLVideoElement")) else {
+        return false;
+    };
+    let Ok(proto) = js_sys::Reflect::get(&ctor, &JsValue::from_str("prototype")) else {
+        return false;
+    };
+    js_sys::Reflect::get(&proto, &JsValue::from_str("requestPictureInPicture"))
+        .ok()
+        .is_some_and(|v| v.is_instance_of::<js_sys::Function>())
+}
+
+pub(in super::super) fn can_enter_picture_in_picture(shared: &Shared) -> bool {
+    let Some(window) = web_sys::window() else { return false };
+    let Some(document) = window.document() else { return false };
+    let doc_pip_enabled = js_sys::Reflect::get(
+        document.as_ref(),
+        &JsValue::from_str("pictureInPictureEnabled"),
+    )
+    .ok()
+    .and_then(|v| v.as_bool())
+        == Some(true);
+    let native = crate::lock::lock(&shared.native);
+    let failed = crate::lock::lock(&shared.ctl).failed();
+    let video = native.element.as_ref().and_then(|el| el.video.as_ref());
+    let video_pip_disabled = video.is_some_and(|v| {
+        js_sys::Reflect::get(v.as_ref(), &JsValue::from_str("disablePictureInPicture"))
+            .ok()
+            .and_then(|val| val.as_bool())
+            == Some(true)
+    });
+    let has_request = has_request_pip_method(video, &window);
+    super::state::can_enter_pip(
+        shared.kind,
+        super::super::playback_enabled(),
+        failed,
+        doc_pip_enabled,
+        video_pip_disabled,
+        has_request,
+    )
+}
+
 pub(in super::super) fn request_picture_in_picture(shared: &Arc<Shared>) {
     let video = {
         let native = crate::lock::lock(&shared.native);

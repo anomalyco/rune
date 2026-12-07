@@ -371,6 +371,9 @@ pub(in crate::video) struct StallSample {
     pub(in crate::video) raw_item_time: Option<f64>,
     pub(in crate::video) duration: f64,
     pub(in crate::video) did_play_to_end: bool,
+    /// True while native Picture-in-Picture is starting, active, or stopping so unpolled inline
+    /// frames or user-paused PiP playback never trigger nudge/recreate recovery.
+    pub(in crate::video) pip_active: bool,
     pub(in crate::video) now: Instant,
 }
 
@@ -447,6 +450,10 @@ impl StallTracker {
 
     /// Evaluates the latest playback snapshot and returns whether to nudge or recreate.
     pub(in crate::video) fn observe(&mut self, sample: StallSample) -> StallAction {
+        if sample.pip_active {
+            self.note_seek_started();
+            return StallAction::None;
+        }
         if !sample.is_local_video
             || sample.desired_rate <= 0.0
             || !sample.current.is_finite()
