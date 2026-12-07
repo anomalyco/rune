@@ -167,6 +167,11 @@ impl DiffState {
         self.line_h.set(if h > 0.0 { h } else { LINE_H });
     }
 
+    /// Explicit file header band height from the view, or `None` to use `HEADER_H * text_scale`.
+    pub(crate) fn set_header_height(&self, h: Option<f32>) {
+        self.header_h.set(h.and_then(|v| v.is_finite().then(|| if v > 0.0 { v } else { 0.0 })));
+    }
+
     pub(crate) fn set_text_scale(&self, s: f32) {
         self.text_scale.set(s);
     }
@@ -189,8 +194,8 @@ impl DiffState {
         }
     }
 
-    fn header_h(&self) -> f32 {
-        HEADER_H * self.text_scale.get()
+    pub(crate) fn header_h(&self) -> f32 {
+        self.header_h.get().unwrap_or_else(|| HEADER_H * self.text_scale.get())
     }
 
     pub(crate) fn view_width(&self) -> f32 {
@@ -232,7 +237,7 @@ impl DiffState {
     /// The visible file's header has scrolled above the viewport's top, so a copy of it sticks
     /// there.
     pub(crate) fn sticky(&self) -> Option<usize> {
-        if self.files.is_empty() || self.visible_rows.is_empty() {
+        if self.files.is_empty() || self.visible_rows.is_empty() || self.header_h() <= 0.0 {
             return None;
         }
         let f = self.visible;

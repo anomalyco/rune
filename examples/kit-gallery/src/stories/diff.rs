@@ -180,6 +180,7 @@ pub(super) fn custom(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
 
     let mut view = DiffView::new(|s: &G| &s.diff_custom, |s: &mut G| &mut s.diff_custom).key("diff-custom");
     if custom_header {
+        let header_bg = c.layer_01;
         let muted = c.text_muted;
         let base = c.text_base;
         let faint = c.text_faint;
@@ -209,6 +210,7 @@ pub(super) fn custom(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                 .key(format!("custom-hdr-{f}"))
                 .w_full()
                 .h_full()
+                .fill(header_bg)
                 .px(10.0)
                 .gap(8.0)
                 .items_center()
