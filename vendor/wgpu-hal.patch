@@ -1543,7 +1543,7 @@ index 63fb313..37d4c85 100644
  
              if fence_value >= value {
 diff --git a/src/dx12/instance.rs b/src/dx12/instance.rs
-index fdb63bc..62e0a77 100644
+index fdb63bc..90f0874 100644
 --- a/src/dx12/instance.rs
 +++ b/src/dx12/instance.rs
 @@ -44,7 +44,8 @@ impl crate::Instance for super::Instance {
@@ -1556,7 +1556,7 @@ index fdb63bc..62e0a77 100644
              }
          }
  
-@@ -187,3 +188,37 @@ impl crate::Instance for super::Instance {
+@@ -187,3 +188,51 @@ impl crate::Instance for super::Instance {
              .collect()
      }
  }
@@ -1574,6 +1574,20 @@ index fdb63bc..62e0a77 100644
 +        adapter: &Dxgi::IDXGIAdapter1,
 +    ) -> Option<crate::ExposedAdapter<super::Api>> {
 +        use windows::core::Interface as _;
++        let desc = unsafe { adapter.GetDesc1() }.ok()?;
++        if unsafe {
++            self.factory
++                .EnumAdapterByLuid::<Dxgi::IDXGIAdapter>(desc.AdapterLuid)
++        }
++        .is_err()
++        {
++            log::warn!(
++                "Skipping DXGI adapter LUID ({:#x}, {:#x}) absent from instance factory",
++                desc.AdapterLuid.HighPart,
++                desc.AdapterLuid.LowPart,
++            );
++            return None;
++        }
 +        if !auxil::dxgi::factory::should_keep_adapter(adapter) {
 +            return None;
 +        }
@@ -1595,7 +1609,7 @@ index fdb63bc..62e0a77 100644
 +    }
 +}
 diff --git a/src/dx12/mod.rs b/src/dx12/mod.rs
-index 285d635..67e5ef4 100644
+index 285d635..9d01311 100644
 --- a/src/dx12/mod.rs
 +++ b/src/dx12/mod.rs
 @@ -92,7 +92,7 @@ mod suballocation;
@@ -2037,10 +2051,33 @@ index 285d635..67e5ef4 100644
  }
  
  impl crate::DynFence for Fence {}
-@@ -1466,6 +1803,24 @@ fn map_surface_color_space(
+@@ -1466,6 +1803,47 @@ fn map_surface_color_space(
      }
  }
  
++/// Rune: checks that `factory` can resolve `adapter_luid` via `EnumAdapterByLuid` before
++/// swap-chain creation, preventing a Windows 11 `dxgi.dll` null-pointer dereference at
++/// `CDXGIBaseAdapter::InternalGetAdapterDesc+0x0` (read of `0x2B4`) when `GetDeviceAdapter`
++/// ignores a `DXGI_ERROR_NOT_FOUND` result and leaves `m_pAdapter = NULL`.
++pub fn ensure_factory_has_adapter_luid(
++    factory: &Dxgi::IDXGIFactory4,
++    adapter_luid: Foundation::LUID,
++) -> Result<(), crate::SurfaceError> {
++    match unsafe { factory.EnumAdapterByLuid::<Dxgi::IDXGIAdapter>(adapter_luid) } {
++        Ok(_) => Ok(()),
++        Err(err) => {
++            log::error!(
++                "DXGI factory lacks adapter LUID ({:#x}, {:#x}); refusing swap chain creation: {err}",
++                adapter_luid.HighPart,
++                adapter_luid.LowPart,
++            );
++            Err(crate::SurfaceError::Other(
++                "DXGI factory does not contain device adapter",
++            ))
++        }
++    }
++}
++
 +/// Rune: computes DXGI swap-chain creation / resize flags for `present_mode`.
 +///
 +/// Only enables `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` when `PresentMode::Immediate` is requested
@@ -2062,7 +2099,7 @@ index 285d635..67e5ef4 100644
  impl crate::Surface for Surface {
      type A = Api;
  
-@@ -1474,16 +1829,9 @@ impl crate::Surface for Surface {
+@@ -1474,16 +1852,9 @@ impl crate::Surface for Surface {
          device: &Device,
          config: &crate::SurfaceConfiguration,
      ) -> Result<(), crate::SurfaceError> {
@@ -2082,7 +2119,7 @@ index 285d635..67e5ef4 100644
  
          // While `configure`s contract ensures that no work on the GPU's main queues
          // are in flight, we still need to wait for the present queue to be idle.
-@@ -1500,7 +1848,17 @@ impl crate::Surface for Surface {
+@@ -1500,7 +1871,17 @@ impl crate::Surface for Surface {
          // For high latency extra buffers seems excessive, so go with a minimum of 3 and beyond that add 1.
          let swap_chain_buffer = (config.maximum_frame_latency + 1).min(16);
  
@@ -2101,7 +2138,7 @@ index 285d635..67e5ef4 100644
              //Note: this path doesn't properly re-initialize all of the things
              Some(sc) => {
                  let raw = unsafe { sc.release_resources() };
-@@ -1535,7 +1893,9 @@ impl crate::Surface for Surface {
+@@ -1535,13 +1916,23 @@ impl crate::Surface for Surface {
                      BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
                      BufferCount: swap_chain_buffer,
                      Scaling: Dxgi::DXGI_SCALING_STRETCH,
@@ -2111,8 +2148,56 @@ index 285d635..67e5ef4 100644
 +                    SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                      Flags: flags.0 as u32,
                  };
++                // Rune: Windows 11 dxgi.dll (`CDXGISwapChain::CDXGISwapChain` ->
++                // `CDXGIFactory::GetDeviceAdapter`) resolves `device.GetAdapterLuid()` with
++                // `EnumAdapterByLuid` and ignores failure, leaving `m_pAdapter = NULL`;
++                // `UpgradeSwapEffect` then calls `CDXGIBaseAdapter::InternalGetAdapterDesc(NULL)`
++                // (fatal 0xC0000005 reading 0x2B4). Fail cleanly before entering DXGI when the
++                // target factory cannot resolve the device's adapter LUID.
++                let adapter_luid = unsafe { device.raw.GetAdapterLuid() };
                  let swap_chain1 = match self.target {
-@@ -1700,8 +2060,10 @@ impl crate::Surface for Surface {
+                     SurfaceTarget::Visual(_)
+                     | SurfaceTarget::VisualFromWndHandle { .. }
+                     | SurfaceTarget::SwapChainPanel(_) => {
++                        ensure_factory_has_adapter_luid(&self.factory, adapter_luid)?;
+                         profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
+                         unsafe {
+                             self.factory.CreateSwapChainForComposition(
+@@ -1555,19 +1946,24 @@ impl crate::Surface for Surface {
+                         profiling::scope!(
+                             "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
+                         );
++                        let factory_media = self
++                            .factory_media
++                            .as_ref()
++                            .ok_or(crate::SurfaceError::Other("IDXGIFactoryMedia not found"))?;
++                        if let Ok(factory4) = factory_media.cast::<Dxgi::IDXGIFactory4>() {
++                            ensure_factory_has_adapter_luid(&factory4, adapter_luid)?;
++                        }
+                         unsafe {
+-                            self.factory_media
+-                                .as_ref()
+-                                .ok_or(crate::SurfaceError::Other("IDXGIFactoryMedia not found"))?
+-                                .CreateSwapChainForCompositionSurfaceHandle(
+-                                    &device.present_queue,
+-                                    Some(handle),
+-                                    &desc,
+-                                    None,
+-                                )
++                            factory_media.CreateSwapChainForCompositionSurfaceHandle(
++                                &device.present_queue,
++                                Some(handle),
++                                &desc,
++                                None,
++                            )
+                         }
+                     }
+                     SurfaceTarget::WndHandle(hwnd) => {
++                        ensure_factory_has_adapter_luid(&self.factory, adapter_luid)?;
+                         profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
+                         unsafe {
+                             self.factory.CreateSwapChainForHwnd(
+@@ -1700,8 +2096,10 @@ impl crate::Surface for Surface {
              waitable,
              acquired_count: 0,
              present_mode: config.present_mode,
@@ -2123,7 +2208,7 @@ index 285d635..67e5ef4 100644
          });
  
          Ok(())
-@@ -1768,6 +2130,34 @@ impl crate::Surface for Surface {
+@@ -1768,6 +2166,34 @@ impl crate::Surface for Surface {
      }
  }
  
@@ -2158,7 +2243,7 @@ index 285d635..67e5ef4 100644
  impl crate::Queue for Queue {
      type A = Api;
  
-@@ -1777,12 +2167,20 @@ impl crate::Queue for Queue {
+@@ -1777,12 +2203,20 @@ impl crate::Queue for Queue {
          _surface_textures: &[&Texture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
      ) -> Result<(), crate::DeviceError> {
@@ -2183,7 +2268,7 @@ index 285d635..67e5ef4 100644
          // Drain caller-staged waits before ExecuteCommandLists so the
          // GPU queue blocks on each foreign signal before running our
          // command lists. D3D12 queue commands are FIFO - Wait calls
-@@ -1790,25 +2188,68 @@ impl crate::Queue for Queue {
+@@ -1790,25 +2224,68 @@ impl crate::Queue for Queue {
          {
              let mut waits = self.pending_waits.lock();
              for (fence, value) in waits.drain(..) {
@@ -2257,7 +2342,7 @@ index 285d635..67e5ef4 100644
              }
          }
  
-@@ -1838,9 +2279,24 @@ impl crate::Queue for Queue {
+@@ -1838,9 +2315,24 @@ impl crate::Queue for Queue {
          };
  
          profiling::scope!("IDXGISwapchain3::Present");
@@ -2285,7 +2370,7 @@ index 285d635..67e5ef4 100644
  
          Ok(())
      }
-@@ -1851,18 +2307,51 @@ impl crate::Queue for Queue {
+@@ -1851,18 +2343,51 @@ impl crate::Queue for Queue {
      }
  
      unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {

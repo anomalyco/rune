@@ -1803,6 +1803,29 @@ fn map_surface_color_space(
     }
 }
 
+/// Rune: checks that `factory` can resolve `adapter_luid` via `EnumAdapterByLuid` before
+/// swap-chain creation, preventing a Windows 11 `dxgi.dll` null-pointer dereference at
+/// `CDXGIBaseAdapter::InternalGetAdapterDesc+0x0` (read of `0x2B4`) when `GetDeviceAdapter`
+/// ignores a `DXGI_ERROR_NOT_FOUND` result and leaves `m_pAdapter = NULL`.
+pub fn ensure_factory_has_adapter_luid(
+    factory: &Dxgi::IDXGIFactory4,
+    adapter_luid: Foundation::LUID,
+) -> Result<(), crate::SurfaceError> {
+    match unsafe { factory.EnumAdapterByLuid::<Dxgi::IDXGIAdapter>(adapter_luid) } {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            log::error!(
+                "DXGI factory lacks adapter LUID ({:#x}, {:#x}); refusing swap chain creation: {err}",
+                adapter_luid.HighPart,
+                adapter_luid.LowPart,
+            );
+            Err(crate::SurfaceError::Other(
+                "DXGI factory does not contain device adapter",
+            ))
+        }
+    }
+}
+
 /// Rune: computes DXGI swap-chain creation / resize flags for `present_mode`.
 ///
 /// Only enables `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` when `PresentMode::Immediate` is requested
@@ -1898,10 +1921,18 @@ impl crate::Surface for Surface {
                     SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                     Flags: flags.0 as u32,
                 };
+                // Rune: Windows 11 dxgi.dll (`CDXGISwapChain::CDXGISwapChain` ->
+                // `CDXGIFactory::GetDeviceAdapter`) resolves `device.GetAdapterLuid()` with
+                // `EnumAdapterByLuid` and ignores failure, leaving `m_pAdapter = NULL`;
+                // `UpgradeSwapEffect` then calls `CDXGIBaseAdapter::InternalGetAdapterDesc(NULL)`
+                // (fatal 0xC0000005 reading 0x2B4). Fail cleanly before entering DXGI when the
+                // target factory cannot resolve the device's adapter LUID.
+                let adapter_luid = unsafe { device.raw.GetAdapterLuid() };
                 let swap_chain1 = match self.target {
                     SurfaceTarget::Visual(_)
                     | SurfaceTarget::VisualFromWndHandle { .. }
                     | SurfaceTarget::SwapChainPanel(_) => {
+                        ensure_factory_has_adapter_luid(&self.factory, adapter_luid)?;
                         profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
                         unsafe {
                             self.factory.CreateSwapChainForComposition(
@@ -1915,19 +1946,24 @@ impl crate::Surface for Surface {
                         profiling::scope!(
                             "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
                         );
+                        let factory_media = self
+                            .factory_media
+                            .as_ref()
+                            .ok_or(crate::SurfaceError::Other("IDXGIFactoryMedia not found"))?;
+                        if let Ok(factory4) = factory_media.cast::<Dxgi::IDXGIFactory4>() {
+                            ensure_factory_has_adapter_luid(&factory4, adapter_luid)?;
+                        }
                         unsafe {
-                            self.factory_media
-                                .as_ref()
-                                .ok_or(crate::SurfaceError::Other("IDXGIFactoryMedia not found"))?
-                                .CreateSwapChainForCompositionSurfaceHandle(
-                                    &device.present_queue,
-                                    Some(handle),
-                                    &desc,
-                                    None,
-                                )
+                            factory_media.CreateSwapChainForCompositionSurfaceHandle(
+                                &device.present_queue,
+                                Some(handle),
+                                &desc,
+                                None,
+                            )
                         }
                     }
                     SurfaceTarget::WndHandle(hwnd) => {
+                        ensure_factory_has_adapter_luid(&self.factory, adapter_luid)?;
                         profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
                         unsafe {
                             self.factory.CreateSwapChainForHwnd(

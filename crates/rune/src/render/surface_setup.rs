@@ -427,6 +427,7 @@ impl Gpu {
     ) -> Result<(Gpu, S, T), SurfaceSetupError> {
         use crate::gpu::fallback::{self, Effect, Event, Failure, Policy, State};
         let mut widened = false;
+        let mut refreshed_stale = false;
         loop {
             let (adapter, policy, compositor) = match Self::pick_first_adapter(
                 &instance,
@@ -436,6 +437,20 @@ impl Gpu {
             ) {
                 Ok(picked) => picked,
                 Err(err) => {
+                    if should_refresh_stale_instance(
+                        refreshed_stale,
+                        policy_override == Some(Policy::Pinned),
+                        err.kind,
+                        crate::gpu::health::instance_is_current(&instance),
+                    ) {
+                        refreshed_stale = true;
+                        drop(surface);
+                        instance = Self::instance_for(wanted);
+                        surface = make_surface(&instance).map_err(|message| {
+                            SurfaceSetupError { kind: Failure::SurfaceCreate, message }
+                        })?;
+                        continue;
+                    }
                     let allow_widen = policy_override != Some(Policy::Pinned)
                         && Self::env_fallback_policy() == Policy::Automatic;
                     if !widened && let Some(next) = fallback_instance(err.kind, allow_widen, &err.message) {
@@ -478,6 +493,20 @@ impl Gpu {
                 }
                 Err(error) => (Failure::DeviceCreate, error, Some(surface)),
             };
+            if should_refresh_stale_instance(
+                refreshed_stale,
+                policy_override == Some(Policy::Pinned),
+                fail_kind,
+                crate::gpu::health::instance_is_current(&instance),
+            ) {
+                refreshed_stale = true;
+                drop(kept_surface);
+                instance = Self::instance_for(wanted);
+                surface = make_surface(&instance).map_err(|message| {
+                    SurfaceSetupError { kind: Failure::SurfaceCreate, message }
+                })?;
+                continue;
+            }
             let effects = fallback::step(&mut state, Event::Failed { kind: fail_kind, error: fail_msg });
             match effects.into_iter().next() {
                 Some(Effect::EnumerateFallbacks) => {
@@ -691,6 +720,22 @@ impl Gpu {
             message: "synchronous GPU initialization is unsupported on web; use App::run".into(),
         })
     }
+}
+
+/// Whether `try_setup_on_with_fallback` should drop a stale `wgpu::Instance` (whose DXGI factory
+/// reports `IDXGIFactory1::IsCurrent() == FALSE` after a mid-setup driver reinstall or display
+/// change) and retry once with a fresh instance before walking stale adapters or giving up.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const fn should_refresh_stale_instance(
+    already_refreshed: bool,
+    pinned_override: bool,
+    kind: crate::gpu::fallback::Failure,
+    is_current: bool,
+) -> bool {
+    !already_refreshed
+        && !pinned_override
+        && !is_current
+        && !matches!(kind, crate::gpu::fallback::Failure::OutOfMemory)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

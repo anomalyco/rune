@@ -447,3 +447,53 @@ fn log_failure_emits_gpu_no_adapter_diagnostic() {
     assert!(list[0].message().contains("no GPU: no GPU adapter matches"));
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+#[allow(unsafe_code)]
+fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
+    use windows::Win32::Foundation::LUID;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12;
+    let instance = wgpu::Instance::new(desc);
+    // SAFETY: borrows the fresh DX12 HAL instance for the duration of this test.
+    let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }
+        .expect("Windows DX12 instance exposes DX12 HAL");
+    // SAFETY: borrows the instance's live IDXGIFactory4.
+    let factory = unsafe { hal.raw_factory4() };
+
+    let bogus = LUID { LowPart: 0xFFFF_FFFE, HighPart: 0x7FFF_FFFF };
+    // SAFETY: plain read-only LUID lookup on a live IDXGIFactory4.
+    let err = unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(bogus) }
+        .expect_err("synthetic LUID must not exist in DXGI factory");
+    assert_eq!(err.code(), DXGI_ERROR_NOT_FOUND);
+    assert!(
+        matches!(
+            wgpu::hal::dx12::ensure_factory_has_adapter_luid(factory, bogus),
+            Err(wgpu::hal::SurfaceError::Other(_))
+        ),
+        "ensure_factory_has_adapter_luid must refuse unknown LUIDs before CreateSwapChain"
+    );
+
+    let picked = super::pick(&instance, None, false).expect("DX12 pick succeeds on Windows");
+    // SAFETY: borrows the DX12 HAL adapter returned by pick.
+    let adapter_hal = unsafe { picked.adapter.as_hal::<wgpu::hal::api::Dx12>() }
+        .expect("picked adapter is DX12");
+    // SAFETY: reads the live adapter's descriptor.
+    let adapter_desc = unsafe { adapter_hal.as_raw().GetDesc1() }.expect("GetDesc1");
+    // SAFETY: verifies the picked adapter's LUID exists in the exact instance factory.
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(adapter_desc.AdapterLuid) }
+        .expect("picked adapter LUID must exist in the instance's own IDXGIFactory4");
+
+    let sw = super::pick_software(&instance, None).expect("WARP software pick succeeds on Windows");
+    // SAFETY: borrows the DX12 HAL WARP adapter returned by pick_software.
+    let sw_hal = unsafe { sw.adapter.as_hal::<wgpu::hal::api::Dx12>() }
+        .expect("software adapter is DX12");
+    // SAFETY: reads the live software adapter's descriptor.
+    let sw_desc = unsafe { sw_hal.as_raw().GetDesc1() }.expect("GetDesc1");
+    // SAFETY: verifies the picked WARP adapter's LUID exists in the exact instance factory.
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(sw_desc.AdapterLuid) }
+        .expect("software adapter LUID must exist in the instance's own IDXGIFactory4");
+}
+

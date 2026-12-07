@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Re-makes vendor/wgpu-hal: the wgpu-hal crate exactly as published on crates.io at <version>, plus
-# vendor/wgpu-hal.patch (`dx12::Instance::expose_adapter`, which `gpu/pick.rs` uses to hand wgpu the one
+# vendor/wgpu-hal.patch (`dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, plus pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure`), which `gpu/pick.rs` uses to hand wgpu the one
 # adapter it picked through DXGI; FXC loaded on first use; `Surface::set_present_rects`, partial presents;
 # Windows system DLLs loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32`; a removed device's work stays pending,
 # never finished; GPU-written drain markers on software adapters so releasing a removed WARP device waits for queued command lists;
