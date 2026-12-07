@@ -15,8 +15,7 @@ impl RuntimeCore {
         use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
         let physical_key = one.physical_key;
         one.by_keys = true;
-        one.focused = self.focused_key().map(String::into_boxed_str);
-        one.text_focused = self.text_focused();
+        self.refresh_tx_focus(one);
         if matches!(ev.key, crate::Key::Modifier { .. }) { return if !repeat && self.route_modifier(app, ev, one) { Handled } else { Ignored }; }
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return Ignored; }
         // Any other key while Ctrl and Shift are down makes them a shortcut, not a direction.

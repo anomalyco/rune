@@ -318,14 +318,25 @@ impl RuntimeCore {
 
     pub fn tracing(&self) -> bool { self.frame.tracing_channels() || self.scene.tracing() }
 
-    pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
+    /// Refreshes the focus snapshot fields on `tx` together so [`Tx::focused`],
+    /// [`Tx::focused_path`], [`Tx::text_focused`], and [`Tx::focus_within`] stay consistent.
+    pub(in crate::runtime) fn refresh_tx_focus(&self, tx: &mut Tx) {
         let focused_at = self.focused_index();
-        let focused_link = focused_at.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])).map(String::into_boxed_str);
+        tx.focused = self.focused_key_at(focused_at).map(String::into_boxed_str);
+        tx.text_focused = self.text_focused();
+        tx.focused_path = self.kbd.focus.owned().map(String::into_boxed_str);
+        tx.focused_link = focused_at
+            .and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i]))
+            .map(String::into_boxed_str);
+    }
+
+    pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
         let (selection, virtual_selection) = self.selection_state_snapshot(app);
         let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, selection,
             input_time: crate::input::time::current(), clock: self.polled_at(), scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
-            focused: self.focused_key_at(focused_at).map(String::into_boxed_str), text_focused: self.text_focused(), focused_path: self.kbd.focus.owned().map(String::into_boxed_str), focused_link, hover: self.hover_snapshot(),
+            hover: self.hover_snapshot(),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
+        self.refresh_tx_focus(&mut tx);
         if let Some(virtual_selection) = virtual_selection {
             tx.cold_mut().virtual_selection = Some(virtual_selection);
         }
