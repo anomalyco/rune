@@ -269,3 +269,73 @@ fn picking_an_item_closes_submenus_but_a_checkbox_keeps_them() {
     assert_eq!(rt.state.picked, ["wrap", "close"]);
     assert!(!rt.state.menu_open && !rt.state.export_open, "picking an item closes the submenu with the menu");
 }
+
+/// Two submenus side by side, for a press that moves from one to the other.
+#[derive(Default)]
+struct Two {
+    open: Option<&'static str>,
+}
+
+fn two_view(s: &Two, _: &mut Cx<Two>) -> El {
+    let k = Kit::neutral(true);
+    let mut layer = Vec::new();
+    let sub = |name: &'static str| {
+        MenuItem::new(name)
+            .key(name)
+            .submenu(vec![MenuEntry::item(MenuItem::new("PDF").key(format!("{name}-pdf")))], s.open == Some(name))
+            .on_submenu(move |s: &mut Two, open| {
+                if open {
+                    s.open = Some(name);
+                } else if s.open == Some(name) {
+                    s.open = None;
+                }
+            })
+    };
+    let trigger = Menu::new("file").trigger(Button::new("File").build(&k)).item(sub("export")).item(sub("share")).open(true).build(&k, &mut layer);
+    root(col().w_full().h_full().padding(16.0).child(row().w_full().child(trigger)), layer)
+}
+
+#[test]
+fn a_tap_or_a_click_on_a_submenu_row_opens_it_at_once() {
+    // A finger: down and up on the row, with no resting pointer before it.
+    let mut rt = Runtime::new(S { menu_open: true, ..S::default() }, view, (800.0, 480.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let (x, y) = center(&rt, "export");
+    rt.touch(1, rune::TouchPhase::Started, x, y, 0.0);
+    rt.touch(1, rune::TouchPhase::Ended, x, y, 0.05);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.export_open, "a tap opens the submenu");
+    rt.frame(1.0 / 60.0);
+    assert!(find(&rt, "pdf").is_some(), "its items are there to tap");
+
+    // A mouse that clicks as it arrives, before the hover delay.
+    let mut rt = Runtime::new(S { menu_open: true, ..S::default() }, view, (800.0, 480.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let (x, y) = center(&rt, "export");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.export_open, "a click opens the submenu");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.export_open, "a second click keeps it open");
+    assert!(rt.state.picked.is_empty() && rt.state.menu_open, "the menu stays open and nothing is picked");
+
+    // A tap on another submenu row moves to it.
+    let mut rt = Runtime::new(Two::default(), two_view, (800.0, 480.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    for name in ["export", "share", "export"] {
+        let (x, y) = center(&rt, name);
+        rt.touch(1, rune::TouchPhase::Started, x, y, 0.0);
+        rt.touch(1, rune::TouchPhase::Ended, x, y, 0.05);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.open, Some(name), "a tap on {name} opens it and closes the other");
+        assert!(find(&rt, &format!("{name}-pdf")).is_some());
+    }
+}

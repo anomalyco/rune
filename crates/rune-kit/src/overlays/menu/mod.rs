@@ -49,6 +49,7 @@ type AnyState = dyn Any + 'static;
 type SetOpen = Rc<dyn Fn(&mut AnyState, bool)>;
 type HoverFn = Rc<dyn Fn(&mut AnyState, bool, &mut Tx)>;
 type KeyFn = Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool>;
+type PressFn = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
 type Bind<F> = Rc<dyn Fn(El, F) -> El>;
 /// Closers of every controlled submenu open in a menu, its nested submenus' included.
 type Closers = Rc<[SetOpen]>;
@@ -77,12 +78,13 @@ fn open_submenus(entries: &[MenuEntry], out: &mut Vec<SetOpen>) {
 }
 
 /// A submenu's open callback ([`MenuItem::on_submenu`]) with the app's state type erased, and
-/// binders that attach state-typed hover and key handlers, so a menu can wire its rows without
-/// being generic over the app.
+/// binders that attach state-typed hover, press and key handlers, so a menu can wire its rows
+/// without being generic over the app.
 #[derive(Clone)]
 struct SubToggle {
     set: SetOpen,
     hover: Bind<HoverFn>,
+    press: Bind<PressFn>,
     key: Bind<KeyFn>,
 }
 
@@ -95,6 +97,7 @@ impl SubToggle {
                 }
             }),
             hover: Rc::new(|e: El, h: HoverFn| e.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| h(s as &mut AnyState, inside, tx))),
+            press: Rc::new(|e: El, h: PressFn| e.on_press_tx(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
             key: Rc::new(|e: El, h: KeyFn| e.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))),
         }
     }
@@ -128,9 +131,11 @@ impl MenuEntry {
     }
 }
 
-/// What a row of a menu with controlled submenus does when the pointer rests on it.
+/// What a row of a menu with controlled submenus does when the pointer rests on it, or presses a
+/// submenu row.
 struct RowHover {
     bind: Bind<HoverFn>,
+    press: Bind<PressFn>,
     /// This row's entry index, so it doesn't close its own submenu.
     index: usize,
     /// The menu's open submenus: entry index and closer, shared by every row.
@@ -518,7 +523,8 @@ impl Menu {
         });
         let mut list = col().key("rows").items_stretch().padding(pad);
         // Rows hear a resting pointer only when some row here has a submenu the menu controls:
-        // that row opens on it, and every other row closes the open one.
+        // that row opens on it, and every other row closes the open one. A click or tap on a
+        // submenu row does the same at once: a finger never rests, and a press cancels the wait.
         let toggles: Vec<(usize, SubToggle, bool)> = self
             .entries
             .iter()
@@ -531,7 +537,7 @@ impl Menu {
                 _ => None,
             })
             .collect();
-        let bind = toggles.first().map(|(_, t, _)| t.hover.clone());
+        let bind = toggles.first().map(|(_, t, _)| (t.hover.clone(), t.press.clone()));
         let open_closers: Rc<[(usize, SetOpen)]> =
             toggles.iter().filter(|(_, _, open)| *open).map(|(i, t, _)| (*i, t.set.clone())).collect();
         // Reserve a trailing 16 pt accessory column on every row whenever any item in this
@@ -558,7 +564,7 @@ impl Menu {
                         }
                         mnemonics.push(target);
                     }
-                    let hover = bind.clone().map(|bind| RowHover { bind, index: i, close: open_closers.clone() });
+                    let hover = bind.clone().map(|(bind, press)| RowHover { bind, press, index: i, close: open_closers.clone() });
                     item.build(k, MenuStyle { standard, look, trailing_slots, show_cues }, format!("{}-item{i}", self.key), hover, tree, layer)
                 }
                 MenuEntry::Separator => {

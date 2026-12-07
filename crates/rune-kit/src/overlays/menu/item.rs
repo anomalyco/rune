@@ -431,20 +431,29 @@ impl MenuItem {
         if let Some(h) = row_hover {
             // A disabled row still closes an open sibling submenu; it just opens nothing.
             let own = toggle.as_ref().filter(|_| !sub_open).map(|t| t.set.clone());
-            let RowHover { bind, index, close: closers } = h;
+            let RowHover { bind, press, index, close: closers } = h;
+            let rest = Rc::new(move |s: &mut AnyState| {
+                for (i, close) in closers.iter() {
+                    if *i != index {
+                        close(&mut *s, false);
+                    }
+                }
+                if let Some(open) = &own {
+                    open(&mut *s, true);
+                }
+            });
+            // A click or tap on a submenu row opens it at once, as resting on it does after the
+            // delay (a press cancels that wait, and a finger never starts it). A press on the row
+            // while its submenu is open keeps it open. A row that is also picked keeps its pick.
+            if toggle.is_some() && self.selects.is_empty() {
+                let rest = rest.clone();
+                e = press(e, Rc::new(move |s: &mut AnyState, _: &mut Tx| rest(s)));
+            }
             e = bind(
                 e.hover_delays(SUBMENU_HOVER_DELAY, Duration::ZERO),
                 Rc::new(move |s: &mut AnyState, inside: bool, _: &mut Tx| {
-                    if !inside {
-                        return;
-                    }
-                    for (i, close) in closers.iter() {
-                        if *i != index {
-                            close(&mut *s, false);
-                        }
-                    }
-                    if let Some(open) = &own {
-                        open(&mut *s, true);
+                    if inside {
+                        rest(s);
                     }
                 }),
             );
