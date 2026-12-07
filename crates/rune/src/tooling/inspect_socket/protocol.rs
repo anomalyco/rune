@@ -1,0 +1,492 @@
+//! Pure cross-platform JSON-RPC 2.0 protocol parser, validator, response builder, and wait
+//! condition evaluator for `--inspect-socket`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use super::{
+    DEFAULT_WAIT_TIMEOUT_S, MAX_CLOCK_ADVANCE_S, MAX_INPUT_EVENTS, MAX_WAIT_TIMEOUT_S,
+    PROTOCOL_NAME, PROTOCOL_VERSION,
+};
+use crate::runtime::RuntimeCore;
+use crate::tooling::{Ev, try_parse_script};
+
+// Standard JSON-RPC 2.0 error codes.
+pub(crate) const ERR_PARSE: i64 = -32700;
+pub(crate) const ERR_INVALID_REQUEST: i64 = -32600;
+pub(crate) const ERR_METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const ERR_INVALID_PARAMS: i64 = -32602;
+
+// Application-specific server error codes (-32000..-32099).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_OVERLOADED: i64 = -32000;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_WINDOW: i64 = -32001;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_INPUT: i64 = -32002;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_CAPTURE: i64 = -32003;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_TIMEOUT: i64 = -32004;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_SHUTDOWN: i64 = -32005;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_CLOCK: i64 = -32006;
+
+/// Supported v1 JSON-RPC method names, advertised by `hello`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const SUPPORTED_METHODS: &[&str] = &[
+    "hello", "windows", "tree", "snap", "input", "wait", "clock",
+];
+
+/// A validated incoming JSON-RPC 2.0 request.
+#[derive(Debug)]
+pub(crate) struct ParsedRequest {
+    /// `Some(id)` for calls expecting a reply (`String`, `Number`, or `Null`), `None` for
+    /// JSON-RPC notifications (no `"id"` member present).
+    pub(crate) id: Option<Value>,
+    pub(crate) method: Method,
+}
+
+/// Requested clock mode transition for the `clock` method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockMode {
+    Wall,
+    Virtual,
+}
+
+/// Condition evaluated deterministically against a window's presented frame by `wait`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WaitCondition {
+    /// Live (mounted, non-exiting) element key or `/`-separated path suffix (`live_named`).
+    pub(crate) key: Option<String>,
+    /// Case-sensitive substring match on any non-secure live element's `text` or `label`.
+    pub(crate) text: Option<String>,
+    /// Wait until the window has presented at least one frame and stopped requesting redraws.
+    pub(crate) idle: bool,
+    /// Wait until the window's presented frame count is at least this value.
+    pub(crate) frame: Option<u64>,
+}
+
+impl WaitCondition {
+    /// Whether the condition contains at least one active predicate.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.key.is_none() && self.text.is_none() && !self.idle && self.frame.is_none()
+    }
+
+    /// Evaluates all configured predicates (`AND` semantics) against `rt`, `presented_frame`, and
+    /// `host_idle`. Element/text/idle checks require at least one presented frame (`presented_frame > 0`).
+    pub(crate) fn matches(&self, rt: &RuntimeCore, presented_frame: u64, host_idle: bool) -> bool {
+        if let Some(target_frame) = self.frame
+            && presented_frame < target_frame
+        {
+            return false;
+        }
+        let needs_presented = self.key.is_some() || self.text.is_some() || self.idle;
+        if needs_presented && presented_frame == 0 {
+            return false;
+        }
+        if self.idle && !host_idle {
+            return false;
+        }
+        if let Some(key) = &self.key
+            && rt.live_named(None, key).is_none()
+        {
+            return false;
+        }
+        if let Some(needle) = &self.text
+            && !runtime_contains_text(rt, needle)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Checks whether any non-exiting, non-secure element displays or is labelled with `needle`.
+fn runtime_contains_text(rt: &RuntimeCore, needle: &str) -> bool {
+    rt.elements().iter().any(|el| {
+        if el.exiting || rt.tree.element_is_secure(&el.path) {
+            return false;
+        }
+        el.text.as_deref().is_some_and(|t| t.contains(needle))
+            || el.label.as_deref().is_some_and(|l| l.contains(needle))
+    })
+}
+
+/// Parsed method and validated parameters.
+#[derive(Debug)]
+pub(crate) enum Method {
+    Hello,
+    Windows,
+    Tree {
+        window: Option<String>,
+    },
+    Snap {
+        window: Option<String>,
+        path: PathBuf,
+        rect: Option<[f32; 4]>,
+    },
+    Input {
+        window: Option<String>,
+        events: Vec<Ev>,
+        await_frame: bool,
+        timeout: Duration,
+    },
+    Wait {
+        window: Option<String>,
+        condition: WaitCondition,
+        timeout: Duration,
+    },
+    Clock {
+        window: Option<String>,
+        mode: Option<ClockMode>,
+        advance: Option<f64>,
+        await_frame: bool,
+        timeout: Duration,
+    },
+}
+
+/// Outcome of parsing one request line.
+#[derive(Debug)]
+pub(crate) enum ParseOutcome {
+    /// Blank/whitespace line; ignore without replying.
+    Empty,
+    /// Validated request ready for dispatch.
+    Request(ParsedRequest),
+    /// Protocol or parameter error; holds the serialized JSON-RPC error response, or `None` when
+    /// the request was a notification (missing `"id"`).
+    Error(Option<Value>),
+}
+
+/// Parses one UTF-8 JSON-RPC 2.0 request line without panicking on any input.
+pub(crate) fn parse_line(line: &str) -> ParseOutcome {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return ParseOutcome::Empty;
+    }
+    let raw: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(err) => {
+            return ParseOutcome::Error(Some(error_response(
+                Value::Null,
+                ERR_PARSE,
+                format!("parse error: {err}"),
+                None,
+            )));
+        }
+    };
+    parse_value(raw)
+}
+
+/// Parses a pre-decoded JSON value as a single JSON-RPC 2.0 request.
+pub(crate) fn parse_value(raw: Value) -> ParseOutcome {
+    let Value::Object(mut obj) = raw else {
+        let msg = if matches!(raw, Value::Array(_)) {
+            "batch requests are not supported"
+        } else {
+            "request must be a JSON object"
+        };
+        return ParseOutcome::Error(Some(error_response(
+            Value::Null,
+            ERR_INVALID_REQUEST,
+            msg,
+            None,
+        )));
+    };
+
+    // Validate optional `id` (JSON-RPC 2.0: string, number, or null; absent = notification).
+    let id = match obj.remove("id") {
+        None => None,
+        Some(v @ (Value::String(_) | Value::Number(_) | Value::Null)) => Some(v),
+        Some(_) => {
+            return ParseOutcome::Error(Some(error_response(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "request \"id\" must be a string, number, or null",
+                None,
+            )));
+        }
+    };
+
+    let err_with_id = |code: i64, msg: String| {
+        ParseOutcome::Error(id.clone().map(|id| error_response(id, code, msg, None)))
+    };
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return ParseOutcome::Error(Some(error_response(
+            id.unwrap_or(Value::Null),
+            ERR_INVALID_REQUEST,
+            "request \"jsonrpc\" must be \"2.0\"",
+            None,
+        )));
+    }
+
+    let Some(Value::String(method_name)) = obj.remove("method") else {
+        return ParseOutcome::Error(Some(error_response(
+            id.unwrap_or(Value::Null),
+            ERR_INVALID_REQUEST,
+            "request \"method\" must be a string",
+            None,
+        )));
+    };
+
+    let params = match obj.remove("params") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return err_with_id(ERR_INVALID_PARAMS, "request \"params\" must be a JSON object".into());
+        }
+    };
+
+    let method = match method_name.as_str() {
+        "hello" => Ok(Method::Hello),
+        "windows" => Ok(Method::Windows),
+        "tree" => parse_tree(params),
+        "snap" => parse_snap(params),
+        "input" => parse_input(params),
+        "wait" => parse_wait(params),
+        "clock" => parse_clock(params),
+        other => {
+            return err_with_id(
+                ERR_METHOD_NOT_FOUND,
+                format!("unknown method {other:?}; supported: {}", SUPPORTED_METHODS.join(", ")),
+            );
+        }
+    };
+
+    match method {
+        Ok(method) => ParseOutcome::Request(ParsedRequest { id, method }),
+        Err(msg) => err_with_id(ERR_INVALID_PARAMS, msg),
+    }
+}
+
+fn parse_optional_window(params: &mut Map<String, Value>) -> Result<Option<String>, String> {
+    match params.remove("window") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s)),
+        Some(_) => Err("\"window\" must be a non-empty string".into()),
+    }
+}
+
+fn parse_optional_timeout(params: &Map<String, Value>) -> Result<Duration, String> {
+    match params.get("timeout") {
+        None | Some(Value::Null) => Ok(Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S)),
+        Some(v) => {
+            let secs = v
+                .as_f64()
+                .filter(|s| s.is_finite() && (0.0..=MAX_WAIT_TIMEOUT_S).contains(s))
+                .ok_or_else(|| {
+                    format!("\"timeout\" must be a finite number between 0 and {MAX_WAIT_TIMEOUT_S} seconds")
+                })?;
+            Duration::try_from_secs_f64(secs)
+                .map_err(|_| format!("\"timeout\" {secs} cannot be represented as a duration"))
+        }
+    }
+}
+
+fn parse_optional_bool(params: &Map<String, Value>, field: &str, default: bool) -> Result<bool, String> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.as_bool().ok_or_else(|| format!("\"{field}\" must be a boolean")),
+    }
+}
+
+fn parse_tree(mut params: Map<String, Value>) -> Result<Method, String> {
+    let window = parse_optional_window(&mut params)?;
+    Ok(Method::Tree { window })
+}
+
+fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
+    let window = parse_optional_window(&mut params)?;
+    let path_str = params
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "snap requires a non-empty string \"path\"".to_owned())?;
+    if path_str.contains('\0') {
+        return Err("snap \"path\" must not contain NUL bytes".into());
+    }
+    let rect = match params.get("rect") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) if arr.len() == 4 => {
+            let mut out = [0.0f32; 4];
+            for (idx, item) in arr.iter().enumerate() {
+                let n = item
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| "snap \"rect\" must contain 4 finite numbers [x, y, width, height]".to_owned())?;
+                out[idx] = n as f32;
+            }
+            if out[2] <= 0.0 || out[3] <= 0.0 {
+                return Err("snap \"rect\" width and height must be positive".into());
+            }
+            Some(out)
+        }
+        Some(_) => {
+            return Err("snap \"rect\" must be an array of 4 finite numbers [x, y, width, height]".into());
+        }
+    };
+    Ok(Method::Snap {
+        window,
+        path: PathBuf::from(path_str),
+        rect,
+    })
+}
+
+fn parse_input(mut params: Map<String, Value>) -> Result<Method, String> {
+    let window = parse_optional_window(&mut params)?;
+    let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
+    let timeout = parse_optional_timeout(&params)?;
+    params.remove("awaitFrame");
+    params.remove("timeout");
+
+    let list = if let Some(events_val) = params.remove("events") {
+        if !events_val.is_array() {
+            return Err("input \"events\" must be an array of script event objects".into());
+        }
+        events_val
+    } else if let Some(event_val) = params.remove("event") {
+        if !event_val.is_object() {
+            return Err("input \"event\" must be a script event object".into());
+        }
+        Value::Array(vec![event_val])
+    } else if params.is_empty() {
+        return Err("input requires a script event object, \"event\", or \"events\"".into());
+    } else {
+        Value::Array(vec![Value::Object(params)])
+    };
+
+    let events = try_parse_script(list)?;
+    if events.len() > MAX_INPUT_EVENTS {
+        return Err(format!(
+            "input expanded to {} events, exceeding the {MAX_INPUT_EVENTS}-event limit",
+            events.len()
+        ));
+    }
+    Ok(Method::Input {
+        window,
+        events,
+        await_frame,
+        timeout,
+    })
+}
+
+fn parse_wait(mut params: Map<String, Value>) -> Result<Method, String> {
+    let window = parse_optional_window(&mut params)?;
+    let timeout = parse_optional_timeout(&params)?;
+    let key = match params.get("key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err("wait \"key\" must be a non-empty string".into()),
+    };
+    let text = match params.get("text") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err("wait \"text\" must be a non-empty string".into()),
+    };
+    let idle = parse_optional_bool(&params, "idle", false)?;
+    let frame = match params.get("frame") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "wait \"frame\" must be a non-negative integer".to_owned())?,
+        ),
+    };
+    let condition = WaitCondition { key, text, idle, frame };
+    if condition.is_empty() {
+        return Err("wait requires at least one condition: \"key\", \"text\", \"idle\": true, or \"frame\"".into());
+    }
+    Ok(Method::Wait {
+        window,
+        condition,
+        timeout,
+    })
+}
+
+fn parse_clock(mut params: Map<String, Value>) -> Result<Method, String> {
+    let window = parse_optional_window(&mut params)?;
+    let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
+    let timeout = parse_optional_timeout(&params)?;
+    let mode = match params.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.as_str() {
+            "wall" => Some(ClockMode::Wall),
+            "virtual" => Some(ClockMode::Virtual),
+            other => return Err(format!("clock \"mode\" must be \"wall\" or \"virtual\", got {other:?}")),
+        },
+        Some(_) => return Err("clock \"mode\" must be \"wall\" or \"virtual\"".into()),
+    };
+    let advance = match params.get("advance") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let dt = v
+                .as_f64()
+                .filter(|d| d.is_finite() && (0.0..=MAX_CLOCK_ADVANCE_S).contains(d))
+                .ok_or_else(|| {
+                    format!("clock \"advance\" must be a finite number between 0 and {MAX_CLOCK_ADVANCE_S} seconds")
+                })?;
+            Some(dt)
+        }
+    };
+    if mode == Some(ClockMode::Wall) && advance.is_some() {
+        return Err("clock cannot combine \"mode\": \"wall\" with \"advance\"".into());
+    }
+    Ok(Method::Clock {
+        window,
+        mode,
+        advance,
+        await_frame,
+        timeout,
+    })
+}
+
+/// Builds a JSON-RPC 2.0 success response object.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn ok_response(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+/// Builds a JSON-RPC 2.0 error response object.
+pub(crate) fn error_response(
+    id: Value,
+    code: i64,
+    message: impl Into<String>,
+    data: Option<Value>,
+) -> Value {
+    let mut err = json!({
+        "code": code,
+        "message": message.into(),
+    });
+    if let Some(d) = data {
+        err["data"] = d;
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": err,
+    })
+}
+
+/// Builds the `hello` result payload.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn hello_result(
+    default_window: Option<&str>,
+    windows: Vec<Value>,
+    frame: u64,
+) -> Value {
+    json!({
+        "protocol": PROTOCOL_NAME,
+        "version": PROTOCOL_VERSION,
+        "methods": SUPPORTED_METHODS,
+        "defaultWindow": default_window,
+        "windows": windows,
+        "frame": frame,
+    })
+}

@@ -193,6 +193,12 @@ define_flags! {
         experimental: true,
         description: "list story metadata as JSON without a window (default stdout)",
     },
+    InspectSocket => {
+        name: "--inspect-socket",
+        value: FlagValue::Required("PATH"),
+        experimental: true,
+        description: "listen on a local JSON-RPC 2.0 socket to inspect and drive a real window (Unix)",
+    },
     ListScenes => {
         name: "--list-scenes",
         value: FlagValue::None,

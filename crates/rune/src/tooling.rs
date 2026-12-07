@@ -735,6 +735,7 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
 include!("tooling/parser_tests.rs");
 
 pub(crate) mod headless_run;
+pub(crate) mod inspect_socket;
 pub(crate) mod interaction;
 pub(crate) mod perf_warn;
 pub(crate) mod record;

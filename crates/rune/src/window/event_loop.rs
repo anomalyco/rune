@@ -60,7 +60,10 @@ pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        let _ = (args, options);
+        if args.inspect_socket.is_some() {
+            return Err("--inspect-socket is not supported on Android".to_owned());
+        }
+        let _ = options;
         return crate::platform::android::run_windows(factory);
     }
     #[cfg(not(target_os = "android"))]
@@ -200,6 +203,9 @@ fn run_configured(_: Factory, _: Args, _: LaunchConfig) -> Result<(), String> {
 #[allow(unsafe_code)]
 fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<(), String> {
     let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
+    if args.inspect_socket.is_some() {
+        crate::tooling::inspect_socket::check_launch_support(crate::tooling::dev_tooling_enabled())?;
+    }
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
@@ -298,6 +304,20 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             TURN_QUEUED.store(false, std::sync::atomic::Ordering::Release);
         }
     }));
+    let inspect = if let Some(path) = args.inspect_socket.as_deref() {
+        let wake_proxy = proxy.clone();
+        let wake: crate::runtime::Waker = std::sync::Arc::new(move || {
+            wake_proxy.send_event(WakeEvent::InspectSocket).ok();
+        });
+        let server = crate::tooling::inspect_socket::transport::InspectServer::bind(
+            path,
+            crate::tooling::dev_tooling_enabled(),
+            wake,
+        )?;
+        Some(super::host::inspect::InspectBridge::new(server, args.window.clone()))
+    } else {
+        None
+    };
     let mut windows = Windows {
         factory: Some(factory), args, proxy, hosts: Vec::new(), gpu: Rc::default(),
         any_shown: false, startup_error: None,
@@ -315,6 +335,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         quit_cleanup: crate::quit::cleanup::CleanupDriver::for_process(),
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,
+        inspect,
     };
     crate::open_url::incoming::prepare();
     crate::open_url::instance::start_dbus(config.single_instance_dbus);

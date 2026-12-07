@@ -104,6 +104,10 @@ pub(crate) enum WakeEvent {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     #[cfg_attr(not(unix), allow(dead_code))]
     SaveDevStateAndExit,
+    /// `--inspect-socket`: one or more JSON-RPC 2.0 requests are queued for the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    InspectSocket,
 }
 
 /// What `Windows` needs of a host, whatever its state type: an app window or an overlay.
@@ -155,6 +159,10 @@ pub(crate) trait AnyHost {
     fn has_dev_state(&self) -> bool { false }
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn save_dev_state(&mut self) -> Option<Vec<u8>> { None }
+    /// Direct mutable access to a native window `Host` for `--inspect-socket` (overlays return `None`).
+    fn as_inspect_host(&mut self) -> Option<&mut Host> { None }
+    /// Direct shared access to a native window `Host` for `--inspect-socket` (overlays return `None`).
+    fn as_inspect_host_ref(&self) -> Option<&Host> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }
     /// Builds and returns any overlays queued through this host's `AppHandle::overlay`.

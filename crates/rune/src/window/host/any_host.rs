@@ -68,21 +68,15 @@ impl AnyHost for Host {
     #[cfg(all(debug_assertions, not(target_os = "android")))]
     fn has_dev_state(&self) -> bool { self.app.has_dev_state() }
     #[cfg(all(debug_assertions, not(target_os = "android")))]
-    fn save_dev_state(&mut self) -> Option<Vec<u8>> {
-        self.in_turn(|h| h.app.save_dev_state())
-    }
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> { self.in_turn(|h| h.app.save_dev_state()) }
+    fn as_inspect_host(&mut self) -> Option<&mut Host> { Some(self) }
+    fn as_inspect_host_ref(&self) -> Option<&Host> { Some(self) }
     fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
-        self.shared
-            .take_overlays()
-            .into_iter()
-            .filter_map(|build| build(&self.overlay_defaults))
-            .collect()
+        self.shared.take_overlays().into_iter().filter_map(|build| build(&self.overlay_defaults)).collect()
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
-    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
-        self.app.take_pending_shared_windows()
-    }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }
     fn has_pending_focus_window(&self) -> bool { self.app.rt().host.pending_focus_window.is_some() }
     fn take_pending_focus_window(&mut self) -> Option<(std::num::NonZeroU64, String)> {
         self.app.rt_mut().host.pending_focus_window.take()

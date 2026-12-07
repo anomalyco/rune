@@ -1,0 +1,597 @@
+//! UI-thread coordinator connecting `--inspect-socket` (`tooling::inspect_socket`) to live native
+//! window [`Host`] instances.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::Host;
+use crate::frame::capture::{CaptureKind, CapturedData};
+use crate::time::Instant;
+use crate::tooling::inspect_socket::protocol::{
+    ClockMode, ERR_CAPTURE, ERR_CLOCK, ERR_INPUT, ERR_SHUTDOWN, ERR_TIMEOUT, ERR_WINDOW, Method,
+    WaitCondition, hello_result,
+};
+use crate::tooling::inspect_socket::transport::{
+    IncomingRequest, InspectServer, ReplyHandle, SnapWriteJob,
+};
+use crate::tooling::{Ev, Kind, script_input, script_point, tree_json_core};
+use crate::window::AnyHost;
+use crate::window::surface::Win;
+
+/// What payload a satisfied pending wait replies with once its frame/condition matches.
+enum PendingKind {
+    Wait,
+    InputAck { dispatched: usize },
+    ClockAdvance { advanced: f64 },
+}
+
+struct PendingWait {
+    window: String,
+    condition: WaitCondition,
+    deadline: Option<Instant>,
+    timeout_secs: f64,
+    kind: PendingKind,
+    reply: ReplyHandle,
+}
+
+/// Event-loop-owned bridge for `--inspect-socket`, stored on [`crate::window::Windows`].
+pub(in crate::window) struct InspectBridge {
+    server: InspectServer,
+    default_window: Option<String>,
+    waits: Vec<PendingWait>,
+}
+
+impl InspectBridge {
+    /// Creates a new bridge wrapping a bound [`InspectServer`].
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub(in crate::window) fn new(server: InspectServer, default_window: Option<String>) -> Self {
+        Self {
+            server,
+            default_window,
+            waits: Vec::new(),
+        }
+    }
+
+    /// Earliest timeout deadline among active pending waits so the loop sleeps via `WaitUntil`
+    /// with zero polling.
+    pub(in crate::window) fn next_deadline(&self) -> Option<Instant> {
+        self.waits.iter().filter_map(|w| w.deadline).min()
+    }
+
+    /// Drains newly arrived socket requests and dispatches each on the UI thread.
+    pub(in crate::window) fn drain_requests(
+        &mut self,
+        hosts: &mut [Option<Box<dyn AnyHost>>],
+        now: Instant,
+    ) {
+        while let Some(incoming) = self.server.try_recv() {
+            self.dispatch_one(incoming, hosts, now);
+        }
+    }
+
+    /// Evaluates active condition waits against presented frames and expires timed-out waits.
+    pub(in crate::window) fn poll_waits(
+        &mut self,
+        hosts: &mut [Option<Box<dyn AnyHost>>],
+        now: Instant,
+    ) {
+        if self.waits.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.waits);
+        for item in pending {
+            let Some(host) = find_host_by_key_mut(hosts, &item.window) else {
+                item.reply.send_err(
+                    ERR_WINDOW,
+                    format!("window {:?} closed while waiting", item.window),
+                    Some(json!({ "window": item.window, "frame": 0 })),
+                );
+                continue;
+            };
+            let frame = host.presented_frame();
+            let idle = host.is_inspect_idle();
+            if item.condition.matches(host.app.rt(), frame, idle) {
+                match item.kind {
+                    PendingKind::Wait => item.reply.send_ok(json!({
+                        "frame": frame,
+                        "window": item.window,
+                        "idle": idle,
+                        "matched": true,
+                    })),
+                    PendingKind::InputAck { dispatched } => item.reply.send_ok(json!({
+                        "frame": frame,
+                        "window": item.window,
+                        "dispatched": dispatched,
+                        "presented": true,
+                    })),
+                    PendingKind::ClockAdvance { advanced } => item.reply.send_ok(json!({
+                        "frame": frame,
+                        "window": item.window,
+                        "mode": host.inspect.virtual_clock.mode_str(),
+                        "t": host.app.rt().clock,
+                        "anim_t": host.app.rt().t,
+                        "advanced": advanced,
+                        "presented": true,
+                    })),
+                }
+                continue;
+            }
+            if item.deadline.is_some_and(|due| now >= due) {
+                item.reply.send_err(
+                    ERR_TIMEOUT,
+                    format!("timed out after {:.3}s waiting on window {:?}", item.timeout_secs, item.window),
+                    Some(json!({
+                        "frame": frame,
+                        "window": item.window,
+                        "idle": idle,
+                    })),
+                );
+                continue;
+            }
+            self.waits.push(item);
+        }
+    }
+
+    /// Cancels all pending waits, closes the listener, unlinks the owned socket file, and drains
+    /// the off-UI-thread snapshot writer.
+    pub(in crate::window) fn shutdown(&mut self) {
+        for item in self.waits.drain(..) {
+            item.reply.send_err(
+                ERR_SHUTDOWN,
+                "application exited before inspector wait completed",
+                Some(json!({ "window": item.window })),
+            );
+        }
+        self.server.shutdown();
+    }
+
+    fn dispatch_one(
+        &mut self,
+        incoming: IncomingRequest,
+        hosts: &mut [Option<Box<dyn AnyHost>>],
+        now: Instant,
+    ) {
+        let IncomingRequest { request, reply } = incoming;
+        match request.method {
+            Method::Hello => {
+                let (default_key, summaries, frame) = summarize_windows(hosts, self.default_window.as_deref());
+                reply.send_ok(hello_result(default_key.as_deref(), summaries, frame));
+            }
+            Method::Windows => {
+                let (default_key, summaries, frame) = summarize_windows(hosts, self.default_window.as_deref());
+                reply.send_ok(json!({
+                    "windows": summaries,
+                    "defaultWindow": default_key,
+                    "frame": frame,
+                }));
+            }
+            Method::Tree { window } => {
+                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+                    return;
+                };
+                let frame = host.presented_frame();
+                let idle = host.is_inspect_idle();
+                let tree = tree_json_core(host.app.rt(), host.app.rt().clock);
+                reply.send_ok(json!({
+                    "frame": frame,
+                    "window": key,
+                    "idle": idle,
+                    "tree": tree,
+                }));
+            }
+            Method::Snap { window, path, rect } => {
+                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+                    return;
+                };
+                let Some(writer) = self.server.snap_writer() else {
+                    reply.send_err(ERR_SHUTDOWN, "snapshot writer is not running", None);
+                    return;
+                };
+                host.enqueue_inspect_snap(key, path, rect, writer, reply);
+            }
+            Method::Input { window, events, await_frame, timeout } => {
+                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+                    return;
+                };
+                let before_frame = host.presented_frame();
+                if await_frame && !events.is_empty() && host.shown_win().is_none() {
+                    reply.send_err(
+                        ERR_WINDOW,
+                        format!("window {key:?} is not currently shown"),
+                        Some(json!({ "window": key, "frame": before_frame })),
+                    );
+                    return;
+                }
+                match host.dispatch_inspect_input(&events) {
+                    Ok(0) => {
+                        reply.send_ok(json!({
+                            "frame": before_frame,
+                            "window": key,
+                            "dispatched": 0,
+                            "presented": true,
+                        }));
+                    }
+                    Ok(dispatched) => {
+                        if let Some(w) = &host.win {
+                            w.request_redraw();
+                        }
+                        if await_frame {
+                            self.push_wait(
+                                key,
+                                WaitCondition {
+                                    frame: Some(before_frame.saturating_add(1)),
+                                    ..Default::default()
+                                },
+                                now,
+                                timeout,
+                                PendingKind::InputAck { dispatched },
+                                reply,
+                            );
+                        } else {
+                            reply.send_ok(json!({
+                                "frame": before_frame,
+                                "window": key,
+                                "dispatched": dispatched,
+                                "presented": false,
+                            }));
+                        }
+                    }
+                    Err(msg) => {
+                        reply.send_err(
+                            ERR_INPUT,
+                            msg,
+                            Some(json!({ "window": key, "frame": before_frame })),
+                        );
+                    }
+                }
+            }
+            Method::Wait { window, condition, timeout } => {
+                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+                    return;
+                };
+                let frame = host.presented_frame();
+                let idle = host.is_inspect_idle();
+                if condition.matches(host.app.rt(), frame, idle) {
+                    reply.send_ok(json!({
+                        "frame": frame,
+                        "window": key,
+                        "idle": idle,
+                        "matched": true,
+                    }));
+                } else if timeout.is_zero() {
+                    reply.send_err(
+                        ERR_TIMEOUT,
+                        format!("wait condition not satisfied on window {key:?}"),
+                        Some(json!({ "frame": frame, "window": key, "idle": idle })),
+                    );
+                } else {
+                    self.push_wait(key, condition, now, timeout, PendingKind::Wait, reply);
+                }
+            }
+            Method::Clock { window, mode, advance, await_frame, timeout } => {
+                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+                    return;
+                };
+                let before_frame = host.presented_frame();
+                if let Some(new_mode) = mode {
+                    let virtual_on = new_mode == ClockMode::Virtual;
+                    host.inspect.virtual_clock.set_enabled(virtual_on);
+                    if !virtual_on
+                        && host.app.rt().animating
+                        && let Some(w) = host.shown_win()
+                    {
+                        w.request_redraw();
+                    }
+                }
+                if let Some(dt) = advance {
+                    if let Err(why) = host.inspect.virtual_clock.queue_advance(dt) {
+                        reply.send_err(
+                            ERR_CLOCK,
+                            why,
+                            Some(json!({ "window": key, "frame": before_frame })),
+                        );
+                        return;
+                    }
+                    if await_frame && host.shown_win().is_none() {
+                        reply.send_err(
+                            ERR_WINDOW,
+                            format!("window {key:?} is not currently shown"),
+                            Some(json!({ "window": key, "frame": before_frame })),
+                        );
+                        return;
+                    }
+                    if let Some(w) = &host.win {
+                        w.request_redraw();
+                    }
+                    if await_frame {
+                        self.push_wait(
+                            key,
+                            WaitCondition {
+                                frame: Some(before_frame.saturating_add(1)),
+                                ..Default::default()
+                            },
+                            now,
+                            timeout,
+                            PendingKind::ClockAdvance { advanced: dt },
+                            reply,
+                        );
+                        return;
+                    }
+                    reply.send_ok(json!({
+                        "frame": before_frame,
+                        "window": key,
+                        "mode": host.inspect.virtual_clock.mode_str(),
+                        "t": host.app.rt().clock,
+                        "anim_t": host.app.rt().t,
+                        "advanced": dt,
+                        "presented": false,
+                    }));
+                    return;
+                }
+                reply.send_ok(json!({
+                    "frame": before_frame,
+                    "window": key,
+                    "mode": host.inspect.virtual_clock.mode_str(),
+                    "t": host.app.rt().clock,
+                    "anim_t": host.app.rt().t,
+                }));
+            }
+        }
+    }
+
+    fn push_wait(
+        &mut self,
+        window: String,
+        condition: WaitCondition,
+        now: Instant,
+        timeout: Duration,
+        kind: PendingKind,
+        reply: ReplyHandle,
+    ) {
+        self.waits.push(PendingWait {
+            window,
+            condition,
+            deadline: now.checked_add(timeout),
+            timeout_secs: timeout.as_secs_f64(),
+            kind,
+            reply,
+        });
+    }
+}
+
+impl Drop for InspectBridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn summarize_windows(
+    hosts: &[Option<Box<dyn AnyHost>>],
+    cli_default: Option<&str>,
+) -> (Option<String>, Vec<Value>, u64) {
+    let mut out = Vec::new();
+    let mut first_key: Option<(String, u64)> = None;
+    let mut matched_default: Option<(String, u64)> = None;
+    for host in hosts.iter().flatten() {
+        let Some(h) = host.as_inspect_host_ref() else { continue };
+        if h.life.finished() {
+            continue;
+        }
+        let key = h.native_handle.key().to_owned();
+        let frame = h.presented_frame();
+        let idle = h.is_inspect_idle();
+        let shown = h.shown_win().is_some();
+        if first_key.is_none() {
+            first_key = Some((key.clone(), frame));
+        }
+        if cli_default == Some(key.as_str()) {
+            matched_default = Some((key.clone(), frame));
+        }
+        out.push(json!({
+            "key": key,
+            "frame": frame,
+            "idle": idle,
+            "shown": shown,
+            "clockMode": h.inspect.virtual_clock.mode_str(),
+        }));
+    }
+    let chosen = matched_default.or(first_key);
+    let (default_key, frame) = match chosen {
+        Some((k, f)) => (Some(k), f),
+        None => (cli_default.map(str::to_owned), 0),
+    };
+    (default_key, out, frame)
+}
+
+fn find_host_by_key_mut<'a>(
+    hosts: &'a mut [Option<Box<dyn AnyHost>>],
+    key: &str,
+) -> Option<&'a mut Host> {
+    for slot in hosts.iter_mut().flatten() {
+        if let Some(h) = slot.as_inspect_host()
+            && !h.life.finished()
+            && h.native_handle.key() == key
+        {
+            return Some(h);
+        }
+    }
+    None
+}
+
+fn resolve_host_mut<'a>(
+    hosts: &'a mut [Option<Box<dyn AnyHost>>],
+    requested: Option<&str>,
+    cli_default: Option<&str>,
+) -> Option<(String, &'a mut Host)> {
+    if let Some(target) = requested.or(cli_default) {
+        let host = find_host_by_key_mut(hosts, target)?;
+        return Some((host.native_handle.key().to_owned(), host));
+    }
+    for slot in hosts.iter_mut().flatten() {
+        if let Some(h) = slot.as_inspect_host()
+            && !h.life.finished()
+        {
+            let key = h.native_handle.key().to_owned();
+            return Some((key, h));
+        }
+    }
+    None
+}
+
+fn send_window_not_found(
+    reply: ReplyHandle,
+    hosts: &[Option<Box<dyn AnyHost>>],
+    requested: Option<&str>,
+) {
+    let available: Vec<String> = hosts
+        .iter()
+        .flatten()
+        .filter_map(|h| h.as_inspect_host_ref())
+        .filter(|h| !h.life.finished())
+        .map(|h| h.native_handle.key().to_owned())
+        .collect();
+    let msg = match requested {
+        Some(key) => format!("window {key:?} not found (open: {})", available.join(", ")),
+        None => "no open window available".to_owned(),
+    };
+    reply.send_err(
+        ERR_WINDOW,
+        msg,
+        Some(json!({ "windows": available, "frame": 0 })),
+    );
+}
+
+impl Host {
+    /// Total frames presented by this native window host (`0` before the first presented frame).
+    pub(in crate::window) fn presented_frame(&self) -> u64 {
+        self.meter.totals().presents
+    }
+
+    /// Whether this window has presented at least one frame and is currently resting with no
+    /// pending animation, dirty commit, input, readback, or virtual clock step.
+    pub(in crate::window) fn is_inspect_idle(&self) -> bool {
+        let rt = self.app.rt();
+        self.presented_frame() > 0
+            && self.idle
+            && !self.app.compositor_animating()
+            && !rt.animating
+            && !rt.stale()
+            && !rt.has_pending_input()
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_after_presented()
+            && !self.inspect.has_pending_virtual_dt()
+            && self.win.as_ref().is_some_and(Win::rests)
+    }
+
+    /// Injects parsed script events directly into Rune's own input dispatch without requiring OS
+    /// focus, reusing [`script_point`] and [`script_input`].
+    fn dispatch_inspect_input(&mut self, events: &[Ev]) -> Result<usize, String> {
+        let mut dispatched = 0usize;
+        for (idx, ev) in events.iter().enumerate() {
+            if matches!(ev.kind, Kind::Mark(_) | Kind::AwaitKey { .. }) {
+                continue;
+            }
+            if let Kind::SelectWindow(target) = &ev.kind {
+                if target != self.native_handle.key() {
+                    return Err(format!(
+                        "event {idx}: cross-window switch to {target:?} is not supported inside one input call; set params.window"
+                    ));
+                }
+                continue;
+            }
+            if ev.kind.is_down() {
+                self.inspect.drag_target = None;
+            }
+            let at = script_point(
+                self.app.rt(),
+                ev,
+                self.inspect.last_down,
+                &mut self.inspect.drag_target,
+            )
+            .map_err(|why| format!("event {idx}: {why}"))?;
+            let mut handled = false;
+            self.app.with_driver(&mut |rt, driver| {
+                handled = script_input(rt, driver, &ev.kind, at);
+            });
+            if !handled {
+                return Err(format!(
+                    "event {idx}: live inspect socket does not support input event {:?}",
+                    ev.kind
+                ));
+            }
+            if ev.kind.is_down() {
+                self.inspect.last_down = at;
+            }
+            if ev.kind.is_up() {
+                self.inspect.drag_target = None;
+            }
+            dispatched += 1;
+        }
+        Ok(dispatched)
+    }
+
+    /// Enqueues a staged sRGB8 frame readback whose PNG encoding and disk write run off the UI
+    /// thread on `writer`.
+    fn enqueue_inspect_snap(
+        &mut self,
+        window: String,
+        path: PathBuf,
+        rect: Option<[f32; 4]>,
+        writer: crate::tooling::inspect_socket::transport::SnapWriter,
+        reply: ReplyHandle,
+    ) {
+        let before_frame = self.presented_frame();
+        if self.shown_win().is_none() {
+            reply.send_err(
+                ERR_WINDOW,
+                format!("window {window:?} is not currently shown"),
+                Some(json!({ "window": window, "frame": before_frame })),
+            );
+            return;
+        }
+        let meter_shared = self.meter.shared();
+        self.app.rt_mut().host.frame_captures.enqueue_raw(
+            rect,
+            CaptureKind::Srgb8,
+            Box::new(move |_states, result, _tx| {
+                let current_presents = crate::sync::lock_unpoisoned(&meter_shared).totals.presents;
+                let frame = current_presents.min(before_frame.saturating_add(1));
+                match result {
+                    Ok(CapturedData::Srgb8(pixels)) => {
+                        writer.submit(SnapWriteJob {
+                            window,
+                            frame,
+                            path,
+                            pixels,
+                            reply,
+                        });
+                    }
+                    Ok(CapturedData::LinearF32(_)) => {
+                        reply.send_err(
+                            ERR_CAPTURE,
+                            "unexpected linear capture format for sRGB snap",
+                            Some(json!({ "frame": frame, "window": window })),
+                        );
+                    }
+                    Err(err) => {
+                        reply.send_err(
+                            ERR_CAPTURE,
+                            err.to_string(),
+                            Some(json!({ "frame": frame, "window": window })),
+                        );
+                    }
+                }
+            }),
+        );
+        if let Some(w) = &self.win {
+            w.request_redraw();
+        }
+    }
+}
