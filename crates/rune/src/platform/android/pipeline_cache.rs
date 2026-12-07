@@ -229,20 +229,36 @@ fn remove_file_quiet(path: &Path) {
     drop(fs::remove_file(path));
 }
 
+fn is_stale_cache_entry(name: &str, keep_name: &str, current_pid: u32) -> bool {
+    if name == keep_name {
+        return false;
+    }
+    if name.starts_with("vk-") && name.ends_with(".bin") {
+        return true;
+    }
+    if let Some(stem) = name.strip_prefix("vk-").and_then(|s| s.strip_suffix(".tmp")) {
+        let mut parts = stem.split('-');
+        let (Some(_key), Some(pid_str), Some(_seq), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        return pid_str.parse::<u32>().is_ok_and(|pid| pid != current_pid);
+    }
+    false
+}
+
 fn prune_stale_files(dir: &Path, keep_name: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let current_pid = std::process::id();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str == keep_name {
-            continue;
-        }
-        let is_old_cache = name_str.starts_with("vk-") && name_str.ends_with(".bin");
-        if is_old_cache {
+        if is_stale_cache_entry(name_str, keep_name, current_pid) {
             remove_file_quiet(&entry.path());
         }
     }
@@ -381,6 +397,8 @@ mod android_runtime {
     use crate::platform::android::bridge::{self, LocalRef};
 
     static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static HAS_CACHE_DIR: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     pub(crate) fn set_cache_dir(path: PathBuf) {
         if !path.is_absolute() {
@@ -389,7 +407,12 @@ mod android_runtime {
         let mut slot = CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(path);
+            HAS_CACHE_DIR.store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    fn has_cache_dir() -> bool {
+        HAS_CACHE_DIR.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn cache_dir() -> Option<PathBuf> {
@@ -597,7 +620,7 @@ mod android_runtime {
             coordinator: Arc<SaveCoordinator>,
             snapshot: impl Fn() -> Option<Vec<u8>> + Send + 'static,
         ) {
-            if cache_dir().is_none() {
+            if !has_cache_dir() {
                 return;
             }
             let Some(first_gen) = coordinator.try_begin_flush() else {
@@ -615,10 +638,11 @@ mod android_runtime {
                     let mut current = Some(first_gen);
                     while let Some(gen_id) = current {
                         let Some(bytes) = snapshot() else {
-                            // Device cache was evicted or dropped; stop without retaining handles.
-                            guard.armed = false;
-                            coordinator.abort_flush();
-                            return;
+                            // Advance flushed_gen so a live driver returning `None` from
+                            // `get_data()` does not respawn a save thread on every present;
+                            // evicted caches have no further dirty marks and exit immediately.
+                            current = coordinator.finish_step(gen_id, None);
+                            continue;
                         };
                         let mut persisted = None;
                         if !bytes.is_empty() && bytes.len() <= MAX_CACHE_BYTES {

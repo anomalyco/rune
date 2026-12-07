@@ -207,11 +207,19 @@ fn write_cache_file_prunes_stale_vk_bins_and_preserves_unrelated_files() {
     assert_ne!(cache_filename(&old_key), cache_filename(&new_key));
 
     let old_path = write_cache_file_atomic(tmp.path(), &old_key, b"old-cache").expect("old write");
-    let unrelated = tmp.path().join(CACHE_SUBDIR).join("keep.txt");
+    let cache_dir = tmp.path().join(CACHE_SUBDIR);
+    let other_pid = std::process::id().wrapping_add(1).max(1);
+    let orphan_tmp = cache_dir.join(format!("vk-0123456789abcdef-{other_pid}-0.tmp"));
+    let live_tmp = cache_dir.join(format!("vk-0123456789abcdef-{}-999.tmp", std::process::id()));
+    let unrelated = cache_dir.join("keep.txt");
+    fs::write(&orphan_tmp, b"partial").expect("write orphan tmp");
+    fs::write(&live_tmp, b"inflight").expect("write live tmp");
     fs::write(&unrelated, b"keep").expect("write unrelated");
 
     let new_path = write_cache_file_atomic(tmp.path(), &new_key, b"new-cache").expect("new write");
     assert!(!old_path.exists(), "stale vk-*.bin must be pruned");
+    assert!(!orphan_tmp.exists(), "orphaned vk-*.tmp from another PID must be pruned");
+    assert!(live_tmp.exists(), "in-flight vk-*.tmp from current PID must be preserved");
     assert!(new_path.exists(), "new cache file must remain");
     assert!(unrelated.exists(), "unrelated files must not be deleted");
 }

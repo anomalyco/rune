@@ -21,10 +21,10 @@ use std::sync::{Condvar, Mutex};
 /// `srgb_blend = true` -> `Rgba8Unorm` blend target).
 pub(crate) const DEFAULT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-enum GpuStage<G> {
+enum GpuStage {
     Idle,
     Building,
-    Ready(G),
+    Ready,
     Failed,
 }
 
@@ -36,7 +36,7 @@ enum RendererStage<G, R> {
 }
 
 struct PrewarmState<G, R> {
-    gpu: GpuStage<G>,
+    gpu: GpuStage,
     renderer: RendererStage<G, R>,
     cancelled: bool,
 }
@@ -119,24 +119,23 @@ impl<G, R> PrewarmSlot<G, R> {
             return;
         };
 
-        let (proceed, dropped_gpu) = {
+        let proceed = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if s.cancelled {
                 s.gpu = GpuStage::Failed;
                 s.renderer = RendererStage::Done;
                 self.cvar.notify_all();
-                (false, Some(gpu.clone()))
+                false
             } else {
-                s.gpu = GpuStage::Ready(gpu.clone());
+                s.gpu = GpuStage::Ready;
                 s.renderer = RendererStage::Building {
                     format: DEFAULT_FORMAT,
                     gpu: gpu.clone(),
                 };
                 self.cvar.notify_all();
-                (true, None)
+                true
             }
         };
-        drop(dropped_gpu);
         if !proceed {
             guard.finished = true;
             drop(gpu);
@@ -246,20 +245,17 @@ impl<G, R> PrewarmSlot<G, R> {
     /// Cancels any in-flight prewarm and drops any retained `Gpu` / `WarmRenderer` handles
     /// outside the mutex.
     pub(crate) fn discard(&self) {
-        let (dropped_gpu, dropped_renderer) = {
+        let dropped_renderer = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.cancelled = true;
-            let gpu = if matches!(s.gpu, GpuStage::Ready(_)) {
-                std::mem::replace(&mut s.gpu, GpuStage::Failed)
-            } else {
-                GpuStage::Idle
-            };
+            if matches!(s.gpu, GpuStage::Ready) {
+                s.gpu = GpuStage::Failed;
+            }
             let renderer = std::mem::replace(&mut s.renderer, RendererStage::Done);
             self.cvar.notify_all();
-            (gpu, renderer)
+            renderer
         };
         drop(dropped_renderer);
-        drop(dropped_gpu);
     }
 }
 

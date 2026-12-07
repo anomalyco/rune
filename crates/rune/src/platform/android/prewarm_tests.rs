@@ -48,6 +48,7 @@ fn prewarm_slot_matches_default_format_and_same_gpu_exactly_once() {
         slot.take_renderer(|g| Arc::ptr_eq(g, &gpu), DEFAULT_FORMAT, false),
         Some(99)
     );
+    assert_eq!(Arc::strong_count(&gpu), 1, "slot must not retain an extra Arc<Gpu> after take");
     assert_eq!(
         slot.take_renderer(|g| Arc::ptr_eq(g, &gpu), DEFAULT_FORMAT, false),
         None,

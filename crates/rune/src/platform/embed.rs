@@ -9,7 +9,6 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 #[cfg(target_vendor = "apple")]
 use std::sync::OnceLock;
-
 use std::sync::Arc;
 
 use crate::compose::Compositor;
@@ -36,8 +35,6 @@ fn shared_gpu() -> Result<Arc<Gpu>, String> {
         .get_or_init(|| Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new))
         .clone()
 }
-
-
 
 #[cfg(target_os = "android")]
 pub(crate) unsafe fn create_android_surface(
