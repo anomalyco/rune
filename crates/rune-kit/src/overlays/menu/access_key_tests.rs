@@ -451,7 +451,25 @@ fn alt_plus_access_key_opens_switches_and_ignores_disabled_or_unmatched() {
     assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
     assert!(!rt.keyboard_cues());
 
-    // Alt+T (disabled Tools placeholder) and Alt+Z (no match) pass through to app.on_key.
+    // Unmatched Alt+T (disabled Tools placeholder) and Alt+Z (no match) never open a menu.
+    // While TextEdit is focused, Option+char still types on macOS/iOS (`!is_command_chord`),
+    // whereas Alt+char is a command chord elsewhere and falls through to `app.on_key`.
+    rt.key(KeyEvent { key: Key::Text("t".into()), mods: alt });
+    rt.key(KeyEvent { key: Key::Text("z".into()), mods: alt });
+    settle(&mut rt);
+    assert_eq!(rt.state.open, None);
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        assert_eq!(rt.state.editor.text, "tz");
+        assert!(rt.state.unmatched_alt_keys.is_empty());
+    } else {
+        assert_eq!(rt.state.editor.text, "");
+        assert_eq!(rt.state.unmatched_alt_keys, ["t", "z"]);
+    }
+
+    // With a non-text control focused, disabled/unmatched Alt chords reach `app.on_key` everywhere.
+    rt.state.unmatched_alt_keys.clear();
+    rt.update(|_, tx| tx.focus("other-btn", true));
+    settle(&mut rt);
     rt.key(KeyEvent { key: Key::Text("t".into()), mods: alt });
     rt.key(KeyEvent { key: Key::Text("z".into()), mods: alt });
     settle(&mut rt);
