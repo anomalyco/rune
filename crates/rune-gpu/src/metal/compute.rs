@@ -55,16 +55,28 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescripto
     let layout_err = layout.is_err();
     let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants,
         kind: naga::ShaderStage::Compute };
-    let built = layout.and_then(|layout| compile(shared, &stage, &layout.stages[COMPUTE], false).and_then(|cs| {
+    let built = layout.and_then(|layout| compile(shared, &stage, &layout.stages[COMPUTE], false).and_then(|mut cs| {
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&cs.function));
         #[cfg(debug_assertions)]
         if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
-        let make = |options| shared.device.newComputePipelineStateWithDescriptor_options_reflection_error(&d, options, None);
-        let state = match PipelineCache::of(desc.cache) {
-            Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
-            None => make(MTLPipelineOption::empty()),
-        }.map_err(|e| e.localizedDescription().to_string())?;
+        let make_state = || {
+            let make = |options| shared.device.newComputePipelineStateWithDescriptor_options_reflection_error(&d, options, None);
+            match PipelineCache::of(desc.cache) {
+                Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
+                None => make(MTLPipelineOption::empty()),
+            }.map_err(|e| e.localizedDescription().to_string())
+        };
+        let state = match make_state() {
+            Ok(state) => state,
+            Err(err) if cs.from_builtin => {
+                shared.disable_builtin();
+                cs = compile(shared, &stage, &layout.stages[COMPUTE], false)?;
+                d.setComputeFunction(Some(&cs.function));
+                make_state().map_err(|retry_err| format!("{retry_err} (after builtin metallib failed: {err})"))?
+            }
+            Err(err) => return Err(err),
+        };
         Ok((state, cs, layout))
     }));
     // As render pipelines do: an error scope catches the failure, else it panics.

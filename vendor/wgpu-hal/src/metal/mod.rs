@@ -398,6 +398,10 @@ struct AdapterShared {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     disabilities: PrivateDisabilities,
     private_caps: PrivateCapabilities,
+    /// Highest MSL language version accepted by `device`'s compiler, initialized to
+    /// `private_caps.msl_version` and lowered monotonically if `newLibraryWithSource` rejects the
+    /// requested standard at runtime.
+    effective_msl_version: atomic::AtomicUsize,
     private_texture_format_caps: PrivateTextureFormatCapabilities,
     settings: Settings,
     presentation_timer: time::PresentationTimer,
@@ -416,13 +420,32 @@ impl AdapterShared {
         log::debug!("{private_caps:#?}");
         log::debug!("{private_texture_format_caps:#?}");
 
+        let effective_msl_version = atomic::AtomicUsize::new(private_caps.msl_version.0);
         Self {
             disabilities: PrivateDisabilities::new(&device),
             private_caps,
+            effective_msl_version,
             private_texture_format_caps,
             device,
             settings: Settings::default(),
             presentation_timer: time::PresentationTimer::new(),
+        }
+    }
+
+    fn msl_version(&self) -> MTLLanguageVersion {
+        MTLLanguageVersion(self.effective_msl_version.load(atomic::Ordering::Relaxed))
+    }
+
+    fn lower_msl_version(&self, version: MTLLanguageVersion) {
+        let prev = self
+            .effective_msl_version
+            .fetch_min(version.0, atomic::Ordering::Relaxed);
+        if prev > version.0 {
+            log::warn!(
+                "Metal compiler rejected MSL {:?}; downgraded to {:?}",
+                MTLLanguageVersion(prev),
+                version
+            );
         }
     }
 
@@ -1503,5 +1526,93 @@ mod fence_tests {
         // The loss and the fence's advance are one change: no read sees the value without it.
         assert!(f.get_latest().is_err());
         assert_eq!(f.sync.0.lock().completed, 1);
+    }
+}
+
+#[cfg(test)]
+mod msl_version_tests {
+    use super::*;
+
+    #[test]
+    fn metal3_keeps_os_version_and_metal2_caps_at_3_1() {
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version4_0, true),
+            MTLLanguageVersion::Version4_0,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_2, true),
+            MTLLanguageVersion::Version3_2,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version4_0, false),
+            MTLLanguageVersion::Version3_1,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_2, false),
+            MTLLanguageVersion::Version3_1,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_1, false),
+            MTLLanguageVersion::Version3_1,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_0, false),
+            MTLLanguageVersion::Version3_0,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version2_4, false),
+            MTLLanguageVersion::Version2_4,
+        );
+    }
+
+    #[test]
+    fn fallback_ladder_descends_to_2_3() {
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version4_0),
+            Some(MTLLanguageVersion::Version3_2),
+        );
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version3_2),
+            Some(MTLLanguageVersion::Version3_1),
+        );
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version3_1),
+            Some(MTLLanguageVersion::Version3_0),
+        );
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version3_0),
+            Some(MTLLanguageVersion::Version2_4),
+        );
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version2_4),
+            Some(MTLLanguageVersion::Version2_3),
+        );
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version2_3),
+            None,
+        );
+    }
+
+    #[test]
+    fn detects_msl_version_rejection_errors() {
+        assert!(device::is_msl_version_rejection(
+            "error: invalid value 'metal3.2' in '-std=metal3.2'"
+        ));
+        assert!(device::is_msl_version_rejection(
+            "Compiler failed to build request"
+        ));
+        assert!(device::is_msl_version_rejection(
+            "unsupported language version"
+        ));
+        assert!(!device::is_msl_version_rejection(
+            "program_source:1:1: error: use of undeclared identifier 'foo'"
+        ));
+        assert_eq!(
+            device::format_msl_fallback_error(
+                "Metal: invalid".into(),
+                &[MTLLanguageVersion::Version3_0, MTLLanguageVersion::Version2_4],
+            ),
+            "Metal: invalid (also rejected MSL 3.0, 2.4)",
+        );
     }
 }

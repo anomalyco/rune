@@ -70,7 +70,7 @@ pub(super) fn key(ir: &Ir, point: &Point<'_>, resources: &msl::EntryPointResourc
 
 /// The precompiled function for the pipeline `key` names, if the table has it.
 pub(super) fn find(shared: &Shared, key: &str) -> Option<Compiled> {
-    if !enabled() { return None }
+    if !enabled() || !shared.builtin_usable() { return None }
     let Ok(at) = FUNCTIONS.binary_search_by(|f| f.0.cmp(key)) else {
         MISSES.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -79,7 +79,7 @@ pub(super) fn find(shared: &Shared, key: &str) -> Option<Compiled> {
     let library = shared.builtin.get_or_init(|| library(shared, LIBRARY).ok()).as_ref()?;
     let function = function(library, name).ok()?;
     let sized = sized.iter().map(|&(group, binding)| naga::ResourceBinding { group, binding }).collect();
-    Some(Compiled { function, sized, workgroup, workgroup_memory: workgroup_memory.to_vec() })
+    Some(Compiled { function, sized, workgroup, workgroup_memory: workgroup_memory.to_vec(), from_builtin: true })
 }
 
 /// How many pipelines compiled at runtime because the table lacked them.

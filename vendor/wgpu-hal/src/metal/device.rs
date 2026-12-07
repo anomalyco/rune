@@ -158,6 +158,77 @@ const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> nt::VertexF
     }
 }
 
+fn msl_lang_tuple(version: MTLLanguageVersion) -> (u8, u8) {
+    match version {
+        #[allow(deprecated)]
+        MTLLanguageVersion::Version1_0 => (1, 0),
+        MTLLanguageVersion::Version1_1 => (1, 1),
+        MTLLanguageVersion::Version1_2 => (1, 2),
+        MTLLanguageVersion::Version2_0 => (2, 0),
+        MTLLanguageVersion::Version2_1 => (2, 1),
+        MTLLanguageVersion::Version2_2 => (2, 2),
+        MTLLanguageVersion::Version2_3 => (2, 3),
+        MTLLanguageVersion::Version2_4 => (2, 4),
+        MTLLanguageVersion::Version3_0 => (3, 0),
+        MTLLanguageVersion::Version3_1 => (3, 1),
+        MTLLanguageVersion::Version3_2 => (3, 2),
+        MTLLanguageVersion::Version4_0 => (4, 0),
+        // Newer version, fall back to 4.0
+        _ => (4, 0),
+    }
+}
+
+pub(super) fn next_lower_msl_version(version: MTLLanguageVersion) -> Option<MTLLanguageVersion> {
+    const LADDER: &[MTLLanguageVersion] = &[
+        MTLLanguageVersion::Version4_0,
+        MTLLanguageVersion::Version3_2,
+        MTLLanguageVersion::Version3_1,
+        MTLLanguageVersion::Version3_0,
+        MTLLanguageVersion::Version2_4,
+        MTLLanguageVersion::Version2_3,
+    ];
+    LADDER.iter().copied().find(|&candidate| candidate < version)
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+pub(super) fn is_msl_version_rejection(error: &str) -> bool {
+    (contains_ascii_ignore_case(error, "invalid value")
+        && contains_ascii_ignore_case(error, "-std="))
+        || contains_ascii_ignore_case(error, "compiler failed to build request")
+        || (contains_ascii_ignore_case(error, "language version")
+            && (contains_ascii_ignore_case(error, "invalid")
+                || contains_ascii_ignore_case(error, "unsupported")
+                || contains_ascii_ignore_case(error, "not supported")))
+}
+
+pub(super) fn format_msl_fallback_error(
+    first: alloc::string::String,
+    tried_lower: &[MTLLanguageVersion],
+) -> alloc::string::String {
+    if tried_lower.is_empty() {
+        return first;
+    }
+    let list = tried_lower
+        .iter()
+        .map(|&version| {
+            let (major, minor) = msl_lang_tuple(version);
+            format!("{major}.{minor}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{first} (also rejected MSL {list})")
+}
+
 impl super::Device {
     fn load_shader(
         &self,
@@ -188,24 +259,9 @@ impl super::Device {
                     naga::proc::BoundsCheckPolicy::Unchecked
                 };
 
-                let options = naga::back::msl::Options {
-                    lang_version: match self.shared.private_caps.msl_version {
-                        #[allow(deprecated)]
-                        MTLLanguageVersion::Version1_0 => (1, 0),
-                        MTLLanguageVersion::Version1_1 => (1, 1),
-                        MTLLanguageVersion::Version1_2 => (1, 2),
-                        MTLLanguageVersion::Version2_0 => (2, 0),
-                        MTLLanguageVersion::Version2_1 => (2, 1),
-                        MTLLanguageVersion::Version2_2 => (2, 2),
-                        MTLLanguageVersion::Version2_3 => (2, 3),
-                        MTLLanguageVersion::Version2_4 => (2, 4),
-                        MTLLanguageVersion::Version3_0 => (3, 0),
-                        MTLLanguageVersion::Version3_1 => (3, 1),
-                        MTLLanguageVersion::Version3_2 => (3, 2),
-                        MTLLanguageVersion::Version4_0 => (4, 0),
-                        // Newer version, fall back to 3.2
-                        _ => (4, 0),
-                    },
+                let start_version = self.shared.msl_version();
+                let mut naga_options = naga::back::msl::Options {
+                    lang_version: msl_lang_tuple(start_version),
                     inline_samplers: Default::default(),
                     spirv_cross_compatibility: false,
                     fake_missing_bindings: false,
@@ -254,40 +310,93 @@ impl super::Device {
                     binding_array_length_map: layout.binding_array_length_map.clone(),
                 };
 
-                let (source, info) = naga::back::msl::write_string(
-                    &module,
-                    &module_info,
-                    &options,
-                    &pipeline_options,
-                )
-                .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("MSL: {e:?}")))?;
+                let mut candidate = start_version;
+                let mut first_error: Option<alloc::string::String> = None;
+                let mut tried_lower = Vec::new();
+                let (library, info) = loop {
+                    naga_options.lang_version = msl_lang_tuple(candidate);
+                    let (source, info) = match naga::back::msl::write_string(
+                        &module,
+                        &module_info,
+                        &naga_options,
+                        &pipeline_options,
+                    ) {
+                        Ok(translated) => translated,
+                        Err(e) => {
+                            let msg = match first_error {
+                                Some(first) => format_msl_fallback_error(first, &tried_lower),
+                                None => format!("MSL: {e:?}"),
+                            };
+                            return Err(crate::PipelineError::Linkage(stage_bit, msg));
+                        }
+                    };
 
-                log::debug!(
-                    "Naga generated shader for entry point '{}' and stage {:?}\n{}",
-                    stage.entry_point,
-                    naga_stage,
-                    &source
-                );
+                    log::debug!(
+                        "Naga generated shader for entry point '{}' and stage {:?}\n{}",
+                        stage.entry_point,
+                        naga_stage,
+                        &source
+                    );
 
-                let options = MTLCompileOptions::new();
-                options.setLanguageVersion(self.shared.private_caps.msl_version);
+                    let options = MTLCompileOptions::new();
+                    options.setLanguageVersion(candidate);
 
-                // https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance
-                if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
-                    options.setPreserveInvariance(true);
-                }
+                    // https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance
+                    if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
+                        options.setPreserveInvariance(true);
+                    }
 
-                let library = self
-                    .shared
-                    .device
-                    .newLibraryWithSource_options_error(
+                    match self.shared.device.newLibraryWithSource_options_error(
                         &NSString::from_str(&source),
                         Some(&options),
-                    )
-                    .map_err(|err| {
-                        log::debug!("Naga generated shader:\n{source}");
-                        crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
-                    })?;
+                    ) {
+                        Ok(library) => {
+                            if candidate < start_version {
+                                self.shared.lower_msl_version(candidate);
+                            }
+                            break (library, info);
+                        }
+                        Err(err) => {
+                            let err_text = format!("{err}");
+                            let is_rejection = is_msl_version_rejection(&err_text);
+                            match &first_error {
+                                None if !is_rejection => {
+                                    log::debug!("Naga generated shader:\n{source}");
+                                    return Err(crate::PipelineError::Linkage(
+                                        stage_bit,
+                                        format!("Metal: {err_text}"),
+                                    ));
+                                }
+                                None => {
+                                    first_error = Some(format!("Metal: {err_text}"));
+                                }
+                                Some(first) if !is_rejection => {
+                                    log::debug!("Naga generated shader:\n{source}");
+                                    let (sm, sn) = msl_lang_tuple(start_version);
+                                    let (cm, cn) = msl_lang_tuple(candidate);
+                                    return Err(crate::PipelineError::Linkage(
+                                        stage_bit,
+                                        format!(
+                                            "Metal: {err_text} (after downgrading from MSL {sm}.{sn} to {cm}.{cn}; initial error: {first})"
+                                        ),
+                                    ));
+                                }
+                                Some(_) => {
+                                    tried_lower.push(candidate);
+                                }
+                            }
+                            let Some(next) = next_lower_msl_version(candidate) else {
+                                log::debug!("Naga generated shader:\n{source}");
+                                let msg = format_msl_fallback_error(
+                                    first_error.unwrap_or_else(|| format!("Metal: {err_text}")),
+                                    &tried_lower,
+                                );
+                                return Err(crate::PipelineError::Linkage(stage_bit, msg));
+                            };
+                            candidate = next;
+                        }
+                    }
+                };
 
                 let ep_index = module
                     .entry_points
