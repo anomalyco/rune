@@ -28,6 +28,7 @@ pub(crate) enum Surface {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct State {
     pub(crate) surface: Surface,
+    pub(crate) started: bool,
     pub(crate) resumed: bool,
     pub(crate) pending_wake: bool,
     pub(crate) dark: bool,
@@ -50,6 +51,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             surface: Surface::Detached,
+            started: false,
             resumed: false,
             pending_wake: false,
             dark: true,
@@ -82,8 +84,10 @@ impl State {
 /// background wake handles.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
+    Started,
     Resumed,
     Paused,
+    Stopped,
     SurfaceCreated {
         width_px: u32,
         height_px: u32,
@@ -155,6 +159,10 @@ pub(crate) enum Effect {
     SetKeyboardInset(f32),
     SetDisplayFeatures(Vec<crate::DisplayFeature>),
     SetDark(bool),
+    /// Synchronize top-page visibility (`App::on_visibility` and live wake latch).
+    SetVisible(bool),
+    /// Synchronize top-page window focus (`App::on_focus` and `El::on_window_focus`).
+    SetActive(bool),
     /// Update `Runtime::set_touch_long_press` (`None` restores Rune's 0.5 s default).
     SetTouchLongPress(Option<f64>),
     /// Deliver one touch sample in logical dp and seconds to `Runtime::touch`.
@@ -266,6 +274,30 @@ fn request_frame(state: &mut State, effects: &mut Effects<Effect>) {
     }
 }
 
+/// Clears the resumed/focused state, cancelling any scheduled frame, finishing open IME
+/// composition, and emitting `Effect::SetActive(false)` only on a real `true -> false` transition.
+fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
+    let was_resumed = state.resumed;
+    state.resumed = false;
+    if let Surface::Attached { frame_scheduled, .. } = &mut state.surface
+        && *frame_scheduled
+    {
+        *frame_scheduled = false;
+        state.pending_wake = true;
+        effects.push(Effect::CancelFrame);
+    }
+    if state.ime_editor.take().is_some() {
+        effects.push(Effect::FinishComposition);
+        effects.push(Effect::SetIme {
+            editor: None,
+            restart: true,
+        });
+    }
+    if was_resumed {
+        effects.push(Effect::SetActive(false));
+    }
+}
+
 /// Advances the Android host state machine by one [`Event`], returning the ordered [`Effect`]s
 /// the native bridge should execute.
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
@@ -355,28 +387,33 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 effects.push(Effect::DetachSurface);
             }
         }
+        Event::Started => {
+            if !state.started {
+                state.started = true;
+                effects.push(Effect::SetVisible(true));
+            }
+        }
         Event::Resumed => {
+            let was_started = state.started;
             let was_resumed = state.resumed;
+            state.started = true;
             state.resumed = true;
+            if !was_started {
+                effects.push(Effect::SetVisible(true));
+            }
+            if !was_resumed {
+                effects.push(Effect::SetActive(true));
+            }
             if !was_resumed || state.pending_wake {
                 request_frame(state, &mut effects);
             }
         }
-        Event::Paused => {
-            state.resumed = false;
-            if let Surface::Attached { frame_scheduled, .. } = &mut state.surface
-                && *frame_scheduled
-            {
-                *frame_scheduled = false;
-                state.pending_wake = true;
-                effects.push(Effect::CancelFrame);
-            }
-            if state.ime_editor.take().is_some() {
-                effects.push(Effect::FinishComposition);
-                effects.push(Effect::SetIme {
-                    editor: None,
-                    restart: true,
-                });
+        Event::Paused => pause_activity(state, &mut effects),
+        Event::Stopped => {
+            pause_activity(state, &mut effects);
+            if state.started {
+                state.started = false;
+                effects.push(Effect::SetVisible(false));
             }
         }
         Event::Frame => {
@@ -526,6 +563,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         Event::Destroy => {
             state.destroyed = true;
+            state.started = false;
             state.resumed = false;
             if state.ime_editor.take().is_some() {
                 effects.push(Effect::SetIme {

@@ -30,7 +30,11 @@ fn frame_done(animating: bool, wake_after_secs: Option<f64>) -> Event {
 fn surface_loss_and_recreation_preserves_state_and_redraws() {
     let mut s = State::default();
     let e = run(&mut s, Event::Resumed);
-    assert!(e.is_empty(), "resuming before surfaceCreated schedules no frame");
+    assert_eq!(
+        e,
+        [Effect::SetVisible(true), Effect::SetActive(true)],
+        "resuming before surfaceCreated updates visibility/focus without scheduling a frame",
+    );
 
     let e = run(&mut s, Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true });
     assert_eq!(e[0], Effect::AttachSurface { viewport: (360.0, 800.0), scale: 3.0 });
@@ -88,7 +92,7 @@ fn twenty_background_home_return_trips_detach_and_reattach_cleanly() {
 
         // User returns to the app: Resumed then SurfaceCreated (or reversed order on some OEMs).
         if trip % 2 == 0 {
-            assert!(run(&mut s, Event::Resumed).is_empty());
+            assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true)]);
             let c = run(&mut s, Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: false });
             assert_eq!(c[0], Effect::AttachSurface { viewport: (360.0, 800.0), scale: 3.0 });
             assert!(has(&c, Effect::SetSafeArea([32.0, 0.0, 24.0, 0.0])), "trip {trip}: replays cached safe area");
@@ -100,7 +104,7 @@ fn twenty_background_home_return_trips_detach_and_reattach_cleanly() {
             assert!(!has(&c, Effect::ScheduleFrame), "paused surface waits for Resumed");
             attaches += 1;
             let r = run(&mut s, Event::Resumed);
-            assert_eq!(r, [Effect::ScheduleFrame]);
+            assert_eq!(r, [Effect::SetActive(true), Effect::ScheduleFrame]);
         }
 
         assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame]);
@@ -231,7 +235,7 @@ fn back_press_dispatches_and_schedules_frame_only_when_consumed() {
     assert_eq!(run(&mut s, Event::BackPressed), [Effect::DispatchBack]);
     assert!(run(&mut s, Event::BackDone { consumed: true }).is_empty());
     assert!(s.pending_wake);
-    assert_eq!(run(&mut s, Event::Resumed), [Effect::ScheduleFrame]);
+    assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true), Effect::ScheduleFrame]);
 
     // After Destroy, Back emits nothing.
     let _ = run(&mut s, Event::Destroy);
@@ -434,8 +438,8 @@ fn choreographer_deduplicates_wakes_and_honors_animating_and_timers() {
 
     // Pausing while a frame is scheduled cancels it and replays on resume.
     assert_eq!(run(&mut s, Event::Wake), [Effect::ScheduleFrame]);
-    assert_eq!(run(&mut s, Event::Paused), [Effect::CancelFrame]);
-    assert_eq!(run(&mut s, Event::Resumed), [Effect::ScheduleFrame]);
+    assert_eq!(run(&mut s, Event::Paused), [Effect::CancelFrame, Effect::SetActive(false)]);
+    assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true), Effect::ScheduleFrame]);
 }
 
 #[test]
@@ -561,19 +565,20 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
     assert_eq!(e, [Effect::SetIme { editor: Some(text), restart: true }]);
     assert_eq!(s.ime_editor, Some(text));
 
-    // Pausing finishes open composition and hides the keyboard.
+    // Pausing finishes open composition, hides the keyboard, and drops focus.
     let e = run(&mut s, Event::Paused);
     assert_eq!(
         e,
         [
             Effect::FinishComposition,
             Effect::SetIme { editor: None, restart: true },
+            Effect::SetActive(false),
         ],
     );
     assert_eq!(s.ime_editor, None);
 
-    // Resuming redraws and re-enables the keyboard when editor sampling reports an active field.
-    assert_eq!(run(&mut s, Event::Resumed), [Effect::ScheduleFrame]);
+    // Resuming restores focus, redraws, and re-enables the keyboard when editor sampling reports an active field.
+    assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true), Effect::ScheduleFrame]);
     assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame]);
     let e = run(&mut s, Event::FrameDone {
         animating: false,
@@ -638,8 +643,8 @@ fn unhandled_root_back_moves_to_background_and_resumes_without_losing_state() {
     assert_eq!(run(&mut s, Event::SurfaceDestroyed), [Effect::DetachSurface]);
     assert!(!s.destroyed, "moving a root task to the back must keep the host alive");
 
-    // Returning from the launcher reattaches the surface, replays cached insets, and redraws.
-    assert!(run(&mut s, Event::Resumed).is_empty());
+    // Returning from the launcher restores focus, reattaches the surface, replays cached insets, and redraws.
+    assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true)]);
     let recreated = run(&mut s, Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true });
     assert_eq!(recreated[0], Effect::AttachSurface { viewport: (360.0, 800.0), scale: 3.0 });
     assert!(has(&recreated, Effect::SetSafeArea([48.0, 0.0, 34.0, 0.0])));
@@ -772,4 +777,73 @@ fn display_features_deduplicate_wake_frame_and_replay_on_surface_created() {
     let cleared: Vec<_> = step(&mut s, Event::DisplayFeaturesChanged(Vec::new())).into_iter().collect();
     assert_eq!(cleared, vec![Effect::SetDisplayFeatures(Vec::new()), Effect::ScheduleFrame]);
     assert!(s.display_features.is_empty());
+}
+
+#[test]
+fn activity_lifecycle_deduplicates_visibility_and_focus_transitions() {
+    let mut s = State::default();
+
+    // Paused / Stopped before initial start emit nothing (never fire spurious blur/hide).
+    assert!(run(&mut s, Event::Paused).is_empty());
+    assert!(run(&mut s, Event::Stopped).is_empty());
+
+    // Normal launch: Started -> Resumed -> SurfaceCreated emits SetVisible(true) and SetActive(true) once each.
+    assert_eq!(run(&mut s, Event::Started), [Effect::SetVisible(true)]);
+    assert!(run(&mut s, Event::Started).is_empty(), "duplicate Started is a no-op");
+    assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true)]);
+    assert!(run(&mut s, Event::Resumed).is_empty(), "duplicate Resumed is a no-op");
+    let created = run(&mut s, Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true });
+    assert!(!has(&created, Effect::SetVisible(true)));
+    assert!(!has(&created, Effect::SetActive(true)));
+    assert!(has(&created, Effect::ScheduleFrame));
+    assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame]);
+    assert!(run(&mut s, frame_done(false, None)).is_empty());
+
+    // Pause -> Resume (e.g. dialog / transient overlay) toggles focus only and wakes a frame.
+    assert_eq!(run(&mut s, Event::Paused), [Effect::SetActive(false)]);
+    assert!(run(&mut s, Event::Paused).is_empty(), "duplicate Paused is a no-op");
+    assert!(s.started && !s.resumed);
+    assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true), Effect::ScheduleFrame]);
+    assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame]);
+    assert!(run(&mut s, frame_done(false, None)).is_empty());
+
+    // Pause -> SurfaceDestroyed -> Stop -> Start -> Resume -> SurfaceCreated (Home round-trip).
+    assert_eq!(run(&mut s, Event::Paused), [Effect::SetActive(false)]);
+    assert_eq!(run(&mut s, Event::SurfaceDestroyed), [Effect::DetachSurface]);
+    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false)]);
+    assert!(run(&mut s, Event::Stopped).is_empty(), "duplicate Stopped is a no-op");
+    assert!(!s.started && !s.resumed);
+    assert_eq!(run(&mut s, Event::Started), [Effect::SetVisible(true)]);
+    assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true)]);
+    let reattached = run(&mut s, Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true });
+    assert!(!has(&reattached, Effect::SetVisible(true)));
+    assert!(!has(&reattached, Effect::SetActive(true)));
+    assert!(has(&reattached, Effect::ScheduleFrame));
+}
+
+#[test]
+fn split_screen_started_without_resumed_and_direct_stop_from_resumed() {
+    let mut s = State::default();
+
+    // Launch into unfocused split-screen pane: visible (started) without focus (resumed).
+    assert_eq!(run(&mut s, Event::Started), [Effect::SetVisible(true)]);
+    let created = run(&mut s, Event::SurfaceCreated { width_px: 540, height_px: 1200, scale: 2.0, dark: true });
+    assert!(!has(&created, Effect::SetActive(true)));
+    assert!(!has(&created, Effect::ScheduleFrame));
+    assert!(s.started && !s.resumed);
+
+    // Pausing an unfocused started pane emits nothing; stopping hides without spurious blur.
+    assert!(run(&mut s, Event::Paused).is_empty());
+    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false)]);
+
+    // Returning to split-screen unfocused pane shows again without focus; tapping pane resumes it.
+    assert_eq!(run(&mut s, Event::Started), [Effect::SetVisible(true)]);
+    assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true), Effect::ScheduleFrame]);
+
+    // Defensive: Stopped directly while resumed (host skipped onPause) cancels frame, blurs, then hides.
+    assert_eq!(
+        run(&mut s, Event::Stopped),
+        [Effect::CancelFrame, Effect::SetActive(false), Effect::SetVisible(false)],
+    );
+    assert!(!s.started && !s.resumed);
 }

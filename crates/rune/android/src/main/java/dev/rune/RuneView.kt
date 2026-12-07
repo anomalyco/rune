@@ -877,6 +877,10 @@ open class RuneView(
             ?: "document"
     }
 
+    fun onStart() {
+        nativeStart()
+    }
+
     fun onResume() {
         syncLongPressTimeout()
         nativeResume()
@@ -886,6 +890,10 @@ open class RuneView(
         selectionOverlay.dismissAll()
         cancelFrame()
         nativePause()
+    }
+
+    fun onStop() {
+        nativeStop()
     }
 
     fun onDarkModeChanged(dark: Boolean) {
@@ -953,8 +961,10 @@ open class RuneView(
     )
     private external fun nativeDisplayFeatures(packed: IntArray, density: Float)
     private external fun nativeDarkMode(dark: Boolean)
+    private external fun nativeStart()
     private external fun nativeResume()
     private external fun nativePause()
+    private external fun nativeStop()
     private external fun nativeBack(): Boolean
     private external fun nativeTouch(
         action: Int,

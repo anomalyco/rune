@@ -58,8 +58,10 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
+            jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
+            jni_method(c"nativeStop", c"()V", native_stop as *const () as *mut c_void),
             jni_method(c"nativeBack", c"()Z", native_back as *const () as *mut c_void),
             jni_method(c"nativeTouch", c"(IIIFFJ)V", native_touch as *const () as *mut c_void),
             jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
@@ -360,9 +362,15 @@ unsafe extern "system" fn native_dark_mode(env: *mut JNIEnv, this: jobject, dark
     })
 }
 
+unsafe extern "system" fn native_start(env: *mut JNIEnv, this: jobject) {
+    jni_guard((), || {
+        dispatch(env, this, Event::Started, ptr::null_mut());
+    })
+}
+
 unsafe extern "system" fn native_resume(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
-        let _ = dispatch(env, this, Event::Resumed, ptr::null_mut());
+        dispatch(env, this, Event::Resumed, ptr::null_mut());
     })
 }
 
@@ -370,10 +378,21 @@ unsafe extern "system" fn native_pause(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         HOST.with(|slot| {
             if let Some(host) = slot.borrow_mut().as_mut() {
-                let _ = host.stack.take_haptics();
+                drop(host.stack.take_haptics());
             }
         });
-        let _ = dispatch(env, this, Event::Paused, ptr::null_mut());
+        dispatch(env, this, Event::Paused, ptr::null_mut());
+    })
+}
+
+unsafe extern "system" fn native_stop(env: *mut JNIEnv, this: jobject) {
+    jni_guard((), || {
+        HOST.with(|slot| {
+            if let Some(host) = slot.borrow_mut().as_mut() {
+                drop(host.stack.take_haptics());
+            }
+        });
+        dispatch(env, this, Event::Stopped, ptr::null_mut());
     })
 }
 

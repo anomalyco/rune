@@ -13,12 +13,19 @@ use crate::{
 
 use super::stack::{BackOutcome, PageStack};
 
-fn make_stack() -> (PageStack, Arc<AtomicUsize>) {
+fn make_unstarted_stack() -> (PageStack, Arc<AtomicUsize>) {
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
     let stack = PageStack::new(Arc::new(move || {
         wakes_cb.fetch_add(1, Ordering::Relaxed);
     }));
+    (stack, wakes)
+}
+
+fn make_stack() -> (PageStack, Arc<AtomicUsize>) {
+    let (mut stack, wakes) = make_unstarted_stack();
+    stack.set_host_visible(true);
+    stack.set_host_focused(true);
     (stack, wakes)
 }
 
@@ -721,4 +728,210 @@ fn display_features_sync_to_top_page_and_clear() {
     stack.set_display_features(Vec::new());
     stack.step_top_frame(1.0 / 60.0);
     assert!(stack.top_runtime_core().unwrap().display_features().is_empty());
+}
+
+fn drive_lifecycle(
+    machine: &mut super::machine::State,
+    stack: &mut PageStack,
+    event: super::machine::Event,
+) -> Vec<super::machine::Effect> {
+    use super::machine::{Effect, step};
+    let effects: Vec<Effect> = step(machine, event).into_iter().collect();
+    for effect in &effects {
+        match *effect {
+            Effect::AttachSurface { viewport, scale } => stack.set_viewport(viewport, scale),
+            Effect::SetDark(dark) => stack.set_dark(dark),
+            Effect::SetVisible(visible) => stack.set_host_visible(visible),
+            Effect::SetActive(active) => stack.set_host_focused(active),
+            _ => {}
+        }
+    }
+    effects
+}
+
+#[test]
+fn lifecycle_reaches_on_focus_el_window_focus_and_on_visibility_once_per_transition() {
+    use super::machine::{Effect, Event, State};
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    #[derive(Default)]
+    struct S {
+        log: Arc<Mutex<Vec<String>>>,
+        resume_count: u32,
+        drawn_count: u32,
+    }
+    let log_init = Arc::clone(&log);
+    let app = App::new(AppSpec::new(
+        "Life",
+        (360.0, 800.0),
+        S::default,
+        |s: &S, _| {
+            el().w_full()
+                .h_full()
+                .key(format!("r{}", s.resume_count))
+                .on_window_focus(|s: &mut S, focused, _| {
+                    s.drawn_count = s.resume_count;
+                    s.log.lock().unwrap().push(format!("el:focus({focused})"));
+                })
+        },
+    ))
+    .init(move || S { log: log_init, resume_count: 0, drawn_count: 0 })
+    .on_focus(|s: &mut S, focused, _| {
+        if focused {
+            s.resume_count += 1;
+        }
+        s.log.lock().unwrap().push(format!("app:focus({focused})"));
+    })
+    .on_visibility(|s: &mut S, visible, _| {
+        s.log.lock().unwrap().push(format!("app:vis({visible})"));
+    });
+
+    let mut machine = State::default();
+    let (mut stack, _) = make_unstarted_stack();
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+    assert!(log.lock().unwrap().is_empty(), "onCreate must not fire on_focus before onResume");
+
+    // Cold launch: Started -> Resumed -> SurfaceCreated -> first frame.
+    drive_lifecycle(&mut machine, &mut stack, Event::Started);
+    assert!(log.lock().unwrap().is_empty(), "onStart alone must not fire on_focus or pre-frame on_visibility");
+    drive_lifecycle(&mut machine, &mut stack, Event::Resumed);
+    assert_eq!(*log.lock().unwrap(), ["app:focus(true)"]);
+    // Duplicate Resumed and SurfaceCreated must never double-fire on_focus(true).
+    drive_lifecycle(&mut machine, &mut stack, Event::Resumed);
+    let created = drive_lifecycle(
+        &mut machine,
+        &mut stack,
+        Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true },
+    );
+    assert!(created.contains(&Effect::ScheduleFrame));
+    drive_lifecycle(&mut machine, &mut stack, Event::Frame);
+    stack.step_top_frame(0.0);
+    drive_lifecycle(
+        &mut machine,
+        &mut stack,
+        Event::FrameDone { animating: false, wake_after_secs: None, editor: None, ime_restart: false, field_tap: false },
+    );
+    assert_eq!(*log.lock().unwrap(), ["app:focus(true)", "el:focus(true)"]);
+    log.lock().unwrap().clear();
+
+    // Pause -> Resume (transient dialog / split-screen focus): focus toggles, visibility silent, frame woken.
+    drive_lifecycle(&mut machine, &mut stack, Event::Paused);
+    assert_eq!(*log.lock().unwrap(), ["app:focus(false)"]);
+    let resumed = drive_lifecycle(&mut machine, &mut stack, Event::Resumed);
+    assert!(resumed.contains(&Effect::ScheduleFrame), "resume must wake a frame for on_focus(true) mutations");
+    drive_lifecycle(&mut machine, &mut stack, Event::Frame);
+    stack.step_top_frame(1.0 / 60.0);
+    drive_lifecycle(
+        &mut machine,
+        &mut stack,
+        Event::FrameDone { animating: false, wake_after_secs: None, editor: None, ime_restart: false, field_tap: false },
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["app:focus(false)", "app:focus(true)", "el:focus(false)", "el:focus(true)"],
+    );
+    log.lock().unwrap().clear();
+
+    // Home round-trip: Pause -> SurfaceDestroyed -> Stop -> Start (split-screen check) -> Resume -> SurfaceCreated.
+    drive_lifecycle(&mut machine, &mut stack, Event::Paused);
+    drive_lifecycle(&mut machine, &mut stack, Event::SurfaceDestroyed);
+    drive_lifecycle(&mut machine, &mut stack, Event::Stopped);
+    drive_lifecycle(&mut machine, &mut stack, Event::Stopped);
+    assert_eq!(*log.lock().unwrap(), ["app:focus(false)", "app:vis(false)"]);
+    log.lock().unwrap().clear();
+
+    drive_lifecycle(&mut machine, &mut stack, Event::Started);
+    assert_eq!(*log.lock().unwrap(), ["app:vis(true)"], "split-screen Started shows without focusing");
+    drive_lifecycle(&mut machine, &mut stack, Event::Resumed);
+    assert_eq!(*log.lock().unwrap(), ["app:vis(true)", "app:focus(true)"]);
+    let reattached = drive_lifecycle(
+        &mut machine,
+        &mut stack,
+        Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true },
+    );
+    assert!(reattached.contains(&Effect::ScheduleFrame));
+    assert_eq!(*log.lock().unwrap(), ["app:vis(true)", "app:focus(true)"]);
+}
+
+#[test]
+fn page_push_and_pop_respect_host_visibility_and_focus_without_notifying_buried_pages() {
+    clear_thread_opened();
+    let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    #[derive(Default)]
+    struct P {
+        log: Arc<Mutex<Vec<&'static str>>>,
+        f_on: &'static str,
+        f_off: &'static str,
+        v_on: &'static str,
+        v_off: &'static str,
+    }
+
+    let make_spec = |key: &'static str,
+                     f_on: &'static str,
+                     f_off: &'static str,
+                     v_on: &'static str,
+                     v_off: &'static str,
+                     log: Arc<Mutex<Vec<&'static str>>>| {
+        let app = App::new(AppSpec::new(key, (360.0, 800.0), P::default, |_, _| el().w_full().h_full()))
+            .init(move || P { log, f_on, f_off, v_on, v_off })
+            .on_focus(|s: &mut P, on, _| s.log.lock().unwrap().push(if on { s.f_on } else { s.f_off }))
+            .on_visibility(|s: &mut P, on, _| s.log.lock().unwrap().push(if on { s.v_on } else { s.v_off }));
+        WindowSpec::from_app(key, app)
+    };
+
+    // Unstarted stack with root + initially visible secondary: root gets no spurious blur.
+    let (mut stack, _) = make_unstarted_stack();
+    stack.set_initial(vec![
+        make_spec("root", "r:f+", "r:f-", "r:v+", "r:v-", Arc::clone(&log)).into(),
+        make_spec("top", "t:f+", "t:f-", "t:v+", "t:v-", Arc::clone(&log)).into(),
+    ]);
+    assert!(log.lock().unwrap().is_empty());
+
+    // Start + Resume notifies only top page, never buried root.
+    stack.set_host_visible(true);
+    stack.set_host_focused(true);
+    stack.step_top_frame(0.0);
+    assert_eq!(*log.lock().unwrap(), ["t:f+"]);
+    log.lock().unwrap().clear();
+
+    // Pause -> Stop -> Start -> Resume while top is above root: buried root stays silent.
+    stack.set_host_focused(false);
+    stack.set_host_visible(false);
+    stack.set_host_visible(true);
+    stack.set_host_focused(true);
+    assert_eq!(*log.lock().unwrap(), ["t:f-", "t:v-", "t:v+", "t:f+"]);
+    log.lock().unwrap().clear();
+
+    // Pop top while resumed -> root becomes visible & focused (commit root once so on_visibility runs later).
+    assert_eq!(stack.handle_back(), BackOutcome::Consumed);
+    stack.step_top_frame(1.0 / 60.0);
+    assert_eq!(*log.lock().unwrap(), ["t:f-", "t:v-", "r:f+"]);
+    log.lock().unwrap().clear();
+
+    // Pause (split-screen: visible, unfocused), push page A: root hides (no dup blur), A stays unfocused.
+    stack.set_host_focused(false);
+    let h_a = open_window(make_spec("a", "a:f+", "a:f-", "a:v+", "a:v-", Arc::clone(&log)));
+    assert!(stack.pump());
+    assert_eq!(*log.lock().unwrap(), ["r:f-", "r:v-"]);
+    log.lock().unwrap().clear();
+
+    // Pop A while paused: root becomes visible again without focusing; later resume focuses root once.
+    h_a.close();
+    assert!(stack.pump());
+    assert_eq!(*log.lock().unwrap(), ["r:v+"]);
+    stack.set_host_focused(true);
+    assert_eq!(*log.lock().unwrap(), ["r:v+", "r:f+"]);
+    log.lock().unwrap().clear();
+
+    // Pause + Stop, push & pop page B while stopped: neither visibility nor focus fires until Start/Resume.
+    stack.set_host_focused(false);
+    stack.set_host_visible(false);
+    log.lock().unwrap().clear();
+    let h_b = open_window(make_spec("b", "b:f+", "b:f-", "b:v+", "b:v-", Arc::clone(&log)));
+    assert!(stack.pump());
+    h_b.close();
+    assert!(stack.pump());
+    assert!(log.lock().unwrap().is_empty());
+    stack.set_host_visible(true);
+    stack.set_host_focused(true);
+    assert_eq!(*log.lock().unwrap(), ["r:v+", "r:f+"]);
 }

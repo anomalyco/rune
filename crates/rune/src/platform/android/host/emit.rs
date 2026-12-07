@@ -170,7 +170,7 @@ pub(super) fn dispatch(
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
     #[cfg(feature = "accessibility")]
     let mut queued_a11y_events: Option<accesskit_android::QueuedEvents> = None;
-    let is_suspend = matches!(event, Event::Paused | Event::SurfaceDestroyed | Event::Destroy);
+    let is_suspend = matches!(event, Event::Paused | Event::Stopped | Event::SurfaceDestroyed | Event::Destroy);
     let is_resume = matches!(event, Event::Resumed | Event::SurfaceCreated { .. });
 
     HOST.with(|slot| {
@@ -259,6 +259,8 @@ pub(super) fn dispatch(
                 Effect::SetKeyboardInset(points) => host.stack.set_keyboard_inset(points),
                 Effect::SetDisplayFeatures(features) => host.stack.set_display_features(features),
                 Effect::SetDark(dark) => host.stack.set_dark(dark),
+                Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
+                Effect::SetActive(active) => host.stack.set_host_focused(active),
                 Effect::SetTouchLongPress(secs) => host.stack.set_touch_long_press(secs),
                 Effect::Touch { id, phase, x, y, time_secs } => {
                     host.stack.touch(id, phase, x, y, time_secs);

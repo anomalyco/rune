@@ -141,6 +141,7 @@ impl PageEntry {
             renderer: None,
             #[cfg(target_os = "android")]
             renderer_generation: 0,
+            focused: false,
             ready_notified: false,
             announced: false,
         }))
@@ -201,6 +202,7 @@ impl PageEntry {
             renderer: None,
             #[cfg(target_os = "android")]
             renderer_generation: 0,
+            focused: false,
             ready_notified: false,
             announced: false,
         }))
@@ -253,6 +255,7 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) renderer: Option<Renderer>,
     #[cfg(target_os = "android")]
     pub(super) renderer_generation: u64,
+    focused: bool,
     ready_notified: bool,
     announced: bool,
 }
@@ -429,15 +432,28 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
-    pub(super) fn set_active_inner(&mut self, active: bool, env: StackEnv, wake: &Waker) {
-        self.shared.set_visible(active);
+    pub(super) fn set_active_inner(
+        &mut self,
+        active: bool,
+        host_visible: bool,
+        host_focused: bool,
+        env: StackEnv,
+        wake: &Waker,
+    ) {
+        let visible = active && host_visible;
+        let focused = active && host_focused;
+        self.shared.set_visible(visible);
         if active {
             self.ensure_runtime_inner(env.clone(), wake);
             self.sync_env_inner(env);
             if let Some(rt) = &mut self.rt {
+                let page_focused = &mut self.focused;
                 rt.with_driver(&mut |core, app| {
-                    core.set_live_visible(app, true);
-                    core.window_focus(app, true);
+                    core.set_live_visible(app, visible);
+                    if focused != *page_focused {
+                        *page_focused = focused;
+                        core.window_focus(app, focused);
+                    }
                 });
                 #[cfg(target_os = "android")]
                 {
@@ -450,13 +466,38 @@ impl<S: 'static> TypedPage<S> {
             if let Some(rt) = &mut self.rt {
                 #[cfg(target_os = "android")]
                 rt.core_mut().finish_composition();
+                let page_focused = &mut self.focused;
                 rt.with_driver(&mut |core, app| {
-                    core.window_focus(app, false);
+                    if *page_focused {
+                        *page_focused = false;
+                        core.window_focus(app, false);
+                    }
                     core.set_live_visible(app, false);
                 });
             }
             #[cfg(target_os = "android")]
             self.ime_window.clear();
+        }
+    }
+
+    pub(super) fn set_host_visible_inner(&mut self, visible: bool) {
+        self.shared.set_visible(visible);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                core.set_live_visible(app, visible);
+            });
+        }
+    }
+
+    pub(super) fn set_host_focused_inner(&mut self, focused: bool) {
+        if self.focused == focused {
+            return;
+        }
+        if let Some(rt) = &mut self.rt {
+            self.focused = focused;
+            rt.with_driver(&mut |core, app| {
+                core.window_focus(app, focused);
+            });
         }
     }
 
@@ -467,8 +508,12 @@ impl<S: 'static> TypedPage<S> {
         self.handle.set_non_winit_scale(None);
         self.shared.set_visible(false);
         if let Some(rt) = &mut self.rt {
+            let page_focused = &mut self.focused;
             rt.with_driver(&mut |core, app| {
-                core.window_focus(app, false);
+                if *page_focused {
+                    *page_focused = false;
+                    core.window_focus(app, false);
+                }
                 core.set_live_visible(app, false);
             });
         }

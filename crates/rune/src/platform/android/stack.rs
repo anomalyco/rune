@@ -61,6 +61,8 @@ pub(crate) struct PageStack {
     handle_events: Arc<Mutex<Vec<WakeEvent>>>,
     waker: Waker,
     env: StackEnv,
+    host_visible: bool,
+    host_focused: bool,
     #[cfg(target_os = "android")]
     pending_pick_owner: Option<(u64, usize)>,
     #[cfg(target_os = "android")]
@@ -75,6 +77,8 @@ impl PageStack {
             handle_events: Arc::new(Mutex::new(Vec::new())),
             waker,
             env: StackEnv::default(),
+            host_visible: false,
+            host_focused: false,
             #[cfg(target_os = "android")]
             pending_pick_owner: None,
             #[cfg(target_os = "android")]
@@ -155,6 +159,26 @@ impl PageStack {
         let env = self.env.clone();
         if let Some(top) = self.top_page_mut() {
             top.sync_env(env);
+        }
+    }
+
+    pub(crate) fn set_host_visible(&mut self, visible: bool) {
+        if self.host_visible == visible {
+            return;
+        }
+        self.host_visible = visible;
+        if let Some(top) = self.top_page_mut() {
+            top.set_host_visible(visible);
+        }
+    }
+
+    pub(crate) fn set_host_focused(&mut self, focused: bool) {
+        if self.host_focused == focused {
+            return;
+        }
+        self.host_focused = focused;
+        if let Some(top) = self.top_page_mut() {
+            top.set_host_focused(focused);
         }
     }
 
@@ -307,7 +331,7 @@ impl PageStack {
         if let Some(prev) = prev_top
             && let Some(Some(page)) = self.slots.get_mut(prev)
         {
-            page.set_active(false, self.env.clone(), &self.waker);
+            page.set_active(false, self.host_visible, self.host_focused, self.env.clone(), &self.waker);
         }
         if let Some(pos) = self.visible_stack.iter().position(|&s| s == slot) {
             self.visible_stack.remove(pos);
@@ -316,7 +340,7 @@ impl PageStack {
         let env = self.env.clone();
         let wake = self.waker.clone();
         if let Some(Some(page)) = self.slots.get_mut(slot) {
-            page.set_active(true, env, &wake);
+            page.set_active(true, self.host_visible, self.host_focused, env, &wake);
             page.announce_created();
         }
     }
@@ -355,13 +379,13 @@ impl PageStack {
         let env = self.env.clone();
         let wake = self.waker.clone();
         if let Some(Some(page)) = self.slots.get_mut(slot) {
-            page.set_active(false, env.clone(), &wake);
+            page.set_active(false, self.host_visible, self.host_focused, env.clone(), &wake);
         }
         if was_top
             && let Some(&next) = self.visible_stack.last()
             && let Some(Some(page)) = self.slots.get_mut(next)
         {
-            page.set_active(true, env, &wake);
+            page.set_active(true, self.host_visible, self.host_focused, env, &wake);
         }
         true
     }
@@ -405,7 +429,7 @@ impl PageStack {
             && let Some(&next) = self.visible_stack.last()
             && let Some(Some(next_page)) = self.slots.get_mut(next)
         {
-            next_page.set_active(true, env, &wake);
+            next_page.set_active(true, self.host_visible, self.host_focused, env, &wake);
         }
         true
     }
