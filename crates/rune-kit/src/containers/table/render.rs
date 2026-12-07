@@ -255,7 +255,7 @@ pub(super) fn header_row(
             && (!is_custom || c.sortable)
         {
             let glyph = if d == SortDir::Ascending { k.glyph.chevron_up } else { k.glyph.chevron_down };
-            let mut chev = icon(glyph, 14.0).key("sort").color(style.text);
+            let mut chev = icon(glyph, k.text_size(14.0)).key("sort").color(style.text);
             if is_custom {
                 chev = chev.a11y_hidden();
             }

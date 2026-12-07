@@ -446,14 +446,14 @@ impl<'a> Sheet<'a> {
             let mut title_col = col().grow(1.0).shrink().gap(4.0);
             if let Some(t) = &self.title {
                 let font = if self.description.is_some() {
-                    TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0)
+                    TextStyle { size: k.text_size(15.0), tracking: k.text_size(-0.13), ..k.ty.ui_medium }.lh(k.text_size(20.0))
                 } else {
-                    k.ty.ui_medium.lh(18.0)
+                    k.ty.ui_medium.lh(k.text_size(18.0))
                 };
                 title_col = title_col.child(text(t.clone()).font(font).color(k.c.text_base).wrap().w_full());
             }
             if let Some(d) = &self.description {
-                title_col = title_col.child(text(d.clone()).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
+                title_col = title_col.child(text(d.clone()).font(k.ty.ui.lh(k.text_size(20.0))).color(k.c.text_muted).wrap().w_full());
             }
             let mut header = row()
                 .key("header")
@@ -573,9 +573,9 @@ impl<'a> Sheet<'a> {
         if self.title.is_some() || self.description.is_some() || (show_close && close_handler.is_some()) {
             let font = dm.title.unwrap_or_else(|| {
                 if self.description.is_some() {
-                    TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0)
+                    TextStyle { size: k.text_size(15.0), tracking: k.text_size(-0.13), ..k.ty.ui_medium }.lh(k.text_size(20.0))
                 } else {
-                    k.ty.ui_medium.lh(16.0)
+                    k.ty.ui_medium.lh(k.text_size(16.0))
                 }
             });
             let mut title_col = col().grow(1.0).shrink().gap(4.0);
@@ -583,7 +583,7 @@ impl<'a> Sheet<'a> {
                 title_col = title_col.child(text(t.clone()).font(font).color(k.c.text_base).wrap().w_full());
             }
             if let Some(d) = &self.description {
-                title_col = title_col.child(text(d.clone()).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
+                title_col = title_col.child(text(d.clone()).font(k.ty.ui.lh(k.text_size(20.0))).color(k.c.text_muted).wrap().w_full());
             }
             let mut header = row().key("header").w_full().padding(dm.padding).items_start().child(title_col);
             if show_close && let Some(close) = close_handler.clone() {
@@ -596,7 +596,7 @@ impl<'a> Sheet<'a> {
                         .disabled(!cfg.dismissible)
                         .build(k)
                         .key("close")
-                        .size(20.0, 20.0)
+                        .size(k.text_size(20.0), k.text_size(20.0))
                         .mt(-2.0)
                         .mr(-2.0)
                         .on_press_handler(close),

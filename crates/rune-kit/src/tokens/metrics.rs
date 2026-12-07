@@ -481,6 +481,8 @@ pub struct Metrics {
     /// [`Combobox`](crate::Combobox), [`HoverCard`](crate::HoverCard), and
     /// [`popover::raised`](crate::popover::raised)); else [`PopupBackdrop::NONE`].
     pub popup_backdrop: Option<PopupBackdrop>,
+    /// Active text scale stored by [`Kit::with_text_scale`]; `None` means `1.0`.
+    pub(crate) text_scale: Option<f32>,
 }
 
 impl Kit {

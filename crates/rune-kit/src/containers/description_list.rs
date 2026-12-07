@@ -49,50 +49,50 @@ struct ListMetrics {
 
 fn list_metrics(k: &Kit, size: ControlSize) -> ListMetrics {
     let mono_for = |base: TextStyle| TextStyle {
-        size: (base.size - 1.0).max(10.0),
+        size: (base.size - k.text_size(1.0)).max(k.text_size(10.0)),
         weight: base.weight,
         line_height: base.line_height,
         ..k.ty.mono
     };
     match size {
         ControlSize::Mini => {
-            let value_font = k.ty.small.lh(16.0);
+            let value_font = k.ty.small.lh(k.text_size(16.0));
             ListMetrics {
-                label_width: 88.0,
+                label_width: k.text_size(88.0),
                 column_gap: 8.0,
                 row_gap: 4.0,
                 stacked_gap: 1.0,
                 divider_py: 3.0,
-                label_font: k.ty.small.lh(16.0),
+                label_font: k.ty.small.lh(k.text_size(16.0)),
                 value_font,
                 mono_font: mono_for(value_font),
             }
         }
         ControlSize::Small => {
-            let value_font = k.ty.text_xsmall.lh(16.0);
+            let value_font = k.ty.text_xsmall.lh(k.text_size(16.0));
             ListMetrics {
-                label_width: 100.0,
+                label_width: k.text_size(100.0),
                 column_gap: 10.0,
                 row_gap: 6.0,
                 stacked_gap: 1.0,
                 divider_py: 4.0,
-                label_font: k.ty.caption(),
+                label_font: k.caption(),
                 value_font,
                 mono_font: mono_for(value_font),
             }
         }
         ControlSize::Regular => ListMetrics {
-            label_width: 112.0,
+            label_width: k.text_size(112.0),
             column_gap: 12.0,
             row_gap: 8.0,
             stacked_gap: 2.0,
             divider_py: 6.0,
-            label_font: k.ty.caption(),
+            label_font: k.caption(),
             value_font: k.ty.ui,
             mono_font: mono_for(k.ty.ui),
         },
         ControlSize::Large => ListMetrics {
-            label_width: 132.0,
+            label_width: k.text_size(132.0),
             column_gap: 14.0,
             row_gap: 10.0,
             stacked_gap: 2.0,
@@ -102,7 +102,7 @@ fn list_metrics(k: &Kit, size: ControlSize) -> ListMetrics {
             mono_font: mono_for(k.ty.body),
         },
         ControlSize::ExtraLarge => ListMetrics {
-            label_width: 152.0,
+            label_width: k.text_size(152.0),
             column_gap: 16.0,
             row_gap: 12.0,
             stacked_gap: 3.0,

@@ -18,6 +18,7 @@ pub(crate) struct SegmentLook {
     pub style: TextStyle,
     pub ink: Color,
     pub hint: Color,
+    pub text_scale: f32,
 }
 
 impl SegmentLook {
@@ -31,6 +32,7 @@ impl SegmentLook {
             style,
             ink,
             hint,
+            text_scale: k.text_scale(),
         }
     }
 
@@ -38,7 +40,8 @@ impl SegmentLook {
     /// `rune_headless`).
     pub(crate) fn render<Seg: Copy + Eq>(&self, state: SegmentState<'_, Seg>, min_width: f32) -> El {
         let mut fg = if state.placeholder { self.hint } else { self.ink };
-        let mut seg = row().min_w(min_width).px(3.0).py(1.0).center().radius(self.radius_xs);
+        let mw = if self.text_scale == 1.0 { min_width } else { min_width * self.text_scale };
+        let mut seg = row().min_w(mw).px(3.0).py(1.0).center().radius(self.radius_xs);
         if !state.disabled {
             seg = seg.no_focus_ring();
             if state.active {
@@ -77,12 +80,12 @@ pub(crate) fn time_separator_el(kind: TimeSeparator, style: TextStyle, color: Co
 
 /// Builds a subtle vertical divider between the date and time sections of `DateTimeField`.
 pub(crate) fn section_divider(k: &Kit) -> El {
-    el().key("divider").w(1.0).h(14.0).mx(4.0).fill(k.c.border_muted).self_center().a11y_hidden()
+    el().key("divider").w(1.0).h(k.text_size(14.0)).mx(4.0).fill(k.c.border_muted).self_center().a11y_hidden()
 }
 
 /// Builds a decorative leading icon inside the field box.
 pub(crate) fn leading_icon(k: &Kit, glyph: &'static Icon, size: f32) -> El {
-    el().key("leading").center().child(icon(glyph, size).color(k.c.icon_muted)).a11y_hidden()
+    el().key("leading").center().child(icon(glyph, k.text_size(size)).color(k.c.icon_muted)).a11y_hidden()
 }
 
 /// Computes resolved field height and text ink/hint colors matching `TextInput` and `NumberField`.

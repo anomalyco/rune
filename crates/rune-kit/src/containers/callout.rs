@@ -219,12 +219,12 @@ impl Callout {
 
         let lead = match self.leading {
             Leading::Default => default_icon.map(|g| {
-                el().key("icon").size(16.0, 20.0).center().child(icon(g, 16.0).color(icon_color)).a11y_hidden()
+                el().key("icon").size(k.text_size(16.0), k.text_size(20.0)).center().child(icon(g, k.text_size(16.0)).color(icon_color)).a11y_hidden()
             }),
             Leading::Icon(g) => {
-                Some(el().key("icon").size(16.0, 20.0).center().child(icon(g, 16.0).color(icon_color)).a11y_hidden())
+                Some(el().key("icon").size(k.text_size(16.0), k.text_size(20.0)).center().child(icon(g, k.text_size(16.0)).color(icon_color)).a11y_hidden())
             }
-            Leading::Custom(e) => Some(el().key("leading").min_h(20.0).center().child(e)),
+            Leading::Custom(e) => Some(el().key("leading").min_h(k.text_size(20.0)).center().child(e)),
             Leading::Hidden => None,
         };
 
@@ -267,11 +267,11 @@ impl Callout {
                     .key("close")
                     .role("button")
                     .label(rune::labels::label(rune::Label::Close))
-                    .size(20.0, 20.0)
+                    .size(k.text_size(20.0), k.text_size(20.0))
                     .center()
                     .radius(k.radius.sm)
                     .focusable(true)
-                    .child(icon(k.glyph.close, 16.0).color(c.icon_muted).a11y_hidden()),
+                    .child(icon(k.glyph.close, k.text_size(16.0)).color(c.icon_muted).a11y_hidden()),
                 2.0,
                 0.0,
             ));

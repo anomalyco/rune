@@ -489,15 +489,15 @@ impl Dialog {
         }
         if self.header {
             let title_font = dm.title.unwrap_or_else(|| {
-                if self.description.is_some() { TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0) }
-                else { k.ty.ui_medium.lh(16.0) }
+                if self.description.is_some() { TextStyle { size: k.text_size(15.0), tracking: k.text_size(-0.13), ..k.ty.ui_medium }.lh(k.text_size(20.0)) }
+                else { k.ty.ui_medium.lh(k.text_size(16.0)) }
             });
             // The title wraps, as the description does: a long one (a translation, a file's name) takes
             // a second line instead of running under the close button beside it.
             let mut title = col().grow(1.0).shrink().gap(4.0).child(text(self.title.clone())
                 .font(title_font).color(k.c.text_base).wrap().w_full());
             if let Some(description) = self.description.clone() {
-                title = title.child(text(description).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
+                title = title.child(text(description).font(k.ty.ui.lh(k.text_size(20.0))).color(k.c.text_muted).wrap().w_full());
             }
             let is_movable = self.movable.is_some();
             let mut header = row().key("header").w_full().padding(dm.padding).items_start();
@@ -530,7 +530,7 @@ impl Dialog {
                 } else {
                     button(dismiss)
                 }
-                .size(20.0, 20.0).mt(-2.0).mr(-2.0);
+                .size(k.text_size(20.0), k.text_size(20.0)).mt(-2.0).mr(-2.0);
                 header = header.child(dismiss);
             }
             panel = panel.child(header);

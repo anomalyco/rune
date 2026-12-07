@@ -384,9 +384,9 @@ impl Button {
     pub fn build(self, k: &Kit) -> El {
         #[allow(deprecated)]
         let (h, px, radius, icon_size, gap, control) = match self.size {
-            Size::Legacy(ButtonSize::Small) => (24.0, 9.0, k.radius.sm, 16.0, 6.0, None),
-            Size::Legacy(ButtonSize::Normal) => (28.0, 11.0, k.radius.md, 16.0, 6.0, None),
-            Size::Legacy(ButtonSize::Large) => (32.0, 15.0, k.radius.md, 16.0, 6.0, None),
+            Size::Legacy(ButtonSize::Small) => (k.text_size(24.0), 9.0, k.radius.sm, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Normal) => (k.text_size(28.0), 11.0, k.radius.md, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Large) => (k.text_size(32.0), 15.0, k.radius.md, k.text_size(16.0), 6.0, None),
             Size::Control(c) => {
                 let m = k.button_metrics(c);
                 (m.height, m.padding_x, m.radius, m.icon, if c == ControlSize::Mini { 4.0 } else { 6.0 }, Some(c))
@@ -409,7 +409,7 @@ impl Button {
         let small = if self.variant == ButtonVariant::GhostMuted { k.ty.small } else { k.ty.small_medium };
         match control {
             Some(ControlSize::Small) => font = small,
-            Some(ControlSize::Mini) => font = TextStyle { size: 9.0, ..small },
+            Some(ControlSize::Mini) => font = TextStyle { size: k.text_size(9.0), ..small },
             _ => {}
         }
         let (ink, icon_c) = (s.ink, s.icon);

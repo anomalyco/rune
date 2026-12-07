@@ -121,7 +121,7 @@ pub(crate) fn show(format: &Format, v: f32) -> String {
 }
 
 pub(crate) fn label_font(k: &Kit) -> TextStyle {
-    let t = k.ty.small.lh(16.0);
+    let t = k.ty.small.lh(k.text_size(16.0));
     if t.features.is_empty() { t.features("'tnum' 1") } else { t }
 }
 
@@ -386,7 +386,7 @@ pub(crate) fn key_item(k: &Kit, color: Color, words: String) -> El {
     row()
         .gap(4.0)
         .center_y()
-        .child(el().size(8.0, 8.0).radius(2.0).fill(color).a11y_hidden())
+        .child(el().size(k.text_size(8.0), k.text_size(8.0)).radius(2.0).fill(color).a11y_hidden())
         .child(text(words).font(label_font(k)).color(k.c.text_base).single_line())
 }
 

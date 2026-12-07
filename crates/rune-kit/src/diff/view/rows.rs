@@ -133,7 +133,7 @@ impl View {
         let l = &self.look;
         let button = row()
             .key("plus")
-            .size(16.0, 16.0)
+            .size(l.glyph(16.0), l.glyph(16.0))
             .center()
             .radius(4.0)
             .fill(l.accent)
@@ -141,7 +141,7 @@ impl View {
             .cursor(Cursor::Pointer)
             .role("button")
             .label(self.label(DiffLabel::CommentLine))
-            .child(icon(&PLUS, 12.0).color(l.on_accent));
+            .child(icon(&PLUS, l.glyph(12.0)).color(l.on_accent));
         self.bind.bind_plus(button, f, at)
     }
 

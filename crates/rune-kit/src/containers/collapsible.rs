@@ -30,17 +30,19 @@ fn header_metrics(k: &Kit, size: Option<ControlSize>) -> HeaderMetrics {
         return HeaderMetrics {
             height: k.disclosure_header_height(),
             gap: 8.0,
-            arrow_size: 14.0,
-            arrow_box: 24.0,
+            arrow_size: k.text_size(14.0),
+            arrow_box: k.text_size(24.0),
             font: k.ty.text_small_medium,
         };
     };
     let height = crate::tokens::metrics::non_neg(k.button_metrics(size).height);
     let (gap, arrow_size, arrow_box, font) = match size {
-        ControlSize::Mini => (4.0, 10.0, 16.0, k.ty.small_medium),
-        ControlSize::Small => (6.0, 12.0, 16.0, k.ty.small_medium),
-        ControlSize::Regular => (6.0, 12.0, 20.0, k.ty.text_small_medium),
-        ControlSize::Large | ControlSize::ExtraLarge => (8.0, 14.0, 24.0, k.ty.text_small_medium),
+        ControlSize::Mini => (4.0, k.text_size(10.0), k.text_size(16.0), k.ty.small_medium),
+        ControlSize::Small => (6.0, k.text_size(12.0), k.text_size(16.0), k.ty.small_medium),
+        ControlSize::Regular => (6.0, k.text_size(12.0), k.text_size(20.0), k.ty.text_small_medium),
+        ControlSize::Large | ControlSize::ExtraLarge => {
+            (8.0, k.text_size(14.0), k.text_size(24.0), k.ty.text_small_medium)
+        }
     };
     HeaderMetrics { height, gap, arrow_size, arrow_box, font }
 }

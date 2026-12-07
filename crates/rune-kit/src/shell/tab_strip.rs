@@ -667,7 +667,7 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// Points between tabs (default 6 horizontal, 3 vertical).
     pub fn gap(mut self, points: f32) -> Self { self.core.gap = Some(points.max(0.0)); self }
     /// A tab's height (default 28).
-    pub fn row_height(mut self, points: f32) -> Self { self.core.row_height = points.max(1.0); self }
+    pub fn row_height(mut self, points: f32) -> Self { self.core.row_height = Some(points.max(1.0)); self }
     /// Whether a press selects the tab as the button goes down, so a drag selects it too (default
     /// true, as tab-nav.tsx's onMouseDown does in either orientation), or the release does and
     /// a drag leaves the selection (for touch, where a long press opens a menu).
@@ -685,7 +685,7 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// scrolling, with the space past it left bare.
     pub fn trailing_action(mut self, action: El) -> Self { self.core.trailing = Some(action); self }
     /// The trailing action's width, which the tabs leave it (default 28, a large icon button).
-    pub fn trailing_width(mut self, points: f32) -> Self { self.core.trailing_width = points.max(0.0); self }
+    pub fn trailing_width(mut self, points: f32) -> Self { self.core.trailing_width = Some(points.max(0.0)); self }
     /// The strip's gestures, kept in the app's state; `access` finds them there. Without it the
     /// tabs select and close but don't drag, and closing doesn't lock their width.
     pub fn drag_state(mut self, state: &TabDragState, access: impl for<'s> Fn(&'s mut S) -> &'s mut TabDragState + 'static) -> Self {

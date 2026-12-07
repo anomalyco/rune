@@ -161,7 +161,7 @@ impl LineChart {
         // The readout replaces the legend while hovered, so the plot doesn't move.
         let header = self.series.len() > 1 || self.hover.is_some() || hovered.is_some();
         if header {
-            let mut head = row().key("readout").h(16.0).gap(12.0).center_y().min_w(0.0);
+            let mut head = row().key("readout").h(k.text_size(16.0)).gap(12.0).center_y().min_w(0.0);
             if let Some(l) = hovered.and_then(|i| self.labels.get(i)) {
                 head = head.child(text(l.clone()).font(label_font(k)).color(k.c.text_weak).single_line());
             }

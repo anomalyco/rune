@@ -58,7 +58,7 @@ type Pick = Box<dyn Fn(usize, &mut Acts)>;
 
 /// The type segment labels are set in.
 fn label_font(k: &Kit) -> TextStyle {
-    TextStyle { line_height: 13.0, ..k.ty.ui }
+    TextStyle { line_height: k.text_size(13.0), ..k.ty.ui }
 }
 
 /// A horizontal row of mutually exclusive segments with a sliding raised indicator.
@@ -425,7 +425,7 @@ impl SegmentedControl {
     fn resolve(&self, k: &Kit) -> Resolved {
         let m = k.segmented_metrics();
         let height = self.height.unwrap_or(m.height);
-        let icon_size = self.icon_size.unwrap_or(14.0);
+        let icon_size = self.icon_size.unwrap_or_else(|| k.text_size(14.0));
         let inset = m.inset.min(height / 2.0);
         Resolved { height, padding_x: m.padding_x, radius: m.radius, inset, gap: m.gap, icon_size, font: label_font(k) }
     }
@@ -434,7 +434,7 @@ impl SegmentedControl {
         self.segments.get(i).is_some_and(|s| s.icon.is_some())
     }
 
-    fn resolve_width(&self, r: &Resolved) -> ResolvedWidth {
+    fn resolve_width(&self, k: &Kit, r: &Resolved) -> ResolvedWidth {
         let inner_h = (r.height - 2.0 * r.inset).max(0.0);
         match self.width {
             Width::Default if self.icon_only => {
@@ -445,7 +445,17 @@ impl SegmentedControl {
                     ResolvedWidth::Segment(inner_h)
                 }
             }
-            Width::Default => ResolvedWidth::Points(232.0),
+            Width::Default => {
+                let scaled = k.text_size(232.0);
+                if scaled <= 232.0 {
+                    return ResolvedWidth::Points(scaled);
+                }
+                let fit = self.needs(r).map(|need| {
+                    let n = need.len().max(1) as f32;
+                    need.iter().copied().fold(0.0, f32::max) * n + 2.0 * r.inset + r.gap * (n - 1.0)
+                });
+                ResolvedWidth::Points(fit.map_or(scaled, |fit| scaled.min(fit.max(232.0))))
+            }
             Width::Points(w) => ResolvedWidth::Points(w),
             Width::Segment(w) => ResolvedWidth::Segment(w),
             Width::Fill => ResolvedWidth::Fill,
@@ -464,7 +474,7 @@ impl SegmentedControl {
             return true;
         }
         let r = self.resolve(k);
-        match self.resolve_width(&r) {
+        match self.resolve_width(k, &r) {
             ResolvedWidth::Points(w) => self.needs(&r).is_none_or(|need| {
                 let room = self.room(&r, w);
                 if k.segments_fit_labels && !self.icon_only {
@@ -522,7 +532,7 @@ impl SegmentedControl {
 
     pub fn build(self, k: &Kit) -> El {
         let r = self.resolve(k);
-        let rw = self.resolve_width(&r);
+        let rw = self.resolve_width(k, &r);
         let sized = match rw {
             ResolvedWidth::Points(w) => self.sized(k, &r, w),
             _ => None,

@@ -58,6 +58,7 @@ struct ComboRows {
     choices: Rc<[usize]>,
     current: Option<String>,
     check: &'static Icon,
+    check_size: f32,
     ink: Color,
     show_check: bool,
     leading: Option<RowLeadingFn>,
@@ -82,7 +83,7 @@ impl PopupRows for ComboRows {
             item = item.description(&option.detail);
         }
         let check = self.show_check.then(|| {
-            icon(self.check, 14.0).color(self.ink).opacity(if chosen { 1.0 } else { 0.0 })
+            icon(self.check, self.check_size).color(self.ink).opacity(if chosen { 1.0 } else { 0.0 })
         });
         let extra_trailing = self.trailing.as_ref().and_then(|f| f(option, chosen));
         let trailing = match (extra_trailing, check) {
@@ -309,7 +310,7 @@ impl ComboboxCore {
         let mut field = TextInput::new(self.state.search())
             .plain()
             .leading_icon(k.glyph.search)
-            .height(36.0)
+            .height(k.text_size(36.0))
             .width(None)
             .placeholder(search_placeholder)
             .label(search_label)
@@ -327,6 +328,7 @@ impl ComboboxCore {
             choices: choices.clone(),
             current: self.current,
             check: k.glyph.check_small,
+            check_size: k.text_size(14.0),
             ink: k.c.icon_base,
             show_check: self.show_check,
             leading: self.leading,
