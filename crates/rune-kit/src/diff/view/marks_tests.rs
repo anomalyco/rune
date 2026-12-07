@@ -1,3 +1,5 @@
+#![allow(clippy::reversed_empty_ranges)]
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -10,6 +12,8 @@ use super::super::spans::tabbed;
 use super::*;
 use crate::Kit;
 use crate::diff::{Annotation, DiffMode, DiffState, DiffView, FileDiff, LineRef, Mark, Side, parse};
+
+type MarksMap = HashMap<(usize, LineRef), Vec<(Range<usize>, Mark)>>;
 
 fn approx_color(a: [f32; 4], b: [f32; 4]) -> bool {
     (0..4).all(|i| (a[i] - b[i]).abs() < 1e-3)
@@ -261,7 +265,7 @@ fn rendered_unified_marks_match_kit_palette_update_via_memo_and_leave_selection_
         dark: bool,
         warn_override: Option<Color>,
         enable_marks: bool,
-        marks: HashMap<(usize, LineRef), Vec<(Range<usize>, Mark)>>,
+        marks: MarksMap,
         select_calls: usize,
     }
 
@@ -363,7 +367,7 @@ fn rendered_unified_marks_match_kit_palette_update_via_memo_and_leave_selection_
 fn rendered_split_marks_target_each_pane_independently_and_respect_single_column() {
     struct App {
         diff: DiffState,
-        marks: HashMap<(usize, LineRef), Vec<(Range<usize>, Mark)>>,
+        marks: MarksMap,
         queried: Rc<RefCell<Vec<(usize, LineRef)>>>,
     }
 
