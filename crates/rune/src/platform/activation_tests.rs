@@ -15,7 +15,7 @@ use crate::open_url::wayland::EXTERNAL_TOKEN_TIMEOUT;
 use crate::platform::wayland::activation::InputContext;
 use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
 
-use super::Activator;
+use super::{Activator, ActivatorSlot};
 
 #[derive(Default)]
 struct SurfaceSetup;
@@ -474,6 +474,335 @@ fn flash_wire_completes_after_activate_and_sync_handles_empty_token_timeout_latc
     assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Destroy { token_id: tok5 });
 
     drop(activator);
+    drop((surface, compositor, queue, globals));
+    drop(conn);
+    drop(server_tx);
+    server_thread.join().unwrap();
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn guest_pair(conn: &Connection, surface: &WlSurface) -> (Connection, WlSurface) {
+    // SAFETY: caller keeps `conn` (the display owner) alive past the returned guest connection.
+    let guest =
+        Connection::from_backend(unsafe { Backend::from_foreign_display(conn.backend().display_ptr()) });
+    // SAFETY: caller keeps `surface` alive past the returned guest surface proxy.
+    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.id().as_ptr()) }
+        .expect("surface id");
+    let guest_surface = WlSurface::from_id(&guest, id).expect("guest surface");
+    (guest, guest_surface)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BindWireOp {
+    GetRegistry { reg_id: u32 },
+    DisplaySync { callback_id: u32 },
+    BindActivation { reg_id: u32 },
+    FixesDestroyRegistry { reg_id: u32 },
+    FixesDestroy,
+    SetSurface { token_id: u32 },
+    Commit { token_id: u32 },
+    DestroyToken { token_id: u32 },
+    Activate { token: String },
+}
+
+fn spawn_async_bind_server(
+    mut server: UnixStream,
+    hold_registry: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (mpsc::Receiver<BindWireOp>, std::thread::JoinHandle<()>) {
+    use std::sync::atomic::Ordering;
+    let (op_tx, op_rx) = mpsc::channel::<BindWireOp>();
+    let handle = std::thread::spawn(move || {
+        let mut registries = Vec::<u32>::new();
+        let mut activation_ids = Vec::<u32>::new();
+        let mut fixes_ids = Vec::<u32>::new();
+        let mut token_ids = Vec::<u32>::new();
+        let mut header = [0u8; 8];
+        while server.read_exact(&mut header).is_ok() {
+            let sender_id = u32_at(&header, 0);
+            let word1 = u32_at(&header, 4);
+            let (size, opcode) = ((word1 >> 16) as usize, (word1 & 0xffff) as u16);
+            if size < 8 {
+                break;
+            }
+            let mut payload = vec![0u8; size - 8];
+            if server.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if sender_id == 1 && opcode == 1 && payload.len() >= 4 {
+                let reg_id = u32_at(&payload, 0);
+                registries.push(reg_id);
+                if hold_registry.load(Ordering::Acquire) {
+                    op_tx.send(BindWireOp::GetRegistry { reg_id }).ok();
+                } else {
+                    let mut p = Vec::new();
+                    push_u32(&mut p, 1);
+                    push_str(&mut p, "wl_compositor");
+                    push_u32(&mut p, 4);
+                    send_msg(&mut server, reg_id, 0, &p).ok();
+                }
+            } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
+                let callback_id = u32_at(&payload, 0);
+                if hold_registry.load(Ordering::Acquire) {
+                    op_tx.send(BindWireOp::DisplaySync { callback_id }).ok();
+                } else {
+                    send_msg(&mut server, callback_id, 0, &0u32.to_ne_bytes()).ok();
+                }
+            } else if registries.contains(&sender_id) && opcode == 0 && payload.len() >= 8 {
+                let name = u32_at(&payload, 0);
+                let off = 8 + ((u32_at(&payload, 4) as usize + 3) & !3) + 4;
+                if payload.len() >= off + 4 {
+                    let new_id = u32_at(&payload, off);
+                    if name == 3 {
+                        activation_ids.push(new_id);
+                        op_tx.send(BindWireOp::BindActivation { reg_id: sender_id }).ok();
+                    } else if name == 4 {
+                        fixes_ids.push(new_id);
+                    }
+                }
+            } else if fixes_ids.contains(&sender_id) {
+                match opcode {
+                    0 => { op_tx.send(BindWireOp::FixesDestroy).ok(); }
+                    1 if payload.len() >= 4 => {
+                        op_tx.send(BindWireOp::FixesDestroyRegistry { reg_id: u32_at(&payload, 0) }).ok();
+                    }
+                    _ => {}
+                }
+            } else if activation_ids.contains(&sender_id) {
+                match opcode {
+                    1 if payload.len() >= 4 => token_ids.push(u32_at(&payload, 0)),
+                    2 => {
+                        op_tx.send(BindWireOp::Activate { token: read_wl_string(&payload) }).ok();
+                    }
+                    _ => {}
+                }
+            } else if token_ids.contains(&sender_id) {
+                match opcode {
+                    2 => { op_tx.send(BindWireOp::SetSurface { token_id: sender_id }).ok(); }
+                    3 => { op_tx.send(BindWireOp::Commit { token_id: sender_id }).ok(); }
+                    4 => { op_tx.send(BindWireOp::DestroyToken { token_id: sender_id }).ok(); }
+                    _ => {}
+                }
+            }
+        }
+    });
+    (op_rx, handle)
+}
+
+fn send_global(server: &mut UnixStream, reg_id: u32, name: u32, iface: &str, ver: u32) -> std::io::Result<()> {
+    let mut p = Vec::new();
+    push_u32(&mut p, name);
+    push_str(&mut p, iface);
+    push_u32(&mut p, ver);
+    send_msg(server, reg_id, 0, &p)
+}
+
+#[test]
+fn flash_slot_unbound_binding_times_out_at_flash_wait_when_sync_never_arrives() -> std::io::Result<()> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let hold = Arc::new(AtomicBool::new(false));
+    let (op_rx, server_thread) = spawn_async_bind_server(server, hold.clone());
+
+    let Ok(conn) = Connection::from_socket(client) else { return Ok(()); };
+    let (globals, queue, compositor, surface) = create_test_surface(&conn);
+    hold.store(true, Ordering::Release);
+
+    let mut slot = ActivatorSlot::default();
+    let t0 = crate::time::now();
+    let wait = Duration::from_secs(5);
+    let (guest, guest_surface) = guest_pair(&conn, &surface);
+
+    // Must return immediately without blocking even though the compositor never replies to sync.
+    assert!(slot.request_flash_from_connection(guest, guest_surface, wait, t0));
+    assert!(slot.flash_blocks_close());
+    assert!(slot.needs_wake_on_read());
+    assert_eq!(slot.deadline(), Some(t0 + wait));
+
+    let reg_id = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        BindWireOp::GetRegistry { reg_id } => reg_id,
+        other => panic!("expected GetRegistry, got {other:?}"),
+    };
+    let cb_id = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        BindWireOp::DisplaySync { callback_id } => callback_id,
+        other => panic!("expected DisplaySync, got {other:?}"),
+    };
+
+    slot.poll_flash(t0 + Duration::from_millis(4999));
+    assert!(slot.flash_blocks_close());
+    assert_eq!(slot.deadline(), Some(t0 + wait));
+
+    // Strictly at flash_wait: times out, destroys proxies locally, and latches UnboundTimedOut.
+    slot.poll_flash(t0 + wait);
+    assert!(!slot.flash_blocks_close());
+    assert!(!slot.needs_wake_on_read());
+    assert_eq!(slot.deadline(), None);
+
+    // Late compositor reply after SIGCONT for the destroyed registry/callback must not fault.
+    send_global(&mut server_tx, reg_id, 3, "xdg_activation_v1", 1)?;
+    send_msg(&mut server_tx, cb_id, 0, &0u32.to_ne_bytes())?;
+    host_read_once(&conn);
+
+    // Preserved latch: next cold flash sends a non-blocking probe with flash_blocks_close == false.
+    let t1 = t0 + Duration::from_secs(6);
+    let (guest2, guest_surface2) = guest_pair(&conn, &surface);
+    assert!(!slot.request_flash_from_connection(guest2, guest_surface2, wait, t1));
+    assert!(!slot.flash_blocks_close());
+    assert!(slot.needs_wake_on_read());
+    slot.cancel_flash();
+    assert!(!slot.needs_wake_on_read());
+
+    // note_flash_shown clears UnboundTimedOut back to Unbound.
+    slot.note_flash_shown();
+    let (guest3, guest_surface3) = guest_pair(&conn, &surface);
+    assert!(slot.request_flash_from_connection(guest3, guest_surface3, wait, t1));
+    assert!(slot.flash_blocks_close());
+
+    drop(slot);
+    drop((surface, compositor, queue, globals));
+    drop(conn);
+    drop(server_tx);
+    server_thread.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn flash_slot_unbound_binding_advertises_activation_and_resolves_before_deadline() -> std::io::Result<()> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let hold = Arc::new(AtomicBool::new(false));
+    let (op_rx, server_thread) = spawn_async_bind_server(server, hold.clone());
+
+    let Ok(conn) = Connection::from_socket(client) else { return Ok(()); };
+    let (globals, queue, compositor, surface) = create_test_surface(&conn);
+    hold.store(true, Ordering::Release);
+
+    let mut slot = ActivatorSlot::default();
+    let t0 = crate::time::now();
+    let wait = Duration::from_secs(5);
+    let (guest, guest_surface) = guest_pair(&conn, &surface);
+
+    assert!(slot.request_flash_from_connection(guest, guest_surface, wait, t0));
+    let reg_id = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        BindWireOp::GetRegistry { reg_id } => reg_id,
+        other => panic!("expected GetRegistry, got {other:?}"),
+    };
+    let reg_cb = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        BindWireOp::DisplaySync { callback_id } => callback_id,
+        other => panic!("expected DisplaySync, got {other:?}"),
+    };
+
+    // Repeating flash(true) while still Binding reuses the existing wl_registry (no 2nd GetRegistry).
+    let t_retry = t0 + Duration::from_millis(1);
+    let (unused_guest, unused_surface) = guest_pair(&conn, &surface);
+    assert!(slot.request_flash_from_connection(unused_guest, unused_surface, wait, t_retry));
+    assert_eq!(slot.deadline(), Some(t_retry + wait));
+    assert!(op_rx.try_recv().is_err(), "must not emit a second GetRegistry while Binding");
+
+    // Server advertises xdg_activation_v1 + sync.done -> binds and immediately queues flash token.
+    send_global(&mut server_tx, reg_id, 3, "xdg_activation_v1", 1)?;
+    send_msg(&mut server_tx, reg_cb, 0, &0u32.to_ne_bytes())?;
+    host_read_once(&conn);
+    assert!(slot.has_pending_events());
+    slot.poll_flash(t_retry + Duration::from_millis(2));
+    assert!(slot.flash_blocks_close());
+    assert_eq!(slot.deadline(), Some(t_retry + wait));
+
+    assert_eq!(
+        op_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        BindWireOp::BindActivation { reg_id }
+    );
+    let tok = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        BindWireOp::SetSurface { token_id } => token_id,
+        other => panic!("expected SetSurface, got {other:?}"),
+    };
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), BindWireOp::Commit { token_id: tok });
+
+    let mut done = Vec::new();
+    push_str(&mut done, "cold-start-token");
+    send_msg(&mut server_tx, tok, 0, &done)?;
+    host_read_once(&conn);
+    slot.poll_flash(t_retry + Duration::from_millis(4));
+    assert!(slot.flash_blocks_close());
+    assert_eq!(slot.deadline(), Some(t_retry + wait));
+
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), BindWireOp::DestroyToken { token_id: tok });
+    assert_eq!(
+        op_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        BindWireOp::Activate { token: "cold-start-token".into() }
+    );
+    let sync_cb = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        BindWireOp::DisplaySync { callback_id } => callback_id,
+        other => panic!("expected DisplaySync after Activate, got {other:?}"),
+    };
+
+    send_msg(&mut server_tx, sync_cb, 0, &0u32.to_ne_bytes())?;
+    host_read_once(&conn);
+    slot.poll_flash(t_retry + Duration::from_millis(6));
+    assert!(!slot.flash_blocks_close());
+    assert!(!slot.needs_wake_on_read());
+    assert_eq!(slot.deadline(), None);
+
+    drop(slot);
+    drop((surface, compositor, queue, globals));
+    drop(conn);
+    drop(server_tx);
+    server_thread.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn flash_slot_unbound_binding_without_activation_fails_fast_as_unavailable() -> std::io::Result<()> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let hold = Arc::new(AtomicBool::new(false));
+    let (op_rx, server_thread) = spawn_async_bind_server(server, hold.clone());
+
+    let Ok(conn) = Connection::from_socket(client) else { return Ok(()); };
+    let (globals, queue, compositor, surface) = create_test_surface(&conn);
+    hold.store(true, Ordering::Release);
+
+    let mut slot = ActivatorSlot::default();
+    let t0 = crate::time::now();
+    let wait = Duration::from_secs(5);
+    let (guest, guest_surface) = guest_pair(&conn, &surface);
+
+    assert!(slot.request_flash_from_connection(guest, guest_surface, wait, t0));
+    let reg_id = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        BindWireOp::GetRegistry { reg_id } => reg_id,
+        other => panic!("expected GetRegistry, got {other:?}"),
+    };
+    let reg_cb = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        BindWireOp::DisplaySync { callback_id } => callback_id,
+        other => panic!("expected DisplaySync, got {other:?}"),
+    };
+
+    // Advertise wl_fixes and wl_seat, NO xdg_activation_v1, then finish sync.
+    send_global(&mut server_tx, reg_id, 2, "wl_seat", 5)?;
+    send_global(&mut server_tx, reg_id, 4, "wl_fixes", 1)?;
+    send_msg(&mut server_tx, reg_cb, 0, &0u32.to_ne_bytes())?;
+    host_read_once(&conn);
+
+    // Fails fast 1 ms after start (does NOT wait for the 5 s deadline) and destroys registry via wl_fixes.
+    slot.poll_flash(t0 + Duration::from_millis(1));
+    assert!(!slot.flash_blocks_close());
+    assert!(!slot.needs_wake_on_read());
+    assert_eq!(slot.deadline(), None);
+    assert_eq!(
+        op_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        BindWireOp::FixesDestroyRegistry { reg_id }
+    );
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), BindWireOp::FixesDestroy);
+
+    // Cached Unavailable: subsequent flash(true) returns false without issuing another GetRegistry.
+    let (guest2, guest_surface2) = guest_pair(&conn, &surface);
+    assert!(!slot.request_flash_from_connection(guest2, guest_surface2, wait, t0 + Duration::from_millis(2)));
+    assert!(op_rx.try_recv().is_err(), "Unavailable slot must not repeat GetRegistry");
+
+    drop(slot);
     drop((surface, compositor, queue, globals));
     drop(conn);
     drop(server_tx);

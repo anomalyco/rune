@@ -190,6 +190,8 @@ impl Activator {
     fn apply_flash_effects(&mut self, effects: Effects<FlashEffect>) {
         for effect in effects {
             match effect {
+                // Registry discovery is owned by `PendingBind` before `Activator` is promoted.
+                FlashEffect::BeginRegistry { .. } | FlashEffect::DestroyRegistry { .. } => {}
                 FlashEffect::DestroyToken { attempt } => self.destroy_pending_flash_token(attempt),
                 FlashEffect::RequestToken { attempt } => {
                     if !self.start_flash_token(attempt) {
@@ -218,6 +220,28 @@ impl Activator {
                 }
                 FlashEffect::DestroySync { attempt } => self.destroy_pending_flash_sync(attempt),
             }
+        }
+    }
+
+    /// Advances a queued `flash(true)` request right after asynchronous registry discovery binds
+    /// `xdg_activation_v1`, sharing the original `flash_wait` deadline.
+    pub(super) fn finish_flash_registry_bound(&mut self, now: Instant) {
+        let effects = flash::step(
+            &mut self.seq,
+            &mut self.flash_machine,
+            FlashEvent::RegistryDone { supported: true, now },
+        );
+        self.apply_flash_effects(effects);
+        let flush_err = self.queue.flush().err();
+        if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
+            self.dead = true;
+        }
+    }
+
+    /// Restores a preserved per-window timeout latch when binding an idle `Activator`.
+    pub(super) fn set_flash_latch(&mut self, latch: crate::platform::wayland::flash::Latch) {
+        if !self.flash_machine.is_pending() {
+            self.flash_machine = crate::platform::wayland::flash::State::idle_for(latch);
         }
     }
 
