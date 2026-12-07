@@ -182,6 +182,7 @@ impl MarkdownStyle {
         let link = k.role_color(crate::TextRole::Link);
         let added = k.role_color(crate::TextRole::Added);
         let removed = k.role_color(crate::TextRole::Removed);
+        let find_hl = k.find_highlight_colors();
         let body = TextStyle { line_height: k.text_size(22.4), ..k.ty.body };
         let heading = |size, lh| TextStyle { size: k.text_size(size), weight: 600.0, line_height: k.text_size(lh), ..body };
         MarkdownStyle {
@@ -258,12 +259,12 @@ impl MarkdownStyle {
             syntax: SyntaxTheme::from_kit(k),
             highlight: true,
             selection: k.selection(),
-            highlight_bg: if k.dark { k.alpha(c.warning.icon, 0.24) } else { rune::oklcha(0.86, 0.15, 85.0, 0.42) },
-            highlight_fg: None,
-            highlight_ring: None,
-            highlight_current_bg: if k.dark { k.alpha(c.warning.icon, 0.40) } else { rune::oklcha(0.82, 0.17, 75.0, 0.58) },
-            highlight_current_fg: None,
-            highlight_current_ring: Some((if k.dark { c.warning.icon } else { rune::oklch(0.66, 0.16, 70.0) }, 1.0)),
+            highlight_bg: find_hl.bg,
+            highlight_fg: find_hl.fg,
+            highlight_ring: find_hl.ring,
+            highlight_current_bg: find_hl.current_bg,
+            highlight_current_fg: find_hl.current_fg,
+            highlight_current_ring: find_hl.current_ring,
             task: TaskPaint {
                 fill_on: c.surface_weak,
                 border_on: c.std_border,
@@ -306,6 +307,18 @@ impl MarkdownStyle {
     /// Rune's neutral light or dark look ([`Kit::neutral`]'s tokens), for apps without a kit.
     pub fn neutral(dark: bool) -> MarkdownStyle {
         MarkdownStyle::from_kit(&Kit::neutral(dark))
+    }
+    /// The standard and active find-match highlight colours resolved on this style (including any
+    /// builder overrides), for matching plain-text [`rune::TextHighlight`] ranges to Markdown.
+    pub fn find_highlight_colors(&self) -> crate::FindHighlightColors {
+        crate::FindHighlightColors {
+            bg: self.highlight_bg,
+            fg: self.highlight_fg,
+            ring: self.highlight_ring,
+            current_bg: self.highlight_current_bg,
+            current_fg: self.highlight_current_fg,
+            current_ring: self.highlight_current_ring,
+        }
     }
 }
 

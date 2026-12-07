@@ -3,8 +3,10 @@
 //! ([`El::keeps_text_selection`]), a Close button, an optional slot for app-specific search
 //! toggles, and standard `Enter` / `Shift+Enter` / `Escape` keyboard routing.
 //!
-//! Designed to pair with [`crate::search::Fold`] and `rune_kit::markdown::find` without owning
-//! search state: callers keep their own [`TextEdit`] query buffer and match indices.
+//! Designed to pair with [`crate::search::Fold`], `rune_kit::markdown::find`, and
+//! [`Kit::find_highlight`] / [`Kit::find_highlight_colors`] ([`crate::FindHighlightColors`])
+//! without owning search state: callers keep their own [`TextEdit`] query buffer and match
+//! indices.
 
 use std::cell::Cell;
 use std::rc::Rc;

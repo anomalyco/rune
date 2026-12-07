@@ -2,6 +2,7 @@
 
 mod contrast;
 pub mod css;
+pub(crate) mod find_highlight;
 pub mod glyphs;
 pub mod kit;
 pub mod metrics;
