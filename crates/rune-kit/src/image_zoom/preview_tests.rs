@@ -33,7 +33,7 @@ fn zoom_percentage_keeps_the_controls_width_and_positions() {
     rt.frame(0.0);
     let keys = ["image-preview-controls", "image-preview-zoom-level", "image-preview-zoom-in", CLOSE_KEY];
     let before = keys.map(|key| rect_of(&rt, key));
-    for percent in [100, 400, 9, 72] {
+    for percent in [100, 400, 999, 9, 72] {
         rt.update(|s, _| *s = percent);
         rt.frame(0.0);
         let level = format!("{percent}%");
@@ -41,9 +41,9 @@ fn zoom_percentage_keeps_the_controls_width_and_positions() {
         let label = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(&level)).unwrap();
         let button = find_el(&rt, "image-preview-zoom-level").unwrap();
         let text_w = label.text_size.unwrap()[0];
+        assert_eq!(button.rect[2], 68.0, "{level}: reserve the full three-digit guard across fonts");
         assert!(text_w + button.inset[0] + button.inset[2] <= button.rect[2],
             "{level}: {text_w} + padding {:?} must fit {}", button.inset, button.rect[2]);
-        eprintln!("{level}: text={text_w}, padding={}, button={}", button.inset[0] + button.inset[2], button.rect[2]);
     }
 }
 

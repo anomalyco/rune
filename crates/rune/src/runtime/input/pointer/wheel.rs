@@ -78,14 +78,13 @@ impl RuntimeCore {
         self.scroll_in_chain(at, horizontal, |st| if horizontal { st.x.max } else { st.max } > 0.0)
     }
 
-    /// A first horizontal delta must be deliberate and have room in its direction. Ignore
-    /// sub-point diagonal jitter; purely horizontal deltas still allow fine scrolling.
+    /// Horizontal intent needs room in its direction; the caller resolves opening slop.
     pub(in crate::runtime) fn wheel_x_target(&self, x: f32, y: f32, dx: f32, dy: f32, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<NodeId> {
-        if dx.abs() <= dy.abs() || (dy != 0.0 && dx.abs() < 1.0) { return None; }
+        if dx.abs() <= dy.abs() { return None; }
         let at = match start { crate::runtime::gesture_dispatch::WheelStart::At(s) => s, crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y) };
         self.scroll_in_chain(at, true, |st| {
             let cur = match st.x.motion { XMotion::Wheel(c) => c.target(), _ => st.x.offset };
-            st.x.max > 0.0 && if st.x.toward(f64::from(dx)) > 0.0 { cur < st.x.max } else { cur > 0.0 }
+            st.x.max > 0.0 && if st.x.toward(f64::from(dx)) > 0.0 { cur + 0.5 < st.x.max } else { cur > 0.5 }
         })
     }
 

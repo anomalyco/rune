@@ -437,7 +437,7 @@ impl Host {
         // A plain visible wake polls first. A no-op neither requests pixels nor disqualifies
         // the next loop-only frame. Covered/hidden hosts keep their own polling and input drain.
         if wake && !quiet && !changed && requests.poll_only() && shown
-            && self.life.uncovered() && self.win.as_ref().is_some_and(|w| !w.minimized())
+            && self.idle && self.life.uncovered() && self.win.as_ref().is_some_and(|w| !w.minimized() && w.rests())
             && !self.app.compositor_animating()
             && let Some(frame) = self.app.app_wake()
         {
