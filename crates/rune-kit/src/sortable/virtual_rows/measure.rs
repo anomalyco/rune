@@ -25,6 +25,7 @@ pub(crate) struct VirtualRowEntry {
     pub rect: Live<[f32; 4]>,
     pub allow_drop_onto: bool,
     pub selected: bool,
+    pub item_draggable: bool,
 }
 
 /// Plain-data viewport and scroll snapshot passed to [`SortableState`](super::super::SortableState)
@@ -136,6 +137,7 @@ impl VirtualMeasure {
         id: String,
         allow_drop_onto: bool,
         selected: bool,
+        item_draggable: bool,
     ) -> Live<[f32; 4]> {
         let mut rows = self.rows.borrow_mut();
         if build_gen == self.view_gen.get() && !self.cleared_for_gen.get() {
@@ -159,7 +161,10 @@ impl VirtualMeasure {
             .or_else(|| self.seed_rects.borrow().get(&id).copied().filter(|&r| rect_has_height(r)))
             .unwrap_or([0.0; 4]);
         let rect = Live::new(seeded);
-        rows.insert(index, VirtualRowEntry { id, rect: rect.clone(), allow_drop_onto, selected });
+        rows.insert(
+            index,
+            VirtualRowEntry { id, rect: rect.clone(), allow_drop_onto, selected, item_draggable },
+        );
         rect
     }
 
@@ -226,15 +231,28 @@ impl VirtualMeasure {
         })
     }
 
-    /// Collects deduplicated `(index, id)` pairs of mounted rows marked `selected` in index order
-    /// (fallback when no `.virtual_selected` predicate was supplied).
-    pub(crate) fn selected_mounted(&self) -> (Vec<usize>, Vec<String>) {
+    /// Returns `false` only when `index` is currently mounted with matching `id` and its
+    /// [`SortableItem::draggable`](super::super::SortableItem::draggable) flag was set to `false`.
+    pub(crate) fn is_mounted_item_draggable(&self, index: usize, id: &str) -> bool {
+        self.rows
+            .borrow()
+            .get(&index)
+            .filter(|entry| entry.id == id)
+            .is_none_or(|entry| entry.item_draggable)
+    }
+
+    /// Collects deduplicated `(index, id)` pairs of mounted rows marked `selected` and draggable
+    /// in index order (fallback when no `.virtual_selected` predicate was supplied).
+    pub(crate) fn selected_mounted_where(
+        &self,
+        is_draggable: impl Fn(usize) -> bool,
+    ) -> (Vec<usize>, Vec<String>) {
         let rows = self.rows.borrow();
         let mut indices = Vec::new();
         let mut ids: Vec<String> = Vec::new();
         let mut seen: Option<std::collections::HashSet<String>> = None;
         for (&idx, entry) in rows.iter() {
-            if !entry.selected {
+            if !entry.selected || !entry.item_draggable || !is_draggable(idx) {
                 continue;
             }
             let unique = if let Some(set) = &mut seen {
@@ -292,6 +310,7 @@ impl VirtualMeasure {
         dragged_ids: &[String],
         viewport_rect: Option<[f32; 4]>,
         pointer_y: f32,
+        check_drop_onto: bool,
     ) -> ResolvedDragTarget {
         let count = self.count.get();
         if count == 0 || !pointer_y.is_finite() {
@@ -316,7 +335,7 @@ impl VirtualMeasure {
             .filter(|&vr| rect_has_height(vr))
             .is_none_or(|vr| rect_contains_y(vr, pointer_y));
 
-        if in_viewport {
+        if check_drop_onto && in_viewport {
             let drag_set = DragIdSet::new(dragged_ids);
             for (_, entry) in rows.range(range.clone()) {
                 if !entry.allow_drop_onto {

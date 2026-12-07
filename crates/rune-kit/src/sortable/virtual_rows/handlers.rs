@@ -9,7 +9,7 @@ use rune::{Drag, El, Key, KeyEvent, LiveRegion, Phase, Tx};
 
 use super::super::auto_scroll::{can_auto_scroll, can_auto_scroll_axis, compute_auto_scroll_axis};
 use super::super::handlers::{
-    DragStartHandler, DropOntoHandler, MoveHandler, MultiMoveHandler, StateAccess,
+    CanDropOntoFn, DragStartHandler, DropOntoHandler, MoveHandler, MultiMoveHandler, StateAccess,
 };
 use super::super::items::{SortableDragPresentation, item_key};
 use super::super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
@@ -19,7 +19,7 @@ use super::super::machine::{
 };
 use super::super::measure::SortableMeasure;
 use super::measure::{VirtualDragSnapshot, multi_move_from_ids};
-use super::{RowBuildFn, RowIdFn, RowSelectedFn};
+use super::{RowBuildFn, RowDraggableFn, RowIdFn, RowSelectedFn};
 
 /// Shared handlers and configuration cloned once per virtual list build.
 pub(crate) struct VirtualCtx<S: 'static> {
@@ -28,9 +28,11 @@ pub(crate) struct VirtualCtx<S: 'static> {
     pub id_fn: RowIdFn<S>,
     pub build_row: RowBuildFn<S>,
     pub selected: Option<RowSelectedFn<S>>,
+    pub draggable: Option<RowDraggableFn<S>>,
     pub on_move: Option<MoveHandler<S>>,
     pub on_move_multi: Option<MultiMoveHandler<S>>,
     pub on_drop_onto: Option<DropOntoHandler<S>>,
+    pub can_drop_onto: Option<CanDropOntoFn<S>>,
     pub on_drag_start: Option<DragStartHandler<S>>,
     pub labels: Option<LabelsFn>,
     pub measure: Rc<SortableMeasure>,
@@ -83,6 +85,7 @@ fn collect_virtual_selected<S>(
     if !item_selected && !pred_selected {
         return None;
     }
+    let vm = ctx.measure.virtual_measure();
     let (indices, ids) = if let Some(pred) = &ctx.selected {
         let mut indices = Vec::new();
         let mut ids: Vec<String> = Vec::new();
@@ -91,7 +94,13 @@ fn collect_virtual_selected<S>(
             if !pred(s, i) && !(item_selected && i == pressed_index) {
                 continue;
             }
+            if ctx.draggable.as_ref().is_some_and(|d| !d(s, i)) {
+                continue;
+            }
             let id = (ctx.id_fn)(s, i).into_owned();
+            if !vm.is_mounted_item_draggable(i, &id) {
+                continue;
+            }
             let unique = if let Some(set) = &mut seen {
                 set.insert(id.clone())
             } else if ids.iter().any(|existing| existing == &id) {
@@ -111,7 +120,7 @@ fn collect_virtual_selected<S>(
         }
         (indices, ids)
     } else {
-        ctx.measure.virtual_measure().selected_mounted()
+        vm.selected_mounted_where(|i| ctx.draggable.as_ref().is_none_or(|d| d(s, i)))
     };
     (ids.len() > 1).then_some((indices, ids))
 }
@@ -256,6 +265,7 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
     item_id: String,
     item_label: String,
     selected: bool,
+    draggable: bool,
     held: bool,
 ) -> El {
     let item = Rc::new(VirtualItemRef { index, item_id, item_label, selected });
@@ -275,6 +285,13 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
                 tx.live_only();
             }
         });
+    }
+
+    if !draggable {
+        if ctx.keyboard_mode != SortableKeyboardMode::Disabled {
+            slot = slot.focusable(true);
+        }
+        return slot;
     }
 
     // Pointer drag handler (virtual-window midpoints + display-frame-paced edge auto-scroll).
@@ -314,6 +331,9 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
             else {
                 return false;
             };
+            if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
+                return false;
+            }
             let is_space = matches!(&ev.key, Key::Text(t) if t == " ");
             let is_enter = ev.key == Key::Enter;
             let plain = !ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift;
@@ -379,6 +399,9 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
             else {
                 return;
             };
+            if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
+                return;
+            }
             let next_index = if up {
                 live_index.saturating_sub(1)
             } else {
@@ -415,6 +438,10 @@ fn handle_virtual_drag<S: 'static>(
         Phase::Down => {
             let live_index = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn)
                 .unwrap_or_else(|| item.index.min(count.saturating_sub(1)));
+            if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
+                tx.live_only();
+                return;
+            }
             let multi = collect_virtual_selected(s, count, live_index, item.selected, ctx);
             let snap = ctx.snapshot(live_index, &item.item_id);
             let st = ctx.access(s);
@@ -438,76 +465,87 @@ fn handle_virtual_drag<S: 'static>(
         }
         Phase::Move => {
             let snap = ctx.snapshot(item.index, &item.item_id);
-            let (scroll_x, max_scroll_x) = ctx.measure.scroll_x_bounds();
-            let st = ctx.access(s);
-            let was_pressed = matches!(st.phase(), SortablePhase::Pressed { .. });
-            let prev_active = st.is_active();
-            let prev_target = st.target().cloned();
-            let prev_drop_onto = st.drop_onto_target().map(str::to_owned);
             let point = d.window_point();
-            let outside_x = st.is_outside_cancel_x(point[0]);
-            let in_v_edge = snap.viewport_rect.is_some_and(|vr| {
-                can_auto_scroll(
-                    st.auto_scroll_config(),
-                    point[1],
-                    vr,
-                    snap.scroll_offset,
-                    snap.max_scroll,
-                )
-            });
-            let in_h_edge = snap.viewport_rect.is_some_and(|vr| {
-                can_auto_scroll_axis(
-                    st.auto_scroll_config(),
-                    point[0],
-                    vr[0],
-                    vr[2],
-                    scroll_x,
-                    max_scroll_x,
-                )
-            });
-            let in_edge = !outside_x && (in_v_edge || in_h_edge);
-            let dt_secs = if prev_active && in_edge {
-                st.step_auto_scroll_clock(tx.clock(), true)
-            } else {
-                let _ = st.step_auto_scroll_clock(tx.clock(), false);
-                0.0
-            };
-            let fx = st.step_pointer_move_virtual(
-                point,
-                dt_secs,
-                tx.drag_repeat(),
-                snap,
-                |from_index, primary_id, dragged_ids, py| {
-                    vm.resolve_drag_target(from_index, primary_id, dragged_ids, snap.viewport_rect, py)
-                },
-            );
-            if !prev_active && st.is_active() && in_edge {
-                let _ = st.step_auto_scroll_clock(tx.clock(), true);
-            }
-            if st.is_active()
-                && !outside_x
-                && in_h_edge
-                && let (Some(sk), Some(vr)) = (&ctx.scroll_key, snap.viewport_rect)
-            {
-                if dt_secs > 0.0 {
-                    if let Some(x_step) = compute_auto_scroll_axis(
+            let (was_pressed, prev_active, prev_target, prev_drop_onto, fx) = {
+                let (scroll_x, max_scroll_x) = ctx.measure.scroll_x_bounds();
+                let st = ctx.access(s);
+                let was_pressed = matches!(st.phase(), SortablePhase::Pressed { .. });
+                let prev_active = st.is_active();
+                let prev_target = st.target().cloned();
+                let prev_drop_onto = st.drop_onto_target().map(str::to_owned);
+                let outside_x = st.is_outside_cancel_x(point[0]);
+                let in_v_edge = snap.viewport_rect.is_some_and(|vr| {
+                    can_auto_scroll(
+                        st.auto_scroll_config(),
+                        point[1],
+                        vr,
+                        snap.scroll_offset,
+                        snap.max_scroll,
+                    )
+                });
+                let in_h_edge = snap.viewport_rect.is_some_and(|vr| {
+                    can_auto_scroll_axis(
                         st.auto_scroll_config(),
                         point[0],
                         vr[0],
                         vr[2],
                         scroll_x,
                         max_scroll_x,
-                        dt_secs,
-                    ) {
-                        ctx.measure.set_scroll_x(x_step.next_offset);
-                        tx.scroll_to_x(sk.clone(), x_step.next_offset);
-                        tx.drag_repeat_after(x_step.repeat_after);
-                    }
+                    )
+                });
+                let in_edge = !outside_x && (in_v_edge || in_h_edge);
+                let dt_secs = if prev_active && in_edge {
+                    st.step_auto_scroll_clock(tx.clock(), true)
                 } else {
-                    tx.drag_repeat_after(st.auto_scroll_config().interval);
+                    let _clock_dt = st.step_auto_scroll_clock(tx.clock(), false);
+                    0.0
+                };
+                let fx = st.step_pointer_move_virtual(
+                    point,
+                    dt_secs,
+                    tx.drag_repeat(),
+                    snap,
+                    |from_index, primary_id, dragged_ids, py| {
+                        vm.resolve_drag_target(
+                            from_index,
+                            primary_id,
+                            dragged_ids,
+                            snap.viewport_rect,
+                            py,
+                            true,
+                        )
+                    },
+                );
+                if !prev_active && st.is_active() && in_edge {
+                    let _clock_dt = st.step_auto_scroll_clock(tx.clock(), true);
                 }
-            }
-
+                if st.is_active()
+                    && !outside_x
+                    && in_h_edge
+                    && let (Some(sk), Some(vr)) = (&ctx.scroll_key, snap.viewport_rect)
+                {
+                    if dt_secs > 0.0 {
+                        if let Some(x_step) = compute_auto_scroll_axis(
+                            st.auto_scroll_config(),
+                            point[0],
+                            vr[0],
+                            vr[2],
+                            scroll_x,
+                            max_scroll_x,
+                            dt_secs,
+                        ) {
+                            ctx.measure.set_scroll_x(x_step.next_offset);
+                            tx.scroll_to_x(sk.clone(), x_step.next_offset);
+                            tx.drag_repeat_after(x_step.repeat_after);
+                        }
+                    } else {
+                        tx.drag_repeat_after(st.auto_scroll_config().interval);
+                    }
+                }
+                (was_pressed, prev_active, prev_target, prev_drop_onto, fx)
+            };
+            apply_virtual_can_drop_onto(s, ctx, snap, point[1]);
+            let st = ctx.access(s);
             let started =
                 was_pressed && matches!(st.phase(), SortablePhase::PointerDragging { .. });
             let is_lift = matches!(ctx.presentation, SortableDragPresentation::Lift);
@@ -522,11 +560,12 @@ fn handle_virtual_drag<S: 'static>(
         }
         Phase::Up => {
             let snap = ctx.snapshot(item.index, &item.item_id);
-            let multi_query = {
+            let point = d.window_point();
+            let refreshed = {
                 let st = ctx.access(s);
                 if !d.cancelled() && st.is_active() {
                     st.refresh_pointer_target_virtual(
-                        d.window_point(),
+                        point,
                         snap,
                         |from_index, primary_id, dragged_ids, py| {
                             vm.resolve_drag_target(
@@ -535,10 +574,20 @@ fn handle_virtual_drag<S: 'static>(
                                 dragged_ids,
                                 snap.viewport_rect,
                                 py,
+                                true,
                             )
                         },
                     );
+                    true
+                } else {
+                    false
                 }
+            };
+            if refreshed {
+                apply_virtual_can_drop_onto(s, ctx, snap, point[1]);
+            }
+            let multi_query = {
+                let st = ctx.access(s);
                 if !d.cancelled()
                     && st.drop_onto_target().is_none()
                     && st.dragging_ids().len() > 1
@@ -596,6 +645,41 @@ fn handle_virtual_drag<S: 'static>(
         SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Lift
     ) {
         ctx.measure.update_ghost_offset(ctx.access(s).ghost_position());
+    }
+}
+
+fn apply_virtual_can_drop_onto<S: 'static>(
+    s: &mut S,
+    ctx: &VirtualCtx<S>,
+    snap: VirtualDragSnapshot,
+    point_y: f32,
+) {
+    let Some(pred) = &ctx.can_drop_onto else {
+        return;
+    };
+    let candidate = {
+        let st = ctx.access(s);
+        st.take_drop_onto_candidate().map(|cand| (cand, st.dragging_ids().to_vec()))
+    };
+    if let Some((cand, dragged_ids)) = candidate {
+        if pred(s, &dragged_ids, &cand.target_id) {
+            ctx.access(s).restore_drop_onto_candidate(cand);
+        } else {
+            let vm = ctx.measure.virtual_measure();
+            ctx.access(s).resolve_gap_only_virtual(
+                point_y,
+                |from_index, primary_id, dragged_ids, py| {
+                    vm.resolve_drag_target(
+                        from_index,
+                        primary_id,
+                        dragged_ids,
+                        snap.viewport_rect,
+                        py,
+                        false,
+                    )
+                },
+            );
+        }
     }
 }
 

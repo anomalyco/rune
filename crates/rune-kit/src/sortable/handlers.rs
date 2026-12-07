@@ -19,6 +19,7 @@ pub(crate) type StateAccess<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut Sortabl
 pub(crate) type MoveHandler<S> = Rc<dyn Fn(&mut S, SortableMove, &mut Tx)>;
 pub(crate) type MultiMoveHandler<S> = Rc<dyn Fn(&mut S, SortableMultiMove, &mut Tx)>;
 pub(crate) type DropOntoHandler<S> = Rc<dyn Fn(&mut S, SortableDropOnto, &mut Tx)>;
+pub(crate) type CanDropOntoFn<S> = Rc<dyn Fn(&S, &[String], &str) -> bool>;
 pub(crate) type DragStartHandler<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 
 pub(crate) struct ItemBindCtx<'a, S: 'static> {
@@ -28,6 +29,7 @@ pub(crate) struct ItemBindCtx<'a, S: 'static> {
     pub item_id: String,
     pub item_label: String,
     pub drag_ids: Option<Rc<Vec<String>>>,
+    pub draggable: bool,
     pub held: bool,
     pub is_kbd_lifted: bool,
     pub keyboard_mode: SortableKeyboardMode,
@@ -36,6 +38,7 @@ pub(crate) struct ItemBindCtx<'a, S: 'static> {
     pub on_move: &'a Option<MoveHandler<S>>,
     pub on_move_multi: &'a Option<MultiMoveHandler<S>>,
     pub on_drop_onto: &'a Option<DropOntoHandler<S>>,
+    pub can_drop_onto: &'a Option<CanDropOntoFn<S>>,
     pub on_drag_start: &'a Option<DragStartHandler<S>>,
     pub labels: &'a Option<LabelsFn>,
     pub measure: &'a Rc<SortableMeasure>,
@@ -51,6 +54,7 @@ struct ItemCtx<S: 'static> {
     on_move: Option<MoveHandler<S>>,
     on_move_multi: Option<MultiMoveHandler<S>>,
     on_drop_onto: Option<DropOntoHandler<S>>,
+    can_drop_onto: Option<CanDropOntoFn<S>>,
     on_drag_start: Option<DragStartHandler<S>>,
     labels: Option<LabelsFn>,
     measure: Rc<SortableMeasure>,
@@ -85,6 +89,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
         item_id,
         item_label,
         drag_ids,
+        draggable,
         held,
         is_kbd_lifted,
         keyboard_mode,
@@ -93,6 +98,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
         on_move,
         on_move_multi,
         on_drop_onto,
+        can_drop_onto,
         on_drag_start,
         labels,
         measure,
@@ -107,6 +113,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
         on_move: on_move.clone(),
         on_move_multi: on_move_multi.clone(),
         on_drop_onto: on_drop_onto.clone(),
+        can_drop_onto: can_drop_onto.clone(),
         on_drag_start: on_drag_start.clone(),
         labels: labels.clone(),
         measure: measure.clone(),
@@ -132,6 +139,31 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                 tx.live_only();
             }
         });
+    }
+
+    if !draggable {
+        if keyboard_mode != SortableKeyboardMode::Disabled {
+            slot = slot.focusable(true);
+            if is_kbd_lifted {
+                let ctx = ctx.clone();
+                let item = item.clone();
+                slot = slot.on_focus_change(move |s: &mut S, focused, tx: &mut Tx| {
+                    if focused || ctx.access(s).keyboard_lifted_id() != Some(item.item_id.as_str())
+                    {
+                        return;
+                    }
+                    let effects = ctx.measure.with_snapshot(|layout| {
+                        ctx.access(s).step_with_labels(
+                            SortableEvent::Cancel,
+                            layout,
+                            ctx.labels.as_ref(),
+                        )
+                    });
+                    apply_effects(s, effects, &ctx, tx);
+                });
+            }
+        }
+        return slot;
     }
 
     // Pointer drag handler (mixed-height midpoints + display-frame-paced edge auto-scroll).
@@ -168,74 +200,79 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                         (fx, PointerCommit::None, false, !was_held, false)
                     }
                     Phase::Move => {
-                        let st = ctx.access(s);
-                        let was_pressed = matches!(st.phase(), SortablePhase::Pressed { .. });
-                        let prev_active = st.is_active();
-                        let prev_target = st.target().cloned();
-                        let prev_drop_onto = st.drop_onto_target().map(str::to_owned);
                         let point = d.window_point();
-                        let (scroll_x, max_scroll_x) = ctx.measure.scroll_x_bounds();
-                        let outside_x = st.is_outside_cancel_x(point[0]);
-                        let in_v_edge = layout.viewport_rect.is_some_and(|vr| {
-                            can_auto_scroll(
-                                st.auto_scroll_config(),
-                                point[1],
-                                vr,
-                                layout.scroll_offset,
-                                layout.max_scroll,
-                            )
-                        });
-                        let in_h_edge = layout.viewport_rect.is_some_and(|vr| {
-                            can_auto_scroll_axis(
-                                st.auto_scroll_config(),
-                                point[0],
-                                vr[0],
-                                vr[2],
-                                scroll_x,
-                                max_scroll_x,
-                            )
-                        });
-                        let in_edge = !outside_x && (in_v_edge || in_h_edge);
-                        let dt_secs = if prev_active && in_edge {
-                            st.step_auto_scroll_clock(tx.clock(), true)
-                        } else {
-                            let _ = st.step_auto_scroll_clock(tx.clock(), false);
-                            0.0
-                        };
-                        let fx = st.step_pointer_move_with_drop_onto(
-                            point,
-                            dt_secs,
-                            tx.drag_repeat(),
-                            layout,
-                            drop_onto_flags,
-                        );
-                        if !prev_active && st.is_active() && in_edge {
-                            let _ = st.step_auto_scroll_clock(tx.clock(), true);
-                        }
-                        if st.is_active()
-                            && !outside_x
-                            && in_h_edge
-                            && let (Some(sk), Some(vr)) = (&ctx.scroll_key, layout.viewport_rect)
-                        {
-                            if dt_secs > 0.0 {
-                                if let Some(x_step) = compute_auto_scroll_axis(
+                        let (was_pressed, prev_active, prev_target, prev_drop_onto, fx) = {
+                            let st = ctx.access(s);
+                            let was_pressed = matches!(st.phase(), SortablePhase::Pressed { .. });
+                            let prev_active = st.is_active();
+                            let prev_target = st.target().cloned();
+                            let prev_drop_onto = st.drop_onto_target().map(str::to_owned);
+                            let (scroll_x, max_scroll_x) = ctx.measure.scroll_x_bounds();
+                            let outside_x = st.is_outside_cancel_x(point[0]);
+                            let in_v_edge = layout.viewport_rect.is_some_and(|vr| {
+                                can_auto_scroll(
+                                    st.auto_scroll_config(),
+                                    point[1],
+                                    vr,
+                                    layout.scroll_offset,
+                                    layout.max_scroll,
+                                )
+                            });
+                            let in_h_edge = layout.viewport_rect.is_some_and(|vr| {
+                                can_auto_scroll_axis(
                                     st.auto_scroll_config(),
                                     point[0],
                                     vr[0],
                                     vr[2],
                                     scroll_x,
                                     max_scroll_x,
-                                    dt_secs,
-                                ) {
-                                    ctx.measure.set_scroll_x(x_step.next_offset);
-                                    tx.scroll_to_x(sk.clone(), x_step.next_offset);
-                                    tx.drag_repeat_after(x_step.repeat_after);
-                                }
+                                )
+                            });
+                            let in_edge = !outside_x && (in_v_edge || in_h_edge);
+                            let dt_secs = if prev_active && in_edge {
+                                st.step_auto_scroll_clock(tx.clock(), true)
                             } else {
-                                tx.drag_repeat_after(st.auto_scroll_config().interval);
+                                let _clock_dt = st.step_auto_scroll_clock(tx.clock(), false);
+                                0.0
+                            };
+                            let fx = st.step_pointer_move_with_drop_onto(
+                                point,
+                                dt_secs,
+                                tx.drag_repeat(),
+                                layout,
+                                drop_onto_flags,
+                            );
+                            if !prev_active && st.is_active() && in_edge {
+                                let _clock_dt = st.step_auto_scroll_clock(tx.clock(), true);
                             }
-                        }
-
+                            if st.is_active()
+                                && !outside_x
+                                && in_h_edge
+                                && let (Some(sk), Some(vr)) =
+                                    (&ctx.scroll_key, layout.viewport_rect)
+                            {
+                                if dt_secs > 0.0 {
+                                    if let Some(x_step) = compute_auto_scroll_axis(
+                                        st.auto_scroll_config(),
+                                        point[0],
+                                        vr[0],
+                                        vr[2],
+                                        scroll_x,
+                                        max_scroll_x,
+                                        dt_secs,
+                                    ) {
+                                        ctx.measure.set_scroll_x(x_step.next_offset);
+                                        tx.scroll_to_x(sk.clone(), x_step.next_offset);
+                                        tx.drag_repeat_after(x_step.repeat_after);
+                                    }
+                                } else {
+                                    tx.drag_repeat_after(st.auto_scroll_config().interval);
+                                }
+                            }
+                            (was_pressed, prev_active, prev_target, prev_drop_onto, fx)
+                        };
+                        apply_can_drop_onto(s, &ctx, point, layout);
+                        let st = ctx.access(s);
                         let started = was_pressed
                             && matches!(st.phase(), SortablePhase::PointerDragging { .. });
                         let is_lift = matches!(ctx.presentation, SortableDragPresentation::Lift);
@@ -249,11 +286,20 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                         (fx, PointerCommit::None, started, changed, is_lift && st.is_active())
                     }
                     Phase::Up => {
-                        let st = ctx.access(s);
-                        if !d.cancelled() && st.is_active() {
-                            st.refresh_pointer_target(d.window_point(), layout, drop_onto_flags);
+                        let point = d.window_point();
+                        let refreshed = {
+                            let st = ctx.access(s);
+                            if !d.cancelled() && st.is_active() {
+                                st.refresh_pointer_target(point, layout, drop_onto_flags);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if refreshed {
+                            apply_can_drop_onto(s, &ctx, point, layout);
                         }
-                        let (fx, commit) = st.commit_pointer_up(d.cancelled(), layout);
+                        let (fx, commit) = ctx.access(s).commit_pointer_up(d.cancelled(), layout);
                         (fx, commit, false, true, false)
                     }
                 });
@@ -337,7 +383,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                         index: item.index,
                         step: KeyboardStep::Down,
                     })
-                } else if keyboard_mode == SortableKeyboardMode::Standard
+                } else if ctx.keyboard_mode == SortableKeyboardMode::Standard
                     && plain
                     && (is_space || is_enter)
                     && !tx.key_repeat()
@@ -405,6 +451,28 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
     }
 
     slot
+}
+
+fn apply_can_drop_onto<S: 'static>(
+    s: &mut S,
+    ctx: &ItemCtx<S>,
+    point: [f32; 2],
+    layout: &SortableLayout,
+) {
+    let Some(pred) = &ctx.can_drop_onto else {
+        return;
+    };
+    let candidate = {
+        let st = ctx.access(s);
+        st.take_drop_onto_candidate().map(|cand| (cand, st.dragging_ids().to_vec()))
+    };
+    if let Some((cand, dragged_ids)) = candidate {
+        if pred(s, &dragged_ids, &cand.target_id) {
+            ctx.access(s).restore_drop_onto_candidate(cand);
+        } else {
+            ctx.access(s).resolve_gap_only(point, layout);
+        }
+    }
 }
 
 fn apply_effects<S: 'static>(

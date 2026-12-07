@@ -105,7 +105,11 @@ pub struct SortableItem {
     pub(crate) label: String,
     pub(crate) content: El,
     pub(crate) selected: bool,
+    pub(crate) draggable: bool,
     pub(crate) allow_drop_onto: Option<bool>,
+    pub(crate) level: Option<u32>,
+    pub(crate) expanded: Option<bool>,
+    pub(crate) position_in_set: Option<(usize, usize)>,
     pub(crate) on_press: Option<TxHandler>,
     pub(crate) on_double_press: Option<TxHandler>,
 }
@@ -119,7 +123,11 @@ impl SortableItem {
             label: label.into(),
             content,
             selected: false,
+            draggable: true,
             allow_drop_onto: None,
+            level: None,
+            expanded: None,
+            position_in_set: None,
             on_press: None,
             on_double_press: None,
         }
@@ -127,10 +135,10 @@ impl SortableItem {
 
     /// Marks this item as selected for multi-item pointer drags and accessibility (default `false`).
     ///
-    /// Forwards to `El::focus_selected` on the rendered `listitem` slot so screen readers expose
-    /// the selection state. Dragging a selected item carries every selected item across the list in
-    /// display order; dragging an unselected item moves only that item. Register
-    /// [`SortableList::on_move_multi`](super::SortableList::on_move_multi) (or
+    /// Forwards to `El::focus_selected` on the rendered `listitem` or `treeitem` slot so screen
+    /// readers expose the selection state. Dragging a selected item carries every selected,
+    /// draggable item across the list in display order; dragging an unselected item moves only
+    /// that item. Register [`SortableList::on_move_multi`](super::SortableList::on_move_multi) (or
     /// [`SortableList::on_move_multi_tx`](super::SortableList::on_move_multi_tx)) to receive
     /// multi-item commits.
     pub fn selected(mut self, selected: bool) -> Self {
@@ -138,15 +146,54 @@ impl SortableItem {
         self
     }
 
-    /// Overrides [`SortableList::allow_drop_onto`](super::SortableList::allow_drop_onto) for this item.
+    /// Controls whether this item can be dragged or reordered (default `true`).
+    ///
+    /// When `false`, disables pointer drag, keyboard lift (`Space`/`Enter`), `Alt+Arrow` direct
+    /// moves, and `"move-up"`/`"move-down"` accessibility actions on this slot, and excludes the
+    /// item from [`SortableState::dragging_ids`] during multi-item drags. Slot press handlers
+    /// ([`Self::on_press`], [`Self::on_double_press`]) remain active, and other items can still
+    /// reorder around or drop onto this row. For offscreen selected rows in virtualized lists,
+    /// pair with [`SortableList::virtual_draggable`](super::SortableList::virtual_draggable).
+    pub fn draggable(mut self, draggable: bool) -> Self {
+        self.draggable = draggable;
+        self
+    }
+
+    /// Overrides [`SortableList::allow_drop_onto`](super::SortableList::allow_drop_onto) (and opts
+    /// this row out of [`SortableList::can_drop_onto`](super::SortableList::can_drop_onto) when
+    /// `false`).
     ///
     /// When `true`, pointer-dragging another item into the middle 50% band of this row targets it
     /// for [`SortableList::on_drop_onto`](super::SortableList::on_drop_onto) while the top and
     /// bottom 25% bands reorder before or after it. When `false`, the entire row falls back to gap
-    /// reordering (useful when inspecting [`SortableState::dragging_ids`] to exclude descendants of
-    /// a dragged row or locked items).
+    /// reordering even when [`SortableList::can_drop_onto`](super::SortableList::can_drop_onto) is
+    /// registered.
     pub fn allow_drop_onto(mut self, allow: bool) -> Self {
         self.allow_drop_onto = Some(allow);
+        self
+    }
+
+    /// Sets the item's 1-based outline depth for accessibility (`aria-level` via [`El::level`]).
+    ///
+    /// Typically paired with [`SortableList::tree`](super::SortableList::tree) on flattened
+    /// hierarchical trees.
+    pub fn level(mut self, level: u32) -> Self {
+        self.level = Some(level);
+        self
+    }
+
+    /// Sets whether this branch item is expanded for accessibility (`aria-expanded` via
+    /// [`El::expanded`]). Leave unset on leaf items that cannot open.
+    pub fn expanded(mut self, open: bool) -> Self {
+        self.expanded = Some(open);
+        self
+    }
+
+    /// Sets explicit 1-based `(position, size)` for accessibility (`aria-posinset` /
+    /// `aria-setsize` via [`El::position_in_set`]), overriding the default flat
+    /// `(index + 1, count)` (for example, sibling-scoped counts inside flattened trees).
+    pub fn position_in_set(mut self, position: usize, size: usize) -> Self {
+        self.position_in_set = Some((position, size));
         self
     }
 
@@ -176,8 +223,32 @@ impl SortableItem {
     }
 }
 
+/// Applies role, label, selection, outline metadata, and `position_in_set` to an item slot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_item_slot_a11y(
+    mut slot: El,
+    tree_mode: bool,
+    label: String,
+    selected: bool,
+    level: Option<u32>,
+    expanded: Option<bool>,
+    position_in_set: Option<(usize, usize)>,
+    fallback_pos: (usize, usize),
+) -> El {
+    let role = if tree_mode { "treeitem" } else { "listitem" };
+    let (pos, size) = position_in_set.unwrap_or(fallback_pos);
+    slot = slot.role(role).label(label).focus_selected(selected).position_in_set(pos, size);
+    if let Some(level) = level {
+        slot = slot.level(level);
+    }
+    if let Some(open) = expanded {
+        slot = slot.expanded(open);
+    }
+    slot
+}
+
 /// Attaches optional slot-level press and double-press handlers while keeping the slot's
-/// `"listitem"` role intact.
+/// `"listitem"` or `"treeitem"` role intact.
 pub(crate) fn attach_item_press_handlers(
     mut slot: El,
     on_press: Option<TxHandler>,
@@ -476,7 +547,7 @@ pub(crate) fn collect_selected_ids_from<'a>(
     let mut ids: Vec<String> = Vec::new();
     let mut seen: Option<std::collections::HashSet<String>> = None;
     for item in items {
-        if !item.selected {
+        if !item.selected || !item.draggable {
             continue;
         }
         if let Some(set) = &mut seen {
