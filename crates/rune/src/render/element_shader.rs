@@ -565,7 +565,8 @@ fn build_pipeline(
         label: Some("element shader"),
         source: wgpu::ShaderSource::Wgsl(full.into()),
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline_cache = super::pipelines::cache::wgpu_pipeline_cache(device);
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("element shader"),
         layout: Some(pipeline_layout),
         vertex: wgpu::VertexState {
@@ -588,8 +589,10 @@ fn build_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: None,
-    })
+        cache: pipeline_cache.as_ref(),
+    });
+    super::pipelines::cache::note_pipeline_compiled(device);
+    pipeline
 }
 
 fn compile_pipeline(

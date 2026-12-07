@@ -499,7 +499,7 @@ impl Gpu {
         draws_surfaces: bool) -> Gpu {
         let backend = adapter.get_info().backend;
         super::gpu_events::record_ready(draws_surfaces, backend);
-        let pipelines = super::pipelines::cache::DevicePipelineGuard::register(&device);
+        let pipelines = super::pipelines::cache::DevicePipelineGuard::register(&adapter, &device);
         let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines);
         let removal = rune_gpu::health::Removal::watch(&device);
         let lease = crate::compose::Lease::new(&device, &queue);

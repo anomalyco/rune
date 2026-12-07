@@ -137,6 +137,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
         if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
         if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
+        crate::platform::android::pipeline_cache::capture_cache_dir_from_view(env, view);
         let global = new_global(env, view);
         if global.is_null() {
             jni_clear_exception(env);

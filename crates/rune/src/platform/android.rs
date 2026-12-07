@@ -38,7 +38,13 @@ mod page;
 pub(crate) mod picker;
 #[cfg(test)]
 mod picker_tests;
+pub(crate) mod pipeline_cache;
+#[cfg(test)]
+mod pipeline_cache_tests;
 pub(crate) mod presence;
+pub(crate) mod prewarm;
+#[cfg(test)]
+mod prewarm_tests;
 #[cfg(target_os = "android")]
 mod presence_jni;
 pub(crate) mod selection;

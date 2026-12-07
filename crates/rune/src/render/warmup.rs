@@ -12,7 +12,7 @@ use super::damaged;
 /// renderer, which holds `!Send` platform handles such as macOS's `CVMetalTextureCache`).
 /// Prewarm and warm-up threads construct and transfer a `WarmRenderer` directly so `Send` is
 /// proved by the compiler without `unsafe`, then attach it via [`Renderer::from_warm`].
-pub(super) struct WarmRenderer {
+pub(crate) struct WarmRenderer {
     pub(super) effect_warm: effect_warm::EffectWarm,
     pub(super) first_frame_submitted: std::sync::atomic::AtomicBool,
     pub(super) surfaces_building: Option<crate::native_surface::Building>,
@@ -71,7 +71,7 @@ const _: fn() = || {
 
 impl Renderer {
     /// Attaches a `WarmRenderer` as a `Renderer` with no native surface renderer.
-    pub(super) fn from_warm(warm: WarmRenderer) -> Renderer {
+    pub(crate) fn from_warm(warm: WarmRenderer) -> Renderer {
         let WarmRenderer {
             effect_warm,
             first_frame_submitted,
