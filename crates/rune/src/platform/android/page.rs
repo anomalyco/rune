@@ -60,7 +60,16 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn srgb_blend(&self) -> bool;
     fn announce_created(&mut self);
-    fn set_active(&mut self, active: bool, env: StackEnv, wake: &Waker);
+    fn set_active(
+        &mut self,
+        active: bool,
+        host_visible: bool,
+        host_focused: bool,
+        env: StackEnv,
+        wake: &Waker,
+    );
+    fn set_host_visible(&mut self, visible: bool);
+    fn set_host_focused(&mut self, focused: bool);
     fn mark_closed(&mut self);
     fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests;
     fn has_pending_shared_windows(&self) -> bool;
@@ -207,8 +216,23 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         self.announce_created_inner();
     }
 
-    fn set_active(&mut self, active: bool, env: StackEnv, wake: &Waker) {
-        self.set_active_inner(active, env, wake);
+    fn set_active(
+        &mut self,
+        active: bool,
+        host_visible: bool,
+        host_focused: bool,
+        env: StackEnv,
+        wake: &Waker,
+    ) {
+        self.set_active_inner(active, host_visible, host_focused, env, wake);
+    }
+
+    fn set_host_visible(&mut self, visible: bool) {
+        self.set_host_visible_inner(visible);
+    }
+
+    fn set_host_focused(&mut self, focused: bool) {
+        self.set_host_focused_inner(focused);
     }
 
     fn mark_closed(&mut self) {

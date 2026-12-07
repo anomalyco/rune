@@ -97,6 +97,7 @@ open class RuneActivity : Activity() {
     override fun onStart() {
         super.onStart()
         displayFeatures.start()
+        runeView.onStart()
     }
 
     override fun onResume() {
@@ -111,6 +112,7 @@ open class RuneActivity : Activity() {
     }
 
     override fun onStop() {
+        runeView.onStop()
         displayFeatures.stop()
         super.onStop()
     }
