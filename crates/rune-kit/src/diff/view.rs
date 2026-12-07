@@ -7,23 +7,25 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Drag, El, GrowthSpec, Icon, ScrollSpec, Tx, col, memo, row};
+use rune::{Drag, El, GrowthSpec, Icon, ScrollSpec, TextHighlight, Tx, col, memo, row};
 
 use super::model::{LineKind, Side};
 use super::state::{Annotation, DiffMode, DiffState, Expand, LineRange, LineRef, Row};
-use crate::{Kit, ScrollBar, ScrollBarStyle};
+use crate::{FindHighlightColors, Kit, ScrollBar, ScrollBarStyle};
 
 mod actions;
 mod chrome;
 mod labels;
 mod line_info;
 mod look;
+mod marks;
 mod rows;
 mod spans;
 
 pub use labels::DiffLabel;
 pub use line_info::FoldRow;
 pub use look::DiffLook;
+pub use marks::Mark;
 pub(crate) use spans::expand_tabs;
 
 use actions::*;
@@ -55,6 +57,8 @@ trait DiffBind {
     fn has_comment(&self) -> bool;
     fn can_comment(&self, f: usize, at: LineRef) -> bool;
     fn has_annotation(&self) -> bool;
+    fn has_highlights(&self) -> bool;
+    fn line_highlights(&self, s: &dyn Any, f: usize, at: LineRef, colors: Option<&FindHighlightColors>) -> Vec<TextHighlight>;
     fn file_header(&self, s: &dyn Any, f: usize, collapsed: bool) -> Option<El>;
     fn header_action(&self, s: &dyn Any, f: usize) -> Option<El>;
     fn annotation(&self, s: &dyn Any, a: &Annotation) -> Option<El>;
@@ -78,6 +82,8 @@ struct DiffHandlers<S> {
     comment_filter: Option<CommentFilterFn>,
     on_visible_file: Option<VisibleFileFn<S>>,
     on_file_toggle: Option<FileToggleFn<S>>,
+    marks: Option<marks::MarksFn<S>>,
+    text_highlights: Option<marks::HighlightsFn<S>>,
 }
 
 impl<S: 'static> DiffBind for DiffHandlers<S> {
@@ -86,6 +92,11 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
         self.on_comment.is_some() && self.comment_filter.as_ref().is_none_or(|allow| allow(f, at))
     }
     fn has_annotation(&self) -> bool { self.annotation.is_some() }
+    fn has_highlights(&self) -> bool { self.marks.is_some() || self.text_highlights.is_some() }
+    fn line_highlights(&self, s: &dyn Any, f: usize, at: LineRef, colors: Option<&FindHighlightColors>) -> Vec<TextHighlight> {
+        let s = s.downcast_ref::<S>().expect("diff view state type mismatch");
+        marks::collect_line_highlights(s, f, at, self.marks.as_ref(), self.text_highlights.as_ref(), colors)
+    }
 
     fn file_header(&self, s: &dyn Any, f: usize, collapsed: bool) -> Option<El> {
         let s = s.downcast_ref::<S>().expect("diff view state type mismatch");
@@ -233,6 +244,8 @@ impl<S: 'static> DiffView<S> {
                 comment_filter: None,
                 on_visible_file: None,
                 on_file_toggle: None,
+                marks: None,
+                text_highlights: None,
             },
         }
     }
@@ -434,6 +447,7 @@ impl<S: 'static> DiffView<S> {
             DiffScrollBar::Kit => Some(ScrollBarStyle::from_kit(k)),
             DiffScrollBar::Styled(style) => Some(style),
         };
+        let find_colors = self.handlers.marks.is_some().then(|| FindHighlightColors::from_kit(k));
         let view = Rc::new(View {
             look: Look::new(k, self.look),
             fold_row: self.fold_row,
@@ -441,6 +455,7 @@ impl<S: 'static> DiffView<S> {
             labels: self.labels,
             labels_version,
             scroll_bar,
+            find_colors,
             bind: Box::new(self.handlers),
         });
         view.build_root(st, self.key, s)
@@ -483,6 +498,7 @@ struct View {
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
     scroll_bar: Option<ScrollBarStyle>,
+    find_colors: Option<FindHighlightColors>,
     bind: Box<dyn DiffBind>,
 }
 
@@ -611,9 +627,13 @@ impl View {
                 FoldRow::Summary => self.gap(st, f as usize, gap as usize),
                 FoldRow::LineInfo => self.line_info(st, f as usize, gap as usize),
             }),
-            _ if !st.annotations().is_empty() && self.bind.has_annotation() && self.annotated(st, r) => self.line(s, st, i),
+            _ if !st.annotations().is_empty() && self.bind.has_annotation() && self.annotated(st, r) => {
+                let highlights = self.row_highlights(s, st, r);
+                self.line(s, st, i, highlights)
+            }
             _ => {
                 let split_w = if !st.wraps() && st.mode() == DiffMode::Split { st.view_width().to_bits() } else { 0 };
+                let highlights = self.row_highlights(s, st, r);
                 let version = (
                     self.look.version,
                     st.rev,
@@ -624,8 +644,9 @@ impl View {
                     self.comment_sides(st, r),
                     self.labels_version,
                     self.trailing_space_on_double_click,
+                    highlights.version(),
                 );
-                memo(key, version, || self.line(s, st, i))
+                memo(key, version, move || self.line(s, st, i, highlights))
             }
         }
     }
@@ -652,13 +673,13 @@ impl View {
         }
     }
 
-    fn line(&self, s: &dyn Any, st: &DiffState, i: usize) -> El {
+    fn line(&self, s: &dyn Any, st: &DiffState, i: usize, highlights: marks::RowHighlights) -> El {
         let r = st.rows[i];
         let f = r.file();
         let (a, b) = self.cells(st, r);
         let Some(a) = a else { return col() };
         let line = match st.mode() {
-            DiffMode::Unified => self.unified(st, i, f, a),
+            DiffMode::Unified => self.unified(st, i, f, a, highlights.new),
             DiffMode::Split => {
                 let (old, new) = match (b, a.kind) {
                     (Some(b), _) => (Some(a), Some(b)),
@@ -666,7 +687,7 @@ impl View {
                     (None, LineKind::Added) => (None, Some(a)),
                     (None, LineKind::Context) => (Some(a), Some(a)),
                 };
-                self.split(st, i, f, old, new)
+                self.split(st, i, f, old, new, highlights)
             }
         };
         if !self.bind.has_annotation() {

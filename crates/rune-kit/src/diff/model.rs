@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use super::myers::{self, Op};
 use super::pairs;
+use super::state::LineRef;
 
 mod parse;
 
@@ -514,6 +515,37 @@ impl FileDiff {
             Some(t) => t.line(n),
             None => fallback.as_ref().and_then(|t| t.line(n)),
         }
+    }
+
+    /// The raw (unexpanded) text of line `at` (`1`-based), read from the stored whole texts
+    /// when available ([`FileDiff::from_texts`], [`FileDiff::fold`]) or from [`Self::hunks`]
+    /// for parsed patches ([`parse`]).
+    ///
+    /// Returns `None` when the line is not present in this diff (or `at.line == 0`).
+    ///
+    /// ```
+    /// use rune_kit::diff::{FileDiff, LineRef, Side, parse};
+    ///
+    /// let file = FileDiff::from_texts("a.txt", "old\n", "new\n");
+    /// assert_eq!(file.line_text(LineRef::new(Side::Old, 1)), Some("old"));
+    /// assert_eq!(file.line_text(LineRef::new(Side::New, 1)), Some("new"));
+    ///
+    /// let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    /// let parsed = parse(patch);
+    /// assert_eq!(parsed[0].line_text(LineRef::new(Side::New, 1)), Some("new"));
+    /// ```
+    pub fn line_text(&self, at: LineRef) -> Option<&str> {
+        if at.line == 0 {
+            return None;
+        }
+        if let Some(line) = self.side_text_line(at.side, at.line) {
+            return Some(line);
+        }
+        self.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .find(|l| l.number(at.side) == Some(at.line))
+            .map(|l| l.text.as_str())
     }
 
     /// Unchanged line `n` of the old side (with `new` its number on the new side), from
