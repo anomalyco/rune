@@ -158,7 +158,7 @@ pub struct NavigationStack<'a, Id> {
     direction: Direction,
     label: Option<String>,
     default_back_label: String,
-    bar_height: f32,
+    bar_height: Option<f32>,
     edge_swipe: bool,
     swipe_edge: Option<SwipeEdge>,
     pointer_edge_swipe: bool,
@@ -176,7 +176,7 @@ impl<'a, Id> NavigationStack<'a, Id> {
         Self {
             key: key.into(), state, safe_area: [0.0; 4], pad_bottom_safe_area: true,
             reduced_motion: false, direction: Direction::Ltr, label: None,
-            default_back_label: DEFAULT_BACK_LABEL.to_owned(), bar_height: NAV_BAR_HEIGHT,
+            default_back_label: DEFAULT_BACK_LABEL.to_owned(), bar_height: None,
             edge_swipe: true, swipe_edge: None, pointer_edge_swipe: false, escape_pops: true,
             motion: None, render_page: None, lens: None, on_pop: None, on_back: None,
         }
@@ -202,7 +202,7 @@ impl<'a, Id> NavigationStack<'a, Id> {
     }
     /// Overrides the navigation bar content row height in logical points.
     pub fn bar_height(mut self, points: f32) -> Self {
-        if points.is_finite() && points > 0.0 { self.bar_height = points; }
+        if points.is_finite() && points > 0.0 { self.bar_height = Some(points); }
         self
     }
     /// Enables or disables interactive leading-edge swipe back via [`El::on_edge_drag`].
@@ -570,7 +570,8 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
 
             let center = row().key(format!("{prefix}-bar-center")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center().px(TITLE_CLEARANCE_X).child(title_el);
-            let mut band = row().key(format!("{prefix}-bar-row")).w_full().h(self.bar_height)
+            let bar_h = self.bar_height.unwrap_or_else(|| NAV_BAR_HEIGHT + k.text_size(28.0) - 28.0);
+            let mut band = row().key(format!("{prefix}-bar-row")).w_full().h(bar_h)
                 .pl(BAR_PAD_X + safe_left).pr(BAR_PAD_X + safe_right).gap(8.0).center_y()
                 .child(center)
                 .child(row().key(format!("{prefix}-bar-leading")).gap(4.0).center_y().shrink().min_w(0.0).children(leading))

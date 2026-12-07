@@ -8,6 +8,7 @@ use std::rc::Rc;
 use rune::{Color, Cx, Provided};
 
 use super::kit::Kit;
+use super::text_scale::sanitize_env_scale;
 
 /// Maximum number of recent [`KitEnv`] snapshots cached per [`KitTheme`].
 const BUILT: usize = 4;
@@ -26,16 +27,20 @@ pub struct KitEnv {
     pub increased_contrast: bool,
     /// [`rune::Cx::accent`]: the system accent for this appearance.
     pub accent: Color,
+    /// [`rune::Cx::system_text_scale`]: the window's system text scale factor (`1.0` by default).
+    pub text_scale: f32,
 }
 
 impl KitEnv {
-    /// `dark`, blending in sRGB, without increased contrast, with the default system accent.
+    /// `dark`, blending in sRGB, without increased contrast, with the default system accent and
+    /// a `1.0` text scale.
     pub fn new(dark: bool) -> Self {
         Self {
             dark,
             srgb_blend: true,
             increased_contrast: false,
             accent: rune::SystemAccent::default().accent(dark),
+            text_scale: 1.0,
         }
     }
 
@@ -46,6 +51,7 @@ impl KitEnv {
             srgb_blend: rune::theme::blends_srgb(),
             increased_contrast: cx.system_increased_contrast(),
             accent: cx.accent(),
+            text_scale: sanitize_env_scale(cx.system_text_scale()),
         }
     }
 
@@ -67,6 +73,13 @@ impl KitEnv {
     #[inline]
     pub fn accent(mut self, accent: Color) -> Self {
         self.accent = accent;
+        self
+    }
+
+    /// Sets [`Self::text_scale`]. Non-finite, zero, or negative values fall back to `1.0`.
+    #[inline]
+    pub fn text_scale(mut self, scale: f32) -> Self {
+        self.text_scale = sanitize_env_scale(scale);
         self
     }
 }
@@ -127,6 +140,13 @@ impl KitTheme {
             let kit = Kit::neutral(env.dark);
             if env.increased_contrast { kit.increased_contrast() } else { kit }
         })
+    }
+
+    /// Returns a new `KitTheme` (with a fresh identity for memo invalidation) that applies
+    /// [`Kit::with_text_scale`] with `scale` to every kit built by `self`.
+    pub fn with_text_scale(&self, scale: f32) -> Self {
+        let base = self.clone();
+        Self::new(move |env| base.kit(env).with_text_scale(scale))
     }
 
     /// Unique, never-reused identity backing memo and virtual-row invalidation.

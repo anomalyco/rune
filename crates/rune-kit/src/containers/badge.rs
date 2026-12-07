@@ -91,9 +91,9 @@ impl Badge {
             BadgeVariant::Success => (c.success.bg, c.success.fg, Some(c.success.border)),
         };
         let (h, px, radius, base_font, icon_size) = if self.standard {
-            (18.0, 6.0, k.radius.xs, k.ty.text_small_medium, 14.0)
+            (k.text_size(18.0), 6.0, k.radius.xs, k.ty.text_small_medium, k.text_size(14.0))
         } else {
-            (16.0, 4.0, 2.0, TextStyle { line_height: 11.0, ..k.ty.small_medium }, 12.0)
+            (k.text_size(16.0), 4.0, 2.0, TextStyle { line_height: k.text_size(11.0), ..k.ty.small_medium }, k.text_size(12.0))
         };
         let font = if self.mono {
             TextStyle { size: base_font.size, weight: base_font.weight, line_height: base_font.line_height, ..k.ty.mono }

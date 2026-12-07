@@ -410,7 +410,7 @@ impl Select {
             .build_trigger()
     }
 
-    fn configure_overlay(mut self, k: &Kit) -> headless::Select {
+    fn configure_overlay(self, k: &Kit) -> headless::Select {
         let disabled = self.state == State::Disabled;
         if disabled || !self.headless.is_open() {
             return self.headless.disabled(disabled);
@@ -421,6 +421,8 @@ impl Select {
         let (small_medium, ui_compact) = (k.ty.small_medium, k.ty.ui_compact);
         let (text_faint, text_base, icon_base, hover) = (c.text_faint, c.text_base, c.icon_base, c.hover);
         let check_small = k.glyph.check_small;
+        let ind_side = k.text_size(16.0);
+        let check_side = k.text_size(14.0);
         let overlay_motion = k.motion.overlay;
 
         // About six and three-quarter rows tall at most, so a longer list shows its next row's
@@ -475,8 +477,8 @@ impl Select {
                             .a11y_hidden(),
                     )
                     .child(
-                        el().key("indicator").size(16.0, 16.0).center().a11y_hidden().child(
-                            icon(check_small, 14.0)
+                        el().key("indicator").size(ind_side, ind_side).center().a11y_hidden().child(
+                            icon(check_small, check_side)
                                 .color(icon_base)
                                 .opacity(if opt.selected { 1.0 } else { 0.0 }),
                         ),
@@ -552,7 +554,7 @@ impl Select {
         let base = row().center_y();
         let trigger = match self.appearance {
             SelectAppearance::Inline => {
-                let font = TextStyle { line_height: 16.0, ..k.ty.ui_medium };
+                let font = TextStyle { line_height: k.text_size(16.0), ..k.ty.ui_medium };
                 let hover = self.state == State::Hover || open;
                 // select.css: the inline trigger takes the default ring, 2 out, while closed
                 // (opencode#64909).
@@ -561,7 +563,7 @@ impl Select {
                 } else {
                     k.focus_ring_state(base, 2.0, 2.0, self.state == State::Focus)
                 };
-                let mut t = t.h(24.0).pl(8.0).pr(4.0).py(4.0).gap(4.0).radius(k.radius.sm);
+                let mut t = t.h(k.text_size(24.0)).pl(8.0).pr(4.0).py(4.0).gap(4.0).radius(k.radius.sm);
                 if let Some(leading) = self.leading.take() {
                     t = t.child(row().key("leading").center_y().a11y_hidden().child(leading));
                 }
@@ -578,7 +580,7 @@ impl Select {
             SelectAppearance::Field => {
                 let t = if self.fill { base.w_full().shrink() } else { base.w(self.width) };
                 let mut t = t
-                    .h(28.0)
+                    .h(k.text_size(28.0))
                     .pl(8.0)
                     .pr(6.0)
                     .gap(8.0)

@@ -26,7 +26,7 @@ pub struct TextInput {
     height: Option<f32>,
     width: Option<f32>,
     leading: Option<Leading>,
-    leading_size: f32,
+    leading_size: Option<f32>,
     plain: bool,
     trailing: Option<El>,
     copy: bool,
@@ -107,7 +107,7 @@ impl TextInput {
             height: None,
             width: Some(280.0),
             leading: None,
-            leading_size: 16.0,
+            leading_size: None,
             plain: false,
             trailing: None,
             copy: false,
@@ -169,10 +169,10 @@ impl TextInput {
         self.leading = Some(Leading::Icon(i));
         self
     }
-    /// The leading icon's side in points (default 16). The icon stays vertically centred in the
-    /// box and the text's start moves with it. Applies to [`Self::leading_icon`].
+    /// The leading icon's side in points (default 16 at the kit's [`Kit::text_scale`](crate::Kit::text_scale)).
+    /// The icon stays vertically centred in the box and the text's start moves with it. Applies to [`Self::leading_icon`].
     pub fn leading_icon_size(mut self, points: f32) -> Self {
-        self.leading_size = points.max(1.0);
+        self.leading_size = Some(points.max(1.0));
         self
     }
     /// Leading accessory element before the editor (e.g. a text prefix such as `"1:"` or a
@@ -355,7 +355,7 @@ impl TextInput {
         match self.leading {
             Some(Leading::Icon(i)) => {
                 value = value.child(
-                    el().key("leading").pl(m.padding_x).center().child(icon(i, self.leading_size).color(c.icon_muted)).a11y_hidden(),
+                    el().key("leading").pl(m.padding_x).center().child(icon(i, self.leading_size.unwrap_or_else(|| k.text_size(16.0))).color(c.icon_muted)).a11y_hidden(),
                 );
             }
             Some(Leading::El(l)) => {

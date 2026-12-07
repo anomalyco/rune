@@ -97,14 +97,16 @@ pub(crate) struct ActionButton {
 
 /// Shared inline action button (copy or clear) inside `TextInput` and `TextField`.
 pub(crate) fn action_button(k: &Kit, spec: ActionButton, disabled: bool, acts: Acts) -> El {
+    let glyph = k.text_size(16.0);
+    let side = spec.side + glyph - 16.0;
     let mut b = row()
         .key(spec.key)
         .role("button")
         .label(spec.label)
-        .size(spec.side, spec.side)
+        .size(side, side)
         .center()
         .radius(spec.radius)
-        .child(icon(spec.glyph, 16.0).color(spec.icon_color))
+        .child(icon(spec.glyph, glyph).color(spec.icon_color))
         .disabled(disabled);
     if let Some(help) = spec.help {
         b = b.help(help);

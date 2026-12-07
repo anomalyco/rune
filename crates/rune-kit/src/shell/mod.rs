@@ -39,7 +39,7 @@ pub use split::{Page, SidebarToggle, SplitView};
 pub use split_pane::{MinApplies, SplitAxis, SplitPane};
 pub use tab_strip::{BAND_PAST, TabBreak, TabDensity, TabDragMode, TabDragPhase, TabDragState, TabGroup, TabGroupDragMode, TabGroupDragPhase, TabGroupReorder, TabGroupTearMove, TabGroupTearOut, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabSlot, TabStrip, TabTearMove, TabTearOut, TabWords, TearOutSpec};
 pub use titlebar::WindowTitlebar;
-pub use toolbar::{TOOLBAR_HEIGHT, Toolbar};
+pub use toolbar::{TOOLBAR_HEIGHT, Toolbar, toolbar_height};
 
 use rune::Icon;
 

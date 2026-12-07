@@ -193,7 +193,8 @@ pub struct Type {
 impl Type {
     /// Secondary text under a control or row (a setting's explanation, a file's size): `small`
     /// on a 16 line, so 11 / 16 in the built-in themes. A method rather than a field, so a
-    /// theme's own `Type` gets it from its `small`.
+    /// theme's own `Type` gets it from its `small`. [`Kit::caption`] puts it on a line at the
+    /// kit's text scale.
     pub fn caption(&self) -> TextStyle {
         self.small.lh(16.0)
     }

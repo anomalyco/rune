@@ -86,7 +86,7 @@ impl DiffState {
         let mut r = self.visible_rows.start;
         if self.sticky().is_some() {
             let mut room = 0.0;
-            while r + 1 < self.rows.len() && room < HEADER_H {
+            while r + 1 < self.rows.len() && room < self.header_h() {
                 room += self.estimate(r);
                 r += 1;
             }
@@ -130,6 +130,14 @@ impl DiffState {
     /// The height the view draws a code line at, so row estimates match what it lays out.
     pub(crate) fn set_line_height(&self, h: f32) {
         self.line_h.set(if h > 0.0 { h } else { LINE_H });
+    }
+
+    pub(crate) fn set_text_scale(&self, s: f32) {
+        self.text_scale.set(s);
+    }
+
+    fn header_h(&self) -> f32 {
+        HEADER_H * self.text_scale.get()
     }
 
     pub(crate) fn view_width(&self) -> f32 {
@@ -196,7 +204,7 @@ impl DiffState {
             return;
         }
         let mut room = 0.0;
-        while top > 0 && room < HEADER_H {
+        while top > 0 && room < self.header_h() {
             if matches!(self.rows[top], Row::File(_)) {
                 break;
             }
@@ -208,9 +216,9 @@ impl DiffState {
 
     fn estimate(&self, r: usize) -> f32 {
         match self.rows[r] {
-            Row::File(_) => HEADER_H,
-            Row::Note(_) => NOTE_H,
-            Row::Gap { .. } => GAP_H,
+            Row::File(_) => self.header_h(),
+            Row::Note(_) => NOTE_H * self.text_scale.get(),
+            Row::Gap { .. } => GAP_H * self.text_scale.get(),
             _ => self.line_h.get(),
         }
     }

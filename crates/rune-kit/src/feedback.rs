@@ -15,19 +15,19 @@ mod radar;
 /// every 1.8 s, leaving a fading trail, with the centre dot steady at 0.64. Unlit dots rest at
 /// 0.2. Every spinner shares the wall clock's phase, so all of them on screen sweep together, and
 /// under reduced motion each dot holds the pose a fifth of the way into its loop, as Desktop's
-/// do. 18 points by default; Desktop's `ActivityRing` is 14 and its session progress indicator 16,
+/// do. 18 points by default, at the kit's text scale; Desktop's `ActivityRing` is 14 and its session progress indicator 16,
 /// both in `icon_muted`.
 pub struct Spinner {
-    size: f32,
+    size: Option<f32>,
     color: Option<Color>,
 }
 
 impl Spinner {
     pub fn new() -> Spinner {
-        Spinner { size: 18.0, color: None }
+        Spinner { size: None, color: None }
     }
     pub fn size(mut self, s: f32) -> Self {
-        self.size = s;
+        self.size = Some(s);
         self
     }
     /// The dots' ink (CSS `currentColor`); `std_text` by default.
@@ -37,12 +37,13 @@ impl Spinner {
     }
     pub fn build(self, k: &Kit) -> El {
         let ink = self.color.unwrap_or(k.c.std_text);
-        let u = self.size / 16.0;
+        let size = self.size.unwrap_or_else(|| k.text_size(18.0));
+        let u = size / 16.0;
         // Every dot draws antialiased at its exact sub-pixel place, the box's included, as
         // Desktop's dots do: each is an SVG on a composited layer, which the browser draws where
         // layout puts it without rounding to the device grid. Snapped, a 1.75 px dot on a
         // 2.625 px pitch (14 points at 1x) rounds to bars and gaps of 1 and 2 px.
-        let mut e = el().role("progressbar").label(rune::labels::label(rune::Label::Loading)).size(self.size, self.size).pixel_snap(false);
+        let mut e = el().role("progressbar").label(rune::labels::label(rune::Label::Loading)).size(size, size).pixel_snap(false);
         for (i, d) in radar::dots().iter().enumerate() {
             let side = d.size * u;
             let dot = el().key(format!("d{i}")).absolute(d.x * u, d.y * u).size(side, side).radius(side * 0.24).fill(ink).a11y_hidden();
@@ -77,9 +78,9 @@ const LOADER_DEFAULT_PERIOD: f64 = 0.9;
 
 /// The v2 loader, for loading that isn't AI activity (`Loader`): a 2-unit ring at 0.2 with a
 /// third of it, round-capped from 12 o'clock, turning once every 900 ms by default; it stops at
-/// 12 o'clock under reduced motion. 16 points by default, in `icon_muted`.
+/// 12 o'clock under reduced motion. 16 points by default, at the kit's text scale, in `icon_muted`.
 pub struct Loader {
-    size: f32,
+    size: Option<f32>,
     color: Option<Color>,
     period: f64,
     fps: f32,
@@ -89,7 +90,7 @@ pub struct Loader {
 impl Loader {
     pub fn new() -> Loader {
         Loader {
-            size: 16.0,
+            size: None,
             color: None,
             period: LOADER_DEFAULT_PERIOD,
             fps: Cycle::DISPLAY_RATE,
@@ -97,7 +98,7 @@ impl Loader {
         }
     }
     pub fn size(mut self, s: f32) -> Self {
-        self.size = s;
+        self.size = Some(s);
         self
     }
     /// The ring's ink (CSS `currentColor`); `icon_muted` by default.
@@ -132,14 +133,15 @@ impl Loader {
     pub fn build(self, k: &Kit) -> El {
         let ink = self.color.unwrap_or(k.c.icon_muted);
         let spec = rune_motion::LoopSpec::rotation(self.period).fps(self.fps);
-        let mut arc = icon(&ARC, self.size).absolute(0.0, 0.0).color(ink).looping(spec);
+        let size = self.size.unwrap_or_else(|| k.text_size(16.0));
+        let mut arc = icon(&ARC, size).absolute(0.0, 0.0).color(ink).looping(spec);
         if self.paused {
             arc = arc.time_scale(0.0);
         }
         el().role("progressbar")
             .label(rune::labels::label(rune::Label::Loading))
-            .size(self.size, self.size)
-            .child(icon(&RING, self.size).absolute(0.0, 0.0).color(ink).opacity(0.2))
+            .size(size, size)
+            .child(icon(&RING, size).absolute(0.0, 0.0).color(ink).opacity(0.2))
             .child(arc)
     }
 }
@@ -251,17 +253,17 @@ impl Progress {
 /// A small ring that fills clockwise (`ProgressCircle`): `value` in 0..=1.
 pub struct ProgressCircle {
     value: f32,
-    size: f32,
+    size: Option<f32>,
     label: Option<String>,
     value_text: Option<String>,
 }
 
 impl ProgressCircle {
     pub fn new(value: f32) -> ProgressCircle {
-        ProgressCircle { value, size: 16.0, label: None, value_text: None }
+        ProgressCircle { value, size: None, label: None, value_text: None }
     }
     pub fn size(mut self, s: f32) -> Self {
-        self.size = s;
+        self.size = Some(s);
         self
     }
     /// The accessible name: what is progressing ("Upload").
@@ -282,9 +284,10 @@ impl ProgressCircle {
             Some(l) => e.label(l),
             None => e,
         };
-        e.size(self.size, self.size)
-            .child(icon(&RING, self.size).absolute(0.0, 0.0).color(ink).opacity(0.2))
-            .child(icon(arc_icon(self.value), self.size).absolute(0.0, 0.0).color(ink))
+        let size = self.size.unwrap_or_else(|| k.text_size(16.0));
+        e.size(size, size)
+            .child(icon(&RING, size).absolute(0.0, 0.0).color(ink).opacity(0.2))
+            .child(icon(arc_icon(self.value), size).absolute(0.0, 0.0).color(ink))
     }
 }
 

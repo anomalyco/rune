@@ -465,7 +465,7 @@ fn build_tray<Id: Clone + PartialEq + 'static>(
         let (bg, fg) = tone_colors(k, action.tone);
         let mut inner = col().center().gap(2.0).px(6.0);
         if let Some(ic) = action.icon {
-            inner = inner.child(icon(ic, ACTION_ICON_SIZE).color(fg).a11y_hidden());
+            inner = inner.child(icon(ic, k.text_size(ACTION_ICON_SIZE)).color(fg).a11y_hidden());
         }
         inner = inner.child(text(action.label.clone()).font(k.ty.small_medium).color(fg).truncate());
         let mut btn = el()

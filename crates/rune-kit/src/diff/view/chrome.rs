@@ -7,7 +7,7 @@ use rune::{Color, Cursor, El, Icon, col, icon, row, text};
 
 use super::{CODE_PAD, DiffLabel, View};
 use crate::diff::model::FileStatus;
-use crate::diff::state::{DiffState, EXPAND_STEP, Expand, GAP_H, HEADER_H, NOTE_H};
+use crate::diff::state::{DiffState, EXPAND_STEP, Expand};
 
 static EXPAND_UP: Icon = Icon {
     name: "kit-diff-expand-up",
@@ -40,14 +40,14 @@ impl View {
                 let btn = l.apply_hover_motion(
                     row()
                         .key(format!("{how:?}"))
-                        .size(24.0, 24.0)
+                        .size(l.glyph(24.0), l.glyph(24.0))
                         .center()
                         .radius(6.0)
                         .hover(l.hover)
                         .cursor(Cursor::Pointer)
                         .role("button")
                         .label(label)
-                        .child(icon(glyph, 16.0).color(l.muted)),
+                        .child(icon(glyph, l.glyph(16.0)).color(l.muted)),
                 );
                 buttons.push(self.bind.bind_expand(btn, f, gap, how, false));
             };
@@ -63,15 +63,15 @@ impl View {
                 }
             }
         }
-        let buttons = row().key("expand").w(self.gutter_w(st, f)).h(GAP_H).center().gap(2.0).children(buttons);
-        let mut inner = row().key("inner").h(GAP_H).items_center().gap(12.0).child(buttons);
+        let buttons = row().key("expand").w(self.gutter_w(st, f)).h(l.gap_h()).center().gap(2.0).children(buttons);
+        let mut inner = row().key("inner").h(l.gap_h()).items_center().gap(12.0).child(buttons);
         if let Some(w) = self.view_w(st, false) {
             inner = inner.max_w(w).sticky_left(0.0);
         }
         if hidden > 0 {
             let count = text(self.label(DiffLabel::UnchangedLines(hidden))).font(l.small).color(l.muted).key("count");
             let count = if expandable && hidden > EXPAND_STEP {
-                let all = l.apply_hover_motion(row().key("all").px(6.0).h(24.0).items_center().radius(6.0).hover(l.hover).cursor(Cursor::Pointer).role("button").label(self.label(DiffLabel::ShowAllLines(hidden))));
+                let all = l.apply_hover_motion(row().key("all").px(6.0).h(l.glyph(24.0)).items_center().radius(6.0).hover(l.hover).cursor(Cursor::Pointer).role("button").label(self.label(DiffLabel::ShowAllLines(hidden))));
                 self.bind.bind_expand(all, f, gap, Expand::All, false).child(count)
             } else {
                 row().key("all").px(6.0).child(count)
@@ -86,7 +86,7 @@ impl View {
             Some(header) => self.label(DiffLabel::UnchangedLinesBefore { count: hidden, header }),
             None => self.label(DiffLabel::UnchangedLines(hidden)),
         };
-        row().w_full().h(GAP_H).items_center().fill(l.gap_bg).role("group").label(label).child(inner)
+        row().w_full().h(l.gap_h()).items_center().fill(l.gap_bg).role("group").label(label).child(inner)
     }
 
     /// A file with no lines to show.
@@ -105,11 +105,11 @@ impl View {
             DiffLabel::NoChanges
         };
         let msg = self.label(kind);
-        let mut inner = row().key("inner").h(NOTE_H).items_center().pl(self.gutter_w(st, f) + CODE_PAD.0).child(text(msg.clone()).font(l.small).color(l.muted));
+        let mut inner = row().key("inner").h(l.note_h()).items_center().pl(self.gutter_w(st, f) + CODE_PAD.0).child(text(msg.clone()).font(l.small).color(l.muted));
         if let Some(w) = self.view_w(st, false) {
             inner = inner.max_w(w).sticky_left(0.0);
         }
-        row().w_full().h(NOTE_H).fill(l.bg).role("note").label(msg).child(inner)
+        row().w_full().h(l.note_h()).fill(l.bg).role("note").label(msg).child(inner)
     }
 
     pub(super) fn file_header(&self, s: &dyn Any, st: &DiffState, f: usize, sticky: bool) -> El {
@@ -125,14 +125,14 @@ impl View {
             let toggle = l.apply_hover_motion(
                 row()
                     .key("toggle")
-                    .size(24.0, 24.0)
+                    .size(l.glyph(24.0), l.glyph(24.0))
                     .center()
                     .radius(6.0)
                     .hover(l.hover)
                     .cursor(Cursor::Pointer)
                     .role("button")
                     .label(toggle_label).expanded(!collapsed)
-                    .child(icon(if collapsed { l.triangle_right } else { l.triangle_down }, 16.0).color(l.muted)),
+                    .child(icon(if collapsed { l.triangle_right } else { l.triangle_down }, l.glyph(16.0)).color(l.muted)),
             );
             let toggle = self.bind.bind_toggle_file(toggle, f, sticky);
             let path = |p: &str, c: Color| text(p.to_owned()).font(l.label).color(c).truncate_head().min_w(0.0).shrink();
@@ -178,7 +178,7 @@ impl View {
             deletions: dels,
         });
         let line = |key: &'static str, c: Color| col().key(key).w_full().h(1.0).fill(c).a11y_hidden();
-        let mut h = col().w_full().h(HEADER_H).fill(l.header_bg).role("heading").label(label);
+        let mut h = col().w_full().h(l.header_h()).fill(l.header_bg).role("heading").label(label);
         // In the list, as wide as the view and held to its left edge while the code scrolls
         // sideways, so the counts and actions stay in sight.
         if let (false, Some(w)) = (sticky, self.view_w(st, false)) {

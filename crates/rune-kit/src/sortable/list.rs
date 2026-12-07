@@ -596,7 +596,7 @@ impl<S: 'static> SortableList<S> {
                 .is_some_and(|t| !t.on_header && t.group.as_deref() == Some(gid.as_str()));
             let placeholder = group.empty_placeholder.unwrap_or_else(|| {
                 el().w_full()
-                    .min_h(36.0)
+                    .min_h(k.text_size(36.0))
                     .px(10.0)
                     .py(8.0)
                     .radius(k.radius.sm)

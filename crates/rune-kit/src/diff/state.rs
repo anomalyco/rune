@@ -165,6 +165,7 @@ pub(crate) struct Gap {
 /// A diff and everything about how it is shown: the app keeps one in its state and
 /// [`DiffView`](super::DiffView) draws it.
 pub struct DiffState {
+    text_scale: std::cell::Cell<f32>,
     files: Vec<FileDiff>,
     ui: Vec<FileUi>,
     mode: DiffMode,
@@ -249,6 +250,7 @@ impl DiffState {
             visible_rows: 0..0,
             view_w: std::cell::Cell::new(0.0),
             line_h: std::cell::Cell::new(LINE_H),
+            text_scale: std::cell::Cell::new(1.0),
             visible: 0,
             reported: None,
             nav: None,

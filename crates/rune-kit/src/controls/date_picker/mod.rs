@@ -19,7 +19,10 @@ use crate::{DateValue, Kit, State, Weekday, glyphs};
 const CELL_W: f32 = 32.0;
 const CELL_H: f32 = 28.0;
 const CELL_GAP: f32 = 2.0;
-const GRID_W: f32 = CELL_W * 7.0 + CELL_GAP * 6.0;
+
+fn grid_w(k: &Kit) -> f32 {
+    k.text_size(CELL_W) * 7.0 + CELL_GAP * 6.0
+}
 
 /// Standalone month-grid calendar widget (`role="grid"` with `role="gridcell"` day cells).
 ///
@@ -154,7 +157,7 @@ impl DatePicker {
         let wd_color = k.c.text_muted;
         let kit_day = k.clone();
 
-        let mut root_container = col().w(GRID_W).gap(6.0);
+        let mut root_container = col().w(grid_w(k)).gap(6.0);
         if disabled {
             root_container = root_container.opacity(0.5);
         }
@@ -166,7 +169,10 @@ impl DatePicker {
             .grid_container(col().gap(CELL_GAP))
             .weekdays_row(row().gap(CELL_GAP))
             .render_week_row(|_| row().gap(CELL_GAP))
-            .render_empty_cell(|| el().size(CELL_W, CELL_H))
+            .render_empty_cell({
+                let (cw, ch) = (k.text_size(CELL_W), k.text_size(CELL_H));
+                move || el().size(cw, ch)
+            })
             .render_nav(move |nav| {
                 let glyph: &'static Icon = match nav.action {
                     CalendarNavAction::PrevYear => &glyphs::CHEVRONS_LEFT,
@@ -176,10 +182,10 @@ impl DatePicker {
                 };
                 let color = if nav.active { kit_nav.c.icon_muted } else { kit_nav.c.icon_faint };
                 let btn = row()
-                    .size(24.0, 24.0)
+                    .size(kit_nav.text_size(24.0), kit_nav.text_size(24.0))
                     .center()
                     .radius(kit_nav.radius.sm)
-                    .child(icon(glyph, 14.0).color(color));
+                    .child(icon(glyph, kit_nav.text_size(14.0)).color(color));
                 if nav.active { kit_nav.interactive(btn) } else { btn.opacity(0.45) }
             })
             .render_heading(move |month| {
@@ -190,18 +196,21 @@ impl DatePicker {
                     .center()
                     .child(text(month.title()).font(heading_font).color(heading_color).unselectable())
             })
-            .render_weekday(move |wd| {
-                row().size(CELL_W, 22.0).center().child(
-                    text(wd.weekday.short_name())
-                        .font(wd_font)
-                        .color(wd_color)
-                        .unselectable()
-                        .a11y_hidden(),
-                )
+            .render_weekday({
+                let (cw, wh) = (k.text_size(CELL_W), k.text_size(22.0));
+                move |wd| {
+                    row().size(cw, wh).center().child(
+                        text(wd.weekday.short_name())
+                            .font(wd_font)
+                            .color(wd_color)
+                            .unselectable()
+                            .a11y_hidden(),
+                    )
+                }
             })
             .render_day(move |d| {
                 let c = &kit_day.c;
-                let mut cell = row().size(CELL_W, CELL_H).center().radius(kit_day.radius.sm);
+                let mut cell = row().size(kit_day.text_size(CELL_W), kit_day.text_size(CELL_H)).center().radius(kit_day.radius.sm);
                 let (fg, font) = if d.selected && !d.day_disabled {
                     cell = cell.fill(c.bg_contrast);
                     if !d.widget_disabled {

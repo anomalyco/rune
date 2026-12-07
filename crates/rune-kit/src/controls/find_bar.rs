@@ -430,7 +430,7 @@ impl FindBar {
             .placeholder(placeholder)
             .label(input_label)
             .state(self.state);
-        if self.show_search_icon { field = field.leading_icon(k.glyph.search).leading_icon_size(14.0); }
+        if self.show_search_icon { field = field.leading_icon(k.glyph.search).leading_icon_size(k.text_size(14.0)); }
         if self.autofocus { field = field.autofocus(); }
         if let Some(n) = self.max_len { field = field.max_len(n); }
         if let Some(budget) = self.input_budget { field = field.input_budget(budget); }

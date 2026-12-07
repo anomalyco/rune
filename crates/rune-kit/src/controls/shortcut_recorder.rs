@@ -125,7 +125,7 @@ fn build_control_visual(k: &Kit, state: &ShortcutRecorderState, width: f32) -> E
     k.focus_ring(
         row()
             .w(width)
-            .h(32.0)
+            .h(k.text_size(32.0))
             .px(8.0)
             .center_y()
             .radius(k.radius.md)

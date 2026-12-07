@@ -359,6 +359,7 @@ pub use tokens::metrics::SwitchMetrics;
 pub use tokens::metrics::TextAreaMetrics;
 pub use tokens::palette::PaletteFocus;
 pub use tokens::palette::PaletteSeed;
+pub use tokens::text_scale::TEXT_SCALES;
 pub use tokens::theme::KitCx;
 pub use tokens::theme::KitEnv;
 pub use tokens::theme::KitTheme;

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use rune::{Drag, El, GrowthSpec, Icon, ScrollSpec, Tx, col, memo, row};
 
 use super::model::{LineKind, Side};
-use super::state::{Annotation, DiffMode, DiffState, Expand, HEADER_H, LineRange, LineRef, Row};
+use super::state::{Annotation, DiffMode, DiffState, Expand, LineRange, LineRef, Row};
 use crate::{Kit, ScrollBar, ScrollBarStyle};
 
 mod actions;
@@ -520,6 +520,7 @@ impl View {
             st.set_viewport(r);
         }
         st.set_line_height(self.look.line_h());
+        st.set_text_scale(self.look.scale);
         let count = st.rows.len();
         let mut list = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(true).role("list").label(self.label(DiffLabel::List));
         if !wrap {
@@ -543,7 +544,7 @@ impl View {
             Some(style) => {
                 // Keep the vertical track below the 44 pt sticky file header unless the caller
                 // set a custom top offset, so the sticky overlay never covers the top of the thumb.
-                let v = if style.top_offset() == 0.0 { style.track_offset(HEADER_H, style.end_offset()) } else { style };
+                let v = if style.top_offset() == 0.0 { style.track_offset(self.look.header_h(), style.end_offset()) } else { style };
                 if wrap { scroll.scroll_bar_styled(v) } else { scroll.scroll_bars_xy_styled(v, style.horizontal()) }
             }
         };

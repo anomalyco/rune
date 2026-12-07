@@ -7,7 +7,7 @@ use rune::{Anim, Color, El, Icon, TextStyle};
 use super::DiffView;
 use crate::Kit;
 use crate::diff::model::LineKind;
-use crate::diff::state::{GAP_H, LINE_H};
+use crate::diff::state::{GAP_H, HEADER_H, LINE_H, NOTE_H};
 use crate::syntax::SyntaxTheme;
 use crate::tokens::palette::tint;
 
@@ -43,6 +43,7 @@ pub(super) struct Look {
     pub(super) triangle_down: &'static Icon,
     pub(super) triangle_right: &'static Icon,
     pub(super) syntax: SyntaxTheme,
+    pub(super) scale: f32,
     /// Changes when anything above does, for memoised rows.
     pub(super) version: u64,
 }
@@ -129,13 +130,13 @@ impl Look {
             bar: hue,
             count: fg,
         };
-        let font = spec.code_font.map_or(TextStyle { size: 13.0, line_height: LINE_H, ..k.ty.mono }, resolve_line_height);
+        let font = spec.code_font.map_or(TextStyle { size: k.text_size(13.0), line_height: k.text_size(LINE_H), ..k.ty.mono }, resolve_line_height);
         let info = c.info.icon;
         let mut look = Look {
             font,
-            label: TextStyle { size: 13.0, line_height: 20.0, ..k.ty.ui_medium },
-            small: TextStyle { size: 12.0, line_height: 16.0, ..k.ty.mono },
-            separator_text: TextStyle { size: font.size, line_height: GAP_H, ..k.ty.ui },
+            label: TextStyle { size: k.text_size(13.0), line_height: k.text_size(20.0), ..k.ty.ui_medium },
+            small: TextStyle { size: k.text_size(12.0), line_height: k.text_size(16.0), ..k.ty.mono },
+            separator_text: TextStyle { size: font.size, line_height: k.text_size(GAP_H), ..k.ty.ui },
             separator: tint(bg, if dark { c.white } else { Color::BLACK }, if dark { 0.05 } else { 0.02 }),
             adv: crate::diff::state::mono_advance(font),
             bg,
@@ -158,6 +159,7 @@ impl Look {
             triangle_down: k.glyph.triangle_down,
             triangle_right: k.glyph.triangle_right,
             syntax: spec.syntax_theme.unwrap_or_else(|| SyntaxTheme::from_kit(k)),
+            scale: k.text_scale(),
             version: 0,
         };
         let mut h = std::hash::DefaultHasher::new();
@@ -167,6 +169,7 @@ impl Look {
         look.font.hash(&mut h);
         look.adv.to_bits().hash(&mut h);
         look.syntax.hash(&mut h);
+        look.scale.to_bits().hash(&mut h);
         crate::tokens::kit::hash_anim_pair(look.hover_motion, &mut h);
         look.version = h.finish();
         look
@@ -199,7 +202,15 @@ impl Look {
     pub(super) fn line_h(&self) -> f32 { self.font.line_height }
 
     /// Where the 16 pt comment button sits in a line's gutter: centred on the first line.
-    pub(super) fn plus_y(&self) -> f32 { ((self.line_h() - 16.0) / 2.0).max(0.0) }
+    pub(super) fn plus_y(&self) -> f32 { ((self.line_h() - self.glyph(16.0)) / 2.0).max(0.0) }
+
+    pub(super) fn glyph(&self, points: f32) -> f32 { if self.scale == 1.0 { points } else { points * self.scale } }
+
+    pub(super) fn header_h(&self) -> f32 { self.glyph(HEADER_H) }
+
+    pub(super) fn gap_h(&self) -> f32 { self.glyph(GAP_H) }
+
+    pub(super) fn note_h(&self) -> f32 { self.glyph(NOTE_H) }
 
     /// One line-number column for numbers of `digits` digits.
     pub(super) fn number_w(&self, digits: u32) -> f32 {

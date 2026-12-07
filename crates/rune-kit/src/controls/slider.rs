@@ -43,7 +43,7 @@ pub(super) fn slider_label(label: String, disabled: bool, k: &Kit) -> El {
     let c = &k.c;
     text(label)
         .key("label")
-        .font(TextStyle { line_height: 16.0, ..k.ty.small })
+        .font(TextStyle { line_height: k.text_size(16.0), ..k.ty.small })
         .color(if disabled { c.text_muted } else { c.text_base })
         .a11y_hidden()
 }
