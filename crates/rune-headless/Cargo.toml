@@ -6,8 +6,13 @@ license.workspace = true
 description = "Design-system-agnostic headless behavioural primitives for Rune: WAI-ARIA controls, roving focus, floating placement, disclosure, and overlay dismissal."
 autotests = false
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
 rune = { workspace = true }
+serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }

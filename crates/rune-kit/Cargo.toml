@@ -55,6 +55,8 @@ math = [
     "dep:wasm-bindgen",
     "dep:web-sys",
 ]
+# Optional `serde` serialization for headless state models such as `DockLayout`.
+serde = ["rune-headless/serde"]
 # Phase timings for the headless benches (`markdown_resize`).
 frame-profile = ["rune/frame-profile"]
 
