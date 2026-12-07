@@ -158,6 +158,20 @@ impl MenuWidth {
     }
 }
 
+/// Resolves the final popup surface fill colour matching `Kit::apply_popup_surface` so decorative
+/// attachments (such as [`crate::Popover::arrow`]) match both `Kit::metrics.popup_backdrop` and
+/// per-instance `surface_fill` overrides.
+pub(crate) fn resolve_popup_fill(k: &Kit, base_fill: Color, override_fill: Option<Color>) -> Color {
+    let b = k.popup_backdrop();
+    override_fill.or(b.fill).unwrap_or_else(|| {
+        if b.fill_alpha >= 1.0 {
+            base_fill
+        } else {
+            k.alpha(base_fill, base_fill.a * b.fill_alpha)
+        }
+    })
+}
+
 pub(crate) fn raised_with(k: &Kit, el: El, radius: f32, surface: PopupSurface) -> El {
     let e = k.apply_popup_surface(
         el.radius(radius),
