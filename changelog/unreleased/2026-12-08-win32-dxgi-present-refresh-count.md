@@ -1,0 +1,1 @@
+- Windows: retained `PresentRefreshCount` and `SyncRefreshCount` in both standard and media DXGI frame-statistics readers so matched `PresentCount` samples adjust `SyncQPCTime` by the wrapping refresh delta when a valid fixed display rate (`10..=1000 Hz`) is known within bounds, or report `None` instead of returning a different refresh's timestamp (reported by @r-near, #4281).
