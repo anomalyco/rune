@@ -9,8 +9,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use crate::render::{Instance, Kind, Renderer};
+use crate::render::{EffectBackdropHook, Instance, Kind, Renderer};
 use crate::runtime::Runtime;
+pub use crate::runtime::ScaledPaint;
 
 /// Draws a frame in place of Rune's default.
 ///
@@ -523,6 +524,81 @@ impl<S: 'static> Frame<'_, S> {
         self.ui.prepare_ui(self.device, self.queue, &mut self.rt.text.atlas, &self.rt.instances, self.size);
         self.ui.draw(self.encoder, self.target, clear);
     }
+
+    /// Repaints the window's live UI into an isolated [`ScaledPaint`] at `scale` device pixels per
+    /// view point (with grayscale text smoothing for off-window / 3D-plane textures) without
+    /// changing the window's `env.scale` or live frame state.
+    ///
+    /// Pass the result to [`Self::draw_scaled_range_with`],
+    /// [`Renderer::prepare_scaled`], or [`Renderer::prepare_lists`] to draw complete painter
+    /// scopes into an app-owned texture.
+    pub fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> {
+        self.rt.paint_at_scale(scale)
+    }
+
+    /// Repaints the mounted element subtree named `key` into an isolated, origin-translated
+    /// [`ScaledPaint`] at `scale` device pixels per view point without modifying the live frame.
+    pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> {
+        self.rt.paint_subtree_at_scale(key, scale)
+    }
+
+    /// Repaints the window's UI at `scale` device pixels per view point and encodes it directly
+    /// into `view` on this frame's `encoder` with grayscale text blending (`lcd_frame = false`),
+    /// returning the painted `(width, height)` in device pixels.
+    ///
+    /// The window's own `env.scale`, live instances, and subsequent draws (such as
+    /// [`Self::draw_ui`]) on the same `encoder` remain unaffected.
+    pub fn draw_ui_at_scale(
+        &mut self,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        scale: f32,
+    ) -> Result<(u32, u32), String> {
+        let scaled = self.rt.paint_at_scale(scale)?;
+        let size = scaled.size;
+        let range = scaled.instance_range();
+        self.draw_scaled_range_with(&scaled, view, format, load, range, &mut |_, _| {});
+        Ok(size)
+    }
+
+    /// Draws `range` of a [`ScaledPaint`] into an app-owned `view` on this frame's `encoder` with
+    /// grayscale text blending (`lcd_frame = false`), calling `hook` at each `El::effect` slot.
+    ///
+    /// Restores the renderer's per-frame settings (and re-prepares the window's native surfaces if
+    /// any were present) so [`Self::draw_ui`] or other window-scale passes on the same `encoder`
+    /// stay unaffected.
+    pub fn draw_scaled_range_with(
+        &mut self,
+        scaled: &ScaledPaint,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        range: std::ops::Range<u32>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        let had_live_surfaces = !self.rt.surfaces.is_empty();
+        let had_scaled_surfaces = !scaled.surfaces.is_empty();
+        {
+            let core = self.rt.core_mut();
+            self.ui.draw_scaled_target_range_with(
+                self.device,
+                self.queue,
+                self.encoder,
+                &mut core.images,
+                &mut core.text.atlas,
+                scaled,
+                view,
+                format,
+                load,
+                range,
+                hook,
+            );
+        }
+        if had_live_surfaces || had_scaled_surfaces {
+            self.ui.prepare_surfaces(self.device, self.queue, &self.rt.surfaces, self.size);
+        }
+    }
 }
 
 /// One `El::effect` slot present in a frame's laid-out instances ([`Frame::effect_slots`],
@@ -597,27 +673,32 @@ impl<S: 'static> Runtime<S> {
     /// `f.rt.effect_slots()` borrows only `f.rt`, leaving `f.device`, `f.queue`, `f.encoder` and
     /// `f.ui` available for encoding compositor passes in the loop.
     pub fn effect_slots(&self) -> impl Iterator<Item = EffectSlot<'_>> {
-        self.instances.iter().enumerate().filter_map(|(index, instance)| {
-            let mark = instance.effect_mark()?;
-            Some(EffectSlot {
-                index: index as u32,
-                instance,
-                mark,
-                data: instance.uv,
-                rect: instance.rect,
-                scale: instance.params[3],
-                opacity: instance.fill[3],
-                slant: instance.border[2],
-                bleed: instance.params[2],
-                backdrop: instance.params[0] != 0.0,
-            })
-        })
+        effect_slots_in(&self.instances)
     }
 
     /// Finds the first `El::effect` slot in `self.instances` tagged `mark`, in painter order.
     pub fn effect_slot(&self, mark: u32) -> Option<EffectSlot<'_>> {
         self.effect_slots().find(|slot| slot.mark == mark)
     }
+}
+
+/// Iterates every `El::effect` slot in `instances`, in painter order.
+pub(crate) fn effect_slots_in(instances: &[Instance]) -> impl Iterator<Item = EffectSlot<'_>> {
+    instances.iter().enumerate().filter_map(|(index, instance)| {
+        let mark = instance.effect_mark()?;
+        Some(EffectSlot {
+            index: index as u32,
+            instance,
+            mark,
+            data: instance.uv,
+            rect: instance.rect,
+            scale: instance.params[3],
+            opacity: instance.fill[3],
+            slant: instance.border[2],
+            bleed: instance.params[2],
+            backdrop: instance.params[0] != 0.0,
+        })
+    })
 }
 
 pub fn is_glyph(i: &Instance) -> bool {

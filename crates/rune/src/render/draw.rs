@@ -95,6 +95,92 @@ impl Renderer {
         self.draw_layer_range(&mut active, format, range, None, hook);
     }
 
+    /// Uploads a [`ScaledPaint`](crate::ScaledPaint)'s images, surfaces, element shaders, fade
+    /// stops, glyph atlas changes, and instances at `scaled.size`.
+    ///
+    /// When `scaled.grayscale_text` is true (all offscreen scaled repaints), disables dual-source
+    /// LCD blending (`lcd_frame = false`) so tilted 3D-plane and off-window textures render crisp
+    /// grayscale text without RGB subpixel fringes. Call [`Self::add_format`] first when drawing
+    /// into a texture format different from [`Self::format`].
+    pub fn prepare_scaled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        images: &mut crate::pixels::ImageAtlas,
+        atlas: &mut Atlas,
+        scaled: &crate::runtime::ScaledPaint,
+    ) {
+        self.upload_images(device, queue, images);
+        if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
+            self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
+        }
+        self.set_fade_stops(scaled.fade_stops);
+        self.set_element_shaders(&scaled.element_shaders);
+        self.prepare(device, queue, atlas, &scaled.instances, scaled.size);
+        if scaled.grayscale_text {
+            self.lcd_frame = false;
+        }
+    }
+
+    /// Uploads `scaled`, encodes its isolated layers, and draws `range` into `view` (registering
+    /// `format` automatically) using grayscale text blending when `scaled.grayscale_text` is true.
+    ///
+    /// Restores the renderer's prior `srgb_blend`, `fade_stops`, pending element shaders, spring
+    /// bindings, and `lcd_frame`, and invalidates the cached instance diff so a subsequent
+    /// window-scale draw (such as [`Frame::draw_ui`](crate::Frame::draw_ui)) on the same `encoder`
+    /// stays unaffected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_scaled_target_range_with(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        images: &mut crate::pixels::ImageAtlas,
+        atlas: &mut Atlas,
+        scaled: &crate::runtime::ScaledPaint,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        range: std::ops::Range<u32>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        self.add_format(device, format);
+        let prev_srgb = self.srgb_blend;
+        let prev_fade_stops = self.fade_stops;
+        let prev_shaders = std::mem::take(&mut self.layers.pending_shaders);
+        let prev_springs = self.springs.take();
+        let prev_spring_instances = self.spring_instances;
+        let prev_lcd = self.lcd_frame;
+
+        self.set_srgb_blend(scaled.srgb_blend);
+        self.set_fade_stops(scaled.fade_stops);
+        self.set_element_shaders(&scaled.element_shaders);
+        self.uploads.forget_instances();
+        self.upload_images(device, queue, images);
+        if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
+            self.prepare_surfaces(device, queue, &scaled.surfaces, scaled.size);
+        }
+        let byte_source = scaled.srgb_blend
+            && matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm);
+        self.prepare_with_precision(device, queue, atlas, &scaled.instances, scaled.size, byte_source);
+        if scaled.grayscale_text {
+            self.lcd_frame = false;
+        }
+        if self.layer_stats().targets > 0 {
+            self.add_format(device, format);
+        }
+        self.encode_layers_with_backdrop(encoder, hook);
+        self.draw_target_range_with(encoder, view, format, load, range, hook);
+
+        self.set_srgb_blend(prev_srgb);
+        self.set_fade_stops(prev_fade_stops);
+        self.layers.pending_shaders = prev_shaders;
+        self.springs = prev_springs;
+        self.spring_instances = prev_spring_instances;
+        self.lcd_frame = prev_lcd;
+        self.uploads.forget_instances();
+    }
+
     /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
     pub(super) fn draw_with_effects(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
         let first = self.effects.partition_point(|(at, _)| *at < range.start);

@@ -6,6 +6,7 @@ pub(super) mod bands;
 pub(super) mod blend;
 pub(super) mod border;
 pub(super) mod build;
+pub use build::scaled::ScaledPaint;
 pub(crate) use build::subtree::SubtreeCapture;
 pub(super) mod cache_layer;
 pub(super) mod content;
