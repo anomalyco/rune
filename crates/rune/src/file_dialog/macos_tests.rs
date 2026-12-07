@@ -374,7 +374,7 @@ mod appkit {
 
         // Switching to the second duplicate-titled entry updates allowedFileTypes to dxf.
         accessory.popup.selectItemAtIndex(1);
-        accessory.target.filter_changed(&accessory.popup);
+        accessory.target.invoke_filter_changed(&accessory.popup);
         #[allow(deprecated)]
         let second_types: Vec<String> = panel
             .allowedFileTypes()
@@ -399,7 +399,7 @@ mod appkit {
 
         // Switching to the wildcard entry clears allowedFileTypes and enables other types.
         accessory.popup.selectItemAtIndex(2);
-        accessory.target.filter_changed(&accessory.popup);
+        accessory.target.invoke_filter_changed(&accessory.popup);
         #[allow(deprecated)]
         assert!(panel.allowedFileTypes().is_none());
         assert!(panel.allowsOtherFileTypes());

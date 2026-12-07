@@ -238,7 +238,7 @@ pub(super) mod live {
 
     use block2::RcBlock;
     use objc2::rc::{Retained, autoreleasepool};
-    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
     use objc2_app_kit::{
         NSApplication, NSLayoutAttribute, NSMenuItem, NSModalResponse, NSModalResponseOK,
         NSOpenPanel, NSPopUpButton, NSSavePanel, NSStackView, NSTextField,
@@ -300,7 +300,7 @@ pub(super) mod live {
         }
     }
 
-    struct SaveFilterState {
+    pub(super) struct SaveFilterState {
         panel: Retained<NSSavePanel>,
         filters: Vec<SaveFilterEntry>,
     }
@@ -314,7 +314,7 @@ pub(super) mod live {
 
         impl SaveFilterTarget {
             #[unsafe(method(runeSaveFilterChanged:))]
-            pub(super) fn filter_changed(&self, sender: &NSPopUpButton) {
+            fn filter_changed(&self, sender: &NSPopUpButton) {
                 let idx = sender.indexOfSelectedItem();
                 if let Some(entry) = usize::try_from(idx)
                     .ok()
@@ -325,6 +325,17 @@ pub(super) mod live {
             }
         }
     );
+
+    #[cfg(test)]
+    impl SaveFilterTarget {
+        pub(super) fn invoke_filter_changed(&self, sender: &NSPopUpButton) {
+            // SAFETY: `runeSaveFilterChanged:` is registered on `SaveFilterTarget` above with a
+            // single `&NSPopUpButton` argument and `()` return value on the main thread.
+            unsafe {
+                let _: () = msg_send![self, runeSaveFilterChanged: sender];
+            }
+        }
+    }
 
     /// Owns the format pop-up menu's ObjC target for the lifetime of an `NSSavePanel`, clearing
     /// `NSControl`'s weak target/action on drop so no dangling pointer can remain.
@@ -441,7 +452,7 @@ pub(super) mod live {
         apply_save_filter(panel, first);
 
         let state = SaveFilterState {
-            panel: Retained::clone(panel),
+            panel: panel.retain(),
             filters: config.filters.clone(),
         };
         // SAFETY: `NSObject` initialization follows `set_ivars` on the main thread.
