@@ -95,7 +95,7 @@ impl RuntimeCore {
     /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
     pub(super) fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
         if ev.momentum { return false; }
-        let owner_allows = matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked)
+        let owner_allows = matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. })
             || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
         if !owner_allows { return false; }
         let target = if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
@@ -112,8 +112,8 @@ impl RuntimeCore {
         } else {
             return false;
         };
-        if self.scroll.wheel_owner() != &WheelOwner::Unpicked {
-            self.scroll.set_wheel_owner(gesture, WheelOwner::Unpicked);
+        if !matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. }) {
+            self.scroll.set_wheel_owner(gesture, WheelOwner::default());
             self.scroll.end_wheel_vertical();
         }
         match &target {
@@ -160,7 +160,7 @@ impl RuntimeCore {
         let (scrolls, handled) = match self.scroll.wheel_owner() {
             WheelOwner::Vertical | WheelOwner::Horizontal(_) => (true, false),
             WheelOwner::Handler(_) => (false, true),
-            WheelOwner::Unpicked => (false, false),
+            WheelOwner::Unpicked { .. } => (false, false),
         };
         if scrolls && !pending { return Some(WheelStart::Unknown); }
         let start = if handled { WheelStart::Unknown } else { WheelStart::At(self.chain_start(ev.x, ev.y)) };
@@ -184,7 +184,7 @@ impl RuntimeCore {
                 match self.call_wheel(app, &path, ev, tx) {
                     Some(true) => taken = true,
                     result => {
-                        self.scroll.set_wheel_owner(gesture, WheelOwner::Unpicked);
+                        self.scroll.set_wheel_owner(gesture, WheelOwner::default());
                         let rest = if result.is_some() {
                             let parent = self.live_index(&path).and_then(|i| self.tree.nodes[i].parent);
                             self.gesture_chain_from(parent, |g| g.wheel.is_some())
@@ -201,7 +201,7 @@ impl RuntimeCore {
                     }
                 }
             }
-            Some(WheelOwner::Unpicked) => {
+            Some(WheelOwner::Unpicked { .. }) => {
                 let chain = chain.unwrap_or_else(|| self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some()));
                 for path in chain {
                     if self.call_wheel(app, &path, ev, tx) == Some(true) {

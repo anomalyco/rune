@@ -2,8 +2,8 @@
 //! samples the loops into the instances they drew and nothing else runs (`Runtime::loop_step`:
 //! no poll, view, layout or paint), and the window redraws and presents only where they draw
 //! (`Renderer::arm_loop`). Anything that reached the window since its last frame (input, a
-//! wake, a request, an assistive client's action) makes the next one an ordinary frame, so
-//! nothing waits behind a loop.
+//! request, an assistive client's action, or a wake whose poll needs a frame) makes the next
+//! one an ordinary frame, so nothing waits behind a loop. A no-op app wake leaves it alone.
 
 #[derive(Default)]
 pub(in crate::window) struct LoopFrame {

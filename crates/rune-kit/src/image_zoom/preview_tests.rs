@@ -19,6 +19,34 @@ fn center_y(r: [f32; 4]) -> f32 {
     r[1] + r[3] / 2.0
 }
 
+#[test]
+fn zoom_percentage_keeps_the_controls_width_and_positions() {
+    struct Bind;
+    impl super::controls::ControlsBind for Bind {
+        fn close(&self, b: crate::IconButton) -> crate::IconButton { b }
+    }
+    fn view(level: &u16, _: &mut Cx<u16>) -> El {
+        el().w_full().h_full().child(super::controls::ControlsConfig::default()
+            .build_row(Some(format!("{level}%")), &Kit::neutral(true), &Bind))
+    }
+    let mut rt = Runtime::new(72, view, (800.0, 600.0), Env::default());
+    rt.frame(0.0);
+    let keys = ["image-preview-controls", "image-preview-zoom-level", "image-preview-zoom-in", CLOSE_KEY];
+    let before = keys.map(|key| rect_of(&rt, key));
+    for percent in [100, 400, 999, 9, 72] {
+        rt.update(|s, _| *s = percent);
+        rt.frame(0.0);
+        let level = format!("{percent}%");
+        assert_eq!(keys.map(|key| rect_of(&rt, key)), before, "level {level} must not shift the pill");
+        let label = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(&level)).unwrap();
+        let button = find_el(&rt, "image-preview-zoom-level").unwrap();
+        let text_w = label.text_size.unwrap()[0];
+        assert_eq!(button.rect[2], 68.0, "{level}: reserve the full three-digit guard across fonts");
+        assert!(text_w + button.inset[0] + button.inset[2] <= button.rect[2],
+            "{level}: {text_w} + padding {:?} must fit {}", button.inset, button.rect[2]);
+    }
+}
+
 fn click_center<S: 'static>(rt: &mut Runtime<S>, key: &str, t: f64) {
     let r = rect_of(rt, key);
     let (x, y) = (center_x(r), center_y(r));

@@ -76,6 +76,13 @@ impl WindowRequests {
     pub(crate) fn only_updates(&self) -> bool {
         !self.woken && !self.urgent && !self.asks_window()
     }
+
+    /// An inbox wake with no native window work that must run through an ordinary frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_only(&self) -> bool {
+        !self.urgent && !self.asks_window() && self.dock.is_none()
+            && self.color_scheme.is_none() && self.quit.is_none()
+    }
 }
 
 #[cfg(test)]

@@ -90,6 +90,20 @@ fn loop_frame_tracks_touch_and_resets_per_frame() {
 }
 
 #[test]
+fn app_wake_waits_for_poll_before_disqualifying_loop_frames() {
+    use crate::window::host::events::note_wake_pacing;
+    use crate::window::surface::TimerFrame;
+    use crate::window::WakeEvent;
+    let mut loops = LoopFrame::default();
+    let mut timer = TimerFrame::default();
+    note_wake_pacing(&WakeEvent::App(0), &mut timer, &mut loops);
+    assert!(loops.only_loops(), "a wake alone is not a change");
+    loops.touched(); // input or a poll that requested a frame
+    note_wake_pacing(&WakeEvent::App(0), &mut timer, &mut loops);
+    assert!(!loops.only_loops(), "a later wake must not clear existing work");
+}
+
+#[test]
 fn loop_gate_allows_untouched_desktop_frames_and_rejects_every_blocker() {
     let clean = LoopGate { untouched: true, ..LoopGate::default() };
     assert!(clean.allowed(), "untouched visible window frame takes loop-only path across desktop OSes");

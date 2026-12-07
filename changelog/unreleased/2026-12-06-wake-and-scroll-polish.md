@@ -1,0 +1,1 @@
+- No-op app wakes poll without forcing a full frame, while timers, input and covered-window updates keep progressing. Image preview zoom controls hold their width across percentages, missing Markdown images leave space before their alt text, and trackpad gestures accumulate opening diagonal motion before choosing an axis, allowing slow horizontal pans and reversals at an edge.
