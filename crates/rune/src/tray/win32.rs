@@ -13,13 +13,16 @@
 #![allow(unsafe_code)]
 
 use super::{
-    Handler, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
+    Handler, MAX_SUBMENU_DEPTH, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
     win32_state::{
         CallbackAction, FinishAction, IconState, MenuAnchor, MenuPhase, OpenAction, UpdateOp,
-        classify_callback, icon_state_after_add, icon_state_after_update, is_taskbar_created,
-        picked_menu_item_id, resolve_anchor_point, retain_window_on_add_failure, update_op,
+        Win32MenuEntry, classify_callback, icon_state_after_add, icon_state_after_update,
+        is_taskbar_created, plan_win32_menu, resolve_anchor_point, retain_window_on_add_failure,
+        update_op,
     },
 };
+#[cfg(test)]
+use super::win32_state::picked_menu_item_id;
 use std::{
     cell::Cell,
     ptr,
@@ -64,7 +67,7 @@ impl Drop for MenuPhaseGuard<'_> {
     }
 }
 
-struct OwnedPopup(HMENU);
+pub(super) struct OwnedPopup(pub(super) HMENU);
 impl Drop for OwnedPopup {
     fn drop(&mut self) {
         // SAFETY: `self.0` is a live non-null `HMENU` created by `CreatePopupMenu` on this thread.
@@ -216,6 +219,48 @@ pub(super) fn menu_item_flags(enabled: bool, checked: Option<bool>) -> u32 {
         flags |= if is_checked { MF_CHECKED } else { MF_UNCHECKED };
     }
     flags
+}
+
+pub(super) fn submenu_item_flags(enabled: bool) -> u32 {
+    MF_STRING | MF_POPUP | if enabled { 0 } else { MF_GRAYED }
+}
+
+/// Builds a Win32 `HMENU` popup tree from planned entries. Each attached child submenu transfers
+/// ownership to its parent only after `AppendMenuW` succeeds; failed appends destroy the child
+/// via `OwnedPopup::drop`.
+pub(super) fn build_popup_menu(entries: &[Win32MenuEntry]) -> Option<OwnedPopup> {
+    build_popup_level(entries, 0)
+}
+
+fn build_popup_level(entries: &[Win32MenuEntry], depth: usize) -> Option<OwnedPopup> {
+    // SAFETY: `CreatePopupMenu` / `AppendMenuW` run on the calling thread; UTF-16 labels are
+    // NUL-terminated and copied by Win32.
+    unsafe {
+        let popup = OwnedPopup(CreatePopupMenu());
+        if popup.0.is_null() {
+            return None;
+        }
+        for entry in entries {
+            match entry {
+                Win32MenuEntry::Action { command_id, label, enabled, checked } => {
+                    let flags = menu_item_flags(*enabled, *checked);
+                    AppendMenuW(popup.0, flags, usize::from(*command_id), wide(label).as_ptr());
+                }
+                Win32MenuEntry::Submenu { label, enabled, children } => {
+                    let child_entries = if depth < MAX_SUBMENU_DEPTH { children.as_slice() } else { &[] };
+                    let Some(child) = build_popup_level(child_entries, depth + 1) else { continue };
+                    let flags = submenu_item_flags(*enabled);
+                    if AppendMenuW(popup.0, flags, child.0 as usize, wide(label).as_ptr()) != 0 {
+                        std::mem::forget(child);
+                    }
+                }
+                Win32MenuEntry::Separator => {
+                    AppendMenuW(popup.0, MF_SEPARATOR, 0, ptr::null());
+                }
+            }
+        }
+        Some(popup)
+    }
 }
 
 pub(super) fn data(hwnd: HWND, flags: u32) -> NOTIFYICONDATAW {
@@ -384,49 +429,20 @@ fn pick(hwnd: HWND, context: &Context, anchor: MenuAnchor) -> Option<String> {
         // SAFETY: `hwnd` is this thread's live hidden top-level tray window.
         || unsafe { SetForegroundWindow(hwnd) != 0 },
         |menu, resolved_anchor| {
-            // SAFETY: The menu is created, shown, and destroyed on this window's thread.
-            unsafe {
-                let popup = CreatePopupMenu();
-                if popup.is_null() {
-                    return None;
-                }
-                let _popup_guard = OwnedPopup(popup);
-                for (index, item) in menu.iter().enumerate() {
-                    match item {
-                        TrayItem::Action { label, enabled, .. } => {
-                            let Ok(command) = u16::try_from(index + 1) else { break };
-                            let flags = menu_item_flags(*enabled, None);
-                            AppendMenuW(
-                                popup,
-                                flags,
-                                usize::from(command),
-                                wide(&super::win32_menu_label(label)).as_ptr(),
-                            );
-                        }
-                        TrayItem::Check { label, enabled, checked, .. } => {
-                            let Ok(command) = u16::try_from(index + 1) else { break };
-                            let flags = menu_item_flags(*enabled, Some(*checked));
-                            AppendMenuW(
-                                popup,
-                                flags,
-                                usize::from(command),
-                                wide(&super::win32_menu_label(label)).as_ptr(),
-                            );
-                        }
-                        TrayItem::Separator => {
-                            AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null());
-                        }
-                    }
-                }
-                let at = anchor_point(hwnd, resolved_anchor);
-                let flags =
-                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | crate::popup_menu::layout();
-                let picked = TrackPopupMenu(popup, flags, at.x, at.y, 0, hwnd, ptr::null());
+            let plan = plan_win32_menu(menu);
+            let popup = build_popup_menu(&plan.entries)?;
+            let at = anchor_point(hwnd, resolved_anchor);
+            let flags =
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | crate::popup_menu::layout();
+            // SAFETY: `popup.0` and `hwnd` are live handles created on this window's thread.
+            let picked = unsafe {
+                let picked = TrackPopupMenu(popup.0, flags, at.x, at.y, 0, hwnd, ptr::null());
                 // Post WM_NULL before any deferred REOPEN_MENU so the shell completes dismissal
                 // first (per Microsoft Q135788).
                 PostMessageW(hwnd, WM_NULL, 0, 0);
-                picked_menu_item_id(menu, picked)
-            }
+                picked
+            };
+            plan.lookup(picked)
         },
         // SAFETY: Posting to a window owned by this thread; a gone window drops the message.
         || unsafe { PostMessageW(hwnd, REOPEN_MENU, 0, 0) != 0 },

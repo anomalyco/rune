@@ -1,6 +1,7 @@
 //! `NSStatusBar` / `NSStatusItem` on macOS. By default primary clicks send
 //! `TrayEvent::Activate` and secondary clicks / Control-clicks send `TrayEvent::MenuOpened`
-//! before opening the flat `NSMenu`, whose picks send `TrayEvent::Menu`. With
+//! before opening the `NSMenu` (with optional nested submenus and key equivalents), whose picks
+//! send `TrayEvent::Menu`. With
 //! `TraySpec::menu_on_primary_click` a long-lived `NSMenu` is attached to `NSStatusItem` while
 //! the menu has items so AppKit opens it on mouse-down (`menuNeedsUpdate:` emits
 //! `TrayEvent::MenuOpened` before refilling).
@@ -21,23 +22,28 @@ use std::{
 };
 
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSBitmapFormat, NSBitmapImageRep, NSCellImagePosition,
-    NSColorSpace, NSDeviceRGBColorSpace, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSFont, NSFontWeightRegular, NSImage, NSImageScaling, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength,
+    NSAccessibility, NSApplication, NSCellImagePosition, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSFont, NSFontWeightRegular, NSImage, NSImageScaling,
+    NSMenu, NSMenuDelegate, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem,
+    NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSObject, NSSize, NSString};
+use objc2_foundation::{NSObject, NSString};
+
+#[path = "macos_menu.rs"]
+mod menu;
+use menu::{
+    MenuTarget, build_menu, clear_menu_targets, make_image, populate_menu, validate_icon_layout,
+};
 
 use super::{
-    Handler, MacClickAction, TrayBitmapRef, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    classify_mac_click, macos_resolved_point_size, macos_screen_rect_to_physical,
-    premultiply_rgba, primary_click_opens_menu,
+    Handler, MacClickAction, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
+    classify_mac_click, macos_screen_rect_to_physical, primary_click_opens_menu,
 };
 
 const DEFAULT_BAR_THICKNESS: f64 = 22.0;
@@ -209,43 +215,6 @@ thread_local! {
     static ITEMS: RefCell<HashMap<u64, LiveItem>> = RefCell::new(HashMap::new());
 }
 
-struct MenuEntry {
-    id: String,
-    enabled: bool,
-}
-
-struct MenuIvars {
-    entries: Vec<MenuEntry>,
-    on_event: Handler,
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RuneTrayMenuTarget"]
-    #[ivars = MenuIvars]
-    struct MenuTarget;
-
-    impl MenuTarget {
-        #[unsafe(method(runeTrayMenuPick:))]
-        fn pick(&self, sender: &NSMenuItem) {
-            // AppKit's item target doesn't retain this; `ButtonTarget::last_menu` does, and a
-            // callback that drops the tray releases it, so keep it alive until the pick returns.
-            let _keep = self.retain();
-            let tag = sender.tag();
-            let picked = usize::try_from(tag)
-                .ok()
-                .and_then(|i| self.ivars().entries.get(i))
-                .filter(|entry| entry.enabled)
-                .map(|entry| entry.id.clone());
-            if let Some(id) = picked {
-                let on_event = self.ivars().on_event.clone();
-                dispatch_event(&on_event, TrayEvent::Menu(id));
-            }
-        }
-    }
-);
-
 struct ButtonIvars {
     id: u64,
     model: Arc<Mutex<Model>>,
@@ -416,206 +385,6 @@ fn accessibility_label(spec: &TraySpec) -> &str {
 
 fn non_empty(text: &str) -> Option<&str> {
     (!text.is_empty()).then_some(text)
-}
-
-#[derive(Clone, Copy)]
-struct BitmapLayout {
-    w: isize,
-    h: isize,
-    row_bytes: isize,
-}
-
-fn validate_icon_layout(
-    icon: &TrayIcon,
-    thickness: f64,
-) -> Result<(f64, f64, Vec<BitmapLayout>), TrayError> {
-    if let Some(size) = icon.point_size {
-        let (w, h) = size.as_f64();
-        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-            return Err(TrayError::Backend(
-                "tray icon point size must be finite and positive".into(),
-            ));
-        }
-    }
-    let Some((pt_w, pt_h)) = macos_resolved_point_size(icon, thickness) else {
-        return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
-    };
-    let mut layouts = Vec::with_capacity(icon.bitmap_count());
-    for bitmap in icon.bitmaps() {
-        if bitmap.width == 0 || bitmap.height == 0 {
-            return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
-        }
-        let w = isize::try_from(bitmap.width)
-            .map_err(|_| TrayError::Backend("tray icon width overflow".into()))?;
-        let h = isize::try_from(bitmap.height)
-            .map_err(|_| TrayError::Backend("tray icon height overflow".into()))?;
-        let row_bytes = w
-            .checked_mul(4)
-            .ok_or_else(|| TrayError::Backend("tray icon row size overflow".into()))?;
-        let expected = usize::try_from(h)
-            .ok()
-            .and_then(|rows| usize::try_from(row_bytes).ok()?.checked_mul(rows));
-        if expected != Some(bitmap.rgba.len()) {
-            return Err(TrayError::Backend("tray icon size doesn't match its pixels".into()));
-        }
-        layouts.push(BitmapLayout { w, h, row_bytes });
-    }
-    Ok((pt_w, pt_h, layouts))
-}
-
-fn make_bitmap_rep(
-    bitmap: TrayBitmapRef<'_>,
-    layout: BitmapLayout,
-    point_size: NSSize,
-) -> Result<Retained<NSBitmapImageRep>, TrayError> {
-    // SAFETY: null planes asks NSBitmapImageRep to allocate its own width × height × 4 buffer;
-    // NSDeviceRGBColorSpace is an immutable AppKit constant.
-    let rep = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            std::ptr::null_mut(),
-            layout.w,
-            layout.h,
-            8,
-            4,
-            true,
-            false,
-            NSDeviceRGBColorSpace,
-            NSBitmapFormat::empty(),
-            layout.row_bytes,
-            32,
-        )
-    }
-    .ok_or_else(|| TrayError::Backend("could not allocate tray bitmap".into()))?;
-    let data = rep.bitmapData();
-    let stride = rep.bytesPerRow();
-    if data.is_null() || stride < layout.row_bytes {
-        return Err(TrayError::Backend("tray bitmap has no pixel buffer".into()));
-    }
-    let src_row_bytes = bitmap.width as usize * 4;
-    for (y, row) in bitmap.rgba.chunks_exact(src_row_bytes).enumerate() {
-        // SAFETY: `rep` owns `layout.h` rows of `stride >= src_row_bytes` bytes starting at `data`.
-        let dst = unsafe {
-            std::slice::from_raw_parts_mut(data.offset(y as isize * stride), src_row_bytes)
-        };
-        premultiply_rgba(row, dst);
-    }
-    let rep = rep
-        .bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace())
-        .unwrap_or(rep);
-    rep.setSize(point_size);
-    Ok(rep)
-}
-
-/// Builds a premultiplied sRGB `NSImage` with one `NSBitmapImageRep` per bitmap on `icon`, all
-/// sized in points to `icon.point_size` (if set) or `thickness` high preserving the primary
-/// bitmap's aspect ratio. AppKit picks the matching representation for each display's scale.
-fn make_image(icon: &TrayIcon, thickness: f64, description: &str) -> Result<Retained<NSImage>, TrayError> {
-    let (pt_w, pt_h, layouts) = validate_icon_layout(icon, thickness)?;
-    objc2::rc::autoreleasepool(|_| {
-        let point_size = NSSize::new(pt_w, pt_h);
-        let image = NSImage::initWithSize(NSImage::alloc(), point_size);
-        for (bitmap, layout) in icon.bitmaps().zip(layouts) {
-            let rep = make_bitmap_rep(bitmap, layout, point_size)?;
-            image.addRepresentation(&rep);
-        }
-        image.setTemplate(icon.template);
-        if !description.is_empty() {
-            image.setAccessibilityDescription(Some(&NSString::from_str(description)));
-        }
-        Ok(image)
-    })
-}
-
-fn populate_menu(
-    mtm: MainThreadMarker,
-    menu: &NSMenu,
-    items: &[TrayItem],
-    on_event: Handler,
-) -> Retained<MenuTarget> {
-    let entries: Vec<MenuEntry> = items
-        .iter()
-        .filter_map(|item| match item {
-            TrayItem::Action { id, enabled, .. } | TrayItem::Check { id, enabled, .. } => {
-                Some(MenuEntry { id: id.clone(), enabled: *enabled })
-            }
-            TrayItem::Separator => None,
-        })
-        .collect();
-    // SAFETY: main-thread NSObject initialization immediately following set_ivars.
-    let target: Retained<MenuTarget> =
-        unsafe { msg_send![super(mtm.alloc().set_ivars(MenuIvars { entries, on_event })), init] };
-    menu.setAutoenablesItems(false);
-    crate::native_menu::set_layout_direction(menu);
-    let target_obj: &AnyObject = &target;
-    let mut tag = 0isize;
-    for item in items {
-        match item {
-            TrayItem::Action { label, enabled, .. } => {
-                let ns_item = make_menu_item(mtm, label, *enabled, None, target_obj, tag);
-                tag += 1;
-                menu.addItem(&ns_item);
-            }
-            TrayItem::Check { label, enabled, checked, .. } => {
-                let ns_item = make_menu_item(mtm, label, *enabled, Some(*checked), target_obj, tag);
-                tag += 1;
-                menu.addItem(&ns_item);
-            }
-            TrayItem::Separator => {
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-            }
-        }
-    }
-    target
-}
-
-fn build_menu(
-    mtm: MainThreadMarker,
-    items: &[TrayItem],
-    on_event: Handler,
-) -> (Retained<NSMenu>, Retained<MenuTarget>) {
-    let menu = NSMenu::new(mtm);
-    let target = populate_menu(mtm, &menu, items, on_event);
-    (menu, target)
-}
-
-fn make_menu_item(
-    mtm: MainThreadMarker,
-    label: &str,
-    enabled: bool,
-    checked: Option<bool>,
-    target_obj: &AnyObject,
-    tag: isize,
-) -> Retained<NSMenuItem> {
-    // SAFETY: main-thread NSMenuItem; `target` is kept alive in `ButtonTarget::last_menu`
-    // until replaced or removed, and `clear_menu_targets` clears it before release.
-    let ns_item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            &NSString::from_str(label),
-            Some(sel!(runeTrayMenuPick:)),
-            &NSString::from_str(""),
-        )
-    };
-    // SAFETY: `target_obj` responds to `runeTrayMenuPick:`.
-    unsafe { ns_item.setTarget(Some(target_obj)) };
-    ns_item.setTag(tag);
-    ns_item.setEnabled(enabled);
-    if let Some(is_checked) = checked {
-        ns_item.setState(if is_checked { 1 } else { 0 });
-    }
-    ns_item
-}
-
-fn clear_menu_targets(menu: &NSMenu) {
-    for i in 0..menu.numberOfItems() {
-        let Some(item) = menu.itemAtIndex(i) else { continue };
-        // SAFETY: main-thread menu item; clearing target/action prevents sends after release.
-        unsafe {
-            item.setTarget(None);
-            item.setAction(None);
-        }
-    }
 }
 
 fn alloc_button_target(

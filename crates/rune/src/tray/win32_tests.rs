@@ -542,3 +542,90 @@ fn host_shown_tracks_icon_state_transitions_and_deduplicates_events() {
         ]
     );
 }
+
+#[test]
+fn build_popup_menu_constructs_nested_submenus_shortcuts_and_depth_bound() {
+    let _guard = crate::labels::test_lock();
+    crate::set_labels(|_| None);
+
+    fn read_label(menu: HMENU, pos: u32) -> String {
+        let mut buf = [0u16; 128];
+        // SAFETY: `menu` is a live Win32 HMENU created in this test.
+        let len = unsafe { GetMenuStringW(menu, pos, buf.as_mut_ptr(), buf.len() as i32, MF_BYPOSITION) };
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    let quit_sc: crate::Shortcut = "mod+q".parse().unwrap();
+    let pin_sc: crate::Shortcut = "mod+shift+p".parse().unwrap();
+    let items = vec![
+        TrayItem::submenu(
+            "Recent & Files",
+            vec![
+                TrayItem::action("doc1", "Alpha.md"),
+                TrayItem::Separator,
+                TrayItem::check("pin", "Pin", true).key_equivalent(pin_sc),
+            ],
+        ),
+        TrayItem::submenu("Empty", Vec::new()),
+        TrayItem::submenu("Locked", vec![TrayItem::action("secret", "Secret")]).enabled(false),
+        TrayItem::action("quit", "Quit").key_equivalent(quit_sc),
+    ];
+
+    let plan = plan_win32_menu(&items);
+    let popup = build_popup_menu(&plan.entries).expect("create popup menu");
+
+    // SAFETY: `popup.0` and its child submenus are live on this thread until `popup` drops.
+    unsafe {
+        assert_eq!(GetMenuItemCount(popup.0), 4);
+        assert_eq!(read_label(popup.0, 0), "Recent && Files");
+        let recent = GetSubMenu(popup.0, 0);
+        assert!(!recent.is_null());
+        assert_eq!(GetMenuItemCount(recent), 3);
+        assert_eq!(read_label(recent, 0), "Alpha.md");
+        let doc1_cmd = GetMenuItemID(recent, 0) as i32;
+        assert_eq!(plan.lookup(doc1_cmd), Some("doc1".into()));
+        assert_ne!(GetMenuState(recent, 1, MF_BYPOSITION) & MF_SEPARATOR, 0);
+        assert_eq!(read_label(recent, 2), "Pin\tCtrl+Shift+P");
+        assert_ne!(GetMenuState(recent, 2, MF_BYPOSITION) & MF_CHECKED, 0);
+        let pin_cmd = GetMenuItemID(recent, 2) as i32;
+        assert_eq!(plan.lookup(pin_cmd), Some("pin".into()));
+
+        // Empty submenu exists with 0 items.
+        let empty = GetSubMenu(popup.0, 1);
+        assert!(!empty.is_null());
+        assert_eq!(GetMenuItemCount(empty), 0);
+
+        // Disabled submenu carries MF_GRAYED and its child lookup returns None.
+        assert_ne!(GetMenuState(popup.0, 2, MF_BYPOSITION) & MF_GRAYED, 0);
+        let locked = GetSubMenu(popup.0, 2);
+        assert!(!locked.is_null());
+        assert_ne!(GetMenuState(locked, 0, MF_BYPOSITION) & MF_GRAYED, 0);
+        let secret_cmd = GetMenuItemID(locked, 0) as i32;
+        assert_eq!(plan.lookup(secret_cmd), None);
+
+        // Top-level Quit item carries tab-delimited shortcut label.
+        assert_eq!(read_label(popup.0, 3), "Quit\tCtrl+Q");
+        let quit_cmd = GetMenuItemID(popup.0, 3) as i32;
+        assert_eq!(plan.lookup(quit_cmd), Some("quit".into()));
+    }
+
+    // Depth-bounded build succeeds cleanly without overflowing stack or Win32 menu limits.
+    let mut deep = TrayItem::action("leaf", "Leaf");
+    for i in (0..(MAX_SUBMENU_DEPTH + 4)).rev() {
+        deep = TrayItem::submenu(format!("L{i}"), vec![deep]);
+    }
+    let deep_plan = plan_win32_menu(&[deep]);
+    let deep_popup = build_popup_menu(&deep_plan.entries).expect("create depth-bounded menu");
+    // SAFETY: `deep_popup.0` is live on this thread.
+    unsafe {
+        let mut cursor = deep_popup.0;
+        let mut levels = 0usize;
+        while GetMenuItemCount(cursor) > 0 {
+            let child = GetSubMenu(cursor, 0);
+            assert!(!child.is_null());
+            levels += 1;
+            cursor = child;
+        }
+        assert_eq!(levels, MAX_SUBMENU_DEPTH + 1);
+    }
+}

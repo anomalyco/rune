@@ -67,14 +67,121 @@ fn picked_menu_item_id_maps_enabled_items_only() {
         TrayItem::check("locked", "Locked", false).enabled(false),
     ];
 
+    // Command ids are 1-based over Action/Check leaves (separators and submenus do not consume one).
     assert_eq!(picked_menu_item_id(&menu, -1), None);
     assert_eq!(picked_menu_item_id(&menu, 0), None);
     assert_eq!(picked_menu_item_id(&menu, 1), Some("open".into()));
-    assert_eq!(picked_menu_item_id(&menu, 2), None);
-    assert_eq!(picked_menu_item_id(&menu, 3), None);
-    assert_eq!(picked_menu_item_id(&menu, 4), Some("sync".into()));
+    assert_eq!(picked_menu_item_id(&menu, 2), None); // disabled
+    assert_eq!(picked_menu_item_id(&menu, 3), Some("sync".into()));
+    assert_eq!(picked_menu_item_id(&menu, 4), None); // locked
     assert_eq!(picked_menu_item_id(&menu, 5), None);
-    assert_eq!(picked_menu_item_id(&menu, 6), None);
+}
+
+#[test]
+fn plan_win32_menu_builds_nested_submenus_shortcuts_and_depth_limit() {
+    let _guard = crate::labels::test_lock();
+    crate::set_labels(|_| None);
+
+    let win_sc = |accel: &str| crate::Shortcut::parse_on(accel, crate::KeyPlatform::Windows).unwrap();
+    let quit_sc = win_sc("mod+q");
+    let pin_sc = win_sc("mod+shift+p");
+
+    let menu = vec![
+        TrayItem::submenu(
+            "Recent & Files",
+            vec![
+                TrayItem::action("doc1", "Alpha.md"),
+                TrayItem::Separator,
+                TrayItem::submenu(
+                    "More",
+                    vec![TrayItem::check("pin", "Pin", true).key_equivalent(pin_sc.clone())],
+                ),
+            ],
+        ),
+        TrayItem::submenu("Empty", Vec::new()),
+        TrayItem::submenu("Disabled", vec![TrayItem::action("hidden", "Hidden")]).enabled(false),
+        TrayItem::action("quit", "Quit").key_equivalent(quit_sc.clone()),
+    ];
+
+    let plan = plan_win32_menu(&menu);
+    assert_eq!(plan.entries.len(), 4);
+    assert_eq!(plan.commands.len(), 4);
+    assert_eq!(plan.lookup(0), None);
+    assert_eq!(plan.lookup(1), Some("doc1".into()));
+    assert_eq!(plan.lookup(2), Some("pin".into()));
+    assert_eq!(plan.lookup(3), None); // inside disabled submenu
+    assert_eq!(plan.lookup(4), Some("quit".into()));
+    assert_eq!(plan.lookup(5), None);
+
+    match &plan.entries[0] {
+        Win32MenuEntry::Submenu { label, enabled: true, children } => {
+            assert_eq!(label, "Recent && Files");
+            assert_eq!(children.len(), 3);
+            assert_eq!(children[1], Win32MenuEntry::Separator);
+            match &children[2] {
+                Win32MenuEntry::Submenu { label, enabled: true, children: inner } => {
+                    assert_eq!(label, "More");
+                    assert_eq!(
+                        inner,
+                        &vec![Win32MenuEntry::Action {
+                            command_id: 2,
+                            label: format!("Pin\t{}", pin_sc.menu_keycaps().join("+")),
+                            enabled: true,
+                            checked: Some(true),
+                        }]
+                    );
+                }
+                other => panic!("expected nested submenu, got {other:?}"),
+            }
+        }
+        other => panic!("expected top submenu, got {other:?}"),
+    }
+
+    assert_eq!(
+        plan.entries[1],
+        Win32MenuEntry::Submenu { label: "Empty".into(), enabled: true, children: Vec::new() }
+    );
+    assert_eq!(
+        plan.entries[2],
+        Win32MenuEntry::Submenu {
+            label: "Disabled".into(),
+            enabled: false,
+            children: vec![Win32MenuEntry::Action {
+                command_id: 3,
+                label: "Hidden".into(),
+                enabled: false,
+                checked: None,
+            }],
+        }
+    );
+
+    if !cfg!(target_os = "macos") {
+        assert_eq!(
+            plan.entries[3],
+            Win32MenuEntry::Action {
+                command_id: 4,
+                label: "Quit\tCtrl+Q".into(),
+                enabled: true,
+                checked: None,
+            }
+        );
+    }
+
+    // Depth truncation: submenu at depth MAX_SUBMENU_DEPTH is empty and allocates no leaf ids.
+    let mut deep = TrayItem::action("too_deep", "Too Deep");
+    for level in (0..(super::MAX_SUBMENU_DEPTH + 4)).rev() {
+        deep = TrayItem::submenu(format!("L{level}"), vec![deep]);
+    }
+    let deep_plan = plan_win32_menu(&[deep]);
+    assert!(deep_plan.commands.is_empty());
+    let mut cursor = deep_plan.entries.as_slice();
+    let mut levels = 0usize;
+    while let [Win32MenuEntry::Submenu { children, .. }] = cursor {
+        levels += 1;
+        cursor = children.as_slice();
+    }
+    assert_eq!(levels, super::MAX_SUBMENU_DEPTH + 1);
+    assert!(cursor.is_empty());
 }
 
 #[test]

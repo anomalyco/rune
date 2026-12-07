@@ -3,7 +3,10 @@
 //! Kept free of Win32 handles so every transition compiles and runs under unit tests on all
 //! platforms.
 
-use super::TrayItem;
+use super::{
+    MAX_SUBMENU_DEPTH, ResolvedTrayItem, TrayItem, win32_menu_label,
+    win32_menu_label_with_shortcut,
+};
 
 /// Win32 ABI message constants delivered via `NOTIFYICONDATAW::uCallbackMessage` (default version).
 pub(super) const WIN32_WM_CONTEXTMENU: u32 = 0x007B;
@@ -66,17 +69,112 @@ pub(super) fn resolve_anchor_point(
     }
 }
 
-/// Resolves a `TrackPopupMenu(..., TPM_RETURNCMD, ...)` return value (`1`-based index) to the
-/// picked enabled item's id.
-pub(super) fn picked_menu_item_id(menu: &[TrayItem], picked: i32) -> Option<String> {
-    let index = usize::try_from(picked).ok()?.checked_sub(1)?;
-    match menu.get(index) {
-        Some(
-            TrayItem::Action { id, enabled: true, .. }
-            | TrayItem::Check { id, enabled: true, .. },
-        ) => Some(id.clone()),
-        _ => None,
+/// One allocated 16-bit Win32 popup command entry (1-based: slot `i` is command id `i + 1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Win32CommandEntry {
+    pub(super) id: String,
+    pub(super) enabled: bool,
+}
+
+/// One planned Win32 tray popup menu entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Win32MenuEntry {
+    Action {
+        command_id: u16,
+        label: String,
+        enabled: bool,
+        checked: Option<bool>,
+    },
+    Submenu {
+        label: String,
+        enabled: bool,
+        children: Vec<Win32MenuEntry>,
+    },
+    Separator,
+}
+
+/// Pure plan for a Win32 tray popup menu tree and its pre-order command-id table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Win32MenuPlan {
+    pub(super) entries: Vec<Win32MenuEntry>,
+    pub(super) commands: Vec<Win32CommandEntry>,
+}
+
+impl Win32MenuPlan {
+    /// Resolves a `TrackPopupMenu(..., TPM_RETURNCMD, ...)` return value (1-based command id) to
+    /// the picked enabled item's id, rejecting disabled items and items inside disabled submenus.
+    pub(super) fn lookup(&self, picked: i32) -> Option<String> {
+        let index = usize::try_from(picked).ok()?.checked_sub(1)?;
+        let entry = self.commands.get(index)?;
+        entry.enabled.then(|| entry.id.clone())
     }
+}
+
+/// Plans a Win32 tray popup menu tree from `items`, assigning consecutive 1-based `u16` command
+/// ids to `Action` and `Check` leaves across nested submenus, propagating disabled parent
+/// submenus, formatting shortcut labels after `\t`, and stopping submenu descent at
+/// [`MAX_SUBMENU_DEPTH`]. Leaves past the 65,535th command id are omitted without wrapping to 0.
+pub(super) fn plan_win32_menu(items: &[TrayItem]) -> Win32MenuPlan {
+    let mut commands = Vec::new();
+    let entries = plan_win32_level(items, 0, true, &mut commands);
+    Win32MenuPlan { entries, commands }
+}
+
+fn plan_win32_level(
+    items: &[TrayItem],
+    depth: usize,
+    ancestors_enabled: bool,
+    commands: &mut Vec<Win32CommandEntry>,
+) -> Vec<Win32MenuEntry> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item.resolve() {
+            ResolvedTrayItem::Action { id, label, enabled, shortcut } => {
+                let Ok(command_id) = u16::try_from(commands.len() + 1) else { continue };
+                let effective = ancestors_enabled && enabled;
+                commands.push(Win32CommandEntry { id: id.to_owned(), enabled: effective });
+                out.push(Win32MenuEntry::Action {
+                    command_id,
+                    label: win32_menu_label_with_shortcut(label, shortcut),
+                    enabled: effective,
+                    checked: None,
+                });
+            }
+            ResolvedTrayItem::Check { id, label, enabled, checked, shortcut } => {
+                let Ok(command_id) = u16::try_from(commands.len() + 1) else { continue };
+                let effective = ancestors_enabled && enabled;
+                commands.push(Win32CommandEntry { id: id.to_owned(), enabled: effective });
+                out.push(Win32MenuEntry::Action {
+                    command_id,
+                    label: win32_menu_label_with_shortcut(label, shortcut),
+                    enabled: effective,
+                    checked: Some(checked),
+                });
+            }
+            ResolvedTrayItem::Submenu { label, enabled, items: children } => {
+                let effective = ancestors_enabled && enabled;
+                let planned_children = if depth < MAX_SUBMENU_DEPTH {
+                    plan_win32_level(children, depth + 1, effective, commands)
+                } else {
+                    Vec::new()
+                };
+                out.push(Win32MenuEntry::Submenu {
+                    label: win32_menu_label(label),
+                    enabled: effective,
+                    children: planned_children,
+                });
+            }
+            ResolvedTrayItem::Separator => out.push(Win32MenuEntry::Separator),
+        }
+    }
+    out
+}
+
+/// Resolves a `TrackPopupMenu(..., TPM_RETURNCMD, ...)` return value (1-based command id across
+/// pre-order `Action`/`Check` leaves) to the picked enabled item's id.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn picked_menu_item_id(menu: &[TrayItem], picked: i32) -> Option<String> {
+    plan_win32_menu(menu).lookup(picked)
 }
 
 /// Whether the notification icon is currently registered with Explorer.

@@ -1,4 +1,5 @@
-//! A system tray icon with a flat menu: StatusNotifierItem and `com.canonical.dbusmenu` over
+//! A system tray icon with a native menu (including nested submenus and display-only shortcut
+//! hints): StatusNotifierItem and `com.canonical.dbusmenu` over
 //! zbus on Linux, `NSStatusBar` / `NSStatusItem` on macOS, and `Shell_NotifyIcon` on its own
 //! hidden top-level window on Windows. By default a primary click sends [`TrayEvent::Activate`]
 //! and a secondary click (or Control-click on macOS, or keyboard `WM_CONTEXTMENU` on Windows)
@@ -22,6 +23,19 @@
 #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
 use std::sync::Arc;
 
+use crate::Shortcut;
+
+/// Maximum submenu nesting depth honored across all tray backends.
+///
+/// Depth `0` is the root menu; a submenu at depth `MAX_SUBMENU_DEPTH` renders empty and omits
+/// deeper descendants. `16` keeps `com.canonical.dbusmenu`'s `(ia{sv}av)` wire layout within the
+/// D-Bus specification's container nesting limits (32 struct/array, 64 total).
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(super) const MAX_SUBMENU_DEPTH: usize = 16;
+
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[path = "tray/sni.rs"]
 mod native;
@@ -31,6 +45,13 @@ mod native;
 #[cfg(target_os = "windows")]
 #[path = "tray/win32.rs"]
 mod native;
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+#[path = "tray/dbusmenu.rs"]
+mod dbusmenu;
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+use dbusmenu::{DBUSMENU_ROOT, DbusMenu, DbusMenuValue};
+#[cfg(test)]
+use dbusmenu::{dbusmenu_label, dbusmenu_shortcut};
 #[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
 #[path = "tray/sni_state.rs"]
 mod sni_state;
@@ -60,8 +81,49 @@ pub enum TrayItem {
     /// Drawn with a native checkmark on macOS (`NSMenuItem.state`), Windows (`MF_CHECKED`), and
     /// Linux (`com.canonical.dbusmenu` `toggle-type = "checkmark"`, `toggle-state = 0 | 1`).
     Check { id: String, label: String, enabled: bool, checked: bool },
+    /// A titled submenu holding nested [`TrayItem`] entries. Picking an enabled descendant emits
+    /// that item's `id` in [`TrayEvent::Menu`]; disabling a submenu prevents any descendant from
+    /// firing. Nesting beyond the backend depth bound (`16` levels) renders an empty submenu.
+    ///
+    /// Drawn with a child `NSMenu` on macOS, `AppendMenuW(MF_POPUP)` on Windows, and
+    /// `com.canonical.dbusmenu` `children-display = "submenu"` on Linux.
+    Submenu { label: String, enabled: bool, items: Vec<TrayItem> },
+    /// An [`Action`](Self::Action) or [`Check`](Self::Check) paired with a display-only keyboard
+    /// shortcut hint set via [`TrayItem::key_equivalent`].
+    ///
+    /// Kept as a separate `#[non_exhaustive]` variant so existing `TrayItem::Action` and
+    /// `TrayItem::Check` struct literals and exhaustive patterns stay source-compatible.
+    #[non_exhaustive]
+    KeyEquivalent { item: Box<TrayItem>, shortcut: Shortcut },
     Separator,
 }
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(super) enum ResolvedTrayItem<'a> {
+    Action {
+        id: &'a str,
+        label: &'a str,
+        enabled: bool,
+        shortcut: Option<&'a Shortcut>,
+    },
+    Check {
+        id: &'a str,
+        label: &'a str,
+        enabled: bool,
+        checked: bool,
+        shortcut: Option<&'a Shortcut>,
+    },
+    Submenu {
+        label: &'a str,
+        enabled: bool,
+        items: &'a [TrayItem],
+    },
+    Separator,
+}
+
 impl TrayItem {
     pub fn action(id: impl Into<String>, label: impl Into<String>) -> Self {
         Self::Action { id: id.into(), label: label.into(), enabled: true }
@@ -79,8 +141,61 @@ impl TrayItem {
         Self::Check { id: id.into(), label: label.into(), enabled: true, checked }
     }
 
-    /// Sets whether an [`Action`](Self::Action) or [`Check`](Self::Check) item can be picked.
-    /// Leaves [`Separator`](Self::Separator) unchanged.
+    /// Creates an enabled submenu containing `items`.
+    ///
+    /// ```
+    /// use rune::TrayItem;
+    ///
+    /// let sub = TrayItem::submenu("Recent", [TrayItem::action("doc1", "Notes.md")]);
+    /// assert!(matches!(sub, TrayItem::Submenu { enabled: true, .. }));
+    /// ```
+    pub fn submenu(
+        label: impl Into<String>,
+        items: impl IntoIterator<Item = TrayItem>,
+    ) -> Self {
+        Self::Submenu { label: label.into(), enabled: true, items: items.into_iter().collect() }
+    }
+
+    /// Attaches a display-only keyboard shortcut hint beside an [`Action`](Self::Action) or
+    /// [`Check`](Self::Check) item, matching [`MenuItem::key_equivalent`](crate::MenuItem::key_equivalent)
+    /// and [`PopupItem::key_equivalent`](crate::PopupItem::key_equivalent). Does not register a
+    /// global hotkey. Calling it again replaces the previous shortcut; leaves
+    /// [`Submenu`](Self::Submenu) and [`Separator`](Self::Separator) unchanged.
+    ///
+    /// - macOS: `NSMenuItem.keyEquivalent` and `keyEquivalentModifierMask`.
+    /// - Windows: right-aligned shortcut text after `\t` (for example `"Quit\tCtrl+Q"`).
+    /// - Linux: `com.canonical.dbusmenu` `shortcut` property (`aas`, e.g. `[["Control", "q"]]`).
+    ///
+    /// ```
+    /// use rune::{Shortcut, TrayItem};
+    ///
+    /// let shortcut: Shortcut = "mod+q".parse().unwrap();
+    /// let item = TrayItem::action("quit", "Quit").key_equivalent(shortcut.clone());
+    /// assert_eq!(item.key_equivalent_shortcut(), Some(&shortcut));
+    /// ```
+    pub fn key_equivalent(self, shortcut: Shortcut) -> Self {
+        let (inner, _) = self.unwrap_key_equivalent();
+        match inner {
+            Self::Action { .. } | Self::Check { .. } => {
+                Self::KeyEquivalent { item: Box::new(inner), shortcut }
+            }
+            other => other,
+        }
+    }
+
+    /// Returns the display-only keyboard shortcut hint attached with
+    /// [`TrayItem::key_equivalent`], if any.
+    pub fn key_equivalent_shortcut(&self) -> Option<&Shortcut> {
+        match self.resolve() {
+            ResolvedTrayItem::Action { shortcut, .. }
+            | ResolvedTrayItem::Check { shortcut, .. } => shortcut,
+            ResolvedTrayItem::Submenu { .. } | ResolvedTrayItem::Separator => None,
+        }
+    }
+
+    /// Sets whether an [`Action`](Self::Action), [`Check`](Self::Check), or
+    /// [`Submenu`](Self::Submenu) can be picked or opened. Preserves any attached
+    /// [`key_equivalent`](Self::key_equivalent) and leaves [`Separator`](Self::Separator) unchanged.
     ///
     /// ```
     /// use rune::TrayItem;
@@ -89,15 +204,23 @@ impl TrayItem {
     /// assert!(matches!(item, TrayItem::Check { enabled: false, checked: true, .. }));
     /// ```
     pub fn enabled(self, enabled: bool) -> Self {
-        match self {
+        let (inner, shortcut) = self.unwrap_key_equivalent();
+        let updated = match inner {
             Self::Action { id, label, .. } => Self::Action { id, label, enabled },
             Self::Check { id, label, checked, .. } => Self::Check { id, label, enabled, checked },
+            Self::Submenu { label, items, .. } => Self::Submenu { label, enabled, items },
             Self::Separator => Self::Separator,
+            Self::KeyEquivalent { .. } => return inner,
+        };
+        match shortcut {
+            Some(shortcut) => updated.key_equivalent(shortcut),
+            None => updated,
         }
     }
 
     /// Sets the checked state of a menu item, converting [`Action`](Self::Action) into
-    /// [`Check`](Self::Check) while keeping its id, label, and enabled state. Leaves
+    /// [`Check`](Self::Check) while keeping its id, label, enabled state, and any attached
+    /// [`key_equivalent`](Self::key_equivalent). Leaves [`Submenu`](Self::Submenu) and
     /// [`Separator`](Self::Separator) unchanged.
     ///
     /// ```
@@ -107,11 +230,60 @@ impl TrayItem {
     /// assert!(matches!(item, TrayItem::Check { checked: true, .. }));
     /// ```
     pub fn checked(self, checked: bool) -> Self {
-        match self {
+        let (inner, shortcut) = self.unwrap_key_equivalent();
+        let updated = match inner {
             Self::Action { id, label, enabled } | Self::Check { id, label, enabled, .. } => {
                 Self::Check { id, label, enabled, checked }
             }
-            Self::Separator => Self::Separator,
+            Self::Submenu { .. } | Self::Separator => inner,
+            Self::KeyEquivalent { .. } => return inner,
+        };
+        match shortcut {
+            Some(shortcut) => updated.key_equivalent(shortcut),
+            None => updated,
+        }
+    }
+
+    fn unwrap_key_equivalent(mut self) -> (Self, Option<Shortcut>) {
+        let mut outer = None;
+        while let Self::KeyEquivalent { item, shortcut } = self {
+            if outer.is_none() {
+                outer = Some(shortcut);
+            }
+            self = *item;
+        }
+        (self, outer)
+    }
+
+    #[cfg_attr(
+        not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn resolve(&self) -> ResolvedTrayItem<'_> {
+        let mut current = self;
+        let mut shortcut = None;
+        while let Self::KeyEquivalent { item, shortcut: eq } = current {
+            if shortcut.is_none() {
+                shortcut = Some(eq);
+            }
+            current = item;
+        }
+        match current {
+            Self::Action { id, label, enabled } => {
+                ResolvedTrayItem::Action { id, label, enabled: *enabled, shortcut }
+            }
+            Self::Check { id, label, enabled, checked } => ResolvedTrayItem::Check {
+                id,
+                label,
+                enabled: *enabled,
+                checked: *checked,
+                shortcut,
+            },
+            Self::Submenu { label, enabled, items } => {
+                ResolvedTrayItem::Submenu { label, enabled: *enabled, items }
+            }
+            Self::Separator => ResolvedTrayItem::Separator,
+            Self::KeyEquivalent { .. } => ResolvedTrayItem::Separator,
         }
     }
 }
@@ -417,159 +589,24 @@ pub(super) fn win32_menu_label(label: &str) -> String {
     out
 }
 
-/// Escapes a tray menu label so `com.canonical.dbusmenu` shows it literally: a single `_` marks
-/// a keyboard mnemonic and is stripped by tray hosts unless doubled.
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-pub(super) fn dbusmenu_label(label: &str) -> String {
-    let mut out = String::with_capacity(label.len());
-    for c in label.chars() {
-        match c {
-            '_' => out.push_str("__"),
-            '\0' => {}
-            _ => out.push(c),
+/// Formats a Win32 tray menu label with an optional right-aligned shortcut hint after `\t`.
+/// The base label escapes `&`, `\t`, and `\0` via [`win32_menu_label`]; the shortcut text uses
+/// `Shortcut::menu_keycaps().join("+")` (matching `native_menu::win32::format_item_label`),
+/// with interior NULs stripped.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn win32_menu_label_with_shortcut(label: &str, shortcut: Option<&Shortcut>) -> String {
+    let base = win32_menu_label(label);
+    match shortcut {
+        Some(shortcut) => {
+            let hint: String = shortcut
+                .menu_keycaps()
+                .join("+")
+                .chars()
+                .filter(|&c| c != '\0')
+                .collect();
+            if hint.is_empty() { base } else { format!("{base}\t{hint}") }
         }
-    }
-    out
-}
-
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-pub(super) const DBUSMENU_ROOT: i32 = 0;
-
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum DbusMenuValue {
-    StaticStr(&'static str),
-    Str(String),
-    Bool(bool),
-    Int(i32),
-}
-
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum DbusMenuKey {
-    Action(String, usize),
-    Check(String, usize),
-    Separator(usize),
-}
-
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-struct DbusMenuEntry {
-    id: i32,
-    key: DbusMenuKey,
-    item: TrayItem,
-}
-
-/// Assigns `com.canonical.dbusmenu` item ids that stay stable for items kept across updates and
-/// never reuse an id for another item or kind (KDE Plasma's `libdbusmenu-qt` keeps an existing
-/// id's separator/action type across `LayoutUpdated`).
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-pub(super) struct DbusMenu {
-    entries: Vec<DbusMenuEntry>,
-    next_id: i32,
-    revision: u32,
-}
-
-#[cfg_attr(not(any(all(target_os = "linux", feature = "dbus"), test)), allow(dead_code))]
-impl DbusMenu {
-    pub(super) fn new(items: Vec<TrayItem>) -> Self {
-        let mut menu = Self { entries: Vec::new(), next_id: 1, revision: 1 };
-        menu.assign(items);
-        menu
-    }
-
-    pub(super) fn update(&mut self, items: Vec<TrayItem>) -> u32 {
-        self.assign(items);
-        self.revision = self.revision.wrapping_add(1);
-        if self.revision == 0 { self.revision = 1; }
-        self.revision
-    }
-
-    pub(super) fn revision(&self) -> u32 { self.revision }
-
-    pub(super) fn is_empty(&self) -> bool { self.entries.is_empty() }
-
-    pub(super) fn ids(&self) -> impl Iterator<Item = i32> + '_ {
-        self.entries.iter().map(|entry| entry.id)
-    }
-
-    pub(super) fn action_id(&self, id: i32) -> Option<&str> {
-        if id <= DBUSMENU_ROOT { return None; }
-        match &self.entries.iter().find(|entry| entry.id == id)?.item {
-            TrayItem::Action { id, enabled: true, .. }
-            | TrayItem::Check { id, enabled: true, .. } => Some(id.as_str()),
-            _ => None,
-        }
-    }
-
-    pub(super) fn properties(&self, id: i32) -> Vec<(&'static str, DbusMenuValue)> {
-        if id == DBUSMENU_ROOT {
-            return vec![("children-display", DbusMenuValue::StaticStr("submenu"))];
-        }
-        if id < DBUSMENU_ROOT { return Vec::new(); }
-        match self.entries.iter().find(|entry| entry.id == id).map(|entry| &entry.item) {
-            Some(TrayItem::Action { label, enabled, .. }) => vec![
-                ("type", DbusMenuValue::StaticStr("standard")),
-                ("label", DbusMenuValue::Str(dbusmenu_label(label))),
-                ("enabled", DbusMenuValue::Bool(*enabled)),
-            ],
-            Some(TrayItem::Check { label, enabled, checked, .. }) => vec![
-                ("type", DbusMenuValue::StaticStr("standard")),
-                ("label", DbusMenuValue::Str(dbusmenu_label(label))),
-                ("enabled", DbusMenuValue::Bool(*enabled)),
-                ("toggle-type", DbusMenuValue::StaticStr("checkmark")),
-                ("toggle-state", DbusMenuValue::Int(if *checked { 1 } else { 0 })),
-            ],
-            Some(TrayItem::Separator) => vec![("type", DbusMenuValue::StaticStr("separator"))],
-            None => Vec::new(),
-        }
-    }
-
-    fn assign(&mut self, items: Vec<TrayItem>) {
-        let mut previous: std::collections::HashMap<DbusMenuKey, i32> =
-            self.entries.drain(..).map(|entry| (entry.key, entry.id)).collect();
-        let mut action_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut check_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut separators = 0usize;
-        let mut assigned_ids: Vec<i32> = Vec::with_capacity(items.len());
-        let mut entries = Vec::with_capacity(items.len());
-        for item in items {
-            let key = match &item {
-                TrayItem::Action { id, .. } => {
-                    let count = action_counts.entry(id.clone()).or_insert(0);
-                    let key = DbusMenuKey::Action(id.clone(), *count);
-                    *count += 1;
-                    key
-                }
-                TrayItem::Check { id, .. } => {
-                    let count = check_counts.entry(id.clone()).or_insert(0);
-                    let key = DbusMenuKey::Check(id.clone(), *count);
-                    *count += 1;
-                    key
-                }
-                TrayItem::Separator => {
-                    let key = DbusMenuKey::Separator(separators);
-                    separators += 1;
-                    key
-                }
-            };
-            let id = match previous.remove(&key) {
-                Some(existing) => existing,
-                None => self.alloc_id(&previous, &assigned_ids),
-            };
-            assigned_ids.push(id);
-            entries.push(DbusMenuEntry { id, key, item });
-        }
-        self.entries = entries;
-    }
-
-    fn alloc_id(&mut self, previous: &std::collections::HashMap<DbusMenuKey, i32>, assigned: &[i32]) -> i32 {
-        loop {
-            let id = self.next_id;
-            self.next_id = if id == i32::MAX { 1 } else { id + 1 };
-            if !assigned.contains(&id) && !previous.values().any(|&old| old == id) {
-                return id;
-            }
-        }
+        None => base,
     }
 }
 
