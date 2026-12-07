@@ -65,6 +65,9 @@ pub(crate) struct PinnedSelection {
     /// pins so a source change doesn't drop it.
     pub stored: HashMap<usize, El>,
     pub scope: Scope,
+    /// Opt-in flag from `El::virtual_selection_skip_eager`: skip building unmounted rows when
+    /// preparing `Tx::text_selection` and `El::on_selection_change` snapshots.
+    pub skip_eager_selection: bool,
 }
 
 impl std::fmt::Debug for PinnedSelection {

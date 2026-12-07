@@ -37,7 +37,7 @@ fn relative_path(path: &str, base: Option<&str>) -> String {
 
 impl TreeState {
     /// Nearest `virtual_document_copy` provider on `list_node` or an ancestor wrapping it.
-    fn virtual_document_copy_provider(&self, list_node: usize) -> Option<(usize, VirtualDocumentCopy)> {
+    pub(super) fn virtual_document_copy_provider(&self, list_node: usize) -> Option<(usize, VirtualDocumentCopy)> {
         let p = std::iter::successors(Some(list_node), |&p| self.nodes[p].parent)
             .find(|&p| self.nodes[p].handlers.virtual_document_copy.is_some())?;
         Some((p, self.nodes[p].handlers.virtual_document_copy.clone()?))

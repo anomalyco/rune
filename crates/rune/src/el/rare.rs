@@ -130,6 +130,8 @@ pub(crate) struct ElCold {
     pub(crate) virtual_rows_version: Option<u64>,
     /// [`El::virtual_rows_append_only`](crate::El::virtual_rows_append_only).
     pub(crate) virtual_rows_append_only: bool,
+    /// [`El::virtual_selection_skip_eager`](crate::El::virtual_selection_skip_eager).
+    pub(crate) virtual_selection_skip_eager: bool,
     /// [`El::virtual_overscan`](crate::El::virtual_overscan), clamped `(overscan, edge)` in viewports.
     pub(crate) virtual_overscan: Option<(f32, f32)>,
     /// [`El::virtual_row_heights`](crate::El::virtual_row_heights).
@@ -233,6 +235,7 @@ impl Empty for ElCold {
         virtual_rows: None,
         virtual_rows_version: None,
         virtual_rows_append_only: false,
+        virtual_selection_skip_eager: false,
         virtual_overscan: None,
         virtual_row_heights: None,
         virtual_row_heights_version: None,

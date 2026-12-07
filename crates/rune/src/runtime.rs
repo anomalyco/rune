@@ -208,6 +208,13 @@ pub(crate) use selection::selectable;
 pub use selection::selectable::{
     SelectedText, SelectionChange, TextSelection, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
 };
+pub use selection::selectable::virtual_selection::incremental_copy::{
+    SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob, SelectionCopyProgress,
+    SelectionCopyResult, SelectionCopyStep,
+};
+pub use selection::touch_ui::{
+    TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot,
+};
 pub use selection::field_lines::TextLine;
 pub(crate) use selection::highlight_reads::HighlightReadRequest;
 pub use selection::highlight_reads::{HighlightAnchor, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery};

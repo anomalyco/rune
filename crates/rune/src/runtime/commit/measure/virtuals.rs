@@ -313,6 +313,7 @@ impl Measurement<'_> {
         };
         v.nested = nested;
         v.no_anchor = el.cold.scroll_edges.no_anchor || scroll_no_anchor;
+        v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
         let sticky_changed = v.set_sticky_headers(el.cold.virtual_sticky_headers.clone());
         // The viewport's own pin moves its offset; the list windows where that leaves it.
