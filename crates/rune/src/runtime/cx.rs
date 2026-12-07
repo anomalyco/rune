@@ -1,6 +1,7 @@
 //! View environment (`Env`), background wake handle (`Waker`) and view context (`Cx`).
 use super::*;
 
+pub(super) mod provided;
 mod window;
 
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +139,7 @@ pub(crate) struct CxCore {
     pub(super) keyboard_inset: f32,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
+    pub(super) provided: Option<Rc<provided::ScopeNode>>,
 }
 
 /// The host's safe-area insets in points, top/right/bottom/left: the browser's on the web,

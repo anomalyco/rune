@@ -23,8 +23,9 @@
 //!   increased-contrast preferences, system accent
 //!   (`Cx::accent`, `Cx::focus_color`) and blend mode (`theme::blends_srgb`, which theme
 //!   colours resolve by) are part of every version, so changing any of them builds
-//!   again. App state the closure reads (a theme, a locale, a selection) must be part of
-//!   `version`. For a text field that's the
+//!   again. So are active [`Provided`](crate::Provided) values (`Cx::provide`), including in
+//!   deferred virtual list rows built under that scope. Other app state (a locale, a selection)
+//!   must be part of `version`. For a text field that's the
 //!   `TextEdit` itself, which hashes its text, selection, composition and focus.
 //! - **`Cx` reads.** `Cx::window_size`, `Cx::layout`, `Cx::layout_with`, `Cx::layout_size`, `Cx::window_layout`,
 //!   `Cx::window_layout_with`, their subtree-scoped `*_in` forms, `Cx::anchor_placement`, `Cx::caret`, `Cx::selection_rects` and `Cx::field_selection_rects` called inside the closure are recorded with
@@ -58,6 +59,7 @@ use crate::runtime::layout_read::LayoutRects;
 
 mod built;
 pub(crate) mod deferred;
+pub(crate) mod provided;
 #[cfg(test)]
 mod deferred_tests;
 #[cfg(test)]
@@ -111,6 +113,8 @@ pub use snapshot::snapshot;
 struct Entry {
     id: Rc<str>,
     version: u64,
+    /// Exact chain of active `Provided::id`s when built (no strong refs to values).
+    provided: Option<Rc<provided::IdNode>>,
     built: Rc<Built>,
     key: Option<String>,
     /// The `Cx` and `Tracked` reads its build made, its nested memos' included.
@@ -207,7 +211,9 @@ struct Scope {
     /// Debug comparison can query the environment but never changes cache or dependency state.
     verifying: bool,
     cache: MemoCache,
+    base_env: u64,
     env: u64,
+    provided: Option<Rc<provided::IdNode>>,
     scale: f32,
     virtual_row: u64,
     /// The ids of the memos whose closures are running, innermost last.
@@ -253,7 +259,9 @@ pub(crate) fn enter(
     let scope = Scope {
         verifying: false,
         cache,
+        base_env: env,
         env,
+        provided: None,
         scale,
         virtual_row: 0,
         path: Vec::new(),
@@ -463,8 +471,10 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
             if e.pass == pass {
                 store = false;
             } else {
-                report_miss(&key, e.version == version, &e.reads, &s.seen);
+                let same_provided = provided::ids_eq(&e.provided, &s.provided);
+                report_miss(&key, e.version == version, same_provided, &e.reads, &s.seen);
                 let hit = e.version == version
+                    && same_provided
                     && e.reads.holds(Some(&s.seen));
                 if hit {
                     e.pass = pass;
@@ -541,7 +551,8 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         let pass = s.cache.pass;
         let virtual_row = s.virtual_row;
         let entry_id = id.clone();
-        s.cache.entries.insert(id, Entry { id: entry_id, version, built, key, reads, nested, pass, cold_since: 0, virtual_row });
+        let provided = s.provided.clone();
+        s.cache.entries.insert(id, Entry { id: entry_id, version, provided, built, key, reads, nested, pass, cold_since: 0, virtual_row });
         el
     })
 }
@@ -550,9 +561,10 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
 /// that no longer holds (`state <cell> v<version>` for a [`Tracked`](crate::Tracked) value,
 /// `layout <key>`, `caret <key>`, `selection`), or `version` when its version changed. For
 /// finding what keeps a region rebuilding; `Tracked::id` names the cells.
-fn report_miss(key: &str, same_version: bool, reads: &Reads, seen: &Seen) {
+fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads, seen: &Seen) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("RUNE_REGION_MISS").is_some()) { return; }
+    if !same_provided { return eprintln!("rune-miss {key} provided"); }
     if !same_version { return eprintln!("rune-miss {key} version"); }
     if let Some(r) = reads.cx.iter().find(|r| !seen.holds(r)) {
         let why = match r {
@@ -657,6 +669,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         if let Some(e) = s.cache.entries.get_mut(s.cache.id_scratch.as_str())
             && e.pass != pass
             && e.version == version
+            && provided::ids_eq(&e.provided, &s.provided)
             && e.reads.holds(Some(&s.seen))
         {
             e.pass = pass;
@@ -713,7 +726,8 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         let pass = s.cache.pass;
         let virtual_row = s.virtual_row;
         let entry_id = id.clone();
-        s.cache.entries.insert(id, Entry { id: entry_id, version, built, key, reads, nested, pass, cold_since: 0, virtual_row });
+        let provided = s.provided.clone();
+        s.cache.entries.insert(id, Entry { id: entry_id, version, provided, built, key, reads, nested, pass, cold_since: 0, virtual_row });
         el
     })
 }

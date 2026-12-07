@@ -408,6 +408,7 @@ impl Measurement<'_> {
             keyboard_inset: this.keyboard_inset,
             layout: this.layout_seen.clone(),
             layout_reads: Default::default(),
+            provided: None,
         };
         let mut keep_windows = true;
         loop {
