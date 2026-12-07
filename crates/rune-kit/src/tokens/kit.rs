@@ -356,6 +356,112 @@ impl std::hash::Hash for Motion {
     }
 }
 
+/// Generic semantic role for a piece of text.
+///
+/// Resolves to a concrete [`Color`] via [`Kit::role_color`] (or [`TextRoles::resolve`]), using
+/// the matching override on [`Kit::roles`] when set and falling back to [`Kit::c`] otherwise.
+/// App-specific roles (such as chat or session states) belong in the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TextRole {
+    /// Timestamps, counts, and secondary metadata (`c.text_muted` when unset).
+    Meta,
+    /// Hyperlinks (`c.text_accent` when unset).
+    Link,
+    /// Inline and monospace code (`c.text_base` when resolved; markdown inline code and rich
+    /// text inherit their surrounding text colour when unset).
+    Code,
+    /// Added diff lines, tints, and markers (`c.success.icon` when unset).
+    Added,
+    /// Removed diff lines, tints, and markers (`c.danger.icon` when unset).
+    Removed,
+    /// Error messages and diagnostics (`c.danger.fg` when unset).
+    Error,
+}
+
+impl TextRole {
+    /// Every built-in generic text role, in declaration order.
+    pub const ALL: [TextRole; 6] = [
+        TextRole::Meta,
+        TextRole::Link,
+        TextRole::Code,
+        TextRole::Added,
+        TextRole::Removed,
+        TextRole::Error,
+    ];
+}
+
+/// Optional semantic text-role colour overrides on [`Kit::roles`].
+///
+/// Every field defaults to `None` and falls back to the kit's existing [`Palette`] tokens, so
+/// existing themes and post-hoc edits to [`Kit::c`] keep their exact built-in colours until a
+/// role is explicitly set.
+///
+/// ```
+/// # use rune::color::hex;
+/// # use rune_kit::{Kit, TextRole};
+/// let mut k = Kit::neutral(true);
+/// assert_eq!(k.role_color(TextRole::Link), k.c.text_accent);
+/// let link = hex("#38bdf8").unwrap();
+/// k.roles.link = Some(link);
+/// assert_eq!(k.role_color(TextRole::Link), link);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
+pub struct TextRoles {
+    /// Timestamps, counts, and secondary metadata (`c.text_muted` when `None`).
+    pub meta: Option<Color>,
+    /// Hyperlinks (`c.text_accent` when `None`).
+    pub link: Option<Color>,
+    /// Inline and monospace code (`c.text_base` via [`Kit::role_color`]; markdown inline code
+    /// and rich text inputs inherit their surrounding text colour when `None`).
+    pub code: Option<Color>,
+    /// Added diff lines, tints, and counts (`c.success.icon` / `c.success.fg` when `None`).
+    pub added: Option<Color>,
+    /// Removed diff lines, tints, and counts (`c.danger.icon` / `c.danger.fg` when `None`).
+    pub removed: Option<Color>,
+    /// Error text (`c.danger.fg` when `None`).
+    pub error: Option<Color>,
+}
+
+impl TextRoles {
+    /// Returns the explicit override for `role`, or `None` when it inherits from [`Palette`].
+    pub const fn get(&self, role: TextRole) -> Option<Color> {
+        match role {
+            TextRole::Meta => self.meta,
+            TextRole::Link => self.link,
+            TextRole::Code => self.code,
+            TextRole::Added => self.added,
+            TextRole::Removed => self.removed,
+            TextRole::Error => self.error,
+        }
+    }
+
+    /// Returns a copy with `role` overridden to `color`.
+    pub const fn with(mut self, role: TextRole, color: Color) -> Self {
+        match role {
+            TextRole::Meta => self.meta = Some(color),
+            TextRole::Link => self.link = Some(color),
+            TextRole::Code => self.code = Some(color),
+            TextRole::Added => self.added = Some(color),
+            TextRole::Removed => self.removed = Some(color),
+            TextRole::Error => self.error = Some(color),
+        }
+        self
+    }
+
+    /// Resolves `role` to its override when set, or the matching default token in `palette`.
+    pub fn resolve(&self, role: TextRole, palette: &Palette) -> Color {
+        self.get(role).unwrap_or(match role {
+            TextRole::Meta => palette.text_muted,
+            TextRole::Link => palette.text_accent,
+            TextRole::Code => palette.text_base,
+            TextRole::Added => palette.success.icon,
+            TextRole::Removed => palette.danger.icon,
+            TextRole::Error => palette.danger.fg,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Kit {
     pub dark: bool,
@@ -394,9 +500,18 @@ pub struct Kit {
     /// Component metrics a theme sets in place of the built-in ones (button and switch sizes,
     /// field box, text area type, checkbox colours). `Metrics::default()` keeps them all.
     pub metrics: crate::Metrics,
+    /// Optional semantic text-role colour overrides (`meta`, `link`, `code`, `added`, `removed`,
+    /// `error`). `TextRoles::default()` keeps every role on its existing [`Palette`] fallback.
+    pub roles: TextRoles,
 }
 
 impl Kit {
+    /// Resolves `role` to its override in [`Kit::roles`] when set, or its default [`Palette`]
+    /// token in [`Kit::c`] otherwise.
+    pub fn role_color(&self, role: TextRole) -> Color {
+        self.roles.resolve(role, &self.c)
+    }
+
     /// Gives `e` the kit's hover and press look: `c.hover` under the pointer, and `c.pressed`
     /// in its place while held, as the kit's own rows and buttons show them. `e` still needs a
     /// handler (or `.hit()`) to be hit.
@@ -569,6 +684,10 @@ impl Kit {
         crate::scroll_bar::wrap(crate::ScrollBarStyle::from_kit(self), viewport, std::panic::Location::caller())
     }
 }
+
+#[cfg(test)]
+#[path = "roles_tests.rs"]
+mod roles_tests;
 
 #[cfg(test)]
 mod tests {

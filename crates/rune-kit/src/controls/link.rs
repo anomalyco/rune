@@ -191,7 +191,7 @@ impl Link {
             (custom, custom, None, None)
         } else {
             match self.variant {
-                LinkVariant::Accent => (k.c.text_accent, k.c.icon_accent, None, None),
+                LinkVariant::Accent => (k.role_color(crate::TextRole::Link), k.roles.link.unwrap_or(k.c.icon_accent), None, None),
                 LinkVariant::Neutral => (k.c.text_base, k.c.icon_base, None, None),
                 LinkVariant::Muted => (k.c.text_muted, k.c.icon_muted, Some(k.c.text_base), Some(k.c.icon_base)),
                 LinkVariant::Danger => (k.c.danger.fg, k.c.danger.icon, None, None),

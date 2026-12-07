@@ -179,15 +179,18 @@ pub(crate) struct DiagramPaint {
 impl MarkdownStyle {
     pub fn from_kit(k: &Kit) -> MarkdownStyle {
         let c = &k.c;
+        let link = k.role_color(crate::TextRole::Link);
+        let added = k.role_color(crate::TextRole::Added);
+        let removed = k.role_color(crate::TextRole::Removed);
         let body = TextStyle { line_height: 22.4, ..k.ty.body };
         let heading = |size, lh| TextStyle { size, weight: 600.0, line_height: lh, ..body };
         MarkdownStyle {
             text: c.text_base,
             muted: c.text_muted,
-            accent: c.text_accent,
-            link_underline: k.alpha(c.text_accent, 0.4),
+            accent: link,
+            link_underline: k.alpha(link, 0.4),
             code_bg: k.alpha(c.text_base, 0.08),
-            inline_code_text: None,
+            inline_code_text: k.roles.code,
             code_block_fill: c.layer_01,
             code_block_border: c.border_muted,
             quote_rule: c.layer_03,
@@ -246,12 +249,12 @@ impl MarkdownStyle {
             table_fade: 24.0,
             math_scale: 2.0,
             link_icon: None,
-            diff_add: tint(c.layer_01, c.success.icon, if k.dark { 0.11 } else { 0.14 }),
-            diff_remove: tint(c.layer_01, c.danger.icon, if k.dark { 0.11 } else { 0.14 }),
+            diff_add: tint(c.layer_01, added, if k.dark { 0.11 } else { 0.14 }),
+            diff_remove: tint(c.layer_01, removed, if k.dark { 0.11 } else { 0.14 }),
             diff_add_text: c.text_base,
             diff_remove_text: c.text_base,
-            diff_hues: [c.success.icon, c.danger.icon],
-            diff_hunk: c.text_muted,
+            diff_hues: [added, removed],
+            diff_hunk: k.role_color(crate::TextRole::Meta),
             syntax: SyntaxTheme::from_kit(k),
             highlight: true,
             selection: k.selection(),
@@ -305,3 +308,6 @@ impl MarkdownStyle {
         MarkdownStyle::from_kit(&Kit::neutral(dark))
     }
 }
+
+#[cfg(test)]
+mod roles_tests;

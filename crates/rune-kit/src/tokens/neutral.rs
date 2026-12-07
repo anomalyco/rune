@@ -143,6 +143,7 @@ impl Kit {
             popover_escape: false,
             forced: None,
             metrics: crate::Metrics::default(),
+            roles: crate::TextRoles::default(),
         }
     }
 }

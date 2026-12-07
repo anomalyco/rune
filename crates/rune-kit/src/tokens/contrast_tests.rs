@@ -169,3 +169,53 @@ fn icon_tokens_mix_toward_icon_base_preserving_hierarchy() {
     assert!(ratio_linear(more.c.icon_faint, bg) < ratio_linear(more.c.icon_muted, bg));
     assert!(ratio_linear(more.c.icon_muted, bg) < ratio_linear(more.c.icon_base, bg));
 }
+
+#[test]
+fn increased_contrast_lifts_meta_role_and_leaves_other_roles_unchanged() {
+    use crate::{TextRole, TextRoles};
+
+    let hasher = RandomState::new();
+    for dark in [false, true] {
+        // Unset roles.meta stays None and resolves to the lifted c.text_muted.
+        let base = Kit::neutral(dark);
+        let base_more = base.increased_contrast();
+        assert_eq!(base_more.roles.meta, None);
+        assert_eq!(base_more.role_color(TextRole::Meta), base_more.c.text_muted);
+        assert!(
+            ratio_linear(base_more.role_color(TextRole::Meta), base.c.bg_base)
+                > ratio_linear(base.role_color(TextRole::Meta), base.c.bg_base)
+        );
+
+        // Explicit roles.meta lifts halfway toward text_base (raising contrast and translucent alpha);
+        // other explicit role overrides stay unchanged.
+        let mut custom = Kit::neutral(dark);
+        let meta = if dark { hex("#888888").unwrap().alpha(0.7) } else { hex("#777777").unwrap().alpha(0.7) };
+        let link = hex("#38bdf8").unwrap();
+        let code = hex("#facc15").unwrap();
+        let added = hex("#22c55e").unwrap();
+        let removed = hex("#f43f5e").unwrap();
+        let error = hex("#ef4444").unwrap();
+        custom.roles = TextRoles {
+            meta: Some(meta),
+            link: Some(link),
+            code: Some(code),
+            added: Some(added),
+            removed: Some(removed),
+            error: Some(error),
+        };
+        let custom_more = custom.increased_contrast();
+        let lifted = meta.mix(custom.c.text_base, 0.5);
+        assert_eq!(custom_more.roles.meta, Some(lifted));
+        assert_eq!(custom_more.role_color(TextRole::Meta), lifted);
+        assert!(lifted.a > meta.a && lifted.a <= 1.0);
+        assert!(ratio_linear(lifted, custom.c.bg_base) > ratio_linear(meta, custom.c.bg_base));
+        assert!(ratio_over(lifted, custom.c.bg_base) > ratio_over(meta, custom.c.bg_base));
+        assert_ne!(hasher.hash_one(custom_more.roles), hasher.hash_one(custom.roles));
+
+        assert_eq!(custom_more.roles.link, Some(link));
+        assert_eq!(custom_more.roles.code, Some(code));
+        assert_eq!(custom_more.roles.added, Some(added));
+        assert_eq!(custom_more.roles.removed, Some(removed));
+        assert_eq!(custom_more.roles.error, Some(error));
+    }
+}

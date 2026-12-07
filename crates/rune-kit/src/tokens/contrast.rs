@@ -12,11 +12,13 @@ impl Kit {
     /// Contrast, Windows Contrast Themes, Linux portal `contrast`, web `prefers-contrast: more`;
     /// see [`rune::Cx::system_increased_contrast`]).
     ///
-    /// - `text_muted` and `text_faint` move halfway toward `text_base`.
+    /// - `text_muted`, `text_faint`, and any explicit `roles.meta` override move halfway toward
+    ///   `text_base` (an unset `roles.meta` follows the lifted `text_muted`).
     /// - `icon_muted` and `icon_faint` move halfway toward `icon_base`.
     /// - `border_muted`, `border_weak`, `border_base`, and `border_strong` move a third of the
     ///   way toward `text_base`, which also makes translucent borders more opaque.
-    /// - `text_base`, `icon_base`, backgrounds, and accent colours stay unchanged.
+    /// - `text_base`, `icon_base`, backgrounds, accents, and other `roles` overrides stay
+    ///   unchanged.
     ///
     /// Apps opt in explicitly (for example,
     /// `if cx.system_increased_contrast() { kit.increased_contrast() } else { kit }`) so existing
@@ -42,6 +44,9 @@ impl Kit {
         c.border_weak = c.border_weak.mix(c.text_base, BORDER_MIX);
         c.border_base = c.border_base.mix(c.text_base, BORDER_MIX);
         c.border_strong = c.border_strong.mix(c.text_base, BORDER_MIX);
+        if let Some(meta) = k.roles.meta {
+            k.roles.meta = Some(meta.mix(k.c.text_base, INK_MIX));
+        }
         k
     }
 }
