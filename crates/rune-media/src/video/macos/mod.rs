@@ -106,6 +106,12 @@ pub(super) struct Player {
     pub(super) desired_rate: f32,
     /// Timestamp of the last positive rate command, throttling unexpected-pause retries.
     pub(super) last_resume: Option<Instant>,
+    /// Post-seek/resume lower bound holding `time()` during CoreMedia's future-anchored preroll.
+    pub(super) playback_floor: Option<playback::PlaybackFloor>,
+    /// Latest frame PTS delivered since the last seek/restart/step, used to guard recreation.
+    pub(super) shown_since_seek: Option<f64>,
+    /// Signed numeric `itemTimeForHostTime:` read in the latest `frame()` pull.
+    pub(super) last_raw_item_time: Option<f64>,
     /// Tracks silent local-video stalls where `currentTime()` stays frozen past startup.
     pub(super) stalls: playback::StallTracker,
 }
@@ -133,6 +139,9 @@ impl Player {
             last_seek_from_play: false,
             desired_rate: 0.0,
             last_resume: None,
+            playback_floor: None,
+            shown_since_seek: None,
+            last_raw_item_time: None,
             stalls: playback::StallTracker::default(),
         }
     }
@@ -474,6 +483,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         on_main(move || {
             if let Some(clip) = clip.upgrade() {
                 apply(&clip);
+                clip.wake_windows();
             }
         });
         return;
@@ -492,6 +502,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         on_main(move || {
             if let Some(clip) = clip.upgrade() {
                 apply(&clip);
+                clip.wake_windows();
             }
         });
         return;
@@ -502,6 +513,9 @@ pub(super) fn apply(shared: &Arc<Shared>) {
     let now = rune_core::time::now();
     let (playing, should_park) = {
         let mut c = lock(&shared.ctl);
+        if !c.playing() {
+            native.pending_recreates = 0;
+        }
         turn::reconcile(&mut c, &mut Av::new(shared, &mut native, Some(mtm), None), now);
         let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
         (c.playing(), park::evictable_with(&c, seek_from_play, now))
@@ -538,21 +552,19 @@ pub(super) fn seek_done(shared: &Arc<Shared>, seq: u64, finished: bool) {
             return;
         }
         // SAFETY: `o.player` and `o.item` are live AVFoundation objects accessed on the main thread.
-        let (current, item_duration) = unsafe {
-            (asset::seconds(o.player.currentTime()), asset::seconds(o.item.duration()))
-        };
+        let (raw_cur, item_duration) = unsafe { (o.player.currentTime(), asset::seconds(o.item.duration())) };
+        let current = if asset::is_numeric(raw_cur) { asset::seconds(raw_cur) } else { f64::NAN };
         let duration = ctl_duration.filter(|d| *d > 0.0).unwrap_or(item_duration);
         match playback::resolve_seek_done(&mut p.pending_seek, seq, finished, current, duration, frame_duration, now) {
             playback::SeekDecision::Ignore => return,
-            playback::SeekDecision::Retry { seq, target, exact } => {
-                port::issue_seek(shared, &o.player, seq, target, exact);
-            }
-            playback::SeekDecision::Done { play_after } => {
+            playback::SeekDecision::Retry { seq, target, exact } => port::issue_seek(shared, &o.player, seq, target, exact),
+            playback::SeekDecision::Done { play_after, floor, drifted } => {
+                p.playback_floor = playback::PlaybackFloor::new(floor, drifted);
+                p.last_raw_item_time = None;
                 if play_after.is_some() && still_playing && p.desired_rate > 0.0 {
-                    let rate = p.desired_rate;
-                    let is_local = p.is_local;
+                    let (rate, is_local) = (p.desired_rate, p.is_local);
                     p.last_resume = Some(now);
-                    p.stalls.note_start(current, now);
+                    p.stalls.note_start(floor, now);
                     port::start_native_playback(&o.player, rate, is_local);
                 }
                 wake = true;
@@ -645,15 +657,18 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     let now = rune_core::time::now();
     let mut native = lock(&shared.native);
     let mut c = lock(&shared.ctl);
-    let (turn, asked, recreate) = {
+    let (turn, asked, recreate, resume_at) = {
         let mut av = Av::new(shared, &mut native, None, Some((surface, target)));
         let turn = turn::turn(&mut c, &mut av, now);
-        (turn, av.asked, av.recreate)
+        (turn, av.asked, av.recreate, av.resume_at)
     };
     if recreate && c.playing() && !c.failed() && MainThreadMarker::new().is_some() {
         let old = native.player.take();
         if let Some(p) = &old {
             native.pending_recreates = p.stalls.recreates();
+        }
+        if c.pending.is_none() && let Some(at) = resume_at {
+            c.time = c.clamp_time(c.time.max(at));
         }
         step(&mut c, Event::Parked);
         drop(c);

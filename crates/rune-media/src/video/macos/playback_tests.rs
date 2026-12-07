@@ -79,11 +79,25 @@ fn seek_done_retries_cancelled_and_short_exact_seeks_and_accepts_keyframe_seeks(
     // Exact seek landing within tolerance completes and returns the deferred playback rate.
     assert_eq!(
         resolve_seek_done(&mut pending, 2, true, 3.42, 71.0, Some(1.0 / 60.0), t0 + Duration::from_millis(20)),
-        SeekDecision::Done { play_after: Some(1.0) }
+        SeekDecision::Done { play_after: Some(1.0), floor: 3.43, drifted: false }
     );
     assert!(pending.is_none());
 
-    // Exhausting MAX_SEEK_RETRIES stops retrying and resolves cleanly.
+    // Non-numeric (NaN) currentTime on an exact seek retries instead of silently accepting 0.0.
+    let mut nan_seek = Some(PendingSeek {
+        seq: 4,
+        target: 3.43,
+        exact: true,
+        started: t0,
+        play_after: Some(1.0),
+        retries: 0,
+    });
+    assert_eq!(
+        resolve_seek_done(&mut nan_seek, 4, true, f64::NAN, 71.0, Some(1.0 / 60.0), t0),
+        SeekDecision::Retry { seq: 4, target: 3.43, exact: true }
+    );
+
+    // Exhausting MAX_SEEK_RETRIES stops retrying and preserves target floor with drifted=true.
     let mut stuck = Some(PendingSeek {
         seq: 5,
         target: 3.43,
@@ -94,10 +108,10 @@ fn seek_done_retries_cancelled_and_short_exact_seeks_and_accepts_keyframe_seeks(
     });
     assert_eq!(
         resolve_seek_done(&mut stuck, 5, true, 1.32, 71.0, Some(1.0 / 60.0), t0),
-        SeekDecision::Done { play_after: Some(1.5) }
+        SeekDecision::Done { play_after: Some(1.5), floor: 3.43, drifted: true }
     );
 
-    // Coarse keyframe seek (`exact: false`) accepts an earlier keyframe without retrying.
+    // Coarse keyframe seek (`exact: false`) accepts an earlier keyframe and floors at landed pos.
     let mut fast = Some(PendingSeek {
         seq: 7,
         target: 3.43,
@@ -108,7 +122,7 @@ fn seek_done_retries_cancelled_and_short_exact_seeks_and_accepts_keyframe_seeks(
     });
     assert_eq!(
         resolve_seek_done(&mut fast, 7, true, 1.32, 71.0, Some(1.0 / 60.0), t0),
-        SeekDecision::Done { play_after: Some(1.0) }
+        SeekDecision::Done { play_after: Some(1.0), floor: 1.32, drifted: false }
     );
 
     // A low-fps clip uses its frame duration as tolerance floor (e.g. 0.25 s on 4 fps).
@@ -122,10 +136,10 @@ fn seek_done_retries_cancelled_and_short_exact_seeks_and_accepts_keyframe_seeks(
     });
     assert_eq!(
         resolve_seek_done(&mut low_fps, 8, true, 0.25, 1.0, Some(0.25), t0),
-        SeekDecision::Done { play_after: None }
+        SeekDecision::Done { play_after: None, floor: 0.43, drifted: false }
     );
 
-    // Timeout fallback releases a dropped AVFoundation callback and returns play_after.
+    // Timeout fallback releases a dropped AVFoundation callback and preserves target + play_after.
     let mut dropped = Some(PendingSeek {
         seq: 9,
         target: 2.0,
@@ -135,7 +149,10 @@ fn seek_done_retries_cancelled_and_short_exact_seeks_and_accepts_keyframe_seeks(
         retries: 0,
     });
     assert_eq!(expire_pending_seek(&mut dropped, t0 + Duration::from_secs(1)), None);
-    assert_eq!(expire_pending_seek(&mut dropped, t0 + SEEK_SETTLE_TIMEOUT), Some(1.0));
+    assert_eq!(
+        expire_pending_seek(&mut dropped, t0 + SEEK_SETTLE_TIMEOUT),
+        Some(ExpiredSeek { play_after: Some(1.0), floor: 2.0, exact: true })
+    );
     assert!(dropped.is_none());
 }
 
@@ -147,6 +164,7 @@ fn stall_tracker_nudges_recreates_with_cap_and_ignores_remote_buffering() {
         is_local_video,
         desired_rate,
         current,
+        raw_item_time: Some(current),
         duration: 71.0,
         did_play_to_end: false,
         now,
@@ -170,13 +188,13 @@ fn stall_tracker_nudges_recreates_with_cap_and_ignores_remote_buffering() {
     // Carry recreate count into a fresh player that stalls again -> Recreate #2.
     let mut rebuilt = StallTracker::default();
     rebuilt.set_recreates(tracker.recreates());
-    let t1 = t0 + Duration::from_millis(500);
+    let t1 = t0 + STALL_RECREATE_DELAY + Duration::from_millis(50);
     rebuilt.note_start(0.0, t1);
     assert_eq!(rebuilt.observe(sample(true, 1.0, 0.0, t1 + STALL_RECREATE_DELAY)), StallAction::Recreate);
     assert_eq!(rebuilt.recreates(), MAX_STALL_RECREATES);
 
     // Third frozen stretch hits the cap: nudges once, never recreates infinitely.
-    let t2 = t1 + Duration::from_millis(500);
+    let t2 = t1 + STALL_RECREATE_DELAY + Duration::from_millis(50);
     rebuilt.note_start(0.0, t2);
     assert_eq!(rebuilt.observe(sample(true, 1.0, 0.0, t2 + STALL_NUDGE_DELAY)), StallAction::Nudge);
     assert_eq!(rebuilt.observe(sample(true, 1.0, 0.0, t2 + Duration::from_secs(3))), StallAction::None);
@@ -217,8 +235,13 @@ struct MockAv {
     next_frame: Option<f64>,
     seek_seq: u64,
     pending_seek: Option<PendingSeek>,
+    playback_floor: Option<PlaybackFloor>,
+    shown_since_seek: Option<f64>,
+    last_raw_item_time: Option<f64>,
+    pending_recreates: u8,
     stalls: StallTracker,
     recreate: bool,
+    resume_at: Option<f64>,
     restarts: usize,
     seek_calls: Vec<(f64, bool)>,
     rate_calls: Vec<f32>,
@@ -243,8 +266,13 @@ impl MockAv {
             next_frame: None,
             seek_seq: 0,
             pending_seek: None,
+            playback_floor: None,
+            shown_since_seek: None,
+            last_raw_item_time: None,
+            pending_recreates: 0,
             stalls: StallTracker::default(),
             recreate: false,
+            resume_at: None,
             restarts: 0,
             seek_calls: Vec::new(),
             rate_calls: Vec::new(),
@@ -268,17 +296,41 @@ impl MockAv {
             SeekDecision::Retry { target, exact, .. } => {
                 self.seek_calls.push((target, exact));
             }
-            SeekDecision::Done { play_after } => {
+            SeekDecision::Done { play_after, floor, drifted } => {
+                self.playback_floor = PlaybackFloor::new(floor, drifted);
+                self.last_raw_item_time = None;
                 if let Some(rate) = play_after
                     && self.desired_rate > 0.0
                 {
                     self.last_resume = Some(self.now);
-                    self.stalls.note_start(self.current, self.now);
+                    self.stalls.note_start(floor, self.now);
                     self.rate_calls.push(rate);
                 }
             }
         }
         decision
+    }
+
+    /// Mirrors `macos::pull`'s in-place teardown after `av.recreate == true`.
+    fn apply_recreate(&mut self, c: &mut Control) {
+        assert!(self.recreate);
+        self.pending_recreates = self.stalls.recreates();
+        if c.pending.is_none()
+            && let Some(at) = self.resume_at.take()
+        {
+            c.time = c.clamp_time(c.time.max(at));
+        }
+        step(c, Event::Parked);
+        self.alive = false;
+        self.recreate = false;
+        self.pending_seek = None;
+        self.playback_floor = None;
+        self.shown_since_seek = None;
+        self.last_raw_item_time = None;
+        self.desired_rate = 0.0;
+        self.rate = 0.0;
+        self.paused = true;
+        self.stalls = StallTracker::default();
     }
 }
 
@@ -289,6 +341,7 @@ impl Port for MockAv {
     fn ask_poster(&mut self, _: f64, _: Attempt) {}
     fn make_player(&mut self) -> Result<Instant, String> {
         self.alive = true;
+        self.stalls.set_recreates(self.pending_recreates);
         Ok(self.now)
     }
     fn drop_player(&mut self) { self.alive = false; }
@@ -302,6 +355,9 @@ impl Port for MockAv {
     fn set_output_device(&mut self, _: Option<&str>) {}
     fn seek_to(&mut self, at: f64, exact: bool) {
         self.ended = false;
+        self.playback_floor = None;
+        self.shown_since_seek = None;
+        self.last_raw_item_time = None;
         self.seek_seq = self.seek_seq.wrapping_add(1);
         let play_after = (self.desired_rate > 0.0).then_some(self.desired_rate);
         self.pending_seek = Some(PendingSeek {
@@ -327,13 +383,20 @@ impl Port for MockAv {
                 pending.play_after = Some(rate);
                 return;
             }
+            let floor = self.playback_floor.map_or(self.current, |f| f.target().max(self.current));
+            if self.playback_floor.is_none_or(|f| self.current > f.target()) {
+                self.playback_floor = PlaybackFloor::new(floor, false);
+            }
+            self.last_raw_item_time = None;
             self.last_resume = Some(self.now);
-            self.stalls.note_start(self.current, self.now);
+            self.stalls.note_start(floor, self.now);
         } else {
             if let Some(pending) = self.pending_seek.as_mut() {
                 pending.play_after = None;
             }
+            self.last_raw_item_time = None;
             self.last_resume = None;
+            self.pending_recreates = 0;
             self.stalls.note_paused();
             self.paused = true;
             self.rate = 0.0;
@@ -343,6 +406,9 @@ impl Port for MockAv {
     fn restart(&mut self, rate: f32) {
         self.restarts += 1;
         self.ended = false;
+        self.playback_floor = None;
+        self.shown_since_seek = None;
+        self.last_raw_item_time = None;
         self.desired_rate = rate.max(0.0);
         self.seek_seq = self.seek_seq.wrapping_add(1);
         self.pending_seek = Some(PendingSeek {
@@ -359,22 +425,38 @@ impl Port for MockAv {
         self.seek_calls.push((0.0, true));
     }
     fn frame(&mut self, next_id: &mut dyn FnMut() -> u64) -> (f64, Result<Option<f64>, String>) {
-        if let Some(rate) = expire_pending_seek(&mut self.pending_seek, self.now)
-            && self.desired_rate > 0.0
-        {
-            self.last_resume = Some(self.now);
-            self.stalls.note_start(self.current, self.now);
-            self.rate_calls.push(rate);
+        if let Some(expired) = expire_pending_seek(&mut self.pending_seek, self.now) {
+            let floor = if expired.exact { expired.floor } else { self.current.max(0.0) };
+            self.playback_floor = PlaybackFloor::new(floor, true);
+            self.last_raw_item_time = None;
+            if let Some(rate) = expired.play_after
+                && self.desired_rate > 0.0
+            {
+                self.last_resume = Some(self.now);
+                self.stalls.note_start(floor.max(self.current), self.now);
+                self.rate_calls.push(rate);
+            }
         }
         if let Some(pending) = self.pending_seek {
             return (pending.target, Ok(None));
         }
+        let raw_secs = self.item_time.is_finite().then_some(self.item_time);
+        let cur_secs = self.current.is_finite().then_some(self.current);
+        let playing = self.desired_rate > 0.0;
+        self.last_raw_item_time = raw_secs;
         let landed = self.next_frame.take().inspect(|&pts| {
             let _id = next_id();
             self.pushed_pts.push(pts);
+            self.shown_since_seek = Some(pts);
+            if playing && self.playback_floor.as_mut().is_some_and(|f| f.note_frame(pts)) {
+                self.playback_floor = None;
+            }
             self.stalls.note_frame(pts, self.now);
         });
-        (self.item_time, Ok(landed))
+        if playing && self.playback_floor.is_some_and(|f| f.clocks_caught_up(raw_secs, cur_secs)) {
+            self.playback_floor = None;
+        }
+        (resolve_frame_time(raw_secs, cur_secs, playing, self.playback_floor.map(PlaybackFloor::target)), Ok(landed))
     }
     fn current(&self) -> f64 { self.current }
     fn stopped(&mut self) -> bool {
@@ -398,6 +480,7 @@ impl Port for MockAv {
                     is_local_video: self.is_local,
                     desired_rate: self.desired_rate,
                     current: self.current,
+                    raw_item_time: self.last_raw_item_time,
                     duration: self.meta.duration,
                     did_play_to_end: self.ended,
                     now: self.now,
@@ -407,7 +490,15 @@ impl Port for MockAv {
                         self.last_resume = Some(self.now);
                         self.rate_calls.push(self.desired_rate);
                     }
-                    StallAction::Recreate => self.recreate = true,
+                    StallAction::Recreate => {
+                        self.recreate = true;
+                        self.resume_at = Some(recreate_resume_time(
+                            0.0,
+                            self.current,
+                            self.playback_floor.map(PlaybackFloor::target),
+                            self.shown_since_seek,
+                        ));
+                    }
                 }
                 false
             }
@@ -420,12 +511,19 @@ impl Port for MockAv {
                     is_local_video: self.is_local,
                     desired_rate: self.desired_rate,
                     current: self.current,
+                    raw_item_time: self.last_raw_item_time,
                     duration: self.meta.duration,
                     did_play_to_end: self.ended,
                     now: self.now,
                 }) {
                     StallAction::Recreate => {
                         self.recreate = true;
+                        self.resume_at = Some(recreate_resume_time(
+                            0.0,
+                            self.current,
+                            self.playback_floor.map(PlaybackFloor::target),
+                            self.shown_since_seek,
+                        ));
                         return false;
                     }
                     StallAction::Nudge | StallAction::None => {}
@@ -537,7 +635,10 @@ fn second_player_does_not_restart_loop_on_frame_zero_while_first_stays_paused() 
     assert_eq!(c2.state(), PlayerState::Playing);
     assert_eq!(c2.time, 0.0);
     let restart_seq = av2.seek_seq;
-    assert_eq!(av2.complete_seek(restart_seq, true, 0.0), SeekDecision::Done { play_after: Some(1.0) });
+    assert_eq!(
+        av2.complete_seek(restart_seq, true, 0.0),
+        SeekDecision::Done { play_after: Some(1.0), floor: 0.0, drifted: false }
+    );
 
     // Non-looping player experiencing the same startup rate == 0 never prematurely hits Ended.
     let mut c3 = Control { kind: Kind::Video, looping: false, ..Control::default() };
@@ -605,7 +706,7 @@ fn seek_on_create_then_play_holds_target_suppresses_frame_zero_and_retries_short
     // Retry lands accurately at 3.43: deferred playback starts now.
     assert_eq!(
         av.complete_seek(seq, true, 3.43),
-        SeekDecision::Done { play_after: Some(1.0) }
+        SeekDecision::Done { play_after: Some(1.0), floor: 3.43, drifted: false }
     );
     assert_eq!(av.rate_calls, vec![1.0]);
 
@@ -651,4 +752,218 @@ fn frozen_local_video_signals_recreate_after_stall_delay_even_when_waiting_or_pl
     let _ = turn(&mut c, &mut av, now);
     assert!(av.recreate, "frozen local video must trigger in-place AVPlayer recreation");
     assert_eq!(c.state(), PlayerState::Playing);
+}
+
+fn step_pull(c: &mut Control, av: &mut MockAv, now: &mut Instant, dt_ms: u64, current: f64, item_time: f64) {
+    *now += Duration::from_millis(dt_ms);
+    av.now = *now;
+    av.current = current;
+    av.item_time = item_time;
+    let _ = turn(c, av, *now);
+}
+
+#[test]
+fn issue_4221_exact_seek_while_playing_holds_target_through_preroll_without_recreating() {
+    let mut now = rune_core::time::now();
+    let mut c = Control { kind: Kind::Video, ..Control::default() };
+    let mut av = MockAv::new(120.0, now);
+    av.meta.frame = Some(1.0 / 59.94);
+
+    // Play to 0.93 s, then issue exact forward seek 0.93 -> 5.93 while playing (#4221 trace).
+    step(&mut c, Event::Play);
+    (av.paused, av.rate, av.next_frame) = (false, 1.0, Some(0.923));
+    step_pull(&mut c, &mut av, &mut now, 0, 0.93, 0.93);
+    step(&mut c, Event::Seek { to: 5.93, exact: true });
+    step_pull(&mut c, &mut av, &mut now, 16, 0.93, 0.93);
+    let (seq, rates_before) = (av.seek_seq, av.rate_calls.len());
+    assert_eq!(av.seek_calls, vec![(5.93, true)]);
+
+    // Seek completes at 5.93; timebase anchors ~2.54 s ahead so itemTimeForHostTime starts at 3.388.
+    now += Duration::from_millis(90);
+    av.now = now;
+    assert_eq!(
+        av.complete_seek(seq, true, 5.93),
+        SeekDecision::Done { play_after: Some(1.0), floor: 5.93, drifted: false }
+    );
+    (av.paused, av.rate, av.next_frame) = (false, 1.0, Some(5.923));
+    step_pull(&mut c, &mut av, &mut now, 40, 5.93, 3.388);
+    assert_eq!(c.presented, Some(5.923));
+    assert!((c.time - 5.93).abs() < 1e-6, "time() dipped to {}", c.time);
+    assert!(!c.is_seeking());
+
+    // Poll every 50 ms across the full 2.54 s preroll ramp (far past STALL_RECREATE_DELAY).
+    let mut raw = 3.388;
+    while raw + 0.05 < 5.93 {
+        raw += 0.05;
+        step_pull(&mut c, &mut av, &mut now, 50, 5.93, raw);
+        assert!(!av.recreate, "must not recreate during active ramp at raw={raw:.3}");
+        assert_eq!(av.seek_calls.len(), 1, "must never issue a backwards seek");
+        assert_eq!(av.rate_calls.len(), rates_before + 1, "must not nudge while ramping");
+        assert!((c.time - 5.93).abs() < 1e-6, "time() dipped during ramp at raw={raw:.3}: {}", c.time);
+        assert_eq!(c.presented, Some(5.923));
+    }
+
+    // Once clocks catch up past 5.93, floor clears and playback advances smoothly.
+    av.next_frame = Some(5.956);
+    step_pull(&mut c, &mut av, &mut now, 50, 5.96, 5.97);
+    assert!(av.playback_floor.is_none());
+    assert!((c.time - 5.97).abs() < 1e-6);
+    assert_eq!(c.presented, Some(5.956));
+}
+
+#[test]
+fn issue_4221_negative_crossing_and_lagging_current_never_step_backwards() {
+    let mut now = rune_core::time::now();
+    // 1) Models [3.25..4.98] of #4221: target 1.641, raw ramps -0.86 across 0.0 -> 0.127 -> 0.916.
+    let mut c = Control { kind: Kind::Video, ..Control::default() };
+    let mut av = MockAv::new(120.0, now);
+    step(&mut c, Event::Seek { to: 1.641, exact: true });
+    step(&mut c, Event::Play);
+    let _ = turn(&mut c, &mut av, now);
+    let seq = av.seek_seq;
+    let _ = av.complete_seek(seq, true, 1.641);
+    (av.paused, av.rate, av.next_frame) = (false, 1.0, Some(1.635));
+    for raw in [-0.86, -0.40, -0.03, 0.0, 0.127, 0.50, 0.916, 1.40, 1.60] {
+        step_pull(&mut c, &mut av, &mut now, 120, 1.641, raw);
+        assert!(!av.recreate, "negative-to-positive ramp must not recreate at raw={raw}");
+        assert!((c.time - 1.641).abs() < 1e-6, "time() dropped at raw={raw}: {}", c.time);
+    }
+    step_pull(&mut c, &mut av, &mut now, 80, 1.68, 1.69);
+    assert!((c.time - 1.69).abs() < 1e-6);
+
+    // 2) Even if currentTime() ITSELF dips to 3.388 -> 3.715 while pres=5.923: backwards jump
+    // never resets `recreates`, climbing never recreates, and freezing mid-ramp recreates at 5.93.
+    let mut c2 = Control { kind: Kind::Video, ..Control::default() };
+    let mut av2 = MockAv::new(120.0, now);
+    av2.pending_recreates = 1;
+    step(&mut c2, Event::Seek { to: 5.93, exact: true });
+    step(&mut c2, Event::Play);
+    let _ = turn(&mut c2, &mut av2, now);
+    let seq2 = av2.seek_seq;
+    let _ = av2.complete_seek(seq2, true, 5.93);
+    (av2.paused, av2.rate, av2.next_frame) = (false, 1.0, Some(5.923));
+    for cur in [3.388, 3.550, 3.715] {
+        step_pull(&mut c2, &mut av2, &mut now, 160, cur, cur);
+        assert!(!av2.recreate);
+        assert_eq!(av2.stalls.recreates(), 1, "backwards drop must not reset recreate budget");
+        assert!((c2.time - 5.93).abs() < 1e-6);
+    }
+    now += STALL_RECREATE_DELAY;
+    av2.now = now;
+    let _ = turn(&mut c2, &mut av2, now);
+    assert!(av2.recreate);
+    av2.apply_recreate(&mut c2);
+    assert!((c2.time - 5.93).abs() < 1e-6, "recreate must preserve 5.93, got {}", c2.time);
+    step_pull(&mut c2, &mut av2, &mut now, 16, 0.0, 0.0);
+    assert_eq!(av2.seek_calls.last().copied(), Some((5.93, true)));
+    assert_eq!(av2.stalls.recreates(), MAX_STALL_RECREATES);
+}
+
+#[test]
+fn issue_4176_resume_handoff_negative_preroll_and_paused_kept_kick() {
+    let mut now = rune_core::time::now();
+    // 1) New Player: seek(3.40) -> 0.4 s dwell -> play() -> stall at lagging 0.90 recreates at 3.40.
+    let mut c = Control { kind: Kind::Video, ..Control::default() };
+    let mut av = MockAv::new(71.0, now);
+    step(&mut c, Event::Seek { to: 3.40, exact: true });
+    let _ = turn(&mut c, &mut av, now);
+    step(&mut c, Event::Play);
+    step_pull(&mut c, &mut av, &mut now, 400, 0.0, 0.0);
+    let seq = av.seek_seq;
+    let _ = av.complete_seek(seq, true, 3.40);
+    (av.paused, av.rate, av.next_frame) = (false, 1.0, Some(3.40));
+    step_pull(&mut c, &mut av, &mut now, 16, 3.40, 0.90);
+    assert!((c.time - 3.40).abs() < 1e-6);
+    now += STALL_RECREATE_DELAY;
+    av.now = now;
+    let _ = turn(&mut c, &mut av, now);
+    assert!(av.recreate);
+    av.apply_recreate(&mut c);
+    assert!((c.time - 3.40).abs() < 1e-6);
+    step_pull(&mut c, &mut av, &mut now, 16, 0.0, 0.0);
+    assert_eq!(av.seek_calls, vec![(3.40, true), (3.40, true)]);
+
+    // 2) First play at handoff from 0.0 with negative preroll (-0.90 -> 0.0 -> 0.05): no recreate.
+    let mut c0 = Control { kind: Kind::Video, ..Control::default() };
+    let mut av0 = MockAv::new(71.0, now);
+    step(&mut c0, Event::Play);
+    (av0.paused, av0.rate, av0.next_frame) = (false, 1.0, Some(0.0));
+    step_pull(&mut c0, &mut av0, &mut now, 0, 0.0, -0.90);
+    for i in 1..=9 {
+        step_pull(&mut c0, &mut av0, &mut now, 100, 0.0, -0.90 + 0.10 * f64::from(i));
+        assert!(!av0.recreate, "negative preroll countdown step {i} must not recreate");
+    }
+    step_pull(&mut c0, &mut av0, &mut now, 50, 0.05, 0.05);
+    assert!((c0.time - 0.05).abs() < 1e-6);
+
+    // 3) Kept paused player resumed at 3.40: installs resume floor, recreates at 3.40 if frozen.
+    let mut ck = Control { kind: Kind::Video, ..Control::default() };
+    let mut avk = MockAv::new(15.0, now);
+    step(&mut ck, Event::Play);
+    (avk.paused, avk.rate, avk.next_frame) = (false, 1.0, Some(3.40));
+    step_pull(&mut ck, &mut avk, &mut now, 0, 3.40, 3.40);
+    step(&mut ck, Event::Pause);
+    step_pull(&mut ck, &mut avk, &mut now, 16, 3.40, 3.40);
+    step(&mut ck, Event::Play);
+    (avk.paused, avk.rate) = (false, 1.0);
+    step_pull(&mut ck, &mut avk, &mut now, 16, 3.40, 0.90);
+    assert!((ck.time - 3.40).abs() < 1e-6);
+    now += STALL_RECREATE_DELAY;
+    avk.now = now;
+    let _ = turn(&mut ck, &mut avk, now);
+    assert!(avk.recreate);
+    avk.apply_recreate(&mut ck);
+    assert!((ck.time - 3.40).abs() < 1e-6);
+}
+
+#[test]
+fn floor_query_selection_backward_seek_early_unlock_and_preroll_cap() {
+    assert!(should_use_current_for_query(None, Some(5.93), false));
+    assert!(should_use_current_for_query(Some(-0.5), Some(1.64), false));
+    assert!(!should_use_current_for_query(Some(3.30), Some(3.33), false));
+    assert!(should_use_current_for_query(Some(3.388), Some(5.93), true));
+    assert!(!should_use_current_for_query(Some(5.95), Some(5.93), true));
+
+    // Drifted exact seek unlocks after 2 distinct forward-advancing decoded frames; accurate stays locked.
+    let mut drifted = PlaybackFloor::new(5.93, true).unwrap();
+    assert!(!drifted.note_frame(4.00) && !drifted.note_frame(4.00) && !drifted.note_frame(4.03));
+    assert!(drifted.note_frame(4.07));
+    let mut exact = PlaybackFloor::new(5.93, false).unwrap();
+    assert!(!exact.note_frame(5.923) && !exact.clocks_caught_up(Some(5.92), Some(5.93)));
+    assert!(exact.clocks_caught_up(Some(5.93), Some(5.93)));
+
+    // Backward seek replaces old higher floor cleanly.
+    let mut now = rune_core::time::now();
+    let mut c = Control { kind: Kind::Video, ..Control::default() };
+    let mut av = MockAv::new(60.0, now);
+    step(&mut c, Event::Play);
+    (av.paused, av.rate) = (false, 1.0);
+    step_pull(&mut c, &mut av, &mut now, 0, 10.0, 10.0);
+    step(&mut c, Event::Seek { to: 2.0, exact: true });
+    step_pull(&mut c, &mut av, &mut now, 16, 10.0, 10.0);
+    let seq = av.seek_seq;
+    let _ = av.complete_seek(seq, true, 2.0);
+    (av.paused, av.rate) = (false, 1.0);
+    step_pull(&mut c, &mut av, &mut now, 16, 2.0, -0.5);
+    assert!((c.time - 2.0).abs() < 1e-6);
+
+    // MAX_PREROLL_GRACE bounds runaway negative clocks so recovery still fires.
+    let (mut tracker, t0) = (StallTracker::default(), now);
+    tracker.note_start(0.0, t0);
+    for i in 0..40u64 {
+        let a = tracker.observe(StallSample {
+            is_local_video: true, desired_rate: 1.0, current: 0.0,
+            raw_item_time: Some(-100.0 + i as f64 * 0.1), duration: 60.0,
+            did_play_to_end: false, now: t0 + Duration::from_millis(i * 100),
+        });
+        assert_eq!(a, StallAction::None);
+    }
+    let after = t0 + MAX_PREROLL_GRACE + STALL_RECREATE_DELAY + Duration::from_millis(100);
+    assert_eq!(
+        tracker.observe(StallSample {
+            is_local_video: true, desired_rate: 1.0, current: 0.0, raw_item_time: Some(-90.0),
+            duration: 60.0, did_play_to_end: false, now: after,
+        }),
+        StallAction::Recreate
+    );
 }
