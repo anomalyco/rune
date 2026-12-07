@@ -27,6 +27,14 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - Handle-based dialogs launch `ACTION_OPEN_DOCUMENT` (single or multi-select with filter extensions mapped to MIME types) or `ACTION_CREATE_DOCUMENT` (with the suggested file name).
   - Picked `content://` URIs are wrapped in `FileHandle::from_provider` backed by `ContentResolver.openFileDescriptor(..).detachFd()`, streaming directly through `std::fs::File` without copying into app cache.
   - Path-based dialogs (`open_file`, `open_files`, `save_file`, `open_folder`) are refused with a `FileDialogError`. Embedding hosts with their own `Activity` set `RuneView.onDocumentPick` and hand the result back via `onDocumentPickActivityResult` or `deliverDocumentPick`.
+- **User-presence / biometric prompt (`Tx::request_user_presence`)**:
+  - AndroidX-free host helper (`RuneUserPresence`) wired automatically by `RuneActivity`:
+    - **API 30+**: `BiometricPrompt` with `setAllowedAuthenticators(BIOMETRIC_STRONG | DEVICE_CREDENTIAL)` when `allow_device_credential` is `true` (omitting `setNegativeButton`, which Android rejects alongside device credentials), or `BIOMETRIC_STRONG` plus `setNegativeButton` otherwise.
+    - **API 29**: `BiometricPrompt` with `setDeviceCredentialAllowed(true)` (omitting `setNegativeButton`) when allowed, or biometric plus `setNegativeButton` otherwise.
+    - **API 28**: `BiometricPrompt` (with `setNegativeButton`) for biometric-only requests, and `KeyguardManager.createConfirmDeviceCredentialIntent` via `onActivityResult` when `allow_device_credential` is `true`.
+    - **API 26–27**: `KeyguardManager.createConfirmDeviceCredentialIntent` when `allow_device_credential` is `true`; biometric-only requests return `UserPresenceError::Unavailable` instead of silently downgrading.
+  - Active `BiometricPrompt` requests cancel on `onPause()` and `onDestroy()` (pending API 26–28 `KeyguardManager` activity results survive the pause caused by launching the system credential screen and cancel on `onDestroy()`). Results are request-id fenced on both sides.
+  - Embedding hosts with their own `Activity` set `RuneView.onUserPresence` and deliver answers via `deliverUserPresenceSuccess`, `deliverUserPresenceCancelled`, `deliverUserPresenceUnavailable`, `deliverUserPresenceNotEnrolled`, `deliverUserPresenceLockedOut`, `deliverUserPresenceFailed`, or `onUserPresenceActivityResult`.
 - **Insets and Back**:
   - Hardware system bars and display cutouts map to `Cx::safe_area()` (`[top, right, bottom, left]` in dp).
   - Soft keyboard overlap maps separately to `Cx::keyboard_inset()` (dp from bottom) so `El::on_edge_drag` bands stay bound to hardware chrome while views can pad by `cx.safe_area()[2].max(cx.keyboard_inset())` and focused text fields auto-scroll above the keyboard.
@@ -93,6 +101,16 @@ Plain text, HTML, sensitive secret copy, and image paste work out of the box. To
 ```
 
 When packaging directly with `aapt2` without Gradle, substitute your manifest `package` name for `${applicationId}` (for example `dev.rune.hello.rune.clipboard`). Apps that omit the `<provider>` entry receive `CopyImageError::Failed` on image copy without crashing or modifying the existing clipboard.
+
+### Biometric authentication (`USE_BIOMETRIC`)
+
+Apps that call `Tx::request_user_presence` should declare the normal `USE_BIOMETRIC` permission in `AndroidManifest.xml` (required by `BiometricPrompt` on API 28+):
+
+```xml
+<uses-permission android:name="android.permission.USE_BIOMETRIC" />
+```
+
+Without this permission, `BiometricPrompt` throws a `SecurityException` which Rune reports as `UserPresenceError::Failed`. On desktop, iOS, and web, `Tx::request_user_presence` returns `UserPresenceError::Unavailable` in v1.
 
 ### Translucent surfaces
 

@@ -61,6 +61,7 @@ impl HostedWindow {
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
+        self.app.cancel_user_presence();
         self.app.rt_mut().shell_request = None;
         let _ = self.app.rt_mut().take_user_close_request();
         self.life.finish();
@@ -141,6 +142,7 @@ impl WindowPool {
             w.app.cancel_popups();
             w.app.cancel_file_dialogs();
             w.app.cancel_shares();
+            w.app.cancel_user_presence();
             w.app.rt_mut().shell_request = None;
             let _ = w.app.rt_mut().take_user_close_request();
             if !w.app.keep_visible_during_quit_cleanup() {

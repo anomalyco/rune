@@ -90,6 +90,8 @@ pub(crate) trait Member {
     fn file_dialog_open(&self) -> bool;
     fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError>;
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError>;
+    fn user_presence_open(&self) -> bool;
+    fn resolve_user_presence(&mut self, result: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError>;
     /// Draws its frame into `slot`, `px` device pixels.
     fn render(&mut self, gpu: &Gpu, slot: &Slot, px: (u32, u32), dt: f64, update_ms: f64, frame_start: Instant) -> Result<(), String>;
     fn flush_interaction(&mut self);
@@ -138,6 +140,7 @@ impl dyn DesktopApp + '_ {
     fn cancel_popups(&mut self) { self.driver(|rt, app| rt.cancel_popups(app)); }
     fn cancel_file_dialogs(&mut self) { self.driver(|rt, app| rt.cancel_file_dialogs(app)); }
     fn cancel_shares(&mut self) { self.driver(|rt, app| rt.cancel_shares(app)); }
+    fn cancel_user_presence(&mut self) { self.driver(|rt, app| rt.cancel_user_presence(app)); }
     fn open_popup_headless(&mut self) { self.driver(|rt, app| rt.open_popup_headless(app)); }
     fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
         self.driver(|rt, app| rt.resolve_popup(app, picked))
@@ -487,6 +490,7 @@ impl Window {
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
+        self.app.cancel_user_presence();
         self.app.rt_mut().cancel_pointer();
         self.publish();
     }
@@ -510,6 +514,7 @@ impl Window {
             self.app.cancel_popups();
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
+            self.app.cancel_user_presence();
             self.life.finish();
         }
     }

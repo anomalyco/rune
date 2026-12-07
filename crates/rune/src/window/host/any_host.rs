@@ -432,6 +432,7 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.user_presence_cancel();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.cancel_wayland_activation();
@@ -453,6 +454,7 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.user_presence_cancel();
     }
 
     fn reopen_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, has_visible_windows: bool) -> bool {
@@ -649,6 +651,7 @@ impl Host {
         if !self.win.as_ref().is_some_and(|w| self.life.shown() || w.first_frame.revealing()) {
             self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
             self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+            self.app.rt_mut().refuse_user_presence();
         }
         self.hidden_input(event_loop);
         self.a11y_turn();

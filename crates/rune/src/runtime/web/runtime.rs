@@ -150,7 +150,7 @@ impl RuntimeCore {
     fn web_needs_event(action: &Action) -> bool {
         matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
             | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
-            | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::Key { .. }
+            | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::UserPresence(..) | Action::Key { .. }
             | Action::KeyUp(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur
             | Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)))
     }
@@ -189,7 +189,7 @@ impl RuntimeCore {
         if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
             || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty()
                 || cold.copy.is_some() || cold.paste || !cold.clipboard_reads.is_empty() || !cold.primary_selection_reads.is_empty() || !cold.clipboard_formats_reads.is_empty() || !cold.clipboard_format_reads.is_empty() || !cold.primary_format_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty()
-                || !cold.open_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
+                || !cold.open_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
             return None;
         }
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }

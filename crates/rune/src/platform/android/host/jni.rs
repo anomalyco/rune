@@ -21,7 +21,7 @@ use crate::platform::android::input::{self, TextInputAction};
 use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
-use crate::platform::android::{a11y, document, haptics, logcat, selection_jni};
+use crate::platform::android::{a11y, document, haptics, logcat, presence_jni, selection_jni};
 use crate::{Key, KeyEvent};
 
 use super::emit::dispatch;
@@ -67,6 +67,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
             jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
             jni_method(c"nativeFilePickError", c"(JLjava/lang/String;)V", document::native_file_pick_error as *const () as *mut c_void),
+            jni_method(c"nativeUserPresenceResult", c"(JILjava/lang/String;)V", presence_jni::native_user_presence_result as *const () as *mut c_void),
         ];
         methods.extend(input::jni::native_methods());
         methods.extend(a11y::native_methods());
@@ -128,6 +129,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
         let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
         let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
+        let start_user_presence = get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
         if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
         if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
@@ -150,6 +152,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
             cancel_a11y_wake,
             api_level,
             start_document_pick,
+            start_user_presence,
             open_document_fd,
             update_selection_ui,
             set_surface_translucent,
@@ -164,6 +167,19 @@ pub(crate) fn deliver_file_pick_from_jni(env: *mut JNIEnv, id: u64, answer: Pick
         }
     });
     let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+}
+
+pub(crate) fn deliver_user_presence_from_jni(
+    env: *mut JNIEnv,
+    id: u64,
+    result: crate::UserPresenceResult,
+) {
+    HOST.with(|slot| {
+        if let Some(host) = slot.borrow_mut().as_mut() {
+            host.stack.deliver_user_presence(id, result);
+        }
+    });
+    dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
 }
 
 pub(crate) fn deliver_text_input(env: *mut JNIEnv, action: TextInputAction) -> bool {

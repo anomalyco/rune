@@ -39,6 +39,7 @@ pub(super) mod share;
 pub(super) mod titlebar;
 pub(super) mod touch;
 pub(super) mod touch_machine;
+pub(super) mod user_presence;
 
 /// Result of routing a logical key press through handlers and built-in fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

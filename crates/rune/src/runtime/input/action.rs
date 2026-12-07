@@ -101,6 +101,8 @@ pub(in crate::runtime) enum Action {
     FileDialog(u64, crate::file_dialog::DialogOutcome),
     /// A `Tx::share` callback and what the share sheet answered.
     Shared(crate::share::DoneFn, crate::ShareResult),
+    /// A `Tx::request_user_presence` callback's id and outcome.
+    UserPresence(u64, crate::UserPresenceResult),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
     /// A `Tx::capture_frame*` callback's id and captured pixels.
@@ -553,6 +555,7 @@ impl RuntimeCore {
                 true
             }
             Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
+            Action::UserPresence(id, result) => self.run_user_presence(app, id, result, one),
             Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
             Action::CopyImageDone(id, result) => {
                 if let Some(f) = self.edit.take_copy_image_callback(id) {

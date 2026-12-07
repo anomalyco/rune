@@ -56,6 +56,7 @@ pub mod taskbar;
 pub mod text;
 pub mod tooling;
 pub mod tray;
+pub mod user_presence;
 
 pub(crate) use input::cursor;
 #[cfg(not(target_arch = "wasm32"))]
@@ -706,6 +707,7 @@ pub use video::MediaInfo;
 pub use video::MediaRequest;
 pub use video::MediaSource;
 pub use video::Player;
+pub use user_presence::{UserPresenceError, UserPresenceOptions, UserPresenceResult};
 pub use video::PlayerState;
 pub use video::Thumbnail;
 pub use video::ThumbnailPrecision;

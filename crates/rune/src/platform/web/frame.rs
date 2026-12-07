@@ -125,6 +125,7 @@ impl Running {
     fn apply_frame_requests(&mut self, window: &Window) {
         let rt = self.app.rt_mut();
         super::file_dialog::flush(rt, &self.input.handle);
+        rt.refuse_user_presence();
         if rt.share_requested() {
             let shared = self.shared.clone();
             if let Some(shown) = rt.take_share(std::sync::Arc::new(move || shared.wake_app())) {

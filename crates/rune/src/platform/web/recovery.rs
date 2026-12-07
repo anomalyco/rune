@@ -33,6 +33,7 @@ impl Running {
         rt.cancel_timer_frame();
         rt.refuse_file_dialog("the GPU device was lost");
         rt.refuse_share("the GPU device was lost");
+        rt.refuse_user_presence();
         let _ = rt.pointer_lock_lost();
         input::cancel_ime(&self.input.handle);
         input::hide_menu(&self.input.handle);

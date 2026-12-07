@@ -104,6 +104,25 @@ open class RuneView(
      */
     var onDocumentPick: ((requestId: Long, intent: Intent) -> Unit)? = null
 
+    /**
+     * Optional launcher for OS user-presence / biometric verification (`Tx::request_user_presence`).
+     *
+     * [RuneActivity] wires this automatically. An embedding host with its own [Activity] sets
+     * this callback and forwards the outcome back via [deliverUserPresenceSuccess],
+     * [deliverUserPresenceCancelled], [deliverUserPresenceUnavailable],
+     * [deliverUserPresenceNotEnrolled], [deliverUserPresenceLockedOut],
+     * [deliverUserPresenceFailed], or [onUserPresenceActivityResult].
+     *
+     * Note: `cancelLabel` is always `null` when `allowDeviceCredential` is `true` because Android
+     * API 29+ `BiometricPrompt` forbids `setNegativeButton` alongside device-credential fallback.
+     */
+    var onUserPresence: ((
+        requestId: Long,
+        reason: String,
+        cancelLabel: String?,
+        allowDeviceCredential: Boolean,
+    ) -> Unit)? = null
+
     init {
         System.loadLibrary(libName)
         clipboard = RuneClipboard.getOrCreate(context)
@@ -769,6 +788,68 @@ open class RuneView(
         nativeFilePickError(requestId, message)
     }
 
+    /** Called by Rust (UI thread) when the app invokes `Tx::request_user_presence`. */
+    fun startUserPresence(
+        requestId: Long,
+        reason: String,
+        cancelLabel: String?,
+        allowDeviceCredential: Boolean,
+    ) {
+        val launcher = onUserPresence
+        if (launcher == null) {
+            nativeUserPresenceResult(requestId, USER_PRESENCE_UNAVAILABLE, null)
+            return
+        }
+        try {
+            launcher(requestId, reason, cancelLabel, allowDeviceCredential)
+        } catch (t: Throwable) {
+            nativeUserPresenceResult(
+                requestId,
+                USER_PRESENCE_FAILED,
+                t.message ?: t.javaClass.simpleName,
+            )
+        }
+    }
+
+    /** Forwards a `KeyguardManager.createConfirmDeviceCredentialIntent` activity result. */
+    fun onUserPresenceActivityResult(requestId: Long, resultCode: Int) {
+        if (resultCode == Activity.RESULT_OK) {
+            deliverUserPresenceSuccess(requestId)
+        } else {
+            deliverUserPresenceCancelled(requestId)
+        }
+    }
+
+    /** Delivers successful user-presence verification for [requestId] back to Rust. */
+    fun deliverUserPresenceSuccess(requestId: Long) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_OK, null)
+    }
+
+    /** Delivers `UserPresenceError::Unavailable` for [requestId] back to Rust. */
+    fun deliverUserPresenceUnavailable(requestId: Long) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_UNAVAILABLE, null)
+    }
+
+    /** Delivers `UserPresenceError::NotEnrolled` for [requestId] back to Rust. */
+    fun deliverUserPresenceNotEnrolled(requestId: Long) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_NOT_ENROLLED, null)
+    }
+
+    /** Delivers `UserPresenceError::Cancelled` for [requestId] back to Rust. */
+    fun deliverUserPresenceCancelled(requestId: Long) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_CANCELLED, null)
+    }
+
+    /** Delivers `UserPresenceError::LockedOut` for [requestId] back to Rust. */
+    fun deliverUserPresenceLockedOut(requestId: Long) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_LOCKED_OUT, null)
+    }
+
+    /** Delivers `UserPresenceError::Failed` with [message] for [requestId] back to Rust. */
+    fun deliverUserPresenceFailed(requestId: Long, message: String) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_FAILED, message)
+    }
+
     private fun queryDisplayName(uri: Uri): String {
         try {
             context.applicationContext.contentResolver.query(
@@ -884,6 +965,7 @@ open class RuneView(
     )
     private external fun nativeFilePickCancelled(requestId: Long)
     private external fun nativeFilePickError(requestId: Long, message: String)
+    private external fun nativeUserPresenceResult(requestId: Long, status: Int, message: String?)
     private external fun nativeCommitText(text: String)
     private external fun nativeSetComposingText(text: String, newCursorPosition: Int)
     private external fun nativeSetComposingRegion(start: Int, end: Int)
@@ -943,5 +1025,11 @@ open class RuneView(
         private const val FLAG_CANCELED: Int = 0x20
         private const val FLAG_SCREEN_READER_FOCUSABLE = 1 shl 0
         private const val FLAG_HEADING = 1 shl 1
+        private const val USER_PRESENCE_OK = 0
+        private const val USER_PRESENCE_UNAVAILABLE = 1
+        private const val USER_PRESENCE_NOT_ENROLLED = 2
+        private const val USER_PRESENCE_CANCELLED = 3
+        private const val USER_PRESENCE_LOCKED_OUT = 4
+        private const val USER_PRESENCE_FAILED = 5
     }
 }

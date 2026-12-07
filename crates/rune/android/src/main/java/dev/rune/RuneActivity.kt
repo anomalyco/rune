@@ -33,6 +33,7 @@ open class RuneActivity : Activity() {
     private var lastDark: Boolean = false
     private var backCallback: Any? = null
     private var pendingPickRequestId: Long? = null
+    private lateinit var userPresence: RuneUserPresence
 
     /** Override to supply the Rust cdylib name without manifest meta-data. */
     protected open fun nativeLibraryName(): String {
@@ -67,8 +68,12 @@ open class RuneActivity : Activity() {
         configureEdgeToEdge()
         lastDark = isDark(resources.configuration)
         runeView = RuneView(this, nativeLibraryName())
+        userPresence = RuneUserPresence(this, runeView, REQUEST_CODE_USER_PRESENCE)
         runeView.onDocumentPick = { requestId, intent ->
             launchDocumentPicker(requestId, intent)
+        }
+        runeView.onUserPresence = { requestId, reason, cancelLabel, allowDeviceCredential ->
+            launchUserPresence(requestId, reason, cancelLabel, allowDeviceCredential)
         }
         setContentView(runeView)
         actionBar?.hide()
@@ -93,6 +98,7 @@ open class RuneActivity : Activity() {
     }
 
     override fun onPause() {
+        userPresence.onPause()
         runeView.onPause()
         super.onPause()
     }
@@ -127,9 +133,22 @@ open class RuneActivity : Activity() {
         }
     }
 
+    /** Starts a biometric or device-credential user-presence prompt on behalf of [runeView]. */
+    protected open fun launchUserPresence(
+        requestId: Long,
+        reason: String,
+        cancelLabel: String?,
+        allowDeviceCredential: Boolean,
+    ) {
+        userPresence.launch(requestId, reason, cancelLabel, allowDeviceCredential)
+    }
+
     @Suppress("DEPRECATION")
     @Deprecated("Deprecated in Android 11; used to keep dev.rune free of AndroidX dependencies.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (userPresence.onActivityResult(requestCode, resultCode)) {
+            return
+        }
         if (requestCode == REQUEST_CODE_DOCUMENT_PICK) {
             val requestId = pendingPickRequestId
             pendingPickRequestId = null
@@ -170,6 +189,7 @@ open class RuneActivity : Activity() {
             }
             backCallback = null
         }
+        userPresence.onDestroy()
         runeView.onDestroy()
         super.onDestroy()
     }
@@ -178,5 +198,6 @@ open class RuneActivity : Activity() {
         const val META_LIB_NAME: String = "dev.rune.lib_name"
         const val DEFAULT_LIB_NAME: String = "rune_app"
         private const val REQUEST_CODE_DOCUMENT_PICK: Int = 0x5255
+        private const val REQUEST_CODE_USER_PRESENCE: Int = 0x5256
     }
 }
