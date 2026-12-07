@@ -247,7 +247,9 @@ pub fn sleep(wait: Duration) {
 
 /// Starts the web's task fibers: from here on, task work runs where [`wait`] can suspend it.
 /// Call it from a `#[wasm_bindgen(jspi)]` export (an app's entry), before the app runs; outside
-/// one, nothing changes and the work runs as before, unable to wait.
+/// one — or when the `jspi` feature is disabled or `target_feature = "atomics"` is set — this is
+/// a no-op and task work stays on 8 ms timer slices with [`can_wait`] returning `false` and
+/// [`wait`] returning `None`.
 #[cfg(target_arch = "wasm32")]
 pub fn start_runners() {
     web::start_runners();
