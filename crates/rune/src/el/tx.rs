@@ -75,7 +75,7 @@ pub struct Tx {
     pub(crate) focused: Option<Box<str>>,
     /// `Tx::text_focused`.
     pub(crate) text_focused: bool,
-    /// Full tree path of the focused element, for [`Tx::focus_within`].
+    /// Full tree path of the focused element, for [`Tx::focused_path`] and [`Tx::focus_within`].
     pub(crate) focused_path: Option<Box<str>>,
     /// Focused inline link id (when focus sits on a [`Link`](crate::Link)), for [`Tx::focus_within`].
     pub(crate) focused_link: Option<Box<str>>,
