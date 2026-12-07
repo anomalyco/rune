@@ -1,0 +1,297 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use super::prewarm::{DEFAULT_FORMAT, PrewarmSlot, select_android_prewarm_gpu};
+
+struct DropCounter {
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn prewarm_slot_idle_take_and_wait_return_immediately() {
+    let slot: PrewarmSlot<Arc<u32>, u32> = PrewarmSlot::new();
+    slot.wait_gpu();
+    let gpu = Arc::new(1);
+    assert!(slot.take_renderer(|g| Arc::ptr_eq(g, &gpu), DEFAULT_FORMAT, false).is_none());
+}
+
+#[test]
+fn prewarm_slot_begin_start_is_idempotent() {
+    let slot: PrewarmSlot<Arc<u32>, u32> = PrewarmSlot::new();
+    assert!(slot.begin_start());
+    assert!(!slot.begin_start(), "second call while building must be a no-op");
+    slot.run_worker(|| Some(Arc::new(7)), |_, _| Some(42));
+    assert!(!slot.begin_start(), "call after ready must be a no-op");
+    slot.discard();
+    assert!(!slot.begin_start(), "call after discard must be a no-op");
+}
+
+#[test]
+fn prewarm_slot_matches_default_format_and_same_gpu_exactly_once() {
+    let slot: PrewarmSlot<Arc<u32>, u32> = PrewarmSlot::new();
+    let gpu = Arc::new(11);
+    assert!(slot.begin_start());
+    let g_clone = Arc::clone(&gpu);
+    slot.run_worker(move || Some(g_clone), |_, fmt| {
+        assert_eq!(fmt, DEFAULT_FORMAT);
+        Some(99)
+    });
+
+    assert_eq!(
+        slot.take_renderer(|g| Arc::ptr_eq(g, &gpu), DEFAULT_FORMAT, false),
+        Some(99)
+    );
+    assert_eq!(Arc::strong_count(&gpu), 1, "slot must not retain an extra Arc<Gpu> after take");
+    assert_eq!(
+        slot.take_renderer(|g| Arc::ptr_eq(g, &gpu), DEFAULT_FORMAT, false),
+        None,
+        "prewarmed renderer is consumed once"
+    );
+}
+
+#[test]
+fn prewarm_slot_discards_ready_renderer_on_format_mismatch() {
+    let slot: PrewarmSlot<Arc<u32>, DropCounter> = PrewarmSlot::new();
+    let gpu = Arc::new(1);
+    let drops = Arc::new(AtomicUsize::new(0));
+    assert!(slot.begin_start());
+    let g = Arc::clone(&gpu);
+    let d = Arc::clone(&drops);
+    slot.run_worker(move || Some(g), move |_, _| Some(DropCounter { drops: d }));
+
+    let taken = slot.take_renderer(
+        |w| Arc::ptr_eq(w, &gpu),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        false,
+    );
+    assert!(taken.is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "mismatched renderer must be dropped cleanly");
+    assert!(slot.take_renderer(|w| Arc::ptr_eq(w, &gpu), DEFAULT_FORMAT, false).is_none());
+}
+
+#[test]
+fn prewarm_slot_discards_ready_renderer_on_gpu_mismatch_and_gpu_loss() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let slot1: PrewarmSlot<Arc<u32>, DropCounter> = PrewarmSlot::new();
+    let gpu_a = Arc::new(1);
+    let gpu_b = Arc::new(2);
+    assert!(slot1.begin_start());
+    let ga = Arc::clone(&gpu_a);
+    let d1 = Arc::clone(&drops);
+    slot1.run_worker(move || Some(ga), move |_, _| Some(DropCounter { drops: d1 }));
+    assert!(slot1.take_renderer(|w| Arc::ptr_eq(w, &gpu_b), DEFAULT_FORMAT, false).is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    let slot2: PrewarmSlot<Arc<u32>, DropCounter> = PrewarmSlot::new();
+    assert!(slot2.begin_start());
+    let ga2 = Arc::clone(&gpu_a);
+    let d2 = Arc::clone(&drops);
+    slot2.run_worker(move || Some(ga2), move |_, _| Some(DropCounter { drops: d2 }));
+    assert!(slot2.take_renderer(|w| Arc::ptr_eq(w, &gpu_a), DEFAULT_FORMAT, true).is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn prewarm_slot_waits_for_inflight_matching_renderer() {
+    let slot = Arc::new(PrewarmSlot::<Arc<u32>, u32>::new());
+    let gpu = Arc::new(5);
+    assert!(slot.begin_start());
+
+    let (building_tx, building_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker_slot = Arc::clone(&slot);
+    let worker_gpu = Arc::clone(&gpu);
+    let worker = std::thread::spawn(move || {
+        worker_slot.run_worker(
+            move || Some(worker_gpu),
+            move |_, _| {
+                building_tx.send(()).expect("signal building");
+                release_rx.recv_timeout(Duration::from_secs(5)).expect("release");
+                Some(777)
+            },
+        );
+    });
+
+    building_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered renderer build");
+    let taker_slot = Arc::clone(&slot);
+    let taker_gpu = Arc::clone(&gpu);
+    let (done_tx, done_rx) = mpsc::channel();
+    let taker = std::thread::spawn(move || {
+        let got = taker_slot.take_renderer(|w| Arc::ptr_eq(w, &taker_gpu), DEFAULT_FORMAT, false);
+        done_tx.send(got).expect("send result");
+    });
+
+    release_tx.send(()).expect("allow worker to finish");
+    let got = done_rx.recv_timeout(Duration::from_secs(5)).expect("taker finished");
+    assert_eq!(got, Some(777));
+    worker.join().expect("worker join");
+    taker.join().expect("taker join");
+}
+
+#[test]
+fn prewarm_slot_does_not_block_on_inflight_format_mismatch_and_drops_late_result() {
+    let slot = Arc::new(PrewarmSlot::<Arc<u32>, DropCounter>::new());
+    let gpu = Arc::new(5);
+    let drops = Arc::new(AtomicUsize::new(0));
+    assert!(slot.begin_start());
+
+    let (building_tx, building_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker_slot = Arc::clone(&slot);
+    let worker_gpu = Arc::clone(&gpu);
+    let worker_drops = Arc::clone(&drops);
+    let worker = std::thread::spawn(move || {
+        worker_slot.run_worker(
+            move || Some(worker_gpu),
+            move |_, _| {
+                building_tx.send(()).expect("signal building");
+                release_rx.recv_timeout(Duration::from_secs(5)).expect("release");
+                Some(DropCounter { drops: worker_drops })
+            },
+        );
+    });
+
+    building_rx.recv_timeout(Duration::from_secs(5)).expect("worker entered renderer build");
+    // Must return immediately WITHOUT releasing the worker!
+    let got = slot.take_renderer(
+        |w| Arc::ptr_eq(w, &gpu),
+        wgpu::TextureFormat::Bgra8Unorm,
+        false,
+    );
+    assert!(got.is_none());
+
+    release_tx.send(()).expect("release worker");
+    worker.join().expect("worker join");
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "late cancelled renderer must be dropped");
+}
+
+#[test]
+fn prewarm_slot_wakes_waiters_when_gpu_or_renderer_panics() {
+    // 1. Panic in GPU build wakes `wait_gpu` and `take_renderer`.
+    let slot_gpu = Arc::new(PrewarmSlot::<Arc<u32>, u32>::new());
+    assert!(slot_gpu.begin_start());
+    let sg = Arc::clone(&slot_gpu);
+    let w1 = std::thread::spawn(move || {
+        sg.run_worker(|| -> Option<Arc<u32>> { panic!("boom gpu") }, |_, _| Some(1));
+    });
+    slot_gpu.wait_gpu();
+    let dummy = Arc::new(0);
+    assert!(slot_gpu.take_renderer(|w| Arc::ptr_eq(w, &dummy), DEFAULT_FORMAT, false).is_none());
+    w1.join().expect("panic caught inside worker");
+
+    // 2. Panic in renderer build wakes `take_renderer`.
+    let slot_r = Arc::new(PrewarmSlot::<Arc<u32>, u32>::new());
+    let gpu = Arc::new(9);
+    assert!(slot_r.begin_start());
+    let sr = Arc::clone(&slot_r);
+    let wg = Arc::clone(&gpu);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let w2 = std::thread::spawn(move || {
+        sr.run_worker(
+            move || Some(wg),
+            move |_, _| -> Option<u32> {
+                started_tx.send(()).expect("started");
+                go_rx.recv_timeout(Duration::from_secs(5)).expect("go");
+                panic!("boom renderer");
+            },
+        );
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).expect("entered renderer");
+    let tr = Arc::clone(&slot_r);
+    let tg = Arc::clone(&gpu);
+    let (res_tx, res_rx) = mpsc::channel();
+    let taker = std::thread::spawn(move || {
+        res_tx
+            .send(tr.take_renderer(|w| Arc::ptr_eq(w, &tg), DEFAULT_FORMAT, false))
+            .expect("send");
+    });
+    go_tx.send(()).expect("trigger panic");
+    assert_eq!(res_rx.recv_timeout(Duration::from_secs(5)).expect("woke"), None);
+    w2.join().expect("panic caught inside worker");
+    taker.join().expect("taker join");
+}
+
+#[test]
+fn prewarm_slot_discard_skips_renderer_build_after_gpu_finishes() {
+    let slot = Arc::new(PrewarmSlot::<Arc<u32>, u32>::new());
+    assert!(slot.begin_start());
+    let renderer_called = Arc::new(AtomicBool::new(false));
+    let (in_gpu_tx, in_gpu_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+
+    let ws = Arc::clone(&slot);
+    let rc = Arc::clone(&renderer_called);
+    let worker = std::thread::spawn(move || {
+        ws.run_worker(
+            move || {
+                in_gpu_tx.send(()).expect("in gpu");
+                go_rx.recv_timeout(Duration::from_secs(5)).expect("go");
+                Some(Arc::new(1))
+            },
+            move |_, _| {
+                rc.store(true, Ordering::SeqCst);
+                Some(2)
+            },
+        );
+    });
+
+    in_gpu_rx.recv_timeout(Duration::from_secs(5)).expect("waiting in gpu");
+    slot.discard();
+    go_tx.send(()).expect("release gpu");
+    worker.join().expect("worker join");
+    assert!(!renderer_called.load(Ordering::SeqCst), "cancelled prewarm skips renderer compile");
+}
+
+#[test]
+fn prewarm_slot_spawn_failed_and_build_none_do_not_hang() {
+    let s1: PrewarmSlot<Arc<u32>, u32> = PrewarmSlot::new();
+    assert!(s1.begin_start());
+    s1.spawn_failed();
+    s1.wait_gpu();
+    let g = Arc::new(1);
+    assert!(s1.take_renderer(|w| Arc::ptr_eq(w, &g), DEFAULT_FORMAT, false).is_none());
+
+    let s2: PrewarmSlot<Arc<u32>, u32> = PrewarmSlot::new();
+    assert!(s2.begin_start());
+    s2.run_worker(|| None, |_, _| Some(1));
+    assert!(s2.take_renderer(|w| Arc::ptr_eq(w, &g), DEFAULT_FORMAT, false).is_none());
+
+    let s3: PrewarmSlot<Arc<u32>, u32> = PrewarmSlot::new();
+    assert!(s3.begin_start());
+    let gc = Arc::clone(&g);
+    s3.run_worker(move || Some(gc), |_, _| None);
+    assert!(s3.take_renderer(|w| Arc::ptr_eq(w, &g), DEFAULT_FORMAT, false).is_none());
+}
+
+#[test]
+fn select_android_prewarm_gpu_rejects_invalid_masks_and_falls_back_to_gl() {
+    let mut probed = Vec::new();
+    let picked = select_android_prewarm_gpu(
+        &[
+            wgpu::Backends::empty(),
+            wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            wgpu::Backends::VULKAN,
+            wgpu::Backends::GL,
+        ],
+        |b| b,
+        |_, b| {
+            probed.push(b);
+            if b == wgpu::Backends::VULKAN {
+                // Simulate backend mismatch rejection.
+                Ok(("wrong", wgpu::Backend::Gl))
+            } else {
+                Ok(("gl-ok", wgpu::Backend::Gl))
+            }
+        },
+    );
+    assert_eq!(picked, Some("gl-ok"));
+    assert_eq!(probed, vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+}

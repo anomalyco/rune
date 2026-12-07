@@ -101,6 +101,10 @@ pub(crate) use damaged::MAX_RECTS;
 pub(crate) use damaged::supports_clear;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use pipelines::cache::without_cache as without_pipeline_cache;
+#[cfg(target_os = "android")]
+pub(crate) use pipelines::cache::flush_pipeline_cache_async;
+#[cfg(target_os = "android")]
+pub(crate) use uber_wgsl::android_shader_fingerprint;
 pub(crate) use shader_check::ShaderError;
 pub(crate) use surface_setup::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]

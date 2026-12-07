@@ -22,6 +22,25 @@ pub(crate) fn windfoil() -> &'static str {
         .as_str()
 }
 
+/// Build-time digest covering Rune's built-in WGSL shaders so persisted Android Vulkan
+/// pipeline caches rotate automatically when any built-in shader changes.
+#[cfg(target_os = "android")]
+pub(crate) fn android_shader_fingerprint() -> String {
+    let mut h = blake3::Hasher::new();
+    for part in [
+        WINDFOIL_BLAKE3,
+        CLASSIC_BLAKE3,
+        LAYER_BLUR,
+        BACKDROP_BLUR,
+        BACKDROP_COMPOSITE,
+        SURFACE_ALPHA,
+    ] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
 /// Whether two strings are equal, for constants.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) const fn same(a: &str, b: &str) -> bool {

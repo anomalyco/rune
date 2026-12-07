@@ -441,7 +441,10 @@ impl AndroidSurface {
     pub(crate) fn new_renderer(&self, rt: &mut RuntimeCore) -> Result<Renderer, String> {
         let target_format = self.surface.as_ref()
             .map_or(wgpu::TextureFormat::Rgba8Unorm, |a| crate::window::blend_target(a.config.format, rt.srgb_blend()));
-        let mut renderer = Renderer::try_new(&self.gpu.device, target_format)?;
+        let mut renderer = match super::prewarm::take_renderer(&self.gpu, target_format) {
+            Some(prewarmed) => prewarmed,
+            None => Renderer::try_new(&self.gpu.device, target_format)?,
+        };
         renderer.attach_gpu(&self.gpu);
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut renderer, target_format, rt);
         Ok(renderer)
@@ -516,6 +519,7 @@ impl AndroidSurface {
         crate::render::gpu_events::presented();
         if !self.gpu.is_lost() {
             renderer.warm_effects(&self.gpu.device);
+            crate::render::flush_pipeline_cache_async(&self.gpu.device);
         }
         crate::time::now()
     }

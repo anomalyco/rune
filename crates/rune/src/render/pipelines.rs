@@ -26,7 +26,7 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn try_new_warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
+    pub(crate) fn try_new_warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
         Self::try_create_warm(device, format, None, cfg!(target_os = "macos"))
     }
 
@@ -167,6 +167,7 @@ impl Renderer {
             let _ = uber_check.step(&mut uber_check_seq, shader_check::UberCheckEvent::Started(answer));
         }
         let (bgl, layout, spring_layout, shader, pipeline) = built?;
+        cache::flush_pipeline_cache_async(device);
         let atlas = Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS);
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, None);
         let instances = rune_staging::GrowBuffer::new(
@@ -277,7 +278,8 @@ impl Renderer {
         label: &str,
         blend: wgpu::BlendState,
     ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline_cache = cache::wgpu_pipeline_cache(device);
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(layout),
             vertex: wgpu::VertexState {
@@ -300,8 +302,10 @@ impl Renderer {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
-        })
+            cache: pipeline_cache.as_ref(),
+        });
+        cache::note_pipeline_compiled(device);
+        pipeline
     }
 
     pub(super) fn image_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
@@ -388,6 +392,7 @@ impl Renderer {
         if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
             let p = Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
             self.extra.push((format, p));
+            cache::flush_pipeline_cache_async(device);
         }
         self.register_dependent_format(device, format);
     }
@@ -430,6 +435,7 @@ impl Renderer {
                     if let Some(c) = &device_cache {
                         c.put_uber_pipeline(pipe_key, pipeline.clone());
                     }
+                    cache::flush_pipeline_cache_async(device);
                     pipeline
                 }
             }

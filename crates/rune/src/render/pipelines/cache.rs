@@ -331,6 +331,8 @@ struct Store {
     damage_clear: BoundedList<wgpu::TextureFormat, wgpu::RenderPipeline>,
     surface_alpha_base: BoundedList<bool, SurfaceAlphaBase>,
     surface_alpha: BoundedList<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
+    #[cfg(target_os = "android")]
+    disk_cache: Option<crate::platform::android::pipeline_cache::DeviceDiskCache>,
 }
 
 /// Declares the per-device pipeline cache's typed `get_*`/`put_*` accessors and keeps
@@ -586,10 +588,28 @@ pub(crate) struct DevicePipelineGuard {
 }
 
 impl DevicePipelineGuard {
-    pub(crate) fn register(device: &wgpu::Device) -> Self {
+    pub(crate) fn register(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
+        #[cfg(not(target_os = "android"))]
+        let _ = adapter;
         let Some(id) = DeviceId::of(device) else {
             return Self { cache: CacheHandle::new(DevicePipelineCache::new(None)) };
         };
+        let existing = with_registry(|reg| {
+            reg.retain(|(_, w)| w.strong_count() > 0);
+            reg.iter()
+                .find(|(k, _)| *k == id)
+                .and_then(|(_, weak)| weak.upgrade())
+                .filter(|c| !c.is_evicted())
+                .inspect(|c| c.add_owner())
+        });
+        if let Some(cache) = existing {
+            return Self { cache };
+        }
+        // Open Android's persisted Vulkan `wgpu::PipelineCache` outside `REGISTRY` so disk I/O
+        // and `vkCreatePipelineCache` never contend with the global device-cache lock.
+        #[cfg(target_os = "android")]
+        let mut disk_cache =
+            crate::platform::android::pipeline_cache::DeviceDiskCache::open(adapter, device);
         let cache = with_registry(|reg| {
             reg.retain(|(_, w)| w.strong_count() > 0);
             if let Some((_, weak)) = reg.iter().find(|(k, _)| *k == id)
@@ -600,9 +620,15 @@ impl DevicePipelineGuard {
                 return existing;
             }
             let fresh = CacheHandle::new(DevicePipelineCache::new(Some(id)));
+            #[cfg(target_os = "android")]
+            if let Some(dc) = disk_cache.take() {
+                fresh.write(|s| s.disk_cache = Some(dc));
+            }
             reg.push((id, CacheHandle::downgrade(&fresh)));
             fresh
         });
+        #[cfg(target_os = "android")]
+        drop(disk_cache);
         Self { cache }
     }
 
@@ -655,6 +681,65 @@ pub(crate) fn for_device(device: &wgpu::Device) -> Option<CacheHandle> {
             .and_then(|(_, weak)| weak.upgrade())
             .filter(|cache| !cache.is_evicted())
     })
+}
+
+/// Returns the device's Vulkan `wgpu::PipelineCache` handle on Android (or `None` elsewhere or
+/// when `PIPELINE_CACHE` is unavailable).
+pub(crate) fn wgpu_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
+    #[cfg(target_os = "android")]
+    {
+        for_device(device)?.read(|s| s.disk_cache.as_ref().map(|dc| dc.pipeline_cache())).flatten()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = device;
+        None
+    }
+}
+
+/// Marks that a new render pipeline was created against `device`'s Vulkan `PipelineCache`.
+pub(crate) fn note_pipeline_compiled(device: &wgpu::Device) {
+    #[cfg(target_os = "android")]
+    if let Some(cache) = for_device(device) {
+        cache.read(|s| {
+            if let Some(dc) = &s.disk_cache {
+                dc.mark_dirty();
+            }
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = device;
+}
+
+/// Schedules a single-flight asynchronous save of `device`'s Android Vulkan `PipelineCache` when
+/// new pipelines have been compiled since the last save.
+pub(crate) fn flush_pipeline_cache_async(device: &wgpu::Device) {
+    #[cfg(target_os = "android")]
+    if let Some(cache) = for_device(device)
+        && let Some((key, coordinator)) = cache
+            .read(|s| s.disk_cache.as_ref().map(|dc| dc.save_handle()))
+            .flatten()
+    {
+        let weak = CacheHandle::downgrade(&cache);
+        drop(cache);
+        crate::platform::android::pipeline_cache::DeviceDiskCache::flush_async(
+            key,
+            coordinator,
+            move || {
+                let strong = weak.upgrade()?;
+                if strong.is_evicted() {
+                    return None;
+                }
+                let pc = strong
+                    .read(|store| store.disk_cache.as_ref().map(|d| d.pipeline_cache()))
+                    .flatten()?;
+                drop(strong);
+                pc.get_data()
+            },
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = device;
 }
 
 /// Test-only: whether `device` currently has an active entry in the global registry.

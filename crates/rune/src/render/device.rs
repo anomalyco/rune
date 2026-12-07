@@ -362,6 +362,8 @@ impl Gpu {
         // Precompiled uber shaders: a metallib on macOS, DXBC on Windows.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let optional_features = optional_features | wgpu::Features::PASSTHROUGH_SHADERS;
+        #[cfg(target_os = "android")]
+        let optional_features = optional_features | wgpu::Features::PIPELINE_CACHE;
         let required_features = adapter.features() & optional_features;
         let adapter_limits = adapter.limits();
         let required_limits = Self::required_device_limits_for(&adapter_limits, required_features);

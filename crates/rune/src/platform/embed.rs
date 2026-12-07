@@ -9,8 +9,6 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 #[cfg(target_vendor = "apple")]
 use std::sync::OnceLock;
-#[cfg(target_os = "android")]
-use std::sync::Mutex;
 use std::sync::Arc;
 
 use crate::compose::Compositor;
@@ -37,9 +35,6 @@ fn shared_gpu() -> Result<Arc<Gpu>, String> {
         .get_or_init(|| Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new))
         .clone()
 }
-
-#[cfg(target_os = "android")]
-static ANDROID_SHARED_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
 
 #[cfg(target_os = "android")]
 pub(crate) unsafe fn create_android_surface(
@@ -69,45 +64,8 @@ pub(crate) unsafe fn android_gpu_and_surface(
     native_window: *mut c_void,
     transparent: bool,
 ) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
-    if native_window.is_null() {
-        return Err("null ANativeWindow pointer".to_owned());
-    }
-    let mut slot = ANDROID_SHARED_GPU
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(gpu) = slot.as_ref() {
-        // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
-        let surface = unsafe { create_android_surface(&gpu.instance, native_window) }?;
-        if !gpu.adapter.is_surface_supported(&surface) {
-            let backend = gpu.adapter.get_info().backend;
-            drop(surface);
-            return Err(format!(
-                "cached Android GPU adapter ({backend:?}) does not support ANativeWindow surface"
-            ));
-        }
-        return Ok((Arc::clone(gpu), surface));
-    }
-    let (gpu, surface) = crate::platform::android::surface::select_android_gpu_and_surface(
-        &crate::gpu::backend::ANDROID_SURFACE_BACKENDS,
-        Gpu::wgpu_instance_for,
-        |instance, _| {
-            // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
-            unsafe { create_android_surface(instance, native_window) }
-        },
-        |instance, surface, _| {
-            let gpu = Gpu::try_with_surface(
-                instance.clone(),
-                surface,
-                wgpu::Features::empty(),
-                transparent,
-            )?;
-            let actual_backend = gpu.adapter.get_info().backend;
-            let supported = gpu.adapter.is_surface_supported(surface);
-            Ok((Arc::new(gpu), actual_backend, supported))
-        },
-    )?;
-    *slot = Some(Arc::clone(&gpu));
-    Ok((gpu, surface))
+    // SAFETY: caller upholds `native_window` validity for the returned surface's lifetime.
+    unsafe { crate::platform::android::prewarm::gpu_and_surface(native_window, transparent) }
 }
 
 /// Warms the shared Metal device and compiles the default `Bgra8Unorm` uber pipeline on a
@@ -122,6 +80,16 @@ pub fn prewarm() {
             }
         }).ok();
     });
+}
+
+/// Warms the shared Android GPU device (without a surface) and compiles the default `Rgba8Unorm`
+/// renderer on a background thread so the first Android page or embedded `LayerHost` avoids
+/// cold pipeline-compile latency when its `ANativeWindow` arrives.
+///
+/// Safe to call multiple times (only the first call starts background work) and panic-safe.
+#[cfg(target_os = "android")]
+pub fn prewarm() {
+    crate::platform::android::prewarm::start();
 }
 
 /// Outcome of one [`LayerHost::frame`] pass.
@@ -193,7 +161,14 @@ impl LayerHostCore {
         let (config, _) = crate::window::surface_config(&surface, &gpu.adapter, (px_w, px_h), srgb_blend, false)
             .ok_or_else(|| "embedded native surface has no supported wgpu surface configuration".to_owned())?;
         crate::window::configure(&surface, &gpu, &config)?;
-        let mut renderer = Renderer::try_new(&gpu.device, crate::window::blend_target(config.format, srgb_blend))?;
+        let target_format = crate::window::blend_target(config.format, srgb_blend);
+        #[cfg(target_os = "android")]
+        let mut renderer = match crate::platform::android::prewarm::take_renderer(&gpu, target_format) {
+            Some(prewarmed) => prewarmed,
+            None => Renderer::try_new(&gpu.device, target_format)?,
+        };
+        #[cfg(not(target_os = "android"))]
+        let mut renderer = Renderer::try_new(&gpu.device, target_format)?;
         renderer.attach_gpu(&gpu);
         renderer.set_srgb_blend(srgb_blend);
         let size = (px_w as f32 / scale, px_h as f32 / scale);
@@ -408,6 +383,8 @@ impl LayerHostCore {
         crate::render::gpu_events::presented();
         if !self.gpu.is_lost() {
             self.renderer.warm_effects(&self.gpu.device);
+            #[cfg(target_os = "android")]
+            crate::render::flush_pipeline_cache_async(&self.gpu.device);
         }
         crate::time::now()
     }
