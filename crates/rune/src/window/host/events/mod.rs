@@ -185,3 +185,23 @@ pub(super) fn cursor_moved_core(
     }
     (redraw, drag_out)
 }
+
+/// Maps a physical-pixel pointer move through the window app's pointer map (or default
+/// `input_scale`), leaving hover quietly when the point maps off-plane (`None`).
+pub(super) fn cursor_moved_physical_core(
+    app: &mut dyn WindowApp,
+    timer_frame: &mut crate::window::surface::TimerFrame,
+    loop_frame: &mut crate::window::surface::LoopFrame,
+    px: f64,
+    py: f64,
+) -> (bool, Option<crate::drag_out::DragOutStart>) {
+    let Some((x, y)) = app.map_physical_point(px, py) else {
+        let redraw = app.rt_mut().observe_pointer_leave();
+        if redraw {
+            timer_frame.no_longer_quiet();
+            loop_frame.touched();
+        }
+        return (redraw, None);
+    };
+    cursor_moved_core(app, timer_frame, loop_frame, x, y)
+}

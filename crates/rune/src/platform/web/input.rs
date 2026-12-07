@@ -414,7 +414,7 @@ impl Running {
             Some("file_dialog") => { let ok = super::file_dialog::handle_event(self.app.rt_mut(), event); if ok { self.full_redraw = true; } return ok; }
             Some("gesture_start") => {
                 let point = event["x"].as_f64().zip(event["y"].as_f64())
-                    .map(|(x, y)| crate::input::host_events::window_point(self.app.rt(), x as f32, y as f32));
+                    .and_then(|(x, y)| self.app.map_window_point(x as f32, y as f32));
                 let used = crate::input::host_events::web_gesture_start(self.app.rt(), point, self.input.document, self.input.fit_height);
                 sync_gesture(&self.input.handle, used);
                 return false;
@@ -616,16 +616,10 @@ impl Running {
             }
             // The pointer is over mirrored text or a link, which takes it from the canvas.
             Some("hover") => {
-                let (x, y, offset) = {
-                    let rt = self.app.rt();
-                    if rt.touching() { return false; }
-                    let (x, y) = crate::input::host_events::window_point(
-                        rt,
-                        event["x"].as_f64().unwrap_or(0.0) as f32,
-                        event["y"].as_f64().unwrap_or(0.0) as f32,
-                    );
-                    (x, y, rt.page_window().0)
-                };
+                if self.app.rt().touching() { return false; }
+                let (wx, wy) = (event["x"].as_f64().unwrap_or(0.0) as f32, event["y"].as_f64().unwrap_or(0.0) as f32);
+                let Some((x, y)) = self.app.map_window_point(wx, wy) else { return self.app.rt_mut().observe_pointer_leave(); };
+                let offset = self.app.rt().page_window().0;
                 // The mirror's pointer is in window points; the canvas draws the band.
                 return self.app.observe_pointer(x, y + offset);
             }
@@ -653,10 +647,10 @@ impl Running {
                 return self.app.sync_modifiers(&mut self.input.mods, mods.state());
             }
             WindowEvent::CursorMoved { position, .. } if !self.app.rt().touching() => {
-                let (x, y) = crate::input::host_events::physical_point(self.app.rt(), position.x, position.y);
-                let changed = self.app.observe_pointer(x, y);
+                let changed = self.app.observe_physical_pointer(position.x, position.y);
                 if !self.app.rt().pointer_locked() {
-                    self.cursor.apply(window, self.app.rt().cursor(), true);
+                    let on = self.app.rt().pointer().is_some() && !self.app.rt().pointer_left();
+                    self.cursor.apply(window, if on { self.app.rt().cursor() } else { crate::el::Cursor::Default }, on);
                 }
                 return changed;
             }
@@ -668,7 +662,13 @@ impl Running {
             }
             WindowEvent::MouseInput { button, state, .. } if !self.app.rt().touching() => {
                 immediate = true;
-                let Some((x, y)) = self.app.rt().pointer() else { return false };
+                let mapped_button = crate::window::pointer_button(*button);
+                if self.app.has_pointer_map() && self.app.rt().pointer_left() {
+                    return *state == ElementState::Released && self.app.release_off_plane(mapped_button);
+                }
+                let Some((x, y)) = self.app.rt().pointer() else {
+                    return *state == ElementState::Released && self.app.release_off_plane(mapped_button);
+                };
                 let mods = crate::window::map_mods(self.input.mods);
                 let action = self.app.mouse_button(
                     crate::input::host_events::MouseButtonInput {

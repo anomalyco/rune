@@ -43,12 +43,14 @@ pub(crate) trait PlaygroundDriver {
 }
 
 /// Read-only access to the app's state and view function, sufficient for `Measurement`,
-/// virtual-row collection, and drag-out item queries.
+/// virtual-row collection, drag-out item queries, and pointer coordinate mapping.
 pub(crate) trait ViewDriver {
     fn states_ref(&self) -> StatesRef<'_>;
     fn view(&self, cx: cx::CxCore, viewport: (f32, f32)) -> (El, cx::CxCore);
     fn has_panic_fallback(&self) -> bool;
     fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, viewport: (f32, f32)) -> Option<(El, cx::CxCore)>;
+    fn has_pointer_map(&self) -> bool { false }
+    fn map_pointer(&self, _window_point: (f32, f32)) -> Option<(f32, f32)> { None }
 }
 
 /// Full app-state and hook driver for `RuntimeCore`'s frame, input, and commit pipelines.
@@ -92,9 +94,14 @@ pub(crate) trait AppDriver: ViewDriver {
 
 type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
 
+/// Maps a logical window point into a logical view point, or `None` when off-plane/occluded.
+#[allow(clippy::type_complexity)]
+pub(crate) type PointerMap<S> = std::rc::Rc<dyn Fn(&S, (f32, f32)) -> Option<(f32, f32)>>;
+
 /// The non-public `S`-dependent hooks owned by [`super::Runtime<S>`] after the shared prefix.
 pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) view: fn(&S, &mut Cx<S>) -> El,
+    pub(crate) map_pointer: Option<PointerMap<S>>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
@@ -120,6 +127,7 @@ impl<S: 'static> RuntimeHooks<S> {
     pub(crate) fn new(view: fn(&S, &mut Cx<S>) -> El) -> Self {
         Self {
             view,
+            map_pointer: None,
             on_focus: None,
             on_key_capture: None,
             on_mods: None,
@@ -199,6 +207,15 @@ impl<S: 'static> ViewDriver for AppRef<'_, S> {
     fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, _viewport: (f32, f32)) -> Option<(El, cx::CxCore)> {
         AppRef { state: self.state, hooks: self.hooks }.panic_fallback_inner(report, cx)
     }
+
+    fn has_pointer_map(&self) -> bool {
+        self.hooks.map_pointer.is_some()
+    }
+
+    fn map_pointer(&self, window_point: (f32, f32)) -> Option<(f32, f32)> {
+        let f = self.hooks.map_pointer.as_deref()?;
+        f(self.state, window_point)
+    }
 }
 
 impl<S: 'static> ViewDriver for AppRefMut<'_, S> {
@@ -216,6 +233,15 @@ impl<S: 'static> ViewDriver for AppRefMut<'_, S> {
 
     fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, _viewport: (f32, f32)) -> Option<(El, cx::CxCore)> {
         AppRef { state: self.state, hooks: self.hooks }.panic_fallback_inner(report, cx)
+    }
+
+    fn has_pointer_map(&self) -> bool {
+        self.hooks.map_pointer.is_some()
+    }
+
+    fn map_pointer(&self, window_point: (f32, f32)) -> Option<(f32, f32)> {
+        let f = self.hooks.map_pointer.as_deref()?;
+        f(self.state, window_point)
     }
 }
 

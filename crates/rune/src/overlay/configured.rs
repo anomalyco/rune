@@ -6,6 +6,16 @@ use super::{ConfiguredOverlay, OverlayCreated, OverlayOptions, WaylandSurface};
 
 impl<T: 'static> ConfiguredOverlay<T> {
     pub fn on_focus(mut self, f: fn(&mut T, bool, &mut crate::Tx)) -> Self { self.runtime.on_focus = Some(f); self }
+    /// Maps pointer, wheel, and touch coordinates from logical window points to logical view
+    /// points before hit testing, returning `None` when off-plane or occluded, like
+    /// [`App::map_pointer`](crate::App::map_pointer).
+    pub fn map_pointer(
+        mut self,
+        f: impl Fn(&T, (f32, f32)) -> Option<(f32, f32)> + 'static,
+    ) -> Self {
+        self.runtime.map_pointer = Some(std::rc::Rc::new(f));
+        self
+    }
     /// Selects the Wayland surface role for this overlay (defaults to [`WaylandSurface::Layer`]).
     ///
     /// [`WaylandSurface::SessionLock`] binds an `ext_session_lock_surface_v1` to the app's active

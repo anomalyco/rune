@@ -645,8 +645,13 @@ impl Presenter {
             eprintln!("rune: {error}");
             rt.resolve_popup(app, None).ok();
         }
-        // In window points; the view's are over its zoom.
-        if let Some((x, y)) = pointer && rt.pointer().is_none() { rt.pointer_move(app, x / rt.zoom(), y / rt.zoom()); }
+        // In window points; mapped through the optional pointer transform or zoom.
+        if let Some((x, y)) = pointer
+            && rt.pointer().is_none()
+            && let Some((vx, vy)) = rt.map_window_point(app, x, y)
+        {
+            rt.pointer_move(app, vx, vy);
+        }
         true
     }
 

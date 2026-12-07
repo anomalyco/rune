@@ -86,7 +86,6 @@ pub(super) fn gesture_phase(phase: TouchPhase) -> crate::GesturePhase {
 /// in the view's points at `time` (seconds on a steady clock; on Web, mapped onto the runtime
 /// clock from `PointerEvent.timeStamp`).
 pub(crate) fn touch_core_at(rt: &mut RuntimeCore, app: &mut dyn AppDriver, touch: &winit::event::Touch, time: f64) {
-    let scale = rt.input_scale();
     let phase = match touch.phase {
         TouchPhase::Started => crate::TouchPhase::Started,
         TouchPhase::Moved => crate::TouchPhase::Moved,
@@ -97,7 +96,8 @@ pub(crate) fn touch_core_at(rt: &mut RuntimeCore, app: &mut dyn AppDriver, touch
     let pointer = crate::platform::win32::touch_input::current_primary_pointer();
     #[cfg(not(target_os = "windows"))]
     let pointer = crate::runtime::PrimaryPointer::Touch;
-    rt.touch_with_pointer(app, touch.id, phase, touch.location.x as f32 / scale, touch.location.y as f32 / scale, time, pointer);
+    let mapped = rt.map_physical_point(app, touch.location.x, touch.location.y);
+    let _dispatched = rt.dispatch_mapped_touch(app, touch.id, phase, mapped, time, pointer);
 }
 
 /// Hands a winit touch to the runtime, timed on a clock that starts with the first touch.

@@ -5,6 +5,7 @@ use super::*;
 pub(in crate::runtime) mod claim;
 mod cursor;
 mod drag;
+mod map;
 mod press;
 mod wheel;
 
@@ -13,3 +14,5 @@ pub(in crate::runtime) const CLICK_SLOP: f32 = 4.0;
 
 #[cfg(test)]
 mod control_click_presses_tests;
+#[cfg(test)]
+mod map_tests;
