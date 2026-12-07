@@ -119,6 +119,47 @@ impl RuntimeCore {
         app.has_on_ime() && self.edit.app_ime_composing()
     }
 
+    /// Autofill hint of the currently focused editable text field (if any).
+    /// Returns `None` when no editable field is focused, when it is read-only / disabled / hidden /
+    /// exiting, or when no [`El::autofill`](crate::El::autofill) hint was set.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn focused_editable_autofill(&self) -> Option<crate::Autofill> {
+        self.focused_editable_input()?;
+        self.focused_input()?.autofill
+    }
+
+    /// Physical-pixel bounding box `[left, top, right, bottom]` of the currently focused editable
+    /// text field relative to the window origin, for anchoring Android's virtual autofill popup.
+    /// Returns `None` when no editable field is focused or layout has empty/non-finite bounds.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn focused_editable_bounds_px(&self) -> Option<[i32; 4]> {
+        let i = self.focused_index()?;
+        self.focused_editable_input()?;
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let [x0, y0, x1, y1] = if valid {
+            self.drawn_box(i)
+        } else {
+            self.target_box_in_window(i)
+        };
+        let scale = if self.env.scale.is_finite() && self.env.scale > 0.0 {
+            self.env.scale
+        } else {
+            1.0
+        };
+        let left = x0 * scale;
+        let top = y0 * scale;
+        let right = x1 * scale;
+        let bottom = y1 * scale;
+        if !(left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite()) {
+            return None;
+        }
+        let l = left.round() as i32;
+        let t = top.round() as i32;
+        let r = right.round() as i32;
+        let b = bottom.round() as i32;
+        (r > l && b > t).then_some([l, t, r, b])
+    }
+
     /// The current soft-keyboard target, if any:
     /// - the focused editable `text_input` (unless `InputMode::None` suppresses the soft keyboard),
     ///   scoped to its focus generation and Rune-finished composition count;

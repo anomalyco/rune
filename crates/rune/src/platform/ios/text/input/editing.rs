@@ -10,10 +10,30 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
 use objc2_foundation::{NSRange, NSString};
 
+use crate::Autofill;
 use crate::platform::ios::view::{handle_text_resigned, mutate_text_session, query_text_session};
 
 use super::positions::{read_range_for, return_range};
 use super::{bridge_ptr, read_ns_string, set_bridge_ptr, with_bridge};
+
+#[link(name = "UIKit", kind = "framework")]
+unsafe extern "C" {
+    // SAFETY: immutable, non-null global `UITextContentType` (`NSString * const`) constants
+    // exported by UIKit since iOS 10.0–12.0 (Rune targets iOS 15.0+).
+    static UITextContentTypeUsername: &'static NSString;
+    static UITextContentTypeEmailAddress: &'static NSString;
+    static UITextContentTypePassword: &'static NSString;
+    static UITextContentTypeNewPassword: &'static NSString;
+    static UITextContentTypeOneTimeCode: &'static NSString;
+    static UITextContentTypeName: &'static NSString;
+    static UITextContentTypeGivenName: &'static NSString;
+    static UITextContentTypeFamilyName: &'static NSString;
+    static UITextContentTypeOrganizationName: &'static NSString;
+    static UITextContentTypeTelephoneNumber: &'static NSString;
+    static UITextContentTypeURL: &'static NSString;
+    static UITextContentTypeFullStreetAddress: &'static NSString;
+    static UITextContentTypePostalCode: &'static NSString;
+}
 
 /// Registers responder lifecycle, `UITextInputTraits`, `UIKeyInput`, text/selection/marked-text,
 /// and delegate/tokenizer methods on `RuneTextInput`.
@@ -75,6 +95,10 @@ pub(super) unsafe fn register_methods(builder: &mut ClassBuilder) {
         builder.add_method(
             sel!(enablesReturnKeyAutomatically),
             ti_enables_return_key_automatically as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+        );
+        builder.add_method(
+            sel!(textContentType),
+            ti_text_content_type as extern "C" fn(*mut AnyObject, Sel) -> *mut NSString,
         );
 
         // UIKeyInput
@@ -226,6 +250,35 @@ extern "C" fn ti_is_secure_text_entry(this: *mut AnyObject, _cmd: Sel) -> Bool {
 
 extern "C" fn ti_enables_return_key_automatically(_this: *mut AnyObject, _cmd: Sel) -> Bool {
     Bool::NO
+}
+
+extern "C" fn ti_text_content_type(this: *mut AnyObject, _cmd: Sel) -> *mut NSString {
+    let autofill = unsafe { with_bridge(this, |b| b.traits.get().autofill) }.flatten();
+    let Some(hint) = autofill else {
+        return ptr::null_mut();
+    };
+    // SAFETY: each `UITextContentType*` static is an immortal UIKit framework `NSString * const`
+    // available on iOS 12+ (within Rune's iOS 15.0 deployment target). Returning the non-owning
+    // pointer matches Objective-C getter ownership conventions for `@property textContentType`.
+    let content_type: Option<&'static NSString> = unsafe {
+        match hint {
+            Autofill::Off => None,
+            Autofill::Username => Some(UITextContentTypeUsername),
+            Autofill::Email => Some(UITextContentTypeEmailAddress),
+            Autofill::CurrentPassword => Some(UITextContentTypePassword),
+            Autofill::NewPassword => Some(UITextContentTypeNewPassword),
+            Autofill::OneTimeCode => Some(UITextContentTypeOneTimeCode),
+            Autofill::Name => Some(UITextContentTypeName),
+            Autofill::GivenName => Some(UITextContentTypeGivenName),
+            Autofill::FamilyName => Some(UITextContentTypeFamilyName),
+            Autofill::Organization => Some(UITextContentTypeOrganizationName),
+            Autofill::Tel => Some(UITextContentTypeTelephoneNumber),
+            Autofill::Url => Some(UITextContentTypeURL),
+            Autofill::StreetAddress => Some(UITextContentTypeFullStreetAddress),
+            Autofill::PostalCode => Some(UITextContentTypePostalCode),
+        }
+    };
+    content_type.map_or(ptr::null_mut(), |s| ptr::from_ref(s).cast_mut())
 }
 
 extern "C" fn ti_has_text(this: *mut AnyObject, _cmd: Sel) -> Bool {

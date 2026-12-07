@@ -3,7 +3,7 @@
 //! `preserve_focus_on_press(true)` buttons.
 
 use crate::edit::{Ime, TextEdit};
-use crate::{Cx, El, Env, InputMode, Key, KeyEvent, Runtime, TextStyle, TouchPhase, col, el, text_input};
+use crate::{Autofill, Cx, El, Env, InputMode, Key, KeyEvent, Runtime, TextStyle, TouchPhase, col, el, text_input};
 
 use super::editor::*;
 use super::input::{IME_ACTION_DONE, TextInputAction, apply_text_input, commit_text_event, composing_text_event, map_editor_action};
@@ -59,110 +59,123 @@ fn editor_config_maps_every_input_mode_single_line_and_secure_combination() {
 
     // Default multi-line text field keeps multi-line Return (no IME_ACTION_DONE).
     assert_eq!(
-        editor_config(InputMode::Text, false, false),
+        editor_config(InputMode::Text, false, false, None),
         Some(EditorConfig {
             input_type: 0x2_0001,
             ime_options: base,
+            autofill: None,
         }),
     );
     // Single-line text field gets IME_ACTION_DONE.
     assert_eq!(
-        editor_config(InputMode::Text, true, false),
+        editor_config(InputMode::Text, true, false, None),
         Some(EditorConfig {
             input_type: 0x01,
             ime_options: base | IME_ACTION_DONE,
+            autofill: None,
         }),
     );
 
     // Semantic input modes match Android InputType hex values.
     assert_eq!(
-        editor_config(InputMode::Email, true, false),
+        editor_config(InputMode::Email, true, false, None),
         Some(EditorConfig {
             input_type: 0x21,
             ime_options: base | IME_ACTION_DONE,
+            autofill: None,
         }),
     );
     assert_eq!(
-        editor_config(InputMode::Url, true, false),
+        editor_config(InputMode::Url, true, false, None),
         Some(EditorConfig {
             input_type: 0x11,
             ime_options: base | IME_ACTION_DONE,
+            autofill: None,
         }),
     );
     assert_eq!(
-        editor_config(InputMode::Numeric, true, false),
+        editor_config(InputMode::Numeric, true, false, None),
         Some(EditorConfig {
             input_type: 0x02,
             ime_options: base | IME_ACTION_DONE,
+            autofill: None,
         }),
     );
     assert_eq!(
-        editor_config(InputMode::Decimal, true, false),
+        editor_config(InputMode::Decimal, true, false, None),
         Some(EditorConfig {
             input_type: 0x2002,
             ime_options: base | IME_ACTION_DONE,
+            autofill: None,
         }),
     );
     assert_eq!(
-        editor_config(InputMode::Tel, true, false),
+        editor_config(InputMode::Tel, true, false, None),
         Some(EditorConfig {
             input_type: 0x03,
             ime_options: base | IME_ACTION_DONE,
+            autofill: None,
         }),
     );
     // Search always uses IME_ACTION_SEARCH (whether single_line is set or not).
     assert_eq!(
-        editor_config(InputMode::Search, true, false),
+        editor_config(InputMode::Search, true, false, None),
         Some(EditorConfig {
             input_type: 0x01,
             ime_options: base | IME_ACTION_SEARCH,
+            autofill: None,
         }),
     );
     assert_eq!(
-        editor_config(InputMode::Search, false, false),
+        editor_config(InputMode::Search, false, false, None),
         Some(EditorConfig {
             input_type: 0x01,
             ime_options: base | IME_ACTION_SEARCH,
+            autofill: None,
         }),
     );
 
     // Password (single-line) uses TYPE_TEXT_VARIATION_PASSWORD + NO_PERSONALIZED_LEARNING + DONE.
     assert_eq!(
-        editor_config(InputMode::Text, true, true),
+        editor_config(InputMode::Text, true, true, None),
         Some(EditorConfig {
             input_type: 0x81,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
+            autofill: None,
         }),
     );
     // Multi-line secret note/key preserves multi-line + password + NO_PERSONALIZED_LEARNING.
     assert_eq!(
-        editor_config(InputMode::Text, false, true),
+        editor_config(InputMode::Text, false, true, None),
         Some(EditorConfig {
             input_type: 0x2_0081,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING,
+            autofill: None,
         }),
     );
     // Secret numeric PIN pad uses TYPE_CLASS_NUMBER | TYPE_NUMBER_VARIATION_PASSWORD (0x12).
     assert_eq!(
-        editor_config(InputMode::Numeric, true, true),
+        editor_config(InputMode::Numeric, true, true, None),
         Some(EditorConfig {
             input_type: 0x12,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
+            autofill: None,
         }),
     );
     // Secret decimal preserves both number password and decimal flag (0x2012).
     assert_eq!(
-        editor_config(InputMode::Decimal, true, true),
+        editor_config(InputMode::Decimal, true, true, None),
         Some(EditorConfig {
             input_type: 0x2012,
             ime_options: base | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
+            autofill: None,
         }),
     );
 
     // InputMode::None raises no soft keyboard (plain or secure).
-    assert_eq!(editor_config(InputMode::None, true, false), None);
-    assert_eq!(editor_config(InputMode::None, false, false), None);
-    assert_eq!(editor_config(InputMode::None, true, true), None);
+    assert_eq!(editor_config(InputMode::None, true, false, None), None);
+    assert_eq!(editor_config(InputMode::None, false, false, None), None);
+    assert_eq!(editor_config(InputMode::None, true, true, None), None);
 }
 
 struct Form {
@@ -333,6 +346,7 @@ fn password_field_raises_password_keyboard_accepts_committed_text_and_drops_pree
     let expected_pw = EditorConfig {
         input_type: 0x81,
         ime_options: base_options() | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
+        autofill: None,
     };
     assert_eq!(
         sync_host(&mut rt, &mut host),
@@ -413,6 +427,7 @@ fn switching_between_field_kinds_restarts_input_and_none_mode_hides_keyboard() {
         let expected = EditorConfig {
             input_type: expected_type,
             ime_options: expected_opts,
+            autofill: None,
         };
         assert_eq!(
             sync_host(&mut rt, &mut host),
@@ -462,6 +477,7 @@ fn tapping_already_focused_field_reshows_keyboard_without_restarting() {
     let email_cfg = EditorConfig {
         input_type: 0x21,
         ime_options: base_options() | IME_ACTION_DONE,
+        autofill: None,
     };
     assert_eq!(
         sync_host(&mut rt, &mut host),
@@ -502,6 +518,7 @@ fn tapping_already_focused_field_reshows_keyboard_without_restarting() {
     let pw_cfg = EditorConfig {
         input_type: 0x81,
         ime_options: base_options() | IME_FLAG_NO_PERSONALIZED_LEARNING | IME_ACTION_DONE,
+        autofill: None,
     };
     assert_eq!(
         sync_host(&mut rt, &mut host),
@@ -573,4 +590,162 @@ fn app_owned_ime_cursor_still_gets_default_multiline_keyboard() {
         active_editor_config(rt.core()),
         Some(EditorConfig::default_multiline()),
     );
+}
+
+#[test]
+fn android_autofill_maps_every_variant_none_and_off() {
+    let cases: [(Autofill, Option<&str>, bool); 14] = [
+        (Autofill::Off, None, true),
+        (Autofill::Username, Some("username"), false),
+        (Autofill::Email, Some("emailAddress"), false),
+        (Autofill::CurrentPassword, Some("password"), false),
+        (Autofill::NewPassword, Some("newPassword"), false),
+        (Autofill::OneTimeCode, Some("smsOTPCode"), false),
+        (Autofill::Name, Some("personName"), false),
+        (Autofill::GivenName, Some("personGivenName"), false),
+        (Autofill::FamilyName, Some("personFamilyName"), false),
+        (Autofill::Organization, None, false),
+        (Autofill::Tel, Some("phoneNumber"), false),
+        (Autofill::Url, None, false),
+        (Autofill::StreetAddress, Some("streetAddress"), false),
+        (Autofill::PostalCode, Some("postalCode"), false),
+    ];
+
+    let unset = editor_config(InputMode::Numeric, true, false, None).unwrap();
+    assert_eq!(unset.autofill, None);
+    assert_eq!(unset.autofill_hint(), None);
+    assert!(!unset.autofill_off());
+
+    for (variant, expected_hint, expected_off) in cases {
+        assert_eq!(
+            android_autofill_hint(variant),
+            expected_hint,
+            "unexpected Android autofill hint for {variant:?}",
+        );
+        let cfg = editor_config(InputMode::Text, true, false, Some(variant)).unwrap();
+        assert_eq!(cfg.autofill, Some(variant));
+        assert_eq!(cfg.autofill_hint(), expected_hint);
+        assert_eq!(cfg.autofill_off(), expected_off);
+
+        let secure_cfg = editor_config(InputMode::Numeric, true, true, Some(variant)).unwrap();
+        assert_eq!(secure_cfg.autofill, Some(variant));
+        assert_eq!(secure_cfg.autofill_hint(), expected_hint);
+        assert_eq!(secure_cfg.autofill_off(), expected_off);
+    }
+
+    assert_eq!(
+        editor_config(InputMode::None, true, false, Some(Autofill::OneTimeCode)),
+        None,
+    );
+}
+
+#[test]
+fn android_autofill_change_restarts_ime_and_samples_scaled_bounds() {
+    struct OtpState {
+        plain: TextEdit,
+        otp: TextEdit,
+        secret_pw: TextEdit,
+        otp_hint: Option<Autofill>,
+    }
+
+    fn view(s: &OtpState, _: &mut Cx<OtpState>) -> El {
+        let style = TextStyle::new(16.0, 400.0);
+        let plain = text_input(&s.plain, style)
+            .key("plain")
+            .size(200.0, 40.0)
+            .single_line()
+            .input_mode(InputMode::Numeric)
+            .on_edit(|st: &mut OtpState| &mut st.plain);
+        let mut otp = text_input(&s.otp, style)
+            .key("otp")
+            .size(200.0, 40.0)
+            .single_line()
+            .input_mode(InputMode::Numeric)
+            .on_edit(|st: &mut OtpState| &mut st.otp);
+        if let Some(hint) = s.otp_hint {
+            otp = otp.autofill(hint);
+        }
+        let pw = text_input(&s.secret_pw, style)
+            .key("pw")
+            .size(200.0, 40.0)
+            .single_line()
+            .secure()
+            .autofill(Autofill::CurrentPassword)
+            .on_edit(|st: &mut OtpState| &mut st.secret_pw);
+        col().size(360.0, 240.0).gap(10.0).child(plain).child(otp).child(pw)
+    }
+
+    let state = OtpState {
+        plain: TextEdit::default(),
+        otp: TextEdit::default(),
+        secret_pw: TextEdit::default(),
+        otp_hint: Some(Autofill::OneTimeCode),
+    };
+    let mut rt = Runtime::new(state, view, (360.0, 240.0), Env::new(true, 3.0));
+    rt.frame(0.0);
+    let mut host = attach_resumed_host();
+
+    // Tap plain numeric field -> autofill = None, bounds scaled by density 3.0.
+    tap_key(&mut rt, 1, "plain", 0.0);
+    let plain_snap = sample_editor(rt.core_mut());
+    assert_eq!(plain_snap.config.unwrap().autofill, None);
+    let [l, t, r, b] = plain_snap.bounds_px.expect("focused field should report pixel bounds");
+    assert_eq!(r - l, 600);
+    assert_eq!(b - t, 120);
+    let e1: Vec<_> = machine::step(
+        &mut host,
+        Event::FrameDone {
+            animating: false,
+            wake_after_secs: None,
+            editor: plain_snap.config,
+            ime_restart: plain_snap.reset,
+            field_tap: plain_snap.field_tap,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(e1, [Effect::SetIme { editor: plain_snap.config, restart: true }]);
+
+    // Tap OTP numeric field (same InputMode::Numeric, different autofill hint) -> restarts IME.
+    tap_key(&mut rt, 2, "otp", 0.2);
+    let otp_snap = sample_editor(rt.core_mut());
+    let otp_cfg = otp_snap.config.unwrap();
+    assert_eq!(otp_cfg.autofill, Some(Autofill::OneTimeCode));
+    assert_eq!(otp_cfg.autofill_hint(), Some("smsOTPCode"));
+    assert_ne!(otp_cfg, plain_snap.config.unwrap());
+    assert_eq!(
+        machine::step(
+            &mut host,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: None,
+                editor: otp_snap.config,
+                ime_restart: otp_snap.reset,
+                field_tap: otp_snap.field_tap,
+            },
+        )
+        .into_iter()
+        .collect::<Vec<_>>(),
+        [Effect::SetIme { editor: Some(otp_cfg), restart: true }],
+    );
+
+    // Changing autofill dynamically on the same focused field restarts IME even when reset=false.
+    rt.update(|s, _| s.otp_hint = Some(Autofill::Off));
+    rt.frame(0.016);
+    let off_cfg = EditorConfig {
+        input_type: otp_cfg.input_type,
+        ime_options: otp_cfg.ime_options,
+        autofill: Some(Autofill::Off),
+    };
+    assert!(off_cfg.autofill_off());
+    assert_eq!(
+        sync_host(&mut rt, &mut host),
+        [Effect::SetIme { editor: Some(off_cfg), restart: true }],
+    );
+
+    // Secure password field preserves Autofill::CurrentPassword.
+    tap_key(&mut rt, 3, "pw", 0.4);
+    let pw_cfg = active_editor_config(rt.core()).unwrap();
+    assert_eq!(pw_cfg.autofill, Some(Autofill::CurrentPassword));
+    assert_eq!(pw_cfg.autofill_hint(), Some("password"));
 }

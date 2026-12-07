@@ -1,7 +1,7 @@
-//! Pure mapping from Rune's `InputMode`, `single_line`, `secure`, and `ImePurpose` to UIKit
-//! `UITextInputTraits` integer constants.
+//! Pure mapping from Rune's `InputMode`, `single_line`, `secure`, `Autofill`, and `ImePurpose`
+//! to UIKit `UITextInputTraits` integer constants and `UITextContentType` symbols.
 
-use crate::{ImePurpose, InputMode};
+use crate::{Autofill, ImePurpose, InputMode};
 
 // UIKit `UIKeyboardType` raw values.
 pub(crate) const UI_KEYBOARD_TYPE_DEFAULT: isize = 0;
@@ -33,6 +33,30 @@ pub(crate) const UI_TEXT_SPELL_CHECKING_NO: isize = 1;
 pub(crate) const UI_TEXT_SMART_DEFAULT: isize = 0;
 pub(crate) const UI_TEXT_SMART_NO: isize = 1;
 
+/// Maps a Rune [`Autofill`] hint to the corresponding UIKit `UITextContentType` framework global
+/// symbol name (all available since iOS 10–12, within Rune's iOS 15.0 deployment target).
+///
+/// Returns `None` for [`Autofill::Off`], which leaves `textContentType` as `nil`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const fn ui_text_content_type_symbol(autofill: Autofill) -> Option<&'static str> {
+    match autofill {
+        Autofill::Off => None,
+        Autofill::Username => Some("UITextContentTypeUsername"),
+        Autofill::Email => Some("UITextContentTypeEmailAddress"),
+        Autofill::CurrentPassword => Some("UITextContentTypePassword"),
+        Autofill::NewPassword => Some("UITextContentTypeNewPassword"),
+        Autofill::OneTimeCode => Some("UITextContentTypeOneTimeCode"),
+        Autofill::Name => Some("UITextContentTypeName"),
+        Autofill::GivenName => Some("UITextContentTypeGivenName"),
+        Autofill::FamilyName => Some("UITextContentTypeFamilyName"),
+        Autofill::Organization => Some("UITextContentTypeOrganizationName"),
+        Autofill::Tel => Some("UITextContentTypeTelephoneNumber"),
+        Autofill::Url => Some("UITextContentTypeURL"),
+        Autofill::StreetAddress => Some("UITextContentTypeFullStreetAddress"),
+        Autofill::PostalCode => Some("UITextContentTypePostalCode"),
+    }
+}
+
 /// UIKit `UITextInputTraits` configuration for one `RuneTextInput` session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TextTraits {
@@ -46,15 +70,27 @@ pub(crate) struct TextTraits {
     pub(crate) smart_insert_delete_type: isize,
     pub(crate) secure_text_entry: bool,
     pub(crate) single_line: bool,
+    pub(crate) autofill: Option<Autofill>,
 }
 
 impl TextTraits {
-    /// Maps a focused editable `text_input`'s `(InputMode, single_line, secure)` to UIKit
-    /// `UITextInputTraits`. Returns `None` for `InputMode::None` so no soft keyboard opens.
+    /// Returns the UIKit `UITextContentType` global symbol name for `self.autofill`, or `None`
+    /// when `textContentType` should report `nil`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn text_content_type_symbol(self) -> Option<&'static str> {
+        match self.autofill {
+            Some(hint) => ui_text_content_type_symbol(hint),
+            None => None,
+        }
+    }
+
+    /// Maps a focused editable `text_input`'s `(InputMode, single_line, secure, autofill)` to
+    /// UIKit `UITextInputTraits`. Returns `None` for `InputMode::None` so no soft keyboard opens.
     pub(crate) const fn from_field(
         mode: InputMode,
         single_line: bool,
         secure: bool,
+        autofill: Option<Autofill>,
     ) -> Option<Self> {
         if matches!(mode, InputMode::None) {
             return None;
@@ -87,6 +123,7 @@ impl TextTraits {
                 smart_insert_delete_type: UI_TEXT_SMART_NO,
                 secure_text_entry: true,
                 single_line,
+                autofill,
             });
         }
 
@@ -185,6 +222,7 @@ impl TextTraits {
             smart_insert_delete_type: smart,
             secure_text_entry: false,
             single_line,
+            autofill,
         })
     }
 
@@ -202,6 +240,7 @@ impl TextTraits {
                 smart_insert_delete_type: UI_TEXT_SMART_NO,
                 secure_text_entry: true,
                 single_line: false,
+                autofill: None,
             },
             ImePurpose::Terminal => Self {
                 keyboard_type: UI_KEYBOARD_TYPE_DEFAULT,
@@ -214,6 +253,7 @@ impl TextTraits {
                 smart_insert_delete_type: UI_TEXT_SMART_NO,
                 secure_text_entry: false,
                 single_line: false,
+                autofill: None,
             },
             ImePurpose::Normal => Self {
                 keyboard_type: UI_KEYBOARD_TYPE_DEFAULT,
@@ -226,6 +266,7 @@ impl TextTraits {
                 smart_insert_delete_type: UI_TEXT_SMART_DEFAULT,
                 secure_text_entry: false,
                 single_line: false,
+                autofill: None,
             },
         }
     }

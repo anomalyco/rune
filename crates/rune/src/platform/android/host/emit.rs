@@ -6,11 +6,11 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{JNIEnv, jlong, jmethodID, jobject, jvalue};
+use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
-    self, LocalRef, call_void_0, call_void_4_ints, call_void_bool, call_void_bool_bool_int_int,
-    call_void_long, jni_clear_exception, jni_delete_global_ref,
+    self, LocalRef, call_void_0, call_void_4_ints, call_void_bool, call_void_long,
+    jni_clear_exception, jni_delete_global_ref, to_jstring_ref,
 };
 use crate::platform::android::document;
 use crate::platform::android::editor::EditorConfig;
@@ -161,7 +161,7 @@ pub(super) fn dispatch(
     let mut pending_window = PendingWindowGuard(pending_window);
     // Local refs promoted under the bridge lock: Java code run before these calls (selection UI)
     // can re-enter and tear the view down, deleting its global ref.
-    let mut pending_ime: Option<(LocalRef, jmethodID, Option<EditorConfig>, bool)> = None;
+    let mut pending_ime: Option<(LocalRef, jmethodID, Option<EditorConfig>, Option<[i32; 4]>, bool)> = None;
     let mut pending_selection: Option<(LocalRef, jmethodID, SelectionState)> = None;
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
@@ -282,7 +282,7 @@ pub(super) fn dispatch(
                     if let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
                         pending_ime = unsafe { LocalRef::promote(env, v.obj) }
-                            .map(|obj| (obj, v.set_ime_state, editor, restart));
+                            .map(|obj| (obj, v.set_ime_state, editor, None, restart));
                     }
                 }
                 Effect::CancelFrame => {
@@ -331,6 +331,7 @@ pub(super) fn dispatch(
                         }
                         needs_redraw |= sel_frame;
                         let wake = selection_jni::merge_wake(outcome.wake_after_secs, host.selection.wake_after_secs(now));
+                        let field_bounds_px = editor.bounds_px;
                         let follow = machine::step(
                             &mut host.state,
                             Event::FrameDone {
@@ -346,7 +347,7 @@ pub(super) fn dispatch(
                                 if let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                                     // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
                                     pending_ime = unsafe { LocalRef::promote(env, v.obj) }
-                                        .map(|obj| (obj, v.set_ime_state, editor, restart));
+                                        .map(|obj| (obj, v.set_ime_state, editor, field_bounds_px, restart));
                                 }
                             } else {
                                 apply_view_schedule(env, &host.bridge, next);
@@ -416,13 +417,42 @@ pub(super) fn dispatch(
 
     // Run `setImeState`, `updateImeSelection`, and SAF pickers after releasing the `HOST`
     // RefCell borrow so synchronous Java callbacks cannot re-enter a borrowed `HOST`.
-    if let Some((obj, method, editor, restart)) = pending_ime {
-        let (enabled, input_type, ime_options) = match editor {
-            Some(cfg) => (true, cfg.input_type, cfg.ime_options),
-            None => (false, 0, 0),
+    if let Some((obj, method, editor, bounds_px, restart)) = pending_ime {
+        let (enabled, input_type, ime_options, autofill_hint, autofill_off) = match editor {
+            Some(cfg) => (
+                true,
+                cfg.input_type,
+                cfg.ime_options,
+                cfg.autofill_hint(),
+                cfg.autofill_off(),
+            ),
+            None => (false, 0, 0, None, false),
+        };
+        let [left, top, right, bottom] = if enabled {
+            bounds_px.unwrap_or([0, 0, 0, 0])
+        } else {
+            [0, 0, 0, 0]
         };
         // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` is a local ref we own.
-        unsafe { call_void_bool_bool_int_int(env, obj.obj(), method, enabled, restart, input_type, ime_options) };
+        unsafe {
+            let hint_ref = autofill_hint.and_then(|h| to_jstring_ref(env, h));
+            let args = [
+                jvalue { z: if enabled { JNI_TRUE } else { JNI_FALSE } },
+                jvalue { z: if restart { JNI_TRUE } else { JNI_FALSE } },
+                jvalue { i: input_type },
+                jvalue { i: ime_options },
+                jvalue { l: hint_ref.as_ref().map_or(ptr::null_mut(), LocalRef::obj) },
+                jvalue { z: if autofill_off { JNI_TRUE } else { JNI_FALSE } },
+                jvalue { i: left },
+                jvalue { i: top },
+                jvalue { i: right },
+                jvalue { i: bottom },
+            ];
+            if let Some(call) = (**env).CallVoidMethodA {
+                call(env, obj.obj(), method, args.as_ptr());
+                jni_clear_exception(env);
+            }
+        }
     } else if let Some((obj, method, sel)) = pending_selection {
         // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` is a local ref we own.
         unsafe {

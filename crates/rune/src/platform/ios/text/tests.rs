@@ -223,52 +223,55 @@ fn doc_reconcile_avoids_spurious_notifications_and_detects_external_changes() {
 
 #[test]
 fn traits_map_all_input_modes_single_line_and_secure() {
-    assert_eq!(TextTraits::from_field(InputMode::None, true, false), None);
-    assert_eq!(TextTraits::from_field(InputMode::None, false, true), None);
+    assert_eq!(TextTraits::from_field(InputMode::None, true, false, None), None);
+    assert_eq!(TextTraits::from_field(InputMode::None, false, true, None), None);
 
-    let text_multi = TextTraits::from_field(InputMode::Text, false, false).unwrap();
+    let text_multi = TextTraits::from_field(InputMode::Text, false, false, None).unwrap();
     assert_eq!(text_multi.keyboard_type, UI_KEYBOARD_TYPE_DEFAULT);
     assert_eq!(text_multi.return_key_type, UI_RETURN_KEY_DEFAULT);
     assert_eq!(text_multi.autocorrection_type, UI_TEXT_AUTOCORRECTION_DEFAULT);
     assert_eq!(text_multi.autocapitalization_type, UI_TEXT_AUTOCAPITALIZATION_SENTENCES);
     assert!(!text_multi.secure_text_entry);
+    assert_eq!(text_multi.autofill, None);
 
-    let text_single = TextTraits::from_field(InputMode::Text, true, false).unwrap();
+    let text_single = TextTraits::from_field(InputMode::Text, true, false, None).unwrap();
     assert_eq!(text_single.return_key_type, UI_RETURN_KEY_DONE);
 
-    let email = TextTraits::from_field(InputMode::Email, true, false).unwrap();
+    let email = TextTraits::from_field(InputMode::Email, true, false, None).unwrap();
     assert_eq!(email.keyboard_type, UI_KEYBOARD_TYPE_EMAIL_ADDRESS);
     assert_eq!(email.autocorrection_type, UI_TEXT_AUTOCORRECTION_NO);
     assert_eq!(email.autocapitalization_type, UI_TEXT_AUTOCAPITALIZATION_NONE);
 
-    let url = TextTraits::from_field(InputMode::Url, true, false).unwrap();
+    let url = TextTraits::from_field(InputMode::Url, true, false, None).unwrap();
     assert_eq!(url.keyboard_type, UI_KEYBOARD_TYPE_URL);
     assert_eq!(url.return_key_type, UI_RETURN_KEY_GO);
 
-    let search = TextTraits::from_field(InputMode::Search, false, false).unwrap();
+    let search = TextTraits::from_field(InputMode::Search, false, false, None).unwrap();
     assert_eq!(search.return_key_type, UI_RETURN_KEY_SEARCH);
 
-    let num = TextTraits::from_field(InputMode::Numeric, true, false).unwrap();
+    let num = TextTraits::from_field(InputMode::Numeric, true, false, None).unwrap();
     assert_eq!(num.keyboard_type, UI_KEYBOARD_TYPE_NUMBER_PAD);
 
-    let dec = TextTraits::from_field(InputMode::Decimal, true, false).unwrap();
+    let dec = TextTraits::from_field(InputMode::Decimal, true, false, None).unwrap();
     assert_eq!(dec.keyboard_type, UI_KEYBOARD_TYPE_DECIMAL_PAD);
 
-    let tel = TextTraits::from_field(InputMode::Tel, true, false).unwrap();
+    let tel = TextTraits::from_field(InputMode::Tel, true, false, None).unwrap();
     assert_eq!(tel.keyboard_type, UI_KEYBOARD_TYPE_PHONE_PAD);
 
-    let pw = TextTraits::from_field(InputMode::Text, true, true).unwrap();
+    let pw = TextTraits::from_field(InputMode::Text, true, true, None).unwrap();
     assert!(pw.secure_text_entry);
     assert_eq!(pw.autocorrection_type, UI_TEXT_AUTOCORRECTION_NO);
     assert_eq!(pw.autocapitalization_type, UI_TEXT_AUTOCAPITALIZATION_NONE);
+    assert_eq!(pw.autofill, None);
 
-    let pin = TextTraits::from_field(InputMode::Numeric, true, true).unwrap();
+    let pin = TextTraits::from_field(InputMode::Numeric, true, true, None).unwrap();
     assert!(pin.secure_text_entry);
     assert_eq!(pin.keyboard_type, UI_KEYBOARD_TYPE_NUMBER_PAD);
 
     let term = TextTraits::for_app(ImePurpose::Terminal);
     assert_eq!(term.autocorrection_type, UI_TEXT_AUTOCORRECTION_NO);
     assert_eq!(term.autocapitalization_type, UI_TEXT_AUTOCAPITALIZATION_NONE);
+    assert_eq!(term.autofill, None);
 }
 
 #[test]

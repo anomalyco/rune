@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.InputType
+import android.util.SparseArray
 import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -22,10 +23,13 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.ViewConfiguration
+import android.view.ViewStructure
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
+import android.view.autofill.AutofillManager
+import android.view.autofill.AutofillValue
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
@@ -51,6 +55,13 @@ open class RuneView(
     private var imeEnabled = false
     private var imeInputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
     private var imeOptions: Int = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+    private var imeAutofillHint: String? = null
+    private var imeAutofillOff: Boolean = false
+    private var autofillVirtualId: Int = 0
+    private var nextAutofillVirtualId: Int = 1
+    private val autofillFieldBounds = Rect()
+    private val autofillManager: AutofillManager? =
+        context.getSystemService(AutofillManager::class.java)
     private val wakeRunnable = Runnable { nativeWake() }
     private val timerWakeRunnable = Runnable { nativeWake() }
     private var a11yWakeRunnable: Runnable? = null
@@ -151,6 +162,7 @@ open class RuneView(
     }
 
     override fun onDetachedFromWindow() {
+        exitAutofillSession()
         selectionOverlay.dismissAll()
         super.onDetachedFromWindow()
     }
@@ -251,18 +263,166 @@ open class RuneView(
         return connection
     }
 
+    override fun onProvideAutofillVirtualStructure(structure: ViewStructure, flags: Int) {
+        super.onProvideAutofillVirtualStructure(structure, flags)
+        val hint = imeAutofillHint ?: return
+        val vid = autofillVirtualId
+        if (!imeEnabled || imeAutofillOff || vid == 0) return
+
+        // Use ViewStructure.getAutofillId() (API 26) rather than View.getAutofillId() (API 28).
+        val hostId = structure.autofillId ?: return
+        structure.setChildCount(1)
+        val child = structure.newChild(0) ?: return
+        child.setAutofillId(hostId, vid)
+        child.setAutofillType(AUTOFILL_TYPE_TEXT)
+        child.setAutofillHints(arrayOf(hint))
+        child.setInputType(imeInputType)
+        child.setFocused(true)
+        child.setFocusable(true)
+        child.setEnabled(true)
+        child.setVisibility(VISIBLE)
+        child.setClassName("android.widget.EditText")
+        val currentText = nativeGetWindowText()
+        if (currentText != null) {
+            child.setAutofillValue(AutofillValue.forText(currentText))
+        }
+        val local = resolveAutofillLocalBounds()
+        child.setDimens(
+            local.left,
+            local.top,
+            0,
+            0,
+            local.width().coerceAtLeast(1),
+            local.height().coerceAtLeast(1),
+        )
+        child.setDataIsSensitive(isSensitiveInputType(imeInputType) || hint == "smsOTPCode")
+    }
+
+    override fun autofill(values: SparseArray<AutofillValue>) {
+        if (!imeEnabled) return
+        val vid = autofillVirtualId
+        if (vid == 0) return
+        val value = values.get(vid) ?: return
+        applyAutofillValue(value)
+    }
+
+    override fun autofill(value: AutofillValue?) {
+        if (!imeEnabled || value == null) return
+        applyAutofillValue(value)
+    }
+
+    private fun applyAutofillValue(value: AutofillValue) {
+        if (!value.isText) return
+        val text = value.textValue?.toString() ?: return
+        if (text.isEmpty()) return
+        val existing = nativeGetWindowText()
+        if (!existing.isNullOrEmpty()) {
+            nativeSetSelection(0, existing.length)
+        } else if (isSensitiveInputType(imeInputType)) {
+            nativeKeyDown(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON, 0, 0, false)
+        }
+        nativeCommitText(text)
+    }
+
+    private fun isSensitiveInputType(inputType: Int): Boolean {
+        val cls = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return (cls == InputType.TYPE_CLASS_TEXT &&
+            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD) ||
+            (cls == InputType.TYPE_CLASS_NUMBER &&
+                variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+    }
+
+    private fun resolveAutofillLocalBounds(): Rect {
+        if (autofillFieldBounds.right > autofillFieldBounds.left &&
+            autofillFieldBounds.bottom > autofillFieldBounds.top
+        ) {
+            return Rect(autofillFieldBounds)
+        }
+        return Rect(0, 0, width.coerceAtLeast(1), height.coerceAtLeast(1))
+    }
+
+    private fun resolveAutofillScreenBounds(): Rect {
+        val rect = resolveAutofillLocalBounds()
+        getLocationOnScreen(tmpLocation)
+        rect.offset(tmpLocation[0], tmpLocation[1])
+        return rect
+    }
+
+    private fun exitAutofillSession() {
+        val prev = autofillVirtualId
+        if (prev != 0) {
+            autofillVirtualId = 0
+            autofillManager?.notifyViewExited(this, prev)
+        }
+    }
+
+    private fun syncAutofillState(
+        wasEnabled: Boolean,
+        enabled: Boolean,
+        restart: Boolean,
+        prevHint: String?,
+        autofillHint: String?,
+        autofillOff: Boolean,
+    ) {
+        if (!enabled || autofillOff || autofillHint == null) {
+            exitAutofillSession()
+            if (enabled && autofillOff) {
+                importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO
+            } else {
+                importantForAutofill = IMPORTANT_FOR_AUTOFILL_AUTO
+            }
+            setAutofillHints()
+            return
+        }
+
+        importantForAutofill = IMPORTANT_FOR_AUTOFILL_YES
+        setAutofillHints(autofillHint)
+
+        val needNewSession = !wasEnabled || restart || prevHint != autofillHint || autofillVirtualId == 0
+        if (needNewSession) {
+            exitAutofillSession()
+            val id = nextAutofillVirtualId
+            nextAutofillVirtualId = if (id == Int.MAX_VALUE) 1 else id + 1
+            autofillVirtualId = id
+        }
+        if (windowToken != null) {
+            autofillManager?.notifyViewEntered(this, autofillVirtualId, resolveAutofillScreenBounds())
+        }
+    }
+
     /**
      * Called by Rust (UI thread) after frames or lifecycle changes when text input enables,
-     * disables, switches editor kind, resets composition (including paragraph changes), or
-     * re-shows after a tap on a focused field.
+     * disables, switches editor kind or autofill hint, resets composition (including paragraph
+     * changes), or re-shows after a tap on a focused field.
      */
-    fun setImeState(enabled: Boolean, restart: Boolean, inputType: Int, imeOptions: Int) {
+    fun setImeState(
+        enabled: Boolean,
+        restart: Boolean,
+        inputType: Int,
+        imeOptions: Int,
+        autofillHint: String?,
+        autofillOff: Boolean,
+        fieldLeft: Int,
+        fieldTop: Int,
+        fieldRight: Int,
+        fieldBottom: Int,
+    ) {
         val wasEnabled = imeEnabled
+        val prevHint = imeAutofillHint
         imeEnabled = enabled
         if (enabled) {
             imeInputType = inputType
             this.imeOptions = imeOptions
+            imeAutofillHint = autofillHint
+            imeAutofillOff = autofillOff
+            autofillFieldBounds.set(fieldLeft, fieldTop, fieldRight, fieldBottom)
+        } else {
+            imeAutofillHint = null
+            imeAutofillOff = false
+            autofillFieldBounds.setEmpty()
         }
+        syncAutofillState(wasEnabled, enabled, restart, prevHint, imeAutofillHint, imeAutofillOff)
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             ?: return
         if (enabled) {
@@ -280,6 +440,13 @@ open class RuneView(
                         }
                         imm.restartInput(this)
                         imm.showSoftInput(this, 0)
+                        if (autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
+                            autofillManager?.notifyViewEntered(
+                                this,
+                                autofillVirtualId,
+                                resolveAutofillScreenBounds(),
+                            )
+                        }
                     }
                 }
             }

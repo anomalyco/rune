@@ -129,7 +129,8 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                     field_tap,
                 };
             };
-            let traits = TextTraits::from_field(mode, single_line, secure);
+            let autofill = rt.focused_editable_autofill();
+            let traits = TextTraits::from_field(mode, single_line, secure, autofill);
             let ime_text = if secure { None } else { rt.ime_text() };
             let preedit = if secure {
                 None
