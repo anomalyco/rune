@@ -5,6 +5,16 @@ edition.workspace = true
 license.workspace = true
 description = "Zero-GPU, zero-windowing foundation primitives for Rune: colour, design tokens, themes, vector shapes, state machines, clocks, off-UI tasks, tracked reads, growth curves, live values, latest-wins requests, launch marks, app directories, and preferences."
 
+[features]
+default = ["jspi"]
+# Web (`wasm32`): run `task::start_runners` on JS Promise Integration (JSPI) fibers so `task::wait`
+# and `task::sleep` can suspend task work on a `js_sys::Promise` without blocking the page.
+# Automatically compiled out under `target_feature = "atomics"` (where `js-sys` omits
+# `jspi_block_on_promise`), and can be disabled explicitly with `default-features = false` so task
+# work stays on 8 ms timer slices with `can_wait() == false` and `wait() == None`. No effect on
+# native targets.
+jspi = []
+
 [dependencies]
 portable-atomic = "1"
 rune-motion = { workspace = true }

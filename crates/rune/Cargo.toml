@@ -7,11 +7,17 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
+default = ["accessibility", "audio-decode", "dbus", "embedded-fonts", "hunspell", "jspi", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
 embedded-fonts = ["rune-text/embedded-fonts"]
+# Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
+# `rune::task::wait`, `rune::task::sleep`). Automatically compiled out when building with
+# `target_feature = "atomics"`, where `js-sys` omits `jspi_block_on_promise`. Off (for example with
+# `default-features = false`), `start_runners` is a no-op, `can_wait` returns `false`, `wait`
+# returns `None`, and task work runs in 8 ms timer slices. No effect on native targets.
+jspi = ["rune-core/jspi"]
 # Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
 webgl = ["wgpu/webgl"]
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,

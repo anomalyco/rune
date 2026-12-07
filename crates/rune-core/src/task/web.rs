@@ -5,8 +5,11 @@
 //! fibers go on. Without it they run from a timer task, a few milliseconds at a time, unable to
 //! wait. Either way the queue is never borrowed while work runs, so work may queue more.
 
-use std::cell::{Cell, RefCell};
+#[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::VecDeque;
+#[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
@@ -27,6 +30,7 @@ pub(super) enum Served {
 /// The longest a timer task or a fiber runs work before it lets the page draw and take input.
 const SLICE: Duration = Duration::from_millis(8);
 /// Fibers: enough that a slow request doesn't hold up the next, few enough to stay cheap.
+#[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
 const RUNNERS: usize = 4;
 
 /// A served channel's place in the queue.
@@ -48,12 +52,14 @@ struct Queue {
     /// A timer task is set and hasn't run yet (without fibers).
     scheduled: bool,
     /// The fibers, once started; the idle ones wait here to be woken.
+    #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
     fibers: Option<Vec<Waker>>,
 }
 
 thread_local! {
     static QUEUE: RefCell<Queue> = RefCell::default();
     /// Work is running on a fiber now (not suspended): only then may it wait.
+    #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
     static IN_WORK: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -91,70 +97,108 @@ pub(super) fn pump() {
 /// Gets what's waiting run: an idle fiber woken, or one timer task set. With every fiber busy,
 /// nothing: each looks at the queue again before it rests.
 fn schedule() {
-    enum Then {
-        Wake(Waker),
-        Timer,
-        Nothing,
-    }
-    let then = QUEUE.with(|q| {
-        let mut q = q.borrow_mut();
-        if let Some(idle) = &mut q.fibers {
-            return idle.pop().map_or(Then::Nothing, Then::Wake);
+    #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
+    {
+        enum Then {
+            Wake(Waker),
+            Timer,
+            Nothing,
         }
-        if std::mem::replace(&mut q.scheduled, true) { Then::Nothing } else { Then::Timer }
-    });
-    match then {
-        Then::Wake(fiber) => fiber.wake(),
-        Then::Timer => {
+        let then = QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            if let Some(idle) = &mut q.fibers {
+                return idle.pop().map_or(Then::Nothing, Then::Wake);
+            }
+            if std::mem::replace(&mut q.scheduled, true) { Then::Nothing } else { Then::Timer }
+        });
+        match then {
+            Then::Wake(fiber) => fiber.wake(),
+            Then::Timer => {
+                let callback = Closure::once_into_js(run);
+                set_timeout(callback.unchecked_ref(), Duration::ZERO);
+            }
+            Then::Nothing => {}
+        }
+    }
+    #[cfg(any(target_feature = "atomics", not(feature = "jspi")))]
+    {
+        let start_timer = QUEUE.with(|q| !std::mem::replace(&mut q.borrow_mut().scheduled, true));
+        if start_timer {
             let callback = Closure::once_into_js(run);
             set_timeout(callback.unchecked_ref(), Duration::ZERO);
         }
-        Then::Nothing => {}
     }
 }
+
 pub(super) fn start_runners() {
-    let started = QUEUE.with(|q| {
-        let mut q = q.borrow_mut();
-        if q.fibers.is_some() {
-            return false;
-        }
-        q.fibers = Some(Vec::new());
-        true
-    });
-    if started {
-        // Spawned from a JSPI context, each fiber's polls are entered as promising: its work can wait.
-        for _ in 0..RUNNERS {
-            wasm_bindgen_futures::spawn_local(fiber());
+    #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
+    {
+        let started = QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            if q.fibers.is_some() {
+                return false;
+            }
+            q.fibers = Some(Vec::new());
+            true
+        });
+        if started {
+            // Spawned from a JSPI context, each fiber's polls are entered as promising: its work can wait.
+            for _ in 0..RUNNERS {
+                wasm_bindgen_futures::spawn_local(fiber());
+            }
         }
     }
 }
 
 pub(super) fn can_wait() -> bool {
-    IN_WORK.get()
+    #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
+    {
+        IN_WORK.get()
+    }
+    #[cfg(any(target_feature = "atomics", not(feature = "jspi")))]
+    {
+        false
+    }
 }
 
 pub(super) fn wait(promise: &js_sys::Promise) -> Option<Result<JsValue, JsValue>> {
-    if !IN_WORK.get() {
-        return None;
+    #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
+    {
+        if !IN_WORK.get() {
+            return None;
+        }
+        // While this fiber is suspended the page runs other code, which is not task work.
+        IN_WORK.set(false);
+        #[allow(deprecated)]
+        let settled = js_sys::futures::jspi_block_on_promise(promise);
+        IN_WORK.set(true);
+        Some(settled)
     }
-    // While this fiber is suspended the page runs other code, which is not task work.
-    IN_WORK.set(false);
-    #[allow(deprecated)]
-    let settled = js_sys::futures::jspi_block_on_promise(promise);
-    IN_WORK.set(true);
-    Some(settled)
+    #[cfg(any(target_feature = "atomics", not(feature = "jspi")))]
+    {
+        let _ = promise;
+        None
+    }
 }
 
 pub(super) fn sleep(wait_for: Duration) {
-    let timer = js_sys::Promise::new(&mut |resolve, _| {
-        if let Some(window) = web_sys::window() {
-            window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis(wait_for)).ok();
-        }
-    });
-    let _ = wait(&timer);
+    #[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
+    {
+        let timer = js_sys::Promise::new(&mut |resolve, _| {
+            if let Some(window) = web_sys::window() {
+                window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis(wait_for)).ok();
+            }
+        });
+        drop(wait(&timer));
+    }
+    #[cfg(any(target_feature = "atomics", not(feature = "jspi")))]
+    {
+        let _ = wait_for;
+    }
 }
 
 /// One fiber: takes what's waiting, a slice at a time, and rests when there's nothing.
+#[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
 async fn fiber() {
     loop {
         let start = crate::time::now();
@@ -172,6 +216,7 @@ async fn fiber() {
 
 /// Runs one piece of what's waiting: the served channels when they're due, else the next work.
 /// False when there was nothing.
+#[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
 fn step() -> bool {
     let drains = QUEUE.with(|q| std::mem::take(&mut q.borrow_mut().drains_due));
     if drains {
@@ -193,6 +238,7 @@ fn step() -> bool {
 }
 
 /// Waits to be woken by `schedule`.
+#[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
 fn rest() -> impl std::future::Future<Output = ()> {
     let mut parked = false;
     std::future::poll_fn(move |cx| {
@@ -210,6 +256,7 @@ fn rest() -> impl std::future::Future<Output = ()> {
 }
 
 /// Lets the page draw and take input before the fiber goes on.
+#[cfg(all(not(target_feature = "atomics"), feature = "jspi"))]
 fn yield_to_page() -> impl std::future::Future<Output = ()> {
     let mut set = false;
     std::future::poll_fn(move |cx| {
