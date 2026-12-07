@@ -123,6 +123,8 @@ impl OverlayCore {
                 return false;
             }
         };
+        // A new surface must build its first view without the previous adapter's tree.
+        app.rt_mut().a11y_deactivate();
         let a11y = wake.and_then(|w| crate::a11y::Adapter::new(&window, w));
         let scale = crate::window::backing_scale(&window);
         let size = layered::bounded_layered_size(self.at.size, scale);

@@ -80,8 +80,9 @@ impl RuntimeCore {
     /// Returns what `hidden_wake` does.
     pub(crate) fn covered_wake(&mut self, app: &mut dyn AppDriver) -> bool {
         let stale = self.hidden_wake(app);
-        if self.host.a11y.is_some()
-            && (self.a11y_activation_build_pending() || self.has_focus_request())
+        if (self.a11y_view_changed()
+            || (self.host.a11y.is_some()
+                && (self.a11y_activation_build_pending() || self.has_focus_request())))
             && (self.needs_commit() || self.commit.commits == 0)
         {
             let wake_clock = self.polled_at();

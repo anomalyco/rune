@@ -151,6 +151,7 @@ impl OverlayCore {
     #[allow(unsafe_code)]
     pub(super) fn attach(&mut self, app: &mut dyn OverlayApp, backing: Backing, scale: f32) -> Option<Live> {
         if self.poll_terminal_gpu_loss(app) { return None; }
+        app.rt_mut().a11y_deactivate();
         // First, before the surface binds the view (macOS may observe it).
         let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
         let a11y = wake.and_then(|wake| match &backing {

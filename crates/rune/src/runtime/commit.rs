@@ -566,6 +566,8 @@ impl CommitState {
 /// type has no Scene, growth tracks, reveal tracks, draw instances, or mutable app state.
 pub(super) struct Measurement<'a> {
     pub(super) app: &'a dyn ViewDriver,
+    pub(super) a11y_active: bool,
+    pub(super) a11y_view: Option<&'a mut Option<bool>>,
     pub(super) env: Env,
     pub(super) window_key: Option<Rc<str>>,
     pub(super) viewport: (f32, f32),

@@ -96,6 +96,8 @@ impl PrimaryPointer {
 pub(crate) struct CxCore {
     pub(super) env: Env,
     pub(super) window_key: Option<Rc<str>>,
+    pub(super) a11y_active: bool,
+    pub(super) a11y_read: std::cell::Cell<bool>,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
     pub(super) maximized: bool,
@@ -158,6 +160,7 @@ impl CxCore {
         self.zoom = other.zoom;
         self.defaults = other.defaults;
         self.window_size_read.set(self.window_size_read.get() || other.window_size_read.get());
+        self.a11y_read.set(self.a11y_read.get() || other.a11y_read.get());
         self.caret_read.set(self.caret_read.get() || other.caret_read.get());
         self.wm_state_read.set(self.wm_state_read.get() || other.wm_state_read.get());
         self.primary_pointer_read.set(self.primary_pointer_read.get() || other.primary_pointer_read.get());
@@ -332,6 +335,14 @@ impl<S> Cx<S> {
 
     #[inline(always)]
     pub fn env(&self) -> Env { self.core.env() }
+    /// Whether the native AccessKit adapter has activated this surface's accessibility tree.
+    /// Check before building accessibility-only proxy elements, and include it in the version
+    /// of any memo that depends on it. The view rebuilds when the active state changes.
+    #[inline(always)]
+    pub fn a11y_active(&self) -> bool {
+        self.core.a11y_read.set(true);
+        self.core.a11y_active
+    }
     #[inline(always)]
     pub fn system_dark(&self) -> bool { self.core.system_dark() }
     /// The theme's text colour, as CSS `color` on the page: text, icons and text fields that

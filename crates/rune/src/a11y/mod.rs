@@ -41,6 +41,8 @@ pub(crate) mod node;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
+mod proxy_tests;
+#[cfg(test)]
 mod role_description_tests;
 pub(crate) mod roles;
 #[cfg(test)]
@@ -106,7 +108,22 @@ pub(crate) struct Inbox {
     settings: bool,
 }
 
-/// What a client asked of the runtime's tree. The later call wins, so the two cannot disagree.
+impl Inbox {
+    fn activate(&mut self) {
+        self.asked = match self.asked {
+            Asked::Deactivate | Asked::Reactivate => Asked::Reactivate,
+            Asked::Nothing | Asked::Activate => Asked::Activate,
+        };
+    }
+
+    #[cfg_attr(not(all(feature = "accessibility", any(target_os = "linux", target_os = "ios"))), allow(dead_code))]
+    fn deactivate(&mut self) {
+        self.asked = Asked::Deactivate;
+        self.actions.clear();
+    }
+}
+
+/// What a client asked of the runtime's tree in this turn.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(not(all(feature = "accessibility", any(target_os = "linux", target_os = "ios"))), allow(dead_code))]
 enum Asked {
@@ -114,6 +131,8 @@ enum Asked {
     Nothing,
     Activate,
     Deactivate,
+    /// A new activation followed a deactivation. The old client's pending actions still expire.
+    Reactivate,
 }
 
 /// The queue between the adapter's handlers (any thread) and the host's thread.
@@ -134,7 +153,7 @@ impl ActivationHandler for Activation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         // The host's thread builds the tree on the wake; the adapter answers with a
         // placeholder until then.
-        self.0.push(|i| i.asked = Asked::Activate);
+        self.0.push(Inbox::activate);
         None
     }
 }
@@ -150,7 +169,7 @@ impl ActionHandler for Actions {
 struct Deactivation(Arc<Shared>);
 impl DeactivationHandler for Deactivation {
     fn deactivate_accessibility(&mut self) {
-        self.0.push(|i| i.asked = Asked::Deactivate);
+        self.0.push(Inbox::deactivate);
     }
 }
 
@@ -178,11 +197,11 @@ impl AccessibilityLink {
     }
 
     /// What an assistive client's first request does: the next update holds the whole tree.
-    pub fn activate(&self) { self.shared.push(|i| i.asked = Asked::Activate); }
+    pub fn activate(&self) { self.shared.push(Inbox::activate); }
 
     /// Drops the active tree when the assistive client disconnects or turns off.
     #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
-    pub(crate) fn deactivate(&self) { self.shared.push(|i| i.asked = Asked::Deactivate); }
+    pub(crate) fn deactivate(&self) { self.shared.push(Inbox::deactivate); }
 
     /// Queues one AccessKit action request and wakes the host to run it on the next frame.
     #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
@@ -224,8 +243,10 @@ impl AccessibilityLink {
     }
 
     pub(super) fn receive(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> bool {
-        self.adopt(rt);
         let inbox = self.take();
+        let view_was_current = (!self.adopted || inbox.asked != Asked::Nothing)
+            && !rt.a11y_view_changed();
+        self.adopt(rt);
         let mut queued = false;
         if inbox.settings {
             let was_dirty = rt.commit.dirty;
@@ -239,7 +260,8 @@ impl AccessibilityLink {
             queued |= !was_dirty && rt.commit.dirty;
         }
         match inbox.asked {
-            Asked::Activate => {
+            Asked::Activate | Asked::Reactivate => {
+                if inbox.asked == Asked::Reactivate { rt.clear_a11y_proxy_actions(); }
                 rt.a11y_activate(name);
                 queued |= rt.a11y_activation_build_pending();
             }
@@ -247,11 +269,13 @@ impl AccessibilityLink {
             Asked::Nothing => {}
         }
         if log() && inbox.asked != Asked::Nothing {
-            let said = if inbox.asked == Asked::Activate { "activated" } else { "deactivated" };
+            let said = if inbox.asked == Asked::Deactivate { "deactivated" } else { "activated" };
             eprintln!("rune: a11y {name:?}: {said}");
         }
+        // Hidden surfaces can keep an outdated view until shown. Wake only on the change.
+        queued |= view_was_current && rt.a11y_view_changed();
         for request in &inbox.actions {
-            let ran = rt.a11y_action(request);
+            let ran = rt.host.a11y().is_some() && rt.a11y_action(request);
             if log() { eprintln!("rune: a11y {name:?}: {:?} on {:?} {}", request.action, request.target_node, if ran { "queued" } else { "refused" }); }
             queued |= ran;
         }
