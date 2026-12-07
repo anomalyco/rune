@@ -12,14 +12,15 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `selection.rs`, `selection_jni.rs`: pure state machine and JNI bridge for native selection handles, floating `ActionMode` toolbar, `Magnifier`, and 4-second caret-handle timeout.
   - `a11y.rs` (with `crates/rune/src/a11y/android/`): TalkBack `AccessibilityNodeProvider` and touch-exploration hover via `accesskit_android`.
   - `haptics.rs`: haptic feedback dispatch via `View.performHapticFeedback` and `HapticFeedbackConstants`.
+  - `links.rs`: incoming `Intent.ACTION_VIEW` URL validation and strict UTF-16 JNI decoding into `App::on_open_url`.
   - `logcat.rs`: forwards `stdout`, `stderr`, and Rust panics to Android logcat under tag `Rune`.
 - **Embedded surface (`rune::embed::LayerHost`)**:
   - Accepts an `ANativeWindow *` via `LayerHost::from_native_window`.
   - Supports `LayerHost::detach_surface` and `LayerHost::attach_native_window` so the `Runtime<S>`, app state, and GPU device survive across Home/return surface destruction.
   - Uses `wgpu::Limits::downlevel_defaults()` automatically on adapters with 16 KiB uniform buffer limits (Android GLES) while supporting Vulkan and GLES.
 - **Kotlin host (`crates/rune/android/src/main/java/dev/rune/`)**:
-  - `RuneActivity`: full-screen edge-to-edge `Activity` requesting `Window.FEATURE_NO_TITLE` and `SOFT_INPUT_ADJUST_NOTHING`, reading the shared library name from manifest meta-data `dev.rune.lib_name`, moving task-root activities to the back on unhandled Back so state survives launcher re-entry, and launching Storage Access Framework document pickers for `RuneView`.
-  - `RuneView`: `SurfaceView` + `Choreographer.FrameCallback` forwarding surface lifecycle, display density, system bars/display cutout, soft keyboard inset, dark mode, Back presses, TalkBack `AccessibilityNodeProvider` / hover delegation, haptic feedback, `Intent.ACTION_VIEW` link launches, and Storage Access Framework document picks (`onDocumentPick`, `onDocumentPickActivityResult`, `deliverDocumentPick`, `openDocumentFd`).
+  - `RuneActivity`: full-screen edge-to-edge `Activity` requesting `Window.FEATURE_NO_TITLE` and `SOFT_INPUT_ADJUST_NOTHING`, reading the shared library name from manifest meta-data `dev.rune.lib_name`, forwarding `Intent.ACTION_VIEW` deep links from `onCreate` (when `savedInstanceState == null`) and `onNewIntent` (skipping `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`) into `App::on_open_url`, moving task-root activities to the back on unhandled Back so state survives launcher re-entry, and launching Storage Access Framework document pickers for `RuneView`.
+  - `RuneView`: `SurfaceView` + `Choreographer.FrameCallback` forwarding surface lifecycle, display density, system bars/display cutout, soft keyboard inset, dark mode, Back presses, TalkBack `AccessibilityNodeProvider` / hover delegation, haptic feedback, outgoing `Intent.ACTION_VIEW` link launches (`openUrl`), incoming deep-link dispatch (`handleViewIntent`, `handleOpenUrl`), and Storage Access Framework document picks (`onDocumentPick`, `onDocumentPickActivityResult`, `deliverDocumentPick`, `openDocumentFd`).
   - `RuneInputConnection`: direct `InputConnection` implementation bridging Android soft keyboards (composing spans, `replaceText`, surrounding text queries) to `RuneView`.
   - `RuneSelectionOverlay`: native theme selection-handle `PopupWindow`s (48dp touch targets), floating `ActionMode` toolbar, and `Magnifier` (API 28+).
   - `RuneClipboard` / `RuneClipboardProvider`: wraps Android's `ClipboardManager` for plain text, HTML, sensitive secrets (`ClipDescription.EXTRA_IS_SENSITIVE`), change revisions (`OnPrimaryClipChangedListener`), image paste via `ContentResolver`, and image copy via an unexported `ContentProvider`.
@@ -88,6 +89,39 @@ rune::android_main!(start);
 ```
 
 Include `crates/rune/android/src/main/java` in your Android project and declare `dev.rune.RuneActivity` with `android:theme="@android:style/Theme.DeviceDefault.NoActionBar"` (avoiding a title bar on the starting window; `RuneActivity` also requests `Window.FEATURE_NO_TITLE`), `<meta-data android:name="dev.rune.lib_name" android:value="your_crate" />`, and `android:windowSoftInputMode="adjustNothing"`.
+
+### Incoming links (`App::on_open_url` and `intent-filter`)
+
+Register `App::on_open_url` in Rust and add an `ACTION_VIEW` `<intent-filter>` to `dev.rune.RuneActivity` in `AndroidManifest.xml` (with `android:exported="true"` and `android:launchMode="singleTask"` or `"singleTop"` so links delivered while the app is running route to `onNewIntent` instead of spawning a duplicate activity):
+
+```xml
+<activity
+    android:name="dev.rune.RuneActivity"
+    android:exported="true"
+    android:launchMode="singleTask"
+    android:windowSoftInputMode="adjustNothing">
+    <meta-data
+        android:name="dev.rune.lib_name"
+        android:value="your_crate" />
+    <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+    </intent-filter>
+    <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="myapp" />
+    </intent-filter>
+</activity>
+```
+
+- **Cold launch & rotation**: `RuneActivity.onCreate` forwards the launch intent only when `savedInstanceState == null` and delivers it before the first frame, so rotating or recreating the activity does not replay the link.
+- **Recents**: intents carrying `Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` are ignored so reopening the app from Recents does not replay a stale deep link.
+- **Warm launch**: `RuneActivity.onNewIntent` calls `setIntent(intent)`, delivers the URI immediately (including repeated opens of the same URL), and wakes the next frame.
+- **App Links**: for verified `https://` links, add `android:autoVerify="true"` on `<intent-filter>` with `<data android:scheme="https" android:host="example.com" />`.
+- **Embedded hosts**: activities that host `RuneView` directly can call `runeView.handleViewIntent(intent)` (in `onCreate` when `savedInstanceState == null` and in `onNewIntent`) or `runeView.handleOpenUrl(url)`.
+- **Testing**: `adb shell am start -a android.intent.action.VIEW -d "myapp://callback?code=1"`.
 
 ### Clipboard image copy (`RuneClipboardProvider`)
 

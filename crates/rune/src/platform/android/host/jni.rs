@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use jni_sys::{
     JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jboolean, jfloat, jint,
-    jintArray, jlong, jobject,
+    jintArray, jlong, jobject, jstring,
 };
 
 use crate::platform::android::bridge::{self, jni_clear_exception, jni_guard, jni_method};
@@ -21,7 +21,7 @@ use crate::platform::android::input::{self, TextInputAction};
 use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
-use crate::platform::android::{a11y, document, haptics, logcat, presence_jni, selection_jni};
+use crate::platform::android::{a11y, document, haptics, links, logcat, presence_jni, selection_jni};
 use crate::{Key, KeyEvent};
 
 use super::emit::dispatch;
@@ -71,6 +71,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
             jni_method(c"nativeFilePickError", c"(JLjava/lang/String;)V", document::native_file_pick_error as *const () as *mut c_void),
             jni_method(c"nativeUserPresenceResult", c"(JILjava/lang/String;)V", presence_jni::native_user_presence_result as *const () as *mut c_void),
+            jni_method(c"nativeOpenUrl", c"(Ljava/lang/String;)Z", native_open_url as *const () as *mut c_void),
         ];
         methods.extend(input::jni::native_methods());
         methods.extend(a11y::native_methods());
@@ -235,23 +236,30 @@ unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
             eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks");
             return;
         };
+        crate::open_url::incoming::prepare();
         HOST.with(|slot| {
             if let Some(mut old) = slot.borrow_mut().take() { old.shutdown(env); }
             let mut host = Host::new(bridge);
             PENDING_SPECS.with(|pending| {
                 if let Some(specs) = pending.borrow_mut().take() {
                     host.stack.set_initial(specs);
+                    host.has_initial = true;
                 }
             });
             *slot.borrow_mut() = Some(host);
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
-        let pending_translucent = HOST.with(|slot| {
+        let (pending_translucent, should_settle) = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
-            let host = borrow.as_mut()?;
-            let _ = host.stack.pump();
-            host.take_surface_translucent_sync(env)
+            let Some(host) = borrow.as_mut() else {
+                return (None, false);
+            };
+            host.stack.pump();
+            (host.take_surface_translucent_sync(env), host.has_initial)
         });
+        if should_settle {
+            crate::open_url::incoming::settle();
+        }
         if let Some((obj, method, translucent)) = pending_translucent {
             // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST`
             // is not borrowed.
@@ -437,6 +445,25 @@ unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
             unsafe { selection_jni::apply_presentation_bridge(env, &bridge, scale, p) };
         }
         let _ = dispatch(env, this, Event::Wake, ptr::null_mut());
+    })
+}
+
+unsafe extern "system" fn native_open_url(
+    env: *mut JNIEnv,
+    this: jobject,
+    url: jstring,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        // SAFETY: `env` and `url` (possibly null) are valid JNI handles passed from `RuneView`.
+        let Some(clean) = (unsafe { links::from_jstring_url(env, url) }) else {
+            return JNI_FALSE;
+        };
+        if crate::open_url::incoming::try_receive(clean) {
+            dispatch(env, this, Event::Wake, ptr::null_mut());
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
     })
 }
 

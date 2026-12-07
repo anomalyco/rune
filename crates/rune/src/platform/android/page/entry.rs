@@ -81,6 +81,7 @@ impl PageEntry {
             key,
             on_created,
         } = spec;
+        let incoming = crate::open_url::incoming::listen(&app);
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
@@ -142,6 +143,7 @@ impl PageEntry {
             #[cfg(target_os = "android")]
             renderer_generation: 0,
             focused: false,
+            _incoming: incoming,
             ready_notified: false,
             announced: false,
         }))
@@ -203,6 +205,7 @@ impl PageEntry {
             #[cfg(target_os = "android")]
             renderer_generation: 0,
             focused: false,
+            _incoming: crate::open_url::incoming::Listeners::default(),
             ready_notified: false,
             announced: false,
         }))
@@ -256,6 +259,7 @@ pub(super) struct TypedPage<S: 'static> {
     #[cfg(target_os = "android")]
     pub(super) renderer_generation: u64,
     focused: bool,
+    _incoming: crate::open_url::incoming::Listeners,
     ready_notified: bool,
     announced: bool,
 }
@@ -529,7 +533,9 @@ impl<S: 'static> TypedPage<S> {
         };
         #[cfg(target_os = "android")]
         let _ = self.clipboard.receive_core(rt.core_mut());
-        let batch = self.shared.drain_window(rt, |_| {});
+        let mut updated = false;
+        let mut batch = self.shared.drain_window(rt, |changed| updated |= changed);
+        batch.woken |= updated;
         rt.sync_shared_revision();
         #[cfg(target_os = "android")]
         self.clipboard.flush_core(rt.core_mut());

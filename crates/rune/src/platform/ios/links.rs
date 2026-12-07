@@ -7,10 +7,9 @@
 use crate::open_url::{self, OpenUrlError};
 #[cfg(test)]
 use crate::open_url::incoming::Inbox;
-
-/// Upper bound on an incoming URL forwarded to `App::on_open_url` (16 KiB accommodates OAuth
-/// callbacks with long tokens while rejecting unbounded payloads).
-pub(crate) const MAX_INCOMING_URL_LEN: usize = 16_384;
+#[cfg(test)]
+pub(crate) use crate::open_url::incoming::MAX_INCOMING_URL_LEN;
+pub(crate) use crate::open_url::incoming::sanitize_incoming_url;
 
 /// Validates an outgoing link (`http:`, `https:`, or `mailto:`) and percent-encodes non-ASCII
 /// bytes outside an `http(s)` host so Foundation's `NSURL` / `NSURLComponents` IDNA-encodes the
@@ -19,43 +18,6 @@ pub(crate) const MAX_INCOMING_URL_LEN: usize = 16_384;
 pub(crate) fn prepare_outgoing_url(url: &str) -> Result<String, OpenUrlError> {
     let checked = open_url::check(url)?;
     Ok(open_url::encode_outside_host(&checked).into_owned())
-}
-
-/// Validates and trims an incoming URL arriving from iOS (`application:openURL:options:`,
-/// `application:continueUserActivity:restorationHandler:`, `scene:openURLContexts:`,
-/// `RuneView.handleOpenURL:`, or `rune_ios_open_url`).
-///
-/// Custom app schemes (`myapp://...`), universal links (`https://...`), and `file://` URLs are
-/// accepted as long as the string is non-empty, within [`MAX_INCOMING_URL_LEN`], free of control
-/// characters and embedded whitespace, not scheme-relative (`//...`), and begins with a valid
-/// RFC 3986 scheme followed by a non-empty body.
-pub(crate) fn sanitize_incoming_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_INCOMING_URL_LEN {
-        return None;
-    }
-    if trimmed.starts_with("//") {
-        return None;
-    }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return None;
-    }
-    let colon = trimmed.find([':', '/', '?', '#'])?;
-    if trimmed.as_bytes()[colon] != b':' {
-        return None;
-    }
-    let (scheme, rest) = trimmed.split_at(colon);
-    let body = &rest[1..];
-    if scheme.is_empty()
-        || body.is_empty()
-        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return None;
-    }
-    Some(trimmed.to_owned())
 }
 
 /// Sanitizes `raw` and delivers it to `inbox`, returning `true` when accepted or buffered.
