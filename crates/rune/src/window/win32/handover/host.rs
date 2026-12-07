@@ -176,6 +176,13 @@ impl Host {
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
+        {
+            let rt = self.app.rt_mut();
+            if !rt.text.atlas.resident_caches.is_empty() {
+                rt.text.atlas.resident_caches.clear();
+                rt.invalidate();
+            }
+        }
         let size = w.window.inner_size();
         let SurfaceMode::Cpu { cpu, .. } = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!() };
         match handover {
@@ -290,6 +297,9 @@ impl Host {
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             renderer.draw(&mut enc, &view, rt.clear_color());
         }
+        // Keep `resident_caches` empty while `HandingOver` so a subsequent CPU redraw never sees
+        // GPU-only elisions; normal GPU frames repopulate it once committed to `SurfaceMode::Gpu`.
+        self.app.rt_mut().text.atlas.resident_caches.clear();
         // A copy of the frame, for the drift count once it's the one the window commits to: only
         // when it's asked for (`RUNE_CPU_BOOT_DRIFT`), as the count is a diagnostic.
         *readback = (crate::render::cpu_boot::drift_wanted() && l.config.usage.contains(wgpu::TextureUsages::COPY_SRC)).then(|| {

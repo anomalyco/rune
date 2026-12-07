@@ -39,7 +39,7 @@ use crate::window::sync_screen_origin_core;
 /// the buffer last held.
 pub(in crate::window) struct Cpu {
     pub(super) frames: Frames,
-    painter: CpuPainter,
+    pub(super) painter: CpuPainter,
     /// The radius the frames' bottom corners were last cleared at (`clear_corners`).
     radius: f32,
 }
@@ -383,6 +383,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         };
         match painted {
             Ok(painted) => {
+                painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
                 clear_corners(canvas.bytes, stride, (width, height), radius, &painted.rects);
                 let captures = rt.take_frame_captures();
                 if !captures.is_empty() {
@@ -406,6 +407,7 @@ impl FrameHost for CpuWindowFrame<'_> {
                 if CpuFirst::linux_degraded_when_gpu_failed(gpu_failed, why)
                     && let Ok(painted) = painter.paint(&scene.degraded(true), &mut Target::with_stride(&mut *canvas.bytes, width, height, stride))
                 {
+                    painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
                     clear_corners(canvas.bytes, stride, (width, height), radius, &painted.rects);
                     let captures = rt.take_frame_captures();
                     if !captures.is_empty() {

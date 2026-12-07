@@ -428,7 +428,11 @@ pub(crate) fn rebuild_renderer_core(device: &wgpu::Device, renderer: &mut Render
 pub(crate) fn cpu_takes_atlases_back(rt: &mut RuntimeCore) {
     let atlas = &mut rt.text.atlas;
     crate::render::cpu_boot::attach_text(atlas);
+    let had_caches = !atlas.resident_caches.is_empty();
     atlas.refill_gpu_masks();
     atlas.invalidate();
     rt.images.invalidate();
+    if had_caches {
+        rt.invalidate();
+    }
 }

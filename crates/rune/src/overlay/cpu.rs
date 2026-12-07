@@ -332,6 +332,7 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
                 },
             };
             if res.is_ok() {
+                self.painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
                 let captures = rt.take_frame_captures();
                 if !captures.is_empty() {
                     crate::frame::capture::capture_cpu_buffer(

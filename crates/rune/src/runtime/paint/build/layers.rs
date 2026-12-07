@@ -337,6 +337,7 @@ impl RuntimeCore {
         let own_shader = n.vis.cold.get().and_then(|vc| vc.shader.as_ref()).cloned();
         if allow_cache && n.vis_flags.cache() && own_shader.is_none() && active_cache.is_none() && !is_flight && !skip_paint && !self.paint.cache_live_scratch[i]
             && !committed_scale_moving && own_turn.is_none()
+            && (node_turn.is_none() || !self.host.renderer_kind.is_cpu())
             && effective_opacity > 0.001 && w > 0.0 && h > 0.0
         {
             let eff_scale = sc * s;

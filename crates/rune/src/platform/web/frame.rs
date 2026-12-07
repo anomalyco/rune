@@ -483,7 +483,7 @@ impl FrameHost for WebFrameHost<'_> {
             // `CpuCanvas::paint`; non-degradable `NeedsGpu` leaves the last frame up and escalates
             // GPU startup so frame 1 cannot deadlock blank.
             (Draw::Cpu { cpu, .. }, PreparedWeb::Cpu) => {
-                match cpu.paint(self.r.app.rt_mut(), size, has_comp) {
+                match cpu.paint(self.r.app.rt_mut(), size, has_comp, true) {
                     Ok(_) => {
                         self.drawn = true;
                         self.r.cpu_blocked_on_gpu = false;
@@ -514,19 +514,18 @@ impl FrameHost for WebFrameHost<'_> {
                 // WaitingDone so animations never freeze. On a clean ReadyToFlip frame, skip the
                 // redundant CPU paint unless GPU acquisition missed or encoding triggers a new check.
                 if !*flipping || gpu.is_none() {
-                    self.drawn = cpu.paint(self.r.app.rt_mut(), size, has_comp).is_ok();
+                    self.drawn = cpu.paint(self.r.app.rt_mut(), size, has_comp, false).is_ok();
                     if self.drawn {
                         self.r.cpu_blocked_on_gpu = false;
                     }
                 }
-                let comp = match gpu.as_mut() {
-                    Some(prepared_gpu) => {
-                        gpu::encode_gpu_frame(side, &mut *self.r.app, prepared_gpu, &self.r.frame_capture, info.dt, info.update_ms)
-                    }
-                    None => false,
-                };
+                let comp = gpu.as_mut().is_some_and(|pg| {
+                    let c = gpu::encode_gpu_frame(side, &mut *self.r.app, pg, &self.r.frame_capture, info.dt, info.update_ms);
+                    if !*flipping || side.renderer.checking_gpu() { self.r.app.rt_mut().text.atlas.resident_caches.clear(); }
+                    c
+                });
                 if *flipping && gpu.is_some() && side.renderer.checking_gpu() {
-                    self.drawn = cpu.paint(self.r.app.rt_mut(), size, has_comp).is_ok();
+                    self.drawn = cpu.paint(self.r.app.rt_mut(), size, has_comp, false).is_ok();
                     if self.drawn {
                         self.r.cpu_blocked_on_gpu = false;
                     }

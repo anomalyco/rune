@@ -1,0 +1,607 @@
+//! Bounded offscreen raster cache for `El::cache()` (`Kind::Layer` with `params[3] == 1.0`) in
+//! [`CpuPainter`](super::CpuPainter).
+//!
+//! When a cached layer first paints (miss), its full unclipped device-pixel bounds (`marker.rect`)
+//! are rasterized once into a tightly packed premultiplied sRGB `Bgra8` buffer and retained under
+//! `(node_id, signature)` unpacked from `marker.radii` / `marker.uv`. Subsequent frames where only
+//! outer translation (`live_offset`), uniform scaling (`live_scale`), outer clip, or opacity change
+//! skip binning, damage hashing, and vector rasterization of all inner instances and composite the
+//! cached bitmap directly onto dirty tiles:
+//! - Exact integer 1:1 translations use a row-wise blit (`copy_from_slice` when opaque, fast
+//!   premultiplied BGRA8 source-over with zero-alpha skip when translucent).
+//! - Scaled (`live_scale`) or fractional translations use clamped bilinear resampling matching
+//!   `shader.wgsl`'s `KIND_LAYER` branch (`uv.z > 0.0`).
+//!
+//! Memory is strictly capped by [`MAX_CACHE_DIM`] (4096 px per side) and an LRU byte budget
+//! (default [`DEFAULT_CACHE_BUDGET`] = 64 MiB), with idle/periodic eviction via
+//! [`LayerCache::trim_unused`] and [`LayerCache::give_back`].
+
+use std::collections::HashMap;
+
+use super::bin::{Bins, Layer, Show};
+use super::blend::{self, q};
+use super::raster::{self, Exec};
+use super::{Scene, Target, damage};
+use crate::render::{Instance, Kind};
+use crate::text::FontSmoothing;
+
+/// Default total byte cap for retained CPU layer bitmaps (64 MiB at 4 bytes/pixel `Bgra8`).
+pub(super) const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
+/// Maximum width or height of one cached layer bitmap in device pixels, matching GPU `layers.rs`.
+pub(super) const MAX_CACHE_DIM: u32 = crate::render::MAX_CACHE_DIM;
+/// Drawn frames an unshown cached layer stays warm before periodic soft trim drops it, matching
+/// GPU `layers/rest.rs`.
+const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
+/// Minimum/maximum scale factor ratio when reusing a cached raster for a *non-elided* layer
+/// whose `marker.rect` size changed under the same signature. Beyond this band, inner instances
+/// are re-rasterized crisp at the new dimensions. (Elided layers from `RuntimeCore` always hit
+/// because `RuntimeCore` owns `STATIC_SCALE_SETTLE` crisp re-rasterization.)
+const SCALE_RATIO_MIN: f32 = 0.25;
+const SCALE_RATIO_MAX: f32 = 4.0;
+/// Guard against extreme non-finite or saturating device coordinates when sizing offscreen targets.
+pub(super) const MAX_LAYER_COORD: f32 = 1e8;
+
+/// `(node_id, signature)` identifying a cached `El::cache()` layer raster.
+pub(in crate::render) type CacheKey = (u64, u64);
+
+/// Reference to a cached layer entry guaranteed resident for the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::render) struct CacheRef {
+    pub key: CacheKey,
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Snapshot of CPU layer-cache activity for deterministic tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerCacheStats {
+    pub entries: usize,
+    pub bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub rasterized_primitives: u64,
+    pub evictions: u64,
+}
+
+/// Scene-wide switches that alter the pixels rasterized inside an offscreen layer.
+/// (`lcd` is always `false` inside layers; `degraded` is never read by the rasterizer, and
+/// `native_surfaces` / `compositor` do not alter eligible cached scopes.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CacheFlags {
+    srgb_blend: bool,
+    smoothing: Option<FontSmoothing>,
+    fade_stops: [u32; 2],
+}
+
+impl CacheFlags {
+    #[inline]
+    fn of(scene: &Scene<'_>) -> Self {
+        Self {
+            srgb_blend: scene.srgb_blend,
+            smoothing: scene.smoothing,
+            fade_stops: [scene.fade_stops[0].to_bits(), scene.fade_stops[1].to_bits()],
+        }
+    }
+}
+
+/// One retained premultiplied sRGB `Bgra8` bitmap for an `El::cache()` subtree.
+pub(super) struct CacheEntry {
+    key: CacheKey,
+    generation: u64,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) px: Vec<u8>,
+    pub(super) opaque: bool,
+    has_glyphs: bool,
+    atlas_resets: u64,
+    image_hash: Option<u64>,
+    flags: CacheFlags,
+    last_used: u64,
+}
+
+impl CacheEntry {
+    #[inline]
+    fn bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 4
+    }
+}
+
+/// LRU-bounded offscreen raster cache owned by [`CpuPainter`](super::CpuPainter).
+///
+/// Holds an empty `Vec` until a frame actually contains an eligible cached layer, performing zero
+/// heap allocations on non-cached scenes.
+pub(super) struct LayerCache {
+    entries: Vec<CacheEntry>,
+    bytes: u64,
+    budget: u64,
+    frame_stamp: u64,
+    next_gen: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+    #[cfg(test)]
+    rasterized_primitives: u64,
+    #[cfg(test)]
+    evictions: u64,
+}
+
+impl Default for LayerCache {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+            budget: DEFAULT_CACHE_BUDGET,
+            frame_stamp: 0,
+            next_gen: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+            #[cfg(test)]
+            rasterized_primitives: 0,
+            #[cfg(test)]
+            evictions: 0,
+        }
+    }
+}
+
+impl LayerCache {
+    /// Looks up the resident entry for `cache_ref`.
+    #[inline]
+    pub(super) fn get(&self, r: CacheRef) -> Option<&CacheEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.key == r.key && e.generation == r.generation)
+    }
+
+    /// Whether `cache_ref` is still resident (guards `CpuPainter::recoloured` after trimming).
+    #[inline]
+    pub(super) fn contains(&self, r: CacheRef) -> bool {
+        self.get(r).is_some()
+    }
+
+    /// Reports the currently retained `(node_id, signature)` entries into `out` so `RuntimeCore`
+    /// can elide cached subtrees on pan (`live_offset`) and during active zoom (`live_scale`).
+    /// Performs zero allocations when both cache and `out` are empty.
+    pub(super) fn sync_resident(&self, out: &mut HashMap<u64, u64>) {
+        if self.entries.is_empty() {
+            if !out.is_empty() {
+                out.clear();
+            }
+            return;
+        }
+        if !out.is_empty() {
+            out.clear();
+        }
+        for e in &self.entries {
+            out.insert(e.key.0, e.key.1);
+        }
+    }
+
+    /// Periodic soft trim during sustained activity: drops unshown cached layers untouched for at
+    /// least [`RETAINED_TRIM_GRACE_FRAMES`] frames and removes them from `resident`.
+    pub(super) fn trim_unused(&mut self, resident: &mut HashMap<u64, u64>) {
+        let stamp = self.frame_stamp;
+        let mut i = 0;
+        while i < self.entries.len() {
+            let keep = stamp.saturating_sub(self.entries[i].last_used) < RETAINED_TRIM_GRACE_FRAMES;
+            if keep {
+                i += 1;
+            } else {
+                let evicted = self.remove_at(i);
+                resident.remove(&evicted.key.0);
+            }
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries.shrink_to_fit();
+        }
+    }
+
+    /// Releases cached layers on window rest: always drops entries not drawn in the last frame;
+    /// when `all` is true (hidden/minimized rest), drops every retained entry and shrinks storage
+    /// so RSS returns to zero. Returns `true` if any active (last-frame) entry was evicted.
+    pub(super) fn give_back(&mut self, all: bool, resident: &mut HashMap<u64, u64>) -> bool {
+        let stamp = self.frame_stamp;
+        if all {
+            let had_active = self.entries.iter().any(|e| e.last_used == stamp);
+            #[cfg(test)]
+            {
+                self.evictions += self.entries.len() as u64;
+            }
+            for e in self.entries.drain(..) {
+                resident.remove(&e.key.0);
+            }
+            self.entries.shrink_to_fit();
+            self.bytes = 0;
+            return had_active;
+        }
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].last_used == stamp {
+                i += 1;
+            } else {
+                let evicted = self.remove_at(i);
+                resident.remove(&evicted.key.0);
+            }
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries.shrink_to_fit();
+        }
+        false
+    }
+
+    /// Sets the byte budget (test-only helper) and evicts LRU entries above the new limit.
+    #[cfg(test)]
+    pub(super) fn set_budget(&mut self, bytes: u64) {
+        self.budget = bytes;
+        while self.bytes > self.budget {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(idx, _)| idx)
+            else {
+                break;
+            };
+            let _evicted = self.remove_at(oldest);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn stats(&self) -> LayerCacheStats {
+        LayerCacheStats {
+            entries: self.entries.len(),
+            bytes: self.bytes,
+            hits: self.hits,
+            misses: self.misses,
+            rasterized_primitives: self.rasterized_primitives,
+            evictions: self.evictions,
+        }
+    }
+
+    /// Resolves cache hits and rasterizes eligible misses in `layers`, assigning `Layer::cache_ref`
+    /// only for layers guaranteed resident in `self` for this frame.
+    ///
+    /// Layers that exceed [`MAX_CACHE_DIM`], exceed `self.budget`, use `Blend::PlusLighter`, are
+    /// turned/nested, or cannot fit without evicting another layer used in this same frame keep
+    /// `cache_ref = None` and fall back to normal per-tile scratch rendering.
+    pub(super) fn plan_and_rasterize(
+        &mut self,
+        scene: &Scene<'_>,
+        layers: &mut [Layer],
+        wide: &dyn Exec,
+    ) {
+        if !layers.iter().any(|l| l.cache.is_some()) {
+            if !self.entries.is_empty() {
+                self.frame_stamp = self.frame_stamp.wrapping_add(1);
+            }
+            return;
+        }
+        self.frame_stamp = self.frame_stamp.wrapping_add(1);
+        let stamp = self.frame_stamp;
+        let flags = CacheFlags::of(scene);
+
+        // Pass 1: touch all valid hits first so a sibling miss cannot evict an active hit in the
+        // same frame. `layers` is sorted by ascending `begin` (`plan_layers_into`).
+        let mut skip_until = 0u32;
+        for l in layers.iter_mut() {
+            l.cache_ref = None;
+            if l.begin < skip_until {
+                continue;
+            }
+            if l.show == Show::Render && l.turn.is_some() {
+                skip_until = l.end;
+                continue;
+            }
+            let Some(key) = eligible_key(scene, l) else { continue };
+            let has_children = (l.begin as usize) + 1 < (l.end as usize);
+            let begin = &scene.instances[l.begin as usize];
+            if let Some(idx) = self.entries.iter().position(|e| e.key == key) {
+                if is_valid(&self.entries[idx], scene, l, begin, flags, has_children) {
+                    let e = &mut self.entries[idx];
+                    e.last_used = stamp;
+                    l.cache_ref = Some(CacheRef {
+                        key,
+                        generation: e.generation,
+                        width: e.width,
+                        height: e.height,
+                    });
+                    #[cfg(test)]
+                    {
+                        self.hits += 1;
+                    }
+                    skip_until = l.end;
+                } else {
+                    let _stale = self.remove_at(idx);
+                }
+            }
+        }
+
+        // Pass 2: rasterize eligible misses that fit within `MAX_CACHE_DIM` and `self.budget`.
+        let mut skip_until = 0u32;
+        for l in layers.iter_mut() {
+            if l.begin < skip_until {
+                continue;
+            }
+            if l.show == Show::Render && (l.turn.is_some() || l.cache_ref.is_some()) {
+                skip_until = l.end;
+                continue;
+            }
+            let Some(key) = eligible_key(scene, l) else { continue };
+            let has_children = (l.begin as usize) + 1 < (l.end as usize);
+            if !has_children {
+                continue;
+            }
+            // A duplicate key earlier in the same frame may have just populated `key`.
+            let begin = &scene.instances[l.begin as usize];
+            if let Some(idx) = self.entries.iter().position(|e| e.key == key)
+                && is_valid(&self.entries[idx], scene, l, begin, flags, has_children)
+            {
+                let e = &mut self.entries[idx];
+                e.last_used = stamp;
+                l.cache_ref = Some(CacheRef {
+                    key,
+                    generation: e.generation,
+                    width: e.width,
+                    height: e.height,
+                });
+                #[cfg(test)]
+                {
+                    self.hits += 1;
+                }
+                skip_until = l.end;
+                continue;
+            }
+            let inner = &scene.instances[l.begin as usize + 1..l.end as usize];
+            if scope_needs_gpu(scene, begin, inner) {
+                continue;
+            }
+            let Some((w, h)) = target_size(l.edges) else { continue };
+            if w > MAX_CACHE_DIM || h > MAX_CACHE_DIM {
+                continue;
+            }
+            let needed = u64::from(w) * u64::from(h) * 4;
+            if needed > self.budget {
+                continue;
+            }
+            // Drop any obsolete raster for the same `node_id` before counting budget so a scale
+            // settle or content edit does not double-count memory or evict unrelated caches.
+            self.drop_node_before(key.0, stamp);
+            if !self.evict_lru_for(needed, stamp) {
+                continue;
+            }
+            let has_glyphs = inner.iter().any(|i| i.kind() == Some(Kind::Glyph));
+            let image_hash = inner_image_hash(scene, inner);
+            let d = [-l.edges[0] as f32, -l.edges[1] as f32];
+            let moved: Vec<Instance> = inner
+                .iter()
+                .map(|i| {
+                    let mut m = *i;
+                    m.translate(d[0], d[1]);
+                    m
+                })
+                .collect();
+            let part = scene.part(&moved, (w, h));
+            let part_bins = Bins::of(&part);
+            let mut px = vec![0u8; needed as usize];
+            let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();
+            let _report = raster::run(&part, &part_bins, &mut Target::new(&mut px, w, h), &all, wide, wide);
+            let opaque = px.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+            self.next_gen = self.next_gen.wrapping_add(1);
+            let generation = self.next_gen;
+            self.entries.push(CacheEntry {
+                key,
+                generation,
+                width: w,
+                height: h,
+                px,
+                opaque,
+                has_glyphs,
+                atlas_resets: scene.atlas_resets,
+                image_hash,
+                flags,
+                last_used: stamp,
+            });
+            self.bytes += needed;
+            #[cfg(test)]
+            {
+                self.misses += 1;
+                self.rasterized_primitives += inner.len() as u64;
+            }
+            l.cache_ref = Some(CacheRef { key, generation, width: w, height: h });
+            skip_until = l.end;
+        }
+        debug_assert_eq!(self.bytes, self.entries.iter().map(CacheEntry::bytes).sum::<u64>());
+        debug_assert!(self.bytes <= self.budget);
+    }
+
+    fn remove_at(&mut self, idx: usize) -> CacheEntry {
+        let evicted = self.entries.swap_remove(idx);
+        self.bytes -= evicted.bytes();
+        #[cfg(test)]
+        {
+            self.evictions += 1;
+        }
+        evicted
+    }
+
+    fn drop_node_before(&mut self, node_id: u64, stamp: u64) {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].key.0 == node_id && self.entries[i].last_used < stamp {
+                let _stale = self.remove_at(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn evict_lru_for(&mut self, needed: u64, stamp: u64) -> bool {
+        let active_bytes: u64 = self
+            .entries
+            .iter()
+            .filter(|e| e.last_used == stamp)
+            .map(CacheEntry::bytes)
+            .sum();
+        if active_bytes.saturating_add(needed) > self.budget {
+            return false;
+        }
+        while self.bytes.saturating_add(needed) > self.budget {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.last_used < stamp)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(idx, _)| idx)
+            else {
+                return false;
+            };
+            let _evicted = self.remove_at(oldest);
+        }
+        true
+    }
+}
+
+#[inline]
+fn eligible_key(scene: &Scene<'_>, l: &Layer) -> Option<CacheKey> {
+    if l.show != Show::Render || l.additive || l.turn.is_some() {
+        return None;
+    }
+    let key = l.cache?;
+    let r = scene.instances[l.begin as usize].rect;
+    if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
+        return None;
+    }
+    Some(key)
+}
+
+#[inline]
+fn target_size(edges: [i32; 4]) -> Option<(u32, u32)> {
+    let w = edges[2].checked_sub(edges[0]).and_then(|d| u32::try_from(d).ok())?;
+    let h = edges[3].checked_sub(edges[1]).and_then(|d| u32::try_from(d).ok())?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Whether this scope or its children use any GPU-only / degradable feature that must not be
+/// baked into a retained CPU layer bitmap (e.g. an inner `BackdropBlur` would see `layer_depth == 0`
+/// inside `scene.part` and blur the layer's own transparent buffer instead of being skipped, and a
+/// degraded blur/turn would freeze an unblurred/unrotated raster).
+fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> bool {
+    if !scene.srgb_blend || begin.params[2] != 0.0 || begin.border[1] != 0.0 {
+        return true;
+    }
+    inner.iter().any(|inst| match inst.kind() {
+        Some(Kind::BackdropBlur) => true,
+        Some(Kind::Layer) => {
+            inst.params[2] != 0.0
+                || (inst.border[1] != 0.0 && super::bin::quarter(inst).is_none())
+        }
+        Some(Kind::Effect) => scene.compositor,
+        _ => false,
+    })
+}
+
+fn is_valid(
+    entry: &CacheEntry,
+    scene: &Scene<'_>,
+    l: &Layer,
+    begin: &Instance,
+    flags: CacheFlags,
+    has_children: bool,
+) -> bool {
+    if !has_children {
+        // Elided `El::cache()` scope from `RuntimeCore`: baked pixels stay valid across
+        // `ImagePage::dirty` (never cleared on CPU-only windows), `atlas_resets`, `fade_stops`,
+        // and `scene.degraded` flips. Mirrors GPU `render/layers/plan.rs`.
+        return true;
+    }
+    if entry.flags != flags {
+        return false;
+    }
+    if entry.has_glyphs && entry.atlas_resets != scene.atlas_resets {
+        return false;
+    }
+    if let Some(want_hash) = entry.image_hash {
+        let inner = &scene.instances[l.begin as usize + 1..l.end as usize];
+        if inner_image_hash(scene, inner) != Some(want_hash) {
+            return false;
+        }
+    }
+    let rx = begin.rect[2] / entry.width as f32;
+    let ry = begin.rect[3] / entry.height as f32;
+    (SCALE_RATIO_MIN..=SCALE_RATIO_MAX).contains(&rx)
+        && (SCALE_RATIO_MIN..=SCALE_RATIO_MAX).contains(&ry)
+}
+
+fn inner_image_hash(scene: &Scene<'_>, inner: &[Instance]) -> Option<u64> {
+    let mut found = false;
+    let mut h = 0x9e37_79b9_7f4a_7c15u64;
+    for inst in inner {
+        if inst.kind() == Some(Kind::Image) {
+            found = true;
+            h = damage::image(scene, inst, h);
+        }
+    }
+    found.then_some(h)
+}
+
+/// Converts a premultiplied BGRA8 pixel to premultiplied RGBA `f32` scaled by `k`.
+#[inline]
+pub(super) fn bgra_to_rgba(p: [u8; 4], k: f32) -> [f32; 4] {
+    [p[2] as f32 * k, p[1] as f32 * k, p[0] as f32 * k, p[3] as f32 * k]
+}
+
+/// Samples `entry` bilinearly at `(local_x, local_y)` (clamped to `[0, size - 1]`), matching
+/// `shader.wgsl`'s `KIND_LAYER` branch. Returns `None` when all four contributing texels are zero,
+/// otherwise `(bgra_255, all_opaque)`.
+#[inline]
+pub(super) fn sample_bilinear(
+    row0: &[u8],
+    row1: &[u8],
+    local_x: f32,
+    fy: f32,
+    max_x: i32,
+) -> Option<([f32; 4], bool)> {
+    let clamped = local_x.clamp(-1.0, max_x as f32);
+    let bx = clamped.floor();
+    let fx = (local_x - bx).clamp(0.0, 1.0);
+    let bx = bx as i32;
+    let i0 = bx.clamp(0, max_x) as usize * 4;
+    let i1 = (bx + 1).clamp(0, max_x) as usize * 4;
+    let p00 = [row0[i0], row0[i0 + 1], row0[i0 + 2], row0[i0 + 3]];
+    let p10 = [row0[i1], row0[i1 + 1], row0[i1 + 2], row0[i1 + 3]];
+    let p01 = [row1[i0], row1[i0 + 1], row1[i0 + 2], row1[i0 + 3]];
+    let p11 = [row1[i1], row1[i1 + 1], row1[i1 + 2], row1[i1 + 3]];
+    let any = u32::from_ne_bytes(p00)
+        | u32::from_ne_bytes(p10)
+        | u32::from_ne_bytes(p01)
+        | u32::from_ne_bytes(p11);
+    if any == 0 {
+        return None;
+    }
+    let wx0 = 1.0 - fx;
+    let wy0 = 1.0 - fy;
+    let (w00, w10, w01, w11) = (wx0 * wy0, fx * wy0, wx0 * fy, fx * fy);
+    let b = p00[0] as f32 * w00 + p10[0] as f32 * w10 + p01[0] as f32 * w01 + p11[0] as f32 * w11;
+    let g = p00[1] as f32 * w00 + p10[1] as f32 * w10 + p01[1] as f32 * w01 + p11[1] as f32 * w11;
+    let r = p00[2] as f32 * w00 + p10[2] as f32 * w10 + p01[2] as f32 * w01 + p11[2] as f32 * w11;
+    let a = p00[3] as f32 * w00 + p10[3] as f32 * w10 + p01[3] as f32 * w01 + p11[3] as f32 * w11;
+    let all_opaque = (p00[3] & p10[3] & p01[3] & p11[3]) == 255;
+    Some(([b, g, r, a], all_opaque))
+}
+
+/// Writes or blends a bilinear sample (`bgra` in `0.0..=255.0`) straight into an 8-bit `Bgra8`
+/// window pixel at full opacity and full clip coverage.
+#[inline]
+pub(super) fn put_bilinear_opaque_or_over(dst: &mut [u8], bgra: [f32; 4], all_opaque: bool) {
+    if all_opaque {
+        dst[..4].copy_from_slice(&[q(bgra[0]), q(bgra[1]), q(bgra[2]), 255]);
+    } else {
+        blend::over_bgra8_px(dst, [q(bgra[0]), q(bgra[1]), q(bgra[2]), q(bgra[3])]);
+    }
+}

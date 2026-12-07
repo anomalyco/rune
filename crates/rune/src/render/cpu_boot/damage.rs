@@ -16,14 +16,39 @@ fn mix(h: u64, w: u64) -> u64 { (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_
 /// Each tile's hash into `out`, from each instance's hash, made once into `each`.
 pub(super) fn hashes(scene: &Scene<'_>, bins: &Bins, each: &mut Vec<u64>, out: &mut Vec<u64>) {
     each.clear();
-    each.extend((0..scene.instances.len()).map(|n| instance(scene, bins, n)));
+    each.resize(scene.instances.len(), 0);
+    for (n, b) in bins.bounds.iter().enumerate() {
+        if b[2] > b[0] && b[3] > b[1] {
+            each[n] = instance(scene, bins, n);
+        }
+    }
     // A turned layer's contents draw only through its end (`raster::turn`): its end stands for
     // all of them.
     for l in bins.layers.iter().filter(|l| l.turn.is_some() && l.show == Show::Render) {
         let end = l.end as usize;
-        each[end] = each[l.begin as usize..end].iter().fold(each[end], |h, &w| mix(h, w));
+        let mut h = each[end];
+        for k in l.begin as usize..end {
+            h = mix(h, instance(scene, bins, k));
+        }
+        each[end] = h;
     }
-    let flat: Vec<(u32, Flat)> = (0..scene.instances.len()).filter_map(|n| flat(&scene.instances[n]).map(|f| (n as u32, f))).collect();
+    // A cached layer composites its retained bitmap through its end in O(1) without hashing inner
+    // instances: mix the opening marker (rect, clip, fade, opacity, key) and bitmap generation.
+    for l in bins.layers.iter().filter(|l| l.cache_ref.is_some() && l.show == Show::Render) {
+        let Some(cr) = l.cache_ref else { continue };
+        let end = l.end as usize;
+        let mut h = mix(each[end], instance(scene, bins, l.begin as usize));
+        h = mix(mix(h, cr.key.0), cr.key.1);
+        h = mix(h, cr.generation);
+        h = mix(h, u64::from(cr.width) | (u64::from(cr.height) << 32));
+        each[end] = h;
+    }
+    let flat: Vec<(u32, Flat)> = bins
+        .bounds
+        .iter()
+        .enumerate()
+        .filter_map(|(n, b)| (b[2] > b[0] && b[3] > b[1]).then(|| flat(&scene.instances[n]).map(|f| (n as u32, f))).flatten())
+        .collect();
     out.clear();
     out.extend((0..bins.tile_count()).map(|t| tile(scene, bins, each, t, |n| flat.binary_search_by_key(&n, |f| f.0).ok().map(|k| &flat[k].1))));
 }
@@ -115,7 +140,7 @@ fn bounds_cover(b: [i32; 4], r: [f32; 4]) -> bool {
 fn inside(r: [f32; 4], o: [f32; 4]) -> bool { r[0] >= o[0] && r[1] >= o[1] && r[2] <= o[2] && r[3] <= o[3] }
 /// The texels an image instance samples, hashed: an animated image writes its next frame into
 /// the same place.
-fn image(scene: &Scene<'_>, i: &crate::render::Instance, mut h: u64) -> u64 {
+pub(super) fn image(scene: &Scene<'_>, i: &crate::render::Instance, mut h: u64) -> u64 {
     let Some(page) = scene.images.get(i.params[0] as usize) else { return h };
     let w = page.width as usize;
     let (x0, y0) = (i.uv[0].max(0.0) as usize, i.uv[1].max(0.0) as usize);

@@ -5,7 +5,12 @@
 
 use crate::time::Instant;
 
+use std::collections::HashMap;
+
 use super::bin::{Bins, BinsScratch, TILE_H, TILE_W};
+use super::cache::LayerCache;
+#[cfg(test)]
+pub(crate) use super::cache::LayerCacheStats;
 use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
 use super::pool::Pool;
 use super::{NeedsGpu, Report, Scene, Target, damage, raster, scroll};
@@ -45,6 +50,10 @@ pub struct CpuPainter {
     spare_bins: Bins,
     bins_scratch: BinsScratch,
     redo: Vec<bool>,
+    /// Bounded LRU cache of offscreen `El::cache()` layer bitmaps. Retained across `forget()`
+    /// (which only invalidates the destination swap buffer, e.g. on Wayland double-buffering) and
+    /// trimmed via `trim_unused` / `give_back`.
+    layer_cache: LayerCache,
 }
 
 /// Instances a frame may recolour and still take `recoloured`.
@@ -112,6 +121,7 @@ impl CpuPainter {
             spare_bins: Bins::default(),
             bins_scratch: BinsScratch::default(),
             redo: Vec::new(),
+            layer_cache: LayerCache::default(),
         }
     }
 
@@ -150,6 +160,53 @@ impl CpuPainter {
         self.redo.clear();
     }
 
+    /// Syncs currently retained `El::cache()` `(node_id, signature)` entries into `out`
+    /// (`Atlas::resident_caches`) so `RuntimeCore` elides cached subtrees during `live_offset`
+    /// pan and active `live_scale` zoom gestures, matching GPU `Renderer::sync_resident_caches`.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn sync_resident_caches(&self, out: &mut HashMap<u64, u64>) {
+        self.layer_cache.sync_resident(out);
+    }
+
+    /// Periodic soft trim during sustained activity: drops unshown cached layers untouched for
+    /// several frames and removes them from `resident`.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn trim_unused(&mut self, resident: &mut HashMap<u64, u64>) {
+        self.layer_cache.trim_unused(resident);
+    }
+
+    /// Releases cached layer bitmaps on window rest: always drops entries not used by the last
+    /// frame; with `all = true` (hidden/minimized rest), frees every retained bitmap and shrinks
+    /// storage to zero. Returns `true` if an active last-frame entry was evicted (callers should
+    /// invalidate `RuntimeCore` so the next frame rebuilds un-elided instances).
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn give_back(&mut self, all: bool, resident: &mut HashMap<u64, u64>) -> bool {
+        let dropped_active = self.layer_cache.give_back(all, resident);
+        if dropped_active {
+            self.prev = None;
+        }
+        dropped_active
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cache_budget(&mut self, bytes: u64) {
+        self.layer_cache.set_budget(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layer_cache_stats(&self) -> LayerCacheStats {
+        self.layer_cache.stats()
+    }
+
     /// Fills the masks the text system queued (`fill_masks`) on this painter's threads.
     pub fn fill_masks(&self, atlas: &mut crate::text::Atlas) -> super::FillReport {
         super::fill::fill_with(atlas, &|threads| Threads { pool: &self.pool, extra: (threads - 1).min(self.pool.threads() - 1) })
@@ -175,7 +232,8 @@ impl CpuPainter {
         if self.flags == Some(scene.flags()) && let Some(p) = self.recoloured(scene, target, start) { return Ok(p); }
         if let Some(why) = scene.blocking_needs_gpu() { return Err(why); }
         self.flags = Some(scene.flags());
-        self.spare_bins.refill(scene, &mut self.bins_scratch);
+        let wide = Threads { pool: &self.pool, extra: self.pool.threads() - 1 };
+        self.spare_bins.refill_with_cache(scene, &mut self.bins_scratch, Some((&mut self.layer_cache, &wide)));
         let binned = crate::time::now();
         damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next);
         // Pixels stay where they were only in rows as far apart as before.
@@ -236,7 +294,7 @@ impl CpuPainter {
         self.resets = scene.atlas_resets;
         let hashed = crate::time::now();
         let extra = (self.dirty.len() / TILES_PER_THREAD).min(self.pool.threads() - 1);
-        let mut report = raster::run(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 });
+        let mut report = raster::run_with_cache(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, Some(&self.layer_cache));
         let done = crate::time::now();
         report.bin_ns = super::ns(binned - start);
         report.raster_ns = super::ns(done - hashed);
@@ -308,9 +366,12 @@ impl CpuPainter {
                 && !(new.kind() == Some(Kind::Image) && image_written(scene, new) && damage::instance(scene, &prev.bins, n) != self.each[n]);
             if same { continue; }
             if self.changed.len() == RECOLOURED_MAX || !recolour(new, old) { return None; }
-            // Inside a turned layer it draws through the layer's end, which bins don't say.
-            if prev.bins.layers.iter().any(|l| l.turn.is_some() && l.begin < n as u32 && (n as u32) < l.end) { return None; }
+            // Inside a turned or cached layer it draws through the layer's end, which bins don't say.
+            if prev.bins.layers.iter().any(|l| (l.turn.is_some() || l.cache_ref.is_some()) && l.begin < n as u32 && (n as u32) < l.end) { return None; }
             self.changed.push(n as u32);
+        }
+        if !prev.bins.layers.iter().all(|l| l.cache_ref.is_none_or(|r| self.layer_cache.contains(r))) {
+            return None;
         }
         let bins = &prev.bins;
         let tiles = bins.tile_count();
@@ -341,7 +402,7 @@ impl CpuPainter {
         }
         let hashed = crate::time::now();
         let extra = (self.dirty.len() / TILES_PER_THREAD).min(self.pool.threads() - 1);
-        let mut report = if self.dirty.is_empty() { Report::default() } else { raster::run(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }) };
+        let mut report = if self.dirty.is_empty() { Report::default() } else { raster::run_with_cache(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, Some(&self.layer_cache)) };
         let done = crate::time::now();
         report.raster_ns = super::ns(done - hashed);
         report.total_ns = super::ns(done - start);

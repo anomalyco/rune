@@ -29,6 +29,7 @@ use crate::text::{Atlas, FontSmoothing};
 mod backdrop;
 pub(super) mod bin;
 mod blend;
+mod cache;
 mod damage;
 mod drift;
 mod fill;
@@ -42,6 +43,8 @@ mod shade;
 pub(crate) mod subtree;
 pub(crate) mod tool;
 
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod conic_tests;
 #[cfg(test)]
