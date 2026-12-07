@@ -102,6 +102,7 @@ mod trailing_last_line;
 mod transparent;
 mod unseen_entrances;
 mod walk_support;
+mod animated_image_pause;
 mod window_wake;
 
 thread_local! {

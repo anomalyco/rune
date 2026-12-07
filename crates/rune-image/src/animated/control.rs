@@ -709,25 +709,31 @@ impl AnimationControl {
 
     /// Selects the frame to display in `ImageAtlas::place_at_inner` without disturbing
     /// `StreamMotion` when the target frame is already uploaded in this view's atlas slot.
+    ///
+    /// When `paused` is `true` (atlas/window-level pause), suppresses frame-advance deadlines
+    /// and background stream prefetch without altering this control's own play/pause state.
     pub(crate) fn select_for_atlas(
         &self,
         motion: &Motion,
         now: Option<f64>,
         existing_frame: Option<usize>,
         wake_source: &Arc<rune_core::live::Source>,
+        paused: bool,
     ) -> (usize, Option<f64>, Option<Arc<Vec<Mip>>>) {
         let eval = self.evaluate_at(now, motion.effective_ends());
+        let next = (!paused).then_some(eval.next).flatten();
+        let prefetch = (!paused).then_some(eval.prefetch).flatten();
         if existing_frame == Some(eval.frame) {
-            if let Some(pf) = eval.prefetch {
+            if let Some(pf) = prefetch {
                 motion.prefetch_stream(pf);
             }
-            return (eval.frame, eval.next, None);
+            return (eval.frame, next, None);
         }
         let (got, streamed, exact) =
-            motion.select_controlled(eval.frame, eval.prefetch, wake_source);
+            motion.select_controlled(eval.frame, prefetch, wake_source);
         if !exact && let Some(prev) = existing_frame {
-            return (prev, eval.next, None);
+            return (prev, next, None);
         }
-        (got, eval.next, streamed)
+        (got, next, streamed)
     }
 }

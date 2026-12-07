@@ -224,6 +224,8 @@ tx_cold_fields! {
         later {
             /// `Tx::set_srgb_blend`.
             srgb_blend: Option<bool>,
+            /// `Tx::set_animated_images_paused`.
+            animated_images_paused: Option<bool>,
             /// `Tx::set_font_smoothing`.
             font_smoothing: Option<crate::text::FontSmoothing>,
             /// `Tx::set_wheel_glide`.

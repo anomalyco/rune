@@ -14,6 +14,34 @@ impl Tx {
         self.cold_mut().srgb_blend = Some(enabled);
     }
 
+    /// Pause (`true`) or resume (`false`) every animated image (`GIF`, `WebP`, `APNG`) drawn in
+    /// this window, without rebuilding the view or attaching per-image
+    /// [`AnimationControl`](crate::AnimationControl) handles.
+    ///
+    /// Unpaused (`false`) by default. Pair with [`App::on_focus`](crate::App::on_focus) or
+    /// [`App::on_visibility`](crate::App::on_visibility) to stop scheduling image animation frame
+    /// wakes while the window is unfocused or occluded:
+    ///
+    /// ```
+    /// # use rune::{App, AppSpec, el};
+    /// # let spec = AppSpec::new("Demo", (320.0, 200.0), || (), |_, _| el());
+    /// let _app = App::new(spec)
+    ///     .on_focus(|_, focused, tx| tx.set_animated_images_paused(!focused));
+    /// ```
+    ///
+    /// While paused, visible animated images (both uncontrolled [`Image::pixels`](crate::Image::pixels)
+    /// views and playing [`Image::controlled`](crate::Image::controlled) views, including inline
+    /// pill images) hold their currently displayed frame with zero frame-advance timer wakes or
+    /// background stream prefetches, and newly inserted animated images start held on their first
+    /// frame. Resuming continues smoothly from each held frame without fast-forwarding across the
+    /// paused interval. Per-image [`AnimationControl::pause`](crate::AnimationControl::pause)
+    /// state remains independent, so resuming the window never unpauses an individually paused
+    /// image. Asking for the state already active is a no-op; if multiple handlers call this in
+    /// one turn, the latest call wins.
+    pub fn set_animated_images_paused(&mut self, paused: bool) {
+        self.cold_mut().animated_images_paused = Some(paused);
+    }
+
     /// Record this window's presented frames into `rewind` from the next frame, or stop with
     /// `None` (see [`crate::rewind`]). Nothing records until a handler asks.
     pub fn record_rewind(&mut self, rewind: Option<&crate::rewind::Rewind>) {

@@ -562,6 +562,18 @@ impl StreamMotion {
         }
     }
 
+    /// Returns the frame index scheduled for animation time `t` without mutating slot state
+    /// or enqueuing background decode work.
+    pub(crate) fn target_frame(&self, t: f64) -> usize {
+        let locked = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let valid = locked.state.valid_frames().min(self.ends.len());
+        if valid <= 1 {
+            0
+        } else {
+            at_ends(&self.ends[..valid], self.plays, t).0
+        }
+    }
+
     /// Requests silent background prefetch of `next_frame` without altering `shown`.
     pub(crate) fn prefetch(self: &Arc<Self>, next_frame: usize) {
         let effects = {

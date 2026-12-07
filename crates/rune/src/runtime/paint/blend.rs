@@ -21,6 +21,36 @@ impl RuntimeCore {
         self.paint.srgb_blend()
     }
 
+    /// Pauses (`true`) or resumes (`false`) every animated raster image (`GIF`, `WebP`, `APNG`)
+    /// drawn in this window without rebuilding the view.
+    ///
+    /// Unpaused (`false`) by default. Repeated calls with the same state are no-ops. Pausing
+    /// immediately clears any pending animated-image timer wake (preserving unrelated caret-blink,
+    /// ambient-loop, animated-icon, and poll wakes). Resuming schedules a paint pass so every
+    /// animated image continues smoothly from its held frame without fast-forwarding across the
+    /// paused interval. Per-view [`AnimationControl`](crate::AnimationControl) pause flags stay
+    /// independent, so resuming never unpauses an individually paused image.
+    pub fn set_animated_images_paused(&mut self, paused: bool) {
+        if !self.images.set_animated_images_paused(paused) {
+            return;
+        }
+        self.paint.fast.invalidate_idle();
+        self.paint.keep.off_once = true;
+        if paused {
+            self.paint.fast.image_resume_pending = false;
+            self.motion.clear_image_wake();
+        } else {
+            self.paint.fast.image_resume_pending = true;
+        }
+    }
+
+    /// Whether animated raster images drawn in this window are currently paused (`false` by
+    /// default).
+    #[inline]
+    pub fn animated_images_paused(&self) -> bool {
+        self.images.animated_images_paused()
+    }
+
     /// Sets whether this runtime uses a transparent alpha background (`false` by default).
     pub fn set_transparent(&mut self, transparent: bool) {
         if self.transparent != transparent {
