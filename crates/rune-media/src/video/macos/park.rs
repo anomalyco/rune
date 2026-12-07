@@ -94,6 +94,7 @@ fn release_clips(clips: Vec<Arc<Shared>>, now: Instant) {
                 continue;
             }
             step(&mut ctl, Event::Parked);
+            native.pending_recreates = 0;
             native.player.take()
         };
         drop(player);

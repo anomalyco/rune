@@ -236,5 +236,56 @@ fn main() {
         fresh.pause();
     }
 
+    // 8. Issue #4221: exact seek() while playing must keep target time/frame and never step back.
+    for trial in 0..5 {
+        let seek_clip = Player::file(&clip_path);
+        seek_clip.play();
+        wait_until(
+            &format!("trial {trial} live playback starts before seek"),
+            &seek_clip,
+            &wake,
+            limit,
+            || seek_clip.state() == PlayerState::Playing && seek_clip.presented_time().is_some(),
+        );
+        let target = 0.55;
+        seek_clip.seek(target);
+        let mut min_time = f64::INFINITY;
+        let mut max_pres = 0.0_f64;
+        let watch_start = rune_core::time::now();
+        while watch_start.elapsed() < Duration::from_secs(3) {
+            pump(0.01);
+            pull(&seek_clip, &wake);
+            let t = seek_clip.time();
+            if t < min_time {
+                min_time = t;
+            }
+            if !seek_clip.is_seeking()
+                && let Some(p) = seek_clip.presented_time()
+                && p >= 0.45
+            {
+                assert!(
+                    p + 1e-3 >= max_pres,
+                    "trial {trial}: presented_time stepped backwards ({max_pres:.4} -> {p:.4})"
+                );
+                max_pres = max_pres.max(p);
+            }
+            if seek_clip.state() == PlayerState::Ended || seek_clip.time() >= 0.85 {
+                break;
+            }
+        }
+        assert!(
+            min_time >= target - 0.02,
+            "trial {trial}: time() dipped below exact seek target {target}: min_time={min_time:.4}"
+        );
+        assert!(
+            seek_clip.state() == PlayerState::Ended || seek_clip.time() >= 0.85,
+            "trial {trial}: playback did not continue forward after seek({target}): state={:?}, time={:.4}, pres={:?}",
+            seek_clip.state(),
+            seek_clip.time(),
+            seek_clip.presented_time(),
+        );
+        seek_clip.pause();
+    }
+
     println!("two_players_macos: ok");
 }

@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use super::playback::{self, PendingSeek, PlaybackCheck, StallAction, StallSample};
+use super::playback::{self, PendingSeek, PlaybackCheck, PlaybackFloor, StallAction, StallSample};
 use super::{Decoded, Native, Objects, Player, asset, park};
 use crate::lock::lock;
 use crate::native_surface::macos::PixelBuffer;
@@ -213,6 +213,8 @@ pub(super) struct Av<'a> {
     /// Set when a local video `AVPlayer` stayed frozen past `STALL_RECREATE_DELAY` so `pull()`
     /// drops the wedged player cleanly outside clip locks and rebuilds it on the next frame.
     pub(super) recreate: bool,
+    /// Authoritative minimum resume position preserved when `recreate` rebuilds the `AVPlayer`.
+    pub(super) resume_at: Option<f64>,
 }
 
 impl<'a> Av<'a> {
@@ -222,7 +224,7 @@ impl<'a> Av<'a> {
         mtm: Option<MainThreadMarker>,
         target: Option<(&'a NativeSurface, Instant)>,
     ) -> Self {
-        Self { shared, native, mtm, target, poster: None, asked: None, recreate: false }
+        Self { shared, native, mtm, target, poster: None, asked: None, recreate: false, resume_at: None }
     }
 
     fn player(&mut self) -> &mut Player {
@@ -236,17 +238,22 @@ impl<'a> Av<'a> {
     /// Expires a `pending_seek` that has outlived `SEEK_SETTLE_TIMEOUT` and launches any deferred
     /// playback rate so a dropped completion handler cannot leave the player paused forever.
     fn expire_seek_if_due(&mut self, now: Instant) {
+        let Some(expired) = playback::expire_pending_seek(&mut self.player().pending_seek, now) else {
+            return;
+        };
+        let current = self.current();
+        let floor = if expired.exact { expired.floor } else { current.max(0.0) };
         let resume = {
             let p = self.player();
-            playback::expire_pending_seek(&mut p.pending_seek, now)
-                .filter(|_| p.desired_rate > 0.0)
-                .map(|_| (p.desired_rate, p.is_local))
+            p.playback_floor = PlaybackFloor::new(floor, true);
+            p.last_raw_item_time = None;
+            (expired.play_after.is_some() && p.desired_rate > 0.0).then(|| {
+                p.last_resume = Some(now);
+                p.stalls.note_start(floor.max(current), now);
+                (p.desired_rate, p.is_local)
+            })
         };
         if let Some((rate, is_local)) = resume {
-            let current = self.current();
-            let p = self.player();
-            p.last_resume = Some(now);
-            p.stalls.note_start(current, now);
             start_native_playback(&self.objects().player, rate, is_local);
         }
     }
@@ -363,6 +370,9 @@ impl Port for Av<'_> {
         let seq = {
             let p = self.player();
             p.suppress_cm = None;
+            p.playback_floor = None;
+            p.shown_since_seek = None;
+            p.last_raw_item_time = None;
             p.seek_seq = p.seek_seq.wrapping_add(1);
             let seq = p.seek_seq;
             let play_after = (p.desired_rate > 0.0).then_some(p.desired_rate);
@@ -397,6 +407,9 @@ impl Port for Av<'_> {
             let p = self.player();
             p.seek_seq = p.seek_seq.wrapping_add(1);
             p.pending_seek = None;
+            p.playback_floor = None;
+            p.shown_since_seek = None;
+            p.last_raw_item_time = None;
             p.last_seek_from_play = false;
             p.suppress_cm = Some(target);
         }
@@ -439,6 +452,9 @@ impl Port for Av<'_> {
             let p = self.player();
             p.seek_seq = p.seek_seq.wrapping_add(1);
             p.pending_seek = None;
+            p.playback_floor = None;
+            p.shown_since_seek = None;
+            p.last_raw_item_time = None;
             p.last_seek_from_play = false;
         }
         let o = self.objects();
@@ -471,8 +487,13 @@ impl Port for Av<'_> {
             let current = self.current();
             let is_local = {
                 let p = self.player();
+                let floor = p.playback_floor.map_or(current, |f| f.target().max(current));
+                if p.playback_floor.is_none_or(|f| current > f.target()) {
+                    p.playback_floor = PlaybackFloor::new(floor, false);
+                }
+                p.last_raw_item_time = None;
                 p.last_resume = Some(now);
-                p.stalls.note_start(current, now);
+                p.stalls.note_start(floor, now);
                 p.is_local
             };
             start_native_playback(&self.objects().player, clamped, is_local);
@@ -481,6 +502,7 @@ impl Port for Av<'_> {
                 let p = self.player();
                 p.desired_rate = 0.0;
                 p.last_resume = None;
+                p.last_raw_item_time = None;
                 if let Some(pending) = p.pending_seek.as_mut() {
                     pending.play_after = None;
                 }
@@ -500,6 +522,9 @@ impl Port for Av<'_> {
             p.desired_rate = clamped;
             p.last_resume = None;
             p.suppress_cm = None;
+            p.playback_floor = None;
+            p.shown_since_seek = None;
+            p.last_raw_item_time = None;
             p.seek_seq = p.seek_seq.wrapping_add(1);
             let seq = p.seek_seq;
             p.last_seek_from_play = clamped > 0.0;
@@ -536,18 +561,18 @@ impl Port for Av<'_> {
             let p = self.native.player.as_mut().unwrap();
             let o = p.objects.as_ref().unwrap();
             let output = o.output.as_ref().unwrap();
-            // SAFETY: `output` is a live `AVPlayerItemVideoOutput` attached to this player's item.
-            let raw_time = unsafe { output.itemTimeForHostTime(host_seconds(target)) };
-            let query_time = if !asset::is_numeric(raw_time) {
-                // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread.
-                let cur = unsafe { o.player.currentTime() };
-                if asset::is_numeric(cur) { cur } else { raw_time }
-            } else if asset::seconds(raw_time) <= 0.0 {
-                // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread.
-                let cur = unsafe { o.player.currentTime() };
-                if asset::is_numeric(cur) && asset::seconds(cur) > 0.0 { cur } else { raw_time }
+            // SAFETY: `output` and `o.player` are live AVFoundation objects on the main thread.
+            let (raw_cm, cur_cm) = unsafe {
+                (output.itemTimeForHostTime(host_seconds(target)), o.player.currentTime())
+            };
+            let raw_secs = asset::is_numeric(raw_cm).then(|| asset::seconds(raw_cm));
+            let cur_secs = asset::is_numeric(cur_cm).then(|| asset::seconds(cur_cm));
+            let playing = p.desired_rate > 0.0;
+            p.last_raw_item_time = raw_secs;
+            let query_time = if playback::should_use_current_for_query(raw_secs, cur_secs, playing) {
+                cur_cm
             } else {
-                raw_time
+                raw_cm
             };
             let mut shown = query_time;
             let mut landed = Ok(None);
@@ -565,6 +590,10 @@ impl Port for Av<'_> {
                     p.last_seek_from_play = false;
                     p.shown_cm = Some(shown);
                     let shown_secs = asset::seconds(shown);
+                    p.shown_since_seek = Some(shown_secs);
+                    if playing && p.playback_floor.as_mut().is_some_and(|f| f.note_frame(shown_secs)) {
+                        p.playback_floor = None;
+                    }
                     p.stalls.note_frame(shown_secs, now);
                     clear_recreates = p.stalls.recreates() == 0;
                     let id = next_id();
@@ -574,7 +603,11 @@ impl Port for Av<'_> {
                     landed = pushed.map(|_| Some(shown_secs));
                 }
             }
-            (asset::seconds(query_time), landed)
+            if playing && p.playback_floor.is_some_and(|f| f.clocks_caught_up(raw_secs, cur_secs)) {
+                p.playback_floor = None;
+            }
+            let floor_secs = p.playback_floor.map(PlaybackFloor::target);
+            (playback::resolve_frame_time(raw_secs, cur_secs, playing, floor_secs), landed)
         };
         if clear_recreates {
             self.native.pending_recreates = 0;
@@ -620,12 +653,13 @@ impl Port for Av<'_> {
                     self.objects().ended.store(false, Ordering::Release);
                 }
                 let ended_now = ended && (waiting || paused || rate == 0.0);
-                let (action, want, clear_recreates) = {
+                let (action, want, clear_recreates, resume_at) = {
                     let p = self.player();
                     let action = p.stalls.observe(StallSample {
                         is_local_video: is_video && p.is_local,
                         desired_rate: p.desired_rate,
                         current,
+                        raw_item_time: p.last_raw_item_time,
                         duration,
                         did_play_to_end: ended_now,
                         now,
@@ -633,7 +667,10 @@ impl Port for Av<'_> {
                     if action == StallAction::Nudge {
                         p.last_resume = Some(now);
                     }
-                    (action, p.desired_rate, p.stalls.recreates() == 0)
+                    let resume_at = (action == StallAction::Recreate).then(|| {
+                        playback::recreate_resume_time(0.0, current, p.playback_floor.map(PlaybackFloor::target), p.shown_since_seek)
+                    });
+                    (action, p.desired_rate, p.stalls.recreates() == 0, resume_at)
                 };
                 if clear_recreates {
                     self.native.pending_recreates = 0;
@@ -644,7 +681,10 @@ impl Port for Av<'_> {
                         start_native_playback(&self.objects().player, want, true);
                     }
                     StallAction::Nudge => {}
-                    StallAction::Recreate => self.recreate = true,
+                    StallAction::Recreate => {
+                        self.recreate = true;
+                        self.resume_at = resume_at;
+                    }
                 }
                 false
             }
@@ -653,12 +693,13 @@ impl Port for Av<'_> {
                 if ended {
                     self.objects().ended.store(false, Ordering::Release);
                 }
-                let (action, retry) = {
+                let (action, retry, resume_at) = {
                     let p = self.player();
                     let action = p.stalls.observe(StallSample {
                         is_local_video: is_video && p.is_local,
                         desired_rate: p.desired_rate,
                         current,
+                        raw_item_time: p.last_raw_item_time,
                         duration,
                         did_play_to_end: false,
                         now,
@@ -672,10 +713,14 @@ impl Port for Av<'_> {
                     } else {
                         None
                     };
-                    (action, retry)
+                    let resume_at = (action == StallAction::Recreate).then(|| {
+                        playback::recreate_resume_time(0.0, current, p.playback_floor.map(PlaybackFloor::target), p.shown_since_seek)
+                    });
+                    (action, retry, resume_at)
                 };
                 if action == StallAction::Recreate {
                     self.recreate = true;
+                    self.resume_at = resume_at;
                 } else if let Some((want, is_local)) = retry {
                     start_native_playback(&self.objects().player, want, is_local);
                 }
