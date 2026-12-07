@@ -1,0 +1,681 @@
+//! Bottom [`Sheet`] overlay with medium and large detents, draggable grabber, drag-to-dismiss,
+//! keyboard-inset and safe-area awareness, fading scrim, and explicit desktop-width presentation
+//! defaulting to [`SheetDesktopPresentation::Dialog`].
+//!
+//! Designed with `@aakshintala` in `anomalyco/rune#4048`: pure detent/drag state lives in
+//! [`SheetState`] (re-exported from `rune-headless`), while [`Sheet`] reads viewport size, safe
+//! area, keyboard inset, and Reduce Motion from `&Cx<S>`.
+
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use rune::{
+    Anim, Cursor, Cx, Drag, DragHandler, El, Haptic, ImpactStrength, Live, Phase, ScrollSpec,
+    Spring, StateAccess, TextStyle, Transition, Tx, TxHandler, col, el, row, text,
+};
+
+pub use rune_headless::sheet::{
+    SheetConfig, SheetDesktopPresentation, SheetDetent, SheetEffect, SheetEvent, SheetLayout,
+    SheetMetrics, SheetPhase, SheetPresentation, SheetState, sheet_grabber_key, sheet_key,
+    sheet_layer_key,
+};
+
+use super::overlay::{Placement, anchor_trigger, trigger_key};
+use crate::{ControlSize, IconButton, IconButtonVariant, Kit, Popover, nonblank};
+
+#[cfg(test)]
+#[path = "sheet_tests.rs"]
+mod tests;
+
+const DEFAULT_DIALOG_WIDTH: f32 = 480.0;
+const DEFAULT_PADDING: f32 = 16.0;
+const DEFAULT_POPOVER_PADDING: f32 = 12.0;
+const GRABBER_PILL_W: f32 = 36.0;
+const GRABBER_PILL_H: f32 = 4.0;
+const GRABBER_HIT_H: f32 = 24.0;
+const MIN_SHEET_CORNER_RADIUS: f32 = 16.0;
+const APRON_EXTRA_H: f32 = 72.0;
+const KEPT_SHEETS: usize = 64;
+const DEFAULT_GRABBER_LABEL: &str = "Resize sheet";
+
+type SheetLens = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut SheetState>>;
+type AnySheetLens = Rc<dyn for<'a> Fn(&'a mut dyn Any) -> Option<&'a mut SheetState>>;
+type AnyTxFn = Rc<dyn Fn(&mut dyn Any, &mut Tx)>;
+type DetentCallback = Rc<dyn Fn(StateAccess<'_>, SheetDetent, &mut Tx)>;
+
+struct LiveSheet {
+    offset: Live<[f32; 2]>,
+    scrim_opacity: Live<f32>,
+    drag_active: Cell<bool>,
+}
+
+impl LiveSheet {
+    fn new() -> Self {
+        Self { offset: Live::new([0.0, 0.0]), scrim_opacity: Live::new(1.0), drag_active: Cell::new(false) }
+    }
+    fn snap_rest(&self) {
+        self.offset.snap([0.0, 0.0]);
+        self.scrim_opacity.snap(1.0);
+    }
+    fn set_rest(&self, reduced: bool) {
+        if reduced {
+            self.snap_rest();
+        } else {
+            self.offset.set([0.0, 0.0]);
+            self.scrim_opacity.set(1.0);
+        }
+    }
+}
+
+thread_local! {
+    static SHEETS: RefCell<HashMap<(u64, String), Rc<LiveSheet>>> = RefCell::new(HashMap::new());
+}
+
+fn live_slot(rt_id: u64, key: &str) -> Rc<LiveSheet> {
+    let entry_key = (rt_id, key.to_owned());
+    SHEETS.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.len() >= KEPT_SHEETS && !map.contains_key(&entry_key) {
+            map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
+            if map.len() >= KEPT_SHEETS { map.retain(|_, v| v.drag_active.get()); }
+        }
+        Rc::clone(map.entry(entry_key).or_insert_with(|| Rc::new(LiveSheet::new())))
+    })
+}
+
+/// Styled bottom sheet builder backed by an app-owned [`SheetState`].
+pub struct Sheet<'a> {
+    key: String,
+    state: &'a SheetState,
+    title: Option<String>,
+    label: Option<String>,
+    description: Option<String>,
+    trigger: Option<El>,
+    placement: Placement,
+    body: Vec<El>,
+    footer: Option<El>,
+    grabber: bool,
+    close_button: Option<bool>,
+    close_label: Option<String>,
+    grabber_label: Option<String>,
+    desktop_presentation: Option<SheetDesktopPresentation>,
+    desktop_breakpoint: Option<f32>,
+    dialog_width: f32,
+    popover_width: Option<f32>,
+    padding: f32,
+    outside_dismiss: bool,
+    reduced_motion: bool,
+    motion: Option<Spring>,
+    lens: Option<SheetLens>,
+    any_lens: Option<AnySheetLens>,
+    on_close: Option<TxHandler>,
+    any_close: Option<AnyTxFn>,
+    on_detent: Option<DetentCallback>,
+    focus_return: Option<String>,
+}
+
+impl<'a> Sheet<'a> {
+    /// Creates a sheet keyed `key` reading `state`.
+    pub fn new(key: impl Into<String>, state: &'a SheetState) -> Self {
+        Self {
+            key: key.into(), state, title: None, label: None, description: None, trigger: None,
+            placement: Placement::Bottom, body: Vec::new(), footer: None, grabber: true,
+            close_button: None, close_label: None, grabber_label: None,
+            desktop_presentation: None, desktop_breakpoint: None, dialog_width: DEFAULT_DIALOG_WIDTH,
+            popover_width: None, padding: DEFAULT_PADDING, outside_dismiss: true,
+            reduced_motion: false, motion: None, lens: None, any_lens: None, on_close: None,
+            any_close: None, on_detent: None, focus_return: None,
+        }
+    }
+    pub fn title(mut self, title: impl Into<String>) -> Self { self.title = nonblank(title); self }
+    pub fn label(mut self, label: impl Into<String>) -> Self { self.label = nonblank(label); self }
+    pub fn description(mut self, d: impl Into<String>) -> Self { self.description = nonblank(d); self }
+    pub fn trigger(mut self, trigger: El) -> Self { self.trigger = Some(trigger); self }
+    pub fn placement(mut self, placement: Placement) -> Self { self.placement = placement; self }
+    pub fn child(mut self, child: El) -> Self { self.body.push(child); self }
+    pub fn children(mut self, children: impl IntoIterator<Item = El>) -> Self { self.body.extend(children); self }
+    pub fn footer(mut self, footer: El) -> Self { self.footer = Some(footer); self }
+    pub fn grabber(mut self, shown: bool) -> Self { self.grabber = shown; self }
+    pub fn close_button(mut self, shown: bool) -> Self { self.close_button = Some(shown); self }
+    pub fn close_label(mut self, l: impl Into<String>) -> Self { self.close_label = nonblank(l); self }
+    pub fn grabber_label(mut self, l: impl Into<String>) -> Self { self.grabber_label = nonblank(l); self }
+    /// Sets explicit desktop presentation (`Dialog` default, `Popover`, or `Sheet`).
+    pub fn desktop_presentation(mut self, mode: SheetDesktopPresentation) -> Self {
+        self.desktop_presentation = Some(mode);
+        self
+    }
+    /// Sets desktop presentation breakpoint in logical points (default `640.0`).
+    pub fn desktop_breakpoint(mut self, width: f32) -> Self {
+        if width.is_finite() { self.desktop_breakpoint = Some(width.max(0.0)); }
+        self
+    }
+    pub fn dialog_width(mut self, width: f32) -> Self {
+        if width.is_finite() && width > 0.0 { self.dialog_width = width; }
+        self
+    }
+    pub fn popover_width(mut self, width: f32) -> Self {
+        if width.is_finite() && width > 0.0 { self.popover_width = Some(width); }
+        self
+    }
+    pub fn padding(mut self, padding: f32) -> Self {
+        if padding.is_finite() { self.padding = padding.max(0.0); }
+        self
+    }
+    pub fn outside_dismiss(mut self, enabled: bool) -> Self { self.outside_dismiss = enabled; self }
+    pub fn reduced_motion(mut self, reduced: bool) -> Self { self.reduced_motion = reduced; self }
+    pub fn motion(mut self, spring: Spring) -> Self { self.motion = Some(spring); self }
+    pub fn focus_return(mut self, key: impl Into<String>) -> Self { self.focus_return = nonblank(key); self }
+
+    /// Binds this sheet to its app-owned [`SheetState`] field.
+    pub fn bind<S: 'static>(
+        mut self,
+        lens: impl for<'s> Fn(&'s mut S) -> &'s mut SheetState + 'static,
+    ) -> Self {
+        let lens = Rc::new(lens);
+        let l1 = Rc::clone(&lens);
+        self.lens = Some(Rc::new(move |state: StateAccess<'_>| state.cast::<S>().map(|s| l1(s))));
+        self.any_lens = Some(Rc::new(move |any: &mut dyn Any| any.downcast_mut::<S>().map(|s| lens(s))));
+        self
+    }
+    /// Called when the sheet is dismissed.
+    pub fn on_close<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_close_tx(move |s: &mut S, _| f(s))
+    }
+    /// Called with [`Tx`] when the sheet is dismissed.
+    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        let f = Rc::new(f);
+        let f1 = Rc::clone(&f);
+        self.on_close = Some(TxHandler::try_new(move |s: &mut S, tx| f1(s, tx)));
+        self.any_close = Some(Rc::new(move |any: &mut dyn Any, tx| {
+            if let Some(s) = any.downcast_mut::<S>() { f(s, tx); }
+        }));
+        self
+    }
+    /// Pre-erased variant of [`Self::on_close_tx`] (applies to Sheet and Dialog presentations).
+    pub fn on_close_handler(mut self, handler: TxHandler) -> Self {
+        self.on_close = Some(handler);
+        self.any_close = None;
+        self
+    }
+    /// Called when the resting detent changes (via drag release or grabber activation).
+    pub fn on_detent<S: 'static>(mut self, f: impl Fn(&mut S, SheetDetent, &mut Tx) + 'static) -> Self {
+        self.on_detent = Some(Rc::new(move |state: StateAccess<'_>, d, tx| {
+            if let Some(s) = state.cast::<S>() { f(s, d, tx); }
+        }));
+        self
+    }
+    /// Resolves which presentation this builder will emit for `viewport_width`.
+    pub fn resolved_presentation(&self, viewport_width: f32) -> SheetPresentation {
+        match self.effective_config().resolve_presentation(viewport_width) {
+            SheetPresentation::Popover if self.trigger.is_none() => SheetPresentation::Dialog,
+            other => other,
+        }
+    }
+
+    /// Mounts the overlay into `layer` while open, reading viewport size, safe area,
+    /// software-keyboard inset, and Reduce Motion from `cx`.
+    pub fn build<S: 'static>(self, k: &Kit, cx: &Cx<S>, layer: &mut Vec<El>) {
+        drop(self.build_with_trigger(k, cx, layer));
+    }
+
+    /// Mounts the overlay into `layer` while open and returns the anchored trigger element.
+    /// Required when presenting as a desktop [`SheetDesktopPresentation::Popover`].
+    pub fn build_with_trigger<S: 'static>(self, k: &Kit, cx: &Cx<S>, layer: &mut Vec<El>) -> El {
+        let metrics = SheetMetrics::new(cx.window_size(), cx.safe_area(), cx.keyboard_inset());
+        let reduced = self.reduced_motion || self.state.reduced_motion() || cx.is_reduced_motion();
+        let cfg = self.effective_config();
+        let presentation = self.resolved_presentation(metrics.viewport_width);
+        let slot = live_slot(rune::current_runtime_id(), &self.key);
+        let trig_key = trigger_key(&self.key);
+
+        if !self.state.is_open() {
+            slot.drag_active.set(false);
+            slot.snap_rest();
+            return match self.trigger {
+                Some(t) => anchor_trigger(trig_key, Some(t)),
+                None => el(),
+            };
+        }
+
+        match presentation {
+            SheetPresentation::Sheet => {
+                let mut this = self;
+                let has_trigger = this.trigger.is_some();
+                let returned = match this.trigger.take() {
+                    Some(t) => anchor_trigger(trig_key.clone(), Some(t)),
+                    None => el(),
+                };
+                if has_trigger && this.focus_return.is_none() { this.focus_return = Some(trig_key); }
+                this.build_sheet(k, metrics, cfg, reduced, &slot, layer);
+                returned
+            }
+            SheetPresentation::Dialog => {
+                slot.drag_active.set(false);
+                slot.snap_rest();
+                let mut this = self;
+                let has_trigger = this.trigger.is_some();
+                let returned = match this.trigger.take() {
+                    Some(t) => anchor_trigger(trig_key.clone(), Some(t)),
+                    None => el(),
+                };
+                if has_trigger && this.focus_return.is_none() { this.focus_return = Some(trig_key); }
+                this.build_dialog(k, cfg, reduced, layer);
+                returned
+            }
+            SheetPresentation::Popover => {
+                slot.drag_active.set(false);
+                slot.snap_rest();
+                self.build_popover::<S>(k, cfg, layer)
+            }
+        }
+    }
+
+    fn effective_config(&self) -> SheetConfig {
+        let mut cfg = *self.state.config();
+        if let Some(mode) = self.desktop_presentation { cfg.desktop_presentation = mode; }
+        if let Some(bp) = self.desktop_breakpoint { cfg.desktop_breakpoint = bp; }
+        cfg
+    }
+
+    fn make_close_handler(&self, slot: Option<&Rc<LiveSheet>>) -> Option<TxHandler> {
+        if self.lens.is_none() && self.on_close.is_none() { return None; }
+        let (lens, on_close, slot) = (self.lens.clone(), self.on_close.clone(), slot.cloned());
+        Some(TxHandler::from_erased(move |mut state: StateAccess<'_>, tx: &mut Tx| {
+            let mut notify = true;
+            if let Some(l) = &lens && let Some(sheet) = l(state.reborrow()) {
+                notify = sheet.close().into_iter().any(|e| matches!(e, SheetEffect::Dismissed));
+            }
+            if let Some(sl) = &slot {
+                sl.drag_active.set(false);
+                sl.snap_rest();
+            }
+            if notify && let Some(cb) = &on_close { cb.call(state, tx); }
+        }))
+    }
+
+    fn make_detent_handler(&self, target: Option<SheetDetent>) -> Option<TxHandler> {
+        let (lens, on_detent) = (self.lens.clone()?, self.on_detent.clone());
+        Some(TxHandler::from_erased(move |mut state: StateAccess<'_>, tx: &mut Tx| {
+            let changed = {
+                let Some(sheet) = lens(state.reborrow()) else { return };
+                let fx = match target { Some(d) => sheet.set_detent(d), None => sheet.toggle_detent() };
+                fx.into_iter().find_map(|e| match e { SheetEffect::DetentChanged(d) => Some(d), _ => None })
+            };
+            if let Some(d) = changed {
+                tx.haptic(Haptic::Selection);
+                if let Some(cb) = &on_detent { cb(state, d, tx); }
+            }
+        }))
+    }
+
+    fn make_drag_handler(
+        &self,
+        metrics: SheetMetrics,
+        cfg: SheetConfig,
+        reduced: bool,
+        slot: &Rc<LiveSheet>,
+    ) -> Option<DragHandler> {
+        let (lens, on_close, on_detent, slot) =
+            (self.lens.clone()?, self.on_close.clone(), self.on_detent.clone(), Rc::clone(slot));
+        Some(DragHandler::from_erased(move |mut state: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
+            let now = tx.clock();
+            match d.phase {
+                Phase::Down => {
+                    let Some(sheet) = lens(state) else { return };
+                    sheet.set_config(cfg);
+                    drop(sheet.step(SheetEvent::DragStart { metrics, now }));
+                    slot.drag_active.set(true);
+                    slot.snap_rest();
+                    tx.live_only();
+                }
+                Phase::Move => {
+                    let Some(sheet) = lens(state) else { return };
+                    if !sheet.is_dragging() { tx.live_only(); return; }
+                    drop(sheet.step(SheetEvent::DragMove { dy: d.dy, metrics, now }));
+                    slot.offset.snap([0.0, sheet.visual_drag_dy(metrics)]);
+                    slot.scrim_opacity.snap(sheet.scrim_opacity(metrics));
+                    tx.live_only();
+                }
+                Phase::Up if d.cancelled() => {
+                    let Some(sheet) = lens(state) else { return };
+                    drop(sheet.step(SheetEvent::DragCancel));
+                    slot.drag_active.set(false);
+                    slot.set_rest(reduced);
+                }
+                Phase::Up => {
+                    let (mut dismissed, mut detent_changed) = (false, None);
+                    {
+                        let Some(sheet) = lens(state.reborrow()) else { return };
+                        for eff in sheet.step(SheetEvent::DragEnd { dy: d.dy, metrics, now }) {
+                            match eff {
+                                SheetEffect::Dismissed => dismissed = true,
+                                SheetEffect::DetentChanged(det) => detent_changed = Some(det),
+                                SheetEffect::Snapped(_) | SheetEffect::Opened(_) => {}
+                            }
+                        }
+                    }
+                    slot.drag_active.set(false);
+                    if dismissed {
+                        slot.snap_rest();
+                        if let Some(cb) = &on_close { cb.call(state, tx); }
+                    } else if let Some(det) = detent_changed {
+                        slot.snap_rest();
+                        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                        if let Some(cb) = &on_detent { cb(state, det, tx); }
+                    } else {
+                        slot.set_rest(reduced);
+                    }
+                }
+            }
+        }))
+    }
+
+    fn build_sheet(
+        self,
+        k: &Kit,
+        metrics: SheetMetrics,
+        cfg: SheetConfig,
+        reduced: bool,
+        slot: &Rc<LiveSheet>,
+        layer: &mut Vec<El>,
+    ) {
+        let detent = cfg.clamp_detent(self.state.detent());
+        let layout = metrics.layout(detent, &cfg);
+        let anim: Anim = if reduced { Anim::INSTANT } else { self.motion.unwrap_or(k.motion.disclosure).into() };
+        let radius = k.radius.xl.max(MIN_SHEET_CORNER_RADIUS);
+
+        if !self.state.is_dragging() {
+            slot.drag_active.set(false);
+            slot.set_rest(reduced);
+        }
+
+        let close_handler = cfg.dismissible.then(|| self.make_close_handler(Some(slot))).flatten();
+        let drag_handler = self.make_drag_handler(metrics, cfg, reduced, slot);
+        let toggle_handler = self.make_detent_handler(None);
+        let expand_handler = self.make_detent_handler(Some(SheetDetent::Large));
+        let collapse_handler = self.make_detent_handler(Some(SheetDetent::Medium));
+
+        let mut panel = col()
+            .w_full()
+            .h(layout.height)
+            .min_h(0.0)
+            .fill(k.c.layer_01)
+            .corners([radius, radius, 0.0, 0.0])
+            .border_sides([1.0, 1.0, 0.0, 1.0], k.c.border_base)
+            .child(crate::headless::dialog_focus_shield());
+
+        if self.grabber {
+            let label = self.grabber_label.clone().unwrap_or_else(|| DEFAULT_GRABBER_LABEL.to_owned());
+            let mut handle = row()
+                .key(sheet_grabber_key(&self.key))
+                .w_full()
+                .h(GRABBER_HIT_H)
+                .center()
+                .cursor(Cursor::Grab)
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .touch_drag_axis(false)
+                .child(
+                    el().key("pill")
+                        .size(GRABBER_PILL_W, GRABBER_PILL_H)
+                        .radius(GRABBER_PILL_H * 0.5)
+                        .fill(k.c.border_strong)
+                        .a11y_hidden(),
+                );
+            if let Some(drag) = drag_handler.clone() { handle = handle.on_drag_handler(drag); }
+            if let Some(toggle) = toggle_handler { handle = handle.on_press_handler(toggle); }
+            if cfg.has_both_detents() {
+                if detent == SheetDetent::Medium && let Some(h) = expand_handler {
+                    handle = handle.a11y_action_handler("expand", "Expand sheet", h);
+                } else if detent == SheetDetent::Large && let Some(h) = collapse_handler {
+                    handle = handle.a11y_action_handler("collapse", "Collapse sheet", h);
+                }
+            }
+            if let Some(close) = close_handler.clone() {
+                let lbl = self.close_label.clone().unwrap_or_else(|| rune::labels::label(rune::Label::Close));
+                handle = handle.a11y_action_handler("dismiss", lbl, close);
+            }
+            panel = panel.child(handle);
+        }
+
+        let show_close = self.close_button.unwrap_or(false);
+        if self.title.is_some() || self.description.is_some() || (show_close && close_handler.is_some()) {
+            let mut title_col = col().grow(1.0).shrink().gap(4.0);
+            if let Some(t) = &self.title {
+                let font = if self.description.is_some() {
+                    TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0)
+                } else {
+                    k.ty.ui_medium.lh(18.0)
+                };
+                title_col = title_col.child(text(t.clone()).font(font).color(k.c.text_base).wrap().w_full());
+            }
+            if let Some(d) = &self.description {
+                title_col = title_col.child(text(d.clone()).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
+            }
+            let mut header = row()
+                .key("header")
+                .w_full()
+                .px(self.padding)
+                .pt(if self.grabber { 4.0 } else { self.padding })
+                .pb(8.0)
+                .gap(8.0)
+                .items_start()
+                .touch_drag_axis(false)
+                .claims_drag_axis(false)
+                .child(title_col);
+            if let Some(drag) = drag_handler { header = header.on_drag_handler(drag); }
+            if show_close && let Some(close) = close_handler.clone() {
+                let lbl = self.close_label.clone().unwrap_or_else(|| rune::labels::label(rune::Label::Close));
+                header = header.child(
+                    IconButton::new(k.glyph.close)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .label(lbl)
+                        .build(k)
+                        .key("close")
+                        .on_press_handler(close),
+                );
+            }
+            panel = panel.child(header);
+        }
+
+        let body_pb = if self.footer.is_some() { self.padding } else { self.padding + layout.content_bottom_padding };
+        panel = panel.child(
+            col().key("body")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .px(self.padding)
+                .pt(4.0)
+                .pb(body_pb)
+                .children(self.body),
+        );
+
+        if let Some(footer) = self.footer {
+            panel = panel.child(
+                row().key("footer")
+                    .w_full()
+                    .px(self.padding)
+                    .pt(12.0)
+                    .pb(12.0 + layout.content_bottom_padding)
+                    .items_center()
+                    .justify_end()
+                    .border_sides([k.divider_thickness(), 0.0, 0.0, 0.0], k.c.border_base)
+                    .child(footer),
+            );
+        }
+
+        // Pull-up apron prevents any bottom gap while dragging upward live-only from Medium to Large.
+        let apron_h = (layout.highest_height - layout.height).max(0.0) + APRON_EXTRA_H;
+        panel = panel.child(
+            el().key("apron")
+                .pin(Some(0.0), Some(layout.height), Some(0.0), None)
+                .h(apron_h)
+                .fill(k.c.layer_01)
+                .inert()
+                .a11y_hidden(),
+        );
+
+        let mut sheet_el = k.elevate(panel, &k.elevation.overlay)
+            .key(sheet_key(&self.key))
+            .role("dialog")
+            .pin(Some(0.0), None, Some(0.0), Some(layout.bottom_offset))
+            .live_offset(slot.offset.smooth_with(anim));
+        if let Some(name) = self.title.or(self.label) { sheet_el = sheet_el.label(name); }
+        if let Some(desc) = self.description { sheet_el = sheet_el.description(desc); }
+        if let Some(ret) = self.focus_return { sheet_el = sheet_el.focus_return(ret); }
+        sheet_el = if reduced {
+            sheet_el.transition(Transition::none())
+        } else {
+            sheet_el.transition(Transition::offset(0.0, layout.height.max(1.0))).transition_motion(anim, anim)
+        };
+        sheet_el = match (close_handler, cfg.dismissible) {
+            (Some(close), true) => sheet_el.modal_handler(self.outside_dismiss, close),
+            _ => sheet_el.modal_trap(),
+        };
+
+        let mut backdrop = el()
+            .key(rune_headless::scrim_key(&self.key))
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(k.c.scrim)
+            .live_opacity(slot.scrim_opacity.smooth_with(anim))
+            .a11y_hidden();
+        backdrop = if reduced {
+            backdrop.transition(Transition::none())
+        } else {
+            backdrop.transition(Transition::opacity()).transition_motion(anim, anim)
+        };
+        layer.push(backdrop);
+        layer.push(
+            el().key(sheet_layer_key(&self.key))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .clip_soft(0.0)
+                .child(sheet_el),
+        );
+    }
+
+    fn build_dialog(self, k: &Kit, cfg: SheetConfig, reduced: bool, layer: &mut Vec<El>) {
+        let dm = k.dialog_metrics();
+        let show_close = self.close_button.unwrap_or(true);
+        let title_str = self.title.clone().or_else(|| self.label.clone()).unwrap_or_default();
+        let close_handler = cfg.dismissible.then(|| self.make_close_handler(None)).flatten();
+        let mut panel = col().child(crate::headless::Dialog::focus_shield());
+
+        if self.title.is_some() || self.description.is_some() || (show_close && close_handler.is_some()) {
+            let font = dm.title.unwrap_or_else(|| {
+                if self.description.is_some() {
+                    TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0)
+                } else {
+                    k.ty.ui_medium.lh(16.0)
+                }
+            });
+            let mut title_col = col().grow(1.0).shrink().gap(4.0);
+            if let Some(t) = &self.title {
+                title_col = title_col.child(text(t.clone()).font(font).color(k.c.text_base).wrap().w_full());
+            }
+            if let Some(d) = &self.description {
+                title_col = title_col.child(text(d.clone()).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
+            }
+            let mut header = row().key("header").w_full().padding(dm.padding).items_start().child(title_col);
+            if show_close && let Some(close) = close_handler.clone() {
+                let lbl = self.close_label.clone().unwrap_or_else(|| rune::labels::label(rune::Label::Close));
+                header = header.child(
+                    IconButton::new(k.glyph.close)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .label(lbl)
+                        .disabled(!cfg.dismissible)
+                        .build(k)
+                        .key("close")
+                        .size(20.0, 20.0)
+                        .mt(-2.0)
+                        .mr(-2.0)
+                        .on_press_handler(close),
+                );
+            }
+            panel = panel.child(header);
+        }
+
+        panel = panel.child(col().key("body").w_full().shrink().min_h(0.0).children(self.body));
+        if let Some(footer) = self.footer {
+            panel = panel.child(
+                row().key("footer")
+                    .w_full()
+                    .padding(dm.padding)
+                    .items_center()
+                    .justify_end()
+                    .border_sides([k.divider_thickness(), 0.0, 0.0, 0.0], k.c.border_base)
+                    .child(footer),
+            );
+        }
+        let mut styled = k.elevate(
+            panel.w_full().max_w(self.dialog_width).shrink().min_h(0.0).radius(dm.radius).fill(k.c.layer_01),
+            &k.elevation.overlay,
+        );
+        let mut scrim_el = el().fill(k.c.scrim);
+        if reduced {
+            styled = styled.transition(Transition::none());
+            scrim_el = scrim_el.transition(Transition::none());
+        } else {
+            styled = styled.token_motion(k.motion.overlay);
+            scrim_el = scrim_el.token_motion(k.motion.overlay);
+        }
+        let mut dialog = crate::headless::Dialog::new(self.key)
+            .open(true)
+            .modal(true)
+            .click_outside(self.outside_dismiss && cfg.dismissible)
+            .close_disabled(!cfg.dismissible)
+            .label(title_str)
+            .description(self.description.unwrap_or_default())
+            .scrim(scrim_el)
+            .layer_box(col().padding(16.0).center())
+            .content(styled);
+        if let Some(ret) = self.focus_return { dialog = dialog.focus_return(ret); }
+        if let Some(close) = close_handler { dialog = dialog.on_close_handler(close); }
+        dialog.build(layer);
+    }
+
+    fn build_popover<S: 'static>(self, k: &Kit, cfg: SheetConfig, layer: &mut Vec<El>) -> El {
+        let mut pop = Popover::new(self.key.clone())
+            .open(true)
+            .placement(self.placement)
+            .padding(DEFAULT_POPOVER_PADDING);
+        if let Some(t) = self.trigger { pop = pop.trigger(t); }
+        if let Some(title) = self.title { pop = pop.title(title); }
+        else if let Some(label) = self.label { pop = pop.label(label); }
+        if let Some(desc) = self.description { pop = pop.description(desc); }
+        if let Some(w) = self.popover_width { pop = pop.width(w); }
+        for c in self.body { pop = pop.child(c); }
+        if let Some(footer) = self.footer {
+            pop = pop.child(
+                row().key("footer")
+                    .w_full()
+                    .pt(8.0)
+                    .items_center()
+                    .justify_end()
+                    .border_sides([k.divider_thickness(), 0.0, 0.0, 0.0], k.c.border_base)
+                    .child(footer),
+            );
+        }
+        if cfg.dismissible && (self.any_lens.is_some() || self.any_close.is_some()) {
+            let (any_lens, any_close) = (self.any_lens, self.any_close);
+            pop = pop.on_close_tx(move |s: &mut S, tx: &mut Tx| {
+                let mut notify = true;
+                if let Some(l) = &any_lens && let Some(sheet) = l(s) {
+                    notify = sheet.close().into_iter().any(|e| matches!(e, SheetEffect::Dismissed));
+                }
+                if notify && let Some(cb) = &any_close { cb(s, tx); }
+            });
+        }
+        pop.build(k, layer)
+    }
+}

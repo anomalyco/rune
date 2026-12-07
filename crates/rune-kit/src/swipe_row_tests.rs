@@ -1,0 +1,362 @@
+use std::borrow::Cow;
+use std::cell::Cell;
+
+use rune::accesskit::{Action as Ak, ActionData};
+use rune::{
+    Cx, Direction, El, Env, GrowthSpec, Haptic, ImpactStrength, Key, KeyEvent, Mods, Runtime, ScrollSpec, TouchPhase, col,
+    text,
+};
+
+use super::{
+    SwipeAction, SwipeActionTone, SwipeActions, SwipeRow, SwipeSide, SwipeState, swipe_action_key,
+    swipe_context_menu,
+};
+use crate::{Kit, ListRow, root};
+
+thread_local! {
+    static SWIPE_VIEW_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct App {
+    swipe: SwipeState<usize>,
+    direction: Direction,
+    reduced: bool,
+    log: Vec<(usize, &'static str)>,
+    taps: Vec<usize>,
+    count: usize,
+}
+
+impl App {
+    fn new() -> Self {
+        Self {
+            swipe: SwipeState::new(),
+            direction: Direction::Ltr,
+            reduced: false,
+            log: Vec::new(),
+            taps: Vec::new(),
+            count: 20,
+        }
+    }
+}
+
+fn row_actions(idx: usize) -> SwipeActions {
+    SwipeActions::new()
+        .leading(
+            SwipeAction::new("pin", "Pin")
+                .tone(SwipeActionTone::Accent)
+                .on_trigger(move |s: &mut App| s.log.push((idx, "pin"))),
+        )
+        .trailing(
+            SwipeAction::new("archive", "Archive")
+                .tone(SwipeActionTone::Info)
+                .on_trigger(move |s: &mut App| s.log.push((idx, "archive"))),
+        )
+        .trailing(
+            SwipeAction::new("delete", "Delete")
+                .danger()
+                .on_trigger(move |s: &mut App| s.log.push((idx, "delete"))),
+        )
+        .trailing(
+            SwipeAction::new("locked", "Locked")
+                .disabled(true)
+                .on_trigger(move |s: &mut App| s.log.push((idx, "locked"))),
+        )
+}
+
+fn view(s: &App, cx: &mut Cx<App>) -> El {
+    SWIPE_VIEW_BUILDS.with(|c| c.set(c.get() + 1));
+    let k = Kit::neutral(true);
+    let mut layer = Vec::new();
+    let dir = s.direction;
+    let reduced = s.reduced || cx.is_reduced_motion();
+
+    let list = col()
+        .key("inbox-scroll")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .key("inbox-list")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    s.count,
+                    48.0,
+                    |_, i| Cow::Owned(format!("row-{i}")),
+            move |state: &App, i| {
+                let row_kit = Kit::neutral(true);
+                let inner = ListRow::new(format!("Message {i}"))
+                    .description("Swipe left or right")
+                    .on_press(move |st: &mut App| st.taps.push(i))
+                    .build(&row_kit)
+                    .h(48.0);
+                SwipeRow::new(format!("row-{i}"), i, &state.swipe, inner)
+                    .role("listitem")
+                    .label(format!("Message {i}"))
+                    .direction(dir)
+                    .reduced_motion(reduced)
+                    .actions(row_actions(i))
+                    .bind(|st: &mut App| &mut st.swipe)
+                    .build(&row_kit)
+            },
+        ),
+        );
+
+    swipe_context_menu(
+        "inbox",
+        &s.swipe,
+        |st: &mut App| &mut st.swipe,
+        |id| row_actions(*id),
+        &k,
+        &mut layer,
+    );
+
+    root(col().w_full().h_full().child(list), layer)
+}
+
+fn settle(rt: &mut Runtime<App>) {
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+}
+
+fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v["key"] == key {
+        return Some(v);
+    }
+    v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+#[test]
+fn touch_partial_swipe_reveals_actions_and_switches_single_open_row() {
+    let mut rt = Runtime::new(App::new(), view, (360.0, 320.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Swipe row 0 right past 45% of 76 pt to reveal Pin (over pressable ListRow child!).
+    SWIPE_VIEW_BUILDS.with(|c| c.set(0));
+    rt.touch(1, TouchPhase::Started, 100.0, 24.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 160.0, 24.0, 0.2);
+    assert_eq!(SWIPE_VIEW_BUILDS.with(Cell::get), 0, "drag move must stay live-only");
+    rt.touch(1, TouchPhase::Ended, 160.0, 24.0, 0.5);
+    settle(&mut rt);
+
+    assert_eq!(rt.state.swipe.open_row(), Some((&0, SwipeSide::Leading)));
+    assert!(rt.state.taps.is_empty(), "touch swipe must cancel ListRow press");
+
+    // Tap revealed Pin button -> triggers action and closes row.
+    rt.click(&swipe_action_key("row-0", "pin"));
+    settle(&mut rt);
+    assert_eq!(rt.state.log, vec![(0, "pin")]);
+    assert_eq!(rt.state.swipe.open_row(), None);
+
+    // Reveal trailing actions on row 0, then start swiping row 1 -> row 0 closes automatically.
+    rt.touch(2, TouchPhase::Started, 300.0, 24.0, 1.0);
+    rt.touch(2, TouchPhase::Moved, 140.0, 24.0, 1.3);
+    rt.touch(2, TouchPhase::Ended, 140.0, 24.0, 1.6);
+    settle(&mut rt);
+    assert_eq!(rt.state.swipe.open_row(), Some((&0, SwipeSide::Trailing)));
+
+    rt.touch(3, TouchPhase::Started, 60.0, 72.0, 2.0);
+    rt.touch(3, TouchPhase::Moved, 125.0, 72.0, 2.3);
+    rt.touch(3, TouchPhase::Ended, 125.0, 72.0, 2.6);
+    settle(&mut rt);
+    assert_eq!(rt.state.swipe.open_row(), Some((&1, SwipeSide::Leading)));
+    assert!(!rt.state.swipe.is_open(&0));
+}
+
+#[test]
+fn touch_full_swipe_emits_single_haptic_and_commits_first_action() {
+    let mut rt = Runtime::new(App::new(), view, (360.0, 320.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    drop(rt.take_haptics());
+
+    // Row 0 full swipe right (leading) past 62% of 360 (= 223.2 pt).
+    // Haptics requested during handlers are committed at frame end (with zero view rebuilds).
+    rt.touch(1, TouchPhase::Started, 20.0, 24.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 180.0, 24.0, 0.05);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_haptics().is_empty(), "no haptic before commit threshold");
+
+    // Once the touch drag has claimed (and first-touch modality has switched), further moves and
+    // commit-threshold haptics must stay strictly live-only with zero view rebuilds.
+    SWIPE_VIEW_BUILDS.with(|c| c.set(0));
+    rt.touch(1, TouchPhase::Moved, 265.0, 24.0, 0.10);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_haptics(), vec![Haptic::Impact(ImpactStrength::Medium)]);
+
+    // Moving further past threshold must NOT repeat the commit haptic.
+    rt.touch(1, TouchPhase::Moved, 310.0, 24.0, 0.20);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_haptics().is_empty(), "haptic latch must suppress repeats");
+    assert_eq!(SWIPE_VIEW_BUILDS.with(Cell::get), 0, "full swipe moves must stay live-only");
+
+    rt.touch(1, TouchPhase::Ended, 310.0, 24.0, 0.25);
+    settle(&mut rt);
+    assert_eq!(rt.state.log, vec![(0, "pin")]);
+    assert_eq!(rt.state.swipe.open_row(), None);
+
+    // Full swipe left on row 1 commits first trailing action ("archive"), not "delete".
+    // Trailing has 3 actions (3 * 76 = 228 pt); arm distance is max(223.2, 252) = 252 pt.
+    rt.touch(2, TouchPhase::Started, 340.0, 72.0, 1.0);
+    rt.touch(2, TouchPhase::Moved, 60.0, 72.0, 1.10);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_haptics(), vec![Haptic::Impact(ImpactStrength::Medium)]);
+    rt.touch(2, TouchPhase::Ended, 60.0, 72.0, 1.15);
+    settle(&mut rt);
+    assert_eq!(rt.state.log, vec![(0, "pin"), (1, "archive")]);
+}
+
+#[test]
+fn cancelled_touch_swipe_does_not_commit_and_vertical_pan_scrolls_list() {
+    let mut rt = Runtime::new(App::new(), view, (360.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Cancelled full swipe leaves log empty and row closed.
+    rt.touch(1, TouchPhase::Started, 20.0, 24.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 280.0, 24.0, 0.10);
+    rt.touch(1, TouchPhase::Cancelled, 280.0, 24.0, 0.15);
+    settle(&mut rt);
+    assert!(rt.state.log.is_empty());
+    assert_eq!(rt.state.swipe.open_row(), None);
+
+    // Vertical touch pan yields to virtual_rows scroll container.
+    rt.touch(2, TouchPhase::Started, 180.0, 160.0, 0.5);
+    for i in 1..=5 {
+        rt.touch(2, TouchPhase::Moved, 180.0, 160.0 - i as f32 * 20.0, 0.5 + i as f64 * 0.02);
+    }
+    rt.touch(2, TouchPhase::Ended, 180.0, 60.0, 0.62);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.swipe.open_row(), None);
+    assert!(rt.state.taps.is_empty());
+}
+
+#[test]
+fn mouse_drag_does_not_swipe_and_click_still_presses_list_row() {
+    let mut rt = Runtime::new(App::new(), view, (360.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Horizontal mouse drag never claims the press or opens a swipe tray (touch-only swipe).
+    // Releasing inside row 0 keeps ListRow's own press intact.
+    rt.pointer_down(40.0, 24.0);
+    rt.pointer_move(220.0, 24.0);
+    rt.pointer_up(220.0, 24.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.swipe.open_row(), None);
+    assert!(rt.state.log.is_empty());
+    assert_eq!(rt.state.taps, vec![0]);
+
+    // Normal mouse click on row 1 triggers ListRow::on_press.
+    rt.pointer_down(120.0, 72.0);
+    rt.pointer_up(120.0, 72.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.taps, vec![0, 1]);
+}
+
+#[test]
+fn secondary_press_and_keyboard_open_companion_context_menu() {
+    let mut rt = Runtime::new(App::new(), view, (360.0, 320.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Right-click row 0 opens root-level context menu containing Pin, Archive, Delete, Locked.
+    rt.secondary_down(120.0, 24.0);
+    rt.secondary_up(120.0, 24.0);
+    settle(&mut rt);
+    assert!(rt.state.swipe.context_menu_for(&0).is_some());
+    let tree = rt.accessibility_json();
+    assert!(find_a11y(&tree, "pin").is_some());
+    assert!(find_a11y(&tree, "delete").is_some());
+
+    // Click Delete menu item -> invokes callback and closes menu.
+    rt.click("delete");
+    settle(&mut rt);
+    assert_eq!(rt.state.log, vec![(0, "delete")]);
+    assert!(rt.state.swipe.context_menu().is_none());
+
+    // Keyboard Shift+F10 when focus is inside row 1 bubbles up and opens its context menu.
+    rt.pointer_down(120.0, 72.0);
+    rt.pointer_up(120.0, 72.0);
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Function(10), mods: Mods { shift: true, ..Mods::default() } });
+    settle(&mut rt);
+    assert!(rt.state.swipe.context_menu_for(&1).is_some());
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert!(rt.state.swipe.context_menu().is_none());
+
+    // ContextMenu key when focus is inside row 2 also opens the companion menu.
+    rt.pointer_down(120.0, 120.0);
+    rt.pointer_up(120.0, 120.0);
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::ContextMenu, mods: Mods::default() });
+    settle(&mut rt);
+    assert!(rt.state.swipe.context_menu_for(&2).is_some());
+}
+
+#[test]
+fn accessibility_tree_exposes_enabled_actions_as_custom_actions() {
+    let mut rt = Runtime::new(App::new(), view, (360.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let dump = rt.accessibility_json();
+    let row0 = find_a11y(&dump, "row-0").expect("row-0 in accessibility tree");
+    let custom = row0["customActions"].as_array().expect("customActions on row-0");
+    let names: Vec<&str> = custom.iter().filter_map(|a| a["description"].as_str()).collect();
+    // Disabled "Locked" action is omitted from custom actions.
+    assert_eq!(names, vec!["Pin", "Archive", "Delete"]);
+
+    // Dispatching "Archive" via AccessKit CustomAction runs its handler.
+    let archive_id = custom[1]["id"].as_i64().unwrap() as i32;
+    assert!(rt.accessibility_action(
+        "row-0",
+        Ak::CustomAction,
+        Some(ActionData::CustomAction(archive_id)),
+    ));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, vec![(0, "archive")]);
+}
+
+#[test]
+fn rtl_mirrors_swipe_direction() {
+    let mut app = App::new();
+    app.direction = Direction::Rtl;
+    app.reduced = true;
+    let mut rt = Runtime::new(app, view, (360.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // In RTL, dragging physically LEFT (-60 pt) reveals the Leading edge ("Pin").
+    rt.touch(1, TouchPhase::Started, 260.0, 24.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 200.0, 24.0, 0.2);
+    rt.touch(1, TouchPhase::Ended, 200.0, 24.0, 0.5);
+    settle(&mut rt);
+    assert_eq!(rt.state.swipe.open_row(), Some((&0, SwipeSide::Leading)));
+    assert_eq!(rt.state.swipe.physical_offset_for(&0, true), -76.0);
+}
+
+#[test]
+fn works_with_custom_non_pressable_row_el() {
+    struct Simple {
+        swipe: SwipeState<u8>,
+        done: bool,
+    }
+    fn simple_view(s: &Simple, _: &mut Cx<Simple>) -> El {
+        let k = Kit::neutral(true);
+        SwipeRow::new("custom", 1u8, &s.swipe, text("Custom plain row").h(44.0))
+            .leading(SwipeAction::new("ok", "Done").on_trigger(|s: &mut Simple| s.done = true))
+            .bind(|s: &mut Simple| &mut s.swipe)
+            .build(&k)
+    }
+    let mut rt = Runtime::new(
+        Simple { swipe: SwipeState::new(), done: false },
+        simple_view,
+        (320.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.touch(1, TouchPhase::Started, 20.0, 22.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 260.0, 22.0, 0.1);
+    rt.touch(1, TouchPhase::Ended, 260.0, 22.0, 0.15);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.done);
+}
