@@ -87,47 +87,43 @@ pub(crate) enum State {
     Idle,
     /// No flash request is in flight; a previous wait expired without compositor confirmation.
     IdleTimedOut,
+    /// Non-blocking `wl_display.get_registry` + `wl_display.sync` discovery is in flight before
+    /// `xdg_activation_v1` can be bound; shares `deadline` with token + activation sync.
+    AwaitingRegistry { attempt: Attempt, deadline: Instant, latch: Latch },
     /// `xdg_activation_token_v1` was committed (`set_surface` + `commit`, no input serial);
     /// waiting for `xdg_activation_token_v1.done` until `deadline`.
-    AwaitingToken {
-        attempt: Attempt,
-        deadline: Instant,
-        latch: Latch,
-    },
+    AwaitingToken { attempt: Attempt, deadline: Instant, latch: Latch },
     /// `xdg_activation_v1.activate` and `wl_display.sync` were sent; waiting for
     /// `wl_callback.done` until `deadline` (same deadline started at `flash(true)`).
-    AwaitingSync {
-        attempt: Attempt,
-        deadline: Instant,
-        latch: Latch,
-    },
+    AwaitingSync { attempt: Attempt, deadline: Instant, latch: Latch },
 }
 
 #[cfg_attr(
-    not(any(
-        test,
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
-    )),
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
 )]
 impl State {
-    const fn idle_for(latch: Latch) -> Self {
+    pub(crate) const fn idle_for(latch: Latch) -> Self {
         match latch {
             Latch::Ready => Self::Idle,
             Latch::TimedOut => Self::IdleTimedOut,
         }
     }
 
-    /// True while either `xdg_activation_token_v1.done` or `wl_callback.done` is still pending.
+    /// True while registry discovery, token, or activation sync is still pending.
     pub(crate) const fn is_pending(self) -> bool {
-        matches!(self, Self::AwaitingToken { .. } | Self::AwaitingSync { .. })
+        matches!(
+            self,
+            Self::AwaitingRegistry { .. } | Self::AwaitingToken { .. } | Self::AwaitingSync { .. }
+        )
     }
 
     /// True when programmatic close/quit should defer waiting for this window's flash confirmation.
     pub(crate) const fn blocks_close(self) -> bool {
         matches!(
             self,
-            Self::AwaitingToken { latch: Latch::Ready, .. }
+            Self::AwaitingRegistry { latch: Latch::Ready, .. }
+                | Self::AwaitingToken { latch: Latch::Ready, .. }
                 | Self::AwaitingSync { latch: Latch::Ready, .. }
         )
     }
@@ -143,16 +139,18 @@ impl State {
         match self {
             Self::Idle => Latch::Ready,
             Self::IdleTimedOut => Latch::TimedOut,
-            Self::AwaitingToken { latch, .. } | Self::AwaitingSync { latch, .. } => latch,
+            Self::AwaitingRegistry { latch, .. }
+            | Self::AwaitingToken { latch, .. }
+            | Self::AwaitingSync { latch, .. } => latch,
         }
     }
 
     /// Timeout deadline while a request is in flight, or `None` while idle.
     pub(crate) const fn deadline(self) -> Option<Instant> {
         match self {
-            Self::AwaitingToken { deadline, .. } | Self::AwaitingSync { deadline, .. } => {
-                Some(deadline)
-            }
+            Self::AwaitingRegistry { deadline, .. }
+            | Self::AwaitingToken { deadline, .. }
+            | Self::AwaitingSync { deadline, .. } => Some(deadline),
             Self::Idle | Self::IdleTimedOut => None,
         }
     }
@@ -160,9 +158,9 @@ impl State {
     /// Active attempt identifier while a request is in flight, or `None` while idle.
     pub(crate) const fn attempt(self) -> Option<Attempt> {
         match self {
-            Self::AwaitingToken { attempt, .. } | Self::AwaitingSync { attempt, .. } => {
-                Some(attempt)
-            }
+            Self::AwaitingRegistry { attempt, .. }
+            | Self::AwaitingToken { attempt, .. }
+            | Self::AwaitingSync { attempt, .. } => Some(attempt),
             Self::Idle | Self::IdleTimedOut => None,
         }
     }
@@ -179,30 +177,19 @@ impl State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     /// Caller issued `WindowHandle::flash(true)` with a configured `wait` bound.
-    Start {
-        /// Whether `xdg_activation_v1` is bound and the Wayland connection is healthy.
-        can_request: bool,
-        /// Configured wait bound from `App::flash_wait` / `WindowSpec::flash_wait`.
-        wait: Duration,
-        now: Instant,
-    },
+    Start { can_request: bool, wait: Duration, now: Instant },
+    /// Caller issued `WindowHandle::flash(true)` while `ActivatorSlot` is `Unbound` or `Binding`.
+    StartWhileBinding { wait: Duration, now: Instant },
+    /// Initial `wl_display.get_registry` + `wl_display.sync` roundtrip completed at `now`.
+    RegistryDone { supported: bool, now: Instant },
     /// Compositor answered `xdg_activation_token_v1.done { token }` for `attempt`.
-    TokenDone {
-        attempt: Attempt,
-        token: String,
-    },
+    TokenDone { attempt: Attempt, token: String },
     /// Compositor answered `wl_callback.done` for `wl_display.sync` sent after `activate`.
-    SyncDone {
-        attempt: Attempt,
-    },
+    SyncDone { attempt: Attempt },
     /// Wire send/flush hit a fatal Wayland error or `xdg_activation_v1` was removed.
-    Failed {
-        attempt: Attempt,
-    },
+    Failed { attempt: Attempt },
     /// Event-loop turn reached `now`.
-    Tick {
-        now: Instant,
-    },
+    Tick { now: Instant },
     /// `flash(false)`, user close, `WindowEvent::Destroyed`, `QuitReason::SessionEnd`, fatal
     /// display error, terminal GPU loss, hide, release, or teardown.
     Cancel,
@@ -212,14 +199,15 @@ pub(crate) enum Event {
 
 /// Side effects emitted by [`step`] in strict execution order.
 #[cfg_attr(
-    not(any(
-        test,
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
-    )),
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
+    /// Start non-blocking `wl_display.get_registry` + `wl_display.sync` discovery.
+    BeginRegistry { attempt: Attempt },
+    /// Destroy pending registry-discovery `wl_callback` (if unanswered) and `wl_registry` proxies.
+    DestroyRegistry { attempt: Attempt },
     /// Destroy the `xdg_activation_token_v1` proxy belonging to `attempt`, if still live.
     DestroyToken { attempt: Attempt },
     /// Commit a new `xdg_activation_token_v1` (`set_surface` + `commit`, no serial/app_id).
@@ -233,14 +221,12 @@ pub(crate) enum Effect {
 }
 
 #[cfg_attr(
-    not(any(
-        test,
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
-    )),
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
 )]
 fn cancel_effect(state: State) -> Option<Effect> {
     match state {
+        State::AwaitingRegistry { attempt, .. } => Some(Effect::DestroyRegistry { attempt }),
         State::AwaitingToken { attempt, .. } => Some(Effect::DestroyToken { attempt }),
         State::AwaitingSync { attempt, .. } => Some(Effect::DestroySync { attempt }),
         State::Idle | State::IdleTimedOut => None,
@@ -249,10 +235,7 @@ fn cancel_effect(state: State) -> Option<Effect> {
 
 /// Advances one Wayland window's `flash(true)` confirmation state machine.
 #[cfg_attr(
-    not(any(
-        test,
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
-    )),
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
 )]
 pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Effect> {
@@ -268,21 +251,52 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
                 return out;
             }
             let attempt = seq.next();
-            *state = State::AwaitingToken {
-                attempt,
-                deadline: compute_deadline(now, wait),
-                latch,
-            };
+            *state = State::AwaitingToken { attempt, deadline: compute_deadline(now, wait), latch };
             out.push(Effect::RequestToken { attempt });
             out
+        }
+        (cur, Event::StartWhileBinding { wait, now }) => {
+            let latch = cur.latch();
+            if wait.is_zero() {
+                *state = State::idle_for(latch);
+                return cancel_effect(cur).map_or_else(Effects::none, Effects::one);
+            }
+            let attempt = seq.next();
+            let deadline = compute_deadline(now, wait);
+            if matches!(cur, State::AwaitingRegistry { .. }) {
+                // Reuse the already-in-flight `wl_registry` + `wl_display.sync`.
+                *state = State::AwaitingRegistry { attempt, deadline, latch };
+                return Effects::none();
+            }
+            let mut out = Effects::none();
+            if let Some(cleanup) = cancel_effect(cur) {
+                out.push(cleanup);
+            }
+            *state = State::AwaitingRegistry { attempt, deadline, latch };
+            out.push(Effect::BeginRegistry { attempt });
+            out
+        }
+        (
+            State::AwaitingRegistry { attempt, deadline, latch },
+            Event::RegistryDone { supported, now },
+        ) => {
+            if !supported {
+                *state = State::idle_for(latch);
+                Effects::one(Effect::DestroyRegistry { attempt })
+            } else if now >= deadline {
+                // Registry is now bound; time out the flash without sending a doomed token request.
+                *state = State::IdleTimedOut;
+                Effects::none()
+            } else {
+                *state = State::AwaitingToken { attempt, deadline, latch };
+                Effects::one(Effect::RequestToken { attempt })
+            }
         }
         (
             State::AwaitingToken { attempt: cur, deadline, latch },
             Event::TokenDone { attempt, token },
         ) if cur == attempt => {
             if token.is_empty() {
-                // Compositor answered with an empty token: complete immediately with no wait and
-                // clear any prior timeout latch because the compositor is responding.
                 *state = State::Idle;
                 Effects::one(Effect::DestroyToken { attempt })
             } else {
@@ -293,11 +307,15 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
                 )
             }
         }
-        (State::AwaitingSync { attempt: cur, .. }, Event::SyncDone { attempt })
-            if cur == attempt =>
-        {
+        (State::AwaitingSync { attempt: cur, .. }, Event::SyncDone { attempt }) if cur == attempt => {
             *state = State::Idle;
             Effects::one(Effect::ClearSync { attempt })
+        }
+        (State::AwaitingRegistry { attempt: cur, latch, .. }, Event::Failed { attempt })
+            if cur == attempt =>
+        {
+            *state = State::idle_for(latch);
+            Effects::one(Effect::DestroyRegistry { attempt })
         }
         (State::AwaitingToken { attempt: cur, latch, .. }, Event::Failed { attempt })
             if cur == attempt =>
@@ -310,6 +328,12 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
         {
             *state = State::idle_for(latch);
             Effects::one(Effect::DestroySync { attempt })
+        }
+        (State::AwaitingRegistry { attempt, deadline, .. }, Event::Tick { now })
+            if now >= deadline =>
+        {
+            *state = State::IdleTimedOut;
+            Effects::one(Effect::DestroyRegistry { attempt })
         }
         (State::AwaitingToken { attempt, deadline, .. }, Event::Tick { now })
             if now >= deadline =>
@@ -330,6 +354,10 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             *state = State::Idle;
             Effects::none()
         }
+        (State::AwaitingRegistry { attempt, deadline, latch: Latch::TimedOut }, Event::Shown) => {
+            *state = State::AwaitingRegistry { attempt, deadline, latch: Latch::Ready };
+            Effects::none()
+        }
         (State::AwaitingToken { attempt, deadline, latch: Latch::TimedOut }, Event::Shown) => {
             *state = State::AwaitingToken { attempt, deadline, latch: Latch::Ready };
             Effects::none()
@@ -339,9 +367,57 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             Effects::none()
         }
         (
-            State::Idle | State::IdleTimedOut | State::AwaitingToken { .. } | State::AwaitingSync { .. },
-            Event::TokenDone { .. } | Event::SyncDone { .. } | Event::Failed { .. } | Event::Tick { .. } | Event::Shown,
+            State::Idle
+            | State::IdleTimedOut
+            | State::AwaitingRegistry { .. }
+            | State::AwaitingToken { .. }
+            | State::AwaitingSync { .. },
+            Event::RegistryDone { .. }
+            | Event::TokenDone { .. }
+            | Event::SyncDone { .. }
+            | Event::Failed { .. }
+            | Event::Tick { .. }
+            | Event::Shown,
         ) => Effects::none(),
+    }
+}
+
+/// Wire seam for sending `wl_display.get_registry` followed by `wl_display.sync` and a
+/// non-blocking flush so request order and fatal-flush teardown are tested deterministically.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) trait RegistryWire {
+    fn get_registry(&mut self);
+    fn display_sync(&mut self);
+    fn flush_registry(&mut self) -> StartFlush;
+    fn destroy_sync(&mut self);
+    fn destroy_registry(&mut self);
+    fn drain_pending(&mut self);
+    fn flush(&mut self);
+}
+
+/// Starts non-blocking Wayland registry discovery (`get_registry` -> `sync` -> flush).
+/// Returns `true` when `wl_callback.done` is awaited, or `false` after cleaning up both proxies
+/// if flushing hit a fatal connection error.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) fn begin_registry_discovery(wire: &mut impl RegistryWire) -> bool {
+    wire.get_registry();
+    wire.display_sync();
+    match wire.flush_registry() {
+        StartFlush::Sent => true,
+        StartFlush::Fatal => {
+            wire.drain_pending();
+            wire.destroy_sync();
+            wire.destroy_registry();
+            wire.drain_pending();
+            wire.flush();
+            false
+        }
     }
 }
 

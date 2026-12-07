@@ -6,9 +6,9 @@ use crate::quit::After;
 use crate::{App, AppSpec, WindowSpec, el};
 
 use super::{
-    CloseDefer, DeferFacts, Effect, Event, Latch, QuitDefer, State, SyncWire, activate_and_sync,
-    compute_deadline, normalize_wait, should_defer_programmatic_close,
-    should_defer_programmatic_quit, step,
+    CloseDefer, DeferFacts, Effect, Event, Latch, QuitDefer, RegistryWire, State, SyncWire,
+    activate_and_sync, begin_registry_discovery, compute_deadline, normalize_wait,
+    should_defer_programmatic_close, should_defer_programmatic_quit, step,
 };
 
 fn test_spec() -> AppSpec<()> {
@@ -524,4 +524,225 @@ fn ui_thread_queue_merges_and_resets_cleanly() {
     assert!(!any_blocking());
     assert!(!has_deferred_quit());
     assert!(!has_queued_quit());
+}
+
+#[derive(Default)]
+struct RecordingRegistryWire {
+    ops: Vec<String>,
+    flush_result: Option<StartFlush>,
+}
+
+impl RegistryWire for RecordingRegistryWire {
+    fn get_registry(&mut self) { self.ops.push("get_registry".into()); }
+    fn display_sync(&mut self) { self.ops.push("display_sync".into()); }
+    fn flush_registry(&mut self) -> StartFlush {
+        self.ops.push("flush_registry".into());
+        self.flush_result.unwrap_or(StartFlush::Sent)
+    }
+    fn destroy_sync(&mut self) { self.ops.push("destroy_sync".into()); }
+    fn destroy_registry(&mut self) { self.ops.push("destroy_registry".into()); }
+    fn drain_pending(&mut self) { self.ops.push("drain_pending".into()); }
+    fn flush(&mut self) { self.ops.push("flush".into()); }
+}
+
+#[test]
+fn unbound_to_binding_times_out_strictly_at_flash_wait_and_latches() {
+    let mut seq = Seq::default();
+    let mut state = State::Idle;
+    let mut close = CloseDefer::None;
+    let t0 = crate::time::now();
+    let wait = Duration::from_secs(5);
+
+    let eff = collect(&mut seq, &mut state, Event::StartWhileBinding { wait, now: t0 });
+    assert_eq!(eff, vec![Effect::BeginRegistry { attempt: Attempt(1) }]);
+    assert_eq!(
+        state,
+        State::AwaitingRegistry { attempt: Attempt(1), deadline: t0 + wait, latch: Latch::Ready }
+    );
+    assert!(state.is_pending());
+    assert!(state.blocks_close());
+    assert_eq!(state.deadline(), Some(t0 + wait));
+
+    // Programmatic close defers while waiting for initial registry sync.done.
+    let mut facts = live_defer_facts();
+    facts.has_blocking_flash = state.blocks_close();
+    assert!(should_defer_programmatic_close(facts));
+    close.mark_pending();
+
+    // 1 ms before deadline: still waiting, close stays deferred.
+    assert!(collect(&mut seq, &mut state, Event::Tick { now: t0 + Duration::from_millis(4999) }).is_empty());
+    assert!(state.blocks_close());
+    assert!(close.is_pending());
+
+    // Strictly at flash_wait deadline (sync.done never arrives): destroys registry+callback,
+    // latches IdleTimedOut, and unblocks deferred close immediately.
+    let eff = collect(&mut seq, &mut state, Event::Tick { now: t0 + wait });
+    assert_eq!(eff, vec![Effect::DestroyRegistry { attempt: Attempt(1) }]);
+    assert_eq!(state, State::IdleTimedOut);
+    assert!(!state.is_pending());
+    assert!(!state.blocks_close());
+    assert!(state.is_timed_out());
+    assert_eq!(state.deadline(), None);
+    facts.has_blocking_flash = state.blocks_close();
+    assert!(!should_defer_programmatic_close(facts));
+    assert!(close.take());
+
+    // Follow-up cold flash while latched sends non-blocking probe without blocking close.
+    let t1 = t0 + Duration::from_secs(6);
+    let eff = collect(&mut seq, &mut state, Event::StartWhileBinding { wait, now: t1 });
+    assert_eq!(eff, vec![Effect::BeginRegistry { attempt: Attempt(2) }]);
+    assert!(state.is_pending());
+    assert!(!state.blocks_close());
+    assert!(state.is_timed_out());
+
+    // Showing the window again clears the latch even while AwaitingRegistry is in flight.
+    assert!(collect(&mut seq, &mut state, Event::Shown).is_empty());
+    assert!(state.blocks_close());
+    assert!(!state.is_timed_out());
+}
+
+#[test]
+fn binding_with_activation_global_dispatches_queued_flash_and_resolves_before_deadline() {
+    let mut seq = Seq::default();
+    let mut state = State::Idle;
+    let t0 = crate::time::now();
+    let wait = Duration::from_secs(5);
+
+    let eff = collect(&mut seq, &mut state, Event::StartWhileBinding { wait, now: t0 });
+    assert_eq!(eff, vec![Effect::BeginRegistry { attempt: Attempt(1) }]);
+
+    // sync.done advertises xdg_activation_v1: promotes to AwaitingToken keeping original deadline.
+    let eff = collect(
+        &mut seq,
+        &mut state,
+        Event::RegistryDone { supported: true, now: t0 + Duration::from_millis(2) },
+    );
+    assert_eq!(eff, vec![Effect::RequestToken { attempt: Attempt(1) }]);
+    assert_eq!(
+        state,
+        State::AwaitingToken { attempt: Attempt(1), deadline: t0 + wait, latch: Latch::Ready }
+    );
+    assert!(state.blocks_close());
+
+    // Token arrives -> destroy token + activate + wl_display.sync under same deadline.
+    let eff = collect(
+        &mut seq,
+        &mut state,
+        Event::TokenDone { attempt: Attempt(1), token: "tok-cold".into() },
+    );
+    assert_eq!(
+        eff,
+        vec![
+            Effect::DestroyToken { attempt: Attempt(1) },
+            Effect::ActivateAndSync { attempt: Attempt(1), token: "tok-cold".into() },
+        ]
+    );
+    assert_eq!(state.deadline(), Some(t0 + wait));
+
+    // Barrier sync.done completes before deadline and unblocks close.
+    let eff = collect(&mut seq, &mut state, Event::SyncDone { attempt: Attempt(1) });
+    assert_eq!(eff, vec![Effect::ClearSync { attempt: Attempt(1) }]);
+    assert_eq!(state, State::Idle);
+    assert!(!state.blocks_close());
+    assert_eq!(state.deadline(), None);
+
+    // If registry sync.done arrives at/past the deadline, time out without sending a doomed token
+    // request or destroying the freshly bound registry.
+    let eff = collect(&mut seq, &mut state, Event::StartWhileBinding { wait, now: t0 });
+    assert_eq!(eff, vec![Effect::BeginRegistry { attempt: Attempt(2) }]);
+    let eff = collect(&mut seq, &mut state, Event::RegistryDone { supported: true, now: t0 + wait });
+    assert!(eff.is_empty());
+    assert_eq!(state, State::IdleTimedOut);
+    assert!(!state.blocks_close());
+}
+
+#[test]
+fn binding_without_activation_global_fails_fast_and_reuses_inflight_registry() {
+    let mut seq = Seq::default();
+    let mut state = State::Idle;
+    let mut close = CloseDefer::None;
+    let t0 = crate::time::now();
+    let wait = Duration::from_secs(5);
+
+    let eff = collect(&mut seq, &mut state, Event::StartWhileBinding { wait, now: t0 });
+    assert_eq!(eff, vec![Effect::BeginRegistry { attempt: Attempt(1) }]);
+    close.mark_pending();
+
+    // Repeated flash(true) while still Binding refreshes the deadline without opening a 2nd registry.
+    let t1 = t0 + Duration::from_millis(50);
+    let eff = collect(&mut seq, &mut state, Event::StartWhileBinding { wait, now: t1 });
+    assert!(eff.is_empty());
+    assert_eq!(
+        state,
+        State::AwaitingRegistry { attempt: Attempt(2), deadline: t1 + wait, latch: Latch::Ready }
+    );
+
+    // sync.done with NO xdg_activation_v1 global fails fast without latching or waiting for timeout.
+    let eff = collect(
+        &mut seq,
+        &mut state,
+        Event::RegistryDone { supported: false, now: t1 + Duration::from_millis(1) },
+    );
+    assert_eq!(eff, vec![Effect::DestroyRegistry { attempt: Attempt(2) }]);
+    assert_eq!(state, State::Idle);
+    assert!(!state.is_timed_out());
+    assert!(!state.blocks_close());
+    assert_eq!(state.deadline(), None);
+    assert!(close.take());
+
+    // Zero wait, Cancel, and Failed while AwaitingRegistry all emit DestroyRegistry and preserve latch.
+    assert_eq!(
+        collect(&mut seq, &mut state, Event::StartWhileBinding { wait, now: t0 }),
+        vec![Effect::BeginRegistry { attempt: Attempt(3) }]
+    );
+    assert_eq!(
+        collect(&mut seq, &mut state, Event::StartWhileBinding { wait: Duration::ZERO, now: t0 }),
+        vec![Effect::DestroyRegistry { attempt: Attempt(3) }]
+    );
+    assert_eq!(state, State::Idle);
+
+    state = State::IdleTimedOut;
+    assert_eq!(
+        collect(&mut seq, &mut state, Event::StartWhileBinding { wait, now: t0 }),
+        vec![Effect::BeginRegistry { attempt: Attempt(4) }]
+    );
+    assert_eq!(
+        collect(&mut seq, &mut state, Event::Cancel),
+        vec![Effect::DestroyRegistry { attempt: Attempt(4) }]
+    );
+    assert_eq!(state, State::IdleTimedOut);
+
+    assert_eq!(
+        collect(&mut seq, &mut state, Event::StartWhileBinding { wait, now: t0 }),
+        vec![Effect::BeginRegistry { attempt: Attempt(5) }]
+    );
+    assert_eq!(
+        collect(&mut seq, &mut state, Event::Failed { attempt: Attempt(5) }),
+        vec![Effect::DestroyRegistry { attempt: Attempt(5) }]
+    );
+    assert_eq!(state, State::IdleTimedOut);
+}
+
+#[test]
+fn begin_registry_discovery_wire_order_and_fatal_flush_cleanup() {
+    let mut ok_wire = RecordingRegistryWire { ops: Vec::new(), flush_result: Some(StartFlush::Sent) };
+    assert!(begin_registry_discovery(&mut ok_wire));
+    assert_eq!(ok_wire.ops, vec!["get_registry", "display_sync", "flush_registry"]);
+
+    let mut fatal_wire =
+        RecordingRegistryWire { ops: Vec::new(), flush_result: Some(StartFlush::Fatal) };
+    assert!(!begin_registry_discovery(&mut fatal_wire));
+    assert_eq!(
+        fatal_wire.ops,
+        vec![
+            "get_registry",
+            "display_sync",
+            "flush_registry",
+            "drain_pending",
+            "destroy_sync",
+            "destroy_registry",
+            "drain_pending",
+            "flush",
+        ]
+    );
 }
