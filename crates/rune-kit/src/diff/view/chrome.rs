@@ -5,7 +5,7 @@ use std::any::Any;
 
 use rune::{Color, Cursor, El, Icon, col, icon, row, text};
 
-use super::{CODE_PAD, DiffLabel, View};
+use super::{CODE_PAD, DiffLabel, DiffView, View};
 use crate::diff::model::FileStatus;
 use crate::diff::state::{DiffState, EXPAND_STEP, Expand};
 
@@ -24,6 +24,37 @@ static EXPAND_ALL: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M5 5.5L8 2.5L11 5.5M5 10.5L8 13.5L11 10.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+
+impl<S: 'static> DiffView<S> {
+    /// Override the file header band height in logical points (default `44.0`, scaled by
+    /// `Kit::text_scale`). Used by each file's header row, the sticky overlay, the vertical
+    /// scroll bar's default top track offset, and [`DiffState`] scroll/navigation estimates.
+    ///
+    /// Pass `0.0` to hide file headers and the sticky overlay altogether (useful for single-file
+    /// views whose enclosing card already draws the header). Non-finite values (`NaN`, `±inf`)
+    /// are ignored; negative values clamp to `0.0`. Explicit heights are used verbatim without
+    /// applying `Kit::text_scale` a second time.
+    ///
+    /// ```
+    /// # use rune::{row, text};
+    /// # use rune_kit::{Kit, diff::{DiffState, DiffView}};
+    /// # struct App { diff: DiffState }
+    /// # let s = &App { diff: DiffState::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+    ///     .header_height(33.0)
+    ///     .file_header(|s: &App, file, _| row().w_full().h_full().child(text(s.diff.files()[file].path().to_owned())))
+    ///     .build(s, &k)
+    /// # ;
+    /// ```
+    pub fn header_height(mut self, height: f32) -> Self {
+        if height.is_finite() {
+            self.header_height = Some(if height > 0.0 { height } else { 0.0 });
+        }
+        self
+    }
+}
 
 impl View {
     /// The unchanged lines between two hunks, folded: buttons to show more, and the next
@@ -113,63 +144,15 @@ impl View {
     }
 
     pub(super) fn file_header(&self, s: &dyn Any, st: &DiffState, f: usize, sticky: bool) -> El {
+        let header_h = self.header_h();
+        if header_h <= 0.0 {
+            return col().w_full().h(0.0).a11y_hidden();
+        }
         let l = &self.look;
         let file = &st.files()[f];
         let collapsed = st.collapsed(f);
         let (old, new) = (file.old_path.as_deref(), file.new_path.as_deref());
         let (adds, dels) = (file.additions(), file.deletions());
-        let inner = if let Some(custom) = self.bind.file_header(s, f, collapsed) {
-            row().key("inner").w_full().grow(1.0).min_w(0.0).min_h(0.0).items_center().child(custom)
-        } else {
-            let toggle_label = self.label(if collapsed { DiffLabel::ExpandFile } else { DiffLabel::CollapseFile });
-            let toggle = l.apply_hover_motion(
-                row()
-                    .key("toggle")
-                    .size(l.glyph(24.0), l.glyph(24.0))
-                    .center()
-                    .radius(6.0)
-                    .hover(l.hover)
-                    .cursor(Cursor::Pointer)
-                    .role("button")
-                    .label(toggle_label).expanded(!collapsed)
-                    .child(icon(if collapsed { l.triangle_right } else { l.triangle_down }, l.glyph(16.0)).color(l.muted)),
-            );
-            let toggle = self.bind.bind_toggle_file(toggle, f, sticky);
-            let path = |p: &str, c: Color| text(p.to_owned()).font(l.label).color(c).truncate_head().min_w(0.0).shrink();
-            let mut name = row().key("path").items_center().gap(6.0).min_w(0.0).shrink();
-            name = match (file.status, old, new) {
-                (FileStatus::Renamed | FileStatus::Copied, Some(a), Some(b)) => {
-                    name.child(path(a, l.muted).key("old")).child(text("→").font(l.label).color(l.faint).key("arrow")).child(path(b, l.text).key("new"))
-                }
-                _ => name.child(path(file.path(), l.text).key("new")),
-            };
-            let status_color = match file.status {
-                FileStatus::Added => Some(l.add.count),
-                FileStatus::Deleted => Some(l.del.count),
-                FileStatus::Renamed | FileStatus::Copied => Some(l.muted),
-                FileStatus::Modified => None,
-            };
-            let mut inner = row().key("inner").w_full().grow(1.0).px(10.0).gap(8.0).items_center().child(toggle).child(name);
-            if let Some(color) = status_color {
-                inner = inner.child(text(self.label(DiffLabel::FileStatus(file.status))).font(l.small).color(color).key("status"));
-            }
-            if let (Some(a), Some(b)) = (&file.old_mode, &file.new_mode)
-                && a != b
-            {
-                inner = inner.child(text(format!("{a} → {b}")).font(l.small).color(l.faint).key("mode"));
-            }
-            inner = inner.child(row().key("space").grow(1.0).a11y_hidden());
-            if adds > 0 {
-                inner = inner.child(text(format!("+{adds}")).font(l.small).color(l.add.count).key("adds"));
-            }
-            if dels > 0 {
-                inner = inner.child(text(format!("−{dels}")).font(l.small).color(l.del.count).key("dels"));
-            }
-            if let Some(actions) = self.bind.header_action(s, f) {
-                inner = inner.child(actions.key("actions"));
-            }
-            inner
-        };
         let renamed_from = (file.status == FileStatus::Renamed).then_some(old).flatten();
         let label = self.label(DiffLabel::FileSummary {
             path: file.path(),
@@ -177,14 +160,71 @@ impl View {
             additions: adds,
             deletions: dels,
         });
-        let line = |key: &'static str, c: Color| col().key(key).w_full().h(1.0).fill(c).a11y_hidden();
-        let mut h = col().w_full().h(l.header_h()).fill(l.header_bg).role("heading").label(label);
         // In the list, as wide as the view and held to its left edge while the code scrolls
         // sideways, so the counts and actions stay in sight.
-        if let (false, Some(w)) = (sticky, self.view_w(st, false)) {
-            h = h.w(w).sticky_left(0.0);
+        let pin = |h: El| match (sticky, self.view_w(st, false)) {
+            (false, Some(w)) => h.w(w).sticky_left(0.0),
+            _ => h,
+        };
+        if let Some(custom) = self.bind.file_header(s, f, collapsed) {
+            let inner = row().key("inner").w_full().grow(1.0).min_w(0.0).min_h(0.0).items_center().child(custom);
+            return pin(col().w_full().h(header_h).role("heading").label(label)).child(inner);
         }
-        h = h.child(line("top", if f > 0 && !sticky { l.border } else { l.header_bg }));
-        h.child(inner).child(line("bottom", l.border))
+        let toggle_label = self.label(if collapsed { DiffLabel::ExpandFile } else { DiffLabel::CollapseFile });
+        let toggle = l.apply_hover_motion(
+            row()
+                .key("toggle")
+                .size(l.glyph(24.0), l.glyph(24.0))
+                .center()
+                .radius(6.0)
+                .hover(l.hover)
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label(toggle_label).expanded(!collapsed)
+                .child(icon(if collapsed { l.triangle_right } else { l.triangle_down }, l.glyph(16.0)).color(l.muted)),
+        );
+        let toggle = self.bind.bind_toggle_file(toggle, f, sticky);
+        let path = |p: &str, c: Color| text(p.to_owned()).font(l.label).color(c).truncate_head().min_w(0.0).shrink();
+        let mut name = row().key("path").items_center().gap(6.0).min_w(0.0).shrink();
+        name = match (file.status, old, new) {
+            (FileStatus::Renamed | FileStatus::Copied, Some(a), Some(b)) => {
+                name.child(path(a, l.muted).key("old")).child(text("→").font(l.label).color(l.faint).key("arrow")).child(path(b, l.text).key("new"))
+            }
+            _ => name.child(path(file.path(), l.text).key("new")),
+        };
+        let status_color = match file.status {
+            FileStatus::Added => Some(l.add.count),
+            FileStatus::Deleted => Some(l.del.count),
+            FileStatus::Renamed | FileStatus::Copied => Some(l.muted),
+            FileStatus::Modified => None,
+        };
+        let mut inner = row().key("inner").w_full().grow(1.0).px(10.0).gap(8.0).items_center().child(toggle).child(name);
+        if let Some(color) = status_color {
+            inner = inner.child(text(self.label(DiffLabel::FileStatus(file.status))).font(l.small).color(color).key("status"));
+        }
+        if let (Some(a), Some(b)) = (&file.old_mode, &file.new_mode)
+            && a != b
+        {
+            inner = inner.child(text(format!("{a} → {b}")).font(l.small).color(l.faint).key("mode"));
+        }
+        inner = inner.child(row().key("space").grow(1.0).a11y_hidden());
+        if adds > 0 {
+            inner = inner.child(text(format!("+{adds}")).font(l.small).color(l.add.count).key("adds"));
+        }
+        if dels > 0 {
+            inner = inner.child(text(format!("−{dels}")).font(l.small).color(l.del.count).key("dels"));
+        }
+        if let Some(actions) = self.bind.header_action(s, f) {
+            inner = inner.child(actions.key("actions"));
+        }
+        let line = |key: &'static str, c: Color| col().key(key).w_full().h(1.0).fill(c).a11y_hidden();
+        let h = pin(col().w_full().h(header_h).fill(l.header_bg).role("heading").label(label));
+        h.child(line("top", if f > 0 && !sticky { l.border } else { l.header_bg }))
+            .child(inner)
+            .child(line("bottom", l.border))
     }
 }
+
+#[cfg(test)]
+#[path = "chrome_tests.rs"]
+mod tests;

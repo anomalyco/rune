@@ -205,6 +205,7 @@ enum DiffScrollBar {
 pub struct DiffView<S> {
     key: String,
     fold_row: FoldRow,
+    header_height: Option<f32>,
     trailing_space_on_double_click: bool,
     look: look::LookSpec,
     labels: Option<labels::LabelsFn>,
@@ -217,6 +218,7 @@ impl<S: 'static> DiffView<S> {
         DiffView {
             key: "diff".into(),
             fold_row: FoldRow::default(),
+            header_height: None,
             trailing_space_on_double_click: false,
             look: look::LookSpec::default(),
             labels: None,
@@ -283,13 +285,17 @@ impl<S: 'static> DiffView<S> {
     /// commit, so a widget can read app state (a composer's text) freely.
     pub fn annotation(mut self, f: impl Fn(&S, &Annotation) -> El + 'static) -> Self { self.handlers.annotation = Some(Rc::new(f)); self }
 
-    /// Replace the inner built-in file header for each file (called with the app state, the
+    /// Replace the built-in file header for each file (called with the app state, the
     /// file's index in [`DiffState::files`], and whether it is currently collapsed).
     ///
-    /// `DiffView` keeps the 44-point header row, its heading accessible label, horizontal
-    /// left-pinning in unwrapped mode, and the sticky top header overlay. Collapse files from
-    /// the custom header via [`DiffState::set_collapsed`]. When set, [`Self::header_actions`]
-    /// is ignored.
+    /// The built-in header background fill and top/bottom 1-point rules are omitted so the app
+    /// owns the band's chrome (give the custom header an opaque fill so scrolled code does not
+    /// show through behind the sticky overlay). The band defaults to 44 points (scaled by
+    /// `Kit::text_scale`); call [`Self::header_height`] to match a custom header's height or
+    /// `0.0` to hide file headers altogether. `DiffView` keeps the heading accessible label,
+    /// horizontal left-pinning in unwrapped mode, and the sticky top header overlay while the
+    /// height is positive. Collapse files from the custom header via
+    /// [`DiffState::set_collapsed`]. When set, [`Self::header_actions`] is ignored.
     ///
     /// ```
     /// # use rune::{row, text};
@@ -436,6 +442,7 @@ impl<S: 'static> DiffView<S> {
         let view = Rc::new(View {
             look: Look::new(k, self.look),
             fold_row: self.fold_row,
+            header_height: self.header_height,
             trailing_space_on_double_click: self.trailing_space_on_double_click,
             labels: self.labels,
             labels_version,
@@ -478,6 +485,7 @@ impl Cell<'_> {
 struct View {
     look: Look,
     fold_row: FoldRow,
+    header_height: Option<f32>,
     trailing_space_on_double_click: bool,
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
@@ -486,6 +494,10 @@ struct View {
 }
 
 impl View {
+    pub(super) fn header_h(&self) -> f32 {
+        self.header_height.unwrap_or_else(|| self.look.header_h())
+    }
+
     pub(super) fn label(&self, label: DiffLabel<'_>) -> String {
         labels::resolve(self.labels.as_ref(), label)
     }
@@ -520,6 +532,7 @@ impl View {
             st.set_viewport(r);
         }
         st.set_line_height(self.look.line_h());
+        st.set_header_height(self.header_height);
         st.set_text_scale(self.look.scale);
         st.set_view_scope(&key, &scroll_path);
         let count = st.rows.len();
@@ -543,9 +556,9 @@ impl View {
         let scroll = match self.scroll_bar {
             None => scroll,
             Some(style) => {
-                // Keep the vertical track below the 44 pt sticky file header unless the caller
+                // Keep the vertical track below the sticky file header unless the caller
                 // set a custom top offset, so the sticky overlay never covers the top of the thumb.
-                let v = if style.top_offset() == 0.0 { style.track_offset(self.look.header_h(), style.end_offset()) } else { style };
+                let v = if style.top_offset() == 0.0 { style.track_offset(self.header_h(), style.end_offset()) } else { style };
                 if wrap { scroll.scroll_bar_styled(v) } else { scroll.scroll_bars_xy_styled(v, style.horizontal()) }
             }
         };
