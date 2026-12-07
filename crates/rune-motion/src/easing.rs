@@ -73,6 +73,19 @@ impl Easing {
             Easing::Piecewise(stops) => piecewise_is_monotonic_unit(stops),
         }
     }
+
+    /// When this timing function is [`Easing::Piecewise`] and progress `x` in `[0, 1)` sits
+    /// inside a constant-value span (including clamped leading/trailing spans or consecutive flat
+    /// stops with equal `y`), returns the phase `end` in `(x, 1.0]` where that span ends.
+    ///
+    /// Returns `None` for non-piecewise easings, non-finite or out-of-range `x`, empty or
+    /// malformed stop tables (non-finite or unsorted `x`), and non-flat segments.
+    pub fn flat_segment_end(&self, x: f64) -> Option<f64> {
+        match self {
+            Easing::Piecewise(stops) => piecewise_flat_end(x, stops),
+            _ => None,
+        }
+    }
 }
 
 /// A unit cubic Bézier through (0,0), (x1,y1), (x2,y2), (1,1), stored as polynomial coefficients.
@@ -261,6 +274,56 @@ fn piecewise(x: f32, stops: &[[f32; 2]]) -> (f32, f32) {
     }
 }
 
+fn piecewise_flat_end(x: f64, stops: &[[f32; 2]]) -> Option<f64> {
+    if !x.is_finite() || !(0.0..1.0).contains(&x) || stops.is_empty() {
+        return None;
+    }
+    if stops.iter().any(|&[sx, sy]| !sx.is_finite() || !sy.is_finite())
+        || stops.windows(2).any(|w| w[1][0] < w[0][0])
+    {
+        return None;
+    }
+    if stops.len() == 1 {
+        return Some(1.0);
+    }
+    let xf = x as f32;
+    let first_x = stops[0][0];
+    let last_x = stops[stops.len() - 1][0];
+    let clamped = xf.clamp(first_x, last_x);
+    let cur_y = piecewise(xf, stops).0;
+    if !cur_y.is_finite() {
+        return None;
+    }
+    if xf >= last_x {
+        return (last_x < 1.0).then_some(1.0);
+    }
+    let mut end_x = if xf < first_x {
+        f64::from(first_x).min(1.0)
+    } else {
+        x
+    };
+    let mut i = stops.partition_point(|s| s[0] <= clamped).clamp(1, stops.len() - 1);
+    while i < stops.len() {
+        let [_, y0] = stops[i - 1];
+        let [x1, y1] = stops[i];
+        if y0 != cur_y || y1 != cur_y {
+            break;
+        }
+        let next_end = f64::from(x1).min(1.0);
+        if next_end > end_x {
+            end_x = next_end;
+        }
+        if next_end >= 1.0 {
+            return Some(1.0);
+        }
+        i += 1;
+    }
+    if i == stops.len() && last_x < 1.0 && stops[stops.len() - 1][1] == cur_y {
+        end_x = 1.0;
+    }
+    (end_x > x).then_some(end_x)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +385,44 @@ mod tests {
         assert!((e.eval(0.25) - 0.4).abs() < 1e-6);
         assert!((e.eval(0.75) - 0.9).abs() < 1e-6);
         assert_eq!(e.eval_with_slope(0.25).1, 1.6);
+    }
+
+    #[test]
+    fn piecewise_flat_segment_end_cases() {
+        let lead = Easing::Piecewise(&[[0.0, 0.0], [0.20, 0.0], [1.0, 1.0]]);
+        assert_eq!(lead.flat_segment_end(0.0), Some(f64::from(0.20f32)));
+        assert_eq!(lead.flat_segment_end(0.10), Some(f64::from(0.20f32)));
+        assert_eq!(lead.flat_segment_end(f64::from(0.20f32)), None);
+        assert_eq!(lead.flat_segment_end(0.5), None);
+        assert_eq!(lead.flat_segment_end(1.0), None);
+        assert_eq!(lead.flat_segment_end(-0.1), None);
+        assert_eq!(lead.flat_segment_end(f64::NAN), None);
+
+        // Mid-cycle shelf and consecutive flat stops.
+        let mid = Easing::Piecewise(&[[0.0, 0.0], [0.4, 0.5], [0.5, 0.5], [0.6, 0.5], [1.0, 1.0]]);
+        assert_eq!(mid.flat_segment_end(0.2), None);
+        assert_eq!(mid.flat_segment_end(f64::from(0.4f32)), Some(f64::from(0.6f32)));
+        assert_eq!(mid.flat_segment_end(0.55), Some(f64::from(0.6f32)));
+        assert_eq!(mid.flat_segment_end(f64::from(0.6f32)), None);
+
+        // Vertical jump ends the flat segment at the jump x.
+        let jump = Easing::Piecewise(&[[0.0, 0.0], [0.2, 0.0], [0.2, 0.5], [0.5, 0.5], [1.0, 1.0]]);
+        assert_eq!(jump.flat_segment_end(0.0), Some(f64::from(0.2f32)));
+        assert_eq!(jump.flat_segment_end(f64::from(0.2f32)), Some(f64::from(0.5f32)));
+
+        // Leading and trailing clamped regions.
+        let clamped = Easing::Piecewise(&[[0.1, 0.0], [0.8, 1.0]]);
+        assert_eq!(clamped.flat_segment_end(0.0), Some(f64::from(0.1f32)));
+        assert_eq!(clamped.flat_segment_end(0.5), None);
+        assert_eq!(clamped.flat_segment_end(f64::from(0.8f32)), Some(1.0));
+        assert_eq!(clamped.flat_segment_end(0.95), Some(1.0));
+
+        // Single stop, empty, unsorted, NaN, and non-piecewise easings.
+        assert_eq!(Easing::Piecewise(&[[0.5, 0.3]]).flat_segment_end(0.1), Some(1.0));
+        assert_eq!(Easing::Piecewise(&[]).flat_segment_end(0.1), None);
+        assert_eq!(Easing::Piecewise(&[[0.5, 0.0], [0.2, 0.0]]).flat_segment_end(0.1), None);
+        assert_eq!(Easing::Piecewise(&[[0.0, f32::NAN], [1.0, 0.0]]).flat_segment_end(0.1), None);
+        assert_eq!(Easing::LINEAR.flat_segment_end(0.0), None);
+        assert_eq!(Easing::EASE_IN_OUT.flat_segment_end(0.0), None);
     }
 }

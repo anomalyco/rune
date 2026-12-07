@@ -487,7 +487,7 @@ fn rotation_fps_paces_interval_normalizes_preserves_phase_and_keeps_default() {
     assert_eq!(LoopTrack::new(paced_cycle, 0.0).frame_interval(), Some(1.0 / 24.0));
     assert_eq!(LoopTrack::new(paced_cycle.fps(Cycle::DISPLAY_RATE), 0.0).frame_interval(), None);
     let slide = LoopSpec::slide(1.0, [-1.0, 0.0], [2.0, 0.0]);
-    assert_eq!(slide.fps(24.0), slide);
+    assert_eq!(LoopTrack::new(slide.fps(24.0), 0.0).frame_interval(), Some(1.0 / 24.0));
     let fade = LoopSpec::opacity(1.0, 0.0, 0.2, 1.0);
     assert_eq!(fade.fps(24.0), fade);
 }
@@ -556,4 +556,142 @@ fn shadow_sequence_repeating_release_hold_fps_and_reduced_motion() {
     assert!(rel.shadow_pose(0.7, false).is_some());
     assert!(rel.shadow_pose(1.5, false).is_none());
     assert!(rel.shadow_pose(0.7, true).is_none());
+}
+
+#[test]
+fn slide_fps_paces_normalizes_preserves_easing_phase_and_times() {
+    let plain = LoopSpec::slide(2.0, [0.0, 0.0], [-0.5, 0.0]);
+    assert_eq!(LoopTrack::new(plain, 0.0).frame_interval(), None);
+    let eased = plain.easing(Easing::LINEAR);
+    assert_eq!(LoopTrack::new(eased, 0.0).frame_interval(), None);
+
+    // Chaining `.fps()` and `.easing()` produces identical specs in either order.
+    let paced_a = plain.easing(Easing::LINEAR).fps(30.0);
+    let paced_b = plain.fps(30.0).easing(Easing::LINEAR);
+    assert_eq!(paced_a, paced_b);
+    assert_eq!(
+        paced_a.kind,
+        LoopKind::SlidePaced { from: [0.0, 0.0], to: [-0.5, 0.0], easing: Easing::LINEAR, fps: 30.0 }
+    );
+    let mut track = LoopTrack::new(paced_a, 0.0);
+    assert_eq!(track.frame_interval(), Some(1.0 / 30.0));
+    assert_eq!(track.sample(0.5, false), 1.0);
+    assert_eq!(track.offset(1.0, false), Some([-0.25, 0.0]));
+    assert_eq!(track.offset(2.0, false), Some([0.0, 0.0]));
+    assert_eq!(track.offset(0.3, true), Some([-0.25, 0.0]));
+
+    // Sub-1 Hz clamps to 1.0 Hz; DISPLAY_RATE, <= 0, and non-finite return to unpaced variants.
+    assert_eq!(LoopTrack::new(plain.fps(0.25), 0.0).frame_interval(), Some(1.0));
+    for raw in [Cycle::DISPLAY_RATE, -15.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(plain.fps(30.0).fps(raw), plain, "plain raw {raw:?}");
+        assert_eq!(eased.fps(30.0).fps(raw), eased, "eased raw {raw:?}");
+        let lit = LoopSpec {
+            period: 2.0,
+            delay: 0.0,
+            kind: LoopKind::SlidePaced { from: [0.0, 0.0], to: [-0.5, 0.0], easing: Easing::LINEAR, fps: raw },
+        };
+        assert_eq!(LoopTrack::new(lit, 0.0).frame_interval(), None, "literal {raw:?}");
+    }
+    let small_lit = LoopSpec {
+        period: 2.0,
+        delay: 0.0,
+        kind: LoopKind::SlidePaced { from: [0.0, 0.0], to: [-0.5, 0.0], easing: Easing::LINEAR, fps: 0.1 },
+    };
+    assert_eq!(LoopTrack::new(small_lit, 0.0).frame_interval(), Some(1.0));
+
+    // Retiming between paced and continuous preserves phase with no jump.
+    let before = track.phase(0.73);
+    track.retime(LoopSpec::slide(4.0, [0.0, 0.0], [-0.5, 0.0]).easing(Easing::LINEAR).fps(60.0), 0.73);
+    assert!((track.phase(0.73) - before).abs() < 1e-12);
+    assert_eq!(track.frame_interval(), Some(1.0 / 60.0));
+    let before = track.phase(1.1);
+    track.retime(eased, 1.1);
+    assert!((track.phase(1.1) - before).abs() < 1e-12);
+    assert_eq!(track.frame_interval(), None);
+
+    // Finite paced slide respects `with_times` and rests at `to`.
+    let fin = LoopTrack::with_times(paced_a, 2, 0.0);
+    assert!(fin.is_finite());
+    assert_eq!(fin.times(), Some(2));
+    assert_eq!(fin.frame_interval(), Some(1.0 / 30.0));
+    assert!(fin.active(3.5));
+    assert!(!fin.active(4.0));
+    assert_eq!(fin.offset(4.0, false), Some([-0.5, 0.0]));
+}
+
+#[test]
+fn slide_piecewise_dwell_remaining_handles_lead_mid_wrap_delay_retime_and_cooling() {
+    const LEAD: &[[f32; 2]] = &[[0.0, 0.0], [0.20, 0.0], [1.0, 1.0]];
+    let spec = LoopSpec::slide(10.0, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::Piecewise(LEAD));
+    let mut track = LoopTrack::new(spec, 0.0);
+
+    // Leading dwell [0.0, 0.20) wakes at 0.20 * period, then returns None on the ramp.
+    let end = f64::from(0.20f32) * 10.0;
+    assert!((track.dwell_remaining(0.0).unwrap() - end).abs() < 1e-9);
+    assert!((track.dwell_remaining(0.75).unwrap() - (end - 0.75)).abs() < 1e-9);
+    assert_eq!(track.dwell_remaining(end), None);
+    assert_eq!(track.dwell_remaining(end - 1e-12), None, "sub-epsilon guard prevents busy wake");
+    assert_eq!(track.dwell_remaining(5.0), None);
+    assert_eq!(track.dwell_remaining(f64::NAN), None);
+    // Wraps cleanly back into the second cycle's dwell.
+    assert!((track.dwell_remaining(10.0).unwrap() - end).abs() < 1e-9);
+
+    // Works identically when paced via `.fps()`.
+    let paced = LoopTrack::new(spec.fps(30.0), 0.0);
+    assert!((paced.dwell_remaining(0.0).unwrap() - end).abs() < 1e-9);
+    assert_eq!(paced.dwell_remaining(end), None);
+
+    // Mid-cycle flat shelf [0.4, 0.6].
+    const MID: &[[f32; 2]] = &[[0.0, 0.0], [0.4, 0.5], [0.6, 0.5], [1.0, 1.0]];
+    let mid = LoopTrack::new(LoopSpec::slide(5.0, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::Piecewise(MID)), 0.0);
+    assert_eq!(mid.dwell_remaining(1.0), None);
+    let mid_start = f64::from(0.4f32) * 5.0;
+    let mid_end = f64::from(0.6f32) * 5.0;
+    assert!((mid.dwell_remaining(mid_start).unwrap() - (mid_end - mid_start)).abs() < 1e-9);
+    assert!((mid.dwell_remaining(2.5).unwrap() - (mid_end - 2.5)).abs() < 1e-9);
+    assert_eq!(mid.dwell_remaining(mid_end), None);
+
+    // Continuous wrap-around flat dwell: [0.8, 1.0] (y=0) wraps into [0.0, 0.2] (y=0).
+    const WRAP_CONT: &[[f32; 2]] = &[[0.0, 0.0], [0.2, 0.0], [0.5, 1.0], [0.8, 0.0], [1.0, 0.0]];
+    let wrap_spec = LoopSpec::slide(10.0, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::Piecewise(WRAP_CONT));
+    let wrap = LoopTrack::new(wrap_spec, 0.0);
+    let expected_wrap = (1.0 - 0.85 + f64::from(0.2f32)) * 10.0;
+    assert!((wrap.dwell_remaining(8.5).unwrap() - expected_wrap).abs() < 1e-7);
+
+    // Finite wrap extends across iteration 0 -> 1, then clamps at the end of the final iteration.
+    let fin_wrap = LoopTrack::with_times(wrap_spec, 2, 0.0);
+    assert!((fin_wrap.dwell_remaining(8.5).unwrap() - expected_wrap).abs() < 1e-7);
+    assert!((fin_wrap.dwell_remaining(18.5).unwrap() - 1.5).abs() < 1e-7);
+    assert_eq!(fin_wrap.dwell_remaining(20.0), None);
+
+    // Jumping wrap: [0.8, 1.0] holds y=1.0, wrapping to y=0.0 at 1.0 must wake at 1.0.
+    const WRAP_JUMP: &[[f32; 2]] = &[[0.0, 0.0], [0.2, 0.0], [0.8, 1.0], [1.0, 1.0]];
+    let jump = LoopTrack::new(LoopSpec::slide(10.0, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::Piecewise(WRAP_JUMP)), 0.0);
+    assert!((jump.dwell_remaining(8.5).unwrap() - 1.5).abs() < 1e-7);
+
+    // Delay returns None before `since` (`pending_start` owns that wait), then dwells at `since`.
+    let delayed = LoopTrack::new(LoopSpec { delay: 1.5, ..spec }, 0.0);
+    assert_eq!(delayed.pending_start(0.0), Some(1.5));
+    assert_eq!(delayed.dwell_remaining(0.0), None);
+    assert!((delayed.dwell_remaining(1.5).unwrap() - end).abs() < 1e-9);
+
+    // Retime (`phase0`), shift, and advance all preserve accurate remaining dwell.
+    track.retime(LoopSpec::slide(20.0, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::Piecewise(LEAD)), 1.0);
+    let expected_retimed = (f64::from(0.20f32) - 0.1) * 20.0;
+    assert!((track.dwell_remaining(1.0).unwrap() - expected_retimed).abs() < 1e-7);
+    track.shift(5.0);
+    assert!((track.dwell_remaining(6.0).unwrap() - expected_retimed).abs() < 1e-7);
+    track.advance(0.5);
+    assert!((track.dwell_remaining(6.0).unwrap() - (expected_retimed - 0.5)).abs() < 1e-7);
+
+    // Cooling amplitude envelope does not sleep across the flat segment.
+    let mut cooling = LoopTrack::new(spec, 0.0);
+    cooling.enabled(false, 0.5);
+    assert_eq!(cooling.dwell_remaining(0.55), None);
+
+    // Entirely flat curve sleeps one period at a time without spinning or returning infinity.
+    const ALL_FLAT: &[[f32; 2]] = &[[0.0, 0.5], [1.0, 0.5]];
+    let flat = LoopTrack::new(LoopSpec::slide(4.0, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::Piecewise(ALL_FLAT)), 0.0);
+    assert!((flat.dwell_remaining(0.0).unwrap() - 4.0).abs() < 1e-9);
+    assert!((flat.dwell_remaining(1.0).unwrap() - 3.0).abs() < 1e-9);
 }

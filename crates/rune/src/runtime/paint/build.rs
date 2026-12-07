@@ -436,7 +436,7 @@ impl RuntimeCore {
                 && pcold.snap_layer == 0
                 && (pinh.scale - 1.0).abs() <= 1e-5
                 && pcold.anchor == pcold.anchor_to
-                && n.looping.is_none()
+                && (n.looping.is_none() || paint_state::PaintState::marquee_snaps(&self.tree.nodes, &self.motion, self.reduced_motion, i))
                 && let Some(off_now) = self.scene.get(n.id, prop::OFFSET)
             {
                 let off_anim = self.scene.store().is_animating(n.id, prop::OFFSET);
@@ -655,7 +655,7 @@ impl RuntimeCore {
 
             // A slide may sweep wholly outside its clip; judge visibility at its resting place.
             let home = match n.looping.as_ref().map(|l| l.kind) {
-                Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. }) => {
+                Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
                     let o = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
                     [r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s]
                 }
@@ -749,6 +749,8 @@ impl RuntimeCore {
             } else {
                 [r_paint_exact[0] / s, r_paint_exact[1] / s]
             };
+            let mq_ok = can_snap && !snap_disabled && !gliding && !isolate && !skip_paint && !in_cache && unscaled && own_offset_snapped && node_turn.is_none();
+            self.paint.note_marquee(&self.tree.nodes, &self.motion, &self.scene, self.instances.len(), s, self.viewport, self.reduced_motion, &pinh, &pcold, i, mq_ok, clip, fade, fade_origin);
             let (faded_slot, text_start) = if painted {
                 self.paint_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, raw_edges,
