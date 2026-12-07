@@ -326,6 +326,7 @@ pub use swipe_row::SwipeSide;
 pub use swipe_row::SwipeState;
 pub use swipe_row::swipe_context_menu;
 pub use tokens::css;
+pub use tokens::find_highlight::FindHighlightColors;
 pub use tokens::glyphs;
 pub use tokens::kit;
 pub use tokens::kit::Elevation;

@@ -237,18 +237,21 @@ impl Renderer<'_> {
 
     /// Resolves `hl` against [`MarkdownStyle`] into a [`TextHighlight`] template (range `0..0`).
     fn text_highlight_template(&self, idx: usize, hl: &Highlight) -> TextHighlight {
-        let s = &self.s;
-        let bg = hl.bg.unwrap_or(if hl.current { s.highlight_current_bg } else { s.highlight_bg });
-        let fg = hl.fg.or(if hl.current { s.highlight_current_fg } else { s.highlight_fg });
-        let ring = hl.ring.or(if hl.current { s.highlight_current_ring } else { s.highlight_ring });
+        let base = self.s.find_highlight_colors();
+        let (def_bg, def_fg, def_ring) = if hl.current {
+            (base.current_bg, base.current_fg, base.current_ring)
+        } else {
+            (base.bg, base.fg, base.ring)
+        };
+        let bg = hl.bg.unwrap_or(def_bg);
+        let fg = hl.fg.or(def_fg);
+        let ring = hl.ring.or(def_ring);
         let key = hl.key.clone().unwrap_or_else(|| Markdown::highlight_key(idx));
-        let mut th = TextHighlight::new(0..0, bg).key(key);
-        if let Some(c) = fg {
-            th = th.color(c);
-        }
-        if let Some((rc, rw)) = ring {
-            th = th.ring(rc, rw);
-        }
+        let mut th = crate::tokens::find_highlight::apply_highlight_paint(
+            TextHighlight::new(0..0, bg).key(key),
+            fg,
+            ring,
+        );
         if let Some(pad) = hl.pad {
             th = th.pad(pad);
         }

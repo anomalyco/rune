@@ -1,0 +1,1 @@
+- **rune-kit**: Exposed `FindHighlightColors`, `Kit::find_highlight_colors`, `Kit::find_highlight`, and `MarkdownStyle::find_highlight_colors` from a single source of truth shared with `MarkdownStyle::from_kit` so plain-text `TextHighlight` ranges match Markdown find and current-match highlights across light and dark themes (reported by @Orkunnnn, #4295).
