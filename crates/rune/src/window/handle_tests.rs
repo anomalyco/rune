@@ -909,7 +909,7 @@ fn flash_does_not_steal_focus_unminimize_or_request_redraw() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
     let show_src = std::fs::read_to_string(root.join("host/lifecycle/show.rs")).expect("read show.rs");
     let flash_fn = show_src
-        .split("pub(in crate::window) fn flash(&self, on: bool)")
+        .split("pub(in crate::window) fn flash(&mut self, on: bool)")
         .nth(1)
         .and_then(|s| s.split("/// Wayland: activates this window").next())
         .expect("locate Host::flash");

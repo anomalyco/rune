@@ -27,7 +27,11 @@ impl Host {
             &mut self.ends_app,
         );
         match decision {
-            CloseDecision::Close => self.close(event_loop),
+            CloseDecision::Close => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                self.cancel_wayland_flash();
+                self.close(event_loop);
+            }
             CloseDecision::Defer => {
                 self.shell_with_native_dialogs(event_loop, native_dialogs);
                 if self.life.finished() || event_loop.exiting() || self.gpu_loss_failed() {
@@ -116,7 +120,19 @@ impl Host {
         }
     }
 
+    /// Programmatic window close (`WindowHandle::close`, `AppHandle::close`, `Tx::close_window`):
+    /// defers on Wayland while an opted-in, non-latched `flash(true)` wait is still pending.
+    pub(in crate::window) fn close_programmatic(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.try_defer_close_for_wayland_flash(event_loop) {
+            return;
+        }
+        self.close(event_loop);
+    }
+
     pub(in crate::window) fn close(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.deferred_flash_close.clear();
         if crate::quit::cleanup::is_active()
             && (self.closed_for_quit_cleanup || self.app.keep_visible_during_quit_cleanup())
         {
@@ -337,6 +353,8 @@ impl Host {
     }
 
     pub(in crate::window) fn hide(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.deferred_flash_close.clear();
         self.hide_window(event_loop, false);
     }
 

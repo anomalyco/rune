@@ -164,6 +164,11 @@ impl<S: 'static> WindowSpec<S> {
         ///     .app_id("io.example.Main.FileChooser");
         /// ```
         app_id(id: impl Into<String>);
+        /// Maximum time on Wayland for programmatic close or app quit to wait for a pending
+        /// [`WindowHandle::flash(true)`](crate::WindowHandle::flash) request to be processed by
+        /// the compositor, like [`App::flash_wait`]. `None` (default) and `Some(Duration::ZERO)`
+        /// disable waiting. Ignored off Wayland, headless, and on web.
+        flash_wait(wait: Option<std::time::Duration>);
         /// Open this window without taking focus from the window that has it, such as a window a
         /// tab is dragged into while the press stays with its strip. A later `open` or `focus`
         /// activates it.

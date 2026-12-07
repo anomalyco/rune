@@ -133,7 +133,7 @@ impl Host {
             WindowRequest::Open(token) => self.open(event_loop, token),
             WindowRequest::Show => self.show(event_loop),
             WindowRequest::Hide => self.hide(event_loop),
-            WindowRequest::Close => self.close(event_loop),
+            WindowRequest::Close => self.close_programmatic(event_loop),
         }
     }
 
@@ -392,6 +392,10 @@ impl Host {
     /// pop-up or file dialog (a tracking menu holds the event loop until it ends), and exits the
     /// event loop unless suppressed.
     pub(in crate::window::host) fn quit_from(&mut self, event_loop: &ActiveEventLoop, after: crate::quit::After) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.try_defer_quit_for_wayland_flash(event_loop, after) {
+            return;
+        }
         let exit_now = crate::quit::request_programmatic_quit(after);
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
@@ -628,10 +632,14 @@ impl Host {
             if !native_dialogs { self.refuse_offscreen_in_shell(); }
             match take_shell_action(self.app.rt_mut()) {
                 ShellCloseAction::Quit(after) => self.quit_from(event_loop, after),
-                ShellCloseAction::ProgrammaticClose => self.close(event_loop),
+                ShellCloseAction::ProgrammaticClose => self.close_programmatic(event_loop),
                 ShellCloseAction::UserCloseRequest => self.close_requested_with_native_dialogs(event_loop, native_dialogs),
                 ShellCloseAction::Minimize => self.minimize(),
                 ShellCloseAction::None => {}
+            }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            if self.deferred_flash_close.is_pending() || crate::platform::wayland::flash::has_deferred_quit() {
+                return;
             }
             if self.life.finished() || event_loop.exiting() || crate::quit::cleanup::has_pending_quit() {
                 if !native_dialogs { self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); }); }

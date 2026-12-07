@@ -161,6 +161,9 @@ pub(super) struct Windows {
     pub(super) free_overlay_slots: Vec<usize>,
     /// Bounded background cleanup phase controller (`App::on_quit_cleanup`).
     pub(super) quit_cleanup: crate::quit::cleanup::CleanupDriver,
+    /// Deferred programmatic quit/relaunch waiting on Wayland `flash(true)` confirmation.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) deferred_flash_quit: crate::platform::wayland::flash::QuitDefer,
     /// Desktop dev-restart state handoff (`App::dev_state` + `RUNE_DEV_STATE_FILE`).
     #[cfg(all(debug_assertions, not(target_os = "android")))]
     pub(super) dev_state: Option<dev_state::DevStateBridge>,
@@ -324,6 +327,7 @@ impl Windows {
         }
         let _ = collect_startup_errors(&mut self.hosts, &mut self.any_shown, &mut self.startup_error);
         let ok = self.startup_error.is_none();
+        self.reconcile_wayland_flash_quit(event_loop, ok);
         if let Some(pending) = crate::quit::cleanup::take_pending_quit()
             && !event_loop.exiting()
             && ok
@@ -443,6 +447,79 @@ impl Windows {
             |h| h.parked_gpu_info(),
             |h| h.drop_parked_gpu(),
         );
+    }
+
+    pub(super) fn needs_wayland_flash_cleanup(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            self.deferred_flash_quit.is_pending()
+                || crate::platform::wayland::flash::has_queued_quit()
+                || crate::platform::wayland::flash::any_blocking()
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn reconcile_wayland_flash_quit(&mut self, event_loop: &ActiveEventLoop, ok: bool) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            use crate::platform::wayland::flash::{self, FlashReconcile};
+            if !self.deferred_flash_quit.is_pending()
+                && !flash::has_queued_quit()
+                && !flash::any_blocking()
+            {
+                return;
+            }
+            let mode = if self.display_error.is_some() || flash::has_display_error(event_loop) {
+                FlashReconcile::CancelForDisplayError
+            } else {
+                FlashReconcile::Poll
+            };
+            let mut any_blocking = false;
+            for host in self.hosts.iter_mut().flatten() {
+                any_blocking |= host.reconcile_wayland_flash(event_loop, mode);
+            }
+            if let Some(queued) = flash::take_queued_quit() {
+                self.deferred_flash_quit.record(queued);
+            }
+            flash::set_any_blocking(any_blocking);
+            if let Some(after) = self.deferred_flash_quit.take_if_ready(any_blocking) {
+                flash::set_deferred_quit_active(false);
+                if !event_loop.exiting() && ok && crate::quit::request_programmatic_quit(after) {
+                    event_loop.exit();
+                }
+            } else {
+                flash::set_deferred_quit_active(self.deferred_flash_quit.is_pending());
+            }
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let _ = (event_loop, ok);
+    }
+
+    pub(super) fn cancel_wayland_flash_for_session_end(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            for host in self.hosts.iter_mut().flatten() {
+                let _ = host.reconcile_wayland_flash(
+                    event_loop,
+                    crate::platform::wayland::flash::FlashReconcile::CancelForSessionEnd,
+                );
+            }
+            self.deferred_flash_quit.clear();
+            crate::platform::wayland::flash::reset_thread_state();
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let _ = event_loop;
+    }
+
+    pub(super) fn reset_wayland_flash_wait(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            self.deferred_flash_quit.clear();
+            crate::platform::wayland::flash::reset_thread_state();
+        }
     }
 
     pub(super) fn apply_wayland_wake(

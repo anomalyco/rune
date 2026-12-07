@@ -243,7 +243,19 @@ impl AnyHost for OverlayHost {
                 Some(crate::el::Shell::Close) => core.hide(app),
                 Some(shell @ (crate::el::Shell::Quit | crate::el::Shell::Relaunch)) => {
                     let after = shell.after().unwrap_or(crate::quit::After::Exit);
-                    if crate::quit::request_programmatic_quit(after) {
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    let deferred = crate::window::is_wayland(event_loop)
+                        && crate::platform::wayland::flash::any_blocking()
+                        && crate::platform::wayland::flash::try_defer_quit(
+                            true,
+                            core.gpu_loss_failed(),
+                            event_loop.exiting(),
+                            crate::platform::wayland::flash::has_display_error(event_loop),
+                            after,
+                        );
+                    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                    let deferred = false;
+                    if !deferred && crate::quit::request_programmatic_quit(after) {
                         event_loop.exit();
                     }
                 }

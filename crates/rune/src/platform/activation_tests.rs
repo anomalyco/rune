@@ -256,3 +256,227 @@ fn external_link_wire_sends_serial_surface_without_app_id_destroys_on_done_timeo
     server_thread.join().unwrap();
     Ok(())
 }
+
+#[allow(dead_code)]
+#[derive(Debug, PartialEq, Eq)]
+enum FlashWireOp {
+    SetSerial { token_id: u32 },
+    SetAppId { token_id: u32 },
+    SetSurface { token_id: u32 },
+    Commit { token_id: u32 },
+    Destroy { token_id: u32 },
+    Activate { token: String },
+    DisplaySync { callback_id: u32 },
+}
+
+fn read_wl_string(payload: &[u8]) -> String {
+    if payload.len() < 4 {
+        return String::new();
+    }
+    let len = u32_at(payload, 0) as usize;
+    if len == 0 || payload.len() < 4 + len {
+        return String::new();
+    }
+    let bytes = &payload[4..4 + len - 1];
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn flash_wire_completes_after_activate_and_sync_handles_empty_token_timeout_latch_and_cancel() -> std::io::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (client, mut server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let (op_tx, op_rx) = mpsc::channel::<FlashWireOp>();
+    let hold_sync = Arc::new(AtomicBool::new(false));
+    let hold_sync_srv = Arc::clone(&hold_sync);
+
+    let server_thread = std::thread::spawn(move || {
+        let mut registries = Vec::<u32>::new();
+        let mut activation_ids = Vec::<u32>::new();
+        let mut token_ids = Vec::<u32>::new();
+        let mut header = [0u8; 8];
+        while server.read_exact(&mut header).is_ok() {
+            let sender_id = u32_at(&header, 0);
+            let word1 = u32_at(&header, 4);
+            let (size, opcode) = ((word1 >> 16) as usize, (word1 & 0xffff) as u16);
+            if size < 8 {
+                break;
+            }
+            let mut payload = vec![0u8; size - 8];
+            if server.read_exact(&mut payload).is_err() {
+                break;
+            }
+
+            if sender_id == 1 && opcode == 1 && payload.len() >= 4 {
+                let reg_id = u32_at(&payload, 0);
+                registries.push(reg_id);
+                for (name, iface, ver) in [
+                    (1u32, "wl_compositor", 4u32),
+                    (3, "xdg_activation_v1", 1),
+                ] {
+                    let mut p = Vec::new();
+                    push_u32(&mut p, name);
+                    push_str(&mut p, iface);
+                    push_u32(&mut p, ver);
+                    send_msg(&mut server, reg_id, 0, &p).ok();
+                }
+            } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
+                let cb_id = u32_at(&payload, 0);
+                if hold_sync_srv.load(Ordering::Acquire) {
+                    op_tx.send(FlashWireOp::DisplaySync { callback_id: cb_id }).ok();
+                } else {
+                    send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
+                }
+            } else if registries.contains(&sender_id) && opcode == 0 && payload.len() >= 8 {
+                let name = u32_at(&payload, 0);
+                let off = 8 + ((u32_at(&payload, 4) as usize + 3) & !3) + 4;
+                if payload.len() >= off + 4 && name == 3 {
+                    activation_ids.push(u32_at(&payload, off));
+                }
+            } else if activation_ids.contains(&sender_id) {
+                match opcode {
+                    1 if payload.len() >= 4 => token_ids.push(u32_at(&payload, 0)),
+                    2 => {
+                        op_tx.send(FlashWireOp::Activate { token: read_wl_string(&payload) }).ok();
+                    }
+                    _ => {}
+                }
+            } else if token_ids.contains(&sender_id) {
+                match opcode {
+                    0 => { op_tx.send(FlashWireOp::SetSerial { token_id: sender_id }).ok(); }
+                    1 => { op_tx.send(FlashWireOp::SetAppId { token_id: sender_id }).ok(); }
+                    2 => { op_tx.send(FlashWireOp::SetSurface { token_id: sender_id }).ok(); }
+                    3 => { op_tx.send(FlashWireOp::Commit { token_id: sender_id }).ok(); }
+                    4 => { op_tx.send(FlashWireOp::Destroy { token_id: sender_id }).ok(); }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let Ok(conn) = Connection::from_socket(client) else { return Ok(()); };
+    let (globals, queue, compositor, surface) = create_test_surface(&conn);
+    // SAFETY: `conn` owns the `wl_display` and outlives `guest`.
+    let guest = Connection::from_backend(unsafe { Backend::from_foreign_display(conn.backend().display_ptr()) });
+    // SAFETY: `surface` stays alive until after `activator` is dropped.
+    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.id().as_ptr()) }.expect("surface id");
+    let guest_surface = WlSurface::from_id(&guest, id).expect("guest surface");
+    let mut activator = Activator::from_connection(guest, guest_surface).expect("activator bound");
+    hold_sync.store(true, Ordering::Release);
+
+    let t0 = crate::time::now();
+    let wait = Duration::from_secs(5);
+
+    // 1. Happy path: set_surface + commit (no serial/app_id) -> done -> destroy + activate + sync
+    //    -> wl_callback.done unblocks close and clears wake/deadline.
+    assert!(activator.request_flash(wait, t0));
+    assert!(activator.flash_blocks_close());
+    assert!(activator.needs_wake_on_read());
+    assert_eq!(activator.deadline(), Some(t0 + wait));
+
+    let tok1 = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        FlashWireOp::SetSurface { token_id } => token_id,
+        other => panic!("expected SetSurface without SetSerial/SetAppId, got {other:?}"),
+    };
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Commit { token_id: tok1 });
+
+    let mut done = Vec::new();
+    push_str(&mut done, "flash-tok-1");
+    send_msg(&mut server_tx, tok1, 0, &done)?;
+    host_read_once(&conn);
+    activator.poll_flash(t0 + Duration::from_millis(5));
+    assert!(activator.flash_blocks_close(), "must keep waiting until wl_callback.done");
+    assert_eq!(activator.deadline(), Some(t0 + wait), "sync must share original deadline");
+
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Destroy { token_id: tok1 });
+    assert_eq!(
+        op_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        FlashWireOp::Activate { token: "flash-tok-1".into() }
+    );
+    let cb1 = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        FlashWireOp::DisplaySync { callback_id } => callback_id,
+        other => panic!("expected DisplaySync after Activate, got {other:?}"),
+    };
+
+    send_msg(&mut server_tx, cb1, 0, &0u32.to_ne_bytes())?;
+    host_read_once(&conn);
+    activator.poll_flash(t0 + Duration::from_millis(10));
+    assert!(!activator.flash_blocks_close());
+    assert!(!activator.needs_wake_on_read());
+    assert_eq!(activator.deadline(), None);
+
+    // 2. Empty token completes immediately without activate or sync.
+    assert!(activator.request_flash(wait, t0));
+    let tok2 = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        FlashWireOp::SetSurface { token_id } => token_id,
+        other => panic!("expected SetSurface, got {other:?}"),
+    };
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Commit { token_id: tok2 });
+    let mut empty = Vec::new();
+    push_str(&mut empty, "");
+    send_msg(&mut server_tx, tok2, 0, &empty)?;
+    host_read_once(&conn);
+    activator.poll_flash(t0 + Duration::from_millis(1));
+    assert!(!activator.flash_blocks_close());
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Destroy { token_id: tok2 });
+    assert!(op_rx.try_recv().is_err(), "empty token must not send activate or sync");
+
+    // 3. Timeout destroys unanswered token and latches; subsequent request sends non-blockingly
+    //    with flash_blocks_close() == false, and completing it clears the latch.
+    assert!(activator.request_flash(wait, t0));
+    let tok3 = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        FlashWireOp::SetSurface { token_id } => token_id,
+        other => panic!("expected SetSurface, got {other:?}"),
+    };
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Commit { token_id: tok3 });
+    activator.poll_flash(t0 + wait);
+    assert!(!activator.flash_blocks_close());
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Destroy { token_id: tok3 });
+
+    let t1 = t0 + Duration::from_secs(6);
+    assert!(!activator.request_flash(wait, t1), "latched window must not block close");
+    assert!(activator.needs_wake_on_read(), "probe request stays non-blocking on the wire");
+    let tok4 = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        FlashWireOp::SetSurface { token_id } => token_id,
+        other => panic!("expected SetSurface, got {other:?}"),
+    };
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Commit { token_id: tok4 });
+    let mut recovered = Vec::new();
+    push_str(&mut recovered, "recovered");
+    send_msg(&mut server_tx, tok4, 0, &recovered)?;
+    host_read_once(&conn);
+    activator.poll_flash(t1 + Duration::from_millis(1));
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Destroy { token_id: tok4 });
+    assert_eq!(
+        op_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        FlashWireOp::Activate { token: "recovered".into() }
+    );
+    let cb4 = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        FlashWireOp::DisplaySync { callback_id } => callback_id,
+        other => panic!("expected DisplaySync, got {other:?}"),
+    };
+    send_msg(&mut server_tx, cb4, 0, &0u32.to_ne_bytes())?;
+    host_read_once(&conn);
+    activator.poll_flash(t1 + Duration::from_millis(2));
+
+    // Latch cleared: next request blocks again; cancel_flash stops waiting cleanly.
+    assert!(activator.request_flash(wait, t1 + Duration::from_secs(1)));
+    let tok5 = match op_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        FlashWireOp::SetSurface { token_id } => token_id,
+        other => panic!("expected SetSurface, got {other:?}"),
+    };
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Commit { token_id: tok5 });
+    activator.cancel_flash();
+    assert!(!activator.flash_blocks_close());
+    assert_eq!(op_rx.recv_timeout(Duration::from_secs(2)).unwrap(), FlashWireOp::Destroy { token_id: tok5 });
+
+    drop(activator);
+    drop((surface, compositor, queue, globals));
+    drop(conn);
+    drop(server_tx);
+    server_thread.join().unwrap();
+    Ok(())
+}

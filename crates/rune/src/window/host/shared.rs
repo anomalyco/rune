@@ -264,6 +264,7 @@ impl Host {
                 fit_height: fit_content_height,
                 float_on_open: false,
                 app_id: None,
+                flash_wait: None,
                 transient,
                 open_inactive,
                 open_as,

@@ -146,6 +146,9 @@ pub(crate) trait AnyHost {
     /// Whether this host has unread platform events already queued in memory (for example a
     /// Wayland layer surface whose queue filled during a mid-turn read).
     fn has_pending_platform_events(&self) -> bool { false }
+    /// Reconciles an opt-in Wayland `flash(true)` close/quit wait; returns whether still blocking.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn reconcile_wayland_flash(&mut self, _event_loop: &ActiveEventLoop, _mode: crate::platform::wayland::flash::FlashReconcile) -> bool { false }
     /// Called when the Wayland compositor cancels our owned primary-selection source so the
     /// runtime clears its last claimed selection's key.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

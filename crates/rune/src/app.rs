@@ -204,6 +204,9 @@ pub struct App<S: 'static> {
     /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) app_id: Option<String>,
+    /// `App::flash_wait`: bounded Wayland wait for `WindowHandle::flash(true)` before programmatic close/quit.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) flash_wait: Option<std::time::Duration>,
     /// `App::open_inactive`: the first open leaves focus where it is.
     pub(crate) open_inactive: bool,
     /// `App::maximized`, `App::full_screen`: how the window's first open shows it.
@@ -316,6 +319,7 @@ impl<S: 'static> App<S> {
             late_font_urls: Vec::new(),
             float_on_open: false,
             app_id: None,
+            flash_wait: None,
             open_inactive: false,
             open_as: crate::windows::OpenAs::Normal,
             runtime: RuntimeConfig::default(),
@@ -433,6 +437,34 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn clipboard_keep_alive(self, keep_alive: Option<std::time::Duration>) -> Self {
         crate::clipboard::set_keep_alive(keep_alive);
+        self
+    }
+
+    /// Bounds how long programmatic window close (`WindowHandle::close`, `AppHandle::close`,
+    /// `Tx::close_window`) and app quit (`AppHandle::quit`, `Tx::quit`) wait on Wayland for a
+    /// pending [`WindowHandle::flash(true)`](crate::WindowHandle::flash) request to finish
+    /// compositor processing (`xdg_activation_v1.activate` followed by `wl_display.sync`).
+    ///
+    /// Defaults to `None` (no wait). `Some(Duration::ZERO)` behaves like `None`. While waiting,
+    /// the Wayland `wl_surface` stays mapped before `on_close`, `on_quit`, or teardown run. Once
+    /// a wait expires without confirmation, the close or quit proceeds and this window latches so
+    /// later `flash(true)` calls still issue non-blocking requests without holding up closes or
+    /// quits until a later request completes or the window is shown again.
+    ///
+    /// User-initiated `CloseRequested`, `flash(false)`, `WindowEvent::Destroyed`,
+    /// `QuitReason::SessionEnd`, fatal display errors, and terminal GPU loss bypass or cancel the
+    /// wait immediately. No-op off Wayland, in headless mode, and on the web.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Alerts", (480.0, 320.0), || (), |_, _| el()))
+    ///     .flash_wait(Some(Duration::from_secs(5)))
+    ///     .run();
+    /// ```
+    pub fn flash_wait(mut self, wait: Option<std::time::Duration>) -> Self {
+        self.flash_wait = wait.filter(|d| !d.is_zero());
         self
     }
 
