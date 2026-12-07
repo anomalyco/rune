@@ -383,7 +383,7 @@ pub use overlay::options::DisplayId;
 pub use overlay::options::DisplayTarget;
 pub use overlay::options::KeyPolicy;
 pub use overlay::options::NativeDisplayId;
-pub use overlay::options::OutsideArea;
+pub use overlay::options::{OutsideArea, OutsideHoleFrame};
 pub use overlay::options::OverlayCapabilities;
 pub use overlay::options::OverlayCreated;
 pub use overlay::options::OverlayInput;

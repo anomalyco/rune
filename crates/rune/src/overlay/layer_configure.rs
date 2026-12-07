@@ -302,6 +302,7 @@ impl OverlayCore {
                 showing.then(|| self.outside_area.clone()).flatten(),
                 self.outside_all_outputs,
                 self.outside_layer,
+                self.outside_hole_frame,
             );
         }
         layer.set_secure_focus(secure_focus);

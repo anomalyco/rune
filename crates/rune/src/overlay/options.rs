@@ -267,17 +267,49 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) outside_namespace: Option<String>,
     pub(crate) outside_all_outputs: bool,
     pub(crate) outside_layer: Option<crate::WaylandLayer>,
+    pub(crate) outside_hole_frame: OutsideHoleFrame,
     pub(crate) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
     pub(crate) wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
     pub(crate) wayland_surface: WaylandSurface,
 }
 
+/// Coordinate frame for [`OutsideArea::holes`] on a Wayland layer-shell outside-press catcher.
+///
+/// Set via [`ConfiguredOverlay::outside_hole_frame`] (default [`Self::Catcher`]).
+/// [`OutsideArea::bands`] always stay in the catcher surface's own frame either way, and
+/// [`OutsideArea::holes`] still apply only to the overlay's own output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutsideHoleFrame {
+    /// Holes are measured from the catcher surface's top-left corner in compositor logical
+    /// output/window points (the default).
+    #[default]
+    Catcher,
+    /// Holes are measured from the overlay surface's own top-left corner in compositor logical
+    /// points and translated into the catcher's frame whenever both share the same layout box
+    /// (`exclusive_zone` `0` or `-1`: [`ExclusiveZone::Auto`](crate::ExclusiveZone::Auto),
+    /// [`ExclusiveZone::None`](crate::ExclusiveZone::None),
+    /// [`ExclusiveZone::Ignore`](crate::ExclusiveZone::Ignore), or
+    /// [`OverlayPlacement::FullScreen`]).
+    ///
+    /// Translated holes are clipped only to the catcher's bounds (not the overlay's own box), so
+    /// negative or extended rectangles can exclude adjacent controls beside a bottom- or
+    /// right-anchored card. Holes recompute automatically when the catcher resizes or the
+    /// overlay's placement, anchors, margins, or size change.
+    ///
+    /// Under [`ExclusiveZone::Reserve`](crate::ExclusiveZone::Reserve) (positive exclusive zone),
+    /// overlay-local holes are ignored while [`OutsideArea::bands`] still apply (logging once in
+    /// debug builds when non-empty holes are supplied).
+    Overlay,
+}
+
 /// Click-through areas left out of a Wayland layer-shell overlay's outside-press catcher.
 ///
-/// Both [`Self::holes`] and [`Self::bands`] are expressed in the **catcher surface's own frame**
-/// in compositor logical (output/window) points — not view points scaled by
-/// [`Cx::zoom`](crate::Cx::zoom). If you derive a hole or band from layout inside a zoomed view,
-/// multiply by that view's zoom factor first.
+/// By default both [`Self::holes`] and [`Self::bands`] are expressed in the **catcher surface's
+/// own frame** in compositor logical (output/window) points — not view points scaled by
+/// [`Cx::zoom`](crate::Cx::zoom). Use [`ConfiguredOverlay::outside_hole_frame`] with
+/// [`OutsideHoleFrame::Overlay`] to supply [`Self::holes`] relative to the overlay surface's own
+/// top-left corner instead; [`Self::bands`] always stay in the catcher's frame. If you derive a
+/// hole or band from layout inside a zoomed view, multiply by that view's zoom factor first.
 ///
 /// The catcher's exclusive zone follows the owning overlay's resolved
 /// [`ExclusiveZone`](crate::ExclusiveZone):
@@ -296,11 +328,12 @@ pub struct ConfiguredOverlay<T: 'static> {
 /// place without recreating the surface.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OutsideArea {
-    /// Rectangles (`[x, y, width, height]` in catcher-local logical output/window points) left
+    /// Rectangles (`[x, y, width, height]` in logical output/window points, relative to the
+    /// catcher surface by default or the overlay surface under [`OutsideHoleFrame::Overlay`]) left
     /// click-through on the overlay's own output catcher (for example the overlay card). When
     /// [`ConfiguredOverlay::outside_all_outputs`] is `true`, holes apply only to the overlay's own
-    /// output. Each positive-area rectangle is grown outward to whole points; non-finite or
-    /// non-positive ones are ignored.
+    /// output. Each positive-area rectangle is grown outward to whole points and clipped to the
+    /// catcher's bounds; non-finite or non-positive ones are ignored.
     pub holes: Vec<[f32; 4]>,
     /// Edge strips in CSS `[top, right, bottom, left]` order (matching
     /// [`Cx::safe_area`](crate::Cx::safe_area) and [`El::border_sides`](crate::El::border_sides)),

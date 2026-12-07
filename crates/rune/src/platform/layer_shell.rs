@@ -39,6 +39,7 @@ mod dnd;
 mod globals;
 mod keymap;
 mod outside;
+mod placement;
 mod role;
 mod shortcuts_inhibit;
 mod surface;
@@ -538,6 +539,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
         match event {
             zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 layer.ack_configure(serial);
+                state.catcher.overlay_layout.record_configure(width, height);
                 state.step_readiness(readiness::Event::Configure { width, height }, conn, qh);
             }
             zwlr_layer_surface_v1::Event::Closed => {

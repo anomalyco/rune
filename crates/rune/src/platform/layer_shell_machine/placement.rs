@@ -260,6 +260,166 @@ fn edge_geometry(
     LayerGeometry { size: (w, h), anchor, margins, exclusive_zone, origin }
 }
 
+/// Overlay placement state needed to translate
+/// [`OutsideHoleFrame::Overlay`](crate::OutsideHoleFrame::Overlay) holes into the outside-press
+/// catcher's coordinate frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) struct OverlayFrameLayout {
+    /// Anchor edges passed to `zwlr_layer_surface_v1.set_anchor`.
+    pub anchor: LayerAnchor,
+    /// Margins `(top, right, bottom, left)` passed to `zwlr_layer_surface_v1.set_margin`.
+    pub margins: (i32, i32, i32, i32),
+    /// Last requested logical size `(width, height)` passed to `set_size` (`0` when stretched).
+    pub requested_size: (u32, u32),
+    /// Last compositor-configured logical size per axis (`0` means use `requested_size`).
+    pub configured_size: (u32, u32),
+}
+
+impl Default for OverlayFrameLayout {
+    fn default() -> Self {
+        Self {
+            anchor: LayerAnchor::ALL,
+            margins: (0, 0, 0, 0),
+            requested_size: (0, 0),
+            configured_size: (0, 0),
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+fn axis_origin(
+    start_anchored: bool,
+    end_anchored: bool,
+    margin_start: i32,
+    margin_end: i32,
+    overlay_len: u32,
+    catcher_len: u32,
+) -> f64 {
+    match (start_anchored, end_anchored) {
+        // Anchored to start edge only, or stretched across both opposite edges: the surface starts
+        // at `margin_start` per `zwlr_layer_shell_v1`. Using `margin_start` directly on stretched
+        // axes also stays exact if the catcher's configure lands before the overlay's new size.
+        (true, _) => f64::from(margin_start),
+        (false, true) => f64::from(catcher_len) - f64::from(overlay_len) - f64::from(margin_end),
+        (false, false) => (f64::from(catcher_len) - f64::from(overlay_len)) / 2.0,
+    }
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+impl OverlayFrameLayout {
+    /// Updates anchors, margins, and requested size from a `place` call. Any axis whose requested
+    /// size changed drops its previous compositor-configured size until the next `configure` so
+    /// hole translation reflects the new placed size immediately.
+    pub(crate) fn record_place(&mut self, geom: LayerGeometry) {
+        if geom.size.0 != self.requested_size.0 {
+            self.configured_size.0 = 0;
+        }
+        if geom.size.1 != self.requested_size.1 {
+            self.configured_size.1 = 0;
+        }
+        self.anchor = geom.anchor;
+        self.margins = geom.margins;
+        self.requested_size = geom.size;
+    }
+
+    /// Records the compositor's latest `zwlr_layer_surface_v1.configure` size (`0` on an axis
+    /// means the client's requested size applies).
+    pub(crate) fn record_configure(&mut self, width: u32, height: u32) {
+        self.configured_size = (width, height);
+    }
+
+    /// Effective logical overlay size `(width, height)` in compositor points.
+    #[inline]
+    pub(crate) const fn effective_size(self) -> (u32, u32) {
+        let w = if self.configured_size.0 > 0 { self.configured_size.0 } else { self.requested_size.0 };
+        let h = if self.configured_size.1 > 0 { self.configured_size.1 } else { self.requested_size.1 };
+        (w, h)
+    }
+
+    /// Computes the overlay's top-left origin inside a catcher surface of `catcher_size` when both
+    /// surfaces share the same layout box (`exclusive_zone` `0` or `-1`).
+    pub(crate) fn origin_in_catcher(self, catcher_size: (u32, u32)) -> (f64, f64) {
+        let (ow, oh) = self.effective_size();
+        let (top, right, bottom, left) = self.margins;
+        (
+            axis_origin(self.anchor.left, self.anchor.right, left, right, ow, catcher_size.0),
+            axis_origin(self.anchor.top, self.anchor.bottom, top, bottom, oh, catcher_size.1),
+        )
+    }
+}
+
+/// Inputs for mapping `OutsideArea::holes` into a single catcher surface's local frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) struct CatcherHoleContext {
+    pub frame: crate::OutsideHoleFrame,
+    pub layout: OverlayFrameLayout,
+    pub overlay_exclusive_zone: i32,
+    pub overlay_output: Option<u32>,
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+impl CatcherHoleContext {
+    /// Returns `Some((ox, oy))` to add to each hole on `target_output`, or `None` when holes must
+    /// be ignored (another output, unknown overlay output, or `OutsideHoleFrame::Overlay` under a
+    /// positive `ExclusiveZone::Reserve(n)`).
+    pub(crate) fn origin_for(self, target_output: u32, catcher_size: (u32, u32)) -> Option<(f64, f64)> {
+        match self.overlay_output {
+            Some(own) if own == target_output => match self.frame {
+                crate::OutsideHoleFrame::Catcher => Some((0.0, 0.0)),
+                crate::OutsideHoleFrame::Overlay if self.overlay_exclusive_zone > 0 => None,
+                crate::OutsideHoleFrame::Overlay => Some(self.layout.origin_in_catcher(catcher_size)),
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Returns `true` once when non-empty holes are supplied under `OutsideHoleFrame::Overlay` while a
+/// positive `ExclusiveZone::Reserve(n)` (`overlay_exclusive_zone > 0`) is active, latching
+/// `*warned = true` so debug builds log at most once per overlay surface.
+#[cfg_attr(
+    not(any(
+        test,
+        all(debug_assertions, unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    )),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) fn take_reserve_holes_warning(
+    warned: &mut bool,
+    frame: crate::OutsideHoleFrame,
+    overlay_exclusive_zone: i32,
+    holes: &[[f32; 4]],
+) -> bool {
+    if !*warned
+        && frame == crate::OutsideHoleFrame::Overlay
+        && overlay_exclusive_zone > 0
+        && !holes.is_empty()
+    {
+        *warned = true;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 #[path = "placement_tests.rs"]
 mod tests;
