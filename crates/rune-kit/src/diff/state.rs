@@ -320,6 +320,12 @@ impl DiffState {
         self.files.iter().position(|f| f.path() == path || f.old_path.as_deref() == Some(path))
     }
 
+    /// The raw (unexpanded) text of `file`'s line `at` (`1`-based), from its stored whole text,
+    /// its hunks, or an unchanged range.
+    pub fn line_text(&self, file: usize, at: LineRef) -> Option<&str> {
+        self.side_line(file, at.side, at.line)
+    }
+
     pub fn mode(&self) -> DiffMode {
         self.mode
     }

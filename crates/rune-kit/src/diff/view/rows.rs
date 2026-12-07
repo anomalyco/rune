@@ -1,12 +1,13 @@
 //! Unified and split diff line row builders, line-number cells, comment `+`, and code cells.
 
-use rune::{Color, Cursor, icon, rich, text};
+use rune::{Color, Cursor, TextHighlight, icon, rich, text};
 
+use super::marks::RowHighlights;
 use super::spans::{layer, tabbed};
 use super::*;
 
 impl View {
-    pub(super) fn unified(&self, st: &DiffState, i: usize, f: usize, c: Cell<'_>) -> El {
+    pub(super) fn unified(&self, st: &DiffState, i: usize, f: usize, c: Cell<'_>, highlights: Vec<TextHighlight>) -> El {
         let l = &self.look;
         let selected = st.row_selected(i, None);
         let tints = l.tints(c.kind);
@@ -45,14 +46,22 @@ impl View {
                 .role("listitem")
                 .label(self.cell_label(&c))
                 .child(gutter)
-                .child(self.code(st, f, &c, copy, hover_side, &st.keys[i]).key("code")),
+                .child(self.code(st, f, &c, copy, hover_side, &st.keys[i], highlights).key("code")),
         )
     }
 
-    pub(super) fn split<'a>(&self, st: &'a DiffState, i: usize, f: usize, old: Option<Cell<'a>>, new: Option<Cell<'a>>) -> El {
+    pub(super) fn split<'a>(
+        &self,
+        st: &'a DiffState,
+        i: usize,
+        f: usize,
+        old: Option<Cell<'a>>,
+        new: Option<Cell<'a>>,
+        highlights: RowHighlights,
+    ) -> El {
         let digits = st.digits(f);
         let single = st.single_column(f);
-        let half = |side: Side, c: Option<Cell<'a>>| -> El {
+        let half = |side: Side, c: Option<Cell<'a>>, side_hl: Vec<TextHighlight>| -> El {
             let l = &self.look;
             let key = if side == Side::Old { "old" } else { "new" };
             let mut h = row().key(key).grow(1.0).min_w(0.0).min_h(l.line_h()).items_start().self_stretch();
@@ -77,7 +86,7 @@ impl View {
                 .label(self.label(DiffLabel::Line { kind: cell.kind, number, text: cell.text }))
                 .child(self.bar(kind))
                 .child(self.number(st, i, f, n, side, kind, selected, digits).key("n"))
-                .child(self.code(st, f, &cell, copy, side, &st.keys[i]).key("code"));
+                .child(self.code(st, f, &cell, copy, side, &st.keys[i], side_hl).key("code"));
             if let Some(at) = n.map(|n| LineRef::new(side, n)).filter(|&at| self.bind.can_comment(f, at)) {
                 h = h.child(self.plus(f, at).absolute(BAR + l.number_w(digits) - 10.0, l.plus_y()));
             }
@@ -89,11 +98,11 @@ impl View {
         }
         // An added or deleted file has one side: it takes the whole width, as one column.
         match single {
-            Some(Side::Old) => line.child(half(Side::Old, old)),
-            Some(Side::New) => line.child(half(Side::New, new)),
+            Some(Side::Old) => line.child(half(Side::Old, old, highlights.old)),
+            Some(Side::New) => line.child(half(Side::New, new, highlights.new)),
             None => {
                 let divider = col().key("divider").w(1.0).self_stretch().fill(self.look.border);
-                line.child(half(Side::Old, old)).child(divider).child(half(Side::New, new))
+                line.child(half(Side::Old, old, highlights.old)).child(divider).child(half(Side::New, new, highlights.new))
             }
         }
     }
@@ -146,7 +155,8 @@ impl View {
     }
 
     /// The code of a line: syntax colours under word changes, tabs padded to four columns.
-    fn code(&self, st: &DiffState, f: usize, c: &Cell<'_>, copy: bool, side: Side, row_key: &str) -> El {
+    #[allow(clippy::too_many_arguments)]
+    fn code(&self, st: &DiffState, f: usize, c: &Cell<'_>, copy: bool, side: Side, row_key: &str, highlights: Vec<TextHighlight>) -> El {
         let l = &self.look;
         let (src, n) = match (side, c.old, c.new) {
             (Side::Old, Some(n), _) => (Side::Old, n),
@@ -161,8 +171,11 @@ impl View {
         let word = l.tints(c.kind).map(|t| t.word);
         let spans = layer(c.text.len(), &syntax, word.map_or(&[][..], |_| c.changes), word);
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
-        let (shown, spans, pads) = tabbed(c.text, spans, st.wraps());
+        let (shown, spans, highlights, pads) = tabbed(c.text, spans, highlights, st.wraps());
         let mut t = rich(shown, spans).font(l.font).color(l.text).key("text");
+        if !highlights.is_empty() {
+            t = t.text_highlights(highlights);
+        }
         t = if st.wraps() { t.w_full() } else { t.nowrap() };
         if split_unwrapped {
             t = t.live_offset(st.split_scroll_x());
