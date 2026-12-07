@@ -227,6 +227,20 @@ pub(crate) fn present_mode(
     present_mode_with(modes, frame_callback_paced, true, ALLOW_NO_VSYNC)
 }
 
+/// Whether `present_mode` maintains a display-synced FIFO presentation queue that should feed
+/// macOS `PresentDrain` lag recovery.
+///
+/// [`present_mode_with`] stores [`wgpu::PresentMode::AutoVsync`] in `wgpu::SurfaceConfiguration`
+/// by default; `wgpu` resolves `AutoVsync` to `Fifo` only inside `Surface::configure` (Metal
+/// advertises `Fifo` and `Immediate`), while `config.present_mode` keeps `AutoVsync`. Both `Fifo`
+/// and `AutoVsync` therefore accumulate a `CAMetalLayer` FIFO backlog after a slow frame, whereas
+/// `Immediate`, `AutoNoVsync`, `Mailbox`, and `FifoRelaxed` stay excluded.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) const fn present_mode_tracks_fifo_drain(present_mode: wgpu::PresentMode) -> bool {
+    matches!(present_mode, wgpu::PresentMode::Fifo | wgpu::PresentMode::AutoVsync)
+}
+
 /// Whether `config` is an active wide-color extended-range linear sRGB surface
 /// (`Rgba16Float` + `ExtendedSrgbLinear`, blending in linear light).
 #[cfg(not(target_arch = "wasm32"))]
