@@ -25,7 +25,9 @@
 //! Linux arrive as process arguments instead of an Apple Event, which `App::on_open_files`
 //! doesn't receive. On iOS, `RuneIosAppDelegate` (`application:openURL:options:` and
 //! `application:continueUserActivity:restorationHandler:`), `RuneIosSceneDelegate`, embedded
-//! `RuneView` (`handleOpenURL:`), and `rune_ios_open_url` forward incoming URLs here.
+//! `RuneView` (`handleOpenURL:`), and `rune_ios_open_url` forward incoming URLs here. On Android,
+//! `RuneActivity` (from `onCreate` when `savedInstanceState == null` and `onNewIntent`) and
+//! `RuneView` (`handleViewIntent` / `handleOpenUrl`) forward `Intent.ACTION_VIEW` data URIs here.
 // The web build runs no native window, so nothing here is reached there.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 use std::path::PathBuf;
@@ -142,7 +144,7 @@ impl<T: Send + 'static> Inbox<T> {
 
     /// Like [`receive`](Self::receive), returning `true` if the item was delivered to an active
     /// listener or kept before [`settle`](Self::settle), and `false` if it was dropped.
-    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")), allow(dead_code))]
     pub(crate) fn try_receive(&self, item: T) -> bool {
         let sink = {
             let mut state = self.state.lock().unwrap();
@@ -333,9 +335,48 @@ pub(crate) fn prepare() {
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(crate) fn receive(url: String) { INBOX.receive(url); }
 
+/// Upper bound on a sanitized incoming mobile URL forwarded to `App::on_open_url` (16 KiB
+/// accommodates OAuth callbacks with long tokens while rejecting unbounded payloads).
+#[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
+pub(crate) const MAX_INCOMING_URL_LEN: usize = 16_384;
+
+/// Validates and trims an incoming URL arriving from iOS or Android.
+///
+/// Custom app schemes (`myapp://...`), universal / App Links (`https://...`), `content://`, and
+/// `file://` URLs are accepted when non-empty, within [`MAX_INCOMING_URL_LEN`] UTF-8 bytes, free
+/// of control characters and embedded whitespace, not scheme-relative (`//...`), and starting with
+/// a valid RFC 3986 scheme followed by a non-empty body.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
+pub(crate) fn sanitize_incoming_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_INCOMING_URL_LEN || trimmed.starts_with("//") {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let colon = trimmed.find([':', '/', '?', '#'])?;
+    if trimmed.as_bytes()[colon] != b':' {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_at(colon);
+    let body = &rest[1..];
+    if scheme.is_empty()
+        || body.is_empty()
+        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// A link from iOS (`UIApplicationDelegate`, `UISceneDelegate`, embedded `RuneView`, or
-/// `rune_ios_open_url`). Returns `true` if a listener accepted or buffered it.
-#[cfg(target_os = "ios")]
+/// `rune_ios_open_url`) or Android (`RuneActivity` / `RuneView.nativeOpenUrl`). Returns `true` if
+/// a listener accepted or buffered it.
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn try_receive(url: String) -> bool { INBOX.try_receive(url) }
 
 /// Files from `org.freedesktop.Application.Open` (Linux, `single_instance`).
@@ -380,7 +421,7 @@ use mac as platform;
 /// so there is no handler to install, and nothing else can have taken it. Files come as launch
 /// arguments on Windows, so the open-files handler stays inactive there; Linux takes them from
 /// `org.freedesktop.Application.Open`.
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "ios"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android"))]
 mod platform {
     pub(super) fn handled_elsewhere() -> bool { false }
     pub(super) fn install() -> bool { true }
@@ -390,7 +431,7 @@ mod platform {
     pub(super) fn files_remove() {}
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")))]
 mod platform {
     pub(super) fn handled_elsewhere() -> bool { false }
     pub(super) fn install() -> bool { false }

@@ -79,6 +79,9 @@ open class RuneActivity : Activity() {
         }
         setContentView(runeView)
         actionBar?.hide()
+        if (savedInstanceState == null) {
+            dispatchViewIntent(intent)
+        }
 
         if (Build.VERSION.SDK_INT >= 33) {
             val cb = OnBackInvokedCallback {
@@ -115,6 +118,22 @@ open class RuneActivity : Activity() {
         runeView.onStop()
         displayFeatures.stop()
         super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchViewIntent(intent)
+    }
+
+    /**
+     * Forwards the data URI of an [Intent.ACTION_VIEW] intent to `App::on_open_url`, skipping
+     * intents replayed from Android Recents ([Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY]) and
+     * null/blank data URIs.
+     */
+    protected open fun dispatchViewIntent(intent: Intent?): Boolean {
+        if (!::runeView.isInitialized) return false
+        return runeView.handleViewIntent(intent)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

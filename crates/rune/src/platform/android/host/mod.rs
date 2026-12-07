@@ -80,6 +80,7 @@ pub(super) struct Host {
     selection: super::selection::State,
     started_at: std::time::Instant,
     pub(super) stack: PageStack,
+    pub(super) has_initial: bool,
     surface: Option<AndroidSurface>,
     surface_translucent: bool,
     native_window: *mut ndk_sys::ANativeWindow,
@@ -102,6 +103,7 @@ impl Host {
             selection: super::selection::State::default(),
             started_at: std::time::Instant::now(),
             stack,
+            has_initial: false,
             surface: None,
             surface_translucent: false,
             native_window: ptr::null_mut(),
@@ -197,14 +199,20 @@ pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 }
 
 fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
-    HOST.with(|slot| {
+    let installed = HOST.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
             host.stack.set_initial(specs);
-            let _ = host.stack.pump();
+            host.has_initial = true;
+            host.stack.pump();
+            true
         } else {
             PENDING_SPECS.with(|pending| *pending.borrow_mut() = Some(specs));
+            false
         }
     });
+    if installed {
+        crate::open_url::incoming::settle();
+    }
 }
 
 /// Installs an `App<S>` (and any secondary windows added via `App::window`) into the Android

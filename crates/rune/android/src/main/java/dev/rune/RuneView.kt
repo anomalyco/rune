@@ -681,6 +681,30 @@ open class RuneView(
         }
     }
 
+    /**
+     * Forwards an incoming URL (custom scheme or Android App Link) to `App::on_open_url`.
+     *
+     * Returns `true` when the URL was valid and either delivered to a listening app or buffered
+     * before startup settled.
+     */
+    fun handleOpenUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return nativeOpenUrl(url)
+    }
+
+    /**
+     * Extracts the data URI of an [Intent.ACTION_VIEW] intent and forwards it to [handleOpenUrl].
+     *
+     * Returns `false` for non-`ACTION_VIEW` intents, intents replayed from Android Recents
+     * ([Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY]), and intents with null or blank data URIs.
+     */
+    fun handleViewIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        if (intent.action != Intent.ACTION_VIEW) return false
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
+        return handleOpenUrl(intent.dataString)
+    }
+
     private fun findActivity(ctx: Context): Activity? {
         var cur: Context? = ctx
         while (cur is ContextWrapper) {
@@ -985,6 +1009,7 @@ open class RuneView(
     private external fun nativeFilePickCancelled(requestId: Long)
     private external fun nativeFilePickError(requestId: Long, message: String)
     private external fun nativeUserPresenceResult(requestId: Long, status: Int, message: String?)
+    private external fun nativeOpenUrl(url: String): Boolean
     private external fun nativeCommitText(text: String)
     private external fun nativeSetComposingText(text: String, newCursorPosition: Int)
     private external fun nativeSetComposingRegion(start: Int, end: Int)
