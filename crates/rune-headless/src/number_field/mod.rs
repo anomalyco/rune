@@ -3,6 +3,7 @@
 //! machine ([`DraftState`]), and sideways pointer-scrub state machine ([`ScrubState`]).
 
 mod codec;
+mod controlled;
 mod decimal;
 mod draft;
 mod handles;
@@ -147,6 +148,11 @@ impl NumberFieldState {
         self.edit.focused
     }
 
+    /// Whether a sideways pointer-scrub gesture is currently pending or active.
+    pub fn is_scrubbing(&self) -> bool {
+        !matches!(self.scrub, ScrubState::Idle) || !matches!(self.codec_scrub, CodecScrubState::Idle)
+    }
+
     /// Whether the current draft text is unparseable, exceeds configured decimal places, or lies
     /// outside configured bounds before commit.
     pub fn is_invalid(&self) -> bool {
@@ -216,6 +222,9 @@ pub struct NumberField {
     fixed_decimals: bool,
     allow_empty: bool,
     decimal_separator: char,
+    alternate_decimal_separator: Option<char>,
+    controlled: Option<self::controlled::Controlled>,
+    select_all_on_focus: Option<bool>,
     label: Option<String>,
     placeholder: Option<String>,
     description: Option<String>,
@@ -254,6 +263,9 @@ impl NumberField {
             fixed_decimals: false,
             allow_empty: true,
             decimal_separator: '.',
+            alternate_decimal_separator: None,
+            controlled: None,
+            select_all_on_focus: None,
             label: None,
             placeholder: None,
             description: None,
@@ -282,8 +294,8 @@ impl NumberField {
 
     /// Installs a non-generic [`NumberFieldCodec`] owning live draft validity, commit formatting,
     /// bounds (`at_min`/`at_max`), and discrete stepping. Takes precedence over `min`, `max`,
-    /// `step`, `page_step`, `decimals`, `fixed_decimals`, `allow_empty`, and
-    /// `decimal_separator`.
+    /// `step`, `page_step`, `decimals`, `fixed_decimals`, `allow_empty`,
+    /// `decimal_separator`, and `alternate_decimal_separator`.
     pub fn codec(mut self, codec: impl NumberFieldCodec + 'static) -> Self {
         self.codec = Some(Rc::new(codec));
         self
@@ -355,6 +367,36 @@ impl NumberField {
     /// ASCII digits, signs (`'+'`, `'-'`), whitespace, and control characters fall back to `'.'`.
     pub fn decimal_separator(mut self, sep: char) -> Self {
         self.decimal_separator = self::spec::sanitize_decimal_separator(sep);
+        self
+    }
+
+    /// Sets an alternate decimal separator accepted during draft and commit parsing alongside
+    /// `decimal_separator` and `'.'`, without changing formatted output.
+    pub fn alternate_decimal_separator(mut self, sep: char) -> Self {
+        self.alternate_decimal_separator = self::spec::sanitize_alternate_decimal_separator(sep);
+        self
+    }
+
+    /// Binds a canonical external numeric value while leaving app-owned [`NumberFieldState`]
+    /// explicit: renders `value` while unfocused and not scrubbing, and lazily syncs state before
+    /// focus, edit, step, scrub, or assistive updates without overwriting active drafts.
+    pub fn controlled_value(mut self, value: Option<f64>) -> Self {
+        self.controlled = Some(self::controlled::Controlled::Value(value));
+        self
+    }
+
+    /// Binds canonical external text verbatim (for precision-preserving drafts or codec mode):
+    /// renders `text` while unfocused and not scrubbing, and lazily syncs state before focus,
+    /// edit, step, scrub, or assistive updates without overwriting active drafts.
+    pub fn controlled_text(mut self, text: Option<&str>) -> Self {
+        self.controlled = Some(self::controlled::Controlled::Text(text.map(str::to_owned)));
+        self
+    }
+
+    /// Selects all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus while
+    /// leaving pointer clicks to place the caret where clicked. Off by default.
+    pub fn select_all_on_focus(mut self, on: bool) -> Self {
+        self.select_all_on_focus = Some(on);
         self
     }
 
@@ -596,7 +638,7 @@ impl NumberField {
 
     /// Computes the normalized [`NumberFieldSpec`] for the current builder settings.
     pub fn spec(&self) -> NumberFieldSpec {
-        NumberFieldSpec::normalized(
+        let mut spec = NumberFieldSpec::normalized(
             self.min,
             self.max,
             self.step,
@@ -605,19 +647,27 @@ impl NumberField {
             self.fixed_decimals,
             self.allow_empty,
         )
-        .decimal_separator(self.decimal_separator)
+        .decimal_separator(self.decimal_separator);
+        if let Some(alt) = self.alternate_decimal_separator {
+            spec = spec.alternate_decimal_separator(alt);
+        }
+        spec
     }
 
     /// Consumes this builder into a [`NumberFieldWiring`] for wiring arbitrary custom slot
     /// layouts.
     pub fn wiring(self) -> NumberFieldWiring {
         let spec = self.spec();
+        let mut state = self.state;
+        if let Some(ctrl) = &self.controlled {
+            self::controlled::sync_if_idle(&mut state, ctrl, spec, self.codec.as_deref());
+        }
         let (value, at_min, at_max, a11y_bounds, a11y_step) = match &self.codec {
             Some(codec) => {
-                let eff = codec::effective_codec_text(codec.as_ref(), &self.state);
+                let eff = codec::effective_codec_text(codec.as_ref(), &state);
                 let eff_ref = eff.as_deref();
                 let projected =
-                    codec::project_f64(codec.as_ref(), self.state.committed_text.as_deref());
+                    codec::project_f64(codec.as_ref(), state.committed_text.as_deref());
                 let bounds = codec
                     .range_f64()
                     .filter(|&(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi)
@@ -626,17 +676,20 @@ impl NumberField {
                 (projected, codec.at_min(eff_ref), codec.at_max(eff_ref), bounds, step)
             }
             None => (
-                self.state.value,
-                spec.at_min(&self.state),
-                spec.at_max(&self.state),
+                state.value,
+                spec.at_min(&state),
+                spec.at_max(&state),
                 spec.finite_bounds(),
                 Some(spec.step),
             ),
         };
-        let invalid = (self.invalid || self.state.is_invalid()) && !self.disabled;
+        let invalid = (self.invalid || state.is_invalid()) && !self.disabled;
         NumberFieldWiring {
             spec,
             codec: self.codec,
+            display_edit: state.edit,
+            controlled: self.controlled,
+            select_all_on_focus: self.select_all_on_focus,
             value,
             a11y_bounds,
             a11y_step,
@@ -668,14 +721,15 @@ impl NumberField {
     /// returns the wired `role="spinbutton"` input element directly; otherwise composes the wired
     /// slots into `container` (defaulting to an unstyled `row()`).
     pub fn build(mut self) -> El {
-        let input = self.input.take().unwrap_or_else(|| {
-            text_input(self.state.edit(), TextStyle::new(14.0, 400.0)).single_line().key("input")
-        });
+        let custom_input = self.input.take();
         let scrub_target = self.scrub_target.take();
         let dec = self.decrement_button.take();
         let inc = self.increment_button.take();
         let container = self.container.take();
         let wiring = self.wiring();
+        let input = custom_input.unwrap_or_else(|| {
+            text_input(wiring.display_edit(), TextStyle::new(14.0, 400.0)).single_line().key("input")
+        });
         let input = wiring.bind_input(input);
         if container.is_none() && scrub_target.is_none() && dec.is_none() && inc.is_none() {
             return wiring.bind_scrub_observer(input);
@@ -702,3 +756,7 @@ mod tests;
 #[cfg(test)]
 #[path = "codec_tests.rs"]
 mod codec_tests;
+
+#[cfg(test)]
+#[path = "controlled_tests.rs"]
+mod controlled_tests;

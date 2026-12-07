@@ -110,9 +110,16 @@ fn input_needs_sync(input: &crate::el::InputSpec, focused: bool, sync_single_lin
 }
 
 /// Pushes focus (and a secure flag) into an input's app-owned editor and mirrors it back.
-fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::States<'_>, focused: bool) -> bool {
+/// When `select_all` is true and no IME composition is active, selects the entire buffer.
+fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::States<'_>, focused: bool, select_all: bool) -> bool {
     let Some(access) = &input.access else {
         input.edit.focused = focused;
+        if select_all && !input.edit.is_composing() {
+            let len = input.edit.text.len();
+            if input.edit.anchor != 0 || input.edit.focus != len || input.edit.secondary_carets().next().is_some() {
+                input.edit.set_selection(0, len);
+            }
+        }
         input.model_flags.focused = focused;
         return false;
     };
@@ -143,6 +150,13 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
         if !focused { edit.cancel_composition(); }
         edit.break_history_group();
         changed = true;
+    }
+    if select_all && !edit.is_composing() {
+        let len = edit.text.len();
+        if edit.anchor != 0 || edit.focus != len || edit.secondary_carets().next().is_some() {
+            edit.set_selection(0, len);
+            changed = true;
+        }
     }
     input.model_flags = crate::el::InputModelFlags::of(edit);
     if edit.is_secure() {

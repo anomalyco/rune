@@ -302,6 +302,8 @@ pub struct InputSpec {
     pub(crate) spellcheck: bool,
     /// [`El::reveal_caret_on_focus`]: scroll enclosing viewports to the caret when this field gains focus.
     pub(crate) reveal_caret_on_focus: bool,
+    /// [`El::select_all_on_focus`]: select all text on keyboard, autofocus, or programmatic focus.
+    pub(crate) select_all_on_focus: bool,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
@@ -418,6 +420,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         field_menu_disabled: false,
         spellcheck: false,
         reveal_caret_on_focus: false,
+        select_all_on_focus: false,
         read_only: false,
         local_only: false,
         selection_style: None,
@@ -600,6 +603,12 @@ impl El {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.reveal_caret_on_focus = on;
         }
+        self
+    }
+    /// Select all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus; off by default.
+    /// Pointer clicks still place the caret where clicked.
+    pub fn select_all_on_focus(mut self, on: bool) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) { input.select_all_on_focus = on; }
         self
     }
     /// Called after a focused field's text changes, with the updated model available.

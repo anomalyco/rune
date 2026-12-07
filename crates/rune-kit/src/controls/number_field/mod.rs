@@ -64,6 +64,8 @@ pub struct NumberField {
     fixed_decimals: bool,
     allow_empty: bool,
     decimal_separator: char,
+    alternate_decimal_separator: Option<char>,
+    controlled: Option<ControlledInput>,
     label: Option<String>,
     description: Option<String>,
     placeholder: String,
@@ -81,6 +83,7 @@ pub struct NumberField {
     invalid: bool,
     read_only: bool,
     autofocus: bool,
+    select_all_on_focus: bool,
     caret_color: Option<Color>,
     caret_blink: Option<bool>,
     caret_style: Option<CaretStyle>,
@@ -113,6 +116,8 @@ impl NumberField {
             fixed_decimals: false,
             allow_empty: true,
             decimal_separator: '.',
+            alternate_decimal_separator: None,
+            controlled: None,
             label: None,
             description: None,
             placeholder: String::new(),
@@ -130,6 +135,7 @@ impl NumberField {
             invalid: false,
             read_only: false,
             autofocus: false,
+            select_all_on_focus: false,
             caret_color: None,
             caret_blink: None,
             caret_style: None,
@@ -150,8 +156,8 @@ impl NumberField {
     }
 
     /// Installs a non-generic [`NumberFieldCodec`] for exact (non-`f64`) values. Takes precedence
-    /// over `min`, `max`, `step`, `page_step`, `decimals`, `fixed_decimals`, `allow_empty`, and
-    /// `decimal_separator`.
+    /// over `min`, `max`, `step`, `page_step`, `decimals`, `fixed_decimals`, `allow_empty`,
+    /// `decimal_separator`, and `alternate_decimal_separator`.
     pub fn codec(mut self, codec: impl NumberFieldCodec + 'static) -> Self {
         self.codec = Some(Rc::new(codec));
         self
@@ -230,6 +236,30 @@ impl NumberField {
     /// ASCII digits, signs (`'+'`, `'-'`), whitespace, and control characters fall back to `'.'`.
     pub fn decimal_separator(mut self, sep: char) -> Self {
         self.decimal_separator = sep;
+        self
+    }
+
+    /// Sets an alternate decimal separator accepted during draft and commit parsing alongside
+    /// [`Self::decimal_separator`] and `'.'`, without changing formatted output (for example,
+    /// accepting `','` from European/Turkish numpads while keeping canonical `'.'` formatting).
+    pub fn alternate_decimal_separator(mut self, sep: char) -> Self {
+        self.alternate_decimal_separator = Some(sep);
+        self
+    }
+
+    /// Binds a canonical external numeric value over the app-owned [`NumberFieldState`]: renders
+    /// `value` while unfocused and not scrubbing, and lazily syncs state before focus, edit, step,
+    /// scrub, or assistive updates without overwriting active drafts.
+    pub fn controlled_value(mut self, value: Option<f64>) -> Self {
+        self.controlled = Some(ControlledInput::Value(value));
+        self
+    }
+
+    /// Binds canonical external text verbatim over the app-owned [`NumberFieldState`]: renders
+    /// `text` while unfocused and not scrubbing, and lazily syncs state before focus, edit, step,
+    /// scrub, or assistive updates without overwriting active drafts.
+    pub fn controlled_text(mut self, text: Option<&str>) -> Self {
+        self.controlled = Some(ControlledInput::Text(text.map(str::to_owned)));
         self
     }
 
@@ -330,6 +360,14 @@ impl NumberField {
     /// opens ([`El::autofocus`](rune::El::autofocus)).
     pub fn autofocus(mut self) -> Self {
         self.autofocus = true;
+        self
+    }
+
+    /// Select all text when focused via keyboard (`Tab`), `autofocus`, or programmatic focus,
+    /// leaving pointer clicks to place the caret where clicked
+    /// ([`El::select_all_on_focus`](rune::El::select_all_on_focus)). Off by default (`false`).
+    pub fn select_all_on_focus(mut self, on: bool) -> Self {
+        self.select_all_on_focus = on;
         self
     }
 
@@ -477,6 +515,7 @@ impl NumberField {
             .fixed_decimals(self.fixed_decimals)
             .allow_empty(self.allow_empty)
             .decimal_separator(self.decimal_separator)
+            .select_all_on_focus(self.select_all_on_focus)
             .invalid(self.invalid)
             .read_only(self.read_only)
             .disabled(disabled)
@@ -493,6 +532,14 @@ impl NumberField {
         }
         if let Some(d) = self.decimals {
             h = h.decimals(d);
+        }
+        if let Some(alt) = self.alternate_decimal_separator {
+            h = h.alternate_decimal_separator(alt);
+        }
+        match &self.controlled {
+            Some(ControlledInput::Value(v)) => h = h.controlled_value(*v),
+            Some(ControlledInput::Text(t)) => h = h.controlled_text(t.as_deref()),
+            None => {}
         }
         if let Some(codec) = self.codec {
             h = h.codec_shared(codec);
@@ -537,7 +584,7 @@ impl NumberField {
             .height
             .map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
 
-        let mut field = text_input(self.state.edit(), style)
+        let mut field = text_input(wire.display_edit(), style)
             .single_line()
             .key("input")
             .grow(1.0)
@@ -676,6 +723,11 @@ impl NumberField {
     }
 }
 
+enum ControlledInput {
+    Value(Option<f64>),
+    Text(Option<String>),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_button(
     k: &Kit,
@@ -717,3 +769,7 @@ mod scrub_tests;
 #[cfg(test)]
 #[path = "codec_tests.rs"]
 mod codec_tests;
+
+#[cfg(test)]
+#[path = "controlled_tests.rs"]
+mod controlled_tests;

@@ -23,9 +23,13 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn set_focus_notifying(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool) -> (bool, bool) {
+        self.set_focus_notifying_with_select(app, path, keyboard, keyboard)
+    }
+
+    pub(in crate::runtime) fn set_focus_notifying_with_select(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, select_all: bool) -> (bool, bool) {
         let old_path = self.kbd.focus.owned();
         let moved = old_path.as_deref() != path.as_deref();
-        let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle);
+        let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle, select_all);
         let mut cb_changed = false;
         if moved && let Some((dirty, cb_shared, mut cb_tx)) = self.notify_focus_change(app, old_path.as_deref(), None) {
             cb_changed = dirty;
@@ -105,7 +109,7 @@ impl RuntimeCore {
         Some((dirty, shared_dirty, out))
     }
 
-    pub(super) fn set_focus_entry(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, pass: focus_machine::FocusPass) -> bool {
+    pub(super) fn set_focus_entry(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, pass: focus_machine::FocusPass, select_all: bool) -> bool {
         let (keep_entry, sync_all) = pass.flags();
         self.edit.on_input_focus_change(path.as_deref());
         let moved = self.kbd.focus.path() != path.as_deref();
@@ -161,13 +165,15 @@ impl RuntimeCore {
             if !sync_all && !endpoint {
                 return false;
             }
+            let select_now = moved && focused && select_all && input.select_all_on_focus;
             let do_sync = (moved && !sync_all && endpoint)
                 || flags_need_sync
+                || select_now
                 || input_needs_sync(input, focused, focused || input.edit.is_secure());
             if !do_sync {
                 return false;
             }
-            let did = sync_input_focus(input, app.states(), focused);
+            let did = sync_input_focus(input, app.states(), focused, select_now);
             if input.access.is_some() {
                 if let Some((last, seen_gen)) = synced_inputs.get_mut(p) {
                     *last = desired;

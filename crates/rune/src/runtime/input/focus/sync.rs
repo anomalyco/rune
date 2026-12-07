@@ -140,20 +140,31 @@ impl RuntimeCore {
         let drop_return = (restore.is_none() && restore_suppressed)
             || (asked.is_none() && return_suppressed);
         let keep_focus = !blurred && !drop_return;
-        let next = requested.clone().find(|&(p, edit)| newly_requested(p, edit))
+        let kbd_active = self.kbd.focus.keyboard();
+        let next_with_select = requested.clone().find(|&(p, edit)| newly_requested(p, edit))
             .or_else(|| virtual_req().filter(|&(p, edit)| newly_requested(p, edit)).min_by_key(|&(p, _)| p))
-            .map(|(p, _)| p.to_owned())
-            .or_else(|| asked.as_ref().map(|(p, ..)| p.clone()))
-            .or_else(|| restore.as_ref().map(|(p, _)| p.clone()))
-            .or_else(|| entered.clone())
+            .map(|(p, _)| (p.to_owned(), true))
+            .or_else(|| asked.as_ref().map(|(p, _, ring, ask)| {
+                let sel = match ask {
+                    crate::el::FocusAsk::Focus | crate::el::FocusAsk::WhenShown => true,
+                    crate::el::FocusAsk::Return => *ring || kbd_active,
+                };
+                (p.clone(), sel)
+            }))
+            .or_else(|| restore.as_ref().map(|(p, _)| (p.clone(), kbd_active)))
+            .or_else(|| entered.clone().map(|p| (p, true)))
             .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| nodes.iter().enumerate().any(|(j, n)| &n.path == p
                 && (self.takes_focus(n) || (!n.focus.disabled && !n.focus.opt_out && n.input.as_ref().is_some_and(|i| i.edit.focused)))
                 && (node_sized(nodes, j) || n.input.is_some())
                 && node_visible(nodes, j)
                 && !ancestor_disabled(nodes, j))
-                || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused))).flatten())
-            .or_else(|| keep_focus.then(|| requested.into_iter().next().or_else(|| virtual_req().min_by_key(|&(p, _)| p)).map(|(p, _)| p.to_owned())).flatten())
-            .or_else(|| (keep_focus && !no_focus_rescue).then(|| self.focus_fallback(nodes)).flatten());
+                || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused))).flatten().map(|p| (p, false)))
+            .or_else(|| keep_focus.then(|| requested.into_iter().next().or_else(|| virtual_req().min_by_key(|&(p, _)| p)).map(|(p, _)| (p.to_owned(), false))).flatten())
+            .or_else(|| (keep_focus && !no_focus_rescue).then(|| self.focus_fallback(nodes).map(|p| (p, kbd_active))).flatten());
+        let (next, select_all) = match next_with_select {
+            Some((p, sel)) => (Some(p), sel),
+            None => (None, false),
+        };
         // State may have deleted a row. Only the new view's accessors are valid now.
         // Use the same focus path as input events, then restore the old presentation
         // tree so apply can retain its exit visuals.
@@ -170,7 +181,7 @@ impl RuntimeCore {
         let was_built = std::mem::replace(&mut self.tree.built, false);
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.nodes_replaced();
-        let mut changed = self.set_focus_entry(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry });
+        let mut changed = self.set_focus_entry(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all);
         if let Some(link) = target_link {
             match link {
                 Some(k) => self.edit.set_link_focus(k),
