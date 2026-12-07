@@ -582,7 +582,7 @@ impl RuntimeCore {
                     self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
                 } else {
                     self.scroll.wheel_lock.sync_gesture(gesture);
-                    if let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, start) {
+                    if let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, true, start) {
                         self.trackpad_pan_delta(gesture, x, y, dx, dy, ev.mods, horizontal, start);
                     }
                 }
@@ -601,7 +601,7 @@ impl RuntimeCore {
         self.scroll.wheel_lock.sync_gesture(gesture);
         // Without phases, a delta wholly on the other axis is another wheel turning (Shift let
         // go, a tilt, a second device), so it picks afresh rather than being dropped.
-        let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, start) else { return };
+        let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, false, start) else { return };
         if horizontal {
             if dx != 0.0 { self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, start); }
         } else if dy != 0.0 {
@@ -615,8 +615,10 @@ impl RuntimeCore {
 
     /// An undecided precision gesture retains its opening motion, keyed to its own attempt.
     /// Pure single-axis fractions need no slop. An outward horizontal push at an edge leaves
-    /// it undecided and drops that push, so reversing can scroll without lifting the fingers.
-    fn wheel_scroll_pick(&mut self, gesture: Attempt, ev: crate::WheelEvent, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<(bool, f32, f32)> {
+    /// it undecided and drops that push, so reversing can scroll without lifting the fingers,
+    /// unless synthesized trackpad rubber-banding can pull past that edge with no vertical
+    /// viewport in the chain to yield to.
+    fn wheel_scroll_pick(&mut self, gesture: Attempt, ev: crate::WheelEvent, phased: bool, rubber_band: bool, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<(bool, f32, f32)> {
         let (mut dx, mut dy) = shift_scroll_delta(ev);
         if let Some(h) = self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
             return Some((h, dx, dy));
@@ -632,8 +634,11 @@ impl RuntimeCore {
         }
         let across = self.wheel_x_target(ev.x, ev.y, dx, dy, start);
         if precise && dx.abs() > dy.abs() && across.is_none()
-            && self.scroll_at_axis_from(ev.x, ev.y, true, start).is_some()
+            && let Some(edge) = self.scroll_at_axis_from(ev.x, ev.y, true, start)
         {
+            if rubber_band && self.scroll_at_axis_from(ev.x, ev.y, false, start).is_none() {
+                return Some((self.scroll.wheel_lock.repick(gesture, Some(edge)), dx, dy));
+            }
             self.scroll.wheel_lock.set_owner(gesture, WheelOwner::default());
             return None;
         }

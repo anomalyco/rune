@@ -96,6 +96,50 @@ fn undecided_edge_push_can_reverse_without_lifting() {
 }
 
 #[test]
+fn horizontal_edge_chains_before_synthesized_rubber_band() {
+    use crate::{GesturePhase, WheelEvent};
+    fn nested(_: &(), _: &mut Cx<()>) -> El {
+        crate::row().key("outer").size(300.0, 100.0).scroll_x().child(
+            crate::row().key("inner").size(900.0, 100.0).scroll_x()
+                .child(crate::el().w(1200.0).h(100.0)),
+        )
+    }
+    let mut rt = Runtime::new((), nested, (300.0, 100.0), Env::default());
+    rt.frame(0.0);
+    let id = |rt: &Runtime<()>, k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+    let (outer, inner) = (id(&rt, "outer"), id(&rt, "inner"));
+    rt.core_mut().set_trackpad_momentum(true);
+
+    // Inner at left edge, outer has room: chains horizontally to outer instead of rubber-banding inner.
+    rt.scroll.scrolls.get_mut(&outer).unwrap().x.offset = 100.0;
+    rt.frame(1.0);
+    rt.wheel_event(WheelEvent::new(40.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Began));
+    assert_eq!(rt.scroll.wheel_lock.owner(), &WheelOwner::Horizontal(outer));
+    assert_eq!(rt.scroll.scrolls[&inner].x.offset, 0.0);
+    assert!((rt.scroll.scrolls[&outer].x.offset - 60.0).abs() < 0.01);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Ended));
+
+    // Both at right edge with no vertical scroller: falls back to inner for rubber-banding.
+    let (omax, imax) = (rt.scroll.scrolls[&outer].x.max, rt.scroll.scrolls[&inner].x.max);
+    rt.scroll.scrolls.get_mut(&outer).unwrap().x.offset = omax;
+    rt.scroll.scrolls.get_mut(&inner).unwrap().x.offset = imax;
+    rt.frame(1.0);
+    rt.wheel_event(WheelEvent::new(-50.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Began));
+    assert_eq!(rt.scroll.wheel_lock.owner(), &WheelOwner::Horizontal(inner));
+    assert!(rt.scroll.scrolls[&inner].x.offset > imax);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Ended));
+
+    // Without synthesized trackpad momentum, an outward push at the edge stays undecided.
+    rt.core_mut().set_trackpad_momentum(false);
+    rt.scroll.scrolls.get_mut(&outer).unwrap().x.offset = 0.0;
+    rt.scroll.scrolls.get_mut(&inner).unwrap().x.offset = 0.0;
+    rt.frame(1.0);
+    rt.wheel_event(WheelEvent::new(50.0, 0.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Began));
+    assert!(matches!(rt.scroll.wheel_lock.owner(), WheelOwner::Unpicked { .. }));
+    assert_eq!(rt.scroll.scrolls[&inner].x.offset, 0.0);
+}
+
+#[test]
 fn opening_slop_belongs_to_its_gesture_even_while_queued() {
     let mut lock = WheelLock::default();
     let first = lock.gesture;
