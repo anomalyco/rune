@@ -1,7 +1,8 @@
-//! Pure-Rust playback-state classification for macOS `AVPlayer`.
+//! Pure-Rust playback-state classification, seek-completion sequencing, and local-video stall
+//! recovery for macOS `AVPlayer`.
 //!
-//! Separated from Objective-C bindings so end-of-item detection, stall handling, and retry
-//! throttling are verified deterministically across all platforms.
+//! Separated from Objective-C bindings so end-of-item detection, exact seek deferral/retry, stall
+//! nudging/recreation, and retry throttling are verified deterministically across all platforms.
 
 use rune_core::time::Instant;
 use std::time::Duration;
@@ -9,6 +10,36 @@ use std::time::Duration;
 /// Minimum interval between re-applying `setRate` when `AVPlayer` unexpectedly drops back to
 /// `Paused` (`rate == 0`) before reaching the end of its item.
 pub(in crate::video) const RESUME_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a local video `AVPlayer` may stay frozen at one timestamp (with a positive desired
+/// rate and no in-flight seek) before nudging it with `playImmediatelyAtRate`.
+pub(in crate::video) const STALL_NUDGE_DELAY: Duration = Duration::from_millis(200);
+
+/// How long a local video `AVPlayer` may stay frozen at one timestamp (even after nudging) before
+/// tearing it down and recreating a fresh `AVPlayer` on the next pull.
+pub(in crate::video) const STALL_RECREATE_DELAY: Duration = Duration::from_millis(450);
+
+/// Maximum consecutive in-place `AVPlayer` recreations without real forward advance, bounding
+/// recovery on corrupt or unplayable files.
+pub(in crate::video) const MAX_STALL_RECREATES: u8 = 2;
+
+/// Minimum `currentTime()` or frame PTS movement (seconds) counted as playback progress.
+const STALL_PROGRESS_EPS: f64 = 1e-4;
+
+/// Cumulative advance (seconds) past the run's starting timestamp required to reset the
+/// consecutive recreate counter back to zero.
+const STALL_RESET_ADVANCE: f64 = 0.25;
+
+/// Safety cap for an uncompleted `seekToTime:completionHandler:` in case AVFoundation never runs
+/// the completion block.
+pub(in crate::video) const SEEK_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum retries for a seek interrupted by AVFoundation (`finished == false`) or an exact seek
+/// whose landed `currentTime()` drifted past tolerance.
+pub(in crate::video) const MAX_SEEK_RETRIES: u8 = 3;
+
+/// Minimum drift tolerance (seconds) when verifying an exact seek's landed `currentTime()`.
+const EXACT_SEEK_DRIFT_MIN: f64 = 0.05;
 
 /// Maximum clip length (seconds) for which an `AVPlayerItemDidPlayToEndTimeNotification` with
 /// `current == 0.0` is accepted as a genuine end rather than a stale notification arriving right
@@ -43,7 +74,7 @@ pub(in crate::video) fn classify_playback(
         return PlaybackCheck::Running;
     }
     let valid_end_notice = did_play_to_end
-        && (current > 0.0 || (duration.is_finite() && duration >= 0.0 && duration <= SHORT_CLIP_END_SECS));
+        && (current > 0.0 || (0.0..=SHORT_CLIP_END_SECS).contains(&duration));
     if valid_end_notice || near_clip_end(current, duration) {
         PlaybackCheck::Ended
     } else {
@@ -67,294 +98,201 @@ pub(in crate::video) fn resume_due(last_resume: Option<Instant>, now: Instant) -
     last_resume.is_none_or(|prev| now.saturating_duration_since(prev) >= RESUME_RETRY_INTERVAL)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::video::phases::{Event, Item, step};
-    use crate::video::turn::{Port, turn};
-    use crate::video::{Control, Kind, Meta, PlayerState};
-    use rune_core::machine::Attempt;
-
-    #[test]
-    fn classify_never_treats_waiting_or_frame_zero_pause_as_ended() {
-        // WaitingToPlayAtSpecifiedRate while starting up next to a paused player.
-        assert_eq!(classify_playback(true, false, 0.0, false, 0.0, 65.0), PlaybackCheck::Running);
-        assert_eq!(classify_playback(true, false, 1.0, false, 0.0, 65.0), PlaybackCheck::Running);
-        // Transient Paused + rate 0 at frame 0 or mid-clip asks to re-apply rate, never Restart.
-        assert_eq!(classify_playback(false, true, 0.0, false, 0.0, 65.0), PlaybackCheck::Resume);
-        assert_eq!(classify_playback(false, true, 0.0, false, 12.5, 65.0), PlaybackCheck::Resume);
-        // Playing with a positive rate is Running even if a stale end notification was set.
-        assert_eq!(classify_playback(false, false, 1.0, true, 0.0, 65.0), PlaybackCheck::Running);
-        // Stale end notification right after seeking a long clip back to 0.0 does not loop again.
-        assert_eq!(classify_playback(false, true, 0.0, true, 0.0, 65.0), PlaybackCheck::Resume);
-    }
-
-    #[test]
-    fn classify_detects_genuine_end_via_notification_or_tail_position() {
-        // Notification catches clips whose video ends slightly before container duration.
-        assert_eq!(classify_playback(false, true, 0.0, true, 63.0, 65.0), PlaybackCheck::Ended);
-        // Ultra-short clips can genuinely end while reporting current == 0.0.
-        assert_eq!(classify_playback(false, true, 0.0, true, 0.0, 0.05), PlaybackCheck::Ended);
-        // Tail fallback catches delayed notification delivery near the end of the clip.
-        assert_eq!(classify_playback(false, true, 0.0, false, 0.95, 1.0), PlaybackCheck::Ended);
-        assert_eq!(classify_playback(false, true, 0.0, false, 64.95, 65.0), PlaybackCheck::Ended);
-        assert_eq!(classify_playback(false, true, 0.0, false, 64.5, 65.0), PlaybackCheck::Resume);
-        // Indefinite/unknown/non-finite durations never falsely report near_clip_end.
-        assert!(!near_clip_end(0.0, 0.0));
-        assert!(!near_clip_end(0.0, 65.0));
-        assert!(!near_clip_end(-0.1, 65.0));
-        assert!(!near_clip_end(f64::NAN, 65.0));
-        assert!(!near_clip_end(1.0, f64::INFINITY));
-        assert!(!near_clip_end(1.0, 0.0));
-    }
-
-    #[test]
-    fn resume_retry_is_throttled() {
-        let t0 = rune_core::time::now();
-        assert!(resume_due(None, t0));
-        assert!(!resume_due(Some(t0), t0));
-        assert!(!resume_due(Some(t0), t0 + Duration::from_millis(50)));
-        assert!(resume_due(Some(t0), t0 + RESUME_RETRY_INTERVAL));
-    }
-
-    /// Scripted `Port` mirroring `macos::port::Av`'s `stopped()` behavior for two-player tests.
-    struct MockAv {
-        meta: Meta,
-        now: Instant,
-        alive: bool,
-        waiting: bool,
-        paused: bool,
-        rate: f32,
-        desired_rate: f32,
-        last_resume: Option<Instant>,
-        ended: bool,
-        current: f64,
-        item_time: f64,
-        next_frame: Option<f64>,
-        restarts: usize,
-        rate_calls: Vec<f32>,
-        pushed_pts: Vec<f64>,
-    }
-
-    impl MockAv {
-        fn new(duration: f64, now: Instant) -> Self {
-            Self {
-                meta: Meta { duration, size: Some((1194, 720)), frame: Some(1.0 / 29.97), sound: true },
-                now,
-                alive: false,
-                waiting: false,
-                paused: true,
-                rate: 0.0,
-                desired_rate: 0.0,
-                last_resume: None,
-                ended: false,
-                current: 0.0,
-                item_time: 0.0,
-                next_frame: None,
-                restarts: 0,
-                rate_calls: Vec::new(),
-                pushed_pts: Vec::new(),
-            }
-        }
-    }
-
-    impl Port for MockAv {
-        fn on_main(&mut self) -> bool { true }
-        fn take_poster(&mut self) -> Option<(Attempt, Result<Meta, String>)> { None }
-        fn show_poster(&mut self, _: &mut dyn FnMut() -> u64) -> Result<Option<f64>, String> { Ok(None) }
-        fn ask_poster(&mut self, _: f64, _: Attempt) {}
-        fn make_player(&mut self) -> Result<Instant, String> {
-            self.alive = true;
-            Ok(self.now)
-        }
-        fn drop_player(&mut self) { self.alive = false; }
-        fn unpark(&mut self) {}
-        fn item(&self) -> Item { Item::Ready }
-        fn orient(&mut self) {}
-        fn item_facts(&self) -> Meta { self.meta }
-        fn alive(&self) -> bool { self.alive }
-        fn set_muted(&mut self, _: bool) {}
-        fn set_volume(&mut self, _: f32) {}
-        fn set_output_device(&mut self, _: Option<&str>) {}
-        fn seek_to(&mut self, at: f64, _: bool) {
-            self.ended = false;
-            self.current = at;
-            self.item_time = at;
-            self.next_frame = Some(at);
-        }
-        fn snap_for_step(&mut self, _: Attempt, _: i32) -> bool { false }
-        fn step_by(&mut self, _: i32) -> bool { false }
-        fn set_rate(&mut self, rate: f32) {
-            self.desired_rate = rate.max(0.0);
-            self.last_resume = (rate > 0.0).then_some(self.now);
-            if rate > 0.0 {
-                self.ended = false;
-            } else {
-                self.paused = true;
-                self.rate = 0.0;
-            }
-            self.rate_calls.push(rate);
-        }
-        fn restart(&mut self, rate: f32) {
-            self.restarts += 1;
-            self.ended = false;
-            self.desired_rate = rate.max(0.0);
-            self.last_resume = (rate > 0.0).then_some(self.now);
-            self.current = 0.0;
-            self.item_time = 0.0;
-            // Seeking back to 0 causes AVPlayerItemVideoOutput to re-emit frame 0.
-            self.next_frame = Some(0.0);
-        }
-        fn frame(&mut self, next_id: &mut dyn FnMut() -> u64) -> (f64, Result<Option<f64>, String>) {
-            let landed = self.next_frame.take().map(|pts| {
-                let _id = next_id();
-                self.pushed_pts.push(pts);
-                pts
-            });
-            (self.item_time, Ok(landed))
-        }
-        fn current(&self) -> f64 { self.current }
-        fn stopped(&mut self) -> bool {
-            match classify_playback(
-                self.waiting,
-                self.paused,
-                self.rate,
-                self.ended,
-                self.current,
-                self.meta.duration,
-            ) {
-                PlaybackCheck::Running => {
-                    if self.ended && !self.waiting && !self.paused && self.rate > 0.0 {
-                        self.ended = false;
-                    }
-                    false
-                }
-                PlaybackCheck::Ended => true,
-                PlaybackCheck::Resume => {
-                    if self.ended {
-                        self.ended = false;
-                    }
-                    if self.desired_rate > 0.0 && resume_due(self.last_resume, self.now) {
-                        self.last_resume = Some(self.now);
-                        self.rate_calls.push(self.desired_rate);
-                    }
-                    false
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn second_player_does_not_restart_loop_on_frame_zero_while_first_stays_paused() {
-        let mut now = rune_core::time::now();
-
-        // Player 1 plays past frame 0, then pauses and stays alive with its paused state intact.
-        let mut c1 = Control { kind: Kind::Video, looping: true, ..Control::default() };
-        let mut av1 = MockAv::new(120.0, now);
-        step(&mut c1, Event::Play);
-        av1.paused = false;
-        av1.rate = 1.0;
-        av1.current = 4.2;
-        av1.item_time = 4.2;
-        av1.next_frame = Some(4.2);
-        let _ = turn(&mut c1, &mut av1, now);
-        assert_eq!(c1.state(), PlayerState::Playing);
-        assert!((c1.time - 4.2).abs() < 1e-6);
-
-        step(&mut c1, Event::Pause);
-        now += Duration::from_millis(16);
-        av1.now = now;
-        let _ = turn(&mut c1, &mut av1, now);
-        assert_eq!(c1.state(), PlayerState::Ready);
-        assert!(c1.parkable());
-        assert_eq!(c1.presented, Some(4.2));
-
-        // Player 2 (looping) is told to play while Player 1 remains paused. Simulate AVPlayer
-        // initially delivering frame 0 while reporting Paused + rate 0 (startup contention), then
-        // WaitingToPlayAtSpecifiedRate, then actually advancing after a throttled setRate retry.
-        let mut c2 = Control { kind: Kind::Video, looping: true, ..Control::default() };
-        let mut av2 = MockAv::new(65.0, now);
-        av2.paused = true;
-        av2.rate = 0.0;
-        av2.next_frame = Some(0.0);
-        step(&mut c2, Event::Play);
-        let _ = turn(&mut c2, &mut av2, now);
-
-        assert_eq!(c2.state(), PlayerState::Playing);
-        assert_eq!(av2.restarts, 0, "must not spin Effect::Restart at frame 0");
-        assert_eq!(av2.pushed_pts, vec![0.0]);
-        assert_eq!(av2.rate_calls, vec![1.0], "no immediate duplicate setRate on the same frame");
-
-        // Next 3 frames within RESUME_RETRY_INTERVAL: still no Restart, no duplicate frame 0 push.
-        for _ in 0..3 {
-            now += Duration::from_millis(16);
-            av2.now = now;
-            let _ = turn(&mut c2, &mut av2, now);
-        }
-        assert_eq!(av2.restarts, 0);
-        assert_eq!(av2.pushed_pts, vec![0.0]);
-        assert_eq!(av2.rate_calls, vec![1.0]);
-
-        // Once RESUME_RETRY_INTERVAL elapses while still Paused + rate 0, setRate(1.0) is re-issued
-        // without seeking back to 0.
-        now += RESUME_RETRY_INTERVAL;
-        av2.now = now;
-        let _ = turn(&mut c2, &mut av2, now);
-        assert_eq!(av2.restarts, 0);
-        assert_eq!(av2.rate_calls, vec![1.0, 1.0]);
-
-        // Transitions to WaitingToPlayAtSpecifiedRate: still Running, no extra retry or Restart.
-        av2.paused = false;
-        av2.waiting = true;
-        now += RESUME_RETRY_INTERVAL;
-        av2.now = now;
-        let _ = turn(&mut c2, &mut av2, now);
-        assert_eq!(av2.restarts, 0);
-        assert_eq!(av2.rate_calls, vec![1.0, 1.0]);
-
-        // Playback begins advancing past frame 0.
-        av2.waiting = false;
-        av2.rate = 1.0;
-        av2.current = 0.5;
-        av2.item_time = 0.5;
-        av2.next_frame = Some(0.5);
-        now += Duration::from_millis(16);
-        av2.now = now;
-        let _ = turn(&mut c2, &mut av2, now);
-        assert_eq!(c2.state(), PlayerState::Playing);
-        assert!((c2.time - 0.5).abs() < 1e-6);
-        assert_eq!(c2.presented, Some(0.5));
-        assert_eq!(av2.restarts, 0);
-
-        // Reaching the genuine end via AVPlayerItemDidPlayToEndTimeNotification loops cleanly once.
-        av2.paused = true;
-        av2.rate = 0.0;
-        av2.current = 64.8;
-        av2.item_time = 64.8;
-        av2.ended = true;
-        now += Duration::from_millis(16);
-        av2.now = now;
-        let _ = turn(&mut c2, &mut av2, now);
-        assert_eq!(av2.restarts, 1);
-        assert_eq!(c2.state(), PlayerState::Playing);
-        assert_eq!(c2.time, 0.0);
-
-        // Non-looping player experiencing the same startup rate == 0 never prematurely hits Ended.
-        let mut c3 = Control { kind: Kind::Video, looping: false, ..Control::default() };
-        let mut av3 = MockAv::new(65.0, now);
-        av3.paused = true;
-        av3.rate = 0.0;
-        av3.next_frame = Some(0.0);
-        step(&mut c3, Event::Play);
-        let _ = turn(&mut c3, &mut av3, now);
-        assert_eq!(c3.state(), PlayerState::Playing);
-        assert_eq!(c3.presented, Some(0.0));
-        assert_eq!(av3.restarts, 0);
-
-        // Player 1 stayed paused at its exact frame and timestamp the whole time.
-        assert_eq!(c1.state(), PlayerState::Ready);
-        assert!((c1.time - 4.2).abs() < 1e-6);
-        assert_eq!(c1.presented, Some(4.2));
-    }
-
+/// In-flight `AVPlayer` seek sequenced through `seekToTime:toleranceBefore:toleranceAfter:completionHandler:`
+/// so playback starts only once the target position lands and pre-seek frames (such as frame 0 on
+/// a freshly created `AVPlayer`) cannot prematurely clear `Settle::Seeking` or clobber `time()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::video) struct PendingSeek {
+    pub(in crate::video) seq: u64,
+    pub(in crate::video) target: f64,
+    pub(in crate::video) exact: bool,
+    pub(in crate::video) started: Instant,
+    /// Deferred positive rate to start once the seek completes.
+    pub(in crate::video) play_after: Option<f32>,
+    /// Number of retries already issued after cancellation or exact-seek drift.
+    pub(in crate::video) retries: u8,
 }
+
+/// Outcome of handling a `seekToTime:completionHandler:` callback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::video) enum SeekDecision {
+    /// Callback belongs to a superseded or cancelled seek.
+    Ignore,
+    /// AVFoundation interrupted the active seek or landed short on an exact seek; re-issue it.
+    Retry { seq: u64, target: f64, exact: bool },
+    /// Seek finished cleanly (or exhausted retries); start playback at `play_after` if set.
+    Done { play_after: Option<f32> },
+}
+
+/// Evaluates a `seekToTime:completionHandler:` result against the currently tracked seek.
+pub(in crate::video) fn resolve_seek_done(
+    pending: &mut Option<PendingSeek>,
+    seq: u64,
+    finished: bool,
+    current: f64,
+    duration: f64,
+    frame_duration: Option<f64>,
+    now: Instant,
+) -> SeekDecision {
+    let Some(active) = pending.as_mut() else {
+        return SeekDecision::Ignore;
+    };
+    if active.seq != seq {
+        return SeekDecision::Ignore;
+    }
+    let clamped = if duration.is_finite() && duration > 0.0 {
+        active.target.clamp(0.0, duration)
+    } else {
+        active.target.max(0.0)
+    };
+    let drift_tol = frame_duration
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or(0.0)
+        .max(EXACT_SEEK_DRIFT_MIN);
+    let drifted = active.exact && finished && current.is_finite() && (clamped - current).abs() > drift_tol;
+    if (!finished || drifted) && active.retries < MAX_SEEK_RETRIES {
+        active.retries += 1;
+        active.started = now;
+        return SeekDecision::Retry { seq: active.seq, target: clamped, exact: active.exact };
+    }
+    let play_after = active.play_after;
+    *pending = None;
+    SeekDecision::Done { play_after }
+}
+
+/// Clears a stuck `PendingSeek` after [`SEEK_SETTLE_TIMEOUT`] and returns any deferred playback
+/// rate so a dropped AVFoundation completion handler cannot stall playback indefinitely.
+pub(in crate::video) fn expire_pending_seek(pending: &mut Option<PendingSeek>, now: Instant) -> Option<f32> {
+    let expired = pending
+        .as_ref()
+        .is_some_and(|p| now.saturating_duration_since(p.started) >= SEEK_SETTLE_TIMEOUT);
+    if !expired {
+        return None;
+    }
+    pending.take().and_then(|p| p.play_after)
+}
+
+/// Recovery step requested by [`StallTracker`] when a local video `AVPlayer` fails to advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::video) enum StallAction {
+    None,
+    /// Re-apply `playImmediatelyAtRate` without tearing down the player.
+    Nudge,
+    /// Tear down the wedged `AVPlayer` and rebuild it on the next display-link pull.
+    Recreate,
+}
+
+/// Inputs sampled on one turn for [`StallTracker::observe`].
+#[derive(Clone, Copy, Debug)]
+pub(in crate::video) struct StallSample {
+    pub(in crate::video) is_local_video: bool,
+    pub(in crate::video) desired_rate: f32,
+    pub(in crate::video) current: f64,
+    pub(in crate::video) duration: f64,
+    pub(in crate::video) did_play_to_end: bool,
+    pub(in crate::video) now: Instant,
+}
+
+/// Detects silent local-video `AVPlayer` stalls where the player reports `Playing`,
+/// `WaitingToPlayAtSpecifiedRate`, or `Paused` while `currentTime()` stays frozen at its start or
+/// mid-clip timestamp (for instance after a handoff from another video on macOS).
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::video) struct StallTracker {
+    anchor: Option<(f64, Instant)>,
+    run_start: Option<f64>,
+    nudged: bool,
+    recreates: u8,
+}
+
+impl StallTracker {
+    pub(in crate::video) fn recreates(self) -> u8 {
+        self.recreates
+    }
+
+    pub(in crate::video) fn set_recreates(&mut self, count: u8) {
+        self.recreates = count.min(MAX_STALL_RECREATES);
+    }
+
+    /// Starts (or restarts) tracking a live playback run from `current` at `now`.
+    pub(in crate::video) fn note_start(&mut self, current: f64, now: Instant) {
+        let pos = if current.is_finite() { current.max(0.0) } else { 0.0 };
+        self.anchor = Some((pos, now));
+        self.run_start = Some(pos);
+        self.nudged = false;
+    }
+
+    /// Clears the current stretch and recreate budget on an explicit pause.
+    pub(in crate::video) fn note_paused(&mut self) {
+        self.anchor = None;
+        self.run_start = None;
+        self.nudged = false;
+        self.recreates = 0;
+    }
+
+    /// Suspends the current stretch while a seek is in flight without resetting `recreates`.
+    pub(in crate::video) fn note_seek_started(&mut self) {
+        self.anchor = None;
+        self.nudged = false;
+    }
+
+    /// Records a newly presented pixel buffer PTS. Duplicate re-emissions at the same timestamp
+    /// (such as frame 0) do not count as progress.
+    pub(in crate::video) fn note_frame(&mut self, pts: f64, now: Instant) {
+        if !pts.is_finite() {
+            return;
+        }
+        if let Some((anchor_time, _)) = self.anchor
+            && (pts - anchor_time).abs() >= STALL_PROGRESS_EPS
+        {
+            self.anchor = Some((pts, now));
+            self.nudged = false;
+            if self.run_start.is_some_and(|start| (pts - start).abs() >= STALL_RESET_ADVANCE) {
+                self.recreates = 0;
+            }
+        }
+    }
+
+    /// Evaluates the latest playback snapshot and returns whether to nudge or recreate.
+    pub(in crate::video) fn observe(&mut self, sample: StallSample) -> StallAction {
+        if !sample.is_local_video
+            || sample.desired_rate <= 0.0
+            || !sample.current.is_finite()
+            || sample.did_play_to_end
+            || near_clip_end(sample.current, sample.duration)
+            || (sample.duration.is_finite() && sample.duration > 0.0 && sample.duration <= SHORT_CLIP_END_SECS)
+        {
+            return StallAction::None;
+        }
+        let Some((anchor_time, anchor_at)) = self.anchor else {
+            self.note_start(sample.current, sample.now);
+            return StallAction::None;
+        };
+        if (sample.current - anchor_time).abs() >= STALL_PROGRESS_EPS {
+            self.anchor = Some((sample.current, sample.now));
+            self.nudged = false;
+            if self.run_start.is_some_and(|start| (sample.current - start).abs() >= STALL_RESET_ADVANCE) {
+                self.recreates = 0;
+            }
+            return StallAction::None;
+        }
+        let scale = 1.0 / f64::from(sample.desired_rate.clamp(0.01, 1.0));
+        let nudge_delay = Duration::from_secs_f64(STALL_NUDGE_DELAY.as_secs_f64() * scale);
+        let recreate_delay = Duration::from_secs_f64(STALL_RECREATE_DELAY.as_secs_f64() * scale);
+        let elapsed = sample.now.saturating_duration_since(anchor_at);
+        if elapsed >= recreate_delay && self.recreates < MAX_STALL_RECREATES {
+            self.recreates += 1;
+            self.anchor = None;
+            self.nudged = false;
+            return StallAction::Recreate;
+        }
+        if !self.nudged && elapsed >= nudge_delay {
+            self.nudged = true;
+            return StallAction::Nudge;
+        }
+        StallAction::None
+    }
+}
+
+#[cfg(test)]
+#[path = "playback_tests.rs"]
+mod tests;

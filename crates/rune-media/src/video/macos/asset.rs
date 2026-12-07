@@ -156,6 +156,21 @@ pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kin
     }
 }
 
+/// Whether `player_asset` opens a local filesystem file (or a locally decoded temp WAV), where
+/// `AVPlayer` has no network stream to buffer.
+pub(super) fn is_local(source: &MediaSource, decoded: &Decoded) -> bool {
+    #[cfg(feature = "ogg-audio")]
+    if matches!(decoded.get(), Some(Ok(Some(_)))) {
+        return true;
+    }
+    #[cfg(not(feature = "ogg-audio"))]
+    let Decoded = decoded;
+    match source {
+        MediaSource::File(_) => true,
+        MediaSource::Url(url) => url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:"),
+    }
+}
+
 /// The asset a player opens: the decoded WAV once there is one.
 pub(super) fn player_asset(source: &MediaSource, headers: &[(String, String)], decoded: &Decoded) -> Result<Retained<AVURLAsset>, String> {
     #[cfg(feature = "ogg-audio")]
@@ -202,6 +217,11 @@ fn fetch(source: &MediaSource, headers: &[(String, String)]) -> Result<Vec<u8>, 
         return Err(format!("HTTP {status}"));
     }
     Ok(data.to_vec())
+}
+
+/// Whether `t` is valid and finite (neither invalid, indefinite, nor infinite; `CMTIME_IS_NUMERIC`).
+pub(super) fn is_numeric(t: CMTime) -> bool {
+    t.flags.contains(CMTimeFlags::Valid) && !t.flags.intersects(CMTimeFlags::ImpliedValueFlagsMask)
 }
 
 pub(super) fn seconds(t: CMTime) -> f64 {
@@ -270,6 +290,14 @@ fn track_frame_duration(track: &objc2_av_foundation::AVAssetTrack) -> Option<f64
     // SAFETY: `track` is a live `AVAssetTrack` retained from `tracksWithMediaType`.
     let nominal = f64::from(unsafe { track.nominalFrameRate() });
     (nominal.is_finite() && nominal > 0.0).then(|| 1.0 / nominal)
+}
+
+/// Container duration in seconds from the asset header, used as a fallback if
+/// `AVPlayerItem.duration` is still `kCMTimeIndefinite` on the first `ReadyToPlay` frame.
+#[allow(deprecated)] // As `meta`: fallback once the item is already ready to play.
+pub(super) fn asset_duration(asset: &AVAsset) -> f64 {
+    // SAFETY: `asset` is a live `AVAsset` accessed after its player item reached `ReadyToPlay`.
+    seconds(unsafe { asset.duration() })
 }
 
 /// Nominal seconds per video frame from the first video track (`minFrameDuration`, else

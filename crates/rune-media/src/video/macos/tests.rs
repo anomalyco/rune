@@ -490,3 +490,90 @@ fn cgimage_wide_gamut_preserves_display_p3_in_rgba_and_bgra() {
         assert_eq!(asset::bgra(img).unwrap().color.gamut, ColorGamut::DisplayP3);
     });
 }
+/// Paused videos in `Stage::Loading` with a queued resume seek (from `Event::PlayerMade`),
+/// paused videos with an in-flight seek started while playing, and stale paused seeks past
+/// `SEEK_PATIENCE` are all evictable without stranding live `AVPlayer` instances, while a fresh
+/// user-initiated paused seek stays protected. Drawing a different paused video drains other
+/// paused video players without removing the caller itself from `PARKED`.
+#[test]
+fn evictable_and_keeping_self_cover_resume_seeks_and_scroll_dwell() {
+    use crate::video::phases::{Event, Item, SEEK_PATIENCE, step};
+    use crate::video::{Meta, Pending, Seek};
+
+    let _only = crate::video::tests::PARKED_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = rune_core::time::now();
+    let sample_meta = Meta { duration: 1.0, size: Some((64, 36)), frame: Some(0.25), sound: false };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
+
+    // 1. Paused while Stage::Loading with a pending resume seek queued by Event::PlayerMade.
+    let loading_resume = Player::file(&path);
+    {
+        let mut c = loading_resume.shared.ctl.lock().unwrap();
+        c.open(Ok(sample_meta));
+        c.time = 0.6;
+        step(&mut c, Event::PlayerMade { created: now });
+        assert_eq!(c.pending, Some(Pending::Seek(Seek::exact(0.6))));
+        assert!(evictable_with(&c, false, now), "loading-paused video with resume seek must be evictable");
+    }
+
+    // 2. Ready paused with an in-flight Settle::Seeking: evictable when started from play or expired.
+    let ready_seeking = Player::file(&path);
+    {
+        let mut c = ready_seeking.shared.ctl.lock().unwrap();
+        c.open(Ok(sample_meta));
+        step(&mut c, Event::PlayerMade { created: now });
+        step(&mut c, Event::Item { item: Item::Ready, now });
+        step(&mut c, Event::Seek { to: 0.5, exact: true });
+        step(&mut c, Event::Reconcile { now });
+        assert!(c.pending.is_none());
+        assert!(c.is_seeking());
+        assert!(!evictable_with(&c, false, now), "fresh paused seek stays protected");
+        assert!(evictable_with(&c, true, now), "seek started while playing is evictable once paused");
+        assert!(
+            evictable_with(&c, false, now + SEEK_PATIENCE + Duration::from_millis(1)),
+            "abandoned off-screen paused seek becomes evictable past SEEK_PATIENCE"
+        );
+    }
+
+    // 3. `take_other_parked_videos_keeping_self` drains off-screen paused clips while keeping
+    // the paused caller itself registered in PARKED.
+    let offscreen = Player::file(&path);
+    {
+        let mut c = offscreen.shared.ctl.lock().unwrap();
+        c.open(Ok(sample_meta));
+        step(&mut c, Event::PlayerMade { created: now });
+        step(&mut c, Event::Item { item: Item::Ready, now });
+        step(&mut c, Event::Framed { shown: 0.25 });
+        c.time = 0.25;
+    }
+    let onscreen = Player::file(&path);
+    {
+        let mut c = onscreen.shared.ctl.lock().unwrap();
+        c.open(Ok(sample_meta));
+        step(&mut c, Event::PlayerMade { created: now });
+        step(&mut c, Event::Item { item: Item::Ready, now });
+        step(&mut c, Event::Framed { shown: 0.0 });
+    }
+    assert!(parked_with(&offscreen.shared).is_empty());
+    assert!(parked_with(&loading_resume.shared).is_empty());
+    assert!(parked_with(&onscreen.shared).is_empty());
+
+    let released = take_other_parked_videos_keeping_self(&onscreen.shared);
+    assert_eq!(released.len(), 2, "both offscreen ready-paused and loading-resume videos drain");
+    assert!(released.iter().any(|r| Arc::ptr_eq(r, &offscreen.shared)));
+    assert!(released.iter().any(|r| Arc::ptr_eq(r, &loading_resume.shared)));
+    assert!(!released.iter().any(|r| Arc::ptr_eq(r, &onscreen.shared)));
+
+    // Evicting `loading_resume` preserves its resume time and pending seek intact.
+    step(&mut loading_resume.shared.ctl.lock().unwrap(), Event::Parked);
+    assert!((loading_resume.time() - 0.6).abs() < 1e-6);
+    assert_eq!(loading_resume.shared.ctl.lock().unwrap().pending, Some(Pending::Seek(Seek::exact(0.6))));
+
+    // `onscreen` stayed in PARKED, so a third video drains it.
+    let incoming = Player::file(&path);
+    let released_onscreen = take_other_parked_videos(&incoming.shared);
+    assert_eq!(released_onscreen.len(), 1);
+    assert!(Arc::ptr_eq(&released_onscreen[0], &onscreen.shared));
+}

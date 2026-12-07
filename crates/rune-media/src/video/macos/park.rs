@@ -2,8 +2,9 @@
 //! and evicts the oldest without dropping clip owners while holding the pool lock.
 
 use crate::lock::lock;
-use crate::video::phases::{Event, step};
+use crate::video::phases::{Event, SEEK_PATIENCE, Settle, Stage, step};
 use crate::video::{Control, Kind, Shared};
+use rune_core::time::Instant;
 use std::sync::{Arc, Mutex, Weak};
 
 /// Paused players that keep a native player (and its decoder) for a quick resume. Older paused
@@ -14,12 +15,37 @@ const PARKED_PLAYERS: usize = 4;
 static PARKED: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
 /// Whether a clip holds a paused native player that can be parked or evicted without interrupting
-/// playback, an active seek/step, or a pending position edit.
-pub(super) fn evictable(c: &Control) -> bool {
-    if c.pending.is_some() {
+/// active playback or a fresh user-initiated paused seek/step.
+///
+/// - Paused videos in `Stage::Loading` are always evictable — even when `c.pending` carries a
+///   resume seek queued by `Event::PlayerMade` — because `Event::Parked` preserves both `c.time`
+///   and `c.pending` for the next play or poster pull.
+/// - Paused videos in `Stage::Ready` with an in-flight `Settle::Seeking` are evictable when the
+///   seek started while playing (`seek_from_play`, e.g. a resume seek or loop restart interrupted
+///   by scrolling off-screen) or once it ages past [`SEEK_PATIENCE`].
+pub(in crate::video) fn evictable_with(c: &Control, seek_from_play: bool, now: Instant) -> bool {
+    if c.playing() || !c.stage.has_player() {
         return false;
     }
-    c.parkable() || (c.kind == Kind::Video && c.stage.has_player() && !c.stage.ready() && !c.playing())
+    if c.kind != Kind::Video {
+        return c.pending.is_none() && c.parkable();
+    }
+    match c.stage {
+        Stage::Loading { .. } => true,
+        Stage::Ready { settle, .. } => {
+            if c.pending.is_some() {
+                return false;
+            }
+            match settle {
+                Settle::Still | Settle::Holding { .. } => true,
+                Settle::Seeking { since, .. } => {
+                    seek_from_play || now.saturating_duration_since(since) > SEEK_PATIENCE
+                }
+                Settle::Snapping { since, .. } => now.saturating_duration_since(since) > SEEK_PATIENCE,
+            }
+        }
+        Stage::Unasked | Stage::Poster | Stage::Bare => false,
+    }
 }
 
 pub(super) fn unpark(shared: &Arc<Shared>) {
@@ -28,30 +54,43 @@ pub(super) fn unpark(shared: &Arc<Shared>) {
 
 /// Keep at most `PARKED_PLAYERS` paused players; release the oldest. Main thread only.
 pub(super) fn park(shared: &Arc<Shared>) {
-    release_clips(parked_with(shared));
+    release_clips(parked_with(shared), rune_core::time::now());
 }
 
-/// Releases every parked, paused video player other than `active` before `active` creates or
-/// starts its native player. Main thread only; call with no clip locks held.
+/// Releases every parked, paused video player other than `active` and removes `active` from
+/// `PARKED` (used when `active` is starting or playing). Main thread only; call with no clip
+/// locks held.
 ///
 /// Keeping another paused `AVPlayer` + `AVPlayerItemVideoOutput` live on macOS can leave a newly
 /// started video player stuck at frame 0. Each released clip retains its last presented frame on
 /// its `NativeSurface`, its position, and its metadata, and recreates its `AVPlayer` on resume.
-/// Actively playing clips, clips with an in-flight seek/step, audio clips, and `active` itself are
-/// left untouched.
+/// Actively playing clips, clips with a fresh paused seek/step, audio clips, and `active` itself
+/// are left untouched.
 pub(super) fn release_other_videos(active: &Arc<Shared>) {
-    release_clips(take_other_parked_videos(active));
+    let now = rune_core::time::now();
+    release_clips(take_other_parked_videos_inner(active, true, now), now);
 }
 
-fn release_clips(clips: Vec<Arc<Shared>>) {
+/// Releases every parked, paused video player other than `active` while keeping `active` itself
+/// registered in `PARKED` if it is already parked. Called when a different paused video scrolls
+/// on screen or preloads so an off-screen video's `AVPlayer` starts async CoreMedia teardown
+/// immediately (for example during a visibility dwell before `play()`) without disturbing a
+/// single paused video being scrubbed or stepped on its own.
+pub(super) fn release_other_videos_keeping_self(active: &Arc<Shared>) {
+    let now = rune_core::time::now();
+    release_clips(take_other_parked_videos_inner(active, false, now), now);
+}
+
+fn release_clips(clips: Vec<Arc<Shared>>, now: Instant) {
     for clip in clips {
         // A video's last frame stays on its surface; resuming recreates the player. Re-check
-        // `evictable` under the clip's own locks so a concurrent `play()` or `seek()` is never
-        // torn down mid-flight.
+        // `evictable_with` under the clip's own locks (always `native` before `ctl`) so a
+        // concurrent `play()` or paused `seek()` is never torn down mid-flight.
         let player = {
             let mut native = lock(&clip.native);
+            let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
             let mut ctl = lock(&clip.ctl);
-            if !evictable(&ctl) {
+            if !evictable_with(&ctl, seek_from_play, now) {
                 continue;
             }
             step(&mut ctl, Event::Parked);
@@ -63,7 +102,18 @@ fn release_clips(clips: Vec<Arc<Shared>>) {
 
 /// Removes `active` from `PARKED` and drains every other parked, currently evictable video clip
 /// for release outside the pool lock. Never drops an upgraded clip owner while `PARKED` is held.
+#[cfg(test)]
 pub(in crate::video) fn take_other_parked_videos(active: &Arc<Shared>) -> Vec<Arc<Shared>> {
+    take_other_parked_videos_inner(active, true, rune_core::time::now())
+}
+
+/// Drains every other parked, currently evictable video clip while leaving `active` parked.
+#[cfg(test)]
+pub(in crate::video) fn take_other_parked_videos_keeping_self(active: &Arc<Shared>) -> Vec<Arc<Shared>> {
+    take_other_parked_videos_inner(active, false, rune_core::time::now())
+}
+
+fn take_other_parked_videos_inner(active: &Arc<Shared>, remove_active: bool, now: Instant) -> Vec<Arc<Shared>> {
     let mut parked = lock(&PARKED);
     if parked.is_empty() {
         return Vec::new();
@@ -76,7 +126,7 @@ pub(in crate::video) fn take_other_parked_videos(active: &Arc<Shared>) -> Vec<Ar
                 held.push(clip);
                 #[cfg(test)]
                 kept();
-                return false;
+                return !remove_active;
             }
             if clip.kind != Kind::Video {
                 let keep = match clip.ctl.try_lock() {
@@ -93,13 +143,21 @@ pub(in crate::video) fn take_other_parked_videos(active: &Arc<Shared>) -> Vec<Ar
                 DropFromList,
                 Keep,
             }
-            let action = match clip.ctl.try_lock() {
-                Ok(c) if evictable(&c) => Action::Release,
-                Ok(c) if c.playing() => Action::DropFromList,
-                // Seeking/stepping (`!evictable && !playing`) or currently locked higher up on
-                // this stack / on another thread: leave parked so it is neither torn down
-                // mid-turn nor forgotten.
-                Ok(_) | Err(_) => Action::Keep,
+            // Match the crate lock order (`native` before `ctl`), using only `try_lock` while
+            // `PARKED` is held so we never block or deadlock against a thread editing the clip.
+            let action = match clip.native.try_lock() {
+                Ok(native) => {
+                    let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
+                    match clip.ctl.try_lock() {
+                        Ok(c) if evictable_with(&c, seek_from_play, now) => Action::Release,
+                        Ok(c) if c.playing() => Action::DropFromList,
+                        Ok(c) if !c.stage.has_player() => Action::DropFromList,
+                        // Fresh paused seek/step or currently locked: leave parked so it is
+                        // neither torn down mid-turn nor forgotten.
+                        Ok(_) | Err(_) => Action::Keep,
+                    }
+                }
+                Err(_) => Action::Keep,
             };
             let keep = match action {
                 Action::Release => {

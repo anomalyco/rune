@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use super::playback::{self, PlaybackCheck};
+use super::playback::{self, PendingSeek, PlaybackCheck, StallAction, StallSample};
 use super::{Decoded, Native, Objects, Player, asset, park};
 use crate::lock::lock;
 use crate::native_surface::macos::PixelBuffer;
@@ -11,26 +11,34 @@ use crate::video::phases::Item;
 use crate::video::turn::Port;
 use crate::video::{Kind, MediaSource, Meta, Shared};
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{AnyThread, MainThreadMarker, msg_send};
 use objc2_av_foundation::{
     AVPlayer, AVPlayerActionAtItemEnd, AVPlayerItem, AVPlayerItemDidPlayToEndTimeNotification,
     AVPlayerItemStatus, AVPlayerItemVideoOutput, AVPlayerTimeControlStatus,
 };
-use rune_core::main_queue::on_main;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_video::{
-    CVGetCurrentHostTime, CVGetHostClockFrequency, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVGetCurrentHostTime, CVGetHostClockFrequency, kCVPixelBufferIOSurfacePropertiesKey,
+    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSDictionary, NSString};
 use rune_core::machine::Attempt;
+use rune_core::main_queue::on_main;
 use rune_core::time::Instant;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-fn create_player(source: &MediaSource, headers: &[(String, String)], kind: Kind, decoded: &Decoded, mtm: MainThreadMarker) -> Result<Objects, String> {
+fn create_player(
+    source: &MediaSource,
+    headers: &[(String, String)],
+    kind: Kind,
+    decoded: &Decoded,
+    mtm: MainThreadMarker,
+) -> Result<(Objects, bool), String> {
+    let is_local = asset::is_local(source, decoded);
     let asset = asset::player_asset(source, headers, decoded)?;
     // SAFETY: `asset` is a live `AVURLAsset` and `mtm` proves we are on the main thread.
     let item = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
@@ -40,7 +48,11 @@ fn create_player(source: &MediaSource, headers: &[(String, String)], kind: Kind,
         // SAFETY: the three `kCVPixelBuffer*` keys are immutable static `CFString` constants and values are live `CFType`s.
         let attributes = unsafe {
             CFDictionary::<CFString, CFType>::from_slices(
-                &[kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey],
+                &[
+                    kCVPixelBufferPixelFormatTypeKey,
+                    kCVPixelBufferIOSurfacePropertiesKey,
+                    kCVPixelBufferMetalCompatibilityKey,
+                ],
                 &[format.as_ref(), AsRef::<CFType>::as_ref(&*empty), CFBoolean::new(true).as_ref()],
             )
         };
@@ -48,7 +60,10 @@ fn create_player(source: &MediaSource, headers: &[(String, String)], kind: Kind,
         let attributes = unsafe { &*(CFRetained::as_ptr(&attributes).as_ptr() as *const NSDictionary<NSString, AnyObject>) };
         // SAFETY: `attributes` is a valid pixel-buffer dictionary, `output` is freshly allocated, and `item` is a live `AVPlayerItem` on the main thread.
         unsafe {
-            let output = AVPlayerItemVideoOutput::initWithPixelBufferAttributes(AVPlayerItemVideoOutput::alloc(), Some(attributes));
+            let output = AVPlayerItemVideoOutput::initWithPixelBufferAttributes(
+                AVPlayerItemVideoOutput::alloc(),
+                Some(attributes),
+            );
             output.setSuppressesPlayerRendering(true);
             item.addOutput(&output);
             output
@@ -58,9 +73,16 @@ fn create_player(source: &MediaSource, headers: &[(String, String)], kind: Kind,
     let player = unsafe { AVPlayer::playerWithPlayerItem(Some(&item), mtm) };
     // SAFETY: `player` is a live `AVPlayer` on the main thread; `Pause` is valid for `AVPlayer`.
     unsafe { player.setActionAtItemEnd(AVPlayerActionAtItemEnd::Pause) };
+    if is_local {
+        // Local files have no network stream to buffer; disabling AVFoundation's buffering-rate
+        // stall heuristic stops newly started players (especially with `AVPlayerItemVideoOutput`
+        // and no `AVPlayerLayer`) from sitting in `WaitingToPlayAtSpecifiedRate` at frame 0.
+        // SAFETY: `player` is a live `AVPlayer` on the main thread (supported macOS 10.12+).
+        unsafe { player.setAutomaticallyWaitsToMinimizeStalling(false) };
+    }
     let ended = Arc::new(AtomicBool::new(false));
     let end_observer = observe_end(&item, Arc::clone(&ended));
-    Ok(Objects { player, item, output, end_observer, ended })
+    Ok((Objects { player, item, output, end_observer, ended }, is_local))
 }
 
 fn observe_end(item: &AVPlayerItem, ended: Arc<AtomicBool>) -> Option<Retained<AnyObject>> {
@@ -86,29 +108,79 @@ fn observe_end(item: &AVPlayerItem, ended: Arc<AtomicBool>) -> Option<Retained<A
     }
 }
 
-/// Pauses `AVPlayer`, unregisters its end-of-item observer, detaches its video output and current
-/// item so AVFoundation immediately releases decoder/audio resources, and drops `objects`.
+/// Starts or resumes `AVPlayer` at a positive `rate`. Local files use `playImmediatelyAtRate:`
+/// so CoreMedia switches straight to `Playing` instead of waiting on buffering-rate evaluation;
+/// remote URLs use `setRate:` so streaming still buffers smoothly. Main thread only.
+pub(super) fn start_native_playback(player: &AVPlayer, rate: f32, is_local: bool) {
+    // SAFETY: `player` is a live `AVPlayer` accessed on the main thread and `rate > 0.0`.
+    unsafe {
+        if is_local {
+            player.playImmediatelyAtRate(rate);
+        } else {
+            player.setRate(rate);
+        }
+    }
+}
+
+/// Issues an asynchronous `AVPlayer` seek with a completion handler routed back to the main queue
+/// (even when AVFoundation invokes the block synchronously, avoiding recursive mutex locks).
+pub(super) fn issue_seek(shared: &Arc<Shared>, player: &AVPlayer, seq: u64, at: f64, exact: bool) {
+    let clip = Arc::downgrade(shared);
+    let done = RcBlock::new(move |finished: Bool| {
+        let finished = finished.as_bool();
+        let clip = clip.clone();
+        on_main(move || {
+            if let Some(clip) = clip.upgrade() {
+                super::seek_done(&clip, seq, finished);
+            }
+        });
+    });
+    let target = asset::cm(at);
+    let tolerance = if exact { asset::zero() } else { asset::positive_infinity() };
+    // SAFETY: `player` is a live `AVPlayer` accessed on the main thread, `target` and
+    // `tolerance` are valid `CMTime` values, and `&*done` is a live sendable `RcBlock` copied by
+    // AVFoundation for `seekToTime:toleranceBefore:toleranceAfter:completionHandler:`.
+    unsafe {
+        let _: () = msg_send![
+            player,
+            seekToTime: target,
+            toleranceBefore: tolerance,
+            toleranceAfter: tolerance,
+            completionHandler: &*done
+        ];
+    }
+}
+
+/// Pauses `AVPlayer`, cancels pending prerolls/seeks/asset loading, unregisters its end-of-item
+/// observer, detaches its video output and current item inside an autorelease pool so
+/// AVFoundation releases hardware decoder and audio resources immediately, and drops `objects`.
 /// Main thread only.
 pub(super) fn release_objects(objects: Objects) {
-    if let Some(token) = &objects.end_observer
-        && let Some(center_cls) = AnyClass::get(c"NSNotificationCenter")
-    {
-        // SAFETY: `NSNotificationCenter.defaultCenter` is a process-lifetime singleton and `token`
-        // came from `observe_end`'s `addObserverForName:object:queue:usingBlock:`.
+    autoreleasepool(|_| {
+        if let Some(token) = &objects.end_observer
+            && let Some(center_cls) = AnyClass::get(c"NSNotificationCenter")
+        {
+            // SAFETY: `NSNotificationCenter.defaultCenter` is a process-lifetime singleton and `token`
+            // came from `observe_end`'s `addObserverForName:object:queue:usingBlock:`.
+            unsafe {
+                let center: Retained<AnyObject> = msg_send![center_cls, defaultCenter];
+                let _: () = msg_send![&*center, removeObserver: &**token];
+            }
+        }
+        // SAFETY: called on the main thread; `player`, `item`, and `output` are live AVFoundation objects.
         unsafe {
-            let center: Retained<AnyObject> = msg_send![center_cls, defaultCenter];
-            let _: () = msg_send![&*center, removeObserver: &**token];
+            objects.player.pause();
+            objects.player.cancelPendingPrerolls();
+            objects.item.cancelPendingSeeks();
+            if let Some(output) = &objects.output {
+                objects.item.removeOutput(output);
+            }
+            let item_asset = objects.item.asset();
+            objects.player.replaceCurrentItemWithPlayerItem(None);
+            item_asset.cancelLoading();
         }
-    }
-    // SAFETY: called on the main thread; `player`, `item`, and `output` are live AVFoundation objects.
-    unsafe {
-        objects.player.pause();
-        if let Some(output) = &objects.output {
-            objects.item.removeOutput(output);
-        }
-        objects.player.replaceCurrentItemWithPlayerItem(None);
-    }
-    drop(objects);
+        drop(objects);
+    });
 }
 
 fn can_step(item: &AVPlayerItem, frames: i32) -> bool {
@@ -138,6 +210,9 @@ pub(super) struct Av<'a> {
     poster: Option<(ByteFrame, f64)>,
     /// A poster the turn asked for, started once the control lock is released.
     pub(super) asked: Option<(f64, Attempt)>,
+    /// Set when a local video `AVPlayer` stayed frozen past `STALL_RECREATE_DELAY` so `pull()`
+    /// drops the wedged player cleanly outside clip locks and rebuilds it on the next frame.
+    pub(super) recreate: bool,
 }
 
 impl<'a> Av<'a> {
@@ -147,7 +222,7 @@ impl<'a> Av<'a> {
         mtm: Option<MainThreadMarker>,
         target: Option<(&'a NativeSurface, Instant)>,
     ) -> Self {
-        Self { shared, native, mtm, target, poster: None, asked: None }
+        Self { shared, native, mtm, target, poster: None, asked: None, recreate: false }
     }
 
     fn player(&mut self) -> &mut Player {
@@ -156,6 +231,24 @@ impl<'a> Av<'a> {
 
     fn objects(&self) -> &Objects {
         self.native.player.as_ref().unwrap().objects.as_ref().unwrap()
+    }
+
+    /// Expires a `pending_seek` that has outlived `SEEK_SETTLE_TIMEOUT` and launches any deferred
+    /// playback rate so a dropped completion handler cannot leave the player paused forever.
+    fn expire_seek_if_due(&mut self, now: Instant) {
+        let resume = {
+            let p = self.player();
+            playback::expire_pending_seek(&mut p.pending_seek, now)
+                .filter(|_| p.desired_rate > 0.0)
+                .map(|_| (p.desired_rate, p.is_local))
+        };
+        if let Some((rate, is_local)) = resume {
+            let current = self.current();
+            let p = self.player();
+            p.last_resume = Some(now);
+            p.stalls.note_start(current, now);
+            start_native_playback(&self.objects().player, rate, is_local);
+        }
     }
 }
 
@@ -184,13 +277,22 @@ impl Port for Av<'_> {
 
     fn make_player(&mut self) -> Result<Instant, String> {
         let shared = self.shared;
-        let objects = create_player(&shared.source, &shared.headers, shared.kind, &self.native.decoded, self.mtm.unwrap())?;
-        self.native.player = Some(Player::new(objects));
+        let (objects, is_local) = create_player(
+            &shared.source,
+            &shared.headers,
+            shared.kind,
+            &self.native.decoded,
+            self.mtm.unwrap(),
+        )?;
+        let mut player = Player::new(objects, is_local);
+        player.stalls.set_recreates(self.native.pending_recreates);
+        self.native.player = Some(player);
         Ok(rune_core::time::now())
     }
 
     fn drop_player(&mut self) {
         self.native.player = None;
+        self.native.pending_recreates = 0;
     }
 
     fn unpark(&mut self) {
@@ -227,10 +329,11 @@ impl Port for Av<'_> {
         // SAFETY: `item` is a live `AVPlayerItem` accessed on the main thread.
         let size = unsafe { item.presentationSize() };
         // SAFETY: `item` is a live `AVPlayerItem` accessed on the main thread.
-        let duration = asset::seconds(unsafe { item.duration() });
-        let size = (size.width >= 1.0 && size.height >= 1.0).then(|| (size.width.round() as u32, size.height.round() as u32));
-        // SAFETY: `item` is a live `AVPlayerItem` accessed on the main thread.
         let asset = unsafe { item.asset() };
+        // SAFETY: `item` is a live `AVPlayerItem` accessed on the main thread.
+        let item_duration = asset::seconds(unsafe { item.duration() });
+        let duration = if item_duration > 0.0 { item_duration } else { asset::asset_duration(&asset) };
+        let size = (size.width >= 1.0 && size.height >= 1.0).then(|| (size.width.round() as u32, size.height.round() as u32));
         let frame = (self.shared.kind == Kind::Video).then(|| asset::frame_duration(&asset)).flatten();
         Meta { duration, size, frame, sound: asset::has_sound(&asset) }
     }
@@ -256,12 +359,31 @@ impl Port for Av<'_> {
     }
 
     fn seek_to(&mut self, at: f64, exact: bool) {
-        self.player().suppress_cm = None;
+        let now = rune_core::time::now();
+        let seq = {
+            let p = self.player();
+            p.suppress_cm = None;
+            p.seek_seq = p.seek_seq.wrapping_add(1);
+            let seq = p.seek_seq;
+            let play_after = (p.desired_rate > 0.0).then_some(p.desired_rate);
+            p.last_seek_from_play = play_after.is_some();
+            p.pending_seek = Some(PendingSeek {
+                seq,
+                target: at,
+                exact,
+                started: now,
+                play_after,
+                retries: 0,
+            });
+            p.stalls.note_seek_started();
+            seq
+        };
         let o = self.objects();
         o.ended.store(false, Ordering::Release);
-        let tolerance = if exact { asset::zero() } else { asset::positive_infinity() };
-        // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread with valid `CMTime` values.
-        unsafe { o.player.seekToTime_toleranceBefore_toleranceAfter(asset::cm(at), tolerance, tolerance) };
+        // Keep AVPlayer paused while seeking so `setRate:` cannot race or preempt an exact seek.
+        // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread.
+        unsafe { o.player.pause() };
+        issue_seek(self.shared, &o.player, seq, at, exact);
     }
 
     fn snap_for_step(&mut self, attempt: Attempt, frames: i32) -> bool {
@@ -271,7 +393,13 @@ impl Port for Av<'_> {
         if !can_step(&self.objects().item, frames) {
             return false;
         }
-        self.player().suppress_cm = Some(target);
+        {
+            let p = self.player();
+            p.seek_seq = p.seek_seq.wrapping_add(1);
+            p.pending_seek = None;
+            p.last_seek_from_play = false;
+            p.suppress_cm = Some(target);
+        }
         self.objects().ended.store(false, Ordering::Release);
         let clip = Arc::downgrade(self.shared);
         let done = RcBlock::new(move |finished: Bool| {
@@ -304,10 +432,16 @@ impl Port for Av<'_> {
         if frames == 0 {
             return true;
         }
-        let o = self.objects();
-        if !can_step(&o.item, frames) {
+        if !can_step(&self.objects().item, frames) {
             return false;
         }
+        {
+            let p = self.player();
+            p.seek_seq = p.seek_seq.wrapping_add(1);
+            p.pending_seek = None;
+            p.last_seek_from_play = false;
+        }
+        let o = self.objects();
         o.ended.store(false, Ordering::Release);
         // SAFETY: `o.item` is a live `AVPlayerItem` accessed on the main thread and `canStep*` returned true.
         unsafe { o.item.stepByCount(frames as isize) };
@@ -315,62 +449,137 @@ impl Port for Av<'_> {
     }
 
     fn set_rate(&mut self, rate: f32) {
-        let p = self.player();
-        p.desired_rate = rate.max(0.0);
-        p.last_resume = (rate > 0.0).then(rune_core::time::now);
-        if rate > 0.0 {
-            p.suppress_cm = None;
+        let now = rune_core::time::now();
+        let clamped = rate.max(0.0);
+        if clamped > 0.0 {
+            let deferred = {
+                let p = self.player();
+                p.desired_rate = clamped;
+                p.suppress_cm = None;
+                if let Some(pending) = p.pending_seek.as_mut() {
+                    pending.play_after = Some(clamped);
+                    p.last_seek_from_play = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            self.objects().ended.store(false, Ordering::Release);
+            if deferred {
+                return;
+            }
+            let current = self.current();
+            let is_local = {
+                let p = self.player();
+                p.last_resume = Some(now);
+                p.stalls.note_start(current, now);
+                p.is_local
+            };
+            start_native_playback(&self.objects().player, clamped, is_local);
+        } else {
+            {
+                let p = self.player();
+                p.desired_rate = 0.0;
+                p.last_resume = None;
+                if let Some(pending) = p.pending_seek.as_mut() {
+                    pending.play_after = None;
+                }
+                p.stalls.note_paused();
+            }
+            self.native.pending_recreates = 0;
+            // SAFETY: `player` is a live `AVPlayer` accessed on the main thread.
+            unsafe { self.objects().player.pause() };
         }
-        let o = self.objects();
-        if rate > 0.0 {
-            o.ended.store(false, Ordering::Release);
-        }
-        // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread.
-        unsafe { if rate > 0.0 { o.player.setRate(rate) } else { o.player.pause() } };
     }
 
     fn restart(&mut self, rate: f32) {
-        let p = self.player();
-        p.desired_rate = rate.max(0.0);
-        p.last_resume = (rate > 0.0).then(rune_core::time::now);
-        p.suppress_cm = None;
+        let now = rune_core::time::now();
+        let clamped = rate.max(0.0);
+        let seq = {
+            let p = self.player();
+            p.desired_rate = clamped;
+            p.last_resume = None;
+            p.suppress_cm = None;
+            p.seek_seq = p.seek_seq.wrapping_add(1);
+            let seq = p.seek_seq;
+            p.last_seek_from_play = clamped > 0.0;
+            p.pending_seek = Some(PendingSeek {
+                seq,
+                target: 0.0,
+                exact: true,
+                started: now,
+                play_after: (clamped > 0.0).then_some(clamped),
+                retries: 0,
+            });
+            p.stalls.note_seek_started();
+            seq
+        };
         let o = self.objects();
         o.ended.store(false, Ordering::Release);
-        // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread with valid `CMTime` values.
-        unsafe {
-            o.player.seekToTime_toleranceBefore_toleranceAfter(asset::zero(), asset::zero(), asset::zero());
-            o.player.setRate(rate);
-        }
+        // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread.
+        unsafe { o.player.pause() };
+        issue_seek(self.shared, &o.player, seq, 0.0, true);
     }
 
     fn frame(&mut self, next_id: &mut dyn FnMut() -> u64) -> (f64, Result<Option<f64>, String>) {
-        let (surface, target) = self.target.unwrap();
-        let p = self.native.player.as_mut().unwrap();
-        let output = p.objects.as_ref().unwrap().output.as_ref().unwrap();
-        // SAFETY: `output` is a live `AVPlayerItemVideoOutput` attached to this player's item.
-        let item_time = unsafe { output.itemTimeForHostTime(host_seconds(target)) };
-        let mut shown = item_time;
-        let mut landed = Ok(None);
-        // SAFETY: `output` is a live `AVPlayerItemVideoOutput` and `item_time` came from `itemTimeForHostTime`.
-        if unsafe { output.hasNewPixelBufferForItemTime(item_time) }
-            && let Some(buffer) =
-                // SAFETY: `output` is live and `&mut shown` is a valid writable `CMTime` out-pointer.
-                unsafe { output.copyPixelBufferForItemTime_itemTimeForDisplay(item_time, &mut shown) }
-        {
-            // Discard any duplicate buffer AVFoundation re-emits at the exact `CMTime` snapped to
-            // before stepping so it neither flashes nor ends `Settle::Seeking` before the step lands.
-            let suppressed = p.suppress_cm.is_some_and(|prev| asset::same_cm(shown, prev));
-            if !suppressed {
-                p.suppress_cm = None;
-                p.shown_cm = Some(shown);
-                let id = next_id();
-                // SAFETY: AVPlayerItemVideoOutput hands out finished buffers it no longer writes.
-                let pushed = unsafe { PixelBuffer::from_raw(Retained::as_ptr(&buffer) as *mut _) }
-                    .and_then(|b| surface.push_oriented(b, id, p.orient));
-                landed = pushed.map(|_| Some(asset::seconds(shown)));
-            }
+        let now = rune_core::time::now();
+        self.expire_seek_if_due(now);
+        if let Some(pending) = self.native.player.as_ref().and_then(|p| p.pending_seek) {
+            // Leave `AVPlayerItemVideoOutput` untouched while an async seek commits so stale
+            // pre-seek frames (notably frame 0 on a freshly opened `AVPlayer`) cannot clear
+            // `Settle::Seeking` or overwrite `Control::time` before the target lands.
+            return (pending.target, Ok(None));
         }
-        (asset::seconds(item_time), landed)
+        let (surface, target) = self.target.unwrap();
+        let mut clear_recreates = false;
+        let (item_secs, landed) = {
+            let p = self.native.player.as_mut().unwrap();
+            let o = p.objects.as_ref().unwrap();
+            let output = o.output.as_ref().unwrap();
+            // SAFETY: `output` is a live `AVPlayerItemVideoOutput` attached to this player's item.
+            let raw_time = unsafe { output.itemTimeForHostTime(host_seconds(target)) };
+            let query_time = if !asset::is_numeric(raw_time) {
+                // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread.
+                let cur = unsafe { o.player.currentTime() };
+                if asset::is_numeric(cur) { cur } else { raw_time }
+            } else if asset::seconds(raw_time) <= 0.0 {
+                // SAFETY: `o.player` is a live `AVPlayer` accessed on the main thread.
+                let cur = unsafe { o.player.currentTime() };
+                if asset::is_numeric(cur) && asset::seconds(cur) > 0.0 { cur } else { raw_time }
+            } else {
+                raw_time
+            };
+            let mut shown = query_time;
+            let mut landed = Ok(None);
+            // SAFETY: `output` is a live `AVPlayerItemVideoOutput` and `query_time` is a valid `CMTime`.
+            if unsafe { output.hasNewPixelBufferForItemTime(query_time) }
+                && let Some(buffer) =
+                    // SAFETY: `output` is live and `&mut shown` is a valid writable `CMTime` out-pointer.
+                    unsafe { output.copyPixelBufferForItemTime_itemTimeForDisplay(query_time, &mut shown) }
+            {
+                // Discard any duplicate buffer AVFoundation re-emits at the exact `CMTime` snapped to
+                // before stepping so it neither flashes nor ends `Settle::Seeking` before the step lands.
+                let suppressed = p.suppress_cm.is_some_and(|prev| asset::same_cm(shown, prev));
+                if !suppressed {
+                    p.suppress_cm = None;
+                    p.last_seek_from_play = false;
+                    p.shown_cm = Some(shown);
+                    let shown_secs = asset::seconds(shown);
+                    p.stalls.note_frame(shown_secs, now);
+                    clear_recreates = p.stalls.recreates() == 0;
+                    let id = next_id();
+                    // SAFETY: AVPlayerItemVideoOutput hands out finished buffers it no longer writes.
+                    let pushed = unsafe { PixelBuffer::from_raw(Retained::as_ptr(&buffer) as *mut _) }
+                        .and_then(|b| surface.push_oriented(b, id, p.orient));
+                    landed = pushed.map(|_| Some(shown_secs));
+                }
+            }
+            (asset::seconds(query_time), landed)
+        };
+        if clear_recreates {
+            self.native.pending_recreates = 0;
+        }
+        (item_secs, landed)
     }
 
     fn current(&self) -> f64 {
@@ -380,6 +589,10 @@ impl Port for Av<'_> {
 
     fn stopped(&mut self) -> bool {
         let now = rune_core::time::now();
+        self.expire_seek_if_due(now);
+        if self.native.player.as_ref().is_some_and(|p| p.pending_seek.is_some()) {
+            return false;
+        }
         let (waiting, paused, rate, ended, current, duration) = {
             let o = self.objects();
             // SAFETY: `o.player` and `o.item` are live AVFoundation objects accessed on the main thread.
@@ -400,10 +613,38 @@ impl Port for Av<'_> {
                 duration,
             )
         };
+        let is_video = self.shared.kind == Kind::Video;
         match playback::classify_playback(waiting, paused, rate, ended, current, duration) {
             PlaybackCheck::Running => {
                 if ended && !waiting && !paused && rate > 0.0 {
                     self.objects().ended.store(false, Ordering::Release);
+                }
+                let ended_now = ended && (waiting || paused || rate == 0.0);
+                let (action, want, clear_recreates) = {
+                    let p = self.player();
+                    let action = p.stalls.observe(StallSample {
+                        is_local_video: is_video && p.is_local,
+                        desired_rate: p.desired_rate,
+                        current,
+                        duration,
+                        did_play_to_end: ended_now,
+                        now,
+                    });
+                    if action == StallAction::Nudge {
+                        p.last_resume = Some(now);
+                    }
+                    (action, p.desired_rate, p.stalls.recreates() == 0)
+                };
+                if clear_recreates {
+                    self.native.pending_recreates = 0;
+                }
+                match action {
+                    StallAction::None => {}
+                    StallAction::Nudge if want > 0.0 => {
+                        start_native_playback(&self.objects().player, want, true);
+                    }
+                    StallAction::Nudge => {}
+                    StallAction::Recreate => self.recreate = true,
                 }
                 false
             }
@@ -412,18 +653,31 @@ impl Port for Av<'_> {
                 if ended {
                     self.objects().ended.store(false, Ordering::Release);
                 }
-                let retry_rate = {
+                let (action, retry) = {
                     let p = self.player();
-                    if p.desired_rate > 0.0 && playback::resume_due(p.last_resume, now) {
+                    let action = p.stalls.observe(StallSample {
+                        is_local_video: is_video && p.is_local,
+                        desired_rate: p.desired_rate,
+                        current,
+                        duration,
+                        did_play_to_end: false,
+                        now,
+                    });
+                    let retry = if action != StallAction::Recreate
+                        && p.desired_rate > 0.0
+                        && playback::resume_due(p.last_resume, now)
+                    {
                         p.last_resume = Some(now);
-                        Some(p.desired_rate)
+                        Some((p.desired_rate, p.is_local))
                     } else {
                         None
-                    }
+                    };
+                    (action, retry)
                 };
-                if let Some(want) = retry_rate {
-                    // SAFETY: `player` is a live `AVPlayer` accessed on the main thread.
-                    unsafe { self.objects().player.setRate(want) };
+                if action == StallAction::Recreate {
+                    self.recreate = true;
+                } else if let Some((want, is_local)) = retry {
+                    start_native_playback(&self.objects().player, want, is_local);
                 }
                 false
             }
