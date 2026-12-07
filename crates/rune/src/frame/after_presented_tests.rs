@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use super::{
-    AfterPresentedQueue, AfterPresentedTracker, MAX_PENDING, PresentedOutcome, WaitKind,
-    wayland_layer_wait,
+    AfterPresentedQueue, AfterPresentedTracker, MAX_PENDING, MAX_WAYLAND_DISCARD_RETRIES,
+    PresentedOutcome, WaitKind, wayland_layer_wait,
 };
 use crate::window::Presented;
 use crate::{Cx, El, Env, Runtime, Tx, el};
@@ -336,6 +336,111 @@ fn metal_skipped_drawable_reports_discarded_not_presented_none() {
         vec![
             (10, PresentedOutcome::Discarded),
             (20, PresentedOutcome::Presented(Some(landed_at))),
+        ]
+    );
+    assert!(tracker.is_empty());
+}
+
+#[test]
+fn tracker_wayland_discard_retry_is_bounded_to_one_per_batch_and_requires_real_present() {
+    assert_eq!(MAX_WAYLAND_DISCARD_RETRIES, 1);
+    let scanout = crate::time::now() + Duration::from_millis(16);
+    let mut tracker = AfterPresentedTracker::default();
+    let mut out = Vec::new();
+
+    // Nothing pending -> no retry.
+    assert!(!tracker.claim_wayland_discard_retry());
+
+    // Active in-flight sequence -> no retry.
+    assert!(tracker.push(WaitKind::WaylandPresentation(1), vec![10]).is_empty());
+    assert!(!tracker.claim_wayland_discard_retry());
+
+    // Discarding while a newer sequence is still tracked does NOT claim a retry.
+    tracker.rearm_wayland_presentation(2);
+    tracker.complete_wayland_presentation(1, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty());
+    assert!(tracker.has_in_flight_wayland_presentation());
+    assert!(!tracker.claim_wayland_discard_retry());
+
+    // Discarding the last tracked sequence grants exactly ONE retry claim.
+    tracker.complete_wayland_presentation(2, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty());
+    assert!(tracker.has_pending_wayland_presentation());
+    assert!(!tracker.has_in_flight_wayland_presentation());
+    assert!(tracker.claim_wayland_discard_retry(), "first discard past last seq gets one retry");
+    assert!(!tracker.claim_wayland_discard_retry(), "claiming twice before rearm must not retry again");
+
+    // Re-arm onto the retry commit (seq 3); if that retry commit is ALSO discarded (dark/idle
+    // output), retry budget is exhausted and no second retry is granted.
+    tracker.rearm_wayland_presentation(3);
+    assert!(tracker.has_in_flight_wayland_presentation());
+    tracker.complete_wayland_presentation(3, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty(), "discarding retry must not fabricate Presented or Discarded");
+    assert!(tracker.has_pending_wayland_presentation());
+    assert!(!tracker.has_in_flight_wayland_presentation());
+    assert!(!tracker.claim_wayland_discard_retry(), "second discard must stop retrying");
+
+    // Even if a later real commit (seq 4) is also discarded, retries stays capped at 1 per batch.
+    tracker.rearm_wayland_presentation(4);
+    tracker.complete_wayland_presentation(4, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty());
+    assert!(!tracker.claim_wayland_discard_retry());
+
+    // A later real commit (seq 5) that actually presents still completes the waiting callback.
+    tracker.rearm_wayland_presentation(5);
+    tracker.complete_wayland_presentation(5, PresentedOutcome::Presented(Some(scanout)), &mut out);
+    assert_eq!(out, vec![(10, PresentedOutcome::Presented(Some(scanout)))]);
+    assert!(tracker.is_empty());
+    assert!(!tracker.claim_wayland_discard_retry());
+}
+
+#[test]
+fn tracker_wayland_discard_retry_waits_for_other_in_flight_batches_and_coalesces() {
+    let t1 = crate::time::now() + Duration::from_millis(8);
+    let t2 = t1 + Duration::from_millis(8);
+    let mut tracker = AfterPresentedTracker::default();
+    let mut out = Vec::new();
+
+    // Two distinct batches (seq 1 and seq 2) without pre-rearming seq 1 onto seq 2.
+    assert!(tracker.push(WaitKind::WaylandPresentation(1), vec![101]).is_empty());
+    assert!(tracker.push(WaitKind::WaylandPresentation(2), vec![102]).is_empty());
+
+    // Discarding seq 1 while seq 2 is still in flight must NOT trigger a redundant retry.
+    tracker.complete_wayland_presentation(1, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty());
+    assert!(tracker.has_in_flight_wayland_presentation());
+    assert!(!tracker.claim_wayland_discard_retry());
+
+    // Once seq 2 presents and leaves batch 101 alone awaiting commit, batch 101 gets its one retry.
+    tracker.complete_wayland_presentation(2, PresentedOutcome::Presented(Some(t1)), &mut out);
+    assert_eq!(out, vec![(102, PresentedOutcome::Presented(Some(t1)))]);
+    out.clear();
+    assert!(!tracker.has_in_flight_wayland_presentation());
+    assert!(tracker.claim_wayland_discard_retry());
+    assert!(!tracker.claim_wayland_discard_retry());
+
+    // A brand-new batch (seq 3) pushed onto a subsequent real draw carries its own single retry
+    // while batch 101 keeps its exhausted budget; discarding seq 3 coalesces cleanly and then stops.
+    tracker.rearm_wayland_presentation(3);
+    assert!(tracker.push(WaitKind::WaylandPresentation(3), vec![103]).is_empty());
+    tracker.complete_wayland_presentation(3, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty());
+    assert!(tracker.claim_wayland_discard_retry(), "new batch 103 gets its single retry");
+    assert!(!tracker.claim_wayland_discard_retry());
+
+    tracker.rearm_wayland_presentation(4);
+    tracker.complete_wayland_presentation(4, PresentedOutcome::Discarded, &mut out);
+    assert!(out.is_empty());
+    assert!(!tracker.claim_wayland_discard_retry(), "both 101 and 103 have exhausted retries");
+
+    // Both complete together when a later real commit presents.
+    tracker.rearm_wayland_presentation(5);
+    tracker.complete_wayland_presentation(5, PresentedOutcome::Presented(Some(t2)), &mut out);
+    assert_eq!(
+        out,
+        vec![
+            (101, PresentedOutcome::Presented(Some(t2))),
+            (103, PresentedOutcome::Presented(Some(t2))),
         ]
     );
     assert!(tracker.is_empty());

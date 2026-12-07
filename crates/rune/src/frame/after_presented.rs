@@ -12,7 +12,10 @@
 //!   not advertise `wp_presentation`. If a subsequent `wl_surface.commit` on a still-shown surface
 //!   (such as a hit-region update before repaint) supersedes an in-flight feedback and the
 //!   compositor sends `discarded`, the callback stays pending and re-arms feedback onto the
-//!   superseding commit so `Discarded` only reports hide, close, or surface/GPU loss.
+//!   superseding commit so `Discarded` only reports hide, close, or surface/GPU loss. When a
+//!   batch's last tracked sequence is discarded with no newer feedback armed, the host makes at
+//!   most one bounded follow-up commit attempt per batch while the surface stays shown, then
+//!   waits quietly for a future real commit if that retry is also discarded.
 //! - macOS windows: Metal drawable presentation feedback (`Presented(Some(at))` when displayed,
 //!   `Discarded` when Metal skips the drawable with `presentedTime == 0`), falling back to the
 //!   event-loop turn after present (`Presented(None)`) if the Metal layer cannot be hooked.
@@ -36,6 +39,16 @@ use crate::time::Instant;
 /// Maximum in-flight presentation-callback batches tracked per surface, matching
 /// [`crate::frame::presented::MAX_PENDING`].
 pub(crate) const MAX_PENDING: usize = 64;
+
+/// Maximum automatic follow-up commit attempts per batch after Wayland discards its last tracked
+/// `wp_presentation_feedback` sequence while the surface stays shown.
+///
+/// Bounded to a single attempt so an idle, occluded, or DPMS-off output never triggers a repeated
+/// redraw loop. If the retry commit is also discarded, the batch stays quietly in
+/// `WaylandPresentationAwaitingCommit` until a future real commit presents or the surface hides,
+/// closes, or loses its GPU device.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) const MAX_WAYLAND_DISCARD_RETRIES: u8 = 1;
 
 /// Whether a frame registered with [`Tx::after_presented`] or
 /// [`OverlayHandle::after_presented`](crate::OverlayHandle::after_presented) reached the screen.
@@ -257,12 +270,13 @@ enum TrackedWait {
     /// `PresentedOutcome::Discarded`, while `presented` on the original sequence still completes
     /// immediately if it already scanned out.
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    WaylandPresentation { seqs: Vec<u64> },
+    WaylandPresentation { seqs: Vec<u64>, retries: u8 },
     /// A shown surface's `wp_presentation_feedback` was discarded without a pre-armed
-    /// superseding sequence; stays pending until the surface's next commit arms fresh feedback
-    /// (or hide/close/surface-loss calls `discard_all`).
+    /// superseding sequence; eligible for at most [`MAX_WAYLAND_DISCARD_RETRIES`] automatic
+    /// follow-up commit attempts while shown, then stays quietly pending until the surface's next
+    /// real commit arms fresh feedback (or hide/close/surface-loss calls `discard_all`).
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    WaylandPresentationAwaitingCommit,
+    WaylandPresentationAwaitingCommit { retries: u8 },
     /// Waiting for Wayland layer-shell `wl_surface.frame` callback `id` (`Presented(None)`).
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     WaylandFrame(u64),
@@ -277,7 +291,7 @@ enum TrackedWait {
 impl From<WaitKind> for TrackedWait {
     fn from(wait: WaitKind) -> Self {
         match wait {
-            WaitKind::WaylandPresentation(seq) => Self::WaylandPresentation { seqs: vec![seq] },
+            WaitKind::WaylandPresentation(seq) => Self::WaylandPresentation { seqs: vec![seq], retries: 0 },
             WaitKind::WaylandFrame(id) => Self::WaylandFrame(id),
             WaitKind::Drawable(seq) => Self::Drawable(seq),
             WaitKind::NextTurn { ready } => Self::NextTurn { ready },
@@ -336,7 +350,7 @@ impl AfterPresentedTracker {
             matches!(
                 entry.wait,
                 TrackedWait::WaylandPresentation { .. }
-                    | TrackedWait::WaylandPresentationAwaitingCommit
+                    | TrackedWait::WaylandPresentationAwaitingCommit { .. }
             )
         })
     }
@@ -358,7 +372,7 @@ impl AfterPresentedTracker {
     pub(crate) fn rearm_wayland_presentation(&mut self, seq: u64) {
         for entry in &mut self.in_flight {
             match &mut entry.wait {
-                TrackedWait::WaylandPresentation { seqs } => {
+                TrackedWait::WaylandPresentation { seqs, .. } => {
                     if !seqs.contains(&seq) {
                         if seqs.len() >= MAX_PENDING {
                             seqs.remove(0);
@@ -366,14 +380,38 @@ impl AfterPresentedTracker {
                         seqs.push(seq);
                     }
                 }
-                TrackedWait::WaylandPresentationAwaitingCommit => {
-                    entry.wait = TrackedWait::WaylandPresentation { seqs: vec![seq] };
+                TrackedWait::WaylandPresentationAwaitingCommit { retries } => {
+                    let retries = *retries;
+                    entry.wait = TrackedWait::WaylandPresentation { seqs: vec![seq], retries };
                 }
                 TrackedWait::WaylandFrame(_)
                 | TrackedWait::Drawable(_)
                 | TrackedWait::NextTurn { .. } => {}
             }
         }
+    }
+
+    /// Claims one bounded follow-up commit retry when no Wayland `wp_presentation_feedback`
+    /// sequence is currently in flight and at least one batch is waiting in
+    /// `WaylandPresentationAwaitingCommit` with `retries < MAX_WAYLAND_DISCARD_RETRIES`.
+    ///
+    /// Increments `retries` on every awaiting batch with budget remaining so a single follow-up
+    /// commit serves all awaiting batches and no batch retries more than once.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn claim_wayland_discard_retry(&mut self) -> bool {
+        if self.has_in_flight_wayland_presentation() {
+            return false;
+        }
+        let mut claimed = false;
+        for entry in &mut self.in_flight {
+            if let TrackedWait::WaylandPresentationAwaitingCommit { retries } = &mut entry.wait
+                && *retries < MAX_WAYLAND_DISCARD_RETRIES
+            {
+                *retries += 1;
+                claimed = true;
+            }
+        }
+        claimed
     }
 
     #[inline]
@@ -421,7 +459,7 @@ impl AfterPresentedTracker {
         while i < self.in_flight.len() {
             let matched = matches!(
                 &self.in_flight[i].wait,
-                TrackedWait::WaylandPresentation { seqs } if seqs.contains(&seq)
+                TrackedWait::WaylandPresentation { seqs, .. } if seqs.contains(&seq)
             );
             if !matched {
                 i += 1;
@@ -434,10 +472,11 @@ impl AfterPresentedTracker {
                     }
                 }
                 PresentedOutcome::Discarded => {
-                    if let TrackedWait::WaylandPresentation { seqs } = &mut self.in_flight[i].wait {
+                    if let TrackedWait::WaylandPresentation { seqs, retries } = &mut self.in_flight[i].wait {
                         seqs.retain(|&s| s != seq);
                         if seqs.is_empty() {
-                            self.in_flight[i].wait = TrackedWait::WaylandPresentationAwaitingCommit;
+                            let retries = *retries;
+                            self.in_flight[i].wait = TrackedWait::WaylandPresentationAwaitingCommit { retries };
                         }
                     }
                     i += 1;
