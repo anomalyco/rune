@@ -12,7 +12,7 @@ fn mac_shortcut(accel: &str) -> Shortcut {
 }
 
 fn all_targets_cleared(root: &NSMenu) -> bool {
-    let mut stack = vec![Retained::from(root)];
+    let mut stack: Vec<Retained<NSMenu>> = vec![Retained::from(root)];
     while let Some(menu) = stack.pop() {
         for i in 0..menu.numberOfItems() {
             let Some(item) = menu.itemAtIndex(i) else { continue };
