@@ -329,7 +329,8 @@ impl RuntimeCore {
             {
                 let offset = self.stuck_offset(i, p.rect.edges()[3]).unwrap_or(st.offset);
                 let held = self.bottom_offset(i, p.rect.edges()[3]).is_some_and(|b| (offset - b).abs() < 0.5);
-                let exact = offset as f32 + st.slack.height();
+                let exact_f64 = offset + f64::from(st.slack.height());
+                let exact = exact_f64 as f32;
                 let pinned = st.pinned();
                 let (drawn, hold) = st.drawn.draw(exact, st.offset as f32, pinned, s);
                 let commit_gen = self.commit.commit_gen();
@@ -338,9 +339,9 @@ impl RuntimeCore {
                     (st.held, st.drawn) = (held, hold);
                     match sample {
                         Some((tail, tail_settled, virtual_before)) => st.snap_phase.step(SnapEvent::Paint {
-                            commit_gen, drawn, pinned, tail, tail_settled, virtual_before, scale: s,
+                            commit_gen, drawn, exact: exact_f64, pinned, tail, tail_settled, virtual_before, scale: s,
                         }),
-                        None => st.snap_phase.step(SnapEvent::Still { drawn }),
+                        None => st.snap_phase.step(SnapEvent::Still { drawn, exact: exact_f64 }),
                     }
                 } else {
                     0.0

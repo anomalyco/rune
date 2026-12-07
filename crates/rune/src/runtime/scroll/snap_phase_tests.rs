@@ -2,27 +2,31 @@ use super::*;
 use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row, text};
 
+fn edges(id: NodeId, top: f64, bottom: f64) -> Option<TailEdges> {
+    Some(TailEdges { id, top, bottom })
+}
+
 #[test]
 fn snap_phase_absorbs_pinned_commit_reflow_and_preserves_effective_phase() {
     let tail = NodeId(42);
     for scale in [1.25f32, 1.5, 1.75] {
         let mut sp = SnapPhase::default();
         let p0 = sp.step(SnapEvent::Paint {
-            commit_gen: 1, drawn: 300.0, pinned: true, tail: Some((tail, 400.0)),
+            commit_gen: 1, drawn: 300.0, exact: 300.0, pinned: true, tail: edges(tail, 400.0, 440.0),
             tail_settled: true, virtual_before: 0.0, scale,
         });
         assert_eq!(p0, 0.0);
         let eff0 = (-300.0 * scale + p0).rem_euclid(1.0);
         // Synchronous reflow above shifts both tail and drawn by +21 pt.
         let p1 = sp.step(SnapEvent::Paint {
-            commit_gen: 2, drawn: 321.0, pinned: true, tail: Some((tail, 421.0)),
+            commit_gen: 2, drawn: 321.0, exact: 321.0, pinned: true, tail: edges(tail, 421.0, 461.0),
             tail_settled: true, virtual_before: 0.0, scale,
         });
         let eff1 = (-321.0 * scale + p1).rem_euclid(1.0);
         assert!((eff1 - eff0).abs() < 1e-3, "scale {scale}: effective phase drifted {eff0} -> {eff1}");
         // Pure animation frame (Still) keeps phase constant and updates drawn.
         assert!(!sp.needs_sample(2, true, scale));
-        assert_eq!(sp.step(SnapEvent::Still { drawn: 321.5 }), p1);
+        assert_eq!(sp.step(SnapEvent::Still { drawn: 321.5, exact: 321.5 }), p1);
     }
 }
 
@@ -31,12 +35,12 @@ fn snap_phase_does_not_double_count_anchor_shift_followed_by_pin() {
     let tail = NodeId(9);
     let mut sp = SnapPhase::default();
     let _ = sp.step(SnapEvent::Paint {
-        commit_gen: 1, drawn: 200.0, pinned: false, tail: Some((tail, 500.0)),
+        commit_gen: 1, drawn: 200.0, exact: 200.0, pinned: false, tail: edges(tail, 500.0, 540.0),
         tail_settled: true, virtual_before: 0.0, scale: 1.25,
     });
     let _ = sp.step(SnapEvent::AnchorShift(21.0));
     let p1 = sp.step(SnapEvent::Paint {
-        commit_gen: 2, drawn: 221.0, pinned: true, tail: Some((tail, 521.0)),
+        commit_gen: 2, drawn: 221.0, exact: 221.0, pinned: true, tail: edges(tail, 521.0, 561.0),
         tail_settled: true, virtual_before: 0.0, scale: 1.25,
     });
     // 21 * 1.25 = 26.25 -> +0.25 px phase (not +0.50 from double counting).
@@ -49,13 +53,13 @@ fn snap_phase_cancels_virtual_window_slide_and_resets_on_scale_change() {
     let tail = NodeId(7);
     let mut sp = SnapPhase::default();
     let p0 = sp.step(SnapEvent::Paint {
-        commit_gen: 1, drawn: 300.0, pinned: true, tail: Some((tail, 500.0)),
+        commit_gen: 1, drawn: 300.0, exact: 300.0, pinned: true, tail: edges(tail, 500.0, 540.0),
         tail_settled: true, virtual_before: 0.0, scale: 1.25,
     });
     assert_eq!(p0, 0.0);
     // Virtual window slides by +149 pt (+186.25 px); drawn and tail.target[1] stay fixed.
     let p1 = sp.step(SnapEvent::Paint {
-        commit_gen: 2, drawn: 300.0, pinned: true, tail: Some((tail, 500.0)),
+        commit_gen: 2, drawn: 300.0, exact: 300.0, pinned: true, tail: edges(tail, 500.0, 540.0),
         tail_settled: true, virtual_before: 149.0, scale: 1.25,
     });
     let eff = ((149.0f32 - 300.0) * 1.25 + p1).rem_euclid(1.0);
@@ -64,30 +68,30 @@ fn snap_phase_cancels_virtual_window_slide_and_resets_on_scale_change() {
     // Unsettled growth commit does not leave stale tail Y for the next commit.
     let mut sp_u = SnapPhase::default();
     let _ = sp_u.step(SnapEvent::Paint {
-        commit_gen: 1, drawn: 300.0, pinned: true, tail: Some((tail, 400.0)),
+        commit_gen: 1, drawn: 300.0, exact: 300.0, pinned: true, tail: edges(tail, 400.0, 440.0),
         tail_settled: true, virtual_before: 0.0, scale: 1.25,
     });
     let _ = sp_u.step(SnapEvent::Paint {
-        commit_gen: 2, drawn: 300.0, pinned: true, tail: Some((tail, 450.0)),
+        commit_gen: 2, drawn: 300.0, exact: 300.0, pinned: true, tail: edges(tail, 450.0, 490.0),
         tail_settled: false, virtual_before: 0.0, scale: 1.25,
     });
     assert!(sp_u.needs_sample(2, true, 1.25), "unsettled anchor must keep sampling until settled");
     // Animation settles on same commit_gen=2 at drawn=350, tail=450 (no absorption).
     let p_settle = sp_u.step(SnapEvent::Paint {
-        commit_gen: 2, drawn: 350.0, pinned: true, tail: Some((tail, 450.0)),
+        commit_gen: 2, drawn: 350.0, exact: 350.0, pinned: true, tail: edges(tail, 450.0, 490.0),
         tail_settled: true, virtual_before: 0.0, scale: 1.25,
     });
     assert_eq!(p_settle, 0.0);
     // Next commit: viewport shrinks +20 pt with NO content reflow (tail stays 450, drawn=370).
     let p_after = sp_u.step(SnapEvent::Paint {
-        commit_gen: 3, drawn: 370.0, pinned: true, tail: Some((tail, 450.0)),
+        commit_gen: 3, drawn: 370.0, exact: 370.0, pinned: true, tail: edges(tail, 450.0, 490.0),
         tail_settled: true, virtual_before: 0.0, scale: 1.25,
     });
     assert_eq!(p_after, 0.0, "must not falsely absorb after unsettled growth settled");
 
     // Scale change resets phase to 0.
     let p2 = sp.step(SnapEvent::Paint {
-        commit_gen: 3, drawn: 300.0, pinned: true, tail: Some((tail, 500.0)),
+        commit_gen: 3, drawn: 300.0, exact: 300.0, pinned: true, tail: edges(tail, 500.0, 540.0),
         tail_settled: true, virtual_before: 149.0, scale: 2.0,
     });
     assert_eq!(p2, 0.0);
@@ -469,8 +473,11 @@ fn snap_phase_does_not_ratchet_across_repeated_fractional_pinned_reflows() {
         let base_off = 1366.375f32;
         let base_y = 1644.25f32;
         let d0 = grid(base_off, scale);
+        let base_off64 = f64::from(base_off);
+        let base_y64 = f64::from(base_y);
         let p0 = sp.step(SnapEvent::Paint {
-            commit_gen: 1, drawn: d0, pinned: true, tail: Some((tail, base_y)),
+            commit_gen: 1, drawn: d0, exact: base_off64, pinned: true,
+            tail: edges(tail, base_y64, base_y64 + 32.125),
             tail_settled: true, virtual_before: 220.0, scale,
         });
         assert_eq!(p0, 0.0);
@@ -483,9 +490,11 @@ fn snap_phase_does_not_ratchet_across_repeated_fractional_pinned_reflows() {
         for delta in std::iter::repeat_n(0.5f32, 100).chain(std::iter::repeat_n(-0.5f32, 100)) {
             h += delta;
             commit_gen += 1;
+            let h64 = f64::from(h);
             let d = grid(base_off + h, scale);
             let p = sp.step(SnapEvent::Paint {
-                commit_gen, drawn: d, pinned: true, tail: Some((tail, base_y + h)),
+                commit_gen, drawn: d, exact: base_off64 + h64, pinned: true,
+                tail: edges(tail, base_y64 + h64, base_y64 + h64 + 32.125),
                 tail_settled: true, virtual_before: 220.0, scale,
             });
             let rigid = crate::runtime::paint::pixel_snap::quantize_px((-d + 220.0) * scale + p);
@@ -497,11 +506,13 @@ fn snap_phase_does_not_ratchet_across_repeated_fractional_pinned_reflows() {
         }
 
         // Mixed reflow (+20 pt) + real viewport shrink (+10 pt => drawn +30 pt) still absorbs only +20 pt.
+        let h64 = f64::from(h);
         let before_drawn = grid(base_off + h, scale);
-        let p_before = sp.step(SnapEvent::Still { drawn: before_drawn });
+        let p_before = sp.step(SnapEvent::Still { drawn: before_drawn, exact: base_off64 + h64 });
         let after_drawn = grid(base_off + h + 30.0, scale);
         let p_mixed = sp.step(SnapEvent::Paint {
-            commit_gen: commit_gen + 1, drawn: after_drawn, pinned: true, tail: Some((tail, base_y + h + 20.0)),
+            commit_gen: commit_gen + 1, drawn: after_drawn, exact: base_off64 + h64 + 30.0, pinned: true,
+            tail: edges(tail, base_y64 + h64 + 20.0, base_y64 + h64 + 52.125),
             tail_settled: true, virtual_before: 220.0, scale,
         });
         let want = wrap_phase_px(f64::from(p_before) + 20.0 * f64::from(scale));
@@ -520,8 +531,11 @@ fn snap_phase_anchor_shift_telescopes_with_quantized_drawn_at_fractional_scales(
         let base_off = 1366.375f32;
         let base_y = 1644.25f32;
         let d0 = grid(base_off, scale);
+        let base_off64 = f64::from(base_off);
+        let base_y64 = f64::from(base_y);
         let _ = sp.step(SnapEvent::Paint {
-            commit_gen: 1, drawn: d0, pinned: false, tail: Some((tail, base_y)),
+            commit_gen: 1, drawn: d0, exact: base_off64, pinned: false,
+            tail: edges(tail, base_y64, base_y64 + 32.125),
             tail_settled: true, virtual_before: 0.0, scale,
         });
         let base_frac = crate::runtime::paint::pixel_snap::quantize_px(-d0 * scale).rem_euclid(1.0);
@@ -532,7 +546,8 @@ fn snap_phase_anchor_shift_telescopes_with_quantized_drawn_at_fractional_scales(
             let _ = sp.step(SnapEvent::AnchorShift(delta));
             let d = grid(base_off + h as f32, scale);
             let p = sp.step(SnapEvent::Paint {
-                commit_gen: step + 1, drawn: d, pinned: false, tail: Some((tail, base_y + h as f32)),
+                commit_gen: step + 1, drawn: d, exact: base_off64 + h, pinned: false,
+                tail: edges(tail, base_y64 + h, base_y64 + h + 32.125),
                 tail_settled: true, virtual_before: 0.0, scale,
             });
             let frac = crate::runtime::paint::pixel_snap::quantize_px(-d * scale + p).rem_euclid(1.0);
@@ -625,5 +640,147 @@ fn pinned_virtual_growth_list_keeps_unchanged_glyph_pixel_y_across_incremental_u
     let long: Vec<f32> = (1..=40).map(|k| k as f32 * 0.5).collect();
     for scale in [1.1f32, 1.6, 1.8] {
         let _ = check(scale, true, &long);
+    }
+}
+
+#[test]
+fn unchanged_suffix_in_last_virtual_row_keeps_its_glyph_positions() {
+    // Regression test for anomalyco/rune#4260 (reported by @wanwanhhh): changing an earlier child
+    // inside the last virtual row (nested = true) leaves the row's top edge fixed while its bottom
+    // edge and unchanged trailing children shift by the scroll correction. Both nested = true (36
+    // rows) and nested = false (37 rows with fixed footer) must keep all 29 glyph rects identical
+    // across stepped growth/shrink sequences and match the single-update path.
+    struct State { height: f32, nested: bool }
+
+    fn item(s: &State, i: usize) -> El {
+        match i {
+            0..=34 => el().h(44.),
+            35 => col().w_full()
+                .child(el().h(28.))
+                .child(el().key("changing").h(s.height))
+                .child(row().key("title").h(28.).w_full().center_y()
+                    .child(text("Stable older row")))
+                .child(col().key("fixed").w_full().child(text("Unchanged detail")))
+                .child(el().h(if s.nested { 64.125 } else { 32. })),
+            _ => el().h(32.125),
+        }
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = col().key("rows").w_full()
+            .growth(GrowthSpec::default()).virtual_rows_append_only().instant_changes()
+            .virtual_rows_version(s.height.to_bits())
+            .virtual_rows(if s.nested { 36 } else { 37 }, 44.,
+                |_: &State, i| format!("item-{i}").into(), item);
+        col().size(300., 420.).pt(40.25).child(
+            col().size(300., 310.).key("viewport")
+                .scroll(ScrollSpec::stick_bottom()).child(rows),
+        )
+    }
+
+    fn run(nested: bool, heights: &[f32]) -> Vec<(f32, Vec<[f32; 4]>)> {
+        let mut rt = Runtime::new(
+            State { height: 0., nested }, view, (300., 420.), Env::new(true, 1.8),
+        );
+        rt.frame(0.);
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("viewport"));
+        for _ in 0..8 { rt.frame(1. / 120.); }
+        let sample = |rt: &Runtime<State>| {
+            assert_eq!(rt.scroll_at_bottom("viewport"), Some(true));
+            let elements = rt.elements();
+            let fixed = elements.iter().find(|e| e.key.as_deref() == Some("fixed")).unwrap();
+            assert!(fixed.visible[3] > 10.);
+            let glyphs = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH)
+                .map(|i| i.rect).collect::<Vec<_>>();
+            assert_eq!(glyphs.len(), 29);
+            assert_eq!(rt.paint_keep_mismatches(), 0, "nested={nested}: PaintKeep mismatch");
+            (fixed.rect[1], glyphs)
+        };
+        let mut out = vec![sample(&rt)];
+        for &height in heights {
+            rt.update(move |s, _| s.height = height);
+            rt.frame(0.);
+            out.push(sample(&rt));
+        }
+        out
+    }
+
+    let mut differences = Vec::new();
+    for nested in [true, false] {
+        let direct = run(nested, &[5.5]);
+        let heights: &[f32] = if nested {
+            &[1., 1.5, 2., 2.5, 3.5, 4., 4.5, 5., 5.5, 4., 0., 5.5]
+        } else {
+            &[1., 1.5, 2., 2.5, 3.5, 4., 4.5, 5., 5.5]
+        };
+        let steps = run(nested, heights);
+        for (step, (y, glyphs)) in steps.iter().enumerate() {
+            assert!((y - steps[0].0).abs() < 0.03125);
+            let reference = &direct[1].1;
+            if glyphs != reference {
+                let count = glyphs.iter().zip(reference).filter(|(a, b)| a != b).count();
+                differences.push((nested, step, count));
+            }
+        }
+    }
+    assert!(differences.is_empty(), "(nested, step, shifted glyphs): {differences:?}");
+}
+
+#[test]
+fn snap_phase_absorbs_tail_row_internal_growth_and_ignores_uncancelled_reshape() {
+    let tail = NodeId(77);
+    for scale in [1.0f32, 1.1, 1.25, 1.5, 1.6, 1.8, 2.0] {
+        let mut sp = SnapPhase::default();
+        let base_off = 1366.375f64;
+        let top = 1500.0f64;
+        let base_bottom = 1676.375f64;
+        let d0 = grid(base_off as f32, scale);
+        let p0 = sp.step(SnapEvent::Paint {
+            commit_gen: 1, drawn: d0, exact: base_off, pinned: true,
+            tail: edges(tail, top, base_bottom),
+            tail_settled: true, virtual_before: 220.0, scale,
+        });
+        let base_frac = crate::runtime::paint::pixel_snap::quantize_px((-d0 + 220.0) * scale + p0).rem_euclid(1.0);
+
+        // Tail row grows and shrinks internally: top stays fixed while bottom tracks exact offset.
+        let mut h = 0.0f64;
+        let mut commit_gen = 1u64;
+        for delta in std::iter::repeat_n(0.5, 40).chain(std::iter::repeat_n(-0.5, 40)) {
+            h += delta;
+            commit_gen += 1;
+            let exact = base_off + h;
+            let d = grid(exact as f32, scale);
+            let p = sp.step(SnapEvent::Paint {
+                commit_gen, drawn: d, exact, pinned: true,
+                tail: edges(tail, top, base_bottom + h),
+                tail_settled: true, virtual_before: 220.0, scale,
+            });
+            let frac = crate::runtime::paint::pixel_snap::quantize_px((-d + 220.0) * scale + p).rem_euclid(1.0);
+            assert_eq!(frac, base_frac, "scale {scale} commit_gen {commit_gen} h {h}: internal tail growth drifted phase");
+        }
+
+        // Combined reflow above (+2.5) + internal tail growth (+3.0) with scroll (+5.5) cancels bottom.
+        commit_gen += 1;
+        let exact_both = base_off + 5.5;
+        let d_both = grid(exact_both as f32, scale);
+        let p_both = sp.step(SnapEvent::Paint {
+            commit_gen, drawn: d_both, exact: exact_both, pinned: true,
+            tail: edges(tail, top + 2.5, base_bottom + 5.5),
+            tail_settled: true, virtual_before: 220.0, scale,
+        });
+        let frac_both = crate::runtime::paint::pixel_snap::quantize_px((-d_both + 220.0) * scale + p_both).rem_euclid(1.0);
+        assert_eq!(frac_both, base_frac, "scale {scale}: combined above+internal growth drifted phase");
+
+        // Internal growth (+20) with independent viewport shrink (+10 => scroll +30) does NOT cancel
+        // either edge and edges did not translate together, so phase stays unchanged.
+        commit_gen += 1;
+        let exact_mixed = exact_both + 30.0;
+        let d_mixed = grid(exact_mixed as f32, scale);
+        let p_mixed = sp.step(SnapEvent::Paint {
+            commit_gen, drawn: d_mixed, exact: exact_mixed, pinned: true,
+            tail: edges(tail, top + 2.5, base_bottom + 5.5 + 20.0),
+            tail_settled: true, virtual_before: 220.0, scale,
+        });
+        assert_eq!(p_mixed, p_both, "scale {scale}: uncancelled internal reshape should not alter phase");
     }
 }
