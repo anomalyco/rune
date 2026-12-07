@@ -168,6 +168,7 @@ impl Action {
             | Action::KeyboardEdit { .. }
             | Action::Paste(..)
             | Action::FileDialog(..)
+            | Action::UserPresence(..)
             | Action::Focus(..)
             | Action::FieldMenu(..)
             | Action::HandleDrag(..)
@@ -319,6 +320,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::CopyImageDone(..) => "a `copy_image_then` callback",
         Action::FileDialog(..) => "a file dialog callback",
         Action::Shared(..) => "a `share` callback",
+        Action::UserPresence(..) => "a `request_user_presence` callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
         Action::FrameCaptured(..) => "a `capture_frame` callback",
         Action::AfterPresented(..) => "an `after_presented` callback",

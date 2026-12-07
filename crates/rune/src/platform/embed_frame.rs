@@ -262,6 +262,9 @@ pub(crate) fn flush_requests_with(rt: &mut RuntimeCore, app: &mut dyn AppDriver,
     if !rt.host.share_sheets {
         rt.refuse_share("share sheets are unsupported in embedded views");
     }
+    if !rt.host.user_presence_host {
+        rt.refuse_user_presence();
+    }
     if !preserve_shell {
         rt.shell_request = None;
         rt.host.user_close_request = false;

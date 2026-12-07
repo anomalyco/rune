@@ -394,6 +394,7 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.user_presence_cancel();
         if exit_now {
             event_loop.exit();
         }
@@ -606,6 +607,7 @@ impl Host {
                 self.app.popup_cancel(&mut self.popup);
                 self.app.file_dialog_cancel(&mut self.file_dialog);
                 self.app.share_cancel();
+                self.app.user_presence_cancel();
                 return;
             }
             if self.gpu_loss_failed() {
@@ -633,6 +635,7 @@ impl Host {
             if self.app.popup_open(&mut self.popup, window, paints) && let Some(w) = shown { w.request_redraw(); }
             if self.file_dialog.open_core(self.app.rt_mut(), window.map(|w| &**w)) && let Some(w) = shown { w.request_redraw(); }
             if crate::share::show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
+            if self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }
             // A callback that ran (a menu that couldn't open) may have asked to close, quit or
             // minimize.
             if self.app.rt().shell_request.is_none()

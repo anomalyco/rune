@@ -420,6 +420,25 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
                 (None, None) => return Err("file-dialog needs a \"path\" or \"paths\" (file-dialog-cancel cancels)".into()),
             }
             "file-dialog-cancel" => out.push(Ev { t, kind: Kind::FileDialog(None), pos: Pos::Rel(0.0, 0.0) }),
+            "user-presence" => {
+                let status = e["status"].as_str().ok_or_else(|| "user-presence needs a \"status\"".to_owned())?;
+                let message = match e.get("message") {
+                    None => None,
+                    Some(m) => Some(m.as_str().ok_or_else(|| "user-presence \"message\" must be a string".to_owned())?),
+                };
+                let outcome = match status {
+                    "ok" => Ok(()),
+                    "cancelled" | "cancel" => Err(crate::UserPresenceError::Cancelled),
+                    "unavailable" => Err(crate::UserPresenceError::Unavailable),
+                    "not-enrolled" => Err(crate::UserPresenceError::NotEnrolled),
+                    "locked-out" => Err(crate::UserPresenceError::LockedOut),
+                    "timeout" => Err(crate::UserPresenceError::Failed(message.unwrap_or("authentication timed out").into())),
+                    "failed" => Err(crate::UserPresenceError::Failed(message.unwrap_or("user presence verification failed").into())),
+                    other => return Err(format!("unknown user-presence status {other:?}")),
+                };
+                out.push(Ev { t, kind: Kind::UserPresence(outcome), pos: Pos::Rel(0.0, 0.0) });
+            }
+            "user-presence-cancel" => out.push(Ev { t, kind: Kind::UserPresence(Err(crate::UserPresenceError::Cancelled)), pos: Pos::Rel(0.0, 0.0) }),
             "mark" => {
                 let name = e["name"].as_str().filter(|n| !n.is_empty())
                     .ok_or_else(|| "a mark needs a \"name\"".to_owned())?;

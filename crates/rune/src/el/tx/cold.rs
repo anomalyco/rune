@@ -180,6 +180,7 @@ tx_cold_fields! {
             popups: Vec<crate::popup_menu::Call>,
             file_dialogs: Vec<crate::file_dialog::Call>,
             shares: Vec<crate::share::Call>,
+            user_presence: Vec<crate::user_presence::Call>,
             superseded_copy_images: Vec<CopyImageCallback>,
             /// `Tx::send_key`, in order.
             keys: Vec<crate::KeyEvent>,

@@ -524,6 +524,11 @@ fn run_headless_pool(
                     pool.windows[i].app.rt_mut().resolve_file_dialog_files(Some(paths.clone()))
                         .map_err(|e| StartError::Headless(format!("script file dialog: {e}")))?;
                 }
+                Kind::UserPresence(res) => {
+                    let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().user_presence().is_some()).unwrap_or(target_idx);
+                    pool.windows[i].app.rt_mut().resolve_user_presence(res.clone())
+                        .map_err(|e| StartError::Headless(format!("script user presence: {e}")))?;
+                }
                 &Kind::Resize(dw, dh) => {
                     let w = &mut pool.windows[target_idx];
                     eased_input::step_resize(w.app.rt_mut(), &mut w.resize_from, (dw, dh), scale);

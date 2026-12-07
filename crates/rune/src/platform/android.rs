@@ -35,6 +35,9 @@ mod page;
 pub(crate) mod picker;
 #[cfg(test)]
 mod picker_tests;
+pub(crate) mod presence;
+#[cfg(target_os = "android")]
+mod presence_jni;
 pub(crate) mod selection;
 #[cfg(target_os = "android")]
 mod selection_jni;

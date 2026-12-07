@@ -416,7 +416,7 @@ pub(crate) use headless::*;
 pub(crate) use key_names::{key_named, script_key_base, script_mods};
 #[cfg(test)]
 use script::parse_script;
-use script::try_parse_script;
+pub(crate) use script::try_parse_script;
 pub(crate) use strip::*;
 #[cfg(test)]
 pub(crate) use trace::tree_json;

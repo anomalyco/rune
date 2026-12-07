@@ -176,6 +176,11 @@ pub(crate) struct HostState {
     pub(crate) share_sheets: bool,
     /// The system share sheet asked for (`Tx::share`) and not yet answered.
     pub(crate) sharing: crate::share::Sharing,
+    /// True when the embedding host presents user-presence prompts itself rather than refusing them.
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    pub(crate) user_presence_host: bool,
+    /// The user-presence request (`Tx::request_user_presence`) and id-fenced callbacks.
+    pub(in crate::runtime) user_presence: crate::user_presence::Presence,
     /// Pending frame capture requests and callbacks (`Tx::capture_frame`).
     pub(crate) frame_captures: crate::frame::capture::CaptureQueue,
     pub(crate) after_presented: crate::frame::after_presented::AfterPresentedQueue,
@@ -309,6 +314,8 @@ impl HostState {
             next_file_dialog: 0,
             share_sheets: false,
             sharing: Default::default(),
+            user_presence_host: false,
+            user_presence: Default::default(),
             frame_captures: Default::default(),
             after_presented: Default::default(),
             subtree_captures: Default::default(),

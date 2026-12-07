@@ -352,6 +352,7 @@ impl<S: 'static> TypedPage<S> {
         {
             core.host.open_urls_natively = true;
             core.host.file_dialogs = true;
+            core.host.user_presence_host = true;
             core.host.text_menus = true;
         }
         let now = crate::time::now();

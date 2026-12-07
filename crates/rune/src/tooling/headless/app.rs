@@ -78,6 +78,9 @@ impl dyn HeadlessApp + '_ {
     pub(super) fn cancel_shares(&mut self) {
         self.driver(|rt, app| rt.cancel_shares(app));
     }
+    pub(super) fn cancel_user_presence(&mut self) {
+        self.driver(|rt, app| rt.cancel_user_presence(app));
+    }
 }
 
 pub(super) struct TypedHeadlessApp<S: 'static> {

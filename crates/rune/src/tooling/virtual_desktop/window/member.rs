@@ -130,6 +130,7 @@ impl Member for Window {
                 self.app.cancel_popups();
                 self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
                 self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+                self.app.rt_mut().refuse_user_presence();
             }
             if self.app.rt().shell_request.is_none() && !self.app.rt().has_user_close_request() { break; }
         }
@@ -248,6 +249,8 @@ impl Member for Window {
     fn file_dialog_open(&self) -> bool { self.app.rt().file_dialog().is_some() }
     fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog(path) }
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog_files(paths) }
+    fn user_presence_open(&self) -> bool { self.app.rt().user_presence().is_some() }
+    fn resolve_user_presence(&mut self, result: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError> { self.app.rt_mut().resolve_user_presence(result) }
 
     fn render(&mut self, gpu: &Gpu, slot: &Slot, px: (u32, u32), dt: f64, update_ms: f64, frame_start: Instant) -> Result<(), String> {
         let mut frame = DesktopFrame {

@@ -32,6 +32,8 @@ use super::input::TextInputAction;
 #[cfg(target_os = "android")]
 use super::picker::{PickAnswer, PickStep};
 #[cfg(target_os = "android")]
+use super::presence::PresenceStep;
+#[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
 /// Maximum nested pump iterations per host turn (guards against re-entrant open/close loops).
@@ -61,6 +63,8 @@ pub(crate) struct PageStack {
     env: StackEnv,
     #[cfg(target_os = "android")]
     pending_pick_owner: Option<(u64, usize)>,
+    #[cfg(target_os = "android")]
+    pending_presence_owner: Option<(u64, usize)>,
 }
 
 impl PageStack {
@@ -73,6 +77,8 @@ impl PageStack {
             env: StackEnv::default(),
             #[cfg(target_os = "android")]
             pending_pick_owner: None,
+            #[cfg(target_os = "android")]
+            pending_presence_owner: None,
         }
     }
 
@@ -378,11 +384,12 @@ impl PageStack {
             page.run_on_close(env, &wake);
         }
         page.cancel_file_dialogs();
+        page.cancel_user_presence();
         page.mark_closed();
         #[cfg(target_os = "android")]
-        if self.pending_pick_owner.is_some_and(|(_, owner)| owner == slot) {
-            self.pending_pick_owner = None;
-        }
+        if self.pending_pick_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_pick_owner = None; }
+        #[cfg(target_os = "android")]
+        if self.pending_presence_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_presence_owner = None; }
         if !keep {
             self.slots[slot] = None;
         }
@@ -627,17 +634,35 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn draw_top(&mut self, surface: &mut AndroidSurface) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, (EditorSnapshot, WindowSync))> {
+    pub(super) fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult) {
+        let target = self
+            .pending_presence_owner
+            .filter(|&(req_id, _)| req_id == id)
+            .map(|(_, slot)| slot)
+            .or_else(|| self.visible_stack.last().copied());
+        if self.pending_presence_owner.is_some_and(|(req_id, _)| req_id == id) {
+            self.pending_presence_owner = None;
+        }
+        if let Some(slot) = target && let Some(Some(page)) = self.slots.get_mut(slot) {
+            page.deliver_user_presence(id, result);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn draw_top(&mut self, surface: &mut AndroidSurface) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
         let _ = self.pump();
         let top_slot = *self.visible_stack.last()?;
         let env = self.env;
         let wake = self.waker.clone();
-        let (result, haptics, pick_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
-            Some(page) => (page.draw(surface, env, &wake), page.take_haptics(), page.take_file_pick()),
+        let (result, haptics, pick_step, presence_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
+            Some(page) => (page.draw(surface, env, &wake), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
             None => return None,
         };
         if let PickStep::Start(ref req) = pick_step {
             self.pending_pick_owner = Some((req.id, top_slot));
+        }
+        if let PresenceStep::Start(ref req) = presence_step {
+            self.pending_presence_owner = Some((req.id, top_slot));
         }
         let mut frame = match result {
             Ok(frame) => frame,
@@ -652,7 +677,7 @@ impl PageStack {
         let editor = self
             .top_page_mut()
             .map_or((EditorSnapshot::default(), WindowSync::NONE), |p| p.sample_editor());
-        Some((frame, haptics, pick_step, editor))
+        Some((frame, haptics, pick_step, presence_step, editor))
     }
 
     #[cfg(target_os = "android")]
@@ -702,6 +727,7 @@ impl PageStack {
         for slot in visible.into_iter().rev() {
             if let Some(Some(page)) = self.slots.get_mut(slot) {
                 page.cancel_file_dialogs();
+                page.cancel_user_presence();
                 page.run_on_close(env, &wake);
                 page.mark_closed();
             }
@@ -709,6 +735,7 @@ impl PageStack {
         #[cfg(target_os = "android")]
         {
             self.pending_pick_owner = None;
+            self.pending_presence_owner = None;
         }
         self.slots.clear();
         self.handle_events.lock().unwrap_or_else(|e| e.into_inner()).clear();

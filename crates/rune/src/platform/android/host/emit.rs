@@ -18,13 +18,15 @@ use crate::platform::android::haptics;
 use crate::platform::android::ime_window::SelectionState;
 use crate::platform::android::machine::{self, Effect, Event, Surface};
 use crate::platform::android::picker::{PickAnswer, PickRequest, PickStep};
+use crate::platform::android::presence::{PresenceRequest, PresenceStep};
+use crate::platform::android::presence_jni;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::selection_jni;
 use crate::platform::android::stack::BackOutcome;
 use crate::platform::android::surface::AndroidSurface;
 use crate::platform::android::a11y;
 
-use super::jni::deliver_file_pick_from_jni;
+use super::jni::{deliver_file_pick_from_jni, deliver_user_presence_from_jni};
 use super::selection::step_selection;
 use super::{HOST, Host, ViewBridge};
 
@@ -163,6 +165,7 @@ pub(super) fn dispatch(
     let mut pending_selection: Option<(LocalRef, jmethodID, SelectionState)> = None;
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
+    let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
     #[cfg(feature = "accessibility")]
@@ -300,7 +303,7 @@ pub(super) fn dispatch(
                     let frame_result = host.surface.as_mut().and_then(|surface| {
                         host.stack.draw_top(surface)
                     });
-                    if let Some((outcome, pending_haptics, pick_step, (editor, window_sync))) = frame_result {
+                    if let Some((outcome, pending_haptics, pick_step, presence_step, (editor, window_sync))) = frame_result {
                         if !pending_haptics.is_empty()
                             && let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
@@ -312,6 +315,9 @@ pub(super) fn dispatch(
                             PickStep::None => {}
                             PickStep::Refused => needs_redraw = true,
                             PickStep::Start(req) => pending_picks.push((Arc::clone(&host.bridge), req)),
+                        }
+                        if let PresenceStep::Start(req) = presence_step {
+                            pending_presences.push((Arc::clone(&host.bridge), req));
                         }
                         let now = host.now_secs();
                         let snap = host.stack.selection_snapshot();
@@ -434,6 +440,12 @@ pub(super) fn dispatch(
         let id = req.id;
         if let Err(err) = document::start_pick(env, &bridge, &req) {
             deliver_file_pick_from_jni(env, id, PickAnswer::Error(err));
+        }
+    }
+    for (bridge, req) in pending_presences {
+        let id = req.id;
+        if let Err(err) = presence_jni::start_presence(env, &bridge, &req) {
+            deliver_user_presence_from_jni(env, id, Err(err));
         }
     }
     consumed_back

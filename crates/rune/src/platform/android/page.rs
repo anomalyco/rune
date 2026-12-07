@@ -35,6 +35,8 @@ use super::input::{self, TextInputAction};
 #[cfg(target_os = "android")]
 use super::picker::{self, PickAnswer, PickStep};
 #[cfg(target_os = "android")]
+use super::presence::{self, PresenceStep};
+#[cfg(target_os = "android")]
 use super::selection::ToolbarActions;
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
@@ -90,6 +92,11 @@ pub(super) trait AndroidPage {
         bridge: &Arc<Mutex<Option<ViewBridge>>>,
     );
     fn cancel_file_dialogs(&mut self);
+    #[cfg(target_os = "android")]
+    fn take_user_presence(&mut self) -> PresenceStep;
+    #[cfg(target_os = "android")]
+    fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult);
+    fn cancel_user_presence(&mut self);
     #[cfg(target_os = "android")]
     fn media_keys(&self) -> bool;
     #[cfg(target_os = "android")]
@@ -335,6 +342,28 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
                 core.cancel_file_dialogs(app);
+            });
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn take_user_presence(&mut self) -> PresenceStep {
+        self.rt
+            .as_mut()
+            .map_or(PresenceStep::None, |rt| presence::take_presence(rt.core_mut()))
+    }
+
+    #[cfg(target_os = "android")]
+    fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult) {
+        if let Some(rt) = &mut self.rt {
+            presence::deliver_presence(rt.core_mut(), id, result);
+        }
+    }
+
+    fn cancel_user_presence(&mut self) {
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                core.cancel_user_presence(app);
             });
         }
     }
