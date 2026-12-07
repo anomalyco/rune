@@ -125,10 +125,11 @@ impl SortableItem {
         }
     }
 
-    /// Marks this item as selected for multi-item pointer drags (default `false`).
+    /// Marks this item as selected for multi-item pointer drags and accessibility (default `false`).
     ///
-    /// Dragging a selected item carries every selected item across the list in display order;
-    /// dragging an unselected item moves only that item. Register
+    /// Forwards to `El::focus_selected` on the rendered `listitem` slot so screen readers expose
+    /// the selection state. Dragging a selected item carries every selected item across the list in
+    /// display order; dragging an unselected item moves only that item. Register
     /// [`SortableList::on_move_multi`](super::SortableList::on_move_multi) (or
     /// [`SortableList::on_move_multi_tx`](super::SortableList::on_move_multi_tx)) to receive
     /// multi-item commits.
