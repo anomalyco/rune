@@ -258,7 +258,7 @@ impl Renderer {
                 }
                 (BatchBind::Glyph(page), Some(index)) => {
                     let t = self.layers.targets[index].as_ref().unwrap();
-                    t.glyphs.get(page).unwrap_or(&t.base)
+                    t.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
                 }
                 (BatchBind::Glyph(page), None) => {
                     self.atlas_pages.get(page).map_or(&self.bind_group, |(_, bind)| bind)

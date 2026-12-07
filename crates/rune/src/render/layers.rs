@@ -4,8 +4,11 @@ use super::*;
 #[cfg(test)]
 use bytemuck::Zeroable;
 
+mod bindings;
 mod encode;
 mod plan;
+mod rest;
+use bindings::PageBindings;
 pub(super) use plan::is_scissor_clip;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use plan::isolated_surfaces;
@@ -18,13 +21,6 @@ pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const DEFAULT_CACHE_BUDGET: u64 = 32 * 1024 * 1024;
 /// What spare layer targets may hold (Layers::spare): several menus/dialogs or 512 small targets.
 const SPARE_BYTES: u64 = 16 * 1024 * 1024;
-/// Warm spare layer target pool kept during periodic active soft trims (`Renderer::trim_unused`),
-/// keeping menus and hovers instant without hoarding 16 MiB of old resize/popup targets forever.
-#[cfg(not(target_arch = "wasm32"))]
-const WARM_SPARE_BYTES: u64 = 4 * 1024 * 1024;
-/// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
-#[cfg(not(target_arch = "wasm32"))]
-const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
 pub(crate) const MAX_CACHE_DIM: u32 = 4096;
 
@@ -69,7 +65,7 @@ pub(super) struct Layers {
     pub(super) element_shaders: Option<element_shader::Cache>,
     pub(super) pending_shaders: Vec<element_shader::ElementShaderDraw>,
     viewport: (u32, u32),
-    image_generation: u64,
+    page_bindings: PageBindings,
     allocations: u64,
     /// The atlas and outline texture generation: every target's base bind group names the
     /// generation it was made against, and a parked target is bound again only when a layer takes
@@ -86,12 +82,20 @@ pub(super) struct Layers {
     /// Test-only: how many times a target's base bind group has been made again.
     #[cfg(test)]
     pub(super) binds: u64,
+    /// Test-only: how many per-target image or secondary glyph page bind groups were created.
+    #[cfg(test)]
+    pub(super) page_binds: u64,
 }
 
 impl Layers {
     #[inline]
     pub(super) fn has_targets(&self) -> bool {
         !self.retained.is_empty() || self.targets.iter().any(Option::is_some)
+    }
+
+    #[inline]
+    pub(super) fn binding_generation(&self) -> u64 {
+        self.bindings
     }
 
     /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
@@ -125,54 +129,7 @@ impl Layers {
     }
 
 
-    /// Kept textures get the budget left after this frame's visible caches.
-    fn trim_retained(&mut self, active_bytes: u64) {
-        let available = self.cache_budget.saturating_sub(active_bytes);
-        let mut bytes: u64 = self.retained.iter().map(Renderer::target_bytes).sum();
-        while bytes > available {
-            let oldest = self.retained.iter().enumerate().min_by_key(|(_, t)| t.last_used).unwrap().0;
-            let evicted = self.retained.swap_remove(oldest);
-            bytes -= Renderer::target_bytes(&evicted);
-        }
-    }
 
-    /// Keeps `t` for a later layer of its size, within `SPARE_BYTES`; targets larger than the cap
-    /// drop directly without evicting smaller warm spares, then the least recently used go.
-    fn park(&mut self, mut t: Target) {
-        if Renderer::target_bytes(&t) > SPARE_BYTES {
-            return;
-        }
-        t.cache = None;
-        self.spare.push(t);
-        self.trim_spare(SPARE_BYTES);
-    }
-
-    /// Drops spare targets that individually exceed `limit` first, then the least recently used
-    /// until the pool holds at most `limit` bytes.
-    fn trim_spare(&mut self, limit: u64) {
-        self.spare.retain(|t| Renderer::target_bytes(t) <= limit);
-        let mut bytes: u64 = self.spare.iter().map(Renderer::target_bytes).sum();
-        while bytes > limit {
-            let oldest = self.spare.iter().enumerate().min_by_key(|(_, t)| t.last_used).unwrap().0;
-            bytes -= Renderer::target_bytes(&self.spare.swap_remove(oldest));
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn clear_images(&mut self) {
-        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
-            t.images.clear();
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-    pub(super) fn clear_all(&mut self) {
-        self.plan.clear();
-        self.targets.clear();
-        self.retained.clear();
-        self.spare.clear();
-        self.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
-    }
 
     /// Test-only: notes the peak of the bytes this frame holds live, targets and blur scratches
     /// alike, so a test can pin it against the peak dev held.
@@ -191,14 +148,6 @@ impl Layers {
     #[cfg(test)]
     pub(super) fn plan_edges(&self, index: usize) -> [f32; 4] { self.plan[index].edges }
 
-    /// Makes every blurred or shaded layer write its uniforms again on its next prepare.
-    pub(super) fn forget_blur_uniforms(&mut self) {
-        let targets = self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare);
-        for t in targets {
-            if let Some(blur) = t.blur.as_mut() { blur.forget_uniforms(); }
-            if let Some(shader) = t.shader.as_mut() { shader.forget_uniforms(); }
-        }
-    }
 }
 
 impl Default for Layers {
@@ -216,7 +165,7 @@ impl Default for Layers {
             element_shaders: None,
             pending_shaders: Vec::new(),
             viewport: (0, 0),
-            image_generation: 0,
+            page_bindings: PageBindings::default(),
             allocations: 0,
             bindings: 0,
             cache_budget: DEFAULT_CACHE_BUDGET,
@@ -226,6 +175,8 @@ impl Default for Layers {
             peak: 0,
             #[cfg(test)]
             binds: 0,
+            #[cfg(test)]
+            page_binds: 0,
         }
     }
 }
@@ -239,9 +190,20 @@ pub(super) struct Target {
     quad: wgpu::Buffer,
     composite: wgpu::BindGroup,
     pub base: wgpu::BindGroup,
+    /// On-demand bind groups for the image pages this target's own instances draw, indexed by page;
+    /// pages not drawn by this target stay `None`.
     pub images: Vec<Option<wgpu::BindGroup>>,
-    pub glyphs: Vec<wgpu::BindGroup>,
-    image_generation: u64,
+    /// On-demand bind groups for secondary glyph atlas pages (`page - 1`) this target's own
+    /// instances draw, indexed by secondary page; unused pages stay `None`.
+    pub glyphs: Vec<Option<wgpu::BindGroup>>,
+    /// Sparse `(page_index, version)` pairs for every currently `Some` slot in `images`.
+    bound_images: Vec<(usize, u64)>,
+    /// Sparse `(page_index, version)` pairs for every currently `Some` slot in `glyphs`.
+    bound_glyphs: Vec<(usize, u64)>,
+    /// Deduplicated image page indices drawn directly into this target in the current frame.
+    needed_images: Vec<usize>,
+    /// Deduplicated secondary glyph page indices drawn directly into this target in the current frame.
+    needed_glyphs: Vec<usize>,
     blur: Option<layer_blur::Scratch>,
     shader: Option<element_shader::Scratch>,
     /// The node and signature of the cached content, if this target is kept.
@@ -266,19 +228,6 @@ impl Describe for Target {
             content: self.content_size,
         }
     }
-}
-
-/// Binds `t` to the frame's atlas and outline texture, and to `generation`: its base bind group
-/// here, its composite and image and glyph pages at the next `prepare_layers`.
-fn rebind_target(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer,
-    outlines: Option<&wgpu::Texture>, atlas: &wgpu::Texture, t: &mut Target, generation: u64) {
-    t.base = Renderer::bind_group(device, layout, globals, outlines, atlas, atlas, Some(&t.projection));
-    // No target's identity is 0, so the composite is made again.
-    t.composite_parent = Some(0);
-    t.image_generation = u64::MAX;
-    t.binding = generation;
-    #[cfg(test)]
-    { t.outline_rows = outlines.map_or(0, wgpu::Texture::height); }
 }
 
 /// Resource/pass counters for diagnostics. The ordinary path creates no layer resources.
@@ -309,193 +258,7 @@ impl Renderer {
         bytes
     }
 
-    /// Maximum bytes of offscreen textures retained for [`El::cache`](crate::El::cache) subtrees
-    /// before least-recently-used entries are evicted. Defaults to 32 MiB.
-    pub fn set_cache_budget(&mut self, bytes: u64) {
-        self.layers.cache_budget = bytes;
-        self.layers.trim_retained(0);
-    }
 
-    /// Current [`El::cache`](crate::El::cache) texture memory budget in bytes.
-    pub fn cache_budget(&self) -> u64 {
-        self.layers.cache_budget
-    }
-
-    /// With `alloc-sites` (a measuring build), the heap dump's `rune-gpu` section lists what this
-    /// renderer's pools hold after its latest frame or rest, as `<pool> <count> <bytes>`.
-    #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-    pub(super) fn report_pools(&self) {
-        static POOLS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        fn texture_bytes(t: &wgpu::Texture) -> u64 {
-            let block = u64::from(t.format().block_copy_size(None).unwrap_or(4));
-            (0..t.mip_level_count()).map(|m| u64::from((t.width() >> m).max(1)) * u64::from((t.height() >> m).max(1)) * block).sum()
-        }
-        let pool = |name: &str, ts: &mut dyn Iterator<Item = u64>| {
-            let (n, bytes) = ts.fold((0, 0), |(n, b), x| (n + 1, b + x));
-            format!("{name} {n} {bytes}\n")
-        };
-        let l = &self.layers;
-        let out = [
-            pool("layer-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_none()).map(Self::target_bytes)),
-            pool("layer-cache-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_some()).map(Self::target_bytes)),
-            pool("layer-retained", &mut l.retained.iter().map(Self::target_bytes)),
-            pool("layer-spare", &mut l.spare.iter().map(Self::target_bytes)),
-            pool("backdrops", &mut self.backdrops.iter().map(|b| texture_bytes(&b.texture))),
-            pool("glyph-atlas", &mut std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|p| &p.0)).map(texture_bytes)),
-            pool("image-pages", &mut self.images.iter().flatten().map(|p| texture_bytes(&p.0))),
-        ].concat();
-        *POOLS.lock().unwrap_or_else(|e| e.into_inner()) = out;
-        ONCE.call_once(|| procwatch::alloc::sites::contribute("rune-gpu", || POOLS.lock().unwrap_or_else(|e| e.into_inner()).clone()));
-    }
-
-    /// Where this frame's pooled backdrop copies sit in the window and their size, in device
-    /// pixels. An effect that reads what is below it reads a copy of the whole target, at the
-    /// target's own size. Blurs alone read only their regions: the copies hold those, in whole
-    /// steps so a region that grows or moves by a few pixels makes no texture, and a texture
-    /// stays while it holds them and isn't four times their area. (A frosted pill in a
-    /// 2560x1440 window keeps kilobytes where two copies of the window were 43 MB.)
-    pub(super) fn backdrop_frame(&self, (vw, vh): (u32, u32)) -> ([u32; 2], [u32; 2]) {
-        let mut reads: Option<[u32; 4]> = None;
-        for (_, i) in &self.effects {
-            let rect = if i.kind() == Some(Kind::BackdropBlur) {
-                let Some(plan) = backdrop_blur::plan_region(i, (vw, vh)) else { continue };
-                let r = plan.region;
-                [r[0].floor().max(0.0) as u32, r[1].floor().max(0.0) as u32, (r[2].ceil().max(0.0) as u32).min(vw), (r[3].ceil().max(0.0) as u32).min(vh)]
-            } else if i.params[0] != 0.0 {
-                return ([0, 0], [vw.max(1), vh.max(1)]);
-            } else {
-                continue;
-            };
-            reads = Some(match reads {
-                Some(b) => [b[0].min(rect[0]), b[1].min(rect[1]), b[2].max(rect[2]), b[3].max(rect[3])],
-                None => rect,
-            });
-        }
-        let b = reads.unwrap_or([0, 0, 1, 1]);
-        let need = [b[2].saturating_sub(b[0]), b[3].saturating_sub(b[1])].map(|v| v.max(1).next_multiple_of(pass::BACKDROP_STEP));
-        let area = |s: [u32; 2]| s[0] as u64 * s[1] as u64;
-        let size = match self.backdrops.iter().find(|bd| bd.format == self.format).map(|bd| [bd.texture.width(), bd.texture.height()]) {
-            Some(have) if have[0] >= need[0] && have[1] >= need[1] && area(have) <= 4 * area(need) => have,
-            _ => need,
-        };
-        ([b[0], b[1]], size)
-    }
-    /// What a window at rest gives back (`window::rest`): every spare target (the first menu,
-    /// hover or session after it makes its own again, within a frame's run-to-run spread on an
-    /// Iris Xe), cache textures no layer drew last frame, GPU textures of image atlas pages that
-    /// `ImageAtlas::rest` already freed, and the backdrop copies and blur pyramid when the last
-    /// frame read none. With `all`, also the scratch targets of this screen's layers, every image
-    /// atlas texture (recreated from `ImageAtlas` on the next `upload_images`), the retained
-    /// partial-damage frame texture, the glyph atlas rectangle scratch, and its backdrop copies,
-    /// which its next frame makes again (a
-    /// few ms on an integrated GPU). It keeps the
-    /// textures of caches on screen, which the last frame's instances name instead of their
-    /// contents, and takes the ones it drops out of `resident`, so their next frame paints them.
-    /// What no submission still uses is freed here; the rest when the device next polls.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn give_back(&mut self, all: bool, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
-        for t in self.layers.retained.drain(..) {
-            if let Some((node, _)) = t.cache { resident.remove(&node); }
-        }
-        self.layers.trim_spare(0);
-        if all {
-            for slot in &mut self.layers.targets {
-                if slot.as_ref().is_some_and(|t| t.cache.is_none()) { *slot = None; }
-            }
-            self.clear_images();
-            self.release_damage_retained();
-            self.uploads.give_back_rect();
-        } else {
-            self.prune_images(images);
-        }
-        // The backdrop copies (one full-window texture per target format) and the blur pyramid:
-        // out of sight, or when the last frame read none (a session's jump button had blurred
-        // what was under it, and Home doesn't).
-        if all || !self.backdrop_used {
-            self.backdrops.clear();
-            if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
-        }
-        if !all {
-            self.uploads.trim_oversized();
-        }
-        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-        self.report_pools();
-    }
-
-    /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
-    /// unshown `El::cache` textures untouched for at least [`RETAINED_TRIM_GRACE_FRAMES`] frames
-    /// (removing evicted nodes from `resident`), trims spare layer targets down to
-    /// [`WARM_SPARE_BYTES`] (4 MiB instead of draining to 0 mid-animation), prunes GPU textures
-    /// for image atlas pages emptied by `ImageAtlas::trim_unused`, clears backdrop copies and
-    /// the blur pyramid when the last frame read none, and trims oversized staging chunks.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
-        let stamp = self.layers.frame_stamp;
-        self.layers.retained.retain(|t| {
-            let keep = stamp.saturating_sub(t.last_used) < RETAINED_TRIM_GRACE_FRAMES;
-            if !keep && let Some((node, _)) = t.cache { resident.remove(&node); }
-            keep
-        });
-        self.layers.trim_spare(WARM_SPARE_BYTES);
-        self.prune_images(images);
-        if !self.backdrop_used {
-            self.backdrops.clear();
-            if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
-        }
-        self.uploads.trim_oversized();
-        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-        self.report_pools();
-    }
-
-    /// Frees the staging chunks kept for reuse (`window::rest`, out of sight only: the next
-    /// frame's uploads would make new ones).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn trim_uploads(&self) {
-        self.uploads.trim();
-    }
-
-    /// Whether any recyclable oversized (> 4 MiB) upload chunks are in flight on the GPU.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn has_oversized_uploads_in_flight(&self) -> bool {
-        self.uploads.has_oversized_in_flight()
-    }
-
-    /// Test-only: number of spare layer targets currently parked for reuse.
-    #[cfg(test)]
-    pub(crate) fn spare_layers(&self) -> usize {
-        self.layers.spare.len()
-    }
-
-    pub(super) fn sync_resident_caches(&self, out: &mut std::collections::HashMap<u64, u64>) {
-        if !out.is_empty() {
-            out.clear();
-        }
-        for t in self.layers.targets.iter().flatten().chain(self.layers.retained.iter()) {
-            if let Some((node, sig)) = t.cache {
-                out.insert(node, sig);
-            }
-        }
-    }
-
-    pub fn layer_stats(&self) -> LayerStats {
-        let mut stats = LayerStats { allocations: self.layers.allocations, ..Default::default() };
-        for (index, t) in self.layers.targets.iter().enumerate() {
-            let Some(t) = t else { continue };
-            stats.targets += 1;
-            stats.bytes += Self::target_bytes(t);
-            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. })) {
-                stats.extra_passes += 1
-                    + usize::from(t.shader.as_ref().is_some_and(element_shader::Scratch::active))
-                    + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);
-            }
-        }
-        for t in &self.layers.retained {
-            stats.targets += 1;
-            stats.bytes += Self::target_bytes(t);
-        }
-        stats
-    }
 
     pub(super) fn prepare_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance], viewport: (u32, u32)) {
         let staging = self.uploads.staging(device, queue);
@@ -641,11 +404,15 @@ impl Renderer {
             self.commit(device);
             self.paint_layers(device, &staging);
         }
+        for t in &mut self.layers.retained {
+            t.clear_page_bindings();
+        }
         // A frame whose layers fell gives back what a burst grew the plan's scratch to; a frame
         // that keeps its layers, or stays empty, leaves it alone.
         if self.layers.plan.len() < before {
             let layers = &mut self.layers;
             layers.planner.settle(layers.plan.len(), layers.retained.len(), layers.spare.len());
+            layers.page_bindings.settle(layers.plan.len());
         }
         // Rebind child composites to their nearest materialized parent (opaque scopes flatten).
         for index in 0..self.layers.plan.len() {
@@ -676,6 +443,7 @@ impl Renderer {
                 && self.layers.targets.get(i).is_some_and(Option::is_some)
         });
         self.layers.cache_render_pending.store(pending_cache, std::sync::atomic::Ordering::Relaxed);
+        self.layers.record_pages(instances);
         self.refresh_layer_bindings(device);
         if before > 0 || !self.layers.plan.is_empty() { self.position_layer_surfaces(queue); }
     }
@@ -686,7 +454,11 @@ impl Renderer {
             match self.layers.planner.moves[i] {
                 Move::Park(slot) => {
                     // The plan's `Drop`s trim the spares; nothing trims here.
-                    if let Some(mut t) = self.layers.targets[slot].take() { t.cache = None; self.layers.spare.push(t); }
+                    if let Some(mut t) = self.layers.targets[slot].take() {
+                        t.cache = None;
+                        t.clear_page_bindings();
+                        self.layers.spare.push(t);
+                    }
                 }
                 Move::DropSlot(slot) => { self.layers.targets[slot] = None; }
                 Move::Swap(a, b) => self.layers.targets.swap(a, b),
@@ -734,7 +506,9 @@ impl Renderer {
         self.layers.allocations += 1;
         Target { texture, view, projection,
             identity: self.layers.allocations, composite_parent: None,
-            quad: Self::instance_buffer(device, 1), base, composite, images: Vec::new(), glyphs: Vec::new(), image_generation: u64::MAX, blur: None, shader: None,
+            quad: Self::instance_buffer(device, 1), base, composite, images: Vec::new(), glyphs: Vec::new(),
+            bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(),
+            blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
             #[cfg(test)]
             outline_rows: self.uber.outlines().map_or(0, wgpu::Texture::height) }
@@ -878,22 +652,7 @@ impl Renderer {
         )
     }
 
-    /// Drops the composite pipelines (`breaker`), and with `targets` every target, which no
-    /// frame will draw into again.
-    pub(super) fn drop_layer_pipelines(&mut self, targets: bool) {
-        self.layers.pipelines.clear();
-        if targets {
-            self.layers.targets.clear();
-            self.layers.retained.clear();
-            self.layers.spare.clear();
-        }
-    }
 
-    /// Drops the layer blur's pipelines and every target's blur scratch (`breaker`).
-    pub(super) fn drop_layer_blur(&mut self) {
-        self.layers.blur = None;
-        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare) { t.blur = None; }
-    }
 
     pub(super) fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.layers.pipelines.iter().any(|(f, _)| *f == format) { return; }
@@ -925,45 +684,6 @@ impl Renderer {
 
     pub(super) fn layer_blend(&self, target: Option<usize>) -> Blend {
         target.map_or(Blend::SourceOver, |p| self.layers.plan[p].blend)
-    }
-
-    pub(super) fn images_changed(&mut self) { self.layers.image_generation += 1; }
-
-    /// Makes every live target's bind groups again (a new atlas or outline texture), and starts a
-    /// generation: the slots and retained caches bind it here, a parked target binds it when a
-    /// layer takes it back, and a spare no layer takes again makes nothing.
-    pub(super) fn rebind_layers(&mut self, device: &wgpu::Device) {
-        self.layers.bindings += 1;
-        let generation = self.layers.bindings;
-        let (layout, globals, outlines, atlas) = (&self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas);
-        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained) {
-            rebind_target(device, layout, globals, outlines, atlas, t, generation);
-            #[cfg(test)]
-            { self.layers.binds += 1; }
-        }
-    }
-
-    /// Binds `t` to the atlas and outline texture this frame draws with, if it was made or parked
-    /// against an earlier generation.
-    fn rebind_if_stale(&mut self, device: &wgpu::Device, t: &mut Target) {
-        let generation = self.layers.bindings;
-        if t.binding == generation { return; }
-        rebind_target(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, t, generation);
-        #[cfg(test)]
-        { self.layers.binds += 1; }
-    }
-
-    pub(super) fn refresh_layer_bindings(&mut self, device: &wgpu::Device) {
-        for t in self.layers.targets.iter_mut().flatten() {
-            if t.image_generation == self.layers.image_generation { continue; }
-            t.images.clear();
-            t.images.extend(self.images.iter().map(|page| page.as_ref().map(|(texture, _)|
-                Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, texture, Some(&t.projection)))));
-            t.glyphs.clear();
-            t.glyphs.extend(self.atlas_pages.iter().map(|(texture, _)|
-                Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), texture, texture, Some(&t.projection))));
-            t.image_generation = self.layers.image_generation;
-        }
     }
 
     pub(super) fn position_layer_surfaces(&self, queue: &wgpu::Queue) {
