@@ -14,16 +14,20 @@ use rune::{
 
 use super::super::overlay::{scrim_key, trigger_key};
 use super::super::popover::anchored;
+use super::access_key::{
+    EnabledSlot, access_key_text, default_alt_activation, handle_closed_menubar_key,
+    handle_menubar_activation_key, normalize_access_key,
+};
 use super::{
-    AnyState, Bind, Closers, HoverFn, KeyFn, Menu, MenuEntry, close_submenus, open_submenus,
-    plain, submenu_arrows,
+    AnyState, Bind, Closers, HoverFn, KeyFn, Menu, close_submenus, open_submenus, plain,
+    submenu_arrows,
 };
 use crate::{Button, ButtonVariant, ControlSize, Kit, headless};
 
 /// Default horizontal spacing between menubar triggers, in points.
 const DEFAULT_GAP: f32 = 2.0;
 
-type OpenChangeFn = Rc<dyn Fn(&mut AnyState, Option<&str>, &mut Tx)>;
+pub(super) type OpenChangeFn = Rc<dyn Fn(&mut AnyState, Option<&str>, &mut Tx)>;
 type PressFn = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
 type SecondaryPressFn = Rc<dyn Fn(&mut AnyState, PointerPress, &mut Tx)>;
 type AnyPressFn = Rc<dyn Fn(&mut AnyState, PointerButton, PointerEvent, &mut Tx)>;
@@ -40,6 +44,7 @@ struct ChangeBind {
     hover: Bind<HoverFn>,
     key: Bind<KeyFn>,
     key_layer: Bind<KeyFn>,
+    menu_bar_key: Bind<KeyFn>,
     escape: Rc<dyn Fn(El, PressFn) -> El>,
     any_press: Rc<dyn Fn(El, AnyPressFn) -> El>,
     elements_at: Rc<dyn Fn(&mut Tx, f32, f32, PickStackFn)>,
@@ -58,6 +63,7 @@ impl ChangeBind {
             hover: Rc::new(|e, h| e.on_hover_change(move |s: &mut S, inside, tx| h(s as &mut AnyState, inside, tx))),
             key: Rc::new(|e, h| e.on_key(move |s: &mut S, ev, tx| h(s as &mut AnyState, ev, tx))),
             key_layer: Rc::new(|e, h| e.key_layer(move |s: &mut S, ev, tx| h(s as &mut AnyState, ev, tx))),
+            menu_bar_key: Rc::new(|e, h| e.on_menu_bar_key(move |s: &mut S, ev, tx| h(s as &mut AnyState, ev, tx))),
             escape: Rc::new(|e, h| e.on_escape(move |s: &mut S, tx| h(s as &mut AnyState, tx))),
             any_press: Rc::new(|e, h| e.on_any_press(move |s: &mut S, b, p, tx| h(s as &mut AnyState, b, p, tx))),
             elements_at: Rc::new(|tx, x, y, h| {
@@ -66,38 +72,6 @@ impl ChangeBind {
             elements_at_in: Rc::new(|tx, within, x, y, h| {
                 tx.elements_at_in(within, x, y, move |s: &mut S, stack, tx| h(s as &mut AnyState, stack, tx));
             }),
-        }
-    }
-}
-
-/// Precomputed keys and focus targets for one enabled [`MenubarMenu`] slot.
-#[derive(Clone)]
-struct EnabledSlot {
-    key: String,
-    anchor_key: String,
-    menu_key: String,
-    has_focusable_item: bool,
-    last_item_key: Option<String>,
-}
-
-impl EnabledSlot {
-    fn from_menu(menu: &Menu) -> Self {
-        let mut has_focusable_item = false;
-        let mut last_item_key = None;
-        for (i, entry) in menu.entries.iter().enumerate() {
-            if let MenuEntry::Item(item) = entry
-                && item.is_enabled()
-            {
-                has_focusable_item = true;
-                last_item_key = Some(item.resolved_key(&menu.key, i));
-            }
-        }
-        Self {
-            key: menu.key.clone(),
-            anchor_key: trigger_key(&menu.key),
-            menu_key: format!("{}-menu", menu.key),
-            has_focusable_item,
-            last_item_key,
         }
     }
 }
@@ -112,7 +86,7 @@ fn step_enabled(count: usize, current: usize, forward: bool) -> Option<usize> {
     headless::RovingFocus::horizontal().wrap(true).active(Some(current)).step(step, count, |_| false)
 }
 
-fn focus_slot_menu(tx: &mut Tx, slot: &EnabledSlot, ring: bool, focus_last: bool) {
+pub(super) fn focus_slot_menu(tx: &mut Tx, slot: &EnabledSlot, ring: bool, focus_last: bool) {
     if focus_last && let Some(last) = &slot.last_item_key {
         tx.focus_when_shown(last.clone(), ring);
     } else if slot.has_focusable_item {
@@ -127,6 +101,8 @@ fn focus_slot_menu(tx: &mut Tx, slot: &EnabledSlot, ring: bool, focus_last: bool
 fn dismiss_scrim(s: &mut AnyState, tx: &mut Tx, closers: &Closers, set: &OpenChangeFn) {
     close_submenus(closers, s);
     set(s, None, tx);
+    tx.set_keyboard_cues(false);
+    tx.clear_menu_return_focus();
     if tx.keyboard_focus_only() {
         tx.blur();
     }
@@ -163,6 +139,7 @@ fn shield_surface(e: El) -> El {
 /// disabled placeholder slot ([`Self::placeholder`] / [`Self::disabled`]).
 pub struct MenubarMenu {
     label: String,
+    access_key: Option<char>,
     a11y_label: Option<String>,
     menu: Menu,
     trigger: Option<El>,
@@ -183,6 +160,7 @@ impl MenubarMenu {
     pub fn new(label: impl Into<String>, menu: Menu) -> Self {
         Self {
             label: label.into(),
+            access_key: None,
             a11y_label: None,
             menu,
             trigger: None,
@@ -234,6 +212,14 @@ impl MenubarMenu {
         self.a11y_label = crate::nonblank(label);
         self
     }
+
+    /// Explicit mnemonic access key (case-insensitive) for `Alt+<key>` and armed single-key
+    /// activation, underlined on the default trigger while keyboard cues are active. Keeps literal
+    /// `&` characters in `label` intact. Control characters, whitespace, and `&` are ignored.
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = normalize_access_key(key);
+        self
+    }
 }
 
 /// Standalone controlled menu bar (`role="menubar"`) coordinating a contiguous row of non-modal
@@ -283,6 +269,8 @@ pub struct Menubar {
     control_size: ControlSize,
     non_blocking_dismiss: bool,
     wheel_dismiss_outside: bool,
+    alt_activation: bool,
+    show_access_keys: Option<bool>,
 }
 
 impl Menubar {
@@ -302,6 +290,8 @@ impl Menubar {
             control_size: ControlSize::Regular,
             non_blocking_dismiss: false,
             wheel_dismiss_outside: false,
+            alt_activation: default_alt_activation(),
+            show_access_keys: None,
         }
     }
 
@@ -378,18 +368,22 @@ impl Menubar {
         self
     }
 
+    /// Enables lone-Alt tap, plain `F10`, and `Alt+<key>` activation (default: on for Windows,
+    /// Linux and web; off for macOS, iOS and Android).
+    pub fn alt_activation(mut self, enabled: bool) -> Self { self.alt_activation = enabled; self }
+
+    /// Overrides access-key underline cues (`None` follows runtime keyboard cues / `SPI_GETKEYBOARDCUES`).
+    pub fn show_access_keys(mut self, show: bool) -> Self { self.show_access_keys = Some(show); self }
+
     /// Builds the `role="menubar"` row and pushes the active dismiss layer and open menu surface
     /// (plus any open submenus) into `layer`.
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
         let active_idx = self.open.as_deref().and_then(|open| {
             self.slots.iter().position(|slot| !slot.disabled && slot.menu.key == open)
         });
-        let enabled_slots: Rc<[EnabledSlot]> = self
-            .slots
-            .iter()
-            .filter(|slot| !slot.disabled)
-            .map(|slot| EnabledSlot::from_menu(&slot.menu))
-            .collect();
+        let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
+        let enabled_slots: Rc<[EnabledSlot]> = self.slots.iter().enumerate()
+            .filter(|(_, s)| !s.disabled).map(|(i, s)| EnabledSlot::from_menu(i, &s.menu, s.access_key)).collect();
         let mut open_subs = Vec::new();
         if let Some(idx) = active_idx {
             open_submenus(&self.slots[idx].menu.entries, &mut open_subs);
@@ -433,11 +427,12 @@ impl Menubar {
                     custom
                 }
                 None => {
-                    let mut btn = Button::new(slot.label.clone())
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(self.control_size)
-                        .expanded(is_open)
-                        .disabled(slot.disabled);
+                    let mut btn = Button::new(slot.label.clone()).variant(ButtonVariant::Ghost)
+                        .control_size(self.control_size).expanded(is_open).disabled(slot.disabled);
+                    if show_cues && let Some(ak) = slot.access_key {
+                        let lbl = slot.label.clone();
+                        btn = btn.label_with(move |f, ink| access_key_text(lbl, Some(ak), true, f, ink, false));
+                    }
                     if let Some(help) = &slot.help {
                         btn = btn.help(help.clone());
                     }
@@ -468,12 +463,18 @@ impl Menubar {
             }
         }
 
-        if let (Some((mut menu, anchor_key, a11y_name)), Some(enabled_pos)) =
-            (active_menu, active_enabled_pos)
-        {
-            if menu.label.is_none() {
-                menu.label = crate::nonblank(a11y_name);
-            }
+        if self.alt_activation && let Some(bind) = &self.change && !enabled_slots.is_empty() {
+            let (mk, sl, lo, cl, st) = (self.key.clone(), enabled_slots.clone(), live_open.clone(), active_closers.clone(), bind.set.clone());
+            bar = (bind.menu_bar_key)(bar, Rc::new(move |s, ev, tx| handle_menubar_activation_key(s, ev, tx, &mk, &sl, &lo, &cl, &st, true)));
+            let (sl, lo, st) = (enabled_slots.clone(), live_open.clone(), bind.set.clone());
+            bar = (bind.key)(bar, Rc::new(move |s, ev, tx| handle_closed_menubar_key(s, ev, tx, &sl, &lo, &st)));
+            let lo = live_open.clone();
+            bar = bar.on_focus_within_change_any(move |within, tx| if !within && lo.get().is_none() { tx.set_keyboard_cues(false); tx.clear_menu_return_focus(); });
+        }
+
+        if let (Some((mut menu, anchor_key, a11y_name)), Some(enabled_pos)) = (active_menu, active_enabled_pos) {
+            if menu.label.is_none() { menu.label = crate::nonblank(a11y_name); }
+            if menu.show_access_keys.is_none() { menu.show_access_keys = self.show_access_keys; }
             let placement = menu.placement;
             let gutter = menu.gutter;
             let mut subs = Vec::new();
@@ -512,14 +513,8 @@ impl Menubar {
 
             if let Some(bind) = &self.change {
                 popup_group = wire_popup_layer(
-                    popup_group,
-                    layer_key,
-                    anchor_key,
-                    enabled_slots,
-                    enabled_pos,
-                    active_closers,
-                    self.non_blocking_dismiss,
-                    bind,
+                    popup_group, self.key, layer_key, anchor_key, enabled_slots,
+                    enabled_pos, live_open, active_closers, self.non_blocking_dismiss, self.alt_activation, bind,
                 );
             }
 
@@ -548,6 +543,7 @@ fn wire_trigger(
         Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
             close_submenus(&press_closers, s);
             let ring = tx.by_keys();
+            if !ring { tx.set_keyboard_cues(false); tx.clear_menu_return_focus(); }
             if is_open {
                 if press_open.replace(None).is_some() {
                     press_set(s, None, tx);
@@ -688,14 +684,9 @@ fn build_scrim(
 
 #[allow(clippy::too_many_arguments)]
 fn wire_popup_layer(
-    mut popup_group: El,
-    layer_key: String,
-    active_anchor: String,
-    enabled_slots: Rc<[EnabledSlot]>,
-    enabled_pos: usize,
-    active_closers: Closers,
-    non_blocking_dismiss: bool,
-    bind: &ChangeBind,
+    mut popup_group: El, menubar_key: String, layer_key: String, active_anchor: String,
+    enabled_slots: Rc<[EnabledSlot]>, enabled_pos: usize, live_open: Rc<Cell<Option<usize>>>,
+    active_closers: Closers, non_blocking_dismiss: bool, alt_activation: bool, bind: &ChangeBind,
 ) -> El {
     let esc_closers = active_closers.clone();
     let esc_set = bind.set.clone();
@@ -715,6 +706,9 @@ fn wire_popup_layer(
     popup_group = (bind.key_layer)(
         popup_group,
         Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
+            if alt_activation && handle_menubar_activation_key(s, ev, tx, &menubar_key, &key_slots, &live_open, &key_closers, &key_set, false) {
+                return true;
+            }
             if !plain(ev) {
                 return false;
             }
@@ -769,6 +763,8 @@ fn wire_popup_layer(
                         if !hit_popup && !hit_trigger {
                             close_submenus(&closers, s);
                             set(s, None, tx);
+                            tx.set_keyboard_cues(false);
+                            tx.clear_menu_return_focus();
                         }
                     }),
                 );

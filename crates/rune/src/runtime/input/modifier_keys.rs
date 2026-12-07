@@ -207,6 +207,8 @@ impl focus_machine::KeyboardState {
     #[inline]
     pub(in crate::runtime) fn set_defer_modifier_releases(&mut self, mask: u16) {
         self.modifier_keys.defer_releases = mask;
+        let alt_mask = bit(Modifier::AltLeft) | bit(Modifier::AltRight);
+        self.access_keys.set_defer_alt_release(mask & alt_mask != 0);
     }
 
     #[inline]
@@ -221,6 +223,7 @@ impl focus_machine::KeyboardState {
     #[inline]
     pub(super) fn disarm_direction_chord(&mut self) {
         self.modifier_keys.chord = crate::edit::DirChord::Idle;
+        self.access_keys.disarm_alt_tap();
     }
 
     fn has_rtl_layout(&self) -> bool {
@@ -318,18 +321,25 @@ impl RuntimeCore {
     /// A modifier key goes to the app and the focused input's key handler, in `route_key`'s
     /// order, and to nothing built in: no editing, selection, focus traversal or focus ring.
     pub(in crate::runtime) fn route_modifier(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
-        if !self.kbd.modifier_keys() { return false; }
-        one.key_repeat = false;
-        let app_first = self.kbd.focus.path().is_none();
-        if app_first && app.has_on_key() && Tx::took(app.on_key(ev, one), one) { return true; }
-        if self.run_input_key(app, ev, one) {
-            return true;
+        let mut took = false;
+        if self.kbd.modifier_keys() {
+            one.key_repeat = false;
+            let app_first = self.kbd.focus.path().is_none();
+            if app_first && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
+                took = true;
+            } else if self.run_input_key(app, ev, one) {
+                took = true;
+            } else if !app_first && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
+                log_event!(self, "key {:?}", ev.key);
+                took = true;
+            } else if matches!(ev.key, Key::Modifier { pressed: false, .. }) && self.route_key_up(app, ev, one) {
+                took = true;
+            }
         }
-        if !app_first && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
-            log_event!(self, "key {:?}", ev.key);
-            return true;
+        if !took && one.physical_key.is_none() {
+            return self.handle_logical_modifier_access_keys(app, ev, one);
         }
-        matches!(ev.key, Key::Modifier { pressed: false, .. }) && self.route_key_up(app, ev, one)
+        took
     }
 }
 

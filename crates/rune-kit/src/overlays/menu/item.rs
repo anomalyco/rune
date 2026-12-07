@@ -7,9 +7,12 @@ use rune::{Direction, El, Icon, Key, KeyEvent, TextStyle, Tx, col, el, icon, row
 
 use super::super::overlay::Placement;
 use super::super::popover::anchored;
+use super::access_key::{
+    MnemonicAction, MnemonicTarget, SelectEntry, SelectFn, access_key_text, normalize_access_key,
+};
 use super::{
-    AnyState, Closers, Menu, MenuEntry, MenuStyle, RowHover, SUBMENU_HOVER_DELAY, Select, SubToggle,
-    close_submenus, plain, submenu_arrows,
+    AnyState, Bind, Closers, KeyFn, Menu, MenuEntry, MenuStyle, RowHover, SUBMENU_HOVER_DELAY,
+    SubToggle, close_submenus, plain, submenu_arrows,
 };
 use crate::{Kit, State, headless};
 
@@ -19,6 +22,7 @@ const TRAILING_SLOT: f32 = 16.0;
 pub struct MenuItem {
     key: Option<String>,
     label: String,
+    access_key: Option<char>,
     a11y_label: Option<String>,
     icon: Option<&'static Icon>,
     lead: Option<El>,
@@ -34,7 +38,7 @@ pub struct MenuItem {
     sub_min_width: f32,
     pub(super) sub_toggle: Option<SubToggle>,
     state: State,
-    selects: Vec<Select>,
+    selects: Vec<SelectEntry>,
 }
 
 impl MenuItem {
@@ -42,6 +46,7 @@ impl MenuItem {
         MenuItem {
             key: None,
             label: label.into(),
+            access_key: None,
             a11y_label: None,
             icon: None,
             lead: None,
@@ -220,14 +225,62 @@ impl MenuItem {
     pub fn on_select<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
         self.on_select_tx(move |s: &mut S, _: &mut Tx| f(s))
     }
-    pub fn on_select_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.selects.push(Box::new(move |e: El, closers: Closers| {
-            e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                close_submenus(&closers, s);
-                f(s, tx)
-            })
-        }));
+    /// Explicit mnemonic access key for this item (case-insensitive). Underlines the first
+    /// matching character (or appends `(X)` when absent) while keyboard cues are active, and
+    /// activates the item (or opens its submenu) when pressed in an open menu. Keeps literal `&`
+    /// characters in the label intact (such as `"Save & Close"`). Control characters, whitespace,
+    /// and `&` are ignored.
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = normalize_access_key(key);
         self
+    }
+    pub fn on_select_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.selects.push(SelectEntry::new(f));
+        self
+    }
+
+    pub(super) fn mnemonic_target(
+        &self,
+        menu_key: &str,
+        index: usize,
+        tree: &Closers,
+    ) -> Option<(MnemonicTarget, Option<Bind<KeyFn>>)> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let key = self.access_key?;
+        let row_key = self.resolved_key(menu_key, index);
+        if let Some((_, open)) = &self.sub
+            && let Some(t) = &self.sub_toggle
+        {
+            return Some((
+                MnemonicTarget {
+                    key,
+                    row_key: row_key.clone(),
+                    action: MnemonicAction::Submenu {
+                        toggle: t.set.clone(),
+                        sub_menu_key: format!("{row_key}-sub-menu"),
+                        already_open: *open,
+                    },
+                },
+                Some(t.key.clone()),
+            ));
+        }
+        if !self.selects.is_empty() {
+            let calls: Rc<[SelectFn]> = self.selects.iter().map(|s| s.call.clone()).collect();
+            let keep_cues = self.checked.is_some();
+            let closers: Closers = if keep_cues { Rc::new([]) } else { tree.clone() };
+            let bind = self.selects.first().map(|s| s.key.clone());
+            return Some((
+                MnemonicTarget {
+                    key,
+                    row_key,
+                    action: MnemonicAction::Select { calls, closers, keep_cues },
+                },
+                bind,
+            ));
+        }
+        Some((MnemonicTarget { key, row_key, action: MnemonicAction::FocusOnly }, None))
     }
 
     pub(super) fn is_enabled(&self) -> bool {
@@ -245,7 +298,7 @@ impl MenuItem {
     }
 
     pub(super) fn build(self, k: &Kit, style: MenuStyle, fallback_key: String, row_hover: Option<RowHover>, tree: &Closers, layer: &mut Vec<El>) -> El {
-        let MenuStyle { standard, look, trailing_slots } = style;
+        let MenuStyle { standard, look, trailing_slots, show_cues } = style;
         let key = self.key.unwrap_or(fallback_key);
         let a11y_name = self.a11y_label.unwrap_or_else(|| self.label.clone());
         let c = &k.c;
@@ -276,7 +329,7 @@ impl MenuItem {
                 c.icon_base
             }));
         }
-        let label = text(self.label).key("label").font(font).color(ink).truncate();
+        let label = access_key_text(self.label, self.access_key, show_cues, font, ink, true);
         content = match &self.description {
             Some(d) => {
                 let (font, ink) = if standard { (k.ty.text_xsmall, c.text_weak) } else { (k.ty.small, c.text_faint) };
@@ -407,7 +460,7 @@ impl MenuItem {
             if open {
                 let min_width = if self.sub_min_width.is_finite() { self.sub_min_width.max(0.0) } else { 0.0 };
                 let label = (!a11y_name.trim().is_empty()).then_some(a11y_name);
-                let sub = Menu { key: format!("{key}-sub"), label, entries, standard, min_width: Some(min_width), look, ..Menu::new("") };
+                let sub = Menu { key: format!("{key}-sub"), label, entries, standard, min_width: Some(min_width), look, show_access_keys: Some(show_cues), ..Menu::new("") };
                 let mut deeper = Vec::new();
                 let mut surface = sub.surface(k, tree, &mut deeper);
                 if let Some(t) = &toggle {
@@ -433,12 +486,24 @@ impl MenuItem {
             e = e.child(el().key("trailing-slot").size(k.text_size(TRAILING_SLOT), k.text_size(TRAILING_SLOT)).a11y_hidden());
         }
         let mut e = k.disabled_dim(e, disabled && !standard);
-        if !disabled {
-            // A checkbox or radio pick may keep the menu open, so it leaves submenus alone.
-            let closers: Closers = if self.checked.is_some() { Rc::new([]) } else { tree.clone() };
-            for select in self.selects {
-                e = select(e, closers.clone());
-            }
+        if !disabled && let Some(first) = self.selects.first() {
+            // A checkbox or radio pick may keep the menu open, so it leaves submenus and cues alone.
+            let keep_cues = self.checked.is_some();
+            let closers: Closers = if keep_cues { Rc::new([]) } else { tree.clone() };
+            let press = first.press.clone();
+            let calls: Rc<[SelectFn]> = self.selects.into_iter().map(|s| s.call).collect();
+            e = press(
+                e,
+                Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
+                    close_submenus(&closers, s);
+                    if !keep_cues {
+                        tx.set_keyboard_cues(false);
+                    }
+                    for call in calls.iter() {
+                        call(s, tx);
+                    }
+                }),
+            );
         }
         e
     }

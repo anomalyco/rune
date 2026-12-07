@@ -323,6 +323,8 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) held: crate::runtime::physical_dispatch::Activation,
     /// Modifier keys down, for `Key::Modifier` (off unless the app opts in).
     pub(super) modifier_keys: crate::runtime::modifier_keys::ModifierKeys,
+    /// Menu access-key underline cues, lone-Alt tap tracking, and saved pre-menubar focus.
+    pub(in crate::runtime) access_keys: crate::runtime::focus::access_keys::AccessKeyState,
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
     pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
@@ -381,6 +383,7 @@ impl KeyboardState {
             type_select: Default::default(),
             held: Default::default(),
             modifier_keys: Default::default(),
+            access_keys: Default::default(),
             mods_heard: Default::default(),
             held_mods: Default::default(),
             key_modifier_state: Default::default(),

@@ -78,11 +78,12 @@ pub struct PopupItem {
     pub(crate) checked: bool,
     pub(crate) key_equivalent: Option<Shortcut>,
     pub(crate) symbol: Option<String>,
+    pub(crate) access_key: Option<char>,
 }
 
 impl PopupItem {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
-        Self { id: id.into(), title: title.into(), enabled: true, checked: false, key_equivalent: None, symbol: None }
+        Self { id: id.into(), title: title.into(), enabled: true, checked: false, key_equivalent: None, symbol: None, access_key: None }
     }
     pub fn enabled(mut self, enabled: bool) -> Self { self.enabled = enabled; self }
     /// A checkmark beside the title, as a picker shows its current value.
@@ -92,11 +93,20 @@ impl PopupItem {
     /// An SF Symbol shown before the title on macOS 11 and later, e.g. `"moon"`. Windows shows
     /// no symbol.
     pub fn symbol(mut self, name: impl Into<String>) -> Self { self.symbol = Some(name.into()); self }
+    /// Explicit mnemonic access key for this item on Windows (and in-window fallback menus).
+    /// Keeps literal `&` characters in `title` intact (such as `"Save & Close"`). Control
+    /// characters, whitespace, and `&` are ignored. Ignored on macOS.
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = crate::native_menu::normalize_access_key(key);
+        self
+    }
 
     pub fn id(&self) -> &str { &self.id }
     pub fn title(&self) -> &str { &self.title }
     pub fn is_enabled(&self) -> bool { self.enabled }
     pub fn is_checked(&self) -> bool { self.checked }
+    /// The explicit mnemonic access key set with [`PopupItem::access_key`], if any.
+    pub fn access_key_char(&self) -> Option<char> { self.access_key }
 
     /// The shortcut hint shown beside the title, if one was set with [`PopupItem::key_equivalent`].
     ///
@@ -157,6 +167,7 @@ pub struct PopupMenu {
     pub(crate) entries: Vec<PopupEntry>,
     pub(crate) selected: Option<String>,
     pub(crate) style: Option<PopupMenuStyle>,
+    pub(crate) access_key: Option<char>,
 }
 
 impl PopupMenu {
@@ -197,6 +208,17 @@ impl PopupMenu {
     /// menus (macOS, Windows) ignore it. A submenu's own style is unused and left out of
     /// `--tree`.
     pub fn style(mut self, style: PopupMenuStyle) -> Self { self.style = Some(style); self }
+
+    /// Explicit mnemonic access key used when this menu is mounted as a submenu on Windows
+    /// (and in-window fallback menus). Control characters, whitespace, and `&` are ignored.
+    /// Ignored on macOS.
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = crate::native_menu::normalize_access_key(key);
+        self
+    }
+
+    /// The explicit submenu mnemonic access key set with [`PopupMenu::access_key`], if any.
+    pub fn access_key_char(&self) -> Option<char> { self.access_key }
 
     /// The style set with [`PopupMenu::style`], if any.
     pub fn menu_style(&self) -> Option<&PopupMenuStyle> { self.style.as_ref() }
@@ -267,11 +289,16 @@ impl PopupMenu {
                 let mut v = json!({ "id": item.id, "title": item.title, "enabled": item.enabled, "checked": item.checked });
                 if let Some(shortcut) = &item.key_equivalent { v["keyEquivalent"] = shortcut.to_string().into(); }
                 if let Some(symbol) = &item.symbol { v["symbol"] = symbol.clone().into(); }
+                if let Some(key) = item.access_key { v["accessKey"] = key.to_string().into(); }
                 v
             }
             PopupEntry::Separator => json!({ "separator": true }),
-            PopupEntry::Submenu { title, menu, enabled: true } => json!({ "submenu": title, "menu": menu.entries_json() }),
-            PopupEntry::Submenu { title, menu, enabled: false } => json!({ "submenu": title, "enabled": false, "menu": menu.entries_json() }),
+            PopupEntry::Submenu { title, menu, enabled } => {
+                let mut v = json!({ "submenu": title, "menu": menu.entries_json() });
+                if !enabled { v["enabled"] = false.into(); }
+                if let Some(key) = menu.access_key { v["accessKey"] = key.to_string().into(); }
+                v
+            }
         }).collect();
         let mut v = json!({ "items": entries });
         if let Some(selected) = &self.selected { v["selected"] = selected.clone().into(); }

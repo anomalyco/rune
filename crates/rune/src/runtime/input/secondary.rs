@@ -184,6 +184,7 @@ impl RuntimeCore {
     }
 
     fn secondary_down_inner(&mut self, x: f32, y: f32, platform: SecondaryPlatform, touch: bool) {
+        self.kbd.access_keys.disarm_alt_tap();
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }

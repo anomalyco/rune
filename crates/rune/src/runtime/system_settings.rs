@@ -771,7 +771,7 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn sync_windows_tablet_mode(&mut self) -> bool {
         self.host.tablet_setting_gen = crate::platform::win32::touch_input::setting_generation();
-        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode())
+        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode()) | self.sync_windows_keyboard_cues()
     }
 
     /// Re-samples Windows tablet/slate posture only when `WM_SETTINGCHANGE` bumped the generation.
@@ -783,7 +783,7 @@ impl RuntimeCore {
             return false;
         }
         self.host.tablet_setting_gen = current_gen;
-        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode())
+        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode()) | self.sync_windows_keyboard_cues()
     }
 
     /// Sets whether [`Cx::touch_controls`] (and [`Cx::hover_none`]) report coarse touch controls

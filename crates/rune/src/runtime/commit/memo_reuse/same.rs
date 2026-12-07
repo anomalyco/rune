@@ -311,6 +311,7 @@ fn same_handlers(
         on_escape,
         key_layer,
         key_layer_up,
+        menu_bar_key,
         on_press,
         on_double_press,
         on_secondary_press,
@@ -367,6 +368,7 @@ fn same_handlers(
         && opt_rc_eq(&a.on_escape, on_escape)
         && opt_rc_eq(&a.key_layer, key_layer)
         && opt_rc_eq(&a.key_layer_up, key_layer_up)
+        && opt_rc_eq(&a.menu_bar_key, menu_bar_key)
         && opt_rc_eq(&a.on_a11y_action, on_a11y_action)
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,

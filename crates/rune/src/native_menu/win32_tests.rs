@@ -322,3 +322,80 @@ fn windows_menu_guard_accepts_set_menu_without_unsupported_error() {
         .unwrap();
     assert!(app.handle().take_menu_errors().is_empty());
 }
+
+#[test]
+fn access_key_formatting_preserves_literal_ampersands_and_handles_missing_and_unicode() {
+    use super::{format_item_label_with_access_key, format_title_with_access_key};
+
+    assert_eq!(format_title_with_access_key("File", Some('f')), "&File");
+    assert_eq!(format_title_with_access_key("File", Some('F')), "&File");
+    assert_eq!(format_title_with_access_key("Save As", Some('a')), "S&ave As");
+    assert_eq!(format_title_with_access_key("Save & Close", None), "Save && Close");
+    assert_eq!(format_title_with_access_key("Save & Close", Some('c')), "Save && &Close");
+    assert_eq!(format_title_with_access_key("Save & Close", Some('s')), "&Save && Close");
+    assert_eq!(format_title_with_access_key("Tab\tHere", Some('h')), "Tab &Here");
+    assert_eq!(format_title_with_access_key("ファイル", Some('f')), "ファイル(&F)");
+    assert_eq!(format_title_with_access_key("ファイル(F)", Some('f')), "ファイル(&F)");
+    assert_eq!(format_title_with_access_key("Öffnen", Some('ö')), "&Öffnen");
+
+    // Control characters, whitespace, and '&' are ignored, leaving literal escaping intact.
+    for invalid in [' ', '\t', '\n', '\0', '&'] {
+        assert_eq!(format_title_with_access_key("Save & Close", Some(invalid)), "Save && Close");
+    }
+
+    let ctrl_s = win_shortcut("mod+s");
+    assert_eq!(
+        format_item_label_with_access_key("Save & Close", Some('c'), Some(&ctrl_s)),
+        format!("Save && &Close\t{}", ctrl_s.menu_keycaps().join("+")),
+    );
+}
+
+#[test]
+fn plan_menu_bar_applies_top_level_item_and_submenu_access_keys() {
+    let _guard = crate::labels::test_lock();
+    crate::set_labels(|_| None);
+
+    let items = vec![
+        MenuItem::new("New", |_, _| {})
+            .access_key('n')
+            .menu("File")
+            .menu_access_key('f'),
+        MenuItem::new("Save & Close", |_, _| {})
+            .access_key('c')
+            .menu("File")
+            // Second top-level access key in the same menu does not override the first.
+            .menu_access_key('x'),
+        MenuItem::submenu(
+            "Export",
+            [MenuItem::new("PDF", |_, _| {}).access_key('p')],
+        )
+        .access_key('e')
+        .menu("File"),
+        // Menu without menu_access_key keeps literal escaping.
+        MenuItem::new("Copy & Paste", |_, _| {}).menu("Edit & More"),
+    ];
+    let plan = plan_menu_bar(&split_items(items), |name| name.to_owned());
+    assert_eq!(plan.tops.len(), 2);
+    assert_eq!(plan.tops[0].title, "&File");
+    assert!(matches!(&plan.tops[0].entries[0], EntryPlan::Action { label, .. } if label == "&New"));
+    assert!(matches!(&plan.tops[0].entries[1], EntryPlan::Action { label, .. } if label == "Save && &Close"));
+    assert!(matches!(
+        &plan.tops[0].entries[2],
+        EntryPlan::Submenu { label, children, .. }
+            if label == "&Export"
+                && matches!(&children[0], EntryPlan::Action { label, .. } if label == "&PDF")
+    ));
+    assert_eq!(plan.tops[1].title, "Edit && More");
+    assert!(matches!(&plan.tops[1].entries[0], EntryPlan::Action { label, .. } if label == "Copy && Paste"));
+
+    // Default PopupItem / PopupMenu access_key builders remain strictly additive.
+    let plain = crate::PopupItem::new("save", "Save & Close");
+    assert_eq!(plain.access_key_char(), None);
+    let keyed = plain.clone().access_key('c');
+    assert_eq!(keyed.access_key_char(), Some('c'));
+    assert_eq!(keyed.title(), "Save & Close");
+    assert_eq!(keyed.id(), "save");
+    assert_eq!(crate::PopupItem::new("bad", "Bad").access_key('&').access_key_char(), None);
+    let sub = crate::PopupMenu::new().access_key('m');
+    assert_eq!(sub.access_key_char(), Some('m'));
+}

@@ -31,7 +31,7 @@ use winit::window::Window;
 
 use super::{PopupEntry, PopupMenu, Session, Show};
 use crate::runtime::Waker;
-pub(crate) use crate::native_menu::win32::{OwnedMenu, escape_title, format_item_label, wide};
+pub(crate) use crate::native_menu::win32::{OwnedMenu, format_item_label_with_access_key, format_title_with_access_key, wide};
 
 pub(super) const SUPPORTED: bool = true;
 
@@ -310,7 +310,7 @@ unsafe fn build(menu: &PopupMenu, ids: &mut Vec<String>) -> Option<OwnedMenu> {
                 PopupEntry::Item(item) => {
                     let Ok(command) = u16::try_from(ids.len() + 1) else { break };
                     let flags = MF_STRING | if item.enabled { 0 } else { MF_GRAYED } | if item.checked { MF_CHECKED } else { 0 };
-                    let label = format_item_label(&item.title, item.key_equivalent.as_ref());
+                    let label = format_item_label_with_access_key(&item.title, item.access_key, item.key_equivalent.as_ref());
                     if AppendMenuW(hmenu.0, flags, usize::from(command), wide(&label).as_ptr()) != 0 {
                         ids.push(item.id.clone());
                     }
@@ -319,7 +319,8 @@ unsafe fn build(menu: &PopupMenu, ids: &mut Vec<String>) -> Option<OwnedMenu> {
                 PopupEntry::Submenu { title, menu, enabled } => {
                     let Some(submenu) = build(menu, ids) else { continue };
                     let flags = MF_STRING | MF_POPUP | if *enabled { 0 } else { MF_GRAYED };
-                    if AppendMenuW(hmenu.0, flags, submenu.0 as usize, wide(&escape_title(title)).as_ptr()) != 0 {
+                    let label = format_title_with_access_key(title, menu.access_key);
+                    if AppendMenuW(hmenu.0, flags, submenu.0 as usize, wide(&label).as_ptr()) != 0 {
                         std::mem::forget(submenu);
                     }
                 }

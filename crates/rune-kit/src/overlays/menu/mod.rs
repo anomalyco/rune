@@ -10,6 +10,9 @@ use std::any::Any;
 use std::rc::Rc;
 use std::time::Duration;
 
+mod access_key;
+#[cfg(test)]
+mod access_key_tests;
 mod item;
 mod menubar;
 #[cfg(test)]
@@ -49,8 +52,6 @@ type KeyFn = Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool>;
 type Bind<F> = Rc<dyn Fn(El, F) -> El>;
 /// Closers of every controlled submenu open in a menu, its nested submenus' included.
 type Closers = Rc<[SetOpen]>;
-/// An item's select handler, attached once the menu knows which submenus to close with it.
-type Select = Box<dyn FnOnce(El, Closers) -> El>;
 /// `Menu::on_close`'s dismissal, built once the menu knows which submenus to close with it.
 type Dismiss = Box<dyn FnOnce(Closers) -> (El, Modal)>;
 
@@ -94,7 +95,7 @@ impl SubToggle {
                 }
             }),
             hover: Rc::new(|e: El, h: HoverFn| e.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| h(s as &mut AnyState, inside, tx))),
-            key: Rc::new(|e: El, h: KeyFn| e.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))),
+            key: Rc::new(|e: El, h: KeyFn| e.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))),
         }
     }
 }
@@ -166,6 +167,8 @@ pub struct Menu {
     sep_keys: Vec<(usize, String)>,
     /// Element keyed here bounds where the open menu may go (`El::anchored_in`).
     boundary: Option<String>,
+    /// Explicit override for access-key underline cues (`None` follows runtime keyboard cues).
+    pub(super) show_access_keys: Option<bool>,
 }
 
 /// A menu's own padding, separator spacing, inner border and backdrop; `None` keeps the theme's.
@@ -183,6 +186,7 @@ struct MenuStyle {
     standard: bool,
     look: Look,
     trailing_slots: u8,
+    show_cues: bool,
 }
 
 impl Menu {
@@ -208,6 +212,7 @@ impl Menu {
             look: Look::default(),
             sep_keys: Vec::new(),
             boundary: None,
+            show_access_keys: None,
         }
     }
     /// Accessible name for the open menu (`role="menu"`, ARIA `aria-label`), matching
@@ -456,6 +461,14 @@ impl Menu {
         self.modal_wheel_outside = enabled;
         self
     }
+    /// Overrides whether items with [`MenuItem::access_key`] draw underlined mnemonic cues.
+    /// When unset (the default), follows the window's keyboard-cue state (active while Alt is
+    /// held, after Alt / F10 / `Alt+<key>` activation, or under Windows' `SPI_GETKEYBOARDCUES`).
+    /// Propagates to open submenus.
+    pub fn show_access_keys(mut self, show: bool) -> Self {
+        self.show_access_keys = Some(show);
+        self
+    }
     pub(super) fn with_anchor_rect(mut self, rect: [f32; 4]) -> Self {
         self.anchor_rect = Some(rect);
         self
@@ -533,11 +546,20 @@ impl Menu {
             })
             .max()
             .unwrap_or(0);
+        let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
+        let mut mnemonics = Vec::new();
+        let mut mnemonic_bind: Option<Bind<KeyFn>> = None;
         for (i, entry) in self.entries.into_iter().enumerate() {
             list = list.child(match entry {
                 MenuEntry::Item(item) => {
+                    if let Some((target, key_bind)) = item.mnemonic_target(&self.key, i, tree) {
+                        if mnemonic_bind.is_none() {
+                            mnemonic_bind = key_bind;
+                        }
+                        mnemonics.push(target);
+                    }
                     let hover = bind.clone().map(|bind| RowHover { bind, index: i, close: open_closers.clone() });
-                    item.build(k, MenuStyle { standard, look, trailing_slots }, format!("{}-item{i}", self.key), hover, tree, layer)
+                    item.build(k, MenuStyle { standard, look, trailing_slots, show_cues }, format!("{}-item{i}", self.key), hover, tree, layer)
                 }
                 MenuEntry::Separator => {
                     let color = if standard { c.border_weak } else { c.border_muted };
@@ -558,7 +580,8 @@ impl Menu {
                 MenuEntry::Custom(e) => e,
             });
         }
-        frame.child(fit_scroll_bar(k, &self.key, list))
+        let frame = frame.child(fit_scroll_bar(k, &self.key, list));
+        access_key::wire_menu_mnemonics(frame, mnemonics, mnemonic_bind)
     }
 
     fn trigger_el(&mut self) -> El {

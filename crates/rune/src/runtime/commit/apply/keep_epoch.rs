@@ -362,7 +362,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
     }
     let crate::el::Handlers {
         on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck,
-        on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, on_press, on_double_press,
+        on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_press, on_double_press,
         on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_focus_change,
         on_focus_within_change, hover_delay, hover_tracks_bounds, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, touch_at_once, touch_drag_axis, claims_drag_axis,
@@ -390,6 +390,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_escape.is_some() == on_escape.is_some()
         && a.key_layer.is_some() == key_layer.is_some()
         && a.key_layer_up.is_some() == key_layer_up.is_some()
+        && a.menu_bar_key.is_some() == menu_bar_key.is_some()
         && a.on_press.is_some() == on_press.is_some()
         && a.on_double_press.is_some() == on_double_press.is_some()
         && a.on_secondary_press.is_some() == on_secondary_press.is_some()
