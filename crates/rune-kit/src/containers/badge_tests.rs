@@ -258,3 +258,83 @@ fn leading_icon_custom_slot_mono_and_a11y() {
         assert!(node["children"].is_null(), "{key} decorative children must stay hidden: {node}");
     }
 }
+
+#[test]
+fn pre_layout_measurement_matches_rendered_layout_including_text_scale() {
+    for scale in [0.75f32, 1.0, 1.5, 2.0] {
+        let k = Kit::neutral(true).with_text_scale(scale);
+        let specs: Vec<(&str, [f32; 2])> = vec![
+            ("empty", Badge::new("").size(&k)),
+            ("compact", Badge::new("Neutral").size(&k)),
+            ("standard", Badge::new("Standard tag").standard().size(&k)),
+            ("accent", Badge::new("Accent").variant(BadgeVariant::Accent).size(&k)),
+            ("mono", Badge::new("v2.1.0-rc1").mono().size(&k)),
+            ("mono-std", Badge::new("E404").standard().mono().size(&k)),
+            ("icon", Badge::new("Warn icon").icon(k.glyph.lock).size(&k)),
+            ("std-icon", Badge::new("Std icon").standard().icon(k.glyph.circle_x).size(&k)),
+            ("icon-only", Badge::new("").icon(k.glyph.check).size(&k)),
+            ("wide", Badge::new("日本語").size(&k)),
+            // Custom leading element reports 0.0 for its own width while keeping the 4 pt gap.
+            (
+                "custom-lead",
+                {
+                    let b = Badge::new("Dot").leading(el().size(6.0, 6.0));
+                    let sz = b.size(&k);
+                    assert_eq!(b.measure_width(&k), sz[0]);
+                    [sz[0] + 6.0, sz[1]]
+                },
+            ),
+        ];
+
+        assert_eq!(Badge::new("Neutral").measure_width(&k), specs[1].1[0]);
+
+        let mut rt = Runtime::new(
+            scale,
+            |&sc, _: &mut Cx<f32>| {
+                let k = Kit::neutral(true).with_text_scale(sc);
+                col()
+                    .items_start()
+                    .gap(4.0)
+                    .child(Badge::new("").build(&k).key("empty"))
+                    .child(Badge::new("Neutral").build(&k).key("compact"))
+                    .child(Badge::new("Standard tag").standard().build(&k).key("standard"))
+                    .child(Badge::new("Accent").variant(BadgeVariant::Accent).build(&k).key("accent"))
+                    .child(Badge::new("v2.1.0-rc1").mono().build(&k).key("mono"))
+                    .child(Badge::new("E404").standard().mono().build(&k).key("mono-std"))
+                    .child(Badge::new("Warn icon").icon(k.glyph.lock).build(&k).key("icon"))
+                    .child(Badge::new("Std icon").standard().icon(k.glyph.circle_x).build(&k).key("std-icon"))
+                    .child(Badge::new("").icon(k.glyph.check).build(&k).key("icon-only"))
+                    .child(Badge::new("日本語").build(&k).key("wide"))
+                    .child(Badge::new("Dot").leading(el().size(6.0, 6.0)).build(&k).key("custom-lead"))
+            },
+            (1200.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let els = rt.elements();
+        for (name, exp) in specs {
+            let el = els
+                .iter()
+                .find(|e| e.key.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing {name} at scale {scale}"));
+            assert!(
+                (el.rect[2] - exp[0]).abs() <= 1.0,
+                "scale={scale} {name}: width expected {}, rendered {}",
+                exp[0],
+                el.rect[2],
+            );
+            assert!(
+                (el.rect[3] - exp[1]).abs() <= 0.5,
+                "scale={scale} {name}: height expected {}, rendered {}",
+                exp[1],
+                el.rect[3],
+            );
+        }
+    }
+
+    let base = Badge::new("Status ok").icon(Kit::neutral(true).glyph.check).measure_width(&Kit::neutral(true));
+    let big = Badge::new("Status ok")
+        .icon(Kit::neutral(true).glyph.check)
+        .measure_width(&Kit::neutral(true).with_text_scale(2.0));
+    assert!(big > base * 1.4, "expected 2x text scale to widen badge: base={base} big={big}");
+}

@@ -18,6 +18,16 @@ pub enum BadgeVariant {
     Success,
 }
 
+const BADGE_GAP: f32 = 4.0;
+
+struct BadgeLayout {
+    height: f32,
+    padding_x: f32,
+    radius: f32,
+    font: TextStyle,
+    icon_size: f32,
+}
+
 enum BadgeLeading {
     Icon(&'static Icon),
     El(El),
@@ -77,6 +87,60 @@ impl Badge {
         self
     }
 
+    fn layout_metrics(&self, k: &Kit) -> BadgeLayout {
+        let (height, padding_x, radius, base_font, icon_size) = if self.standard {
+            (k.text_size(18.0), 6.0, k.radius.xs, k.ty.text_small_medium, k.text_size(14.0))
+        } else {
+            (
+                k.text_size(16.0),
+                4.0,
+                2.0,
+                TextStyle { line_height: k.text_size(11.0), ..k.ty.small_medium },
+                k.text_size(12.0),
+            )
+        };
+        let font = if self.mono {
+            TextStyle {
+                size: base_font.size,
+                weight: base_font.weight,
+                line_height: base_font.line_height,
+                ..k.ty.mono
+            }
+        } else {
+            base_font
+        };
+        BadgeLayout { height, padding_x, radius, font, icon_size }
+    }
+
+    /// Pre-layout `[width, height]` in logical points under `k` (honouring
+    /// [`Kit::with_text_scale`], [`Self::standard`], [`Self::mono`], and [`Self::icon`]).
+    ///
+    /// Borders are inset and take no layout space. A custom [`Self::leading`] element has unknown
+    /// pre-layout width and contributes `0.0` (while keeping the 4 pt gap when a non-empty label
+    /// is present); add that element's width when budgeting a bar.
+    pub fn size(&self, k: &Kit) -> [f32; 2] {
+        let m = self.layout_metrics(k);
+        let has_leading = self.leading.is_some();
+        let show_label = !self.label.is_empty() || !has_leading;
+        let leading_w = match self.leading {
+            Some(BadgeLeading::Icon(_)) => m.icon_size,
+            Some(BadgeLeading::El(_)) | None => 0.0,
+        };
+        let label_w = if show_label {
+            let w = rune::text::measure(&self.label, &[], m.font, None).0;
+            if w.is_finite() { w.max(0.0) } else { 0.0 }
+        } else {
+            0.0
+        };
+        let gap_w = if has_leading && show_label { BADGE_GAP } else { 0.0 };
+        [m.padding_x * 2.0 + leading_w + gap_w + label_w, m.height]
+    }
+
+    /// Pre-layout width in logical points under `k` (equivalent to `self.size(k)[0]`).
+    pub fn measure_width(&self, k: &Kit) -> f32 {
+        self.size(k)[0]
+    }
+
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let (fill, ink, border) = match self.variant {
@@ -90,28 +154,27 @@ impl Badge {
             BadgeVariant::Danger => (c.danger.bg, c.danger.fg, Some(c.danger.border)),
             BadgeVariant::Success => (c.success.bg, c.success.fg, Some(c.success.border)),
         };
-        let (h, px, radius, base_font, icon_size) = if self.standard {
-            (k.text_size(18.0), 6.0, k.radius.xs, k.ty.text_small_medium, k.text_size(14.0))
-        } else {
-            (k.text_size(16.0), 4.0, 2.0, TextStyle { line_height: k.text_size(11.0), ..k.ty.small_medium }, k.text_size(12.0))
-        };
-        let font = if self.mono {
-            TextStyle { size: base_font.size, weight: base_font.weight, line_height: base_font.line_height, ..k.ty.mono }
-        } else {
-            base_font
-        };
-        let mut e = row().role("status").label(self.label.clone()).center().gap(4.0).h(h).px(px).radius(radius).fill(fill);
+        let m = self.layout_metrics(k);
+        let mut e = row()
+            .role("status")
+            .label(self.label.clone())
+            .center()
+            .gap(BADGE_GAP)
+            .h(m.height)
+            .px(m.padding_x)
+            .radius(m.radius)
+            .fill(fill);
         let has_leading = self.leading.is_some();
         // A status: assistive technology announces a change to its label, politely.
         if let Some(leading) = self.leading {
             let lead_el = match leading {
-                BadgeLeading::Icon(i) => icon(i, icon_size).key("icon").color(ink).a11y_hidden(),
+                BadgeLeading::Icon(i) => icon(i, m.icon_size).key("icon").color(ink).a11y_hidden(),
                 BadgeLeading::El(el) => el.a11y_hidden(),
             };
             e = e.child(lead_el);
         }
         if !self.label.is_empty() || !has_leading {
-            e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
+            e = e.child(text(self.label).key("label").font(m.font).color(ink).a11y_hidden());
         }
         match border {
             Some(b) => e.border(0.5, b),
