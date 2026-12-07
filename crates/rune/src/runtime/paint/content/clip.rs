@@ -140,7 +140,7 @@ impl RuntimeCore {
             return tc;
         };
         let ins = n.inset.map(|v| v * sc * s);
-        let fx_bleed = if spec.has_glyph_effects() { spec.effect_bleed_pt() * s * sc } else { 0.0 };
+        let fx_bleed = spec.paint_bleed_pt() * s * sc;
         // Covers ±0.5 px baseline pixel-snapping, AA skirts, ClearType aprons, and stacked diacritics/emoji.
         let font_size_px = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size, f32::max) * s * sc;
         let pad = 2.0_f32.max(0.25 * font_size_px) + fx_bleed;

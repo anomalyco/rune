@@ -308,8 +308,8 @@ impl RuntimeCore {
             // A pressed element still hits at its resting size, so a press near its edge stays inside.
             let press_anchor = centre_to;
             let blur = pcold.blur + p.blur * sc;
-            // An effect slot's, text stroke/shadow's or outer box-shadow's bleed can reach into view.
-            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::effect_bleed_pt);
+            // An effect slot's, text stroke/shadow/line-fill's or outer box-shadow's bleed can reach into view.
+            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::paint_bleed_pt);
             let shadow_margin = if n.vis.shadows.is_empty() {
                 0.0
             } else {

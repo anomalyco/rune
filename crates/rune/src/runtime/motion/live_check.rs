@@ -278,9 +278,7 @@ impl NodePrint {
             ("highlights", |t| key(|h| for hl in &t.cold.highlights {
                 (hl.start, hl.end, hl.bg, hl.fg, hl.pad.to_bits(), &hl.key, hl.ring.map(|(c, w)| (c, w.to_bits()))).hash(h)
             }), None),
-            ("line fills", |t| key(|h| for f in &t.cold.line_fills {
-                (f.start, f.end, f.bg, f.left_bar.map(|(w, c)| (w.to_bits(), c)), f.radius.to_bits()).hash(h)
-            }), None),
+            ("line fills", |t| key(|h| t.cold.line_fills.hash(h)), None),
             ("no-wrap ranges", |t| key(|h| t.cold.no_wrap_ranges.hash(h)), None),
             ("text source", |t| key(|h| (t.case, t.cold.live.is_none().then_some(&t.source)).hash(h)), None),
             ("text case ranges", |t| key(|h| t.cold.case_ranges.hash(h)), None),

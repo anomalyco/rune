@@ -290,7 +290,7 @@ impl RuntimeCore {
                 (pcold.anchor, pcold.anchor_to)
             };
             let blur = pcold.blur + p.blur * sc;
-            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::effect_bleed_pt);
+            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::paint_bleed_pt);
             let filter_margin = blur * s * 3.0 + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
 
             let mut raw_edges = p.rect.edges();

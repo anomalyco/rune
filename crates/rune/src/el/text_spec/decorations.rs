@@ -45,6 +45,16 @@ impl TextShadow {
     }
 }
 
+#[inline]
+const fn nonneg_pt(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+#[inline]
+fn f32_hash_bits(x: f32) -> u32 {
+    if x == 0.0 { 0 } else if x.is_nan() { f32::NAN.to_bits() } else { x.to_bits() }
+}
+
 /// A display-only full-width line background fill and/or left vertical bar over the visual lines
 /// intersecting UTF-8 bytes `start..end` of a [`text_input`](crate::text_input) or
 /// [`text`](crate::text()) element (for fenced code blocks, block quotes, diff hunks, and similar
@@ -67,16 +77,31 @@ pub struct LineFill {
     pub(crate) bg: Option<Color>,
     pub(crate) left_bar: Option<(f32, Color)>,
     pub(crate) radius: f32,
+    pub(crate) outset_x: f32,
+    pub(crate) outset_y: f32,
+}
+
+impl std::hash::Hash for LineFill {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.start.hash(state);
+        self.end.hash(state);
+        self.bg.hash(state);
+        self.left_bar.map(|(w, c)| (f32_hash_bits(w), c)).hash(state);
+        f32_hash_bits(self.radius).hash(state);
+        f32_hash_bits(self.outset_x).hash(state);
+        f32_hash_bits(self.outset_y).hash(state);
+    }
 }
 
 impl LineFill {
     /// A line decoration covering every visual line intersected by UTF-8 bytes `start..end`.
     ///
-    /// The default corner radius for [`Self::bg`] is `6.0` points, matching rich `Block::Code`.
+    /// The default corner radius for [`Self::bg`] is `6.0` points, matching rich `Block::Code`,
+    /// and the default visual outset is `(0.0, 0.0)`.
     pub const fn new(start: usize, end: usize) -> Self {
         let s = if start > u32::MAX as usize { u32::MAX } else { start as u32 };
         let e = if end > u32::MAX as usize { u32::MAX } else { end as u32 };
-        Self { start: s, end: e, bg: None, left_bar: None, radius: 6.0 }
+        Self { start: s, end: e, bg: None, left_bar: None, radius: 6.0, outset_x: 0.0, outset_y: 0.0 }
     }
 
     /// Full-width rounded background fill behind the covered lines.
@@ -92,10 +117,36 @@ impl LineFill {
         self
     }
 
-    /// Corner radius in points for [`Self::bg`] (`6.0` by default). Non-finite or negative
-    /// values become `0.0`.
+    /// Corner radius in points for [`Self::bg`] (`6.0` by default). Non-finite, negative, or
+    /// `-0.0` values become `+0.0`.
     pub const fn radius(mut self, radius: f32) -> Self {
-        self.radius = if radius.is_finite() && radius > 0.0 { radius } else { 0.0 };
+        self.radius = nonneg_pt(radius);
+        self
+    }
+
+    /// Visual outset (padding) in logical points added symmetrically outside the covered line
+    /// bounds without shifting glyph layout (`(0.0, 0.0)` by default).
+    ///
+    /// `x` expands [`Self::bg`] on both the left and right edges (and shifts [`Self::left_bar`]
+    /// left by `x` to stay aligned); `y` expands [`Self::bg`] and [`Self::left_bar`] above the
+    /// first covered line and below the last. Non-finite, negative, or `-0.0` values become `+0.0`.
+    pub const fn outset(mut self, x: f32, y: f32) -> Self {
+        self.outset_x = nonneg_pt(x);
+        self.outset_y = nonneg_pt(y);
+        self
+    }
+
+    /// Horizontal visual outset in logical points applied to both the left and right edges
+    /// (`0.0` by default). Non-finite, negative, or `-0.0` values become `+0.0`.
+    pub const fn outset_x(mut self, x: f32) -> Self {
+        self.outset_x = nonneg_pt(x);
+        self
+    }
+
+    /// Vertical visual outset in logical points applied above the first covered line and below
+    /// the last (`0.0` by default). Non-finite, negative, or `-0.0` values become `+0.0`.
+    pub const fn outset_y(mut self, y: f32) -> Self {
+        self.outset_y = nonneg_pt(y);
         self
     }
 
@@ -155,5 +206,21 @@ impl TextSpec {
             });
         let bleed = stroke.max(shadow);
         if bleed > 0.0 { bleed + 1.0 } else { 0.0 }
+    }
+
+    /// Maximum outward visual bleed in points caused by [`LineFill::outset`] beyond normal text
+    /// box bounds (`0.0` when no line fill has a positive outset).
+    #[inline]
+    pub(crate) fn line_fill_outset_pt(&self) -> f32 {
+        let Some(cold) = self.cold.get() else { return 0.0 };
+        cold.line_fills.iter().fold(0.0f32, |acc, f| acc.max(f.outset_x).max(f.outset_y))
+    }
+
+    /// Maximum outward visual bleed in points across glyph effects (`text_stroke` / `text_shadow`)
+    /// and [`LineFill::outset`], used for visibility culling, scroll-reuse bounds, and rounded-clip
+    /// isolation.
+    #[inline]
+    pub(crate) fn paint_bleed_pt(&self) -> f32 {
+        self.effect_bleed_pt().max(self.line_fill_outset_pt())
     }
 }
