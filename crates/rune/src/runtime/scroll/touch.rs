@@ -306,13 +306,25 @@ impl RuntimeCore {
                     self.pointer.scroll_cancels_press(&self.tree, id);
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {
-                    let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
-                    if horizontal { st.x.max = overflow.max(0.0); } else { st.max = overflow.max(0.0); }
-                    if self.reduced_motion || self.settled {
-                        let (offset, max) = st.axis(horizontal);
-                        *offset = offset.clamp(0.0, max);
+                    let correction = {
+                        let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
+                        let (offset, old_max) = st.axis(horizontal);
+                        let old_raw = inv_rubber_band(*offset, old_max);
+                        let max = overflow.max(0.0);
+                        if self.reduced_motion || self.settled {
+                            *offset = offset.clamp(0.0, max);
+                        }
+                        // Bounds can expand or shrink past the elastic edge mid-drag (for
+                        // example, a page joining below while held in bottom overscroll). Rebase
+                        // the raw pan origin so the next move continues from the held offset.
+                        let correction = inv_rubber_band(*offset, max) - old_raw;
+                        if horizontal { st.x.max = max; } else { st.max = max; }
+                        let _ = mode::step(&mut st.mode, ModeEvent::Hold);
+                        correction
+                    };
+                    if correction.is_finite() && correction.abs() > 1e-6 {
+                        self.step_touch(TouchEvent::AnchorShift { id, horizontal, delta: correction });
                     }
-                    let _ = mode::step(&mut st.mode, ModeEvent::Hold);
                     active = Some(false);
                 }
                 TouchEffect::Coast { id, horizontal, overflow, dt } => {
