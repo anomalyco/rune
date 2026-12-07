@@ -9,7 +9,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{Anim, Color, Cursor, Direction, Drag, El, Phase, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Anim, Color, Cursor, Direction, Drag, El, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 type CloseAttach = Box<dyn FnOnce(crate::headless::Dialog) -> crate::headless::Dialog>;
@@ -72,6 +72,7 @@ fn sanitize_size([w, h]: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
 
 const DEFAULT_WIDTH: f32 = 480.0;
 const DEFAULT_HEIGHT: f32 = 368.0;
+const DEFAULT_LAYER_MARGIN: f32 = 16.0;
 const RESIZE_HANDLE_SIZE: f32 = 16.0;
 
 use crate::glyphs::RESIZE_GRIP;
@@ -92,6 +93,9 @@ pub struct Dialog {
     outside: bool,
     width: f32,
     height: DialogHeight,
+    layer_margin: f32,
+    body_padded: bool,
+    body_scrollable: bool,
     header: bool,
     close_label: Option<String>,
     close_disabled: bool,
@@ -108,7 +112,8 @@ pub struct Dialog {
 impl Dialog {
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
-            modal: true, outside: true, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT), header: true,
+            modal: true, outside: true, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT),
+            layer_margin: DEFAULT_LAYER_MARGIN, body_padded: false, body_scrollable: false, header: true,
             close_label: None, close_disabled: false, close: None, button: None,
             close_button: true, close_variant: IconButtonVariant::Ghost,
             footer: None, footer_fill: None, preserve_focus_on_body_press: true,
@@ -282,8 +287,9 @@ impl Dialog {
     pub fn child(mut self, body: El) -> Self { self.body.push(body); self }
     pub fn width(mut self, width: f32) -> Self { self.width = width; self }
     /// Fixes the panel height in points in place of the standard 368 point height, clamped to
-    /// the window's height less its 16 point margin just like the default. The body grows to
-    /// fill the remaining height; give a scrolling child `.grow(1.0).shrink().min_h(0.0)`.
+    /// the window's height less its layer margin (`16.0` points by default; see
+    /// [`Self::layer_margin`]) just like the default. The body grows to fill the remaining height;
+    /// enable [`Self::body_scrollable`] or give a scrolling child `.grow(1.0).shrink().min_h(0.0)`.
     /// Mutually exclusive with [`Self::fit`] (the last call wins); non-finite values are
     /// ignored and negative values clamp to `0.0`.
     ///
@@ -308,10 +314,81 @@ impl Dialog {
     }
     /// Sizes the panel to its header and body instead of a fixed height (368 points by default),
     /// for short dialogs such as a confirmation. The panel is capped at the window's height less
-    /// its 16 point margin and its body shrinks; give a growing child a scroll view with
+    /// its layer margin (`16.0` points by default; see [`Self::layer_margin`]) and its body
+    /// shrinks; enable [`Self::body_scrollable`] or give a growing child a scroll view with
     /// `.shrink().min_h(0.0)` so it takes what is left and scrolls. Mutually exclusive with
     /// [`Self::height`] (the last call wins).
     pub fn fit(mut self) -> Self { self.height = DialogHeight::Fit; self }
+    /// Sets the uniform outer viewport edge margin in points around the dialog panel (`16.0` by
+    /// default). Non-finite values are ignored (preserving the previous margin) and negative
+    /// values clamp to `0.0`.
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("compact", "Preferences")
+    ///     .open(s.open)
+    ///     .layer_margin(8.0)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn layer_margin(mut self, margin: f32) -> Self {
+        if margin.is_finite() {
+            self.layer_margin = if margin > 0.0 { margin } else { 0.0 };
+        }
+        self
+    }
+    /// Applies standard header-aligned padding from
+    /// [`DialogMetrics::padding`](crate::DialogMetrics::padding) to the dialog's built-in body
+    /// container (`false` by default, leaving callers edge-to-edge control).
+    ///
+    /// When the built-in header is shown ([`Self::header`] is `true`), the header already carries
+    /// `DialogMetrics::padding` on every side, so the body adds horizontal and bottom padding
+    /// (`px` and `pb`) without doubling the vertical gap beneath the header. When
+    /// [`Self::header`] is `false`, all four sides are padded with `DialogMetrics::padding`.
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("prefs", "Preferences")
+    ///     .open(s.open)
+    ///     .body_padded(true)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn body_padded(mut self, padded: bool) -> Self {
+        self.body_padded = padded;
+        self
+    }
+    /// Turns the dialog's built-in body container into a vertical scroll viewport
+    /// (`ScrollSpec { stick_bottom: false }`; `false` by default). Keeps the header and any
+    /// [`Self::footer`] pinned while overflowing body content scrolls in both fixed-height
+    /// ([`Self::height`]) and [`Self::fit`] dialogs. Composes cleanly with [`Self::body_padded`].
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("notes", "Release notes")
+    ///     .open(s.open)
+    ///     .fit()
+    ///     .body_padded(true)
+    ///     .body_scrollable(true)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn body_scrollable(mut self, scrollable: bool) -> Self {
+        self.body_scrollable = scrollable;
+        self
+    }
     /// Shows the built-in header row (title, optional description, and close button) — the
     /// default. `false` omits the header row (and its [`Self::movable`] drag handle, while still
     /// applying the panel offset) so the body starts at the panel's top edge, keeping `title`
@@ -469,7 +546,21 @@ impl Dialog {
             }
             None => (self.width, self.height, None),
         };
-        let body = col().key("body").w_full().shrink().min_h(0.0).children(self.body);
+        let pad_body = |el: El| {
+            let el = el.px(dm.padding).pb(dm.padding);
+            if self.header { el } else { el.pt(dm.padding) }
+        };
+        let body = col().key("body").w_full().shrink().min_h(0.0);
+        let body = match (self.body_padded, self.body_scrollable) {
+            (false, false) => body.children(self.body),
+            (true, false) => pad_body(body).children(self.body),
+            (false, true) => body.scroll(ScrollSpec { stick_bottom: false }).children(self.body),
+            // Keep padding on an inner column so bottom padding is included in the scroll extent
+            // and reachable at max scroll, while wheel events over the side gutters still scroll.
+            (true, true) => body
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(pad_body(col().w_full()).children(self.body)),
+        };
         let (mut panel, body) = match height {
             DialogHeight::Fit => (col(), body),
             DialogHeight::Fixed(h) => (col().h(h), body.grow(1.0)),
@@ -575,7 +666,7 @@ impl Dialog {
             .label(self.title)
             .description(self.description.unwrap_or_default())
             .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
-            .layer_box(col().padding(16.0).center())
+            .layer_box(col().padding(self.layer_margin).center())
             .content(panel);
         if let Some(close) = self.close {
             dialog = close(dialog);
@@ -599,3 +690,7 @@ mod focus_tests;
 #[cfg(test)]
 #[path = "dialog_cursor_tests.rs"]
 mod cursor_tests;
+
+#[cfg(test)]
+#[path = "dialog_layout_tests.rs"]
+mod layout_tests;
