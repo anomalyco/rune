@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use super::playback::{self, PendingSeek, PlaybackCheck, PlaybackFloor, StallAction, StallSample};
-use super::{Decoded, Native, Objects, Player, asset, park};
+use super::{Decoded, Native, Objects, Player, asset, park, pip};
 use crate::lock::lock;
 use crate::native_surface::macos::PixelBuffer;
 use crate::native_surface::{ByteFrame, NativeSurface};
@@ -82,7 +82,7 @@ fn create_player(
     }
     let ended = Arc::new(AtomicBool::new(false));
     let end_observer = observe_end(&item, Arc::clone(&ended));
-    Ok((Objects { player, item, output, end_observer, ended }, is_local))
+    Ok((Objects { player, item, output, end_observer, ended, pip: None }, is_local))
 }
 
 fn observe_end(item: &AVPlayerItem, ended: Arc<AtomicBool>) -> Option<Retained<AnyObject>> {
@@ -155,8 +155,11 @@ pub(super) fn issue_seek(shared: &Arc<Shared>, player: &AVPlayer, seq: u64, at: 
 /// observer, detaches its video output and current item inside an autorelease pool so
 /// AVFoundation releases hardware decoder and audio resources immediately, and drops `objects`.
 /// Main thread only.
-pub(super) fn release_objects(objects: Objects) {
+pub(super) fn release_objects(mut objects: Objects) {
     autoreleasepool(|_| {
+        if let Some(pip) = objects.pip.take() {
+            pip.teardown();
+        }
         if let Some(token) = &objects.end_observer
             && let Some(center_cls) = AnyClass::get(c"NSNotificationCenter")
         {
@@ -284,13 +287,17 @@ impl Port for Av<'_> {
 
     fn make_player(&mut self) -> Result<Instant, String> {
         let shared = self.shared;
-        let (objects, is_local) = create_player(
+        let mtm = self.mtm.unwrap();
+        let (mut objects, is_local) = create_player(
             &shared.source,
             &shared.headers,
             shared.kind,
             &self.native.decoded,
-            self.mtm.unwrap(),
+            mtm,
         )?;
+        if shared.kind == Kind::Video && self.native.pip.is_interested() {
+            drop(pip::attach_to_objects(shared, &self.native.pip, &mut objects, None, mtm));
+        }
         let mut player = Player::new(objects, is_local);
         player.stalls.set_recreates(self.native.pending_recreates);
         self.native.player = Some(player);
@@ -341,6 +348,9 @@ impl Port for Av<'_> {
         let item_duration = asset::seconds(unsafe { item.duration() });
         let duration = if item_duration > 0.0 { item_duration } else { asset::asset_duration(&asset) };
         let size = (size.width >= 1.0 && size.height >= 1.0).then(|| (size.width.round() as u32, size.height.round() as u32));
+        if let Some(pip) = self.objects().pip.as_ref() {
+            pip.update_bounds(size);
+        }
         let frame = (self.shared.kind == Kind::Video).then(|| asset::frame_duration(&asset)).flatten();
         Meta { duration, size, frame, sound: asset::has_sound(&asset) }
     }
@@ -647,6 +657,7 @@ impl Port for Av<'_> {
             )
         };
         let is_video = self.shared.kind == Kind::Video;
+        let pip_active = self.native.pip.suppresses_stall_recovery();
         match playback::classify_playback(waiting, paused, rate, ended, current, duration) {
             PlaybackCheck::Running => {
                 if ended && !waiting && !paused && rate > 0.0 {
@@ -662,6 +673,7 @@ impl Port for Av<'_> {
                         raw_item_time: p.last_raw_item_time,
                         duration,
                         did_play_to_end: ended_now,
+                        pip_active,
                         now,
                     });
                     if action == StallAction::Nudge {
@@ -702,9 +714,11 @@ impl Port for Av<'_> {
                         raw_item_time: p.last_raw_item_time,
                         duration,
                         did_play_to_end: false,
+                        pip_active,
                         now,
                     });
-                    let retry = if action != StallAction::Recreate
+                    let retry = if !pip_active
+                        && action != StallAction::Recreate
                         && p.desired_rate > 0.0
                         && playback::resume_due(p.last_resume, now)
                     {

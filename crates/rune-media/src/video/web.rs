@@ -18,8 +18,9 @@ use self::state::{
 };
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
 pub(super) use self::tracks::{
-    active_text_cue, active_text_cues, active_text_track, add_text_track, clear_text_tracks,
-    exit_picture_in_picture, is_picture_in_picture, pip_native_captions, remove_text_track,
+    active_text_cue, active_text_cues, active_text_track, add_text_track,
+    can_enter_picture_in_picture, clear_text_tracks, exit_picture_in_picture,
+    is_picture_in_picture, pip_native_captions, remove_text_track,
     replace_text_track, request_picture_in_picture, select_text_track, set_pip_native_captions,
 };
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]

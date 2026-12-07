@@ -642,6 +642,14 @@ fn pip_access_classification_and_event_state_transitions() {
     assert_eq!(classify_pip_access(Kind::Video, true, false, false), ElementAccess::Create);
     assert_eq!(classify_pip_access(Kind::Video, true, false, true), ElementAccess::Ready);
 
+    assert!(can_enter_pip(Kind::Video, true, false, true, false, true));
+    assert!(!can_enter_pip(Kind::Audio, true, false, true, false, true));
+    assert!(!can_enter_pip(Kind::Video, false, false, true, false, true));
+    assert!(!can_enter_pip(Kind::Video, true, true, true, false, true));
+    assert!(!can_enter_pip(Kind::Video, true, false, false, false, true));
+    assert!(!can_enter_pip(Kind::Video, true, false, true, true, true));
+    assert!(!can_enter_pip(Kind::Video, true, false, true, false, false));
+
     // Event-driven PiP state transitions deduplicate repeated events.
     let mut pip = false;
     assert!(!apply_pip_state(&mut pip, false));
@@ -768,6 +776,7 @@ fn non_web_player_text_tracks_and_pip_are_clean_no_ops() {
     assert_eq!(player.active_text_track(), None);
     assert!(player.active_text_cues().is_empty());
     assert_eq!(player.active_text_cue(), None);
+    assert!(!player.can_enter_picture_in_picture());
     player.request_picture_in_picture();
     player.exit_picture_in_picture();
     assert!(!player.is_picture_in_picture());

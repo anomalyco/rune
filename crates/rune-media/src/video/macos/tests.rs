@@ -515,7 +515,8 @@ fn evictable_and_keeping_self_cover_resume_seeks_and_scroll_dwell() {
         c.time = 0.6;
         step(&mut c, Event::PlayerMade { created: now });
         assert_eq!(c.pending, Some(Pending::Seek(Seek::exact(0.6))));
-        assert!(evictable_with(&c, false, now), "loading-paused video with resume seek must be evictable");
+        assert!(evictable_with(&c, false, super::pip_state::PipPhase::Detached, now), "loading-paused video with resume seek must be evictable");
+        assert!(!evictable_with(&c, false, super::pip_state::PipPhase::Active { possible: true }, now), "PiP-pinned video must never be evictable");
     }
 
     // 2. Ready paused with an in-flight Settle::Seeking: evictable when started from play or expired.
@@ -529,10 +530,11 @@ fn evictable_and_keeping_self_cover_resume_seeks_and_scroll_dwell() {
         step(&mut c, Event::Reconcile { now });
         assert!(c.pending.is_none());
         assert!(c.is_seeking());
-        assert!(!evictable_with(&c, false, now), "fresh paused seek stays protected");
-        assert!(evictable_with(&c, true, now), "seek started while playing is evictable once paused");
+        assert!(!evictable_with(&c, false, super::pip_state::PipPhase::Detached, now), "fresh paused seek stays protected");
+        assert!(evictable_with(&c, true, super::pip_state::PipPhase::Detached, now), "seek started while playing is evictable once paused");
+        assert!(!evictable_with(&c, true, super::pip_state::PipPhase::Active { possible: true }, now), "PiP-pinned video stays protected even after play-seek pause");
         assert!(
-            evictable_with(&c, false, now + SEEK_PATIENCE + Duration::from_millis(1)),
+            evictable_with(&c, false, super::pip_state::PipPhase::Detached, now + SEEK_PATIENCE + Duration::from_millis(1)),
             "abandoned off-screen paused seek becomes evictable past SEEK_PATIENCE"
         );
     }

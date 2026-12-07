@@ -229,6 +229,11 @@ mod tests;
 mod thumbnails_tests;
 #[cfg(test)]
 #[cfg(not(target_os = "macos"))]
+#[path = "macos/pip_state.rs"]
+#[allow(dead_code)]
+mod mac_pip_state;
+#[cfg(test)]
+#[cfg(not(target_os = "macos"))]
 #[path = "macos/playback.rs"]
 #[allow(dead_code)]
 mod mac_playback;
