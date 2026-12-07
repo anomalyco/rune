@@ -132,6 +132,8 @@ pub(super) fn sync_dom_tracks(
     media: &web_sys::HtmlMediaElement,
     dom_tracks: &mut Vec<DomTrack>,
     registry: &mut TextTrackRegistry,
+    in_pip: bool,
+    pip_native_captions: bool,
     shared: &Arc<Shared>,
 ) -> bool {
     // Drop removed or replaced `<track>` elements first so the DOM never briefly holds two
@@ -149,7 +151,7 @@ pub(super) fn sync_dom_tracks(
     }
 
     for dt in dom_tracks.iter() {
-        dt.set_mode(registry.mode_for(dt.id));
+        dt.set_mode(registry.mode_for(dt.id, in_pip, pip_native_captions));
     }
 
     refresh_dom_cues(dom_tracks, registry)
@@ -244,9 +246,23 @@ fn notify_view_change(shared: &Shared) {
     shared.settle(true);
 }
 
+fn apply_dom_track_modes(native: &super::Native) {
+    let Some(el) = &native.element else { return };
+    for dt in &el.dom_tracks {
+        dt.set_mode(native.tracks.mode_for(dt.id, native.pip_active, native.pip_native_captions));
+    }
+}
+
 fn sync_if_attached(native: &mut super::Native, shared: &Arc<Shared>) -> bool {
     if let Some(el) = &mut native.element {
-        sync_dom_tracks(&el.media, &mut el.dom_tracks, &mut native.tracks, shared)
+        sync_dom_tracks(
+            &el.media,
+            &mut el.dom_tracks,
+            &mut native.tracks,
+            native.pip_active,
+            native.pip_native_captions,
+            shared,
+        )
     } else {
         false
     }
@@ -280,11 +296,43 @@ pub(super) fn refresh_active_cues(shared: &Arc<Shared>) {
 pub(super) fn set_pip_state(shared: &Arc<Shared>, active: bool) {
     let changed = {
         let Some(mut native) = try_lock(&shared.native) else { return };
-        super::state::apply_pip_state(&mut native.pip_active, active)
+        let changed = super::state::apply_pip_state(&mut native.pip_active, active);
+        if changed {
+            apply_dom_track_modes(&native);
+        }
+        changed
     };
     if changed {
         notify_view_change(shared);
     }
+}
+
+pub(in super::super) fn set_pip_native_captions(shared: &Shared, show: bool) {
+    if shared.kind != super::super::Kind::Video {
+        return;
+    }
+    let changed = {
+        let mut native = crate::lock::lock(&shared.native);
+        if native.pip_native_captions == show {
+            false
+        } else {
+            native.pip_native_captions = show;
+            if native.pip_active {
+                apply_dom_track_modes(&native);
+            }
+            true
+        }
+    };
+    if changed {
+        notify_view_change(shared);
+    }
+}
+
+pub(in super::super) fn pip_native_captions(shared: &Shared) -> bool {
+    if shared.kind != super::super::Kind::Video {
+        return false;
+    }
+    crate::lock::lock(&shared.native).pip_native_captions
 }
 
 pub(in super::super) fn add_text_track(

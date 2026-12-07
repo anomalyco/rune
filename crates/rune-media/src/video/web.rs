@@ -19,8 +19,8 @@ use self::state::{
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
 pub(super) use self::tracks::{
     active_text_cue, active_text_cues, active_text_track, add_text_track, clear_text_tracks,
-    exit_picture_in_picture, is_picture_in_picture, remove_text_track, replace_text_track,
-    request_picture_in_picture, select_text_track,
+    exit_picture_in_picture, is_picture_in_picture, pip_native_captions, remove_text_track,
+    replace_text_track, request_picture_in_picture, select_text_track, set_pip_native_captions,
 };
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
 use super::phases::{Item, LOAD_PATIENCE};
@@ -334,6 +334,7 @@ pub(crate) struct Native {
     element: Option<WebElement>,
     tracks: TextTrackRegistry,
     pip_active: bool,
+    pip_native_captions: bool,
 }
 
 // SAFETY: wasm32 without threads runs on the single browser main thread; all access to `Native`
@@ -362,7 +363,14 @@ impl WebMediaHost for DomMediaHost<'_> {
     fn create_element(&mut self, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<(), String> {
         let mut el = WebElement::new(self.shared, url, kind, muted, volume)?;
         if !self.native.tracks.is_empty() {
-            let _ = tracks::sync_dom_tracks(&el.media, &mut el.dom_tracks, &mut self.native.tracks, self.shared);
+            let _ = tracks::sync_dom_tracks(
+                &el.media,
+                &mut el.dom_tracks,
+                &mut self.native.tracks,
+                self.native.pip_active,
+                self.native.pip_native_captions,
+                self.shared,
+            );
         }
         self.native.element = Some(el);
         Ok(())

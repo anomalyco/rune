@@ -538,7 +538,7 @@ fn text_track_registry_add_select_replace_remove_and_clear() {
     assert!(dirty);
     assert_eq!(en, 1);
     assert_eq!(reg.active(), Some(en));
-    assert_eq!(reg.mode_for(en), TrackMode::Hidden);
+    assert_eq!(reg.mode_for(en, false, false), TrackMode::Hidden);
     assert_eq!(reg.tracks()[0].url, "https://example.com/en.vtt");
     assert_eq!(reg.tracks()[0].language, "en");
     assert_eq!(reg.tracks()[0].label.as_deref(), Some("English"));
@@ -550,7 +550,7 @@ fn text_track_registry_add_select_replace_remove_and_clear() {
     assert!(!dirty);
     assert_eq!(fr, 2);
     assert_eq!(reg.active(), Some(en));
-    assert_eq!(reg.mode_for(fr), TrackMode::Disabled);
+    assert_eq!(reg.mode_for(fr, false, false), TrackMode::Disabled);
     assert_eq!(reg.tracks()[1].label, None);
 
     // Selecting unknown track fails; selecting already-active track is a no-op.
@@ -566,8 +566,8 @@ fn text_track_registry_add_select_replace_remove_and_clear() {
 
     assert_eq!(reg.select(Some(fr)), Some(true));
     assert_eq!(reg.active(), Some(fr));
-    assert_eq!(reg.mode_for(en), TrackMode::Disabled);
-    assert_eq!(reg.mode_for(fr), TrackMode::Hidden);
+    assert_eq!(reg.mode_for(en, false, false), TrackMode::Disabled);
+    assert_eq!(reg.mode_for(fr, false, false), TrackMode::Hidden);
     assert!(reg.active_cues().is_empty());
 
     // Explicit `None` disable stays disabled when another track is appended.
@@ -576,7 +576,7 @@ fn text_track_registry_add_select_replace_remove_and_clear() {
     let (es, dirty) = reg.add("https://example.com/es.vtt", "es", Some("Español")).unwrap();
     assert!(!dirty);
     assert_eq!(reg.active(), None);
-    assert_eq!(reg.mode_for(es), TrackMode::Disabled);
+    assert_eq!(reg.mode_for(es, false, false), TrackMode::Disabled);
 
     // Replace with identical spec is idempotent (no DOM reload, revision unchanged).
     assert_eq!(
@@ -652,6 +652,109 @@ fn pip_access_classification_and_event_state_transitions() {
     assert!(!pip);
 }
 
+#[test]
+fn desired_track_mode_truth_table_and_strings() {
+    let cases = [
+        (false, false, false, TrackMode::Disabled),
+        (false, false, true, TrackMode::Disabled),
+        (false, true, false, TrackMode::Disabled),
+        (false, true, true, TrackMode::Disabled),
+        (true, false, false, TrackMode::Hidden),
+        (true, false, true, TrackMode::Hidden),
+        (true, true, false, TrackMode::Hidden),
+        (true, true, true, TrackMode::Showing),
+    ];
+    for (is_active, in_pip, pip_native_captions, expected) in cases {
+        assert_eq!(
+            desired_track_mode(is_active, in_pip, pip_native_captions),
+            expected,
+            "is_active={is_active} in_pip={in_pip} pip_native_captions={pip_native_captions}",
+        );
+    }
+    assert_eq!(TrackMode::Disabled.as_str(), "disabled");
+    assert_eq!(TrackMode::Hidden.as_str(), "hidden");
+    assert_eq!(TrackMode::Showing.as_str(), "showing");
+}
+
+#[test]
+fn pip_native_captions_mode_transitions() {
+    let mut reg = TextTrackRegistry::default();
+    let (en, _) = reg.add("https://example.com/en.vtt", "en", Some("English")).unwrap();
+    let (fr, _) = reg.add("https://example.com/fr.vtt", "fr", Some("French")).unwrap();
+    let mut in_pip = false;
+    let mut pip_native_captions = false;
+
+    // Default (opt-in false): entering and leaving PiP keeps active track Hidden.
+    assert!(apply_pip_state(&mut in_pip, true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Hidden);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+    assert!(apply_pip_state(&mut in_pip, false));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Hidden);
+
+    // Enabling pip_native_captions outside PiP keeps active track Hidden (no canvas double-render).
+    pip_native_captions = true;
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Hidden);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+
+    // enterpictureinpicture -> active switches Hidden -> Showing; inactive remains Disabled.
+    assert!(apply_pip_state(&mut in_pip, true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Showing);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+
+    // leavepictureinpicture -> active restores Showing -> Hidden.
+    assert!(apply_pip_state(&mut in_pip, false));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Hidden);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+
+    // Toggling pip_native_captions while already in PiP switches Hidden <-> Showing immediately.
+    assert!(apply_pip_state(&mut in_pip, true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Showing);
+    pip_native_captions = false;
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Hidden);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+    pip_native_captions = true;
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Showing);
+
+    // select_text_track while in PiP swaps Showing to the new active track and disables the old.
+    assert_eq!(reg.select(Some(fr)), Some(true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Disabled);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Showing);
+
+    // replace_text_track while in PiP keeps replaced active track Showing and inactive Disabled.
+    let fr_outcome = reg.replace(fr, "https://example.com/fr-v2.vtt", "fr", Some("Français")).unwrap();
+    assert!(fr_outcome.dom_dirty);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Showing);
+    let en_outcome = reg.replace(en, "https://example.com/en-v2.vtt", "en", Some("English")).unwrap();
+    assert!(en_outcome.dom_dirty);
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Disabled);
+
+    // select(None) while in PiP disables all tracks; re-entering PiP with None stays Disabled.
+    assert_eq!(reg.select(None), Some(true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Disabled);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+    assert!(apply_pip_state(&mut in_pip, false));
+    assert!(apply_pip_state(&mut in_pip, true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Disabled);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+
+    // remove_text_track while in PiP: removing inactive keeps active Showing; removing active disables all.
+    assert_eq!(reg.select(Some(fr)), Some(true));
+    assert_eq!(reg.remove(en), Some(false));
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Showing);
+    assert_eq!(reg.remove(fr), Some(true));
+    assert_eq!(reg.active(), None);
+
+    // add_text_track while in PiP: first track into empty registry auto-selects as Showing;
+    // second track stays Disabled while the first remains Showing.
+    let (es, dirty) = reg.add("https://example.com/es.vtt", "es", Some("Español")).unwrap();
+    assert!(dirty);
+    assert_eq!(reg.mode_for(es, in_pip, pip_native_captions), TrackMode::Showing);
+    let (de, dirty) = reg.add("https://example.com/de.vtt", "de", Some("Deutsch")).unwrap();
+    assert!(!dirty);
+    assert_eq!(reg.mode_for(es, in_pip, pip_native_captions), TrackMode::Showing);
+    assert_eq!(reg.mode_for(de, in_pip, pip_native_captions), TrackMode::Disabled);
+}
+
 #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
 #[test]
 fn non_web_player_text_tracks_and_pip_are_clean_no_ops() {
@@ -668,5 +771,8 @@ fn non_web_player_text_tracks_and_pip_are_clean_no_ops() {
     player.request_picture_in_picture();
     player.exit_picture_in_picture();
     assert!(!player.is_picture_in_picture());
+    assert!(!player.pip_native_captions());
+    player.set_pip_native_captions(true);
+    assert!(!player.pip_native_captions());
 }
 

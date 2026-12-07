@@ -366,8 +366,10 @@ impl Player {
     ///
     /// On web (`wasm32`, with `web-video`), tracks attach as `<track kind="subtitles">` children
     /// of the underlying media element (immediately if it exists, or once it is created) with the
-    /// selected track in `"hidden"` mode so the browser fetches and parses cues while the app
-    /// draws them in Rune via [`active_text_cues`](Self::active_text_cues) or
+    /// selected track in `"hidden"` mode (switching to `"showing"` during Picture-in-Picture if
+    /// opted in via [`set_pip_native_captions`](Self::set_pip_native_captions)) so the browser
+    /// fetches and parses cues while the app draws them in Rune via
+    /// [`active_text_cues`](Self::active_text_cues) or
     /// [`active_text_cue`](Self::active_text_cue). When the track list is empty, the newly added
     /// track is selected automatically; adding more tracks keeps the current selection (including
     /// an explicit [`select_text_track(None)`](Self::select_text_track) disable).
@@ -527,6 +529,41 @@ impl Player {
         #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
         {
             backend::is_picture_in_picture(&self.shared)
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        {
+            false
+        }
+    }
+
+    /// Controls whether the active WebVTT text track switches from `"hidden"` to `"showing"`
+    /// while this video clip is in browser Picture-in-Picture on web (`wasm32`, `web-video`).
+    ///
+    /// Defaults to `false`, keeping active tracks in `"hidden"` mode so apps draw cues on top of
+    /// the canvas via [`active_text_cues`](Self::active_text_cues) /
+    /// [`active_text_cue`](Self::active_text_cue) without double-rendering. Set `true` to let
+    /// the browser render native captions inside the Picture-in-Picture window (which mirrors the
+    /// `<video>` element directly); the active track returns to `"hidden"` on
+    /// `leavepictureinpicture`, while `activeCues` and `cuechange` keep updating in both modes.
+    /// Inactive tracks stay `"disabled"`.
+    ///
+    /// Calling this while already in Picture-in-Picture updates the active track's mode
+    /// immediately. No-op on non-web platforms or for [`Player::audio`].
+    pub fn set_pip_native_captions(&self, show: bool) {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        backend::set_pip_native_captions(&self.shared, show);
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
+        let _ = show;
+    }
+
+    /// Whether browser-native captions are enabled for the active WebVTT track while this video
+    /// clip is in Picture-in-Picture mode.
+    ///
+    /// Defaults to `false`. Always `false` on non-web platforms or for [`Player::audio`].
+    pub fn pip_native_captions(&self) -> bool {
+        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+        {
+            backend::pip_native_captions(&self.shared)
         }
         #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
         {
