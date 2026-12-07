@@ -3,6 +3,7 @@
 
 pub(crate) mod connector;
 pub(crate) mod draw;
+mod fan;
 mod grid;
 pub(crate) mod layered;
 mod order;
