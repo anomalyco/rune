@@ -3,7 +3,9 @@
 use std::ops::RangeInclusive;
 
 use super::codec::{CodecDraft, NumberFieldCodec};
-use super::spec::normalize_zero;
+use super::spec::{
+    is_decimal_separator, is_single_separator, normalize_zero, sanitize_decimal_separator,
+};
 
 /// Maximum fractional decimal scale supported by [`FixedDecimalCodec`] (`10^18` fits in `i128`
 /// alongside ~20 integer digits).
@@ -20,7 +22,8 @@ enum AsciiDecimal {
     Invalid,
 }
 
-fn parse_ascii_decimal(raw: &str, scale: u8) -> AsciiDecimal {
+fn parse_ascii_decimal(raw: &str, scale: u8, sep: char) -> AsciiDecimal {
+    let sep = sanitize_decimal_separator(sep);
     let s = raw.trim();
     if s.is_empty() {
         return AsciiDecimal::Empty;
@@ -35,12 +38,12 @@ fn parse_ascii_decimal(raw: &str, scale: u8) -> AsciiDecimal {
     if body.is_empty() {
         return AsciiDecimal::SignOrDot;
     }
-    if body == "." {
+    if is_single_separator(body, sep) {
         return if scale == 0 { AsciiDecimal::Invalid } else { AsciiDecimal::SignOrDot };
     }
-    let (int_part, frac_opt) = match body.split_once('.') {
+    let (int_part, frac_opt) = match body.split_once(|c| is_decimal_separator(c, sep)) {
         Some((i, f)) => {
-            if f.contains('.') {
+            if f.contains(|c| is_decimal_separator(c, sep)) {
                 return AsciiDecimal::Invalid;
             }
             (i, Some(f))
@@ -118,12 +121,13 @@ pub struct FixedDecimalCodec {
     page_steps: i64,
     fixed_decimals: bool,
     allow_empty: bool,
+    decimal_separator: char,
 }
 
 impl FixedDecimalCodec {
     /// Creates an unbounded fixed-point codec with `scale` fractional decimal places (clamped to
-    /// `18`), `step_scaled = 1` (`10^-scale`), `page_steps = 10`, `fixed_decimals = false`, and
-    /// `allow_empty = true`.
+    /// `18`), `step_scaled = 1` (`10^-scale`), `page_steps = 10`, `fixed_decimals = false`,
+    /// `allow_empty = true`, and `decimal_separator = '.'`.
     pub const fn new(scale: u8) -> Self {
         let scale = if scale > MAX_FIXED_SCALE { MAX_FIXED_SCALE } else { scale };
         Self {
@@ -134,6 +138,7 @@ impl FixedDecimalCodec {
             page_steps: 10,
             fixed_decimals: false,
             allow_empty: true,
+            decimal_separator: '.',
         }
     }
 
@@ -199,19 +204,28 @@ impl FixedDecimalCodec {
         self
     }
 
-    /// Parses exact ASCII decimal text with at most [`Self::scale`] fractional digits into its
-    /// scaled `i128` value.
+    /// Sets the decimal separator character used when formatting and accepted alongside `'.'`
+    /// while parsing (default `'.'`).
+    ///
+    /// ASCII digits, signs (`'+'`, `'-'`), whitespace, and control characters fall back to `'.'`.
+    pub const fn decimal_separator(mut self, sep: char) -> Self {
+        self.decimal_separator = sanitize_decimal_separator(sep);
+        self
+    }
+
+    /// Parses exact decimal text (accepting either the configured separator or `'.'`) with at
+    /// most [`Self::scale`] fractional digits into its scaled `i128` value.
     pub fn parse_scaled(&self, text: &str) -> Option<i128> {
-        match parse_ascii_decimal(text, self.scale) {
+        match parse_ascii_decimal(text, self.scale, self.decimal_separator) {
             AsciiDecimal::Exact(v) => Some(v),
             _ => None,
         }
     }
 
-    /// Parses ASCII decimal text, rounding excess fractional digits half-away-from-zero to
-    /// [`Self::scale`].
+    /// Parses decimal text (accepting either the configured separator or `'.'`), rounding excess
+    /// fractional digits half-away-from-zero to [`Self::scale`].
     pub fn parse_scaled_rounded(&self, text: &str) -> Option<i128> {
-        match parse_ascii_decimal(text, self.scale) {
+        match parse_ascii_decimal(text, self.scale, self.decimal_separator) {
             AsciiDecimal::Exact(v) | AsciiDecimal::Rounded(v) | AsciiDecimal::TrailingDot(v) => {
                 Some(v)
             }
@@ -219,8 +233,13 @@ impl FixedDecimalCodec {
         }
     }
 
-    /// Formats a scaled `i128` value into its canonical decimal string.
+    /// Formats a scaled `i128` value into its canonical decimal string using the configured
+    /// decimal separator.
     pub fn format_scaled(&self, raw: i128) -> String {
+        self.format_scaled_with_sep(raw, self.decimal_separator)
+    }
+
+    fn format_scaled_with_sep(&self, raw: i128, sep: char) -> String {
         if self.scale == 0 {
             return raw.to_string();
         }
@@ -230,9 +249,9 @@ impl FixedDecimalCodec {
         let whole = mag / unit;
         let frac = mag % unit;
         let sign = if neg { "-" } else { "" };
-        let mut s = format!("{sign}{whole}.{frac:0prec$}", prec = usize::from(self.scale));
+        let mut s = format!("{sign}{whole}{sep}{frac:0prec$}", prec = usize::from(self.scale));
         if !self.fixed_decimals {
-            let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+            let trimmed = s.trim_end_matches('0').trim_end_matches(sep);
             s.truncate(trimmed.len());
         }
         s
@@ -270,7 +289,7 @@ impl FixedDecimalCodec {
 
 impl NumberFieldCodec for FixedDecimalCodec {
     fn parse_draft(&self, text: &str) -> CodecDraft {
-        match parse_ascii_decimal(text, self.scale) {
+        match parse_ascii_decimal(text, self.scale, self.decimal_separator) {
             AsciiDecimal::Empty => CodecDraft::Empty,
             AsciiDecimal::SignOrDot => CodecDraft::Intermediate,
             AsciiDecimal::TrailingDot(_) => {
@@ -290,7 +309,7 @@ impl NumberFieldCodec for FixedDecimalCodec {
     }
 
     fn commit(&self, text: &str, previous: Option<&str>) -> Option<String> {
-        match parse_ascii_decimal(text, self.scale) {
+        match parse_ascii_decimal(text, self.scale, self.decimal_separator) {
             AsciiDecimal::Empty if self.allow_empty => None,
             AsciiDecimal::Exact(v) | AsciiDecimal::Rounded(v) | AsciiDecimal::TrailingDot(v) => {
                 Some(self.format_scaled(self.clamp(v)))
@@ -328,20 +347,27 @@ impl NumberFieldCodec for FixedDecimalCodec {
 
     fn to_f64(&self, text: &str) -> Option<f64> {
         let raw = self.parse_scaled_rounded(text)?;
-        self.format_scaled(raw).parse::<f64>().ok().filter(|v| v.is_finite()).map(normalize_zero)
+        self.format_scaled_with_sep(raw, '.')
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(normalize_zero)
     }
 
     fn range_f64(&self) -> Option<(f64, f64)> {
         let (Some(lo), Some(hi)) = (self.min, self.max) else {
             return None;
         };
-        let lo_f = self.format_scaled(lo).parse::<f64>().ok()?;
-        let hi_f = self.format_scaled(hi).parse::<f64>().ok()?;
+        let lo_f = self.format_scaled_with_sep(lo, '.').parse::<f64>().ok()?;
+        let hi_f = self.format_scaled_with_sep(hi, '.').parse::<f64>().ok()?;
         (lo_f.is_finite() && hi_f.is_finite() && lo_f <= hi_f).then_some((lo_f, hi_f))
     }
 
     fn step_f64(&self) -> Option<f64> {
-        self.format_scaled(self.step).parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+        self.format_scaled_with_sep(self.step, '.')
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
     }
 
     fn from_f64(&self, value: f64) -> Option<String> {

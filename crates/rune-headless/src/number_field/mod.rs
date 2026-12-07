@@ -215,6 +215,7 @@ pub struct NumberField {
     decimals: Option<u8>,
     fixed_decimals: bool,
     allow_empty: bool,
+    decimal_separator: char,
     label: Option<String>,
     placeholder: Option<String>,
     description: Option<String>,
@@ -252,6 +253,7 @@ impl NumberField {
             decimals: None,
             fixed_decimals: false,
             allow_empty: true,
+            decimal_separator: '.',
             label: None,
             placeholder: None,
             description: None,
@@ -280,7 +282,8 @@ impl NumberField {
 
     /// Installs a non-generic [`NumberFieldCodec`] owning live draft validity, commit formatting,
     /// bounds (`at_min`/`at_max`), and discrete stepping. Takes precedence over `min`, `max`,
-    /// `step`, `page_step`, `decimals`, `fixed_decimals`, and `allow_empty`.
+    /// `step`, `page_step`, `decimals`, `fixed_decimals`, `allow_empty`, and
+    /// `decimal_separator`.
     pub fn codec(mut self, codec: impl NumberFieldCodec + 'static) -> Self {
         self.codec = Some(Rc::new(codec));
         self
@@ -343,6 +346,15 @@ impl NumberField {
     /// Whether clearing the field yields `None` (default `true`).
     pub fn allow_empty(mut self, allow: bool) -> Self {
         self.allow_empty = allow;
+        self
+    }
+
+    /// Sets the decimal separator character used when formatting and accepted alongside `'.'`
+    /// while parsing (default `'.'`).
+    ///
+    /// ASCII digits, signs (`'+'`, `'-'`), whitespace, and control characters fall back to `'.'`.
+    pub fn decimal_separator(mut self, sep: char) -> Self {
+        self.decimal_separator = self::spec::sanitize_decimal_separator(sep);
         self
     }
 
@@ -593,6 +605,7 @@ impl NumberField {
             self.fixed_decimals,
             self.allow_empty,
         )
+        .decimal_separator(self.decimal_separator)
     }
 
     /// Consumes this builder into a [`NumberFieldWiring`] for wiring arbitrary custom slot

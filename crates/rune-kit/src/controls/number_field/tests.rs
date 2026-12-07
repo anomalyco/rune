@@ -426,3 +426,85 @@ fn boxed_number_field_neighbor_chrome_unchanged() {
     assert!(!has_outline(&rt, "nf-draft-invalid", highlight));
     assert!(!has_outline(&rt, "nf-disabled", highlight), "boxed forced-colors Disabled draws no highlight outline");
 }
+
+#[test]
+fn kit_number_field_forwards_decimal_separator_and_preserves_exact_value() {
+    use rune::{Key, KeyEvent, Mods};
+
+    struct App {
+        nf: NumberFieldState,
+        changes: Vec<Option<f64>>,
+        commits: Vec<Option<f64>>,
+        commit_texts: Vec<Option<String>>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col().child(
+            NumberField::new(&s.nf)
+                .label("Width")
+                .decimals(3)
+                .step(0.25)
+                .decimal_separator(',')
+                .allow_empty(false)
+                .on_edit(|a: &mut App| &mut a.nf)
+                .on_change(|a: &mut App, v| a.changes.push(v))
+                .on_commit(|a: &mut App, v| a.commits.push(v))
+                .on_commit_text(|a: &mut App, t| a.commit_texts.push(t.map(str::to_owned)))
+                .build(&k)
+                .key("nf"),
+        )
+    }
+
+    let exact = 141.421_356;
+    let mut nf = NumberFieldState::empty();
+    nf.set_value_formatted(Some(exact), "141,421");
+    let mut rt = Runtime::new(
+        App { nf, changes: vec![], commits: vec![], commit_texts: vec![] },
+        view,
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let r = find_path(&rt, "nf/value/input").rect;
+    rt.pointer_move(r[0] + 8.0, r[1] + r[3] * 0.5);
+    rt.pointer_down(r[0] + 8.0, r[1] + r[3] * 0.5);
+    rt.pointer_up(r[0] + 8.0, r[1] + r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+
+    // Unedited Enter preserves exact value, suppresses on_change, fires on_commit.
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.value(), Some(exact));
+    assert_eq!(rt.state.nf.text(), "141,421");
+    assert!(rt.state.changes.is_empty());
+    assert_eq!(rt.state.commits, vec![Some(exact)]);
+    assert_eq!(rt.state.commit_texts, vec![Some("141,421".to_owned())]);
+
+    // Typing comma decimal and stepping formats with ','.
+    rt.update(|s, _| s.nf.edit_mut().replace_text(""));
+    rt.frame(1.0 / 60.0);
+    for ch in "12,5".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.value(), Some(12.5));
+    assert_eq!(rt.state.nf.committed_text(), Some("12,5"));
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.value(), Some(12.75));
+    assert_eq!(rt.state.nf.text(), "12,75");
+
+    // Typing ASCII dot normalizes to ',' on commit.
+    rt.update(|s, _| s.nf.edit_mut().replace_text(""));
+    rt.frame(1.0 / 60.0);
+    for ch in "9.125".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.value(), Some(9.125));
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.text(), "9,125");
+}

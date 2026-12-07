@@ -752,3 +752,67 @@ fn default_f64_empty_inference_and_text_callbacks_work() {
     assert_eq!(rt.state.nf.committed_text(), Some("2.00"));
     assert_eq!(rt.state.texts, vec![Some("2.00".to_owned())]);
 }
+
+#[test]
+fn fixed_decimal_codec_supports_locale_decimal_separator_and_f64_projections() {
+    let codec = FixedDecimalCodec::new(2)
+        .range_scaled(-500..=500)
+        .step_scaled(25)
+        .decimal_separator(',');
+
+    assert_eq!(codec.format_scaled(150), "1,5");
+    assert_eq!(codec.format_scaled(200), "2");
+    assert_eq!(codec.format_scaled(-25), "-0,25");
+    assert_eq!(codec.fixed_decimals(true).format_scaled(150), "1,50");
+
+    // Both ',' and '.' accepted; output normalized to ','.
+    assert_eq!(codec.parse_scaled("1,25"), Some(125));
+    assert_eq!(codec.parse_scaled("1.25"), Some(125));
+    assert_eq!(codec.parse_scaled(",5"), Some(50));
+    assert_eq!(codec.parse_scaled(".5"), Some(50));
+    assert_eq!(codec.parse_scaled_rounded("1,235"), Some(124));
+    assert_eq!(codec.parse_scaled_rounded("1.235"), Some(124));
+    assert_eq!(codec.parse_draft(","), CodecDraft::Intermediate);
+    assert_eq!(codec.parse_draft("-,"), CodecDraft::Intermediate);
+    assert_eq!(codec.parse_draft("1,"), CodecDraft::Intermediate);
+    assert_eq!(codec.parse_draft("1."), CodecDraft::Intermediate);
+    assert_eq!(codec.parse_draft("1.5"), CodecDraft::Valid("1,5".to_owned()));
+    assert_eq!(codec.parse_draft("1,5"), CodecDraft::Valid("1,5".to_owned()));
+    assert_eq!(codec.commit("1.50", None), Some("1,5".to_owned()));
+    assert_eq!(codec.commit("1,50", None), Some("1,5".to_owned()));
+    assert_eq!(codec.commit("bad", Some("1.25")), Some("1,25".to_owned()));
+    assert_eq!(codec.step(Some("1.5"), 1), Some("1,75".to_owned()));
+    assert_eq!(codec.step(Some("1,5"), -1), Some("1,25".to_owned()));
+    assert_eq!(codec.from_f64(2.5), Some("2,5".to_owned()));
+    assert!(codec.at_min(Some("-5,00")));
+    assert!(codec.at_max(Some("5,00")));
+
+    // Rejects multiple or mixed separators.
+    for bad in ["1,2,3", "1.2.3", "1.2,3", "1,2.3", "1.000,5", ".,"] {
+        assert_eq!(codec.parse_draft(bad), CodecDraft::Invalid, "bad={bad}");
+        assert_eq!(codec.parse_scaled(bad), None, "bad={bad}");
+    }
+
+    // f64 projections for ARIA remain intact when separator is non-dot.
+    assert_eq!(codec.to_f64("1,25"), Some(1.25));
+    assert_eq!(codec.to_f64("1.25"), Some(1.25));
+    assert_eq!(codec.range_f64(), Some((-5.0, 5.0)));
+    assert_eq!(codec.step_f64(), Some(0.25));
+
+    // Scale 0 rejects both ',' and '.'.
+    let whole = FixedDecimalCodec::new(0).decimal_separator(',');
+    assert_eq!(whole.parse_draft(","), CodecDraft::Invalid);
+    assert_eq!(whole.parse_draft("1,"), CodecDraft::Invalid);
+    assert_eq!(whole.parse_draft("."), CodecDraft::Invalid);
+
+    // Invalid separators fall back to '.'.
+    let fallback = FixedDecimalCodec::new(2).decimal_separator('5');
+    assert_eq!(fallback.format_scaled(125), "1.25");
+    assert_eq!(fallback.parse_scaled("1,25"), None);
+
+    // Multi-byte separator.
+    let arabic = FixedDecimalCodec::new(2).decimal_separator('\u{066B}');
+    assert_eq!(arabic.format_scaled(125), "1\u{066B}25");
+    assert_eq!(arabic.parse_scaled("1\u{066B}25"), Some(125));
+    assert_eq!(arabic.to_f64("1\u{066B}25"), Some(1.25));
+}

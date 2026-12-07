@@ -37,6 +37,9 @@ pub struct NumberFieldSpec {
     pub fixed_decimals: bool,
     /// Whether clearing the field produces `None` instead of reverting to the last accepted value.
     pub allow_empty: bool,
+    /// Decimal separator character used when formatting and accepted alongside `'.'` while
+    /// parsing (default `'.'`).
+    pub decimal_separator: char,
 }
 
 /// Result of committing the text buffer on Enter or blur.
@@ -73,7 +76,25 @@ impl NumberFieldSpec {
             if scaled.is_finite() { scaled } else { step }
         });
         let decimals = decimals.map(|d| d.min(MAX_DECIMALS));
-        NumberFieldSpec { min, max, step, page_step, decimals, fixed_decimals, allow_empty }
+        NumberFieldSpec {
+            min,
+            max,
+            step,
+            page_step,
+            decimals,
+            fixed_decimals,
+            allow_empty,
+            decimal_separator: '.',
+        }
+    }
+
+    /// Sets the decimal separator character used when formatting and accepted alongside `'.'`
+    /// while parsing (default `'.'`).
+    ///
+    /// ASCII digits, signs (`'+'`, `'-'`), whitespace, and control characters fall back to `'.'`.
+    pub const fn decimal_separator(mut self, sep: char) -> Self {
+        self.decimal_separator = sanitize_decimal_separator(sep);
+        self
     }
 
     /// Returns `Some((min, max))` when both bounds are finite and ordered.
@@ -103,9 +124,9 @@ impl NumberFieldSpec {
         self.min.is_none_or(|min| v >= min) && self.max.is_none_or(|max| v <= max)
     }
 
-    /// Formats `v` according to `decimals` and `fixed_decimals`.
+    /// Formats `v` according to `decimals`, `fixed_decimals`, and `decimal_separator`.
     pub fn format(&self, v: f64) -> String {
-        format_number(v, self.decimals, self.fixed_decimals)
+        format_number_with_sep(v, self.decimals, self.fixed_decimals, self.decimal_separator)
     }
 
     /// Parses the live text of `state`, falling back to its last accepted `value`.
@@ -115,7 +136,7 @@ impl NumberFieldSpec {
 
     /// Parses `text`, falling back to `value`.
     pub fn effective_number_raw(&self, text: &str, value: Option<f64>) -> Option<f64> {
-        parse_commit_number(text).or(value)
+        parse_commit_number_with_sep(text, self.decimal_separator).or(value)
     }
 
     /// Returns `true` when `min` is set and the field's effective value is at or below `min`.
@@ -130,9 +151,13 @@ impl NumberFieldSpec {
 
     /// Processes a live text edit without overwriting the user's in-progress text.
     ///
+    /// When the trimmed text matches [`Self::format`] of an in-bounds
+    /// [`NumberFieldState::value`], the stored exact value is preserved and `None` is returned.
+    ///
     /// Returns `Some(next)` when the accepted typed value changed.
     pub fn apply_input_change(&self, state: &mut NumberFieldState) -> Option<Option<f64>> {
-        let (invalid, changed) = match parse_draft(&state.edit.text, self.decimals) {
+        let sep = self.decimal_separator;
+        let (invalid, changed) = match parse_draft_with_sep(&state.edit.text, self.decimals, sep) {
             Draft::Empty if self.allow_empty => {
                 state.committed_text = None;
                 (false, state.value.take().map(|_| None))
@@ -140,14 +165,23 @@ impl NumberFieldSpec {
             Draft::Empty => (true, None),
             Draft::Intermediate => (false, None),
             Draft::Number(v) => {
-                let v = normalize_zero(v);
-                if self.in_bounds(v) && fits_decimals(&state.edit.text, self.decimals) {
-                    let changed = state.value != Some(v);
-                    state.value = Some(v);
-                    state.committed_text = Some(self.format(v));
-                    (false, changed.then_some(Some(v)))
+                let trimmed = state.edit.text.trim();
+                if let Some((exact, formatted)) = self.preserved_formatted(state.value, trimmed) {
+                    state.value = Some(exact);
+                    state.committed_text = Some(formatted);
+                    (false, None)
                 } else {
-                    (true, None)
+                    let v = normalize_zero(v);
+                    if self.in_bounds(v)
+                        && fits_decimals_with_sep(&state.edit.text, self.decimals, sep)
+                    {
+                        let changed = state.value != Some(v);
+                        state.value = Some(v);
+                        state.committed_text = Some(self.format(v));
+                        (false, changed.then_some(Some(v)))
+                    } else {
+                        (true, None)
+                    }
                 }
             }
             Draft::Invalid => (true, None),
@@ -159,24 +193,34 @@ impl NumberFieldSpec {
     /// Commits the current draft (on Enter with `force = true`, or on blur with `force = false`):
     /// clamps to bounds, rounds to `decimals`, reformats the text, or reverts invalid input to the
     /// last accepted value.
+    ///
+    /// When an in-bounds [`NumberFieldState::value`] is held and the trimmed text matches
+    /// [`Self::format`] of that value (or invalid/disallowed-empty text reverts to it), the exact
+    /// value is preserved with `changed == None` while `committed` still reports it.
     pub fn commit(&self, state: &mut NumberFieldState, force: bool) -> CommitOutcome {
         if draft::step(&mut state.draft, DraftEvent::CommitAsked { force }).is_empty() {
             return CommitOutcome { changed: None, committed: None };
         }
         let trimmed = state.edit.text.trim();
-        let next = if trimmed.is_empty() {
+        let (next, formatted) = if trimmed.is_empty() {
             if self.allow_empty {
-                None
+                (None, String::new())
             } else {
-                state.value.map(|v| self.finalize(v))
+                let reverted = self.revert_value(state.value);
+                let fmt = reverted.map(|v| self.format(v)).unwrap_or_default();
+                (reverted, fmt)
             }
-        } else if let Some(parsed) = parse_commit_number(trimmed) {
-            Some(self.finalize(parsed))
+        } else if let Some((exact, fmt)) = self.preserved_formatted(state.value, trimmed) {
+            (Some(exact), fmt)
+        } else if let Some(parsed) = parse_commit_number_with_sep(trimmed, self.decimal_separator) {
+            let v = self.finalize(parsed);
+            (Some(v), self.format(v))
         } else {
-            state.value.map(|v| self.finalize(v))
+            let reverted = self.revert_value(state.value);
+            let fmt = reverted.map(|v| self.format(v)).unwrap_or_default();
+            (reverted, fmt)
         };
 
-        let formatted = next.map(|v| self.format(v)).unwrap_or_default();
         if state.edit.text != formatted {
             state.edit.replace_text(formatted.clone());
         }
@@ -270,6 +314,22 @@ impl NumberFieldSpec {
         draft::step(&mut state.draft, DraftEvent::Settled);
     }
 
+    fn preserved_formatted(&self, value: Option<f64>, trimmed: &str) -> Option<(f64, String)> {
+        let exact = value.filter(|v| v.is_finite()).map(normalize_zero)?;
+        if !self.in_bounds(exact) {
+            return None;
+        }
+        let formatted = self.format(exact);
+        (trimmed == formatted).then_some((exact, formatted))
+    }
+
+    fn revert_value(&self, value: Option<f64>) -> Option<f64> {
+        value.filter(|v| v.is_finite()).map(|v| {
+            let v = normalize_zero(v);
+            if self.in_bounds(v) { v } else { self.finalize(v) }
+        })
+    }
+
     fn finalize(&self, v: f64) -> f64 {
         let rounded = self.decimals.map_or(v, |d| round_to_decimals(v, d));
         self.clamp(normalize_zero(rounded))
@@ -310,23 +370,75 @@ pub fn format_number(v: f64, decimals: Option<u8>, fixed: bool) -> String {
     }
 }
 
+/// Normalizes a decimal separator, falling back to `'.'` for ASCII digits, signs, whitespace,
+/// or control characters.
+pub(super) const fn sanitize_decimal_separator(sep: char) -> char {
+    if sep.is_ascii_digit()
+        || sep.is_ascii_whitespace()
+        || sep.is_ascii_control()
+        || matches!(
+            sep,
+            '+' | '-'
+                | '\u{0080}'..='\u{009F}'
+                | '\u{00A0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+        )
+    {
+        '.'
+    } else {
+        sep
+    }
+}
+
+pub(super) const fn is_decimal_separator(c: char, sep: char) -> bool {
+    c == '.' || c == sep
+}
+
+pub(super) fn is_single_separator(s: &str, sep: char) -> bool {
+    let mut chars = s.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if is_decimal_separator(c, sep))
+}
+
+fn format_number_with_sep(v: f64, decimals: Option<u8>, fixed: bool, sep: char) -> String {
+    let s = format_number(v, decimals, fixed);
+    let sep = sanitize_decimal_separator(sep);
+    if sep != '.' && s.contains('.') {
+        let mut buf = [0u8; 4];
+        s.replace('.', sep.encode_utf8(&mut buf))
+    } else {
+        s
+    }
+}
+
 /// Classifies an in-progress text buffer as empty, intermediate, complete finite number, or
 /// invalid.
 pub fn parse_draft(raw: &str, decimals: Option<u8>) -> Draft {
+    parse_draft_with_sep(raw, decimals, '.')
+}
+
+fn parse_draft_with_sep(raw: &str, decimals: Option<u8>, sep: char) -> Draft {
+    let sep = sanitize_decimal_separator(sep);
     let s = raw.trim();
     if s.is_empty() {
         return Draft::Empty;
     }
-    if matches!(s, "-" | "+") {
+    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if body.is_empty() {
         return Draft::Intermediate;
     }
-    if matches!(s, "." | "-." | "+.") {
+    if is_single_separator(body, sep) {
         return if decimals == Some(0) { Draft::Invalid } else { Draft::Intermediate };
     }
-    let Some(parsed) = parse_commit_number(s) else {
+    let Some(parsed) = parse_commit_number_with_sep(s, sep) else {
         return Draft::Invalid;
     };
-    if s.ends_with('.') {
+    if s.ends_with(|c| is_decimal_separator(c, sep)) {
         return if decimals == Some(0) { Draft::Invalid } else { Draft::Intermediate };
     }
     Draft::Number(parsed)
@@ -335,33 +447,50 @@ pub fn parse_draft(raw: &str, decimals: Option<u8>) -> Draft {
 /// Parses an ASCII decimal number (optional leading `+`/`-`, digits, optional single `.`, at
 /// least one digit). Rejects `NaN`, `inf`, and alphabetic/exponent notation.
 pub fn parse_commit_number(raw: &str) -> Option<f64> {
+    parse_commit_number_with_sep(raw, '.')
+}
+
+fn parse_commit_number_with_sep(raw: &str, sep: char) -> Option<f64> {
+    let sep = sanitize_decimal_separator(sep);
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
     let body = s.strip_prefix(['+', '-']).unwrap_or(s);
     let mut digits = 0usize;
-    let mut dots = 0usize;
-    for b in body.bytes() {
-        match b {
-            b'0'..=b'9' => digits += 1,
-            b'.' => dots += 1,
-            _ => return None,
+    let mut seps = 0usize;
+    let mut has_custom_sep = false;
+    for c in body.chars() {
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else if is_decimal_separator(c, sep) {
+            seps += 1;
+            if c != '.' {
+                has_custom_sep = true;
+            }
+        } else {
+            return None;
         }
     }
-    if digits == 0 || dots > 1 {
+    if digits == 0 || seps > 1 {
         return None;
     }
-    s.parse::<f64>().ok().filter(|v| v.is_finite()).map(normalize_zero)
+    let parsed = if has_custom_sep {
+        s.replace(sep, ".").parse::<f64>().ok()
+    } else {
+        s.parse::<f64>().ok()
+    };
+    parsed.filter(|v| v.is_finite()).map(normalize_zero)
 }
 
-fn fits_decimals(raw: &str, decimals: Option<u8>) -> bool {
+fn fits_decimals_with_sep(raw: &str, decimals: Option<u8>, sep: char) -> bool {
     let Some(d) = decimals else { return true };
+    let sep = sanitize_decimal_separator(sep);
     let s = raw.trim();
     if d == 0 {
-        return !s.contains('.');
+        return !s.contains(|c| is_decimal_separator(c, sep));
     }
-    match s.split_once('.') {
+    match s.split_once(|c| is_decimal_separator(c, sep)) {
         None => true,
         Some((_, frac)) => frac.len() <= usize::from(d),
     }

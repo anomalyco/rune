@@ -55,7 +55,8 @@ pub struct CodecCommitOutcome {
 /// bounds, and discrete stepping for exact (non-`f64`) values on [`super::NumberField`].
 ///
 /// When installed via [`super::NumberField::codec`], the codec takes precedence over `min`,
-/// `max`, `step`, `page_step`, `decimals`, `fixed_decimals`, and `allow_empty` on the builder.
+/// `max`, `step`, `page_step`, `decimals`, `fixed_decimals`, `allow_empty`, and
+/// `decimal_separator` on the builder.
 pub trait NumberFieldCodec {
     /// Classifies the live editor text while the user is typing.
     fn parse_draft(&self, text: &str) -> CodecDraft;

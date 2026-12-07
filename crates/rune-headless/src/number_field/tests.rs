@@ -251,3 +251,317 @@ fn headless_number_field_aria_keys_steppers_scrub_and_disabled() {
     assert_eq!(rt.state.nf.value(), Some(18.0));
     assert!(rt.state.commits.is_empty());
 }
+
+#[test]
+fn decimal_separator_parses_configured_and_dot_and_normalizes_output() {
+    // Default separator remains '.' and still rejects ','.
+    let default_spec = NumberFieldSpec::normalized(None, None, 0.5, None, Some(2), false, true);
+    assert_eq!(default_spec.decimal_separator, '.');
+    let mut s = NumberFieldState::empty();
+    s.edit_mut().replace_text("1,5");
+    assert_eq!(default_spec.apply_input_change(&mut s), None);
+    assert!(s.is_invalid());
+
+    // Comma separator accepts both ',' and '.' (at most one total) and formats with ','.
+    let spec = NumberFieldSpec::normalized(Some(-100.0), Some(100.0), 0.5, None, Some(2), false, true)
+        .decimal_separator(',');
+    assert_eq!(spec.decimal_separator, ',');
+    assert_eq!(spec.format(1.5), "1,5");
+    assert_eq!(spec.format(2.0), "2");
+    assert_eq!(spec.format(-0.0), "0");
+    assert_eq!(
+        NumberFieldSpec::normalized(None, None, 1.0, None, Some(2), true, true)
+            .decimal_separator(',')
+            .format(-0.0),
+        "0,00"
+    );
+
+    // Intermediate drafts accepted for both ',' and '.'.
+    for inter in ["-", "+", ",", "-,", "+,", ".", "-.", "+.", "12,", "12.", "-0,"] {
+        let mut st = NumberFieldState::empty();
+        st.edit_mut().replace_text(inter);
+        assert_eq!(spec.apply_input_change(&mut st), None, "inter={inter}");
+        assert!(!st.is_invalid(), "inter={inter} should stay valid while typing");
+    }
+
+    // Complete drafts with ',' or '.' update value and canonical committed_text with ','.
+    for (raw, want_val, want_canon) in [
+        ("1,5", 1.5, "1,5"),
+        ("1.5", 1.5, "1,5"),
+        (",5", 0.5, "0,5"),
+        (".5", 0.5, "0,5"),
+        ("-,25", -0.25, "-0,25"),
+        ("-.25", -0.25, "-0,25"),
+        ("42", 42.0, "42"),
+    ] {
+        let mut st = NumberFieldState::empty();
+        st.edit_mut().replace_text(raw);
+        assert_eq!(spec.apply_input_change(&mut st), Some(Some(want_val)), "raw={raw}");
+        assert!(!st.is_invalid(), "raw={raw}");
+        assert_eq!(st.committed_text(), Some(want_canon), "raw={raw}");
+        // Live edit text is not overwritten while typing.
+        assert_eq!(st.text(), raw, "raw={raw}");
+        // Committing normalizes live text to the configured separator.
+        let out = spec.commit(&mut st, false);
+        assert_eq!(out.changed, None, "raw={raw}");
+        assert_eq!(out.committed, Some(Some(want_val)), "raw={raw}");
+        assert_eq!(st.text(), want_canon, "raw={raw}");
+    }
+
+    // Multiple or mixed decimal separators are rejected.
+    for bad in ["1,2,3", "1.2.3", "1.2,3", "1,2.3", "1.000,5", ".,", ",.", "1,,2", "1..2"] {
+        let mut st = NumberFieldState::new(Some(3.0));
+        st.edit_mut().replace_text(bad);
+        assert_eq!(spec.apply_input_change(&mut st), None, "bad={bad}");
+        assert!(st.is_invalid(), "bad={bad} must be invalid");
+        assert_eq!(st.value(), Some(3.0), "bad={bad}");
+    }
+
+    // Excess decimal places flagged invalid while typing for both ',' and '.', rounded on commit.
+    let mut excess = NumberFieldState::empty();
+    excess.edit_mut().replace_text("1,236");
+    assert_eq!(spec.apply_input_change(&mut excess), None);
+    assert!(excess.is_invalid());
+    let out = spec.commit(&mut excess, true);
+    assert_eq!(out.committed, Some(Some(1.24)));
+    assert_eq!(excess.text(), "1,24");
+
+    excess.edit_mut().replace_text("2.345");
+    assert_eq!(spec.apply_input_change(&mut excess), None);
+    assert!(excess.is_invalid());
+    let out = spec.commit(&mut excess, true);
+    assert_eq!(out.committed, Some(Some(2.35)));
+    assert_eq!(excess.text(), "2,35");
+
+    // Integer mode rejects both ',' and '.'.
+    let int_spec = NumberFieldSpec::normalized(None, None, 1.0, None, Some(0), false, true)
+        .decimal_separator(',');
+    for bad in [",", ".", "1,", "1.", "1,5", "1.5"] {
+        let mut st = NumberFieldState::empty();
+        st.edit_mut().replace_text(bad);
+        assert_eq!(int_spec.apply_input_change(&mut st), None, "int bad={bad}");
+        assert!(st.is_invalid(), "int bad={bad}");
+    }
+
+    // Stepping, at_min/at_max, set_numeric, and scrubbing normalize to ','.
+    let bounded = NumberFieldSpec::normalized(Some(0.0), Some(10.0), 0.25, None, Some(2), true, true)
+        .decimal_separator(',');
+    let mut st = NumberFieldState::empty();
+    st.edit_mut().replace_text("0,00");
+    assert!(bounded.at_min(&st));
+    st.edit_mut().replace_text("10,00");
+    assert!(bounded.at_max(&st));
+    st.edit_mut().replace_text("1,5");
+    let (_, com) = bounded.step_by(&mut st, 1);
+    assert_eq!(com, Some(1.75));
+    assert_eq!(st.text(), "1,75");
+    assert_eq!(bounded.set_numeric(&mut st, 2.5), Some((Some(Some(2.5)), Some(2.5))));
+    assert_eq!(st.text(), "2,50");
+    bounded.apply_scrub(&mut st, 3.0);
+    assert_eq!(st.text(), "3,00");
+
+    // Multi-byte UTF-8 decimal separator (Arabic decimal separator U+066B).
+    let arabic = NumberFieldSpec::normalized(None, None, 0.5, None, Some(2), false, true)
+        .decimal_separator('\u{066B}');
+    assert_eq!(arabic.format(12.75), "12\u{066B}75");
+    let mut ar = NumberFieldState::empty();
+    ar.edit_mut().replace_text("12\u{066B}75");
+    assert_eq!(arabic.apply_input_change(&mut ar), Some(Some(12.75)));
+    ar.edit_mut().replace_text("12.5");
+    assert_eq!(arabic.apply_input_change(&mut ar), Some(Some(12.5)));
+    arabic.commit(&mut ar, true);
+    assert_eq!(ar.text(), "12\u{066B}5");
+    ar.edit_mut().replace_text("12\u{066B}5.1");
+    assert_eq!(arabic.apply_input_change(&mut ar), None);
+    assert!(ar.is_invalid());
+
+    // Invalid separators (digits, signs, whitespace, control) fall back to '.'.
+    for bad_sep in ['0', '9', '+', '-', ' ', '\t', '\n', '\0', '\u{00A0}'] {
+        let fb = NumberFieldSpec::normalized(None, None, 1.0, None, Some(2), false, true)
+            .decimal_separator(bad_sep);
+        assert_eq!(fb.decimal_separator, '.', "bad_sep={bad_sep:?}");
+    }
+}
+
+#[test]
+fn exact_value_preserved_when_text_matches_formatted_or_reverts() {
+    let exact = 141.421_356_237_309_5;
+    let spec = NumberFieldSpec::normalized(Some(0.0), Some(1000.0), 1.0, None, Some(3), false, false)
+        .decimal_separator(',');
+
+    // Unedited Enter preserves exact f64, suppresses changed, and still reports committed.
+    let mut s = NumberFieldState::empty();
+    s.set_value_formatted(Some(exact), spec.format(exact));
+    assert_eq!(s.text(), "141,421");
+    let out = spec.commit(&mut s, true);
+    assert_eq!(out.changed, None);
+    assert_eq!(out.committed, Some(Some(exact)));
+    assert_eq!(s.value(), Some(exact));
+    assert_eq!(s.text(), "141,421");
+    assert_eq!(s.committed_text(), Some("141,421"));
+
+    // Invalid edit followed by blur revert preserves exact value without firing changed.
+    s.edit_mut().replace_text("abc");
+    assert_eq!(spec.apply_input_change(&mut s), None);
+    assert!(s.is_invalid());
+    assert_eq!(s.value(), Some(exact));
+    let out = spec.commit(&mut s, false);
+    assert_eq!(out.changed, None);
+    assert_eq!(out.committed, Some(Some(exact)));
+    assert_eq!(s.value(), Some(exact));
+    assert_eq!(s.text(), "141,421");
+
+    // Disallowed empty edit followed by Enter revert preserves exact value.
+    s.edit_mut().replace_text("");
+    assert_eq!(spec.apply_input_change(&mut s), None);
+    assert!(s.is_invalid());
+    let out = spec.commit(&mut s, true);
+    assert_eq!(out.changed, None);
+    assert_eq!(out.committed, Some(Some(exact)));
+    assert_eq!(s.value(), Some(exact));
+    assert_eq!(s.text(), "141,421");
+
+    // Intermediate edit followed by blur revert preserves exact value.
+    s.edit_mut().replace_text("-");
+    assert_eq!(spec.apply_input_change(&mut s), None);
+    assert!(!s.is_invalid());
+    let out = spec.commit(&mut s, false);
+    assert_eq!(out.changed, None);
+    assert_eq!(out.committed, Some(Some(exact)));
+    assert_eq!(s.value(), Some(exact));
+    assert_eq!(s.text(), "141,421");
+
+    // Typing extra invalid digit then backspacing back to formatted display preserves exact value.
+    s.edit_mut().replace_text("141,4219");
+    assert_eq!(spec.apply_input_change(&mut s), None);
+    assert!(s.is_invalid());
+    s.edit_mut().replace_text("141,421");
+    assert_eq!(spec.apply_input_change(&mut s), None);
+    assert!(!s.is_invalid());
+    assert_eq!(s.value(), Some(exact));
+    let out = spec.commit(&mut s, false);
+    assert_eq!(out.changed, None);
+    assert_eq!(out.committed, Some(Some(exact)));
+    assert_eq!(s.value(), Some(exact));
+
+    // Leading/trailing whitespace around formatted text preserves exact value and trims on commit.
+    s.edit_mut().replace_text(" 141,421 ");
+    assert_eq!(spec.apply_input_change(&mut s), None);
+    assert!(!s.is_invalid());
+    assert_eq!(s.value(), Some(exact));
+    let out = spec.commit(&mut s, true);
+    assert_eq!(out.changed, None);
+    assert_eq!(out.committed, Some(Some(exact)));
+    assert_eq!(s.text(), "141,421");
+
+    // Boundary display-rounded in-bounds value stays valid and exact (9.9999 formats as "10").
+    let tight = NumberFieldSpec::normalized(Some(0.0), Some(9.9999), 1.0, None, Some(3), false, false);
+    let mut b = NumberFieldState::empty();
+    b.set_value_formatted(Some(9.9999), "10");
+    assert_eq!(tight.apply_input_change(&mut b), None);
+    assert!(!b.is_invalid());
+    let out = tight.commit(&mut b, true);
+    assert_eq!(out.changed, None);
+    assert_eq!(out.committed, Some(Some(9.9999)));
+
+    // Out-of-bounds exact value is clamped on Enter and on invalid revert (not preserved).
+    let mut oob = NumberFieldState::empty();
+    oob.set_value_formatted(Some(1000.0004), "1000");
+    let out = spec.commit(&mut oob, true);
+    assert_eq!(out.changed, Some(Some(1000.0)));
+    assert_eq!(out.committed, Some(Some(1000.0)));
+    assert_eq!(oob.value(), Some(1000.0));
+
+    let mut oob_rev = NumberFieldState::empty();
+    oob_rev.set_value_formatted(Some(1500.421), "1500,421");
+    oob_rev.edit_mut().replace_text("nope");
+    spec.apply_input_change(&mut oob_rev);
+    let out = spec.commit(&mut oob_rev, false);
+    assert_eq!(out.changed, Some(Some(1000.0)));
+    assert_eq!(oob_rev.value(), Some(1000.0));
+
+    // Actually editing to a new value updates state.value and emits changed.
+    s.edit_mut().replace_text("141,4219");
+    spec.apply_input_change(&mut s);
+    let out = spec.commit(&mut s, true);
+    assert_eq!(out.changed, Some(Some(141.422)));
+    assert_eq!(out.committed, Some(Some(141.422)));
+    assert_eq!(s.value(), Some(141.422));
+    assert_eq!(s.text(), "141,422");
+}
+
+#[test]
+fn headless_number_field_decimal_separator_and_exact_enter_end_to_end() {
+    struct App {
+        nf: NumberFieldState,
+        changes: Vec<Option<f64>>,
+        commits: Vec<Option<f64>>,
+        commit_texts: Vec<Option<String>>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        NumberField::new(&s.nf)
+            .label("Coordinate")
+            .decimals(3)
+            .step(0.5)
+            .decimal_separator(',')
+            .allow_empty(false)
+            .input(
+                text_input(s.nf.edit(), TextStyle::new(14.0, 400.0))
+                    .single_line()
+                    .key("input")
+                    .size(140.0, 28.0),
+            )
+            .on_edit(|s: &mut App| &mut s.nf)
+            .on_change(|s: &mut App, v| s.changes.push(v))
+            .on_commit(|s: &mut App, v| s.commits.push(v))
+            .on_commit_text(|s: &mut App, t| s.commit_texts.push(t.map(str::to_owned)))
+            .build()
+    }
+
+    let exact = 141.421_356;
+    let mut nf = NumberFieldState::empty();
+    nf.set_value_formatted(Some(exact), "141,421");
+    let mut rt = Runtime::new(
+        App { nf, changes: vec![], commits: vec![], commit_texts: vec![] },
+        view,
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let ir = rect_of(&rt, "input");
+    rt.pointer_move(ir[0] + 10.0, ir[1] + 14.0);
+    rt.pointer_down(ir[0] + 10.0, ir[1] + 14.0);
+    rt.pointer_up(ir[0] + 10.0, ir[1] + 14.0);
+    rt.frame(1.0 / 60.0);
+
+    // Unedited Enter: on_change stays empty, on_commit fires with exact value.
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.nf.value(), Some(exact));
+    assert_eq!(rt.state.nf.text(), "141,421");
+    assert!(rt.state.changes.is_empty());
+    assert_eq!(rt.state.commits, vec![Some(exact)]);
+    assert_eq!(rt.state.commit_texts, vec![Some("141,421".to_owned())]);
+
+    // Step up normalizes output with ','.
+    press_key(&mut rt, Key::Up);
+    assert_eq!(rt.state.nf.value(), Some(141.921));
+    assert_eq!(rt.state.nf.text(), "141,921");
+
+    // Replace with ASCII dot float and commit -> normalized to ','.
+    rt.update(|s, _| {
+        s.nf.edit_mut().replace_text("");
+    });
+    rt.frame(1.0 / 60.0);
+    for ch in "25.75".chars() {
+        rt.key(KeyEvent { key: Key::Text(ch.to_string()), mods: Mods::default() });
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nf.value(), Some(25.75));
+    assert_eq!(rt.state.nf.text(), "25.75");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.nf.value(), Some(25.75));
+    assert_eq!(rt.state.nf.text(), "25,75");
+    assert_eq!(rt.state.nf.committed_text(), Some("25,75"));
+}
