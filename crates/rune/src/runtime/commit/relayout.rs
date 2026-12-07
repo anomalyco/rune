@@ -18,6 +18,8 @@ pub(in crate::runtime) struct Reuse {
     pub(in crate::runtime) window_size: (f32, f32),
     /// Whether the last committed view (or a reused memo inside it) read `Cx::window_size`.
     pub(in crate::runtime) window_size_read: bool,
+    /// Native accessibility activity as last seen by a view that read `Cx::a11y_active`.
+    pub(crate) a11y_view: Option<bool>,
     /// A layout read moved this frame, so the view runs to see it.
     pub(in crate::runtime) read_moved: bool,
     /// The blend mode the last commit built its view in; theme colours resolve per mode.
@@ -25,6 +27,12 @@ pub(in crate::runtime) struct Reuse {
     /// Authored unclamped styles of `anchored_fit` overlays clamped on the last commit, keyed by
     /// node index; empty when no overlay was clamped.
     pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
+}
+
+impl CommitState {
+    /// Native accessibility activity last observed by a view that called `Cx::a11y_active`.
+    #[inline]
+    pub(crate) fn a11y_view(&self) -> Option<bool> { self.reuse.a11y_view }
 }
 
 impl Reuse {
@@ -107,7 +115,7 @@ impl RuntimeCore {
             && self.commit.reuse.scale == self.env.scale
             && !(self.commit.reuse.window_size_read && self.commit.reuse.window_size != self.cx_window_size())
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
-            && !self.tree.has_playground && !self.patch_pending() && !self.commit.panic.caught_in_frame()
+            && !self.a11y_view_changed() && !self.tree.has_playground && !self.patch_pending() && !self.commit.panic.caught_in_frame()
             // Exiting nodes left the layout tree.
             && self.commit.layout.live_count() == self.tree.nodes.len();
         if !unchanged { return (CommitKind::Rebuild, None); }

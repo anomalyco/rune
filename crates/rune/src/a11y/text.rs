@@ -52,6 +52,18 @@ const RUN_MAX_BYTES: usize = 64 * 1024;
 /// publishes no selection.
 const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos"));
 
+impl Walk {
+    pub(super) fn set_run_bounds(&self, node: &mut AkNode, bounds: AkRect, positions: &mut [f32], from_right: bool) {
+        let Some(clipped) = self.clip_bounds(bounds, self.shift) else { return };
+        // Character positions are relative to the run's leading edge.
+        let inset = if from_right { bounds.x1 - clipped.x1 } else { clipped.x0 - bounds.x0 };
+        if inset != 0.0 {
+            for pos in positions { *pos -= inset as f32; }
+        }
+        node.set_bounds(clipped);
+    }
+}
+
 impl RuntimeCore {
     /// Node `i`'s text as AccessKit sees it: the lines of a field or selectable text, and the
     /// links and named inline icons of any text, pushed after it as its children.
@@ -82,9 +94,11 @@ impl RuntimeCore {
                 if lines.get(k + 1).is_some_and(|next| next.continues_line) {
                     run.set_next_on_line(line_id(n.id, k + 1));
                 }
-                run.set_bounds(bounds);
+                let mut positions = l.positions.clone();
+                // BiDi runs measure RTL positions from the right, unlike long-field lines.
+                w.set_run_bounds(&mut run, bounds, &mut positions, l.rtl);
                 run.set_character_lengths(l.lengths.clone());
-                run.set_character_positions(l.positions.clone());
+                run.set_character_positions(positions);
                 run.set_character_widths(l.widths.clone());
                 run.set_word_starts(l.word_starts.clone());
                 (id, run, bounds)
@@ -116,7 +130,7 @@ impl RuntimeCore {
                     if !trimmed.is_empty() {
                         hnode.set_label(trimmed);
                     }
-                    hnode.set_bounds(h.bounds);
+                    if let Some(bounds) = w.clip_bounds(h.bounds, w.shift) { hnode.set_bounds(bounds); }
                     for (rid, _) in &h.runs {
                         hnode.push_child(*rid);
                     }
@@ -215,10 +229,11 @@ impl RuntimeCore {
             {
                 link.set_url(url);
             }
-            link.set_bounds(AkRect {
+            let bounds = AkRect {
                 x0: round(r[0] + w.shift[0]), y0: round(r[1] + w.shift[1]),
                 x1: round(r[2] + w.shift[0]), y1: round(r[3] + w.shift[1]),
-            });
+            };
+            if let Some(bounds) = w.clip_bounds(bounds, w.shift) { link.set_bounds(bounds); }
             let disabled = self.node_disabled(i) || n.inert;
             if disabled { link.set_disabled(); }
             if self.allowed(i) {
@@ -245,10 +260,11 @@ impl RuntimeCore {
             let mut icon = AkNode::new(Role::Image);
             icon.set_label(label);
             if let Some(help) = b.help.as_deref().filter(|h| *h != label) { icon.set_description(help); }
-            icon.set_bounds(AkRect {
+            let bounds = AkRect {
                 x0: round(r[0] + w.shift[0]), y0: round(r[1] + w.shift[1]),
                 x1: round(r[2] + w.shift[0]), y1: round(r[3] + w.shift[1]),
-            });
+            };
+            if let Some(bounds) = w.clip_bounds(bounds, w.shift) { icon.set_bounds(bounds); }
             let id = icon_id(n.id, k);
             out[me].1.push_child(id);
             out.push((id, icon));
@@ -283,12 +299,14 @@ impl RuntimeCore {
                 places.extend((end..g.cols).map(|col| (col, 1)));
             }
             let mut run = AkNode::new(Role::TextRun);
-            run.set_bounds(AkRect {
+            let bounds = AkRect {
                 x0: round(r[0] + w.shift[0]), y0: round(y + w.shift[1]),
                 x1: round(r[0] + f32::from(g.cols) * cw + w.shift[0]), y1: round(y + ch + w.shift[1]),
-            });
+            };
+            let mut positions: Vec<_> = places.iter().map(|&(col, _)| f32::from(col) * cw).collect();
+            w.set_run_bounds(&mut run, bounds, &mut positions, false);
             run.set_character_lengths(text.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
-            run.set_character_positions(places.iter().map(|&(col, _)| f32::from(col) * cw).collect::<Vec<_>>());
+            run.set_character_positions(positions);
             run.set_character_widths(places.iter().map(|&(_, span)| f32::from(span) * cw).collect::<Vec<_>>());
             let chars: Vec<char> = text.chars().collect();
             let starts: Vec<u8> = (0..chars.len())

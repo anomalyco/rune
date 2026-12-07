@@ -51,6 +51,7 @@ struct Stamp {
     commits: u64,
     live_texts: u64,
     scrolls: u64,
+    clip_geometry: Option<u64>,
     text_fills: u64,
     text_settled: u64,
     focus: u64,
@@ -92,7 +93,10 @@ pub(crate) struct A11yTree {
     /// layouts, and positioned text), reused across turns while `stamp_key` holds.
     stamp_nodes: Vec<usize>,
     stamp_key: Option<StampKey>,
+    /// Cached across turns matching `stamp_key`: avoids scanning nodes when no `El::a11y_clip` exists.
+    has_a11y_clip: bool,
     stamp: Option<Stamp>,
+    proxy_focus: Option<AkId>,
     /// The next update must hold the whole tree (activation, or the adapter asked again).
     full: bool,
     /// First activation found the runtime out of date (or unbuilt), so one covered wake must
@@ -220,6 +224,9 @@ pub(super) struct Walk {
     /// Vertical window-space clip band from clipping/scrolling ancestors, for a long field's
     /// drawn-line geometry.
     pub(super) clip_y: [f32; 2],
+    /// Unrounded `El::a11y_clip` viewport intersection in window points (with `x0 > x1` or
+    /// `y0 > y1` representing disjoint nested viewports).
+    pub(super) clip: Option<AkRect>,
     /// Inside a secure ancestor: descendants are omitted so a secure container never leaks its
     /// children's text into the tree.
     secure: bool,
@@ -248,6 +255,7 @@ struct Found {
     /// (parent slot, child id) in tree order.
     kids: Vec<(usize, AkId)>,
     focus: AkId,
+    proxy_focus: Option<AkId>,
     scrollers: Vec<(usize, Walk)>,
     sticky_nodes: Vec<(usize, [f32; 2])>,
     long_fields: Vec<(usize, Walk, u64)>,
@@ -291,6 +299,7 @@ impl RuntimeCore {
         tree.stamp_key = None;
         if first && stale { tree.activation_build = true; }
         name.clone_into(&mut tree.name);
+        if self.a11y_view_changed() { self.invalidate(); }
     }
 
     /// Whether first activation still owes one view build while covered.
@@ -306,7 +315,17 @@ impl RuntimeCore {
     }
 
     /// Nobody listens any more: drop the tree and stop building it.
-    pub(crate) fn a11y_deactivate(&mut self) { self.host.a11y_deactivate(); }
+    pub(crate) fn a11y_deactivate(&mut self) {
+        if self.host.a11y().is_none() { return; }
+        self.host.a11y_deactivate();
+        self.clear_a11y_proxy_actions();
+        if self.a11y_view_changed() { self.invalidate(); }
+    }
+
+    /// Whether a view that called `Cx::a11y_active` last saw a different active state.
+    pub(crate) fn a11y_view_changed(&self) -> bool {
+        self.commit.a11y_view().is_some_and(|seen| seen != self.host.a11y().is_some())
+    }
 
     /// Whether an assistive client has activated this runtime's accessibility tree.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -357,7 +376,7 @@ impl RuntimeCore {
     /// The update to send the adapter, when the tree is active and something it shows changed
     /// since the last one. `None` before the first frame has laid anything out.
     pub(crate) fn a11y_update(&mut self) -> Option<TreeUpdate> {
-        if self.host.a11y().is_none() || self.paint.drawn.len() != self.tree.nodes.len() || self.tree.nodes.is_empty() { return None; }
+        if self.host.a11y().is_none() || self.a11y_view_changed() || self.paint.drawn.len() != self.tree.nodes.len() || self.tree.nodes.is_empty() { return None; }
         let stamp = self.a11y_stamp();
         let tree = self.host.a11y()?;
         if !tree.full && !tree.held && tree.stamp.as_ref() == Some(&stamp) { return None; }
@@ -453,6 +472,7 @@ impl RuntimeCore {
             tree.changes = Changes { structure, moved };
             tree.scrollers = found.scrollers;
             tree.sticky_nodes = found.sticky_nodes;
+            tree.proxy_focus = found.proxy_focus;
             tree.long_fields = found.long_fields.iter().map(|&(i, _, _)| i).collect();
             TreeUpdate { nodes: out, tree: full.then(|| self.a11y_info()), tree_id: TreeId::ROOT, focus: found.focus }
         };
@@ -474,8 +494,9 @@ impl RuntimeCore {
         }
     }
 
-    /// The node holding keyboard focus, when it is in the sent tree.
+    /// The accessibility focus in the sent tree.
     fn a11y_focus_now(&self) -> AkId {
+        if let Some(id) = self.host.a11y().and_then(|t| t.proxy_focus) { return id; }
         let Some(i) = self.focused_index() else { return ROOT };
         let n = &self.tree.nodes[i];
         let id = self.link_focus().filter(|&k| n.text.as_ref().is_some_and(|t| k < t.cold.links.len()))
@@ -520,6 +541,32 @@ impl RuntimeCore {
         })
     }
 
+    /// Drawn boxes and ancestor scroll shifts inside `El::a11y_clip` viewports, so paint-only
+    /// movement (e.g. `Live<[f32; 2]>`) refreshes clipped bounds. `None` without a viewport.
+    fn a11y_clip_geometry(&self) -> Option<u64> {
+        let mut clip_root = None;
+        let mut clip_geometry = None;
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            // In preorder, the first parent before the viewport ends its subtree.
+            if clip_root.is_some_and(|root| n.parent.is_none_or(|p| p < root)) { clip_root = None; }
+            if clip_root.is_none() && n.a11y.more.as_deref().is_some_and(|m| m.proxy.clip) { clip_root = Some(i); }
+            if let Some(root) = clip_root {
+                let h = clip_geometry.get_or_insert(0);
+                for v in self.paint.drawn[i].into_iter().chain(self.paint.drawn_scale.get(i).copied()) {
+                    *h = mix(*h, u64::from(v.to_bits()));
+                }
+                // Outside the viewport, only its ancestors' scroll transforms affect its clip.
+                let ancestors = std::iter::successors(Some(i), |&p| {
+                    if i == root { self.tree.nodes[p].parent } else { None }
+                });
+                for v in ancestors.filter_map(|p| self.a11y_scroll_shift(p)).flatten() {
+                    *h = mix(*h, u64::from(v.to_bits()));
+                }
+            }
+        }
+        clip_geometry
+    }
+
     fn a11y_stamp(&mut self) -> Stamp {
         let mut scrolls = 0u64;
         for (id, s) in &self.scroll.scrolls {
@@ -531,23 +578,29 @@ impl RuntimeCore {
             len: self.tree.nodes.len(),
             at: self.tree.nodes.as_ptr() as usize,
         };
-        let (mut text_fills, mut text_settled) = (0u64, 0u64);
+        let (mut text_fills, mut text_settled, mut has_clip) = (0u64, 0u64, false);
         let nodes = &self.tree.nodes;
         let drawn = &self.paint.drawn;
         let drawn_scale = &self.paint.drawn_scale;
         if let Some(tree) = self.host.a11y_mut() {
             if tree.stamp_key == Some(key) {
+                has_clip = tree.has_a11y_clip;
                 for &idx in &tree.stamp_nodes {
                     fold_stamp_node(nodes, drawn, drawn_scale, idx, &mut text_fills, &mut text_settled);
                 }
             } else {
                 tree.stamp_nodes.clear();
+                tree.has_a11y_clip = false;
                 for (idx, n) in nodes.iter().enumerate() {
+                    if n.a11y.more.as_deref().is_some_and(|m| m.proxy.clip) {
+                        tree.has_a11y_clip = true;
+                    }
                     if is_stamp_watched(n) {
                         tree.stamp_nodes.push(idx);
                         fold_stamp_node(nodes, drawn, drawn_scale, idx, &mut text_fills, &mut text_settled);
                     }
                 }
+                has_clip = tree.has_a11y_clip;
                 tree.stamp_key = Some(key);
             }
         }
@@ -561,10 +614,12 @@ impl RuntimeCore {
         }
         let focus = self.a11y_focus_hash();
         let caret_sel = self.a11y_caret_sel_hash();
+        let clip_geometry = has_clip.then(|| self.a11y_clip_geometry()).flatten();
         Stamp {
             commits: self.commit.commits,
             live_texts: self.frame.live_text_gen,
             scrolls,
+            clip_geometry,
             text_fills,
             text_settled,
             focus,

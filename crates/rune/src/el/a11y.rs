@@ -7,7 +7,9 @@ use crate::El;
 
 mod actions;
 mod describe;
+mod proxy;
 mod table;
+pub(crate) use proxy::A11yProxy;
 
 /// How assistive technology announces changes to an element's text ([`El::live_region`]), as ARIA's
 /// `aria-live`. Role `"status"` is polite and `"alert"` assertive unless set.
@@ -247,6 +249,8 @@ pub(crate) struct A11yMore {
     pub list_start: Option<u64>,
     /// Test selector identifier (`El::test_id`).
     pub test_id: Option<String>,
+    /// Native AccessKit proxy hooks (`El::a11y_clip`, `a11y_scroll_y`, `a11y_selected`, …).
+    pub proxy: A11yProxy,
 }
 
 /// Accessibility state beyond role and label (`El::level`, `El::expanded`, `El::secure`, and

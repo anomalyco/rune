@@ -76,6 +76,8 @@ impl RuntimeCore {
         panic.set_enabled(self.commit.panic.enabled());
         let m = measurement!(self, {
             app,
+            a11y_active: false,
+            a11y_view: None,
             viewport: size,
             window_size: size,
             content_sizing: crate::ContentSizing::Fixed,

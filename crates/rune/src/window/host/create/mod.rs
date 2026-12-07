@@ -60,6 +60,8 @@ impl Host {
         if self.poll_gpu_loss() {
             return Err(self.terminal_loss.reason().unwrap_or_else(|| "the GPU device was lost".into()));
         }
+        // A new surface must build its first view without the previous adapter's tree.
+        self.app.rt_mut().a11y_deactivate();
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         self.evict_stale_parked_gpu();
         // A released window reopens at the height its content reached while it was gone.
