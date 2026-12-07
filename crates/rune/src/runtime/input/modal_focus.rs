@@ -292,7 +292,7 @@ impl RuntimeCore {
                 ModalEffect::FocusInitial { path } => {
                     if let Some(target) = self.modal_initial_focus(&path) {
                         self.kbd.focus_lost_dirty = false;
-                        let cb = self.set_focus_notifying(app, Some(target), self.kbd.focus.keyboard()).1;
+                        let cb = self.set_focus_notifying_with_select(app, Some(target), self.kbd.focus.keyboard(), true).1;
                         cb_dirty |= cb || std::mem::take(&mut self.kbd.focus_lost_dirty);
                     }
                 }

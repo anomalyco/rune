@@ -4,7 +4,8 @@ use std::ops::RangeInclusive;
 
 use super::codec::{CodecDraft, NumberFieldCodec};
 use super::spec::{
-    is_decimal_separator, is_single_separator, normalize_zero, sanitize_decimal_separator,
+    is_decimal_separator, is_single_separator, normalize_zero, sanitize_alternate_decimal_separator,
+    sanitize_decimal_separator, sanitize_opt_separator,
 };
 
 /// Maximum fractional decimal scale supported by [`FixedDecimalCodec`] (`10^18` fits in `i128`
@@ -22,8 +23,9 @@ enum AsciiDecimal {
     Invalid,
 }
 
-fn parse_ascii_decimal(raw: &str, scale: u8, sep: char) -> AsciiDecimal {
+fn parse_ascii_decimal(raw: &str, scale: u8, sep: char, alt: Option<char>) -> AsciiDecimal {
     let sep = sanitize_decimal_separator(sep);
+    let alt = sanitize_opt_separator(alt);
     let s = raw.trim();
     if s.is_empty() {
         return AsciiDecimal::Empty;
@@ -38,12 +40,12 @@ fn parse_ascii_decimal(raw: &str, scale: u8, sep: char) -> AsciiDecimal {
     if body.is_empty() {
         return AsciiDecimal::SignOrDot;
     }
-    if is_single_separator(body, sep) {
+    if is_single_separator(body, sep, alt) {
         return if scale == 0 { AsciiDecimal::Invalid } else { AsciiDecimal::SignOrDot };
     }
-    let (int_part, frac_opt) = match body.split_once(|c| is_decimal_separator(c, sep)) {
+    let (int_part, frac_opt) = match body.split_once(|c| is_decimal_separator(c, sep, alt)) {
         Some((i, f)) => {
-            if f.contains(|c| is_decimal_separator(c, sep)) {
+            if f.contains(|c| is_decimal_separator(c, sep, alt)) {
                 return AsciiDecimal::Invalid;
             }
             (i, Some(f))
@@ -122,6 +124,7 @@ pub struct FixedDecimalCodec {
     fixed_decimals: bool,
     allow_empty: bool,
     decimal_separator: char,
+    alternate_decimal_separator: Option<char>,
 }
 
 impl FixedDecimalCodec {
@@ -139,6 +142,7 @@ impl FixedDecimalCodec {
             fixed_decimals: false,
             allow_empty: true,
             decimal_separator: '.',
+            alternate_decimal_separator: None,
         }
     }
 
@@ -213,19 +217,39 @@ impl FixedDecimalCodec {
         self
     }
 
-    /// Parses exact decimal text (accepting either the configured separator or `'.'`) with at
-    /// most [`Self::scale`] fractional digits into its scaled `i128` value.
+    /// Sets an alternate decimal separator accepted while parsing alongside
+    /// `decimal_separator` and `'.'`, without changing formatted output.
+    ///
+    /// `'.'`, ASCII digits, signs (`'+'`, `'-'`), whitespace, and control characters normalize to
+    /// `None`.
+    pub const fn alternate_decimal_separator(mut self, sep: char) -> Self {
+        self.alternate_decimal_separator = sanitize_alternate_decimal_separator(sep);
+        self
+    }
+
+    /// Parses exact decimal text (accepting the configured separator, any alternate separator, or
+    /// `'.'`) with at most [`Self::scale`] fractional digits into its scaled `i128` value.
     pub fn parse_scaled(&self, text: &str) -> Option<i128> {
-        match parse_ascii_decimal(text, self.scale, self.decimal_separator) {
+        match parse_ascii_decimal(
+            text,
+            self.scale,
+            self.decimal_separator,
+            self.alternate_decimal_separator,
+        ) {
             AsciiDecimal::Exact(v) => Some(v),
             _ => None,
         }
     }
 
-    /// Parses decimal text (accepting either the configured separator or `'.'`), rounding excess
-    /// fractional digits half-away-from-zero to [`Self::scale`].
+    /// Parses decimal text (accepting the configured separator, any alternate separator, or
+    /// `'.'`), rounding excess fractional digits half-away-from-zero to [`Self::scale`].
     pub fn parse_scaled_rounded(&self, text: &str) -> Option<i128> {
-        match parse_ascii_decimal(text, self.scale, self.decimal_separator) {
+        match parse_ascii_decimal(
+            text,
+            self.scale,
+            self.decimal_separator,
+            self.alternate_decimal_separator,
+        ) {
             AsciiDecimal::Exact(v) | AsciiDecimal::Rounded(v) | AsciiDecimal::TrailingDot(v) => {
                 Some(v)
             }
@@ -289,7 +313,12 @@ impl FixedDecimalCodec {
 
 impl NumberFieldCodec for FixedDecimalCodec {
     fn parse_draft(&self, text: &str) -> CodecDraft {
-        match parse_ascii_decimal(text, self.scale, self.decimal_separator) {
+        match parse_ascii_decimal(
+            text,
+            self.scale,
+            self.decimal_separator,
+            self.alternate_decimal_separator,
+        ) {
             AsciiDecimal::Empty => CodecDraft::Empty,
             AsciiDecimal::SignOrDot => CodecDraft::Intermediate,
             AsciiDecimal::TrailingDot(_) => {
@@ -309,7 +338,12 @@ impl NumberFieldCodec for FixedDecimalCodec {
     }
 
     fn commit(&self, text: &str, previous: Option<&str>) -> Option<String> {
-        match parse_ascii_decimal(text, self.scale, self.decimal_separator) {
+        match parse_ascii_decimal(
+            text,
+            self.scale,
+            self.decimal_separator,
+            self.alternate_decimal_separator,
+        ) {
             AsciiDecimal::Empty if self.allow_empty => None,
             AsciiDecimal::Exact(v) | AsciiDecimal::Rounded(v) | AsciiDecimal::TrailingDot(v) => {
                 Some(self.format_scaled(self.clamp(v)))

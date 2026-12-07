@@ -279,6 +279,13 @@ macro_rules! rich_forwarders {
             self.edits.visual(El::autofocus);
             self
         }
+        /// Select all text when focused via keyboard (`Tab`), `autofocus`, or programmatic focus,
+        /// leaving pointer clicks to place the caret where clicked
+        /// ([`El::select_all_on_focus`](rune::El::select_all_on_focus)). Off by default (`false`).
+        pub fn select_all_on_focus(mut self, on: bool) -> Self {
+            self.edits.visual(move |e| e.select_all_on_focus(on));
+            self
+        }
     };
 }
 
@@ -493,5 +500,7 @@ use rune_headless::EditActs;
 
 #[cfg(test)]
 mod builder_tests;
+#[cfg(test)]
+mod select_all_tests;
 #[cfg(test)]
 mod tests;

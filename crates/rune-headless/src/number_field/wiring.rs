@@ -6,11 +6,12 @@ use std::rc::Rc;
 use rune::machine::Effects;
 use rune::{
     BoolHandler, Cursor, DragHandler, El, Key, KeyHandler, Mods, Phase, PointerHandler,
-    StateAccess, StepHandler, Tx, TxHandler, ValueHandler,
+    StateAccess, StepHandler, TextEdit, Tx, TxHandler, ValueHandler,
 };
 
 use super::NumberFieldState;
 use super::codec::{self, NumberFieldCodec};
+use super::controlled::{self, Controlled};
 use super::handles::{
     Callbacks, NumberFieldLens, NumberFieldScrubHandler, NumberFieldScrubTextHandler,
     NumberFieldTextHandler, NumberFieldValueHandler,
@@ -25,6 +26,9 @@ use super::spec::NumberFieldSpec;
 pub struct NumberFieldWiring {
     pub(super) spec: NumberFieldSpec,
     pub(super) codec: Option<Rc<dyn NumberFieldCodec>>,
+    pub(super) display_edit: TextEdit,
+    pub(super) controlled: Option<Controlled>,
+    pub(super) select_all_on_focus: Option<bool>,
     pub(super) value: Option<f64>,
     pub(super) a11y_bounds: Option<(f64, f64)>,
     pub(super) a11y_step: Option<f64>,
@@ -64,6 +68,12 @@ impl NumberFieldWiring {
     /// Returns the normalized [`NumberFieldSpec`].
     pub fn spec(&self) -> NumberFieldSpec {
         self.spec
+    }
+
+    /// Resolved [`TextEdit`] snapshot to pass into `text_input(...)` (reflects
+    /// `controlled_value` / `controlled_text` while unfocused and not scrubbing).
+    pub fn display_edit(&self) -> &TextEdit {
+        &self.display_edit
     }
 
     /// Returns whether a custom [`NumberFieldCodec`] is active on this field.
@@ -123,6 +133,9 @@ impl NumberFieldWiring {
             e = e.description(desc.clone());
         }
         e = e.disabled(self.disabled).invalid(self.invalid).read_only(self.read_only);
+        if let Some(on) = self.select_all_on_focus {
+            e = e.select_all_on_focus(on);
+        }
         if let (Some(v), Some((min, max))) = (self.value, self.a11y_bounds) {
             e = e.range_value(v, min, max);
             if let Some(step) = self.a11y_step {
@@ -141,15 +154,17 @@ impl NumberFieldWiring {
         let Some(lens) = &self.lens else {
             return e;
         };
-        e = e.on_edit_handler(lens.to_edit_lens());
+        let synced =
+            controlled::synced_lens(lens, self.controlled.as_ref(), self.spec, self.codec.as_ref());
+        e = e.on_edit_handler(synced.to_edit_lens());
         if self.read_only {
             return e;
         }
         let cbs = self.callbacks();
         if let Some(codec) = &self.codec {
-            return bind_codec_input(e, lens, codec, &cbs);
+            return bind_codec_input(e, lens, &synced, codec, &cbs);
         }
-        bind_f64_input(e, lens, self.spec, &cbs)
+        bind_f64_input(e, lens, &synced, self.spec, &cbs)
     }
 
     /// Decorates a decrement stepper button (`delta = -1`, accessible label `"Decrement"`).
@@ -177,9 +192,11 @@ impl NumberFieldWiring {
         let Some(lens) = &self.lens else {
             return e;
         };
+        let synced =
+            controlled::synced_lens(lens, self.controlled.as_ref(), self.spec, self.codec.as_ref());
         let cbs = self.callbacks();
         if let Some(codec) = &self.codec {
-            let (lens, codec) = (lens.clone(), Rc::clone(codec));
+            let (lens, codec) = (synced, Rc::clone(codec));
             return e.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
                 let (changed, committed, approx) =
                     codec::step_codec_by(codec.as_ref(), lens.call(s.reborrow()), delta);
@@ -189,7 +206,7 @@ impl NumberFieldWiring {
                 cbs.emit_commit(s, approx, committed.as_deref(), tx);
             }));
         }
-        let (lens, spec) = (lens.clone(), self.spec);
+        let (lens, spec) = (synced, self.spec);
         e.on_press_handler(TxHandler::from_erased(move |mut s, tx| {
             let (changed, committed, text) = {
                 let nf = lens.call(s.reborrow());
@@ -221,11 +238,17 @@ impl NumberFieldWiring {
             .cursor(Cursor::ResizeEw)
             .touch_drag_axis(true);
         if let Some(codec) = &self.codec {
-            let (lens, codec) = (lens.clone(), Rc::clone(codec));
+            let (lens, codec, ctrl, spec) =
+                (lens.clone(), Rc::clone(codec), self.controlled.clone(), self.spec);
             return base.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
                 let event = drag_to_scrub_event(&d, tx);
                 let effects = {
                     let nf = lens.call(s.reborrow());
+                    if matches!(d.phase, Phase::Down)
+                        && let Some(c) = &ctrl
+                    {
+                        controlled::sync_if_idle(nf, c, spec, Some(codec.as_ref()));
+                    }
                     let ctx = CodecScrubContext {
                         codec: codec.as_ref(),
                         rate,
@@ -238,11 +261,16 @@ impl NumberFieldWiring {
                 apply_codec_scrub_effects(s, tx, &lens, codec.as_ref(), &cbs, effects);
             }));
         }
-        let (lens, spec) = (lens.clone(), self.spec);
+        let (lens, spec, ctrl) = (lens.clone(), self.spec, self.controlled.clone());
         base.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
             let event = drag_to_scrub_event(&d, tx);
             let effects = {
                 let nf = lens.call(s.reborrow());
+                if matches!(d.phase, Phase::Down)
+                    && let Some(c) = &ctrl
+                {
+                    controlled::sync_if_idle(nf, c, spec, None);
+                }
                 let ctx = ScrubContext {
                     spec,
                     rate,
@@ -323,11 +351,12 @@ fn drag_to_scrub_event(d: &rune::Drag, tx: &Tx) -> ScrubEvent {
 fn bind_f64_input(
     mut e: El,
     lens: &NumberFieldLens,
+    synced: &NumberFieldLens,
     spec: NumberFieldSpec,
     cbs: &Callbacks,
 ) -> El {
     {
-        let (lens, cbs) = (lens.clone(), cbs.clone());
+        let (lens, cbs) = (synced.clone(), cbs.clone());
         e = e.on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
             let changed = {
                 let nf = lens.call(s.reborrow());
@@ -356,7 +385,7 @@ fn bind_f64_input(
         e = if is_submit { e.on_submit_handler(h) } else { e.on_focus_lost_handler(h) };
     }
     {
-        let (lens, cbs) = (lens.clone(), cbs.clone());
+        let (lens, cbs) = (synced.clone(), cbs.clone());
         e = e.on_step_handler(StepHandler::from_erased(move |mut s, delta, tx| {
             let (changed, committed, text) = {
                 let nf = lens.call(s.reborrow());
@@ -370,7 +399,7 @@ fn bind_f64_input(
         }));
     }
     {
-        let (lens, cbs) = (lens.clone(), cbs.clone());
+        let (lens, cbs) = (synced.clone(), cbs.clone());
         e = e.on_set_value_handler(ValueHandler::from_erased(move |mut s, target, tx| {
             let applied = {
                 let nf = lens.call(s.reborrow());
@@ -390,6 +419,7 @@ fn bind_f64_input(
 fn bind_codec_input(
     mut e: El,
     lens: &NumberFieldLens,
+    synced: &NumberFieldLens,
     codec: &Rc<dyn NumberFieldCodec>,
     cbs: &Callbacks,
 ) -> El {
@@ -406,7 +436,7 @@ fn bind_codec_input(
         }));
     }
     {
-        let (lens, codec, cbs) = (lens.clone(), Rc::clone(codec), cbs.clone());
+        let (lens, codec, cbs) = (synced.clone(), Rc::clone(codec), cbs.clone());
         e = e.on_input_change_handler(TxHandler::from_erased(move |mut s, tx| {
             if let Some((next_text, approx)) =
                 codec::apply_codec_input_change(codec.as_ref(), lens.call(s.reborrow()))
@@ -429,7 +459,7 @@ fn bind_codec_input(
         e = if is_submit { e.on_submit_handler(h) } else { e.on_focus_lost_handler(h) };
     }
     {
-        let (lens, codec, cbs) = (lens.clone(), Rc::clone(codec), cbs.clone());
+        let (lens, codec, cbs) = (synced.clone(), Rc::clone(codec), cbs.clone());
         e = e.on_step_handler(StepHandler::from_erased(move |mut s, delta, tx| {
             let (changed, committed, approx) =
                 codec::step_codec_by(codec.as_ref(), lens.call(s.reborrow()), delta);
@@ -440,7 +470,7 @@ fn bind_codec_input(
         }));
     }
     {
-        let (lens, codec, cbs) = (lens.clone(), Rc::clone(codec), cbs.clone());
+        let (lens, codec, cbs) = (synced.clone(), Rc::clone(codec), cbs.clone());
         e = e.on_set_value_handler(ValueHandler::from_erased(move |mut s, target, tx| {
             if let Some((changed, committed, approx)) =
                 codec::set_codec_numeric(codec.as_ref(), lens.call(s.reborrow()), target)
