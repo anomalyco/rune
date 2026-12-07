@@ -3,23 +3,39 @@
 use super::intersect;
 use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, LayerSpec, NO_CLIP};
 
+#[inline]
+fn pack_slot_fallback(effect: &crate::el::effect::EffectSlot, s: f32, sc: f32) -> ([f32; 3], f32) {
+    let Some(fb) = effect.fallback else {
+        return ([0.0; 3], 0.0);
+    };
+    let bw = if fb.border_width > 0.0 {
+        super::pixel_snap::line_width(fb.border_width * s) * sc
+    } else {
+        0.0
+    };
+    Instance::pack_effect_fallback(fb.fill, bw, fb.border_color)
+}
+
 /// Pushes the effect slot `effect` tagged `mark` over `rect` with corner `radii`, clipped by
-/// `clip` and the packed `fade`, at `k_px` device pixels per point and paint opacity `o`.
+/// `clip` and the packed `fade`, at window scale `s`, element scale `sc` (`k_px = sc * s`),
+/// and paint opacity `o`.
 /// A compositor paints whatever it likes at a slot, so by default a faded slot gets its own layer
 /// that applies the opacity, instead of a factor it could forget. When `effect.applies_opacity`
 /// is set, the slot skips that layer and carries `o` in `fill[3]` (`EffectSite::opacity`).
 /// Returns the index of the slot when wrapped in an isolated layer.
 pub(in crate::runtime) fn push_effect(instances: &mut Vec<Instance>, (effect, mark): (crate::el::effect::EffectSlot, u32),
-    (rect, radii, clip, fade): ([f32; 4], [f32; 4], [f32; 4], [u32; 4]), k_px: f32, o: f32, slant: f32) -> Option<usize> {
+    (rect, radii, clip, fade): ([f32; 4], [f32; 4], [f32; 4], [u32; 4]), (s, sc): (f32, f32), o: f32, slant: f32) -> Option<usize> {
     let o = o.clamp(0.0, 1.0);
     if effect.applies_opacity && o <= 0.001 {
         return None;
     }
+    let k_px = sc * s;
+    let (fb_rgb, fb_bw) = pack_slot_fallback(&effect, s, sc);
     let slot = Instance {
         rect,
         radii,
-        fill: [0.0, 0.0, 0.0, if effect.applies_opacity { o } else { 1.0 }],
-        border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, slant, 0.0],
+        fill: [fb_rgb[0], fb_rgb[1], fb_rgb[2], if effect.applies_opacity { o } else { 1.0 }],
+        border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, slant, fb_bw],
         params: [if effect.backdrop { 1.0 } else { 0.0 }, KIND_EFFECT, effect.bleed * k_px, k_px],
         uv: effect.data,
         clip,
@@ -47,13 +63,15 @@ pub(in crate::runtime) fn push_backdrop_effect(
     (rect, radii, continuous): ([f32; 4], [f32; 4], bool),
     (clip, fade, fade_origin): ([f32; 4], [f32; 4], [f32; 4]),
     rounded: Option<([f32; 4], [f32; 4])>,
-    (k_px, o, slant): (f32, f32, f32),
+    (s, sc, o, slant): (f32, f32, f32, f32),
 ) -> f32 {
+    let k_px = sc * s;
+    let (fb_rgb, fb_bw) = pack_slot_fallback(&effect, s, sc);
     let mut slot = Instance {
         rect,
         radii: if continuous { radii.map(|v| -v) } else { radii },
-        fill: [0.0, 0.0, 0.0, o.clamp(0.0, 1.0)],
-        border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, slant, 0.0],
+        fill: [fb_rgb[0], fb_rgb[1], fb_rgb[2], o.clamp(0.0, 1.0)],
+        border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, slant, fb_bw],
         params: [1.0, KIND_EFFECT, effect.bleed * k_px, k_px],
         uv: effect.data,
         clip,

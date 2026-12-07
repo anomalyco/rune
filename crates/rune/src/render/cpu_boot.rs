@@ -45,6 +45,8 @@ pub(crate) mod tool;
 #[cfg(test)]
 mod conic_tests;
 #[cfg(test)]
+mod effect_fallback_tests;
+#[cfg(test)]
 mod tests;
 
 pub use drift::{Drift, Pixels, drift, drift_wanted, last_drift};
@@ -344,8 +346,9 @@ impl NeedsGpu {
     /// mid-session GPU handover builds off the UI thread.
     ///
     /// Degradable reasons paint without their GPU-only modifier (`LayerBlur` unblurred,
-    /// `TurnedLayer` unrotated, nested `BackdropBlur` unblurred, `Effect` and `NativeSurface`
-    /// blank, `LinearBlend` in sRGB). Non-degradable reasons (`SlugText`, `OutlineGlyph`,
+    /// `TurnedLayer` unrotated, nested `BackdropBlur` unblurred, `Effect` via its optional
+    /// `El::effect_fallback` / `El::effect_fallback_border` or blank, `NativeSurface` blank,
+    /// `LinearBlend` in sRGB). Non-degradable reasons (`SlugText`, `OutlineGlyph`,
     /// `UnknownKind`, `Target`) keep the previous frame until the GPU takes over.
     ///
     /// ```
