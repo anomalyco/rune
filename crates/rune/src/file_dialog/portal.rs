@@ -1,8 +1,8 @@
 //! xdg-desktop-portal FileChooser over zbus. Dialog tasks run on the shared portal worker
 //! (`platform::portal::spawn`), so any executor can poll them, the event loop never blocks,
 //! and no thread is leaked per call. Dropping the future closes the portal request.
-use super::{DialogAnswer, DialogOutcome, FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult};
-use super::portal_format::{filters, outcome, outcome_many, parent_window, path_bytes};
+use super::{DialogAnswer, DialogOutcome, FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult, SaveFileDialogResult};
+use super::portal_format::{Filter, filters, filters_indexed, outcome, outcome_many, outcome_save, parent_window, path_bytes};
 use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
 use futures_lite::FutureExt;
 use std::{collections::HashMap, sync::atomic::{AtomicU32, Ordering}, time::Duration};
@@ -63,12 +63,21 @@ fn uris(results: &HashMap<String, OwnedValue>) -> Vec<String> {
     results.get("uris").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<String>::try_from(v).ok()).unwrap_or_default()
 }
 
+/// A reply's `current_filter` (`(sa(us))`), `None` when absent or mistyped.
+fn current_filter(results: &HashMap<String, OwnedValue>) -> Option<Filter> {
+    results.get("current_filter").and_then(|v| v.try_clone().ok()).and_then(|v| Filter::try_from(v).ok())
+}
+
 pub(super) async fn show(kind: FileDialogKind, options: FileDialogOptions) -> FileDialogResult {
     show_outcome(kind, false, options).await.map(DialogAnswer::into_single)
 }
 
 pub(super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesResult {
     show_outcome(FileDialogKind::Open, true, options).await.map(DialogAnswer::into_many)
+}
+
+pub(super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResult {
+    show_outcome(FileDialogKind::Save, false, options).await.map(DialogAnswer::into_save_choice)
 }
 
 pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
@@ -107,6 +116,7 @@ async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, p
     };
     // A folder is OpenFile's `directory` choice (portal version 3).
     let method = match kind { FileDialogKind::Open | FileDialogKind::Folder => "OpenFile", FileDialogKind::Save => "SaveFile" };
+    let sent_filters = if kind == FileDialogKind::Save { filters_indexed(&options) } else { Vec::new() };
     let body = (parent.as_str(), options.title.as_str(), request_options(kind, multiple, &options, &token));
     let response = portal::request(
         &conn,
@@ -123,6 +133,9 @@ async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, p
             let reply_uris = uris(&results);
             let answer = if multiple && kind == FileDialogKind::Open {
                 outcome_many(status, &reply_uris).map(DialogAnswer::Many)
+            } else if kind == FileDialogKind::Save {
+                let selected = current_filter(&results);
+                outcome_save(status, &reply_uris, selected.as_ref(), &sent_filters).map(DialogAnswer::Saved)
             } else {
                 outcome(status, &reply_uris).map(DialogAnswer::Single)
             };
@@ -154,6 +167,24 @@ mod tests {
         assert!(uris(&HashMap::new()).is_empty());
         let mistyped = HashMap::from([("uris".to_string(), OwnedValue::try_from(Value::from(7u32)).unwrap())]);
         assert!(uris(&mistyped).is_empty());
+
+        let filter: Filter = ("DXF".to_string(), vec![(0u32, "*.[dD][xX][fF]".to_string())]);
+        let with_filter = HashMap::from([
+            ("uris".to_string(), OwnedValue::try_from(Value::from(vec!["file:///tmp/out".to_string()])).unwrap()),
+            ("current_filter".to_string(), OwnedValue::try_from(Value::from(filter.clone())).unwrap()),
+        ]);
+        assert_eq!(current_filter(&with_filter), Some(filter));
+        assert_eq!(current_filter(&HashMap::new()), None);
+        let bad_filter = HashMap::from([("current_filter".to_string(), OwnedValue::try_from(Value::from("DXF")).unwrap())]);
+        assert_eq!(current_filter(&bad_filter), None);
+
+        let opts = FileDialogOptions::new().filter("HRT", &["hrt"]).filter("DXF", &["dxf"]);
+        let sent = filters_indexed(&opts);
+        let selected = current_filter(&with_filter);
+        assert_eq!(
+            outcome_save(0, &uris(&with_filter), selected.as_ref(), &sent).unwrap(),
+            Some(super::super::SaveFileChoice { path: PathBuf::from("/tmp/out"), filter_index: Some(1) })
+        );
     }
     #[test]
     fn options_carry_token_filters_folder_multiple_and_save_name() {

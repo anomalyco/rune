@@ -3,7 +3,7 @@
 use super::filter::{FilterPattern, parse_filter_pattern};
 use super::FileDialogOptions;
 #[cfg(unix)]
-use super::FileDialogError;
+use super::{FileDialogError, SaveFileChoice};
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
@@ -70,8 +70,8 @@ pub(super) type Filter = (String, Vec<(u32, String)>);
 /// into `[aA]` classes because GTK and XDG Desktop Portal globs match case-sensitively, while
 /// unnamed filters keep human-readable `*.ext` fallback labels.
 /// The portal rejects filters with an empty name or an empty pattern list.
-pub(super) fn filters(options: &FileDialogOptions) -> Vec<Filter> {
-    options.filters.iter().filter_map(|(name, extensions)| {
+pub(super) fn filters_indexed(options: &FileDialogOptions) -> Vec<(usize, Filter)> {
+    options.filters.iter().enumerate().filter_map(|(original_index, (name, extensions))| {
         let mut patterns = Vec::new();
         let mut labels = Vec::new();
         for ext in extensions {
@@ -93,8 +93,20 @@ pub(super) fn filters(options: &FileDialogOptions) -> Vec<Filter> {
         }
         if patterns.is_empty() { return None; }
         let label = if name.is_empty() { labels.join(", ") } else { name.clone() };
-        Some((label, patterns))
+        Some((original_index, (label, patterns)))
     }).collect()
+}
+
+pub(super) fn filters(options: &FileDialogOptions) -> Vec<Filter> {
+    filters_indexed(options).into_iter().map(|(_, filter)| filter).collect()
+}
+
+/// Matches the XDG Desktop Portal `current_filter` reply `(label, patterns)` against the indexed
+/// filters submitted to `SaveFile`, returning the zero-based index into
+/// [`FileDialogOptions::filters`] or `None` when unmatched.
+pub(super) fn match_current_filter(sent: &[(usize, Filter)], current: &Filter) -> Option<usize> {
+    sent.iter()
+        .find_map(|(original_index, filter)| (filter == current).then_some(*original_index))
 }
 
 /// The portal takes folders as NUL-terminated bytes with no interior NULs.
@@ -118,6 +130,22 @@ pub(super) fn outcome(status: u32, uris: &[String]) -> Result<Option<PathBuf>, F
         1 | 2 => Ok(None),
         n => Err(FileDialogError(format!("file dialog portal response {n}"))),
     }
+}
+
+/// Save-file `Response` signal: decodes the first `file://` URI and maps the portal's optional
+/// `current_filter` back to its zero-based index in [`FileDialogOptions::filters`].
+#[cfg(unix)]
+pub(super) fn outcome_save(
+    status: u32,
+    uris: &[String],
+    current: Option<&Filter>,
+    sent: &[(usize, Filter)],
+) -> Result<Option<SaveFileChoice>, FileDialogError> {
+    let Some(path) = outcome(status, uris)? else {
+        return Ok(None);
+    };
+    let filter_index = current.and_then(|cf| match_current_filter(sent, cf));
+    Ok(Some(SaveFileChoice { path, filter_index }))
 }
 
 /// Multi-file `Response` signal: decodes every `file://` URI in `uris`, returning `Ok(None)` on
@@ -305,5 +333,69 @@ mod tests {
         assert_eq!(parent_window(0, Some("7f2d3a1e-9b")), "wayland:7f2d3a1e-9b");
         assert_eq!(parent_window(0, Some("")), "");
         assert_eq!(parent_window(0x3a0000f, Some("7f2d3a1e-9b")), "x11:3a0000f", "a focused X11 window stays the parent");
+    }
+    #[test]
+    fn match_current_filter_maps_portal_reply_to_original_index() {
+        let options = FileDialogOptions::new()
+            .filter("Empty", &[])
+            .filter("HRT", &["hrt"])
+            .filter("Invalid", &["image/", "/png"])
+            .filter("NCZ", &["ncz"])
+            .filter("", &["dxf"])
+            .filter("PNG MIME", &["image/png"])
+            .filter("Duplicate", &["csv"])
+            .filter("Duplicate", &["csv"]);
+
+        let sent = filters_indexed(&options);
+        assert_eq!(sent.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1, 3, 4, 5, 6, 7]);
+
+        // Exact matches including ASCII case-insensitive globs from #4157.
+        let ncz = ("NCZ".to_owned(), vec![(0u32, "*.[nN][cC][zZ]".to_owned())]);
+        assert_eq!(match_current_filter(&sent, &ncz), Some(3));
+        // Unnamed filter keeps its human-readable `*.dxf` label paired with case-folded glob.
+        let dxf = ("*.dxf".to_owned(), vec![(0u32, "*.[dD][xX][fF]".to_owned())]);
+        assert_eq!(match_current_filter(&sent, &dxf), Some(4));
+        // MIME filter match.
+        let png = ("PNG MIME".to_owned(), vec![(1u32, "image/png".to_owned())]);
+        assert_eq!(match_current_filter(&sent, &png), Some(5));
+        // Duplicate filters resolve deterministically to the first index.
+        let dup = ("Duplicate".to_owned(), vec![(0u32, "*.[cC][sS][vV]".to_owned())]);
+        assert_eq!(match_current_filter(&sent, &dup), Some(6));
+        // Mismatched pattern with same label does not falsely match.
+        let wrong_glob = ("NCZ".to_owned(), vec![(0u32, "*.ncz".to_owned())]);
+        assert_eq!(match_current_filter(&sent, &wrong_glob), None);
+        // Unknown label / empty sent list return None.
+        let unknown = ("PDF".to_owned(), vec![(0u32, "*.[pP][dD][fF]".to_owned())]);
+        assert_eq!(match_current_filter(&sent, &unknown), None);
+        assert_eq!(match_current_filter(&[], &ncz), None);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn outcome_save_pairs_decoded_path_with_matched_filter_index() {
+        let options = FileDialogOptions::new()
+            .filter("Empty", &[])
+            .filter("HRT", &["hrt"])
+            .filter("DXF", &["dxf"]);
+        let sent = filters_indexed(&options);
+        let dxf = ("DXF".to_owned(), vec![(0u32, "*.[dD][xX][fF]".to_owned())]);
+        let unknown = ("Other".to_owned(), vec![(0u32, "*.[xX]".to_owned())]);
+
+        assert_eq!(
+            outcome_save(0, &uris(&["file:///tmp/my%20part.dxf"]), Some(&dxf), &sent).unwrap(),
+            Some(SaveFileChoice { path: PathBuf::from("/tmp/my part.dxf"), filter_index: Some(2) })
+        );
+        assert_eq!(
+            outcome_save(0, &uris(&["file:///tmp/part"]), Some(&unknown), &sent).unwrap(),
+            Some(SaveFileChoice { path: PathBuf::from("/tmp/part"), filter_index: None })
+        );
+        assert_eq!(
+            outcome_save(0, &uris(&["file:///tmp/part"]), None, &sent).unwrap(),
+            Some(SaveFileChoice { path: PathBuf::from("/tmp/part"), filter_index: None })
+        );
+        assert_eq!(outcome_save(0, &[], Some(&dxf), &sent).unwrap(), None);
+        assert_eq!(outcome_save(1, &uris(&["file:///tmp/part.dxf"]), Some(&dxf), &sent).unwrap(), None);
+        assert_eq!(outcome_save(2, &[], Some(&dxf), &sent).unwrap(), None);
+        assert!(outcome_save(3, &[], Some(&dxf), &sent).is_err());
+        assert!(outcome_save(0, &uris(&["https://example.com/a.dxf"]), Some(&dxf), &sent).is_err());
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle, Pending, Request};
+use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle, Pending, Request, SaveFileChoice};
 
 impl RuntimeCore {
     /// The file dialog showing, or about to show, from [`Tx::open_file`], [`Tx::open_files`],
@@ -32,6 +32,22 @@ impl RuntimeCore {
     pub fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), FileDialogError> {
         let id = self.host.file_dialog.pending().ok_or_else(|| FileDialogError("no file dialog is open".into()))?.id;
         self.answer_file_dialog(id, Ok(DialogAnswer::Single(path)));
+        Ok(())
+    }
+
+    /// Answers the pending file dialog as if the user accepted a Save dialog with `choice`
+    /// (path plus optional zero-based index into [`FileDialogOptions::filters`]), or cancelled
+    /// with `None`. Out-of-range filter indices are normalized to `None`. Its callback runs on
+    /// the next frame.
+    pub fn resolve_save_file_dialog(&mut self, choice: Option<SaveFileChoice>) -> Result<(), FileDialogError> {
+        let pending = self.host.file_dialog.pending().ok_or_else(|| FileDialogError("no file dialog is open".into()))?;
+        let filter_count = pending.options.filters.len();
+        let id = pending.id;
+        let normalized = choice.map(|mut c| {
+            c.filter_index = c.filter_index.filter(|&i| i < filter_count);
+            c
+        });
+        self.answer_file_dialog(id, Ok(DialogAnswer::Saved(normalized)));
         Ok(())
     }
 
