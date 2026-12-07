@@ -1,8 +1,8 @@
 //! Tooltips (`El::help`), as SwiftUI's `.help`. Help elements are hit-tested on their own, so
 //! they take no hover or press from anything. The pointer resting on one for `help_delay`
 //! shows its tooltip under the element; a press, scroll or key hides it until the pointer
-//! leaves the element, as does the pointer leaving. The tooltip draws over everything and
-//! follows its element while that moves under the pointer. A text's links can carry their own
+//! leaves the element, as does the pointer leaving; a scroll hides it at once, with no fade out.
+//! The tooltip draws over everything and follows its element while that moves under the pointer. A text's links can carry their own
 //! help (`Link::help`), hit-tested on their glyphs and shown under the link, and so can its
 //! inline icons (`InlineIcon::help`), hit-tested on the icon's square and shown under it.
 //!
@@ -312,12 +312,22 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn clear_help_hits(&mut self) { self.hit.clear_help_hits(); }
 
-    /// A scroll or key: hide the tooltip until the pointer leaves its element.
-    pub(in crate::runtime) fn dismiss_help(&mut self) {
+    /// A press or key: hide the tooltip, fading out, until the pointer leaves its element.
+    pub(in crate::runtime) fn dismiss_help(&mut self) { self.dismiss_help_fading(true); }
+
+    /// A scroll: hide the tooltip at once until the pointer leaves its element. A fading one
+    /// would stay where it was while its element scrolls away, so none fades out, and one
+    /// still fading from before goes too.
+    pub(in crate::runtime) fn dismiss_help_on_scroll(&mut self) {
+        self.pointer.help.leaving = None;
+        self.dismiss_help_fading(false);
+    }
+
+    fn dismiss_help_fading(&mut self, fade: bool) {
         if self.pointer.help.state.target().is_some() {
             let look = self.help_look();
             let delays = Delays { open: look.delay.unwrap_or(self.help_delay), skip: look.skip };
-            let fade_out = look.fade[1] > 0.0 && !self.reduced_motion;
+            let fade_out = fade && look.fade[1] > 0.0 && !self.reduced_motion;
             self.pointer.step_help(Event::Dismiss, delays, self.clock, fade_out);
         }
     }

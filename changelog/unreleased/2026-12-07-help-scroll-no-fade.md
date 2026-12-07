@@ -1,0 +1,1 @@
+- **A scroll hides an `El::help` tooltip at once.** Wheel, trackpad and fling scrolls no longer fade the tooltip out: its fade drew where its element had been while the element scrolled away, over the rows sliding under it. A tooltip still fading out from an earlier dismissal goes too. A press or key still fades it out.

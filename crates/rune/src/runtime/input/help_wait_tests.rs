@@ -198,3 +198,47 @@ fn step_machine_emits_rescheduled_wake_only_past_rest_slop() {
     assert!(eff.is_empty());
     assert_eq!(tip, Tip::Open { target, since: 1.8 });
 }
+
+fn scrolling_rows_view(_: &(), cx: &mut Cx<()>) -> El {
+    cx.help_look(HelpLook::system(true).delay(0.5).fade(0.12, 0.2, 0.96));
+    let rows = (0..20).map(|i| el().key(format!("row-{i}")).w_full().h(20.0).help(format!("Row {i}")));
+    col().size(300.0, 100.0).scroll(crate::ScrollSpec { stick_bottom: false }).child(col().w_full().children(rows))
+}
+
+/// Opens row 1's tooltip in `scrolling_rows_view`.
+fn open_row_tooltip() -> Runtime<()> {
+    let mut rt = Runtime::new((), scrolling_rows_view, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(50.0, 30.0);
+    rt.frame(0.01);
+    rt.frame(0.5);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Row 1"));
+    rt
+}
+
+#[test]
+fn a_scroll_hides_the_tooltip_at_once_while_a_press_or_key_fades_it_out() {
+    // A key fades the tooltip out where it was.
+    let mut rt = open_row_tooltip();
+    rt.core_mut().dismiss_help();
+    assert!(rt.help_tooltip().is_none());
+    assert!(rt.core().pointer.help.leaving.is_some(), "a key or press fades the tooltip out");
+
+    // A scroll moves its row away: the tooltip goes at once, with nothing left fading in place.
+    let mut rt = open_row_tooltip();
+    rt.wheel(50.0, 30.0, -40.0);
+    assert!(rt.help_tooltip().is_none());
+    assert!(rt.core().pointer.help.leaving.is_none(), "a scroll leaves no tooltip fading where its row was");
+    rt.frame(1.0 / 120.0);
+    assert!(rt.help_tooltip().is_none(), "rows sliding under the pointer open no tooltip mid-scroll");
+    assert!(rt.core().pointer.help.leaving.is_none());
+
+    // A tooltip already fading out from a key goes too when a scroll follows.
+    let mut rt = open_row_tooltip();
+    rt.core_mut().dismiss_help();
+    rt.frame(1.0 / 120.0);
+    assert!(rt.core().pointer.help.leaving.is_some());
+    rt.wheel(50.0, 30.0, -40.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.core().pointer.help.leaving.is_none(), "a scroll drops a tooltip still fading out");
+}
