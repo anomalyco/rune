@@ -203,3 +203,196 @@ fn bypass_edges_glide_along_one_level_lane_without_wobble() {
         }
     }
 }
+
+fn segments_cross(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> Option<[f32; 2]> {
+    let r = [b[0] - a[0], b[1] - a[1]];
+    let s = [d[0] - c[0], d[1] - c[1]];
+    let denom = r[0] * s[1] - r[1] * s[0];
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let qp = [c[0] - a[0], c[1] - a[1]];
+    let t = (qp[0] * s[1] - qp[1] * s[0]) / denom;
+    let u = (qp[0] * r[1] - qp[1] * r[0]) / denom;
+    let eps = 1e-4;
+    (t > eps && t < 1.0 - eps && u > eps && u < 1.0 - eps).then_some([a[0] + t * r[0], a[1] + t * r[1]])
+}
+
+fn polyline_crossings(p: &[[f32; 2]], q: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut hits = Vec::new();
+    for a in p.windows(2) {
+        for b in q.windows(2) {
+            if let Some(pt) = segments_cross(a[0], a[1], b[0], b[1]) {
+                hits.push(pt);
+            }
+        }
+    }
+    hits
+}
+
+fn svg_open_stroke_polylines(svg: &str) -> Vec<Vec<[f32; 2]>> {
+    let mut out = Vec::new();
+    for line in svg.lines() {
+        if !line.contains("<path ") || !line.contains(r#"fill="none""#) || !line.contains(r#"stroke-width="1.5""#) {
+            continue;
+        }
+        let Some(start) = line.find(r#"d=""#).map(|i| i + 3) else { continue };
+        let Some(end) = line[start..].find('"').map(|i| start + i) else { continue };
+        let d = &line[start..end];
+        if d.contains('Z') || d.contains('z') {
+            continue;
+        }
+        let mut pts = Vec::new();
+        let mut tokens = d.split_whitespace();
+        while let (Some(xt), Some(yt)) = (tokens.next(), tokens.next()) {
+            let xs = xt.trim_start_matches(['M', 'L']);
+            if let (Ok(x), Ok(y)) = (xs.parse::<f32>(), yt.parse::<f32>()) {
+                pts.push([x, y]);
+            }
+        }
+        if pts.len() >= 2 {
+            out.push(pts);
+        }
+    }
+    out
+}
+
+#[test]
+fn flowchart_retry_edge_stays_separate_from_incoming_edge_issue_4324() {
+    let src = "flowchart LR\n    A[Request] --> B{Status?}\n    B -->|2xx| C([Done])\n    B -->|503| D[Wait backoff]\n    D --> A\n";
+
+    // Exact Runtime + try_render_drawing + to_svg repro from #4324 at scale 1 with 12 pt / 16 pt lh.
+    struct State {
+        src: &'static str,
+        svg: std::cell::RefCell<String>,
+    }
+    fn view(s: &State, _: &mut rune::Cx<State>) -> rune::El {
+        let mut style = DiagramStyle::neutral(false);
+        style.font = rune::TextStyle::new(12.0, 400.0).lh(16.0);
+        let diagram = crate::try_render_drawing(s.src, &style, crate::Hover::Edges, style.text).expect("renders");
+        *s.svg.borrow_mut() = diagram.to_svg();
+        rune::el()
+    }
+    let mut rt = rune::Runtime::new(
+        State { src, svg: std::cell::RefCell::new(String::new()) },
+        view,
+        (800.0, 600.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let svg = rt.state.svg.borrow().clone();
+    let svg_strokes = svg_open_stroke_polylines(&svg);
+    assert!(svg_strokes.len() >= 4, "expected open edge strokes in SVG, got {}", svg_strokes.len());
+    for i in 0..svg_strokes.len() {
+        for j in (i + 1)..svg_strokes.len() {
+            let hits = polyline_crossings(&svg_strokes[i], &svg_strokes[j]);
+            assert!(hits.is_empty(), "SVG edge strokes {i} and {j} cross at {hits:?}");
+        }
+    }
+
+    // Check traces across font sizes (including 10..=16 pt) and reversed edge declaration order.
+    let rev = "flowchart LR\n    A[Request] --> B{Status?}\n    D[Wait backoff] --> A\n    B -->|2xx| C([Done])\n    B -->|503| D\n";
+    for (label, diagram_src, incoming_idx, retry_idx) in [("reported", src, 2, 3), ("reversed", rev, 3, 1)] {
+        for pt in [10.0f32, 11.0, 12.0, 13.0, 14.0, 16.0] {
+            let mut style = DiagramStyle::neutral(false);
+            style.font = rune::TextStyle::new(pt, 400.0).lh(pt + 4.0);
+            let Some(crate::Parsed { diagram: crate::Diagram::Flowchart(f), .. }) = crate::parse(diagram_src) else { panic!() };
+            let c = crate::graph::flowchart::draw_canvas(&f, &style, Some((crate::Hover::Edges, style.text))).expect("draws");
+            for i in 0..c.traces.len() {
+                for j in (i + 1)..c.traces.len() {
+                    let hits = polyline_crossings(&c.traces[i].line, &c.traces[j].line);
+                    assert!(hits.is_empty(), "{label} {pt}pt: edges {i} and {j} cross at {hits:?}");
+                }
+            }
+            let incoming_end_y = c.traces[incoming_idx].line.last().unwrap()[1];
+            let retry_start_y = c.traces[retry_idx].line.first().unwrap()[1];
+            assert!(
+                retry_start_y - incoming_end_y >= PORT_GAP - 0.5,
+                "{label} {pt}pt: 503 ({incoming_end_y}) should enter above retry ({retry_start_y}) by ~PORT_GAP"
+            );
+            let req_out_y = c.traces[0].line.first().unwrap()[1];
+            let retry_end_y = c.traces[retry_idx].line.last().unwrap()[1];
+            assert!(
+                retry_end_y - req_out_y >= PORT_GAP - 0.5,
+                "{label} {pt}pt: A-->B ({req_out_y}) should leave above retry ({retry_end_y}) by ~PORT_GAP"
+            );
+        }
+    }
+
+    // All four flowchart orientations remain crossing-free at 12 pt / 16 pt lh.
+    let mut s12 = DiagramStyle::neutral(false);
+    s12.font = rune::TextStyle::new(12.0, 400.0).lh(16.0);
+    for dir in ["LR", "RL", "TD", "BT"] {
+        let oriented = src.replace("LR", dir);
+        let Some(crate::Parsed { diagram: crate::Diagram::Flowchart(f), .. }) = crate::parse(&oriented) else { panic!() };
+        let c = crate::graph::flowchart::draw_canvas(&f, &s12, Some((crate::Hover::Edges, s12.text))).expect("draws");
+        for i in 0..c.traces.len() {
+            for j in (i + 1)..c.traces.len() {
+                let hits = polyline_crossings(&c.traces[i].line, &c.traces[j].line);
+                assert!(hits.is_empty(), "{dir} 12pt: edges {i} and {j} cross at {hits:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_branch_and_bypass_reordered_retry_edges_do_not_cross_at_shared_node() {
+    let cases = [
+        (
+            "3branch",
+            "flowchart LR\n  A[Request] --> B{Status?}\n  B -->|200| C1[OK]\n  B -->|400| C2[Bad]\n  B -->|503| D[Wait backoff]\n  D --> A\n",
+            3usize,
+            4usize,
+            &[10.0f32, 12.0, 13.0, 16.0][..],
+        ),
+        (
+            "5branch",
+            "flowchart LR\n  A[Request] --> B{Status?}\n  B -->|200| C1[OK]\n  B -->|201| C2[Created]\n  B -->|204| C3[No Content]\n  B -->|400| C4[Bad Request]\n  B -->|503| D[Wait backoff]\n  D --> A\n",
+            5usize,
+            6usize,
+            &[10.0f32, 12.0, 13.0, 16.0][..],
+        ),
+        (
+            "twin_plus_retry_bypass",
+            "flowchart LR\n  Idle --> Running\n  Running -->|ok| Done\n  Running -->|timeout| Backoff\n  Running -->|503| Backoff\n  Backoff --> Idle\n",
+            3usize,
+            4usize,
+            &[12.0f32, 13.0, 15.0][..],
+        ),
+    ];
+    for (name, src, incoming, retry, sizes) in cases {
+        for &pt in sizes {
+            let mut style = DiagramStyle::neutral(false);
+            style.font = rune::TextStyle::new(pt, 400.0).lh(pt + 4.0);
+            let Some(crate::Parsed { diagram: crate::Diagram::Flowchart(f), .. }) = crate::parse(src) else { panic!() };
+            let c = crate::graph::flowchart::draw_canvas(&f, &style, Some((crate::Hover::Edges, style.text))).expect("draws");
+            let hits = polyline_crossings(&c.traces[incoming].line, &c.traces[retry].line);
+            assert!(hits.is_empty(), "{name} {pt}pt: incoming {incoming} crosses retry {retry} at {hits:?}");
+        }
+    }
+}
+
+#[test]
+fn fan_departure_and_spread_order_by_slope_and_skip_collinear_bends() {
+    // Straight lead-in bends are skipped so departure reflects the actual turning anchor.
+    assert_eq!(departure(&[[90.0, 334.0], [90.0, 305.0], [90.0, 273.0], [48.0, 216.0]], true), [48.0, 118.0]);
+    assert_eq!(departure(&[[48.0, 216.0], [90.0, 273.0], [90.0, 305.0], [90.0, 334.0]], false), [48.0, 118.0]);
+    // Purely collinear edge uses its farthest anchor instead of an arbitrary label splice.
+    assert_eq!(departure(&[[90.0, 300.0], [90.0, 280.0], [90.0, 100.0]], true), [90.0, 200.0]);
+
+    // Short edge to x=75.5 (dy=29, slope=-0.50) sorts before long edge to x=74.1 (dy=260, slope=-0.06).
+    let group = [
+        (3, -1, 90.0, [75.5, 29.0], 2, 1),
+        (3, -1, 90.0, [74.1, 260.0], 3, 0),
+    ];
+    let slots = spread(&group, 90.0, 20.0);
+    assert!(slots[0] < slots[1], "short steeper edge must get upper/left slot: {slots:?}");
+
+    // Close parallel natural ports (TD-style) preserve left-to-right order regardless of edge index.
+    let parallel = [
+        (0, 1, 96.0, [96.0, 100.0], 9, 0),
+        (0, 1, 104.0, [104.0, 100.0], 1, 0),
+    ];
+    let p_slots = spread(&parallel, 100.0, 40.0);
+    assert!(p_slots[0] < p_slots[1], "parallel left port must stay left of right port: {p_slots:?}");
+}

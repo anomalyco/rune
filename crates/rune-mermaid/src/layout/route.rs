@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use super::draw::{NodeShape, boundary, outline};
+use super::fan::{FanEnd, departure, spread};
 use super::grid::{Grid, overlaps};
 use super::layered::Placed;
 use crate::canvas::{bezier, contains_polygon as inside, dist, lerp};
@@ -21,7 +22,7 @@ const CLUSTER_GAP: f32 = 2.0;
 const LABEL_GAP: f32 = 2.0;
 /// The least distance between two edges' ends on the same side of a node: an arrowhead's width
 /// and a little air, so heads arriving together sit side by side instead of on one point.
-const PORT_GAP: f32 = 14.0;
+pub(super) const PORT_GAP: f32 = 14.0;
 
 /// The drawing an edge routes through.
 pub(crate) struct Ctx<'a> {
@@ -175,37 +176,51 @@ impl<'a> Ctx<'a> {
     /// closer than [`PORT_GAP`] spread apart, in the order of where the edges come from, so they
     /// don't cross. Call last: it routes every edge once to find where each would meet its nodes.
     pub(crate) fn fanned(mut self, flip: bool) -> Self {
-        // (node, side, port x, adjacent anchor's x, edge, which end) for every end.
-        let mut ends: Vec<(usize, i8, f32, f32, usize, usize)> = Vec::new();
-        let mut cached: Vec<Option<CachedRoute>> = vec![None; self.ends.len()];
-        for (i, slot) in cached.iter_mut().enumerate() {
-            let (from, to) = self.ends[i];
-            if from == to || self.placed.paths.get(i).is_none_or(|p| p.len() < 2) {
-                continue;
+        let count = self.ends.len();
+        let mut natural = vec![[0.0f32; 2]; count];
+        let mut sides = vec![[0i8; 2]; count];
+        let mut cached: Vec<Option<CachedRoute>> = vec![None; count];
+        self.slots = vec![[None; 2]; count];
+        // Second pass re-orders a face if fanning one end forced an edge onto a different bypass
+        // lane, keeping pass-0 natural ports as run anchors so groups do not drift.
+        for pass in 0..2 {
+            let mut ends: Vec<FanEnd> = Vec::with_capacity(count * 2);
+            for (i, slot) in cached.iter_mut().enumerate() {
+                let (from, to) = self.ends[i];
+                if from == to || self.placed.paths.get(i).is_none_or(|p| p.len() < 2) {
+                    continue;
+                }
+                let (anchors, _) = slot.get_or_insert_with(|| self.route_anchors(i, flip));
+                let n = anchors.len();
+                if pass == 0 {
+                    // `dir_start` in layout axes is `[0, -s0]`, `dir_end` is `[0, s1]`.
+                    let side = |dy: f32| if dy > 0.0 { -1 } else { 1 };
+                    let s0 = (anchors[1][1] - anchors[0][1]).signum();
+                    let s1 = (anchors[n - 1][1] - anchors[n - 2][1]).signum();
+                    sides[i] = [side(-s0), side(s1)];
+                    natural[i] = [anchors[0][0], anchors[n - 1][0]];
+                }
+                ends.push((from, sides[i][0], natural[i][0], departure(anchors, true), i, 0));
+                ends.push((to, sides[i][1], natural[i][1], departure(anchors, false), i, 1));
             }
-            let (anchors, at) = self.route_anchors(i, flip);
-            let n = anchors.len();
-            let s0 = (anchors[1][1] - anchors[0][1]).signum();
-            let s1 = (anchors[n - 1][1] - anchors[n - 2][1]).signum();
-            let (a, b) = (anchors[0], anchors[n - 1]);
-            // `dir_start` in layout axes is `[0, -s0]`, `dir_end` is `[0, s1]`.
-            let side = |dy: f32| if dy > 0.0 { -1 } else { 1 };
-            ends.push((from, side(-s0), a[0], anchors[1][0], i, 0));
-            ends.push((to, side(s1), b[0], anchors[n - 2][0], i, 1));
-            *slot = Some((anchors, at));
-        }
-        ends.sort_by(|p, q| (p.0, p.1).cmp(&(q.0, q.1)).then(p.2.total_cmp(&q.2)));
-        self.slots = vec![[None; 2]; self.ends.len()];
-        for group in ends.chunk_by(|p, q| (p.0, p.1) == (q.0, q.1)) {
-            let (c, reach) = (self.centers[group[0].0][0], self.fan_reach(group[0].0));
-            for (x, &(_, _, natural, _, i, k)) in spread(group, c, reach).into_iter().zip(group) {
-                let moved = (x - natural).abs() > 0.5;
-                if group.len() > 1 || moved {
-                    self.slots[i][k] = Some(x);
+            ends.sort_by(|p, q| (p.0, p.1).cmp(&(q.0, q.1)).then(p.2.total_cmp(&q.2)));
+            let mut changed = false;
+            for group in ends.chunk_by(|p, q| (p.0, p.1) == (q.0, q.1)) {
+                let (c, reach) = (self.centers[group[0].0][0], self.fan_reach(group[0].0));
+                for (x, &(_, _, nat, _, i, k)) in spread(group, c, reach).into_iter().zip(group) {
+                    let prev = self.slots[i][k].unwrap_or(nat);
+                    let moved = (x - prev).abs() > 0.5;
+                    if group.len() > 1 || (x - nat).abs() > 0.5 {
+                        self.slots[i][k] = Some(x);
+                    }
+                    if moved {
+                        cached[i] = None;
+                        changed = true;
+                    }
                 }
-                if moved {
-                    cached[i] = None;
-                }
+            }
+            if !changed {
+                break;
             }
         }
         self.cached_flip = flip;
@@ -602,10 +617,13 @@ impl<'a> Ctx<'a> {
                 self.clear(i, a, b, (from, to)).then_some([a, b])
             })
         };
-        // Fanned ends first, at their slots; where those can't stay clear, the free choice.
+        // Keep fanned ends on their assigned slots; if a direct S-curve can't clear there, return
+        // `None` so `anchors` falls through to lane/bend routing instead of snapping onto center.
         let slot = self.slot(i);
-        let fanned = (slot != [None, None]).then(|| best(pairs.iter().map(|&(a, b)| (slot[0].unwrap_or(a), slot[1].unwrap_or(b))).collect())).flatten();
-        fanned.or_else(|| best(pairs))
+        if slot != [None, None] {
+            return best(pairs.into_iter().map(|(a, b)| (slot[0].unwrap_or(a), slot[1].unwrap_or(b))).collect());
+        }
+        best(pairs)
     }
 
     /// Whether edge `i`'s label, centred at `p`, keeps clear of every node and other label.
@@ -728,46 +746,6 @@ fn curve_with_slopes(anchors: &[[f32; 2]], slopes: &[f32]) -> Vec<[f32; 2]> {
     out
 }
 
-/// Port offsets for the ends on one side of a node, `(.., port x, other end's x, ..)` sorted by
-/// port: runs closer than [`PORT_GAP`] spread about their middle, ordered by where their edges
-/// come from, then everything is pushed apart left to right and kept within `c ± reach`.
-fn spread(group: &[(usize, i8, f32, f32, usize, usize)], c: f32, reach: f32) -> Vec<f32> {
-    let mut order: Vec<usize> = (0..group.len()).collect();
-    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
-    for k in 0..group.len() {
-        match runs.last_mut() {
-            Some(r) if group[k].2 - group[k - 1].2 < PORT_GAP => r.end = k + 1,
-            _ => runs.push(k..k + 1),
-        }
-    }
-    let mut xs = vec![0.0; group.len()];
-    for r in &runs {
-        order[r.clone()].sort_by(|&a, &b| group[a].3.total_cmp(&group[b].3).then(group[a].4.cmp(&group[b].4)));
-        let mid = group[r.clone()].iter().map(|e| e.2).sum::<f32>() / r.len() as f32;
-        for (n, k) in r.clone().enumerate() {
-            xs[k] = mid + (n as f32 - (r.len() - 1) as f32 / 2.0) * PORT_GAP;
-        }
-    }
-    for k in 1..xs.len() {
-        xs[k] = xs[k].max(xs[k - 1] + PORT_GAP);
-    }
-    let (lo, hi) = (c - reach, c + reach);
-    let span = xs[xs.len() - 1] - xs[0];
-    if span > hi - lo {
-        let n = (xs.len() - 1).max(1) as f32;
-        xs.iter_mut().enumerate().for_each(|(k, x)| *x = lo + (hi - lo) * k as f32 / n);
-    } else {
-        let shift = (lo - xs[0]).max(0.0) + (hi - xs[xs.len() - 1]).min(0.0);
-        xs.iter_mut().for_each(|x| *x += shift);
-    }
-    // Back in the group's order: `xs[k]` is the slot of `group[order[k]]`.
-    let mut out = vec![0.0; group.len()];
-    for (k, &g) in order.iter().enumerate() {
-        out[g] = xs[k];
-    }
-    out
-}
-
 /// Where `pts` crosses the rank coordinate `y`.
 fn along(pts: &[[f32; 2]], y: f32) -> Option<f32> {
     pts.windows(2).find_map(|w| {
@@ -785,7 +763,6 @@ fn straddles(r: [f32; 4], c: [f32; 4]) -> bool {
     let within = r[0] >= c[0] && r[2] <= c[2] && r[1] >= c[1] && r[3] <= c[3];
     overlaps && !within
 }
-
 
 fn seg_dist(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
