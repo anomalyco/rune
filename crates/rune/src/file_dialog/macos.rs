@@ -300,7 +300,7 @@ pub(super) mod live {
         }
     }
 
-    struct SaveFilterState {
+    pub(super) struct SaveFilterState {
         panel: Retained<NSSavePanel>,
         filters: Vec<SaveFilterEntry>,
     }
