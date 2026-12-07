@@ -4,7 +4,7 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 /// The handler is process-wide, so tests that install one take turns and leave none behind.
-fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

@@ -1,6 +1,6 @@
 # rune-notify
 
-System notifications for Rune apps: `UNUserNotificationCenter` on macOS, toast notifications on
+System notifications for Rune apps: `UNUserNotificationCenter` on macOS and iOS, toast notifications on
 Windows, and `org.freedesktop.Notifications` or the XDG Notification portal
 (`org.freedesktop.portal.Notification`) on Linux. Elsewhere `available()` is false and every call
 does nothing. Notifications are silent by default; call `Notification::sound(true)` to opt into
@@ -18,10 +18,12 @@ talks directly to `org.freedesktop.Notifications`. Buttons post where supported;
 | --- | --- |
 | `register(&Identity::new(id, name).icon(path))` | Windows: gives the process its `AppUserModelID` (which also groups its windows on the taskbar) and registers the name and icon its toasts show, under `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\<id>`. Call it first thing in `main`, before a window opens. macOS reads both from the bundle. Linux writes nothing: notifications carry the name as their app name and the id as their desktop entry (`<id>.desktop`, where the server finds the app's icon). |
 | `adopt(&Identity)` | Windows: the same identity in the process, written nowhere, for an app whose installer registered the `AppUserModelId\<id>` key and the activation scheme: toasts post under that id and open that scheme. A second call with the same id only changes the scheme, so an app can add it once it knows its install. |
-| `available()` | Whether the app can post: a bundled app on macOS, a registered one on Windows; on Linux, a notification server answers on the session bus. |
-| `permission(cb)`, `request_permission(cb)` | Reads the current system `Permission` (`Allowed`, `Provisional`, `NotDetermined`, `Denied`, or `Unavailable`) or asks the user on macOS without posting a notification. `cb` may run synchronously or on a background thread. |
-| `post(&Notification)`, `remove(ids)` | Posts a notification with an id, title, body and string user info, or takes it back out of the system's list. On macOS the first post asks for permission. |
-| `on_click(f)` | Calls `f` with the clicked notification's id and user info, from any thread. Install it at launch. On Windows a click reaches the process that posted the toast while it runs. On Linux a click reaches the process that posted while it runs, with the server's XDG activation token in `Click::activation_token()` when it sends one (a Wayland window needs it to take focus). |
+| `available()` | Whether the app can post: a bundled `.app` on macOS and iOS, a registered one on Windows; on Linux, a notification server answers on the session bus. |
+| `permission(cb)`, `request_permission(cb)` | Reads the current system `Permission` (`Allowed`, `Provisional`, `NotDetermined`, `Denied`, or `Unavailable`) or asks the user on macOS and iOS without posting a notification. `cb` may run synchronously or on a background thread. |
+| `post(&Notification)`, `remove(ids)` | Posts a notification with an id, title, body and string user info, or takes it back out of the system's list. On macOS and iOS the first post asks for permission. |
+| `prepare()` | iOS: installs `UNUserNotificationCenter.delegate` before `App::run` when `on_click` cannot be called until `on_ready`, buffering early/cold-launch taps until `on_click` drains them. Elsewhere a no-op. |
+| `on_click(f)` | Calls `f` with the clicked notification's id and user info, from any thread. Install it at launch (or call `prepare()` before `App::run` on iOS). On iOS any taps buffered before `on_click` drain in FIFO order immediately. On Windows a click reaches the process that posted the toast while it runs. On Linux a click reaches the process that posted while it runs, with the server's XDG activation token in `Click::activation_token()` when it sends one (a Wayland window needs it to take focus). |
+| `set_badge(count)`, `clear_badge()` | iOS: sets or clears the app icon's badge count (`UNUserNotificationCenter.setBadgeCount:` on iOS 16+, main-queue `UIApplication.applicationIconBadgeNumber` on iOS 15). Elsewhere returns `false` (use `rune::WindowHandle::set_taskbar` on desktop). |
 | `Identity::activation(scheme)`, `click_from_url(url)` | Windows: toasts open `<scheme>://notification/<id>?<user info>` when clicked, so a toast left in the notification center starts the app after it quit. `register` points the scheme at the running executable for the user. Hand the links the app receives (`rune::App::on_open_url`, with `rune::single_instance` so a click while it runs reaches the running process) to `click_from_url`, which returns the click for the app's own links. |
 | `app_focused()`, `bring_to_front()` | Whether one of the app's windows is in front (skip notifying then), and bringing the frontmost window forward and focusing it, restoring it if minimized, for a click. |
 
