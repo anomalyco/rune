@@ -595,14 +595,14 @@ impl RuntimeCore {
             && cover.is_none()
             && n.handlers.get().is_none() && n.focus.get().is_none()
             && !n.vis_flags.hit() && n.help.is_none();
-        let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
+        let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), pixel_snap::quantize_px(pinh.rigid[1] * s + pcold.snap_phase)];
         let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
         let moving_to_one = scale_motion == ScaleMotion::Moving && scale_lands_at_one && (pcold.still.0 - 1.0).abs() <= 1e-5;
         let contain_px = pcold.snap_contain.map(|v| v * s);
         let contain_shift = [(contain_px[0] + 0.5).floor() - contain_px[0], (contain_px[1] + 0.5).floor() - contain_px[1]];
+        let steady = pcold.snap_steady.map(|v| pixel_snap::quantize_px(v * s));
         let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
-            let rg = rigid[a];
-            let st = pcold.snap_steady[a] * s;
+            let (rg, st) = (rigid[a], steady[a]);
             ((rg + 0.5).floor() - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
         });
         // A node's own `El::offset` stays unsnapped only while its ancestor scale differs from 1;
@@ -631,7 +631,7 @@ impl RuntimeCore {
         } else {
             match snap_rest.filter(|_| unscaled) {
                 Some(p) => {
-                    let o = p.exact_off(pcold.snap_steady.map(|v| v * s));
+                    let o = p.exact_off(steady);
                     [o[0] + contain_shift[0], o[1] + contain_shift[1]]
                 }
                 // Inside a transient scale animation settling to 1.0 whose `l.near` / `l.to`
