@@ -166,7 +166,7 @@ impl El {
     /// [`Runtime`](crate::Runtime) can move the window with
     /// [`Runtime::set_window_origin`](crate::Runtime::set_window_origin).
     pub fn on_screen_layout<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
-        self.handlers.on_screen_layout = Some(Rc::new(move |s, r| f(downcast::<S>(s), r)));
+        self.handlers.on_screen_layout = Some(Rc::new(move |s, r, _| f(downcast::<S>(s), r)));
         self
     }
     /// [`El::on_layout`] as drawn: `[x, y, w, h]` in window points where this frame put the

@@ -67,4 +67,24 @@ impl Tx {
             callback: Rc::new(Cell::new(Some(cb))),
         });
     }
+
+    /// [`Self::capture_subtree`] delivering the active state via
+    /// [`StateAccess`](crate::StateAccess) so non-generic handlers can capture element subtrees
+    /// without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`](crate::StateAccess::cast) inside `on_result` to skip cleanly if
+    /// a playground stage was dropped.
+    pub fn capture_subtree_erased(
+        &mut self,
+        key: impl Into<String>,
+        on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<crate::Pixels, String>, &mut Tx) + 'static,
+    ) {
+        let cb: SubtreeCaptureFn = Box::new(move |states, result, tx| {
+            on_result(crate::states::StateAccess::new(states), result, tx);
+        });
+        self.cold_mut().subtree_captures.push(SubtreeCaptureRequest {
+            key: key.into(),
+            callback: Rc::new(Cell::new(Some(cb))),
+        });
+    }
 }

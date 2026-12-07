@@ -156,6 +156,19 @@ impl Tx {
         self.read_highlights_after_layout_with(HighlightLayoutQuery::new(viewport, keys), f);
     }
 
+    /// [`Self::read_highlights_after_layout`] delivering the active state via [`StateAccess`] so
+    /// non-generic handlers can inspect post-layout highlight batches without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn read_highlights_after_layout_erased<K: Into<String>>(
+        &mut self,
+        viewport: impl Into<String>,
+        keys: impl IntoIterator<Item = K>,
+        f: impl FnOnce(StateAccess<'_>, HighlightLayoutBatch, &mut Tx) + 'static,
+    ) {
+        self.read_highlights_after_layout_with_erased(HighlightLayoutQuery::new(viewport, keys), f);
+    }
+
     /// [`Self::read_highlights_after_layout`] using a [`HighlightLayoutQuery`], allowing an
     /// optional [`HighlightLayoutQuery::previous_key`] anchor captured *before* the current
     /// frame's commit so a surviving highlight at the same mounted text owner

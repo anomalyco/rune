@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::el::{PickFn, PickRead, PickStackFn, TextLineFn, TextOffsetFn};
+use crate::states::StateAccess;
 use crate::Tx;
 
 impl Tx {
@@ -34,10 +35,38 @@ impl Tx {
         self.pick_read(Some(within.into()), x, y, pick, f);
     }
 
+    /// [`Self::element_at`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can pick presented elements without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn element_at_erased(&mut self, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_read_erased(None, x, y, crate::Pick::default(), f);
+    }
+
+    /// [`Self::element_at_with`] delivering the active state via [`StateAccess`].
+    pub fn element_at_with_erased(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_read_erased(None, x, y, pick, f);
+    }
+
+    /// [`Self::element_at_in`] delivering the active state via [`StateAccess`].
+    pub fn element_at_in_erased(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_read_erased(Some(within.into()), x, y, crate::Pick::default(), f);
+    }
+
+    /// [`Self::element_at_in_with`] delivering the active state via [`StateAccess`].
+    pub fn element_at_in_with_erased(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_read_erased(Some(within.into()), x, y, pick, f);
+    }
+
     fn pick_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
         let f: PickFn = Box::new(move |s, picked, tx| {
             if let Some(s) = s.cast::<S>() { f(s, picked, tx); }
         });
+        self.cold_mut().pick_reads.push(PickRead::Element { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    fn pick_read_erased(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
+        let f: PickFn = Box::new(move |s, picked, tx| f(StateAccess::new(s), picked, tx));
         self.cold_mut().pick_reads.push(PickRead::Element { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
     }
 
@@ -117,6 +146,34 @@ impl Tx {
         self.cold_mut().pick_reads.push(PickRead::Stack { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
     }
 
+    /// [`Self::elements_at`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can inspect the full presented element stack without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn elements_at_erased(&mut self, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read_erased(None, x, y, crate::Pick::default(), f);
+    }
+
+    /// [`Self::elements_at_with`] delivering the active state via [`StateAccess`].
+    pub fn elements_at_with_erased(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read_erased(None, x, y, pick, f);
+    }
+
+    /// [`Self::elements_at_in`] delivering the active state via [`StateAccess`].
+    pub fn elements_at_in_erased(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read_erased(Some(within.into()), x, y, crate::Pick::default(), f);
+    }
+
+    /// [`Self::elements_at_in_with`] delivering the active state via [`StateAccess`].
+    pub fn elements_at_in_with_erased(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read_erased(Some(within.into()), x, y, pick, f);
+    }
+
+    fn pick_stack_read_erased(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
+        let f: PickStackFn = Box::new(move |s, picked, tx| f(StateAccess::new(s), picked, tx));
+        self.cold_mut().pick_reads.push(PickRead::Stack { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
+    }
+
     fn pick_stack_read_any(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
         let f: PickStackFn = Box::new(move |_, picked, tx| f(picked, tx));
         self.cold_mut().pick_reads.push(PickRead::Stack { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
@@ -173,6 +230,26 @@ impl Tx {
         });
     }
 
+    /// [`Self::text_offset_at`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can hit-test text byte offsets without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn text_offset_at_erased(
+        &mut self,
+        key: impl Into<String>,
+        x: f32,
+        y: f32,
+        f: impl FnOnce(StateAccess<'_>, Option<usize>, &mut Tx) + 'static,
+    ) {
+        let f: TextOffsetFn = Box::new(move |s, offset, tx| f(StateAccess::new(s), offset, tx));
+        self.cold_mut().pick_reads.push(PickRead::TextOffset {
+            key: key.into(),
+            x,
+            y,
+            f: Rc::new(Cell::new(Some(f))),
+        });
+    }
+
     /// The visual line holding byte `byte` of the text field named `key` (focused or not), as
     /// [`Runtime::text_line`] reads it from the last layout: its box in window points and the
     /// first bytes of it and the lines beside it. Runs `f` after this handler, before its view
@@ -210,6 +287,24 @@ impl Tx {
         let f: TextLineFn = Box::new(move |s, line, tx| {
             if let Some(s) = s.cast::<S>() { f(s, line, tx); }
         });
+        self.cold_mut().pick_reads.push(PickRead::TextLine {
+            key: key.into(),
+            byte,
+            f: Rc::new(Cell::new(Some(f))),
+        });
+    }
+
+    /// [`Self::text_line`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can inspect visual line geometry without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn text_line_erased(
+        &mut self,
+        key: impl Into<String>,
+        byte: usize,
+        f: impl FnOnce(StateAccess<'_>, Option<crate::TextLine>, &mut Tx) + 'static,
+    ) {
+        let f: TextLineFn = Box::new(move |s, line, tx| f(StateAccess::new(s), line, tx));
         self.cold_mut().pick_reads.push(PickRead::TextLine {
             key: key.into(),
             byte,

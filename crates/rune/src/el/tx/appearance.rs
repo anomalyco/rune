@@ -150,28 +150,70 @@ impl Tx {
     /// held, the latest, for the window whose state `view` reads; it never runs on a turn with
     /// input waiting, and an idle window wakes for it no more once it ran.
     pub fn prepare_text<S: 'static>(&mut self, view: fn(&S, &mut crate::Cx<S>) -> crate::El, size: Option<(f32, f32)>) {
-        PREPARE.with_borrow_mut(|a| *a = Some((Box::new(view), size)));
+        PREPARE.with_borrow_mut(|a| *a = Some((PreparedSlot::Typed(Box::new(view)), size)));
     }
 
-    /// Takes `prepare_text`'s request if it is for a window of state `S`.
+    /// [`Self::prepare_text`] delivering the active window's state via
+    /// [`StateRef`](crate::StateRef) and an erased [`Cx<()>`](crate::Cx) so non-generic handlers
+    /// can warm text layouts without naming `S`.
+    ///
+    /// Shares the single latest-wins thread-local slot with [`Self::prepare_text`]. Call
+    /// [`StateRef::cast`](crate::StateRef::cast) inside `view` (returning an empty
+    /// [`el()`](crate::el) on `None`) if multiple windows with different state types share the
+    /// thread or a playground stage may have been dropped.
+    pub fn prepare_text_erased(
+        &mut self,
+        view: impl Fn(crate::states::StateRef<'_>, &mut crate::Cx<()>) -> crate::El + 'static,
+        size: Option<(f32, f32)>,
+    ) {
+        PREPARE.with_borrow_mut(|a| *a = Some((PreparedSlot::Erased(Box::new(view)), size)));
+    }
+
+    /// Takes `prepare_text`'s or `prepare_text_erased`'s request if it applies to state `S`.
     #[cfg(not(target_arch = "wasm32"))]
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn take_prepared<S: 'static>() -> Option<(fn(&S, &mut crate::Cx<S>) -> crate::El, Option<(f32, f32)>)> {
+    pub(crate) fn take_prepared<S: 'static>() -> Option<(PreparedRequest<S>, Option<(f32, f32)>)> {
         if !Self::prepare_owed::<S>() { return None; }
-        let (view, size) = PREPARE.with_borrow_mut(Option::take)?;
-        Some((*view.downcast::<fn(&S, &mut crate::Cx<S>) -> crate::El>().ok()?, size))
+        let (slot, size) = PREPARE.with_borrow_mut(Option::take)?;
+        let req = match slot {
+            PreparedSlot::Typed(view) => {
+                PreparedRequest::Typed(*view.downcast::<fn(&S, &mut crate::Cx<S>) -> crate::El>().ok()?)
+            }
+            PreparedSlot::Erased(view) => PreparedRequest::Erased(view),
+        };
+        Some((req, size))
     }
 
-    /// Whether `prepare_text` holds a request for a window of state `S`.
+    /// Whether `prepare_text` or `prepare_text_erased` holds a request for a window of state `S`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prepare_owed<S: 'static>() -> bool {
-        PREPARE.with_borrow(|a| a.as_ref().is_some_and(|(view, _)| view.is::<fn(&S, &mut crate::Cx<S>) -> crate::El>()))
+        PREPARE.with_borrow(|a| {
+            a.as_ref().is_some_and(|(slot, _)| match slot {
+                PreparedSlot::Typed(view) => view.is::<fn(&S, &mut crate::Cx<S>) -> crate::El>(),
+                PreparedSlot::Erased(_) => true,
+            })
+        })
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) type ErasedPrepareFn =
+    Box<dyn Fn(crate::states::StateRef<'_>, &mut crate::Cx<()>) -> crate::El>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum PreparedRequest<S: 'static> {
+    Typed(fn(&S, &mut crate::Cx<S>) -> crate::El),
+    Erased(ErasedPrepareFn),
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum PreparedSlot {
+    Typed(Box<dyn std::any::Any>),
+    Erased(ErasedPrepareFn),
+}
+
 thread_local! {
-    /// `Tx::prepare_text`'s latest request on this thread: the view, boxed, and its size in points
-    /// if not the window's.
+    /// `Tx::prepare_text` / `Tx::prepare_text_erased`'s latest request on this thread and its size
+    /// in points if not the window's.
     #[allow(clippy::type_complexity)]
-    static PREPARE: std::cell::RefCell<Option<(Box<dyn std::any::Any>, Option<(f32, f32)>)>> = const { std::cell::RefCell::new(None) };
+    static PREPARE: std::cell::RefCell<Option<(PreparedSlot, Option<(f32, f32)>)>> = const { std::cell::RefCell::new(None) };
 }
