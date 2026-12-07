@@ -544,6 +544,21 @@ fn note_measured_cross_populates_none_stamp_and_clears_on_width_change() {
 
     v.note_measured_cross(320.0);
     assert!(!v.has_heights_stamp(), "second layout at different width clears stamp even when initial committed_cross_bits was None");
+
+    // An explicit version mismatch must never skip even when allow_unchanged_skip is true and
+    // callback identity (`RowHeights::id`) is unchanged.
+    let calls = Cell::new(0usize);
+    let tracked_h = RowHeights::new(move |_: &(), _| {
+        calls.set(calls.get() + 1);
+        Some(if calls.get() <= 2 { 50.0f32 } else { 75.0f32 })
+    });
+    v.sync_known_heights_checked(Some(&tracked_h), state, key, true, None, true);
+    let bumped = KnownHeightsKey { version: Some(2), ..key };
+    assert!(
+        v.sync_known_heights_checked(Some(&tracked_h), state, bumped, true, None, true),
+        "explicit version bump must rescan even with allow_unchanged_skip = true and same callback id"
+    );
+    assert_eq!(v.height("a"), 75.0);
 }
 
 thread_local! {
@@ -665,6 +680,12 @@ fn virtual_row_estimates_reduce_cold_frame1_mounts_and_skip_unchanged_version() 
         360.0,
         "already-measured row keeps exact 360pt layout height after estimate scale change"
     );
+
+    // 6. Disabling virtual_row_estimates reverts unmeasured rows to uniform default (80pt)
+    //    while preserving already-measured rows (360pt).
+    instant_update(&mut rt, |s| s.use_estimates = false);
+    assert_eq!(rt.commit.virtuals["root/scroll/list-reg"].height("m63"), 80.0);
+    assert_eq!(rt.commit.virtuals["root/scroll/list-reg"].height("m0"), 360.0);
 }
 
 #[test]
@@ -769,8 +790,8 @@ fn scrolled_up_reader_has_zero_scroll_jump_when_estimates_change_or_known_evicts
     assert_eq!(rt.scroll.scrolls[&scroll_id].offset, offset_before, "Some(est) -> None must not jump scroll");
     assert_eq!(rt.commit.virtuals["root/scroll/rows"].measured_height(4), Some(300.0));
 
-    // 5. Three-step sequence on row 35 (initially measured? no, measure via known override then evict):
-    //    Give row 30 (unmeasured) an estimate via sync after known changed -> cleared measured -> evicted.
+    // 5. Three-step sequence on offscreen row 2: known override clears measured[2], then evicting
+    //    known[2] while estimates[2] is still None clears estimates stamp and repopulates row 2.
     instant_update(&mut rt, |s| {
         s.known[2] = Some(280.0); // authoritative change clears measured[2] (offscreen)
         s.h_ver += 1;
@@ -785,6 +806,21 @@ fn scrolled_up_reader_has_zero_scroll_jump_when_estimates_change_or_known_evicts
         s.h_ver += 1;
     });
     assert_eq!(rt.commit.virtuals["root/scroll/rows"].height("m2"), 165.0);
+
+    // 6. Modifying an unmeasured row's estimate above the scrolled viewport shifts scroll.offset
+    //    by the exact delta so the visible anchor row stays pinned at the same viewport position.
+    let anchor_screen_y_before =
+        rt.commit.virtuals["root/scroll/rows"].prefix(12) as f64 - rt.scroll.scrolls[&scroll_id].offset;
+    let scroll_before_unmeasured = rt.scroll.scrolls[&scroll_id].offset;
+    instant_update(&mut rt, |s| {
+        s.estimates[2] = Some(265.0); // +100.0 above viewport on unmeasured row 2
+        s.est_ver += 1;
+    });
+    assert_eq!(rt.commit.virtuals["root/scroll/rows"].height("m2"), 265.0);
+    assert_eq!(rt.scroll.scrolls[&scroll_id].offset, scroll_before_unmeasured + 100.0);
+    let anchor_screen_y_after =
+        rt.commit.virtuals["root/scroll/rows"].prefix(12) as f64 - rt.scroll.scrolls[&scroll_id].offset;
+    assert_eq!(anchor_screen_y_after, anchor_screen_y_before, "visible row stays pinned visually");
 }
 
 #[test]

@@ -5,9 +5,14 @@
 use super::VirtualList;
 use super::heights::KnownHeightsKey;
 
+/// Upper bound on a single unmeasured row estimate in logical points. Rejecting larger finite
+/// values prevents `f32` prefix-sum precision collapse (e.g. `1e9`) and `∞ - ∞ = NaN` overflow
+/// (e.g. `f32::MAX`).
+const MAX_ROW_ESTIMATE: f32 = 1_000_000.0;
+
 #[inline]
 fn normalize_row_estimate(h: Option<f32>, whole_rows: bool) -> Option<f32> {
-    let h = h.filter(|v| v.is_finite() && *v > 0.0)?;
+    let h = h.filter(|v| v.is_finite() && *v > 0.0 && *v <= MAX_ROW_ESTIMATE)?;
     Some(if whole_rows { (h + 0.5).floor().max(1.0) } else { h })
 }
 
@@ -88,7 +93,7 @@ impl VirtualList {
             return false;
         }
         let mut heights_changed = false;
-        for (r, old) in self.estimates.drain(..).enumerate() {
+        for (r, old) in std::mem::take(&mut self.estimates).into_iter().enumerate() {
             if old.is_some()
                 && self.measured.get(r).copied().flatten().is_none()
                 && self.known.get(r).copied().flatten().is_none()
@@ -100,7 +105,6 @@ impl VirtualList {
                 heights_changed = true;
             }
         }
-        self.estimates = Vec::new();
         heights_changed
     }
 

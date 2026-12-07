@@ -119,9 +119,10 @@ impl El {
     /// state via [`StateRef`] so non-generic component builders can supply unmeasured-only per-item
     /// estimates without naming `S`.
     ///
-    /// Shares the exact same `RowHeights` storage, [`El::virtual_row_estimates_version`] scan skip,
-    /// append-only suffix scan, non-clearing guarantee, and `Tracked` read tracking as
-    /// [`El::virtual_row_estimates`], with zero extra `Rc` wrapping.
+    /// Shares the exact same `RowHeights` storage, sanitization (`0.0 < est <= 1_000_000.0`),
+    /// [`El::virtual_row_estimates_version`] scan skip, append-only suffix scan, non-clearing
+    /// guarantee, and `Tracked` read tracking as [`El::virtual_row_estimates`], with zero extra
+    /// `Rc` wrapping.
     pub fn virtual_row_estimates_erased<H: Into<Option<f32>>>(
         mut self,
         estimate: impl Fn(StateRef<'_>, usize) -> H + 'static,

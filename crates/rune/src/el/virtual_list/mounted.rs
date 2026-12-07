@@ -23,7 +23,6 @@ impl VirtualList {
     /// `measured`, `known`, `estimates`, `row_heights`, `sums`, `row_no_anchor`, `born` and
     /// `heights_cache`.
     pub(crate) fn prepare_for_park(&mut self) {
-        if self.estimates.is_empty() && self.estimates.capacity() > 0 { self.estimates = Vec::new(); }
         self.keys_fresh = false;
         self.held = false;
         self.entering.clear();

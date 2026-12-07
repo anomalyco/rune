@@ -24,7 +24,6 @@ fn normalize_known_height(h: Option<f32>, whole_rows: bool) -> Option<f32> {
     Some(if whole_rows { (h + 0.5).floor() } else { h })
 }
 
-
 /// Display/layout environment snapshot under which a [`VirtualList`]'s `measured` row heights
 /// were laid out. Used to invalidate parked measurements when DPI scale, zoom, OS text scale,
 /// languages, icon swap size, text shaping epoch, or cross-axis viewport dimension changed while
@@ -242,8 +241,8 @@ impl StampSlot {
             && let Some(stamp) = self.stamp.as_mut()
             && stamp.item_count == item_count
             && stamp.env_and_shape_match(key, grid_cols)
-            && ((key.version.is_some() && key.version == stamp.version)
-                || (allow_unchanged_skip && stamp.heights_id == heights_id))
+            && stamp.version == key.version
+            && (key.version.is_some() || (allow_unchanged_skip && stamp.heights_id == heights_id))
         {
             if stamp.committed_cross_bits.is_none() && key.committed_cross_bits.is_some() {
                 stamp.committed_cross_bits = key.committed_cross_bits;
@@ -372,7 +371,7 @@ impl VirtualList {
     /// Effective fallback extent for an unmeasured row: authoritative `known` height, then
     /// per-row `estimates`, then uniform `self.estimate`.
     #[inline]
-    fn fallback_height(&self, row: usize) -> f32 {
+    pub(super) fn fallback_height(&self, row: usize) -> f32 {
         self.known_height(row)
             .or_else(|| self.row_estimate(row))
             .unwrap_or(self.estimate)
@@ -767,5 +766,4 @@ impl VirtualList {
         self.heights_cache.known.record_full(heights_id, key, len, grid_cols, reads);
         changed
     }
-
 }

@@ -293,7 +293,7 @@ fn row_estimates_preserve_measured_when_known_evicts() {
 fn row_estimates_sanitize_non_finite_and_non_positive_values() {
     let mut v = VirtualList { viewport: 200.0, ..Default::default() };
     v.set_estimate(80.0);
-    v.set_keys((0..8).map(|i| format!("r{i}")).collect(), 0, None);
+    v.set_keys((0..12).map(|i| format!("r{i}")).collect(), 0, None);
 
     let spec = [
         Some(180.0),
@@ -304,6 +304,10 @@ fn row_estimates_sanitize_non_finite_and_non_positive_values() {
         Some(f32::INFINITY),
         Some(f32::NEG_INFINITY),
         Some(0.2),
+        Some(1_000_000.0),
+        Some(1_000_001.0),
+        Some(1e9),
+        Some(f32::MAX),
     ];
     assert!(v.set_row_estimates(false, |i| spec[i]));
     assert_eq!(v.item_extent(0), 180.0);
@@ -314,6 +318,11 @@ fn row_estimates_sanitize_non_finite_and_non_positive_values() {
     assert_eq!(v.item_extent(5), 80.0, "+inf falls back to uniform default");
     assert_eq!(v.item_extent(6), 80.0, "-inf falls back to uniform default");
     assert_eq!(v.item_extent(7), 0.2, "small positive finite kept when not whole_rows");
+    assert_eq!(v.item_extent(8), 1_000_000.0, "MAX_ROW_ESTIMATE boundary is accepted");
+    assert_eq!(v.item_extent(9), 80.0, "above MAX_ROW_ESTIMATE falls back to uniform default");
+    assert_eq!(v.item_extent(10), 80.0, "1e9 falls back to uniform default");
+    assert_eq!(v.item_extent(11), 80.0, "f32::MAX falls back to uniform default");
+    assert!(v.prefix(12).is_finite(), "prefix sums remain finite after extreme estimates");
 
     // Uniform estimate change only moves rows with neither measured, known, nor valid estimate.
     v.set_estimate(96.0);
@@ -400,4 +409,19 @@ fn row_estimates_rekey_prepend_insert_remove_and_grid_preserve_alignment() {
     assert_eq!(vg.prefix(2), 230.0);
     assert!(vg.set_grid_cols(4));
     assert_eq!(vg.prefix(1), 50.0, "grid reflow resets estimates to uniform default until resync");
+
+    // Appending a tile into a partially filled last grid row invalidates only that row's measurement.
+    let mut vp = VirtualList { viewport: 300.0, grid_cols: 3, ..Default::default() };
+    vp.set_estimate(50.0);
+    vp.set_keys((0..4).map(|i| format!("g{i}")).collect(), 0, None);
+    vp.set_row_estimates(false, |i| Some([70.0, 80.0, 60.0, 95.0][i]));
+    vp.set_row_height(0, 110.0); // complete row (3 tiles)
+    vp.set_row_height(1, 105.0); // partial row (1 tile)
+    let _ = vp.prefix(2); // warm prefix sums
+    assert!(vp.append_keys(vec!["g4".into()], 1, None).is_some());
+    assert_eq!(vp.measured_height(0), Some(110.0), "earlier complete grid row stays measured");
+    assert_eq!(vp.measured_height(1), None, "partial last grid row measurement invalidated");
+    assert_eq!(vp.prefix(1), 110.0);
+    assert_eq!(vp.prefix(2), 110.0 + 95.0, "partial last grid row reverts to fallback_height");
+    assert!(!vp.has_heights_stamp());
 }

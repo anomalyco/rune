@@ -18,7 +18,7 @@ impl El {
     /// For each row `r`, Rune resolves the effective main-axis extent in strict order:
     /// 1. Exact measured layout extent, once the row has mounted and laid out.
     /// 2. Authoritative known extent from [`El::virtual_row_heights`] (when `Some(h)`).
-    /// 3. Per-row estimate from this callback (when `Some(est)` with finite `est > 0.0`).
+    /// 3. Per-row estimate from this callback (when `Some(est)` with finite `0.0 < est <= 1_000_000.0`).
     /// 4. The list's uniform `estimated_row_height` (or `estimated_col_width` / `cell_size.1`).
     ///
     /// # Non-clearing guarantee
@@ -33,9 +33,10 @@ impl El {
     ///
     /// # Sanitization and lower-bound preference
     ///
-    /// - Non-finite values (`NaN`, `±∞`) and values `<= 0.0` are ignored (treated as `None`,
-    ///   falling back to the uniform estimate) without panicking. On whole-row columns, finite
-    ///   positive values round to whole points with a floor of `1.0`.
+    /// - Non-finite values (`NaN`, `±∞`), values `<= 0.0`, and values `> 1_000_000.0` are ignored
+    ///   (treated as `None`, falling back to the uniform estimate) without panicking, preventing
+    ///   `f32` prefix-sum precision loss or overflow. On whole-row columns, valid values round to
+    ///   whole points with a floor of `1.0`.
     /// - Prefer conservative **lower-bound** estimates. Under-estimating simply mounts a few
     ///   extra rows in a single pass, whereas over-estimating leaves the viewport uncovered after
     ///   layout and triggers retry passes; past eight retries Rune runs a forced pass that mounts

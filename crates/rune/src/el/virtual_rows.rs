@@ -297,6 +297,8 @@ impl El {
     ///   and scroll anchoring compensates accurately.
     /// - For [`El::virtual_grid`], each wrapped grid row takes the maximum known height among the
     ///   items in that row.
+    /// - For heuristic cold-open estimates that must never invalidate measured heights, use
+    ///   [`El::virtual_row_estimates`] instead.
     ///
     /// ```
     /// # use rune::{El, GrowthSpec, ScrollSpec, col, el};
