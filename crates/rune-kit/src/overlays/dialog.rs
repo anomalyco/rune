@@ -9,7 +9,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{Anim, Color, Cursor, Direction, Drag, El, Icon, Phase, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Anim, Color, Cursor, Direction, Drag, El, Phase, TextStyle, Tx, col, el, icon, row, text};
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 type CloseAttach = Box<dyn FnOnce(crate::headless::Dialog) -> crate::headless::Dialog>;
@@ -74,11 +74,7 @@ const DEFAULT_WIDTH: f32 = 480.0;
 const DEFAULT_HEIGHT: f32 = 368.0;
 const RESIZE_HANDLE_SIZE: f32 = 16.0;
 
-static RESIZE_GRIP: Icon = Icon {
-    name: "kit-dialog-resize-grip",
-    view: 16.0,
-    body: r#"<path d="M5.5 13L13 5.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><path d="M9.5 13L13 9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
-};
+use crate::glyphs::RESIZE_GRIP;
 
 #[derive(Clone, Copy)]
 enum DialogHeight {

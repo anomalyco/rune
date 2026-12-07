@@ -1,6 +1,6 @@
 //! The small built-in glyphs components draw (check marks, chevrons, close, stars). Geometric
 //! shapes, not an icon catalog; a theme may replace any of them through `Kit::glyph`.
-//! `MIC`, `KEYBOARD`, `EYEDROPPER`, `CURSOR_TEXT`, `ARROW_RIGHT`, `SPARKLE`, `STAR`, `STAR_FILLED`, `MINUS`, `PLUS`, `CLOCK`, `CALENDAR`, `CHEVRON_LEFT`, `CHEVRON_RIGHT`, `CHEVRONS_LEFT`, `CHEVRONS_RIGHT`, `INFO`, `WARNING` and `CIRCLE_CHECK` have no `Glyphs` slot: draw them with `icon(&glyphs::MIC, 16.0)`.
+//! `MIC`, `KEYBOARD`, `EYEDROPPER`, `CURSOR_TEXT`, `ARROW_RIGHT`, `SPARKLE`, `STAR`, `STAR_FILLED`, `MINUS`, `PLUS`, `CLOCK`, `CALENDAR`, `CHEVRON_LEFT`, `CHEVRON_RIGHT`, `CHEVRONS_LEFT`, `CHEVRONS_RIGHT`, `INFO`, `WARNING`, `CIRCLE_CHECK` and `RESIZE_GRIP` have no `Glyphs` slot: draw them with `icon(&glyphs::MIC, 16.0)`.
 
 use rune::Icon;
 
@@ -197,6 +197,13 @@ pub static CIRCLE_CHECK: Icon = Icon {
     name: "kit-circle-check",
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M5.25 8.25L7.25 10.5L11 5.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// Diagonal corner resize grip for resizable dialogs, popovers, and panes. Not a `Glyphs` slot:
+/// `icon(&glyphs::RESIZE_GRIP, 16.0)`.
+pub static RESIZE_GRIP: Icon = Icon {
+    name: "kit-dialog-resize-grip",
+    view: 16.0,
+    body: r#"<path d="M5.5 13L13 5.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><path d="M9.5 13L13 9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
 };
 
 const PAGE: &str = r#"<path d="M3.5 1.5H9.5L12.5 4.5V14.5H3.5V1.5Z" stroke="currentColor" stroke-linejoin="round"/><path d="M9.5 1.5V4.5H12.5" stroke="currentColor" stroke-linejoin="round"/>"#;
