@@ -104,16 +104,45 @@ fn dragging_a_text_selection_across_hover_rows_blames_no_hover_handler() {
     rt.pointer_move(60.0, row_y(0));
     rt.pointer_down(60.0, row_y(0));
     for _ in 0..30 { rt.frame(1.0 / 60.0); }
-    // Each move enters a new-side row (a live-only hover change, checked a quarter second on)
-    // and grows the selection, whose handler changes what the view shows.
+    assert_eq!(rt.state.hovered, [0]);
+    let checks_before_drag = rt.frame.live_checks();
+    // 1. Active selection drag holds captured hover, suppresses mid-drag hover changes, and syncs on pointer_up.
     for i in [1, 2, 4, 5] {
         rt.frame(0.3);
         rt.pointer_move(200.0, row_y(i));
         rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.hovered, [0], "row {i} hover suppressed during drag: {:?}", rt.state.hovered);
+    }
+    assert_eq!(rt.frame.live_checks(), checks_before_drag, "no mid-drag hover callbacks fired");
+    rt.pointer_up(200.0, row_y(5));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovered, [5], "hover syncs cleanly on pointer_up");
+    assert!(rt.state.selections > 1, "expected selection growth during drag, got {}", rt.state.selections);
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+
+    // 2. Co-queuing a live-only HoverChange alongside a view-mutating selection drag still runs
+    //    the debug live_only check and blames no hover handler.
+    let code = |rt: &Runtime<Rows>, row: &str| rt.tree.nodes.iter()
+        .find(|n| n.key.as_deref() == Some("code") && n.parent.is_some_and(|p| rt.tree.nodes[p].key.as_deref() == Some(row)))
+        .unwrap().path.clone();
+    rt.pointer_move(60.0, row_y(0));
+    rt.pointer_down(60.0, row_y(0));
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    let checks_before = rt.frame.live_checks();
+    let mut prev_sel = rt.state.selections;
+    for i in [1, 2, 4, 5] {
+        rt.frame(0.3);
+        let enter = code(&rt, &format!("r{i}"));
+        rt.frame.queue.push(Action::HoverChange(enter, true));
+        rt.pointer_move(200.0, row_y(i));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.selections > prev_sel, "row {i} drag mutated selection");
+        prev_sel = rt.state.selections;
     }
     rt.pointer_up(200.0, row_y(5));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.selections > 1 && rt.frame.live_checks() >= 4, "{} selections, {} checks", rt.state.selections, rt.frame.live_checks());
+    assert!(rt.frame.live_checks() - checks_before >= 4, "co-queued checks: {}", rt.frame.live_checks() - checks_before);
+    assert!(rt.frame.live_checks() >= 4, "total checks: {}", rt.frame.live_checks());
     assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
 }
 
