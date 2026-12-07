@@ -101,8 +101,16 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn widen_to_unlimited_instance(reason: &str) -> wgpu::Instance {
         Self::mark_direct_vulkan_bypassed();
-        eprintln!(
-            "rune: direct Vulkan driver could not draw this surface ({reason}); retrying with all installed Vulkan drivers"
+        let msg = format!(
+            "direct Vulkan driver could not draw this surface ({reason}); retrying with all installed Vulkan drivers"
+        );
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::GpuDirectVulkanFallback,
+            None,
+            &msg,
         );
         Self::wgpu_instance_unlimited()
     }
@@ -591,9 +599,11 @@ impl Gpu {
                                         if !switched_backend {
                                             let info = gpu.adapter.get_info();
                                             let what = if draws_surfaces { "this surface" } else { "offscreen" };
-                                            eprintln!(
-                                                "rune: {} ({:?}) could not draw {what} ({first_error}); falling back to {} ({:?}, {:?})",
-                                                first_info.name, first_info.backend, info.name, info.backend, info.device_type
+                                            report_surface_adapter_fallback(
+                                                &first_info,
+                                                what,
+                                                &first_error,
+                                                &info,
                                             );
                                         }
                                         crate::native_surface::note_device(&gpu.device, draws_surfaces);
@@ -681,6 +691,27 @@ impl Gpu {
             message: "synchronous GPU initialization is unsupported on web; use App::run".into(),
         })
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn report_surface_adapter_fallback(
+    first: &wgpu::AdapterInfo,
+    what: &str,
+    first_error: &str,
+    chosen: &wgpu::AdapterInfo,
+) {
+    let msg = format!(
+        "{} ({:?}) could not draw {what} ({first_error}); falling back to {} ({:?}, {:?})",
+        first.name, first.backend, chosen.name, chosen.backend, chosen.device_type,
+    );
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback,
+        None,
+        &msg,
+    );
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

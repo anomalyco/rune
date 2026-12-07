@@ -422,3 +422,28 @@ fn app_power_reason_is_not_from_env_keeps_automatic_policy_and_describes_prefere
     );
 }
 
+#[test]
+fn log_failure_emits_gpu_no_adapter_diagnostic() {
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use std::sync::{Arc, Mutex};
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push(diag.clone());
+        }
+    });
+
+    super::log_failure(r#"no GPU adapter matches WGPU_ADAPTER_NAME="Missing""#);
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Gpu);
+    assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
+    assert_eq!(list[0].code(), DiagnosticCode::GpuNoAdapter);
+    assert_eq!(list[0].window(), None);
+    assert!(list[0].message().contains("no GPU: no GPU adapter matches"));
+}
+

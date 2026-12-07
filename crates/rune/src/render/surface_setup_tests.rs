@@ -194,3 +194,59 @@ fn try_picked_switches_backend_once_when_initial_instance_fails() {
     assert!(err.contains("no GPU adapter"), "got err={err}");
     assert_eq!(disabled_switches, 0);
 }
+
+#[test]
+fn device_and_surface_setup_fallbacks_emit_structured_diagnostics() {
+    use std::sync::{Arc, Mutex};
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = crate::tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push(diag.clone());
+        }
+    });
+
+    // Site 6 & 7: device.rs fallback flush helper (runs after dropping GPU_INIT).
+    super::super::device::emit_device_fallbacks(vec![
+        (
+            crate::DiagnosticCode::GpuDirectVulkanFallback,
+            "direct Vulkan driver made no device (vkCreateDevice failed); retrying with all installed Vulkan drivers".into(),
+        ),
+        (
+            crate::DiagnosticCode::GpuAdapterFallback,
+            "Primary (Vulkan) made no device (OOM); falling back to llvmpipe (Vulkan, Cpu)".into(),
+        ),
+    ]);
+
+    // Site 8: surface_setup::widen_to_unlimited_instance.
+    drop(Gpu::widen_to_unlimited_instance("surface unsupported"));
+
+    // Site 9: surface_setup::report_surface_adapter_fallback.
+    let first = wgpu::AdapterInfo {
+        name: "Discrete GPU".into(),
+        ..wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12)
+    };
+    let chosen = wgpu::AdapterInfo {
+        name: "Microsoft Basic Render Driver".into(),
+        ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Dx12)
+    };
+    super::report_surface_adapter_fallback(&first, "this surface", "configure refused", &chosen);
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), 4);
+    assert_eq!(list[0].code(), crate::DiagnosticCode::GpuDirectVulkanFallback);
+    assert!(list[0].message().contains("vkCreateDevice failed"));
+    assert_eq!(list[1].code(), crate::DiagnosticCode::GpuAdapterFallback);
+    assert!(list[1].message().contains("llvmpipe"));
+    assert_eq!(list[2].code(), crate::DiagnosticCode::GpuDirectVulkanFallback);
+    assert!(list[2].message().contains("surface unsupported"));
+    assert_eq!(list[3].code(), crate::DiagnosticCode::GpuAdapterFallback);
+    assert!(list[3].message().contains("Microsoft Basic Render Driver"));
+    for d in list.iter() {
+        assert_eq!(d.subsystem(), crate::DiagnosticSubsystem::Gpu);
+        assert_eq!(d.severity(), crate::DiagnosticSeverity::Degraded);
+        assert_eq!(d.window(), None);
+    }
+}

@@ -1,0 +1,416 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::sync::lock_unpoisoned;
+
+/// Serializes tests that mutate the process-global `on_diagnostic` slot so parallel test threads
+/// inside `rune-core` never race on it.
+static GLOBAL_HOOK_LOCK: Mutex<()> = Mutex::new(());
+
+fn collect_current_thread() -> (Arc<Mutex<Vec<Diagnostic>>>, DiagnosticGuard) {
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            lock_unpoisoned(&sink).push(diag.clone());
+        }
+    });
+    (seen, guard)
+}
+
+#[test]
+fn code_severity_and_subsystem_as_str_are_stable_and_unique() {
+    assert_eq!(DiagnosticSeverity::Degraded.as_str(), "degraded");
+    assert_eq!(DiagnosticSeverity::Error.as_str(), "error");
+    assert_eq!(DiagnosticSeverity::Fatal.as_str(), "fatal");
+
+    assert_eq!(DiagnosticSubsystem::Gpu.as_str(), "gpu");
+    assert_eq!(DiagnosticSubsystem::Surface.as_str(), "surface");
+    assert_eq!(DiagnosticSubsystem::Shader.as_str(), "shader");
+    assert_eq!(DiagnosticSubsystem::Overlay.as_str(), "overlay");
+    assert_eq!(DiagnosticSubsystem::Image.as_str(), "image");
+
+    let codes = [
+        DiagnosticCode::GpuBackendFeatureMissing,
+        DiagnosticCode::GpuBackendUnavailable,
+        DiagnosticCode::GpuBackendOsUnsupported,
+        DiagnosticCode::GpuBackendFeatureFallback,
+        DiagnosticCode::GpuNoAdapter,
+        DiagnosticCode::GpuAdapterFallback,
+        DiagnosticCode::GpuDirectVulkanFallback,
+        DiagnosticCode::GpuDeviceLost,
+        DiagnosticCode::GpuUncapturedError,
+        DiagnosticCode::GpuSoftwareFallback,
+        DiagnosticCode::GpuSurfaceReplaceRetry,
+        DiagnosticCode::GpuSurfaceGiveUp,
+        DiagnosticCode::DiagnosticsMuted,
+    ];
+    let mut names = crate::HashSet::default();
+    for code in codes {
+        let s = code.as_str();
+        assert!(!s.is_empty());
+        assert!(
+            s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "expected snake_case code string, got {s:?}",
+        );
+        assert!(names.insert(s), "duplicate DiagnosticCode::as_str value {s:?}");
+    }
+}
+
+#[test]
+fn truncate_message_respects_max_bytes_and_utf8_boundaries() {
+    assert_eq!(truncate_message("  hello world  ", "fallback"), "hello world");
+    assert_eq!(truncate_message("   \n\t  ", "fallback"), "fallback");
+
+    let exact = "a".repeat(MAX_DIAGNOSTIC_MESSAGE_BYTES);
+    assert_eq!(truncate_message(&exact, "fallback"), exact);
+
+    let ascii_over = "x".repeat(MAX_DIAGNOSTIC_MESSAGE_BYTES + 100);
+    let truncated = truncate_message(&ascii_over, "fallback");
+    assert_eq!(truncated.len(), MAX_DIAGNOSTIC_MESSAGE_BYTES);
+    assert!(truncated.ends_with("..."));
+
+    // 4-byte emoji right across the 509-byte cut point must not split a char boundary.
+    let prefix = "b".repeat(MAX_DIAGNOSTIC_MESSAGE_BYTES - 5);
+    let multi = format!("{prefix}\u{1F980}\u{1F980}");
+    let truncated_multi = truncate_message(&multi, "fallback");
+    assert!(truncated_multi.len() <= MAX_DIAGNOSTIC_MESSAGE_BYTES);
+    assert!(truncated_multi.ends_with("..."));
+    assert!(std::str::from_utf8(truncated_multi.as_bytes()).is_ok());
+}
+
+#[test]
+fn on_diagnostic_replaces_previous_hook_and_clears_cleanly() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
+    let tid = std::thread::current().id();
+    let first_count = Arc::new(AtomicUsize::new(0));
+    let second_count = Arc::new(AtomicUsize::new(0));
+
+    let f1 = Arc::clone(&first_count);
+    on_diagnostic(move |_| {
+        if std::thread::current().id() == tid {
+            f1.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuNoAdapter,
+        None,
+        "replace-hook-probe",
+    );
+    assert_eq!(first_count.load(Ordering::SeqCst), 1);
+
+    // Replacing the hook resets its dedup table so the same message is observed by the new hook.
+    let f2 = Arc::clone(&second_count);
+    on_diagnostic(move |_| {
+        if std::thread::current().id() == tid {
+            f2.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuNoAdapter,
+        None,
+        "replace-hook-probe",
+    );
+    assert_eq!(first_count.load(Ordering::SeqCst), 1);
+    assert_eq!(second_count.load(Ordering::SeqCst), 1);
+
+    clear_diagnostic_hook();
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuNoAdapter,
+        None,
+        "after-clear-probe",
+    );
+    assert_eq!(second_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn scoped_taps_isolate_dedup_and_drop_out_of_order_without_colliding() {
+    let (seen_a, guard_a) = collect_current_thread();
+    let (seen_b, guard_b) = collect_current_thread();
+
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Degraded,
+        DiagnosticCode::GpuAdapterFallback,
+        Some("main"),
+        "shared-event-1",
+    );
+    assert_eq!(lock_unpoisoned(&seen_a).len(), 1);
+    assert_eq!(lock_unpoisoned(&seen_b).len(), 1);
+
+    // Dropping the older guard first must leave the newer tap active.
+    drop(guard_a);
+
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Fatal,
+        DiagnosticCode::GpuSurfaceGiveUp,
+        Some("inspector"),
+        "shared-event-2",
+    );
+    assert_eq!(lock_unpoisoned(&seen_a).len(), 1);
+    let b = lock_unpoisoned(&seen_b);
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0].window(), Some("main"));
+    assert_eq!(b[1].window(), Some("inspector"));
+    assert_eq!(b[1].severity(), DiagnosticSeverity::Fatal);
+    assert_eq!(b[1].code(), DiagnosticCode::GpuSurfaceGiveUp);
+    drop(b);
+
+    // A fresh tap sees the exact same message because each tap owns its own dedup table.
+    let (seen_c, guard_c) = collect_current_thread();
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Degraded,
+        DiagnosticCode::GpuAdapterFallback,
+        Some("main"),
+        "shared-event-1",
+    );
+    assert_eq!(lock_unpoisoned(&seen_c).len(), 1);
+    assert_eq!(lock_unpoisoned(&seen_b).len(), 2, "existing tap still deduplicates duplicates");
+
+    drop(guard_c);
+    drop(guard_b);
+}
+
+#[test]
+fn panicking_hook_is_caught_and_sibling_taps_still_receive_diagnostic() {
+    let tid = std::thread::current().id();
+    let panic_guard = tap_diagnostics(move |_| {
+        if std::thread::current().id() == tid {
+            panic!("boom inside diagnostic hook");
+        }
+    });
+    let (healthy_seen, healthy_guard) = collect_current_thread();
+
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuDeviceLost,
+        None,
+        "device lost while hook panics",
+    );
+    // Subsequent emissions on the same thread must also still dispatch (IN_DISPATCH reset).
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuUncapturedError,
+        None,
+        "after panicking hook",
+    );
+
+    let seen = lock_unpoisoned(&healthy_seen);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].code(), DiagnosticCode::GpuDeviceLost);
+    assert_eq!(seen[1].code(), DiagnosticCode::GpuUncapturedError);
+    drop(seen);
+    drop(healthy_guard);
+    drop(panic_guard);
+}
+
+#[test]
+fn reentrant_emit_is_dropped_and_reentrant_hook_replace_does_not_deadlock() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
+    let tid = std::thread::current().id();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let replaced_fired = Arc::new(AtomicBool::new(false));
+
+    let calls_cb = Arc::clone(&calls);
+    let replaced_cb = Arc::clone(&replaced_fired);
+    on_diagnostic(move |diag| {
+        if std::thread::current().id() != tid {
+            return;
+        }
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        // Re-entrant emit on the same thread must be silently dropped without deadlock/recursion.
+        emit(
+            DiagnosticSubsystem::Gpu,
+            DiagnosticSeverity::Error,
+            DiagnosticCode::GpuUncapturedError,
+            None,
+            format!("nested from {}", diag.message()),
+        );
+        // Replacing the hook from inside the hook must not deadlock because REGISTRY is unlocked.
+        let rf = Arc::clone(&replaced_cb);
+        on_diagnostic(move |_| {
+            if std::thread::current().id() == tid {
+                rf.store(true, Ordering::SeqCst);
+            }
+        });
+    });
+
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuDeviceLost,
+        None,
+        "outer-event",
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!replaced_fired.load(Ordering::SeqCst));
+
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuDeviceLost,
+        None,
+        "second-event",
+    );
+    assert!(replaced_fired.load(Ordering::SeqCst));
+    clear_diagnostic_hook();
+}
+
+#[test]
+fn bounded_dedup_mutes_after_max_distinct_per_code_without_muting_other_codes() {
+    let (seen, _guard) = collect_current_thread();
+
+    // Emit duplicate before cap: delivered once.
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuSurfaceReplaceRetry,
+        Some("w1"),
+        "dup-msg",
+    );
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuSurfaceReplaceRetry,
+        Some("w1"),
+        "dup-msg",
+    );
+    // Same message on a different window key counts as distinct.
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Error,
+        DiagnosticCode::GpuSurfaceReplaceRetry,
+        Some("w2"),
+        "dup-msg",
+    );
+
+    // Fill the remaining slots up to MAX_DISTINCT_PER_CODE (2 already inserted).
+    for i in 2..MAX_DISTINCT_PER_CODE {
+        emit(
+            DiagnosticSubsystem::Gpu,
+            DiagnosticSeverity::Error,
+            DiagnosticCode::GpuSurfaceReplaceRetry,
+            Some("w1"),
+            format!("distinct-{i}"),
+        );
+    }
+    assert_eq!(lock_unpoisoned(&seen).len(), MAX_DISTINCT_PER_CODE);
+
+    // Overflowing emits exactly one DiagnosticsMuted notice, then suppresses all further ones.
+    for i in 0..5 {
+        emit(
+            DiagnosticSubsystem::Gpu,
+            DiagnosticSeverity::Error,
+            DiagnosticCode::GpuSurfaceReplaceRetry,
+            Some("w1"),
+            format!("overflow-{i}"),
+        );
+    }
+    {
+        let list = lock_unpoisoned(&seen);
+        assert_eq!(list.len(), MAX_DISTINCT_PER_CODE + 1);
+        let mute = list.last().expect("mute diagnostic");
+        assert_eq!(mute.code(), DiagnosticCode::DiagnosticsMuted);
+        assert_eq!(mute.severity(), DiagnosticSeverity::Degraded);
+        assert!(mute.message().contains("gpu_surface_replace_retry"));
+    }
+
+    // Other diagnostic codes remain unaffected.
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Degraded,
+        DiagnosticCode::GpuSoftwareFallback,
+        Some("w1"),
+        "switched to software",
+    );
+    let list = lock_unpoisoned(&seen);
+    assert_eq!(list.len(), MAX_DISTINCT_PER_CODE + 2);
+    assert_eq!(list.last().expect("other code").code(), DiagnosticCode::GpuSoftwareFallback);
+}
+
+#[test]
+fn emit_captures_monotonic_timestamp_and_normalizes_blank_window_and_message() {
+    let (seen, _guard) = collect_current_thread();
+    let before = crate::time::now();
+    emit(
+        DiagnosticSubsystem::Gpu,
+        DiagnosticSeverity::Degraded,
+        DiagnosticCode::GpuDirectVulkanFallback,
+        Some("   "),
+        "   ",
+    );
+    let after = crate::time::now();
+
+    let list = lock_unpoisoned(&seen);
+    assert_eq!(list.len(), 1);
+    let d = &list[0];
+    assert_eq!(d.subsystem(), DiagnosticSubsystem::Gpu);
+    assert_eq!(d.severity(), DiagnosticSeverity::Degraded);
+    assert_eq!(d.code(), DiagnosticCode::GpuDirectVulkanFallback);
+    assert_eq!(d.window(), None);
+    assert_eq!(d.message(), "gpu_direct_vulkan_fallback");
+    assert!(d.at() >= before && d.at() <= after);
+}
+
+#[test]
+fn cross_thread_tap_receives_worker_thread_emission() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let tag = "cross-thread-unique-4057";
+    let _guard = tap_diagnostics(move |diag| {
+        if diag.message() == tag {
+            lock_unpoisoned(&sink).push(diag.clone());
+        }
+    });
+
+    std::thread::spawn(move || {
+        emit(
+            DiagnosticSubsystem::Gpu,
+            DiagnosticSeverity::Error,
+            DiagnosticCode::GpuDeviceLost,
+            None,
+            tag,
+        );
+    })
+    .join()
+    .expect("worker thread join");
+
+    let list = lock_unpoisoned(&seen);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].code(), DiagnosticCode::GpuDeviceLost);
+}
+
+#[test]
+fn dropping_hook_that_reenters_registry_does_not_deadlock() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
+    struct ReentrantDrop;
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            emit(
+                DiagnosticSubsystem::Gpu,
+                DiagnosticSeverity::Degraded,
+                DiagnosticCode::GpuBackendUnavailable,
+                None,
+                "emitted-from-hook-drop",
+            );
+        }
+    }
+    let marker = ReentrantDrop;
+    on_diagnostic(move |_| {
+        let _keep = &marker;
+    });
+    // Replacing and clearing drop `ReentrantDrop` outside `REGISTRY`.
+    clear_diagnostic_hook();
+}

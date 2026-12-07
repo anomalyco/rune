@@ -388,11 +388,7 @@ fn install_lost_callback(
         if !intentional_drop {
             let latches = terminal.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if !latches.is_empty() {
-                let text = if message.trim().is_empty() {
-                    format!("the GPU device was lost ({reason:?})")
-                } else {
-                    format!("the GPU device was lost ({reason:?}): {message}")
-                };
+                let text = format_device_lost_message(reason, &message);
                 for latch in latches {
                     let _ = latch.record_device_lost(destroyed, text.clone());
                 }
@@ -403,6 +399,7 @@ fn install_lost_callback(
         // a queue's drop) and a panic there could abort the process. A test fails at its
         // next wait instead (`rune_gpu::health::poll` returns `Lost`).
         eprintln!("rune: the GPU device was lost ({reason:?}): {message}");
+        report_device_lost(intentional_drop, reason, &message);
     });
 }
 
@@ -682,21 +679,66 @@ struct Printed {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn format_device_lost_message(reason: wgpu::DeviceLostReason, message: &str) -> String {
+    if message.trim().is_empty() {
+        format!("the GPU device was lost ({reason:?})")
+    } else {
+        format!("the GPU device was lost ({reason:?}): {message}")
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn report_device_lost(intentional_drop: bool, reason: wgpu::DeviceLostReason, message: &str) {
+    if intentional_drop {
+        return;
+    }
+    let text = format_device_lost_message(reason, message);
+    // `rune_core::diagnostic::emit` runs hooks inside `catch_unwind` so a panicking hook never
+    // unwinds through wgpu's `set_device_lost_callback`.
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Error,
+        rune_core::diagnostic::DiagnosticCode::GpuDeviceLost,
+        None,
+        &text,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn print_once(printed: &Mutex<Printed>, message: String) {
-    let line = {
+    let entry = {
         let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
         if printed.silenced || printed.seen.contains(&message) {
             None
         } else if printed.seen.len() < PRINTED {
-            let line = format!("rune: a GPU error went uncaptured: {message}");
+            let diag = format!("a GPU error went uncaptured: {message}");
             printed.seen.push(message);
-            Some(line)
+            Some((
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::GpuUncapturedError,
+                diag,
+            ))
         } else {
             printed.silenced = true;
-            Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
+            Some((
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::DiagnosticsMuted,
+                format!("{PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"),
+            ))
         }
     };
-    if let Some(line) = line { eprintln!("{line}"); }
+    if let Some((severity, code, diag)) = entry {
+        eprintln!("rune: {diag}");
+        // `rune_core::diagnostic::emit` runs hooks inside `catch_unwind` so a panicking hook
+        // never unwinds through wgpu's `on_uncaptured_error` callback.
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+            severity,
+            code,
+            None,
+            &diag,
+        );
+    }
 }
 
 /// Prints each uncaptured error once, up to `PRINTED` distinct messages, then one line saying

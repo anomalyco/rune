@@ -61,7 +61,7 @@ pub fn single_backend_matches(adapter_backend: wgpu::Backend, expected: wgpu::Ba
 pub fn choose(backend: GpuBackend) -> bool {
     #[cfg(all(target_vendor = "apple", not(feature = "metal-backend")))]
     if backend == GpuBackend::Metal {
-        eprintln!("rune: GpuBackend::Metal needs Rune's `metal-backend` feature; drawing with wgpu");
+        report_metal_feature_missing();
     }
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
@@ -105,7 +105,7 @@ pub fn native_instance(instance: &wgpu::Instance) -> bool {
 pub fn mark_metal_unavailable(reason: impl Into<String>) {
     let reason = reason.into();
     if UNAVAILABLE.set(reason.clone()).is_ok() {
-        eprintln!("rune: Rune's Metal backend could not initialize ({reason}); drawing with wgpu");
+        report_metal_unavailable(&reason);
     }
 }
 
@@ -122,8 +122,10 @@ pub fn current() -> GpuBackend {
     let backend = gate(requested, os_major(), unavailable);
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     if backend == GpuBackend::Wgpu && requested == GpuBackend::Metal && !unavailable && !defaulted(env().as_deref(), chosen()) {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| eprintln!("rune: Rune's Metal backend needs macOS {MACOS_FLOOR} or iOS {IOS_FLOOR}; drawing with wgpu"));
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            report_metal_os_unsupported();
+        }
     }
     backend
 }
@@ -217,8 +219,10 @@ pub fn wgpu_for(wanted: wgpu::Features) -> bool {
         let missing = wanted - crate::metal::FEATURES;
         if !missing.is_empty() && DEFAULT == GpuBackend::Metal && defaulted(env().as_deref(), chosen()) {
             *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| eprintln!("rune: the compositor wants {missing}, which Rune's Metal backend lacks; drawing with wgpu"));
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                report_metal_feature_fallback(missing);
+            }
             return true;
         }
     }
@@ -312,6 +316,48 @@ fn resolve(env: Option<&str>, chosen: Option<GpuBackend>) -> GpuBackend {
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
 fn defaulted(env: Option<&str>, chosen: Option<GpuBackend>) -> bool {
     !matches!(env, Some("metal" | "wgpu")) && chosen.is_none()
+}
+
+fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &str) {
+    eprintln!("rune: {message}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        code,
+        None,
+        message,
+    );
+}
+
+#[cfg_attr(not(any(test, all(target_vendor = "apple", not(feature = "metal-backend")))), allow(dead_code))]
+fn report_metal_feature_missing() {
+    emit_backend_degraded(
+        rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureMissing,
+        "GpuBackend::Metal needs Rune's `metal-backend` feature; drawing with wgpu",
+    );
+}
+
+fn report_metal_unavailable(reason: &str) {
+    emit_backend_degraded(
+        rune_core::diagnostic::DiagnosticCode::GpuBackendUnavailable,
+        &format!("Rune's Metal backend could not initialize ({reason}); drawing with wgpu"),
+    );
+}
+
+#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+fn report_metal_os_unsupported() {
+    emit_backend_degraded(
+        rune_core::diagnostic::DiagnosticCode::GpuBackendOsUnsupported,
+        &format!("Rune's Metal backend needs macOS {MACOS_FLOOR} or iOS {IOS_FLOOR}; drawing with wgpu"),
+    );
+}
+
+#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+fn report_metal_feature_fallback(missing: wgpu::Features) {
+    emit_backend_degraded(
+        rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureFallback,
+        &format!("the compositor wants {missing}, which Rune's Metal backend lacks; drawing with wgpu"),
+    );
 }
 
 #[cfg(test)]
@@ -423,5 +469,47 @@ mod tests {
     fn macos_draws_with_the_native_backend_by_default_with_the_feature() {
         let expected = if cfg!(feature = "metal-backend") { GpuBackend::Metal } else { GpuBackend::Wgpu };
         assert_eq!(DEFAULT, expected);
+    }
+
+    #[test]
+    fn backend_fallback_sites_emit_structured_degraded_diagnostics() {
+        use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+        use std::sync::{Arc, Mutex};
+
+        let tid = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let _guard = tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid {
+                sink.lock().unwrap().push((
+                    diag.subsystem(),
+                    diag.severity(),
+                    diag.code(),
+                    diag.window().map(str::to_owned),
+                    diag.message().to_owned(),
+                ));
+            }
+        });
+
+        super::report_metal_feature_missing();
+        super::report_metal_unavailable("no MTLSharedEvent");
+        super::report_metal_os_unsupported();
+        super::report_metal_feature_fallback(wgpu::Features::POLYGON_MODE_LINE);
+
+        let list = seen.lock().unwrap();
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].2, DiagnosticCode::GpuBackendFeatureMissing);
+        assert!(list[0].4.contains("metal-backend"));
+        assert_eq!(list[1].2, DiagnosticCode::GpuBackendUnavailable);
+        assert!(list[1].4.contains("no MTLSharedEvent"));
+        assert_eq!(list[2].2, DiagnosticCode::GpuBackendOsUnsupported);
+        assert!(list[2].4.contains("macOS 13"));
+        assert_eq!(list[3].2, DiagnosticCode::GpuBackendFeatureFallback);
+        assert!(list[3].4.contains("POLYGON_MODE_LINE"));
+        for item in list.iter() {
+            assert_eq!(item.0, DiagnosticSubsystem::Gpu);
+            assert_eq!(item.1, DiagnosticSeverity::Degraded);
+            assert_eq!(item.3, None);
+        }
     }
 }
