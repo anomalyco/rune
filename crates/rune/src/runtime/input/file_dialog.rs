@@ -93,6 +93,11 @@ impl RuntimeCore {
         self.host.next_file_dialog += 1;
         let id = self.host.next_file_dialog;
         self.host.file_dialog_answers.push((id, request.on_answer));
+        if crate::compose::offscreen_dialogs_suppressed() {
+            self.trace_event("file-dialog:offscreen");
+            self.host.push_offscreen_file_dialog_refusal(id);
+            return;
+        }
         if self.host.native_overlay {
             self.trace_event("file-dialog:overlay");
             self.frame.queue.push(Action::FileDialog(id, Err(FileDialogError("overlays cannot open file dialogs".into()))));
@@ -125,11 +130,154 @@ impl RuntimeCore {
         self.frame.queue.push(Action::FileDialog(id, result));
     }
 
+    /// Runs an offscreen refusal callback with app panic recovery when enabled, committing its
+    /// transaction only when it returns normally and blocking direct or nested `Tx::send_key`
+    /// during request latching so synthetic keys cannot defer effects onto a later ordinary paint.
+    pub(in crate::runtime) fn run_offscreen_refusal_callback(
+        &mut self,
+        app: &mut dyn AppDriver,
+        cb: impl FnOnce(&mut Self, &mut dyn AppDriver, &mut Tx),
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _key_guard = crate::compose::suppress_offscreen_refusal_keys();
+        let mut one = self.transaction(app);
+        if self.panic_recovery_enabled() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cb(self, app, &mut one);
+                self.latch_requests(app, &mut one);
+            })) {
+                Ok(()) => {
+                    merge(&mut self.frame.pending, one);
+                    self.commit.dirty = true;
+                }
+                Err(payload) => {
+                    drop(one);
+                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                }
+            }
+        } else {
+            cb(self, app, &mut one);
+            self.latch_requests(app, &mut one);
+            merge(&mut self.frame.pending, one);
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Refuses offscreen popups, offscreen file dialogs (and optionally an untagged waiting file
+    /// dialog for standalone `Runtime::refuse_offscreen_dialogs` callers), refused external links,
+    /// and system window menus under one shared 64-callback budget, then drops any remaining
+    /// offscreen requests if adversarial callbacks kept re-queuing past the bound.
+    pub(crate) fn refuse_offscreen_requests(&mut self, app: &mut dyn AppDriver, include_waiting_file_dialog: bool) -> bool {
+        let mut any = false;
+        let mut remaining = 64usize;
+        while remaining > 0 {
+            let p = self.refuse_offscreen_popups(app, &mut remaining);
+            let f = self.refuse_offscreen_file_dialogs(
+                app,
+                "offscreen input cannot open native file dialogs",
+                include_waiting_file_dialog,
+                &mut remaining,
+            );
+            let m = self.take_window_menu().is_some();
+            let u = self.refuse_offscreen_open_urls(
+                app,
+                "offscreen input cannot open external links",
+                &mut remaining,
+            );
+            if !(p || f || m || u) { return any; }
+            any = true;
+        }
+        self.drop_remaining_offscreen_requests(include_waiting_file_dialog);
+        any
+    }
+
+    fn drop_remaining_offscreen_requests(&mut self, include_waiting_file_dialog: bool) {
+        self.host.popups.drop_remaining_offscreen();
+        let _ = self.take_window_menu();
+        let _ = self.host.take_offscreen_urls_refused();
+        drop(self.host.take_offscreen_url_refusals());
+        for id in self.host.take_offscreen_file_dialog_refusals() {
+            self.host.file_dialog_answers.retain(|(d, _)| *d != id);
+        }
+        if include_waiting_file_dialog && let Some((id, ..)) = self.take_file_dialog() {
+            self.host.file_dialog.answered(id);
+            self.host.file_dialog_answers.retain(|(d, _)| *d != id);
+        }
+    }
+
+    fn refuse_offscreen_open_urls(&mut self, app: &mut dyn AppDriver, why: &str, remaining: &mut usize) -> bool {
+        let mut refused = false;
+        while *remaining > 0 {
+            let noted = self.host.take_offscreen_urls_refused();
+            let callbacks = self.host.take_offscreen_url_refusals();
+            if !noted && callbacks.is_empty() { return refused; }
+            refused = true;
+            for f in callbacks {
+                if *remaining == 0 { break; }
+                *remaining -= 1;
+                self.run_offscreen_refusal_callback(app, |_, app, one| {
+                    f(app.states(), Err(crate::OpenUrlError::Failed(why.into())), one);
+                });
+            }
+        }
+        let leftover_flag = self.host.take_offscreen_urls_refused();
+        let leftover_cbs = self.host.take_offscreen_url_refusals();
+        if leftover_flag || !leftover_cbs.is_empty() {
+            eprintln!("rune: offscreen open_url callbacks kept asking for links; dropping remaining");
+        }
+        refused
+    }
+
     /// Answers a dialog this host can't show with `why`.
     pub(crate) fn refuse_file_dialog(&mut self, why: &str) {
         if let Some((id, ..)) = self.take_file_dialog() {
             self.answer_file_dialog(id, Err(FileDialogError(why.into())));
         }
+    }
+
+    /// Answers any offscreen-queued file dialog (and, when `include_waiting` is true, an untagged
+    /// waiting dialog) with `why` and runs its callback now, so chained or concurrent requests are
+    /// also refused during the same turn without disturbing a genuine user dialog waiting to show.
+    pub(crate) fn refuse_offscreen_file_dialogs(
+        &mut self,
+        app: &mut dyn AppDriver,
+        why: &str,
+        include_waiting: bool,
+        remaining: &mut usize,
+    ) -> bool {
+        let mut refused = false;
+        while *remaining > 0 {
+            let mut ids = self.host.take_offscreen_file_dialog_refusals();
+            if include_waiting && let Some((id, ..)) = self.take_file_dialog() {
+                self.host.file_dialog.answered(id);
+                ids.push(id);
+            }
+            if ids.is_empty() { return refused; }
+            refused = true;
+            for id in ids {
+                if *remaining == 0 {
+                    self.host.file_dialog_answers.retain(|(d, _)| *d != id);
+                    continue;
+                }
+                *remaining -= 1;
+                self.run_offscreen_refusal_callback(app, |rt, app, one| {
+                    rt.run_file_dialog(app, id, Err(FileDialogError(why.into())), one);
+                });
+            }
+        }
+        let leftover = self.host.take_offscreen_file_dialog_refusals();
+        let waiting = include_waiting.then(|| self.take_file_dialog()).flatten();
+        if !leftover.is_empty() || waiting.is_some() {
+            eprintln!("rune: offscreen file dialog callbacks kept asking for dialogs; dropping pending");
+            for id in leftover {
+                self.host.file_dialog_answers.retain(|(d, _)| *d != id);
+            }
+            if let Some((id, ..)) = waiting {
+                self.host.file_dialog.answered(id);
+                self.host.file_dialog_answers.retain(|(d, _)| *d != id);
+            }
+        }
+        refused
     }
 
     pub(in crate::runtime) fn run_file_dialog(&mut self, app: &mut dyn AppDriver, id: u64, result: DialogOutcome, one: &mut Tx) -> bool {

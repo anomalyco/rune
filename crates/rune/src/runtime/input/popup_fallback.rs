@@ -210,22 +210,24 @@ impl RuntimeCore {
         if incoming.is_empty() {
             return;
         }
-        if self.host.popup_fallback.is_active() {
-            let effects = step(
-                &mut self.host.popup_fallback,
-                &mut self.host.popup_fallback_seq,
-                PopupFallbackEvent::Supersede,
-            );
-            for effect in effects {
-                if let PopupFallbackEffect::Resolve(picked) = effect {
-                    // Dismissing an open menu with None before superseding; ignore if already closed.
-                    self.resolve_popup_into(app, picked.as_deref(), tx).ok();
+        if !crate::compose::offscreen_dialogs_suppressed() {
+            if self.host.popup_fallback.is_active() {
+                let effects = step(
+                    &mut self.host.popup_fallback,
+                    &mut self.host.popup_fallback_seq,
+                    PopupFallbackEvent::Supersede,
+                );
+                for effect in effects {
+                    if let PopupFallbackEffect::Resolve(picked) = effect {
+                        // Dismissing an open menu with None before superseding; ignore if already closed.
+                        self.resolve_popup_into(app, picked.as_deref(), tx).ok();
+                    }
                 }
+            } else if self.front_is_text_menu() {
+                // An app `Tx::popup_menu` supersedes any open or queued native text menu so it is
+                // never blocked behind a floating selection toolbar.
+                self.resolve_popup_into(app, None, tx).ok();
             }
-        } else if self.front_is_text_menu() {
-            // An app `Tx::popup_menu` supersedes any open or queued native text menu so it is
-            // never blocked behind a floating selection toolbar.
-            self.resolve_popup_into(app, None, tx).ok();
         }
         self.host.popups.extend(incoming);
     }
@@ -288,6 +290,9 @@ impl RuntimeCore {
         tx: &mut Tx,
         mut end_of_frame: Option<&mut crate::runtime::frame::EndOfFrameRequests>,
     ) -> bool {
+        if crate::compose::offscreen_dialogs_suppressed() {
+            return false;
+        }
         let mut changed = false;
         let auto_event = match &self.host.popup_fallback {
             PopupFallbackState::Open { queued_at_open, .. } if self.host.popups.len() > *queued_at_open + 1 => {
@@ -366,6 +371,9 @@ impl RuntimeCore {
     }
 
     fn deliver_one_popup_fallback_no_commit(&mut self, app: &mut dyn AppDriver, post_tx: &mut Tx) -> bool {
+        if crate::compose::offscreen_dialogs_suppressed() || self.host.popups.front_is_offscreen() {
+            return false;
+        }
         let Some(front) = self.host.popups.front() else { return false };
         if self.host.text_menus && front.text_menu {
             return false;

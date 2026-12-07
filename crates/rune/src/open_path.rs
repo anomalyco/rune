@@ -192,6 +192,7 @@ impl crate::runtime::HostState {
 impl crate::runtime::RuntimeCore {
     #[inline]
     pub(crate) fn open_paths(&mut self, requests: Vec<PathRequest>) {
+        if crate::compose::offscreen_dialogs_suppressed() { return; }
         self.host.open_paths(requests);
     }
 }

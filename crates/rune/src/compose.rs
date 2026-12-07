@@ -64,6 +64,27 @@ pub trait Compositor<S: 'static>: 'static {
     /// has the same id as the last one's (hex#982).
     fn render(&mut self, f: &mut Frame<'_, S>);
 
+    /// Whether the next native app wake needs offscreen work. Rune handles any waiting
+    /// platform input first, before the wake's synthetic updates enter the runtime.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn offscreen_work_pending(&self) -> bool { false }
+
+    /// Services work on a native app wake after queued updates, independently of surface
+    /// acquisition, presentation, or a platform redraw event. The runtime is the window's own;
+    /// any call to `Runtime::frame` is the compositor's responsibility. A renderer is supplied
+    /// if the window already has a live GPU, including while its surface is unavailable.
+    ///
+    /// Return `None` when idle. After a completed turn the host flushes native effects before
+    /// calling `offscreen_wake_finished`. Never block waiting for another UI turn here.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn offscreen_wake(&mut self, _rt: &mut Runtime<S>, _gpu: Option<(&crate::render::Gpu, &mut Renderer)>) -> Option<OffscreenUpdate> {
+        None
+    }
+
+    /// Called after the host processes effects from a completed offscreen turn.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn offscreen_wake_finished(&mut self, _rt: &Runtime<S>) {}
+
     /// Drops GPU resources owned by the compositor (textures, buffers, pipelines, bind groups,
     /// effect/light renderers) right after Rune drops its `wgpu::Device` and before recreating a
     /// replacement device.
@@ -128,6 +149,71 @@ pub trait Compositor<S: 'static>: 'static {
         None
     }
 }
+
+/// The results of one completed native offscreen turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OffscreenUpdate {
+    /// Also schedule an ordinary draw if the window is visible.
+    pub redraw: bool,
+    /// The offscreen pass used the window's renderer. Its next onscreen pass must redraw the
+    /// whole surface, since atlas changes may already have been consumed by the offscreen pass.
+    pub used_window_renderer: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    static OFFSCREEN_DIALOGS_SUPPRESSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OFFSCREEN_REFUSAL_KEYS_SUPPRESSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct OffscreenGuard(&'static std::thread::LocalKey<std::cell::Cell<usize>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OffscreenGuard {
+    fn enter(key: &'static std::thread::LocalKey<std::cell::Cell<usize>>) -> Self {
+        key.with(|depth| depth.set(depth.get() + 1));
+        Self(key)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for OffscreenGuard {
+    fn drop(&mut self) {
+        self.0.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Suppresses native dialogs, print sheets, and external link/path launches on the current thread
+/// while an offscreen automation turn runs. Re-entrant and panic-safe.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn suppress_offscreen_dialogs() -> OffscreenGuard {
+    OffscreenGuard::enter(&OFFSCREEN_DIALOGS_SUPPRESSED)
+}
+
+/// Whether the current thread is inside an offscreen turn that must not activate native UI.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn offscreen_dialogs_suppressed() -> bool {
+    OFFSCREEN_DIALOGS_SUPPRESSED.with(|depth| depth.get() > 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) const fn offscreen_dialogs_suppressed() -> bool { false }
+
+/// Drops synthetic `Tx::send_key` requests latched while running an offscreen refusal callback
+/// (including any nested `Tx::element_at` or `App::on_panic` hook). Re-entrant and panic-safe.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn suppress_offscreen_refusal_keys() -> OffscreenGuard {
+    OffscreenGuard::enter(&OFFSCREEN_REFUSAL_KEYS_SUPPRESSED)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn offscreen_refusal_keys_suppressed() -> bool {
+    OFFSCREEN_REFUSAL_KEYS_SUPPRESSED.with(|depth| depth.get() > 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) const fn offscreen_refusal_keys_suppressed() -> bool { false }
 
 /// One frame handed to a compositor.
 pub struct Frame<'a, S: 'static> {

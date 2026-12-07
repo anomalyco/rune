@@ -625,7 +625,7 @@ impl PrintJob {
     /// `Ok(PrintOutcome::Unsupported)` without touching OS printing APIs.
     pub fn print(&self) -> PrintResult {
         let prepared = self.prepare()?;
-        if headless() {
+        if headless() || crate::compose::offscreen_dialogs_suppressed() {
             return Ok(PrintOutcome::Unsupported);
         }
         system::print(prepared, &self.options)

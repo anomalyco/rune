@@ -117,7 +117,10 @@ impl RuntimeCore {
         if tx.take_cold(|cold| &mut cold.minimize_order).is_some() { self.minimize_step(crate::window::MinimizeEvent::Asked); }
         self.host.titlebar.toggle_maximized |= tx.take_cold(|cold| &mut cold.toggle_maximized);
         if let Some(req) = tx.take_cold(|cold| &mut cold.full_screen) { self.host.titlebar.full_screen = Some(req); }
-        for ev in tx.take_cold(|cold| &mut cold.keys) { self.key(ev); }
+        let keys = tx.take_cold(|cold| &mut cold.keys);
+        if !crate::compose::offscreen_refusal_keys_suppressed() {
+            for ev in keys { self.key(ev); }
+        }
         self.latch_playground(app, tx);
         for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
         let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
