@@ -32,6 +32,10 @@ pub(super) struct NativeWindow {
     /// What the host's meter last published.
     pub(super) stats: Arc<Mutex<SurfaceStats>>,
     pub(super) route: Mutex<Route>,
+    /// True once the window's host permanently finishes or fails to open; further requests drop.
+    pub(super) closed: AtomicBool,
+    /// Why the window could not be opened or created, when known.
+    pub(super) failure: Mutex<Option<String>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,6 +70,8 @@ pub(super) enum Route {
     /// Non-winit host callback (Android page stack and host-side tests).
     #[cfg(not(target_arch = "wasm32"))]
     Callback { send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize },
+    /// The window host finished or was rejected before starting; further requests are dropped.
+    Closed,
 }
 
 impl Default for Route {
@@ -98,6 +104,7 @@ impl WindowHandle {
             let queued = match &mut *route {
                 Route::Unbound { queued } => Some(std::mem::take(queued)),
                 Route::Bound { .. } | Route::Callback { .. } => None,
+                Route::Closed => return,
             };
             *route = Route::Bound { proxy: proxy.clone(), slot, startup_token: None };
             queued
@@ -126,7 +133,7 @@ impl WindowHandle {
         let mut route = crate::sync::lock_unpoisoned(&self.native.route);
         match &mut *route {
             Route::Bound { startup_token, .. } => startup_token.take(),
-            Route::Unbound { .. } | Route::Callback { .. } => None,
+            Route::Unbound { .. } | Route::Callback { .. } | Route::Closed => None,
         }
     }
 
@@ -141,6 +148,7 @@ impl WindowHandle {
             let queued = match &mut *route {
                 Route::Unbound { queued } => std::mem::take(queued),
                 Route::Bound { .. } | Route::Callback { .. } => Vec::new(),
+                Route::Closed => return,
             };
             *route = Route::Callback { send: Arc::clone(&send), slot };
             queued
@@ -171,6 +179,7 @@ impl WindowHandle {
             Route::Unbound { queued } => std::mem::take(queued),
             #[cfg(not(target_arch = "wasm32"))]
             Route::Bound { .. } | Route::Callback { .. } => Vec::new(),
+            Route::Closed => Vec::new(),
         };
         queued.into_iter().map(|request| request(0)).collect()
     }
@@ -196,6 +205,7 @@ impl WindowHandle {
                     queued.push(Box::new(request));
                     return;
                 }
+                Route::Closed => return,
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -205,10 +215,10 @@ impl WindowHandle {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            // The web host binds no route, so `Unbound` is the only variant here.
             let mut route = crate::sync::lock_unpoisoned(&self.native.route);
-            let Route::Unbound { queued } = &mut *route;
-            queued.push(Box::new(request));
+            if let Route::Unbound { queued } = &mut *route {
+                queued.push(Box::new(request));
+            }
         }
     }
 
@@ -217,6 +227,29 @@ impl WindowHandle {
     pub fn is_ready(&self) -> bool {
         self.native.ready.load(Ordering::Acquire)
             && (self.native.non_winit.load(Ordering::Acquire) || self.window().is_ok())
+    }
+    /// Whether this window's host has permanently finished or failed to open (including
+    /// duplicate-key rejection). Requests sent through a closed handle are dropped.
+    /// False before start, while open, and while hidden under `keep_running`.
+    pub fn is_closed(&self) -> bool { self.native.closed.load(Ordering::Acquire) }
+    /// Why this window could not be opened or created, matching `OverlayHandle::failure`.
+    pub fn failure(&self) -> Option<String> { crate::sync::lock_unpoisoned(&self.native.failure).clone() }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_failure(&self, failure: Option<String>) {
+        *crate::sync::lock_unpoisoned(&self.native.failure) = failure;
+    }
+    /// Permanently closes this handle and drops any queued requests outside the route lock.
+    /// Leaves `native.window` intact so `on_window_released` can still inspect a live window.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn mark_closed(&self, failure: Option<String>) {
+        if let Some(reason) = failure {
+            let mut slot = crate::sync::lock_unpoisoned(&self.native.failure);
+            if slot.is_none() { *slot = Some(reason); }
+        }
+        self.native.ready.store(false, Ordering::Release);
+        self.native.closed.store(true, Ordering::Release);
+        let dropped = std::mem::replace(&mut *crate::sync::lock_unpoisoned(&self.native.route), Route::Closed);
+        drop(dropped);
     }
     pub fn key(&self) -> &str { &self.key }
     /// The window's frame counts: redraws, presents, failed drawable acquisitions, loop turns
@@ -472,6 +505,7 @@ impl WindowHandle {
     /// let _ = spec;
     /// ```
     pub fn set_keep_awake(&self, keep_awake: bool) {
+        if self.is_closed() { return; }
         self.set_keep_awake_state(keep_awake);
         self.send(move |slot| WakeEvent::KeepAwake(slot, keep_awake));
     }

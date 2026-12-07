@@ -393,7 +393,7 @@ impl Host {
         let outcome = result?;
         if outcome.trace_finished {
             self.idle_inhibit.release();
-            self.life.finish();
+            self.finish_host();
             return Ok(outcome);
         }
         if outcome.animating || (self.trace.is_some() && self.args.frames.is_some()) {

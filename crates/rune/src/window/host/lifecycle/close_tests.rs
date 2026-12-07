@@ -1,0 +1,588 @@
+//! Deterministic lifecycle tests for `open_window` / `open_shared_window` creation failure,
+//! `WindowHandle::is_closed` / `failure`, closed request dropping, `AppHandle` queue teardown,
+//! duplicate-key rejection, and `on_open_failed` -> `on_close` callback ordering (#4274).
+
+use std::rc::Rc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use super::*;
+use crate::app::Shared;
+use crate::runtime::{Env, SharedState};
+use crate::window::geometry::WindowHooks;
+use crate::window::host::app::TypedWindowApp;
+use crate::window::startup::{admit_open_spec, collect_startup_errors};
+use crate::window::{AnyHost, WakeEvent, WindowHandle};
+use crate::{App, AppSpec, Cx, El, SharedWindowSpec, Tx, WindowSpec, el};
+
+struct ProbeState {
+    events: Arc<Mutex<Vec<String>>>,
+    handle: WindowHandle,
+    tag: &'static str,
+}
+
+fn empty_view(_: &ProbeState, _: &mut Cx<ProbeState>) -> El {
+    el().size(120.0, 80.0)
+}
+
+fn placeholder_state() -> ProbeState {
+    ProbeState {
+        events: Arc::new(Mutex::new(Vec::new())),
+        handle: WindowHandle::new("placeholder"),
+        tag: "placeholder",
+    }
+}
+
+fn probe_app(
+    title: &'static str,
+    size: (f32, f32),
+    events: Arc<Mutex<Vec<String>>>,
+    handle: WindowHandle,
+    tag: &'static str,
+) -> App<ProbeState> {
+    App::new(AppSpec::new(title, size, placeholder_state, empty_view))
+        .init(move || ProbeState { events, handle, tag })
+}
+
+fn on_open_failed_probe(s: &mut ProbeState, reason: &str, tx: &mut Tx) {
+    tx.copy_text_or_html(format!("failed:{reason}"), None);
+    s.tag = "after_open_failed";
+    s.events.lock().unwrap().push(format!(
+        "open_failed:{reason}:closed={}:failure={:?}",
+        s.handle.is_closed(),
+        s.handle.failure(),
+    ));
+}
+
+fn on_close_probe(s: &mut ProbeState, _tx: &mut Tx) {
+    s.events.lock().unwrap().push(format!(
+        "close:{}:closed={}:failure={:?}",
+        s.tag,
+        s.handle.is_closed(),
+        s.handle.failure(),
+    ));
+}
+
+struct MockKeyedHost {
+    key: &'static str,
+    keeps_loop: bool,
+    shown: bool,
+    finished: bool,
+    startup_error: Option<String>,
+}
+
+impl AnyHost for MockKeyedHost {
+    fn owns(&self, _: winit::window::WindowId) -> bool { false }
+    fn finished(&self) -> bool { self.finished }
+    fn has_shown(&self) -> bool { self.shown }
+    fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
+    fn keeps_loop(&self) -> bool { self.keeps_loop }
+    fn key(&self) -> Option<&str> { Some(self.key) }
+    fn wake_deadline(&self) -> Option<crate::time::Instant> { None }
+    fn terminate(&mut self) {}
+    fn quit_hook(&mut self) {}
+    fn vanish(&mut self) {}
+    fn cancel_menus(&mut self) {}
+    fn reopen_hook(&mut self, _: &winit::event_loop::ActiveEventLoop, _: bool) -> bool { false }
+    fn apply_pending(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
+    fn reopen(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
+    fn new_events(&mut self, _: &winit::event_loop::ActiveEventLoop, _: winit::event::StartCause) {}
+    fn about_to_wait(&mut self, _: &winit::event_loop::ActiveEventLoop) -> bool { false }
+    fn resumed(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
+    fn user_event(&mut self, _: &winit::event_loop::ActiveEventLoop, _: WakeEvent) {}
+    fn window_event(&mut self, _: &winit::event_loop::ActiveEventLoop, _: winit::window::WindowId, _: winit::event::WindowEvent) {}
+    fn turn_ends(&mut self, _: &winit::event_loop::ActiveEventLoop, _: crate::time::Instant) {}
+}
+
+struct DropCounter(Arc<AtomicUsize>);
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn failed_dynamic_open_runs_open_failed_then_close_once_never_ready_and_closes_handles() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ready_ran = Arc::new(AtomicBool::new(false));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let delivered = Arc::new(AtomicUsize::new(0));
+
+    let handle = WindowHandle::new("tool");
+    let handle_for_state = handle.clone();
+    let events_for_state = Arc::clone(&events);
+    let ready_flag = Arc::clone(&ready_ran);
+
+    let spec = WindowSpec::from_app(
+        "tool",
+        probe_app("Tool", (320.0, 200.0), events_for_state, handle_for_state, "initial"),
+    )
+    .on_open_failed(on_open_failed_probe)
+    .on_close(on_close_probe)
+    .on_ready(move |_| ready_flag.store(true, Ordering::SeqCst));
+
+    let app_handle = spec.app.handle();
+    let wake_count = Arc::clone(&wakes);
+    let waker: crate::runtime::Waker = Arc::new(move || {
+        wake_count.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut app_mut = spec.app;
+    let on_ready = app_mut.on_ready.take();
+    let hooks = WindowHooks::new(None, None, None, on_ready);
+    let mut typed = TypedWindowApp::from_app(app_mut, Arc::clone(&waker));
+    typed.shared.core.connect(Arc::clone(&waker));
+    let shared_core = Arc::clone(&typed.shared.core);
+
+    let delivered_cb = Arc::clone(&delivered);
+    handle.bind_callback(
+        Arc::new(move |_| { delivered_cb.fetch_add(1, Ordering::SeqCst); }),
+        3,
+    );
+
+    // Pre-queue an AppHandle update before creation fails; it must be dropped when the host ends.
+    let pre_drops = Arc::new(AtomicUsize::new(0));
+    let pre_guard = DropCounter(Arc::clone(&pre_drops));
+    app_handle.update(move |s, _| {
+        let _keep = &pre_guard;
+        s.events.lock().unwrap().push("stale-update".into());
+    });
+    let wakes_before_fail = wakes.load(Ordering::SeqCst);
+
+    let mut life = Life::Unopened;
+    let mut closed_for_quit_cleanup = false;
+    let mut startup_error = None;
+    let _mem = crate::clipboard::memory();
+    let mut clipboard = crate::clipboard::Client::default();
+    clipboard.use_memory(&_mem);
+
+    let finished = finish_create_core(
+        FinishCreateState {
+            life: &mut life,
+            keep_running: false,
+            dynamic: true,
+            shown: false,
+            gpu_loss_failed: false,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            startup_error: &mut startup_error,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        Err("no GPU surface".into()),
+    );
+
+    assert!(finished, "failed dynamic first create must finish host");
+    assert!(life.finished());
+    assert!(!life.closes(false, false), "subsequent close must not re-run on_close");
+    assert!(handle.is_closed());
+    assert_eq!(handle.failure().as_deref(), Some("no GPU surface"));
+    assert_eq!(app_handle.window_error().as_deref(), Some("no GPU surface"));
+    assert_eq!(
+        startup_error.as_deref(),
+        Some("could not create the window tool: no GPU surface"),
+    );
+    assert_eq!(pre_drops.load(Ordering::SeqCst), 1, "queued AppHandle update must be dropped");
+    assert!(!ready_ran.load(Ordering::SeqCst), "on_ready must never run on failed open");
+    assert!(hooks.on_ready.is_some(), "on_ready hook stays untouched");
+
+    // Verify callback ordering: on_open_failed first with reason, then on_close seeing mutated state,
+    // and both see the handle already closed with failure set.
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "open_failed:no GPU surface:closed=true:failure=Some(\"no GPU surface\")",
+            "close:after_open_failed:closed=true:failure=Some(\"no GPU surface\")",
+        ],
+    );
+
+    // Subsequent requests on the closed WindowHandle and AppHandle drop immediately without waking.
+    let delivered_before = delivered.load(Ordering::SeqCst);
+    handle.focus();
+    handle.show();
+    handle.set_position((10, 20));
+    handle.set_keep_awake(true);
+    assert!(!handle.keeps_awake(), "closed handle must ignore set_keep_awake");
+    assert_eq!(delivered.load(Ordering::SeqCst), delivered_before);
+
+    let post_drops = Arc::new(AtomicUsize::new(0));
+    let post_guard = DropCounter(Arc::clone(&post_drops));
+    app_handle.update(move |s, _| {
+        let _keep = &post_guard;
+        s.events.lock().unwrap().push("post-close-update".into());
+    });
+    app_handle.focus();
+    app_handle.open();
+    assert_eq!(post_drops.load(Ordering::SeqCst), 1, "update on closed AppHandle must drop immediately");
+    assert!(!typed.shared.has_updates());
+    assert!(!shared_core.asks_window());
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before_fail, "closed AppHandle must not wake dead slot");
+
+    let child = app_handle.open_shared_window(SharedWindowSpec::new("child", "Child", (80.0, 60.0), empty_view));
+    assert!(child.is_closed(), "open_shared_window on closed parent must return a closed handle");
+    assert!(child.failure().is_some());
+
+    // Calling finish_create_core again must not fire callbacks a second time.
+    let _again = finish_create_core(
+        FinishCreateState {
+            life: &mut life,
+            keep_running: false,
+            dynamic: true,
+            shown: false,
+            gpu_loss_failed: false,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            startup_error: &mut startup_error,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        Err("second error".into()),
+    );
+    assert_eq!(events.lock().unwrap().len(), 2, "on_open_failed and on_close must run only once");
+    assert_eq!(handle.failure().as_deref(), Some("no GPU surface"), "first failure reason preserved");
+}
+
+#[test]
+fn failed_dynamic_open_runs_on_close_once_even_without_on_open_failed_and_with_keep_running() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handle = WindowHandle::new("tool");
+    let handle_for_state = handle.clone();
+    let events_for_state = Arc::clone(&events);
+
+    let app = probe_app("Tool", (240.0, 160.0), events_for_state, handle_for_state, "no_open_failed")
+    .keep_running()
+    .on_close(on_close_probe);
+
+    let mut typed = TypedWindowApp::from_app(app, Arc::new(|| {}));
+    let shared_core = Arc::clone(&typed.shared.core);
+    let mut life = Life::Unopened;
+    let mut closed_for_quit_cleanup = false;
+    let mut startup_error = None;
+    let _mem = crate::clipboard::memory();
+    let mut clipboard = crate::clipboard::Client::default();
+    clipboard.use_memory(&_mem);
+
+    // Even with keep_running = true, dynamic open_window finishes on failed first create.
+    let finished = finish_create_core(
+        FinishCreateState {
+            life: &mut life,
+            keep_running: true,
+            dynamic: true,
+            shown: false,
+            gpu_loss_failed: false,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            startup_error: &mut startup_error,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        Err("device lost during setup".into()),
+    );
+
+    assert!(finished, "dynamic window with keep_running must still finish on failed first create");
+    assert!(life.finished());
+    assert!(handle.is_closed());
+    assert_eq!(handle.failure().as_deref(), Some("device lost during setup"));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["close:no_open_failed:closed=true:failure=Some(\"device lost during setup\")"],
+    );
+}
+
+#[test]
+fn failed_dynamic_shared_window_runs_hooks_and_preserves_parent_shared_state() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handle = WindowHandle::new("inspector");
+    let primary_rt = crate::runtime::Runtime::new(
+        ProbeState { events: Arc::clone(&events), handle: handle.clone(), tag: "shared" },
+        empty_view,
+        (300.0, 200.0),
+        Env::default(),
+    );
+    let shared_state = SharedState::empty();
+    let primary_host = crate::runtime::HostRuntime::from_owned_with_shared(
+        Box::new(primary_rt),
+        Rc::clone(&shared_state),
+        Arc::new(|| {}),
+        crate::runtime::SharedWindowDefaults::default(),
+    );
+
+    let secondary_spec = SharedWindowSpec::new("inspector", "Inspector", (200.0, 140.0), empty_view)
+        .keep_running()
+        .on_open_failed(on_open_failed_probe)
+        .on_close(on_close_probe);
+    let mut typed = TypedWindowApp::from_shared_spec(secondary_spec, Rc::clone(&shared_state), Arc::new(|| {}));
+    let shared_core = Arc::clone(&typed.shared.core);
+    let mut life = Life::Unopened;
+    let mut closed_for_quit_cleanup = false;
+    let mut startup_error = None;
+    let _mem = crate::clipboard::memory();
+    let mut clipboard = crate::clipboard::Client::default();
+    clipboard.use_memory(&_mem);
+
+    let finished = finish_create_core(
+        FinishCreateState {
+            life: &mut life,
+            keep_running: true,
+            dynamic: true,
+            shown: false,
+            gpu_loss_failed: false,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            startup_error: &mut startup_error,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        Err("swapchain unavailable".into()),
+    );
+
+    assert!(finished);
+    assert!(handle.is_closed());
+    assert_eq!(handle.failure().as_deref(), Some("swapchain unavailable"));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "open_failed:swapchain unavailable:closed=true:failure=Some(\"swapchain unavailable\")",
+            "close:after_open_failed:closed=true:failure=Some(\"swapchain unavailable\")",
+        ],
+    );
+    let primary_tag = primary_host.with_state_ref(|s| s.tag);
+    assert_eq!(primary_tag, "after_open_failed", "primary window still accesses live shared state");
+}
+#[test]
+fn primary_windowless_host_stays_alive_on_create_failure_and_clears_failure_on_retry() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handle = WindowHandle::new("main");
+    let app = probe_app("Main", (320.0, 200.0), Arc::clone(&events), handle.clone(), "primary")
+    .windowless()
+    .on_open_failed(on_open_failed_probe)
+    .on_close(on_close_probe);
+
+    let app_handle = app.handle();
+    let mut typed = TypedWindowApp::from_app(app, Arc::new(|| {}));
+    let shared_core = Arc::clone(&typed.shared.core);
+    let mut life = Life::Unopened;
+    let mut closed_for_quit_cleanup = false;
+    let mut startup_error = None;
+    let _mem = crate::clipboard::memory();
+    let mut clipboard = crate::clipboard::Client::default();
+    clipboard.use_memory(&_mem);
+
+    let finished = finish_create_core(
+        FinishCreateState {
+            life: &mut life,
+            keep_running: true,
+            dynamic: false,
+            shown: false,
+            gpu_loss_failed: false,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            startup_error: &mut startup_error,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        Err("transient display error".into()),
+    );
+
+    assert!(!finished, "primary windowless/keep_running host must stay alive to retry");
+    assert_eq!(life, Life::Unopened);
+    assert!(!handle.is_closed());
+    assert_eq!(handle.failure().as_deref(), Some("transient display error"));
+    assert_eq!(app_handle.window_error().as_deref(), Some("transient display error"));
+    assert!(events.lock().unwrap().is_empty(), "terminal hooks must not run while host stays alive");
+    assert!(startup_error.is_none());
+
+    // Subsequent successful retry clears failure and window_error.
+    let finished_ok = finish_create_core(
+        FinishCreateState {
+            life: &mut life,
+            keep_running: true,
+            dynamic: false,
+            shown: true,
+            gpu_loss_failed: false,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            startup_error: &mut startup_error,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        Ok(()),
+    );
+    assert!(!finished_ok);
+    assert!(!handle.is_closed());
+    assert_eq!(handle.failure(), None);
+    assert_eq!(app_handle.window_error(), None);
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn healthy_open_keeps_failure_none_and_does_not_fire_failure_hooks() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handle = WindowHandle::new("doc");
+    let app = probe_app("Doc", (320.0, 200.0), Arc::clone(&events), handle.clone(), "doc")
+    .on_open_failed(on_open_failed_probe)
+    .on_close(on_close_probe);
+
+    let mut typed = TypedWindowApp::from_app(app, Arc::new(|| {}));
+    let shared_core = Arc::clone(&typed.shared.core);
+    let mut life = Life::Unopened;
+    life.show();
+    let mut closed_for_quit_cleanup = false;
+    let mut startup_error = None;
+    let _mem = crate::clipboard::memory();
+    let mut clipboard = crate::clipboard::Client::default();
+    clipboard.use_memory(&_mem);
+
+    let finished = finish_create_core(
+        FinishCreateState {
+            life: &mut life,
+            keep_running: false,
+            dynamic: true,
+            shown: true,
+            gpu_loss_failed: false,
+            closed_for_quit_cleanup: &mut closed_for_quit_cleanup,
+            startup_error: &mut startup_error,
+            shared: &shared_core,
+            native_handle: &handle,
+            app: &mut typed,
+            clipboard: &mut clipboard,
+        },
+        Ok(()),
+    );
+
+    assert!(!finished);
+    assert!(!handle.is_closed());
+    assert_eq!(handle.failure(), None);
+    assert!(events.lock().unwrap().is_empty());
+
+    // Normal close marks handle closed with failure() == None.
+    handle.mark_closed(None);
+    assert!(handle.is_closed());
+    assert_eq!(handle.failure(), None);
+}
+
+#[test]
+fn windowless_app_keeps_running_when_dynamic_window_fails_and_key_is_freed_for_retry() {
+    let _drain = crate::windows::take_opened();
+    let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(MockKeyedHost {
+            key: "main",
+            keeps_loop: true,
+            shown: false, // windowless primary host never showed a window
+            finished: false,
+            startup_error: None,
+        })),
+        Some(Box::new(MockKeyedHost {
+            key: "tool",
+            keeps_loop: true,
+            shown: false,
+            finished: false, // live right now
+            startup_error: None,
+        })),
+    ];
+
+    // While "tool" is live, duplicate key is rejected and its returned handles are closed.
+    let dup_app = App::new(AppSpec::new("Dup", (100.0, 80.0), || (), |_, _| el()));
+    let dup_app_handle = dup_app.handle();
+    let dup_win_handle = crate::open_window(WindowSpec::from_app("tool", dup_app));
+    dup_win_handle.focus();
+    assert!(dup_win_handle.headless_pending());
+    let dup_spec = crate::windows::take_opened().pop().expect("queued dup spec");
+
+    assert!(admit_open_spec(&hosts, dup_spec, |h| h.finished(), |h| h.key()).is_none());
+    assert!(dup_win_handle.is_closed(), "duplicate-key handle must be closed immediately");
+    let reason = dup_win_handle.failure().expect("duplicate-key failure reason");
+    assert!(reason.contains("tool"), "failure reason must name taken key, got: {reason}");
+    assert!(!dup_win_handle.headless_pending(), "queued requests on rejected handle must drop");
+    assert!(dup_win_handle.take_headless().is_empty());
+    dup_win_handle.show();
+    assert!(dup_win_handle.take_headless().is_empty(), "later requests on rejected handle must drop");
+    assert_eq!(dup_app_handle.window_error().as_deref(), Some(reason.as_str()));
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let guard = DropCounter(Arc::clone(&dropped));
+    dup_app_handle.update(move |_, _| { let _keep = &guard; });
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "rejected AppHandle must drop updates");
+
+    // Empty key is also rejected with a closed handle and failure reason.
+    let empty_handle = crate::open_window(WindowSpec::new("", AppSpec::new("Empty", (80.0, 60.0), || (), |_, _| el())));
+    let empty_spec = crate::windows::take_opened().pop().expect("queued empty spec");
+    assert!(admit_open_spec(&hosts, empty_spec, |h| h.finished(), |h| h.key()).is_none());
+    assert!(empty_handle.is_closed());
+    assert_eq!(empty_handle.failure().as_deref(), Some("empty window key"));
+
+    // Simulate failed first create finishing "tool" while windowless "main" stays alive.
+    hosts[1] = Some(Box::new(MockKeyedHost {
+        key: "tool",
+        keeps_loop: true,
+        shown: false,
+        finished: true,
+        startup_error: Some("could not create the window tool: no surface".into()),
+    }));
+
+    let mut any_shown = false;
+    let mut startup_error = None;
+    let keeps_running = collect_startup_errors(&mut hosts, &mut any_shown, &mut startup_error);
+    assert!(keeps_running, "windowless primary host keeps loop alive");
+    assert!(startup_error.is_none(), "secondary open failure must not fail the whole app run");
+
+    // Immediate retry with the same key succeeds even before the finished slot is compacted.
+    let retry_handle = crate::open_window(WindowSpec::new("tool", AppSpec::new("Tool", (100.0, 80.0), || (), |_, _| el())));
+    let retry_spec = crate::windows::take_opened().pop().expect("queued retry spec");
+    let admitted = admit_open_spec(&hosts, retry_spec, |h| h.finished(), |h| h.key());
+    assert!(admitted.is_some(), "same key must be admitted once failed host finished");
+    assert!(!retry_handle.is_closed());
+    assert_eq!(retry_handle.failure(), None);
+}
+
+#[test]
+fn unbound_closed_handle_drops_queued_requests_and_ignores_late_bind() {
+    let handle = WindowHandle::new("late");
+    handle.focus();
+    handle.set_position((5, 6));
+    assert!(handle.headless_pending());
+
+    handle.mark_closed(Some("rejected".into()));
+    assert!(handle.is_closed());
+    assert_eq!(handle.failure().as_deref(), Some("rejected"));
+    assert!(!handle.headless_pending());
+    assert!(handle.take_headless().is_empty());
+
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_cb = Arc::clone(&seen);
+    handle.bind_callback(
+        Arc::new(move |_| { seen_cb.fetch_add(1, Ordering::SeqCst); }),
+        9,
+    );
+    handle.open();
+    handle.close();
+    assert_eq!(seen.load(Ordering::SeqCst), 0, "late bind_callback must not revive closed handle");
+}
+
+#[test]
+fn pending_shared_windows_close_when_parent_shared_closes() {
+    let shared: Shared<()> = Shared::default();
+    let pending = WindowHandle::new("aux");
+    assert!(shared.push_shared_window(
+        SharedWindowSpec::new("aux", "Aux", (100.0, 80.0), |_, _| el()),
+        pending.clone(),
+    ));
+    assert!(!pending.is_closed());
+
+    shared.close_host();
+    assert!(pending.is_closed());
+    assert_eq!(pending.failure().as_deref(), Some("parent window is closed"));
+}
+
+#[test]
+fn el_and_tx_size_invariants_preserved() {
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<Tx>() <= 400);
+}

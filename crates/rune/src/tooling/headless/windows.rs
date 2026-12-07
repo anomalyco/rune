@@ -640,10 +640,13 @@ impl WindowPool {
             for spec in specs {
                 if spec.key().is_empty() {
                     eprintln!("rune: empty window key");
+                    spec.reject("empty window key".into());
                     continue;
                 }
                 if self.windows.iter().any(|w| !w.finished() && w.key == spec.key()) {
-                    eprintln!("rune: a window keyed {:?} is already open", spec.key());
+                    let reason = format!("a window keyed {:?} is already open", spec.key());
+                    eprintln!("rune: {reason}");
+                    spec.reject(reason);
                     continue;
                 }
                 let is_target = self.target_key.as_deref() == Some(spec.key());

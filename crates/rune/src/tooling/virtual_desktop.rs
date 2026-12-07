@@ -182,10 +182,13 @@ impl Desk {
             for spec in specs {
                 if spec.key().is_empty() {
                     eprintln!("rune: empty window key");
+                    spec.reject("empty window key".into());
                     continue;
                 }
                 if self.members.iter().any(|m| !m.finished() && m.key() == spec.key()) {
-                    eprintln!("rune: a window keyed {:?} is already open", spec.key());
+                    let reason = format!("a window keyed {:?} is already open", spec.key());
+                    eprintln!("rune: {reason}");
+                    spec.reject(reason);
                     continue;
                 }
                 let is_target = args.window.as_deref() == Some(spec.key());

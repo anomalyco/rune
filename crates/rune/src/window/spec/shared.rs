@@ -32,6 +32,8 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) options: WindowOptions,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -105,6 +107,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             on_visibility: None,
             on_ime: None,
             on_close_request: None,
+            on_open_failed: None,
             on_close: None,
             options: WindowOptions::default(),
             placement: Default::default(),
@@ -397,7 +400,15 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
-    /// Runs when this window closes.
+    /// Runs once with the failure reason when initial native creation fails and the host finishes,
+    /// immediately before [`Self::on_close`]. [`Self::on_ready`] never runs.
+    pub fn on_open_failed(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
+        self.on_open_failed = Some(f);
+        self
+    }
+
+    /// Runs when this window closes, and once after [`Self::on_open_failed`] when initial native
+    /// creation fails and the host finishes.
     pub fn on_close(mut self, f: fn(&mut S, &mut Tx)) -> Self {
         self.on_close = Some(f);
         self

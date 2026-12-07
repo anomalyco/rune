@@ -130,6 +130,8 @@ pub(crate) struct SharedCore {
     pub(crate) visible: AtomicBool,
     /// `AppHandle::quit` was called, or the web app is ending.
     pub(crate) quitting: AtomicBool,
+    /// The owning host permanently finished or was rejected before starting; further work drops.
+    closed: AtomicBool,
     pub(crate) window_error: Mutex<Option<String>>,
     /// Shared terminal GPU-loss latch synced from `App::gpu_loss_policy` so any `AppHandle`
     /// cloned before or after `.gpu_loss_policy(...)` sees the app's latch.
@@ -147,21 +149,62 @@ pub(crate) struct SharedCore {
 }
 
 impl SharedCore {
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Closes this core's queues and waker once its host finishes, dropping pending and later
+    /// requests without clearing `window_error`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn close_host(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.visible.store(false, Ordering::Release);
+        let dropped_wake = crate::sync::lock_unpoisoned(&self.wake).take();
+        let dropped_requests = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.requests));
+        let dropped_args = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.open_args));
+        let dropped_spotlight = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.spotlight_opens));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.close_overlays();
+        drop((dropped_wake, dropped_requests, dropped_args, dropped_spotlight));
+    }
+
     /// Installs the event loop's wake-up and wakes it once for requests made before it existed.
     pub fn connect(&self, wake: crate::runtime::Waker) {
-        *self.wake.lock().unwrap() = Some(wake);
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut slot = crate::sync::lock_unpoisoned(&self.wake);
+            if self.is_closed() {
+                return;
+            }
+            *slot = Some(wake);
+        }
         self.wake();
     }
 
     pub fn wake(&self) {
-        let wake = self.wake.lock().unwrap().clone();
+        if self.is_closed() {
+            return;
+        }
+        let wake = crate::sync::lock_unpoisoned(&self.wake).clone();
         if let Some(wake) = wake {
             wake();
         }
     }
 
     fn request(&self, f: impl FnOnce(&mut WindowRequests)) {
-        f(&mut self.requests.lock().unwrap());
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut q = crate::sync::lock_unpoisoned(&self.requests);
+            if self.is_closed() {
+                return;
+            }
+            f(&mut q);
+        }
         self.wake();
     }
 
@@ -215,11 +258,13 @@ impl SharedCore {
     }
 
     pub(crate) fn quit(&self) {
+        if self.is_closed() { return; }
         self.quitting.store(true, Ordering::Release);
         self.request(|q| q.quit = q.quit.max(Some(crate::quit::After::Exit)));
     }
 
     pub(crate) fn relaunch(&self) {
+        if self.is_closed() { return; }
         self.quitting.store(true, Ordering::Release);
         self.request(|q| q.quit = Some(crate::quit::After::Relaunch));
     }
@@ -348,7 +393,12 @@ impl SharedCore {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn push_open_args(&self, launch: crate::LaunchArgs) {
-        self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(launch);
+        if self.is_closed() { return; }
+        {
+            let mut queue = crate::sync::lock_unpoisoned(&self.open_args);
+            if self.is_closed() { return; }
+            queue.push(launch);
+        }
         self.wake();
     }
 
@@ -364,7 +414,12 @@ impl SharedCore {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn push_spotlight_open(&self, id: String) {
-        self.spotlight_opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(id);
+        if self.is_closed() { return; }
+        {
+            let mut queue = crate::sync::lock_unpoisoned(&self.spotlight_opens);
+            if self.is_closed() { return; }
+            queue.push(id);
+        }
         self.wake();
     }
 
@@ -491,9 +546,28 @@ impl<S: 'static> Shared<S> {
         self.drain_window_with_args(rt, None, None, after)
     }
 
+    /// Permanently closes this app's queues and waker once its host finishes or is rejected,
+    /// dropping any queued or later updates, window requests, overlays, and shared-window opens.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn close_host(&self) {
+        self.core.close_host();
+        let dropped_updates = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.updates));
+        let dropped_islands = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_islands));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.close_shared_windows();
+        drop((dropped_updates, dropped_islands));
+    }
+
     /// Queues `f` for the next `take`, as `AppHandle::update_if` does, without waking the loop.
     pub(crate) fn queue_update(&self, f: Update<S>) {
-        self.updates.lock().unwrap().push(f);
+        if self.core.is_closed() { return; }
+        let mut updates = crate::sync::lock_unpoisoned(&self.updates);
+        if self.core.is_closed() {
+            drop(updates);
+            drop(f);
+            return;
+        }
+        updates.push(f);
     }
 
     /// Queues `f` and wakes the event loop.
@@ -504,10 +578,16 @@ impl<S: 'static> Shared<S> {
 
     /// Queues a dynamically mounted shared-state web island and wakes the event loop.
     pub(crate) fn push_web_island(&self, island: WebIsland<S>, handle: IslandHandle) {
-        self.web_islands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((island, handle));
+        if self.core.is_closed() { return; }
+        {
+            let mut islands = crate::sync::lock_unpoisoned(&self.web_islands);
+            if self.core.is_closed() {
+                drop(islands);
+                drop((island, handle));
+                return;
+            }
+            islands.push((island, handle));
+        }
         self.core.wake();
     }
 
@@ -568,10 +648,15 @@ impl<S: 'static> Shared<S> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn close_shared_windows(&self) {
         let dropped = std::mem::replace(
-            &mut *self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut *crate::sync::lock_unpoisoned(&self.shared_windows),
             SharedWindowQueue::Closed,
         );
-        drop(dropped);
+        if let SharedWindowQueue::Open(pending) = dropped {
+            for (spec, handle) in pending {
+                handle.mark_closed(Some("parent window is closed".into()));
+                drop(spec);
+            }
+        }
     }
 }
 

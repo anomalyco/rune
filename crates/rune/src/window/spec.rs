@@ -401,6 +401,9 @@ impl<S: 'static> WindowSpec<S> {
         ///     });
         /// ```
         on_quit_request_with_reason(f: fn(&mut S, crate::QuitReason, &mut crate::Tx) -> crate::QuitResponse);
+        /// Runs once with the failure reason when initial native creation fails and the host
+        /// finishes, immediately before `on_close`, like [`App::on_open_failed`].
+        on_open_failed(f: fn(&mut S, &str, &mut crate::Tx));
         /// Runs whenever this window closes, like `App::on_close`.
         on_close(f: fn(&mut S, &mut crate::Tx));
         /// Runs in this window when the app starts to quit, like `App::on_quit`.

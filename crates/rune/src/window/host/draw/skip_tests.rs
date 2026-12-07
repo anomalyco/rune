@@ -27,6 +27,7 @@ fn minimal_app(now: crate::time::Instant) -> TypedWindowApp<()> {
         on_frame_drawn: None,
         on_close_request: None,
         on_quit_request: None,
+        on_open_failed: None,
         on_close: None,
         on_rest: None,
         on_quit: None,

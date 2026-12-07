@@ -413,8 +413,8 @@ impl Host {
     fn terminate_in_turn(&mut self) {
         self.idle_inhibit.release();
         self.reset_frame_hold();
-        self.shared.close_overlays();
-        self.app.close_shared_windows();
+        self.native_handle.mark_closed(None);
+        self.app.close_shared();
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
         self.recover_wake.disconnect();
