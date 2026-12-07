@@ -19,7 +19,7 @@ use rune_headless::step_select_option as step_option;
 
 use super::overlay::{Placement, trigger_key};
 use super::popover::{MenuWidth, PopupSurface, fit_scroll_bar};
-use crate::{Kit, State, headless, over};
+use crate::{ControlSize, Kit, State, headless, over};
 
 /// The listbox's tallest: its 4-point padding, six rows (2 points apart), and most of the
 /// seventh, whose label shows fading under the edge (206 points at the default 28-point row).
@@ -27,8 +27,68 @@ fn listbox_max_height(row_height: f32) -> f32 {
     4.0 + 6.0 * (row_height + 2.0) + (row_height - 6.0).max(0.0)
 }
 
-/// Size of a leading [`Select::icon`] glyph in points (matches [`crate::MenuItem::icon`]).
+/// Default size of a leading [`Select::icon`] glyph in points (matches [`crate::MenuItem::icon`]).
 const TRIGGER_ICON: f32 = 14.0;
+
+struct TriggerMetrics {
+    height: f32,
+    pl: f32,
+    pr: f32,
+    py: f32,
+    gap: f32,
+    radius: f32,
+    font: TextStyle,
+    icon: f32,
+    chevron: f32,
+    chevron_box: f32,
+}
+
+fn trigger_metrics(k: &Kit, appearance: SelectAppearance, size: Option<ControlSize>) -> TriggerMetrics {
+    let sm = k.select_metrics();
+    let (resolved, height) = match size {
+        Some(c) => (c, crate::tokens::metrics::non_neg(k.button_metrics(c).height)),
+        None => match appearance {
+            SelectAppearance::Inline => (ControlSize::Regular, k.text_size(24.0)),
+            SelectAppearance::Field => (ControlSize::Large, k.text_size(28.0)),
+        },
+    };
+    let (icon, chevron, chevron_box) = match resolved {
+        ControlSize::Mini => (
+            k.text_size(10.0),
+            sm.chevron.min(k.text_size(12.0)),
+            sm.chevron_box.min(k.text_size(14.0)),
+        ),
+        ControlSize::Small => (
+            k.text_size(12.0),
+            sm.chevron.min(k.text_size(14.0)),
+            sm.chevron_box.min(k.text_size(16.0)),
+        ),
+        ControlSize::Regular | ControlSize::Large => (k.text_size(TRIGGER_ICON), sm.chevron, sm.chevron_box),
+        ControlSize::ExtraLarge => (k.text_size(16.0), sm.chevron, sm.chevron_box),
+    };
+    let (pl, pr, py, gap, radius, font) = match (appearance, resolved) {
+        (SelectAppearance::Inline, ControlSize::Mini) => (
+            4.0, 2.0, 0.0, 2.0, k.radius.sm,
+            TextStyle { size: k.text_size(9.0), line_height: k.text_size(12.0), ..k.ty.small_medium },
+        ),
+        (SelectAppearance::Inline, ControlSize::Small) => (6.0, 3.0, 2.0, 3.0, k.radius.sm, k.ty.small_medium),
+        (SelectAppearance::Inline, ControlSize::Regular) => (
+            8.0, 4.0, 4.0, 4.0, k.radius.sm,
+            TextStyle { line_height: k.text_size(16.0), ..k.ty.ui_medium },
+        ),
+        (SelectAppearance::Inline, ControlSize::Large) => (10.0, 6.0, 4.0, 6.0, k.radius.md, k.ty.ui_medium),
+        (SelectAppearance::Inline, ControlSize::ExtraLarge) => (12.0, 8.0, 6.0, 6.0, k.radius.lg, k.ty.body_medium),
+        (SelectAppearance::Field, ControlSize::Mini) => (
+            5.0, 3.0, 0.0, 4.0, k.radius.sm,
+            TextStyle { size: k.text_size(9.0), line_height: k.text_size(12.0), ..k.ty.small },
+        ),
+        (SelectAppearance::Field, ControlSize::Small) => (6.0, 4.0, 0.0, 6.0, k.radius.sm, k.ty.small),
+        (SelectAppearance::Field, ControlSize::Regular) => (8.0, 5.0, 0.0, 6.0, k.radius.md, k.ty.ui_compact),
+        (SelectAppearance::Field, ControlSize::Large) => (8.0, 6.0, 0.0, 8.0, k.radius.md, k.ty.ui_compact),
+        (SelectAppearance::Field, ControlSize::ExtraLarge) => (12.0, 8.0, 0.0, 10.0, k.radius.lg, k.ty.body),
+    };
+    TriggerMetrics { height, pl, pr, py, gap, radius, font, icon, chevron, chevron_box }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SelectAppearance {
@@ -53,6 +113,7 @@ pub struct Select {
     invalid: bool,
     state: State,
     appearance: SelectAppearance,
+    size: Option<ControlSize>,
     surface: PopupSurface,
 }
 
@@ -74,6 +135,7 @@ impl Select {
             invalid: false,
             state: State::Rest,
             appearance: SelectAppearance::Inline,
+            size: None,
             surface: PopupSurface::default(),
         }
     }
@@ -232,8 +294,9 @@ impl Select {
         self
     }
 
-    /// A 14 pt icon placed before the trigger label (after [`Self::leading`] when both are set),
-    /// hidden from assistive technology. Matches [`crate::MenuItem::icon`].
+    /// An icon placed before the trigger label (14 pt by default, scaled with
+    /// [`Self::control_size`] and [`Kit::with_text_scale`]; after [`Self::leading`] when both are
+    /// set), hidden from assistive technology. Matches [`crate::MenuItem::icon`].
     pub fn icon(mut self, i: &'static Icon) -> Self {
         self.icon = Some(i);
         self
@@ -312,6 +375,17 @@ impl Select {
 
     pub fn appearance(mut self, a: SelectAppearance) -> Self {
         self.appearance = a;
+        self
+    }
+
+    /// Scales the trigger to a [`ControlSize`], taking its height from `Kit::metrics.button`
+    /// (`Mini` 16 pt, `Small` 20 pt, `Regular` 24 pt, `Large` 28 pt, `ExtraLarge` 36 pt by
+    /// default, following [`Kit::with_text_scale`]) so selects line up with neighbouring buttons
+    /// and icon buttons at the same size. Compact sizes also tighten padding, gap, typography,
+    /// leading icon, and default chevron metrics. Without this call, [`SelectAppearance::Inline`]
+    /// stays at 24 pt (`Regular`) and [`SelectAppearance::Field`] stays at 28 pt (`Large`).
+    pub fn control_size(mut self, size: ControlSize) -> Self {
+        self.size = Some(size);
         self
     }
 
@@ -549,12 +623,11 @@ impl Select {
         } else {
             c.icon_muted
         };
-        let sm = k.select_metrics();
+        let m = trigger_metrics(k, self.appearance, self.size);
         let chevron: &'static Icon = if open { k.glyph.chevron_up } else { k.glyph.chevron_down };
         let base = row().center_y();
         let trigger = match self.appearance {
             SelectAppearance::Inline => {
-                let font = TextStyle { line_height: k.text_size(16.0), ..k.ty.ui_medium };
                 let hover = self.state == State::Hover || open;
                 // select.css: the inline trigger takes the default ring, 2 out, while closed
                 // (opencode#64909).
@@ -563,28 +636,28 @@ impl Select {
                 } else {
                     k.focus_ring_state(base, 2.0, 2.0, self.state == State::Focus)
                 };
-                let mut t = t.h(k.text_size(24.0)).pl(8.0).pr(4.0).py(4.0).gap(4.0).radius(k.radius.sm);
+                let mut t = t.h(m.height).pl(m.pl).pr(m.pr).py(m.py).gap(m.gap).radius(m.radius);
                 if let Some(leading) = self.leading.take() {
                     t = t.child(row().key("leading").center_y().a11y_hidden().child(leading));
                 }
                 if let Some(ic) = self.icon {
-                    t = t.child(icon(ic, TRIGGER_ICON).key("icon").color(icon_ink).a11y_hidden());
+                    t = t.child(icon(ic, m.icon).key("icon").color(icon_ink).a11y_hidden());
                 }
-                t = t.child(text(label).key("value").font(font).color(ink).truncate().a11y_hidden());
+                t = t.child(text(label).key("value").font(m.font).color(ink).truncate().a11y_hidden());
                 if let Some(trailing) = self.trailing.take() {
                     t = t.child(row().key("trailing").center_y().a11y_hidden().child(trailing));
                 }
-                t = t.child(icon(chevron, sm.chevron).key("chevron").color(c.icon_muted).a11y_hidden());
+                t = t.child(icon(chevron, m.chevron).key("chevron").color(c.icon_muted).a11y_hidden());
                 k.overlay_state(t, self.state, hover, !disabled)
             }
             SelectAppearance::Field => {
                 let t = if self.fill { base.w_full().shrink() } else { base.w(self.width) };
                 let mut t = t
-                    .h(k.text_size(28.0))
-                    .pl(8.0)
-                    .pr(6.0)
-                    .gap(8.0)
-                    .radius(k.radius.md)
+                    .h(m.height)
+                    .pl(m.pl)
+                    .pr(m.pr)
+                    .gap(m.gap)
+                    .radius(m.radius)
                     .fill(if open || self.state == State::Hover {
                         over(c.hover, c.bg_base)
                     } else {
@@ -594,23 +667,23 @@ impl Select {
                     t = t.child(row().key("leading").center_y().a11y_hidden().child(leading));
                 }
                 if let Some(ic) = self.icon {
-                    t = t.child(icon(ic, TRIGGER_ICON).key("icon").color(icon_ink).a11y_hidden());
+                    t = t.child(icon(ic, m.icon).key("icon").color(icon_ink).a11y_hidden());
                 }
                 t = t.child(
                     row()
                         .key("value")
                         .grow(1.0)
                         .shrink()
-                        .child(text(label).font(k.ty.ui_compact).color(ink).truncate())
+                        .child(text(label).font(m.font).color(ink).truncate())
                         .a11y_hidden(),
                 );
                 if let Some(trailing) = self.trailing.take() {
                     t = t.child(row().key("trailing").center_y().a11y_hidden().child(trailing));
                 }
                 t = t.child(
-                    el().size(sm.chevron_box, sm.chevron_box)
+                    el().size(m.chevron_box, m.chevron_box)
                         .center()
-                        .child(icon(chevron, sm.chevron).key("chevron").color(c.icon_muted))
+                        .child(icon(chevron, m.chevron).key("chevron").color(c.icon_muted))
                         .a11y_hidden(),
                 );
                 // select.css:34-35, 100-108: a 1 point ring just inside the box, in place of the
@@ -645,3 +718,7 @@ mod tests;
 #[cfg(test)]
 #[path = "select_state_tests.rs"]
 mod state_tests;
+
+#[cfg(test)]
+#[path = "select_size_tests.rs"]
+mod size_tests;

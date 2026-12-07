@@ -1,0 +1,1 @@
+- Added `Select::control_size(ControlSize)` (preserving 24 pt inline and 28 pt field defaults while scaling heights, typography, padding, gaps, icons, and compact chevrons across `Mini`..`ExtraLarge` with `Kit::with_text_scale`) and exported `glyphs::RESIZE_GRIP` publicly for shared reuse with resizable `Dialog`s (reported by @Orkunnnn, #4299).
