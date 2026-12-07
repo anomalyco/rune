@@ -461,3 +461,332 @@ fn marquee_rejects_ineligible_subtrees_and_falls_back_cleanly() {
         assert!(rt.frame(0.05), "{label}: fallback ordinary paint succeeds");
     }
 }
+
+#[test]
+fn marquee_rejects_anchored_overlays_scaled_descendants_decorated_text_and_hardening_cases() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        AnchoredToChild,
+        AnchoredBoundaryInMarquee,
+        ScaledDescendant,
+        UnderlinedSpan,
+        BgSpan,
+        StrikethroughText,
+        ImeCursor,
+        WindowDrag,
+        PixelsLeaf,
+    }
+    fn view(case: &Case, _: &mut Cx<Case>) -> El {
+        let slide = LoopSpec::slide(4.0, [0.0, 0.0], [-0.5, 0.0]).easing(Easing::LINEAR);
+        let target = el().key("mq-target").absolute(20.0, 4.0).size(40.0, 16.0).fill(Color::WHITE);
+        let child = match case {
+            Case::ScaledDescendant => target.scale(1.5),
+            Case::UnderlinedSpan => text("Hello world")
+                .color(Color::WHITE)
+                .spans(vec![crate::Span { start: 0, end: 5, underline: Some(Color::WHITE), ..Default::default() }]),
+            Case::BgSpan => text("Hello world")
+                .color(Color::WHITE)
+                .spans(vec![crate::Span { start: 0, end: 5, bg: Some(Color::BLACK), ..Default::default() }]),
+            Case::StrikethroughText => text("Hello world").color(Color::WHITE).strikes([(0, 5, None)]),
+            Case::ImeCursor => target.ime_cursor(),
+            Case::WindowDrag => target.window_drag(),
+            Case::PixelsLeaf => {
+                let px = crate::Pixels::new();
+                el().absolute(20.0, 4.0).size(16.0, 16.0).pixels(&px)
+            }
+            Case::AnchoredToChild | Case::AnchoredBoundaryInMarquee => target,
+        };
+        let strip = el().w(200.0).h(24.0).looping(slide).child(child);
+        let vp = el().absolute(30.0, 24.0).size(180.0, 24.0).clip_fade(8.0, 0.0, 8.0, 0.0).child(strip);
+        let mut root = el().key("outer-ref").size(300.0, 100.0).child(vp);
+        match case {
+            Case::AnchoredToChild => {
+                root = root.child(
+                    el().key("tip")
+                        .size(20.0, 10.0)
+                        .fill(Color::WHITE)
+                        .anchored("mq-target", crate::Side::Top, crate::Align::Center, 4.0),
+                );
+            }
+            Case::AnchoredBoundaryInMarquee => {
+                root = root.child(
+                    el().key("tip")
+                        .size(20.0, 10.0)
+                        .fill(Color::WHITE)
+                        .anchored("outer-ref", crate::Side::Top, crate::Align::Center, 4.0)
+                        .anchored_in("mq-target"),
+                );
+            }
+            _ => {}
+        }
+        root
+    }
+
+    for (label, case, expect_msg) in [
+        ("anchored_to_child", Case::AnchoredToChild, Some("a marquee holds an anchor")),
+        ("anchored_boundary", Case::AnchoredBoundaryInMarquee, Some("a marquee holds an anchor")),
+        ("scaled_descendant", Case::ScaledDescendant, Some("a marquee over nested transforms")),
+        ("underlined_span", Case::UnderlinedSpan, Some("a marquee over dynamic or clipped text")),
+        ("bg_span", Case::BgSpan, Some("a marquee over dynamic or clipped text")),
+        ("strikethrough_text", Case::StrikethroughText, Some("a marquee over dynamic or clipped text")),
+        ("ime_cursor", Case::ImeCursor, Some("a marquee over input")),
+        ("window_drag", Case::WindowDrag, Some("a marquee over input")),
+        ("pixels_leaf", Case::PixelsLeaf, Some("a marquee over unsupported layer or surface")),
+    ] {
+        let mut rt = Runtime::new(case, view, (300.0, 100.0), Env::new(true, 1.0));
+        rt.wall_start = Some(crate::time::now());
+        assert!(rt.frame(0.0), "{label}: initial frame active");
+        let tip_x0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tip")).map(|e| e.rect[0]);
+        rt.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(0.1));
+        let err = rt.core_mut().loop_step(0.1).expect_err(label);
+        if let Some(want) = expect_msg {
+            assert_eq!(err, want, "{label}: unexpected refusal reason");
+        }
+        rt.wall_start = None;
+        assert!(rt.frame(0.1), "{label}: fallback ordinary paint succeeds");
+        if matches!(case, Case::AnchoredToChild) {
+            let tip_x1 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tip")).unwrap().rect[0];
+            assert!(tip_x1 < tip_x0.unwrap(), "overlay anchored to marquee child must move instead of freezing");
+        }
+    }
+}
+
+#[test]
+fn framed_viewport_marquee_crossing_center_matches_ordinary_paint_at_fractional_dpi() {
+    // Viewport with `.fill(...)` installs `pcold.snap_parent` on its child. Sliding a centered-size
+    // bar across the viewport's exact horizontal center at fractional DPI (1.25×, 1.5×, 1.75×)
+    // must match ordinary paint bit-for-bit with no ±1 px width/edge jump.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = LoopSpec::slide(2.0, [-0.5, 0.0], [1.5, 0.0]).easing(Easing::LINEAR);
+        el().size(200.0, 60.0).child(
+            el().absolute(15.0, 12.0)
+                .size(100.0, 24.0)
+                .fill(Color { r: 0.1, g: 0.1, b: 0.14, a: 1.0 })
+                .clip_soft(0.0)
+                .child(el().absolute(10.0, 4.0).size(40.0, 16.0).fill(Color::WHITE).looping(spec)),
+        )
+    }
+
+    for scale in [1.25f32, 1.5, 1.75] {
+        let mut rt = Runtime::new((), view, (200.0, 60.0), Env::new(true, scale));
+        assert!(rt.frame(0.0));
+        let bar_w0 = rt.instances.last().unwrap().rect[2];
+        let mut checked = 0usize;
+        let dt = 1.0 / 60.0;
+        for f in 1..=90 {
+            let res = rt.core_mut().loop_step_checked(dt);
+            assert!(rt.frame(dt));
+            if res == Err("checked against an ordinary frame") {
+                assert_eq!(
+                    rt.core_mut().loop_checked(),
+                    Some((0, 0.0)),
+                    "scale {scale} frame {f}: framed viewport marquee diverged from ordinary paint"
+                );
+                checked += 1;
+            }
+            if rt.instances.len() == 2 {
+                assert_eq!(
+                    rt.instances[1].rect[2], bar_w0,
+                    "scale {scale} frame {f}: marquee bar width jumped crossing framed viewport center"
+                );
+            }
+        }
+        assert!(checked >= 30, "scale {scale}: expected >=30 checked marquee steps, got {checked}");
+    }
+}
+
+#[test]
+fn marquee_exact_dx_clip_edge_crossing_matches_ordinary_paint_bit_for_bit() {
+    // Place a child box just outside `clip[2] + 2 px` so its unsnapped `exact_dx` crosses the
+    // `build.rs` ±2 px `snaps` threshold before snapped `total_dx` does at fractional offset.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = LoopSpec::slide(10.0, [0.0, 0.0], [-0.5, 0.0]).easing(Easing::LINEAR);
+        el().size(300.0, 40.0).child(
+            el().absolute(20.0, 8.0)
+                .size(100.0, 24.0)
+                .clip_soft(0.0)
+                .child(
+                    row()
+                        .w(200.0)
+                        .h(24.0)
+                        .looping(spec)
+                        .child(el().absolute(10.0, 4.0).size(30.0, 16.0).fill(Color::WHITE))
+                        .child(el().absolute(102.4, 4.0).size(20.0, 16.0).fill(Color::WHITE)),
+                ),
+        )
+    }
+
+    let mut stepped = Runtime::new((), view, (300.0, 40.0), Env::new(true, 1.0));
+    let mut ordinary = Runtime::new((), view, (300.0, 40.0), Env::new(true, 1.0));
+    assert!(stepped.frame(0.0));
+    assert!(ordinary.frame(0.0));
+    let dt = 0.025; // -0.25 px per tick
+    for f in 1..=30 {
+        let res = stepped.core_mut().loop_step_checked(dt);
+        assert!(stepped.frame(dt));
+        assert!(ordinary.frame(dt));
+        if res == Err("checked against an ordinary frame") {
+            assert_eq!(
+                stepped.core_mut().loop_checked(),
+                Some((0, 0.0)),
+                "frame {f}: exact_dx clip-edge crossing diverged"
+            );
+        }
+        assert_eq!(inst_bytes(&stepped.instances), inst_bytes(&ordinary.instances), "frame {f}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn arm_loop_rebuilds_loop_units_so_overlapping_cycle_does_not_erase_moved_marquee() {
+    use crate::render::{Gpu, KeptDraw, OFFSCREEN_FORMAT, Renderer};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    const STOPS: &[(f32, f32)] = &[(0.0, 0.25), (0.5, 0.85), (1.0, 0.25)];
+    // Marquee box (20x20) slides RIGHT at +20 px/s from x=10..30 to x=30..50, overlapping the
+    // semi-transparent OpacityCycle badge at x=40..56 (which is disjoint on Frame 1!).
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
+        let slide = LoopSpec::slide(2.0, [0.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR);
+        el().w_full()
+            .h_full()
+            .fill(Color { r: 0.08, g: 0.1, b: 0.14, a: 1.0 })
+            .child(
+                el().absolute(10.0, 12.0)
+                    .size(100.0, 24.0)
+                    .clip_soft(0.0)
+                    .child(
+                        el().size(20.0, 20.0)
+                            .fill(Color { r: 0.15, g: 0.85, b: 0.45, a: 1.0 })
+                            .looping(slide),
+                    ),
+            )
+            .child(
+                el().key("badge")
+                    .absolute(40.0, 14.0)
+                    .size(16.0, 16.0)
+                    .fill(Color { r: 0.95, g: 0.3, b: 0.2, a: 0.6 })
+                    .a11y_hidden()
+                    .cycle(crate::Cycle {
+                        period: 1.0,
+                        phase: 0.0,
+                        stops: STOPS,
+                        still: 0.5,
+                        fps: crate::Cycle::DISPLAY_RATE,
+                    }),
+            )
+    }
+
+    let size = (128u32, 48u32);
+    let render_whole = |rt: &mut Runtime<u8>, copy_dst: bool| -> Vec<u8> {
+        let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mq-whole"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage,
+            view_formats: &[],
+        });
+        let tv = tex.create_view(&Default::default());
+        let rb = rune_staging::Readback::new(&gpu.device, "mq-whole-rb", size.0, size.1, 4);
+        let clear = rt.clear_color();
+        fresh.set_fade_stops(rt.fade_stops());
+        fresh.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        fresh.draw_timed(&mut enc, &tv, clear, None);
+        rb.copy_from(&mut enc, &tex);
+        fresh.submit(&gpu.queue, enc);
+        rb.read(&gpu.device)
+    };
+
+    for copy_dst in [true, false] {
+        let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+        rt.wall_start = Some(crate::time::now());
+        assert!(rt.frame(0.0));
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+        let draw = |renderer: &mut Renderer, rt: &mut Runtime<u8>, looped: Option<&Vec<u32>>| {
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
+            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mq-loop"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: OFFSCREEN_FORMAT,
+                usage,
+                view_formats: &[],
+            });
+            let tv = tex.create_view(&Default::default());
+            let rb = rune_staging::Readback::new(&gpu.device, "mq-loop-rb", size.0, size.1, 4);
+            let clear = rt.clear_color();
+            renderer.set_fade_stops(rt.fade_stops());
+            renderer.next_instances(rt.core().paint_count(), looped.cloned());
+            let mut is_armed = false;
+            if let Some(p) = looped {
+                let armed = renderer.arm_loop(
+                    &gpu.device, &gpu.queue, rt.core().paint_count(), &rt.instances, p,
+                    clear, size, OFFSCREEN_FORMAT, copy_dst,
+                );
+                assert!(armed.is_ok(), "arm_loop failed (copy_dst={copy_dst}): {armed:?}");
+                is_armed = true;
+            }
+            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            if !(is_armed && renderer.draw_armed(&mut enc, &tv)) {
+                renderer.draw_timed(&mut enc, &tv, clear, None);
+            }
+            let drawn = renderer.damage_drawn();
+            rb.copy_from(&mut enc, &tex);
+            renderer.submit(&gpu.queue, enc);
+            (rb.read(&gpu.device), drawn)
+        };
+
+        // Frame 1: ordinary frame seeds `held_instances` with marquee at x=10..30 (disjoint from badge x=40..56).
+        let (_, d1) = draw(&mut renderer, &mut rt, None);
+        assert!(d1.is_err());
+
+        // Advance marquee +20 px to x=30..50 (now overlapping badge at x=40..56!).
+        let mut elapsed = 0.0;
+        for step in 1..=20 {
+            let dt = 0.05;
+            elapsed += dt;
+            rt.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(elapsed));
+            let p = rt.core_mut().loop_step(dt).expect("marquee + cycle loop_step");
+            let (_, d) = draw(&mut renderer, &mut rt, Some(&p));
+            if step == 1 {
+                assert_eq!(d, Ok(KeptDraw::Whole));
+            } else {
+                assert_eq!(d, Ok(KeptDraw::Partial));
+            }
+        }
+        let mq_x_before = rt.instances[1].rect[0];
+        assert_eq!(mq_x_before, 30.0, "marquee moved from x=10 to x=30 overlapping badge x=40..56");
+
+        // Sub-pixel tick (`dt = 0.005 s` -> +0.1 px): marquee stays at x=30 (`step_dx == 0`, NOT in
+        // `patched`), while the overlapping cycle badge DOES change opacity and is in `patched`.
+        // Stale Frame-1 `loop_units` would miss the marquee at x=30..50 and erase a hole in it!
+        let dt_sub = 0.005;
+        elapsed += dt_sub;
+        rt.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(elapsed));
+        let p_sub = rt.core_mut().loop_step(dt_sub).expect("sub-pixel marquee + cycle loop_step");
+        assert_eq!(rt.instances[1].rect[0], mq_x_before, "marquee stayed on same integer pixel");
+        assert!(!p_sub.contains(&1), "marquee index must NOT be in patched on step_dx == 0");
+        assert!(p_sub.contains(&2), "overlapping cycle badge must be in patched");
+
+        let (px_sub, d_sub) = draw(&mut renderer, &mut rt, Some(&p_sub));
+        assert_eq!(d_sub, Ok(KeptDraw::Partial));
+        let whole_sub = render_whole(&mut rt, copy_dst);
+        assert_eq!(
+            px_sub, whole_sub,
+            "copy_dst={copy_dst}: overlapping cycle tick erased moved marquee pixels (stale loop_units)"
+        );
+    }
+}

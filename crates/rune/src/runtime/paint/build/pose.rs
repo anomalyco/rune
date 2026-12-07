@@ -559,7 +559,7 @@ impl crate::runtime::tracks::MotionState {
                 let window_wake = now + window_rem;
                 let wall_rem = window_rem / f64::from(time_scale);
                 let wake = clock + wall_rem;
-                if wall_rem.is_finite() && wall_rem > 0.0 && window_wake.is_finite() && wake.is_finite() {
+                if wall_rem.is_finite() && wall_rem > 0.0 && window_wake.is_finite() && wake.is_finite() && wake > clock && window_wake > now {
                     paint.note_cycle_other_deadline();
                     self.arm_loop_wake(wake, window_wake);
                     true

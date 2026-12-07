@@ -167,7 +167,7 @@ const fn is_slide(kind: LoopKind) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct LoopTrack {
     spec: LoopSpec,
-    /// Finite repetition count for slide loops (`Slide` / `SlideEased`); `None` repeats forever.
+    /// Finite repetition count for slide loops (`Slide` / `SlideEased` / `SlidePaced`); `None` repeats forever.
     times: Option<u32>,
     phase: Phase,
     phase0: f64,
@@ -192,7 +192,7 @@ impl LoopTrack {
         Self { spec, times: None, phase: Phase::Playing { since: now + spec.delay }, phase0: 0.0,
             amplitude: Animated::new(1.0).with_class(PropClass::Opacity) }
     }
-    /// Starts a track whose slide loop (`LoopKind::Slide` or `LoopKind::SlideEased`) plays
+    /// Starts a track whose slide loop (`LoopKind::Slide`, `LoopKind::SlideEased`, or `LoopKind::SlidePaced`) plays
     /// `times` periods and then rests at its end pose (`to`), matching CSS
     /// `animation-iteration-count` with `animation-fill-mode: forwards`.
     ///

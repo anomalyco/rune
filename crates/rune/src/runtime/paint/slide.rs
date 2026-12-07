@@ -1,9 +1,10 @@
 //! Loop-only steps for horizontal `LoopSpec::slide` tracks:
 //! - Counter-sliding shimmers (`El::clip_fade` on a `LoopSpec::slide`, whose only child slides
 //!   the other way): the content stays stationary, so a step updates only `clip` and `fade`.
-//! - Translating marquees (a sideways `LoopSpec::slide` child inside a stationary clipped /
-//!   `clip_fade` viewport): `clip` and `fade` stay stationary, and `loop_step` shifts the
-//!   recorded subtree's instances in place by the exact snapped horizontal device-pixel delta.
+//! - Translating marquees (`slide/marquee.rs`, a sideways `LoopSpec::slide` child inside a
+//!   stationary clipped / `clip_fade` viewport): `clip` and `fade` stay stationary, and
+//!   `loop_step` shifts the recorded subtree's instances in place by the exact snapped horizontal
+//!   device-pixel delta.
 //!
 //! Any step that would enter a flat `Easing::Piecewise` dwell segment, show or hide a node or
 //! glyph, cross the text-rounding origin, or otherwise change what an ordinary paint emits
@@ -11,14 +12,10 @@
 
 use std::ops::Range;
 
-use crate::render::Kind;
-
 use super::*;
 
-/// Maximum coordinate magnitude (device px) kept eligible for exact `f32` integer translation.
-const MAX_MARQUEE_PX: f32 = 16_384.0;
-/// Guard band around `x = 0` (device px) preventing glyph-rounding half-way sign flips.
-const ZERO_CROSS_PAD: f32 = 8.0;
+#[path = "slide/marquee.rs"]
+mod marquee;
 
 pub(in crate::runtime) struct Slide {
     pub(super) window: usize,
@@ -134,36 +131,6 @@ fn posed(at: [f32; 4], offset: [f32; 2], k: f32, s: f32, size: [f32; 2], y: [f32
     [r[0], y[0], r[2], y[1]]
 }
 
-#[inline(always)]
-fn snap_slide_px(v_pt: f32, s: f32) -> f32 {
-    if v_pt == 0.0 { 0.0 } else { (v_pt * s + 0.5).floor() }
-}
-
-#[inline(always)]
-fn same_sign_away_from_zero(x0: f32, x1: f32, nx0: f32, nx1: f32) -> bool {
-    (x0 > ZERO_CROSS_PAD && nx0 > ZERO_CROSS_PAD)
-        || (x1 < -ZERO_CROSS_PAD && nx1 < -ZERO_CROSS_PAD)
-}
-
-#[inline]
-fn translatable_kind(inst: &Instance) -> bool {
-    matches!(
-        inst.kind(),
-        Some(
-            Kind::Rect
-                | Kind::Glyph
-                | Kind::Gradient
-                | Kind::Dashed
-                | Kind::Image
-                | Kind::Segment
-                | Kind::Triangle
-                | Kind::Radial
-                | Kind::Inset
-                | Kind::Shadow
-        )
-    )
-}
-
 /// One past node `i`'s subtree: nodes go depth first, so the first node after it whose parent
 /// comes before `i`.
 pub(super) fn subtree_end(nodes: &[Node], i: usize) -> usize {
@@ -195,20 +162,6 @@ fn sideways(spec: Option<&rune_motion::LoopSpec>) -> bool {
     )
 }
 
-fn has_stationary_clip_ancestor(nodes: &[Node], mut cur: Option<usize>) -> bool {
-    while let Some(p) = cur {
-        let pn = &nodes[p];
-        if pn.looping.is_some() {
-            return false;
-        }
-        if pn.vis.clip.is_some() {
-            return true;
-        }
-        cur = pn.parent;
-    }
-    false
-}
-
 /// Paint's test for whether a box at `r` (x0, y0, x1, y1) under `clip` shows (`build`).
 fn shows(r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> bool {
     let m = 2.0;
@@ -235,27 +188,6 @@ impl paint_state::PaintState {
         let n = &nodes[i];
         if !slides(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
         Self::slide_pair(nodes, motion, i) || n.parent.is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
-    }
-
-    /// Whether node `i` is a sideways-sliding marquee child under a stationary clipped ancestor
-    /// (and not part of a counter-sliding shimmer pair), so paint snaps its slide offset rigidly
-    /// onto whole device pixels (`offset_delta_px`) matching `loop_step`'s in-place translation.
-    #[inline]
-    pub(in crate::runtime::paint) fn marquee_snaps(
-        nodes: &[Node],
-        motion: &crate::runtime::tracks::MotionState,
-        reduced_motion: bool,
-        i: usize,
-    ) -> bool {
-        if cfg!(target_arch = "wasm32") || reduced_motion { return false; }
-        let n = &nodes[i];
-        if !sideways(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
-        if Self::slide_pair(nodes, motion, i)
-            || n.parent.is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
-        {
-            return false;
-        }
-        has_stationary_clip_ancestor(nodes, n.parent)
     }
 
     /// Node `i` is a window a step could move, by its shape alone: it clips and slides sideways,
@@ -380,150 +312,6 @@ impl paint_state::PaintState {
         c.slides.push(slide);
     }
 
-    /// Opens a translating marquee record right before node `i` paints its own primitives so
-    /// both `i`'s instances/glyphs and its descendants' are captured inside `i..end`.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::paint) fn note_marquee(
-        &mut self,
-        nodes: &[Node],
-        motion: &crate::runtime::tracks::MotionState,
-        scene: &Scene,
-        instances_len: usize,
-        s: f32,
-        viewport: (f32, f32),
-        reduced_motion: bool,
-        pinh: &Inh,
-        pcold: &InhCold,
-        i: usize,
-        pose_ok: bool,
-        clip: [f32; 4],
-        fade: [f32; 4],
-        fade_origin: [f32; 4],
-    ) {
-        if !Self::marquee_snaps(nodes, motion, reduced_motion, i) {
-            return;
-        }
-        let end = match self.marquee_fits(nodes, motion, scene, instances_len, s, pinh, pcold, i, pose_ok, clip) {
-            Ok(end) => end,
-            Err(why) => {
-                self.keep.cycles.missed = Some(why);
-                return;
-            }
-        };
-        let ow = scene.get(nodes[i].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-        if !ow.x.is_finite() || !ow.y.is_finite() || (ow.x * s).abs() >= MAX_MARQUEE_PX {
-            self.keep.cycles.missed = Some("a marquee out of range");
-            return;
-        }
-        let painted_snap = snap_slide_px(ow.x, s);
-        let vp = [0.0, 0.0, viewport.0 * s, viewport.1 * s];
-        let fade_exact = crate::render::pack_fade(fade, fade_origin, clip);
-        let fade_text = crate::render::pack_fade(fade, clip, clip);
-        let c = &mut self.keep.cycles;
-        let glyph_start = c.slide_glyphs.len();
-        let shown_start = c.slide_shown.len();
-        let slide = Slide {
-            window: i,
-            end,
-            instances: instances_len..instances_len,
-            painted: [ow.x, ow.y],
-            s,
-            outer: [clip, fade, fade_origin],
-            vp,
-            shown: shown_start..shown_start,
-            glyphs: glyph_start..glyph_start,
-            checked: None,
-            kind: SlideKind::Marquee {
-                painted_snap,
-                applied_snap: painted_snap,
-                fade_exact,
-                fade_text,
-            },
-        };
-        c.open = Some(c.slides.len());
-        c.slides.push(slide);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn marquee_fits(
-        &self,
-        nodes: &[Node],
-        motion: &crate::runtime::tracks::MotionState,
-        scene: &Scene,
-        instances_len: usize,
-        s: f32,
-        pinh: &Inh,
-        pcold: &InhCold,
-        i: usize,
-        pose_ok: bool,
-        clip: [f32; 4],
-    ) -> Result<usize, &'static str> {
-        let c = &self.keep.cycles;
-        if !motion.flying.is_empty() { return Err("a slide while something flies"); }
-        if c.open.is_some() { return Err("a slide inside a slide"); }
-        if c.open_cycle.is_some() { return Err("a slide inside a cycle"); }
-        if c.opened != (i, instances_len) { return Err("a marquee with prior instances"); }
-        if !(s > 0.0 && s.is_finite()) || !(clip[2] > clip[0] && clip[3] > clip[1]) {
-            return Err("a marquee out of sight");
-        }
-        if !pose_ok || pinh.in_cache() || pinh.skip_paint() || pinh.turn != 0
-            || (pinh.scale - 1.0).abs() > 1e-5 || pcold.anchor != pcold.anchor_to
-            || pcold.snap_layer != 0 || pcold.rounded.is_some() || pcold.blur != 0.0
-        {
-            return Err("a marquee in a transformed or cached layer");
-        }
-        let end = subtree_end(nodes, i);
-        for (j, m) in nodes.iter().enumerate().take(end).skip(i) {
-            if m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
-                || m.vis_flags.hover_group() || m.vis.tracks_hover_paint() || m.vis.tracks_press()
-                || m.input.is_some() || m.sticky.is_some() || m.help.is_some()
-            {
-                return Err("a marquee over input");
-            }
-            if m.vis_flags.cache() || m.vis_flags.no_pixel_snap() || m.vis.effect.is_some()
-                || m.vis.backdrop_blur > 0.0 || m.material.is_some() || m.vis.surface.is_some()
-                || m.vis.web_image.is_some() || m.vis.icon.is_some() || !m.vis.shadows.is_empty()
-                || m.vis.outline.is_some() || m.vis.has_shape() || m.vis.grid.is_some()
-                || !m.vis.cutouts.is_empty() || m.vis.clip_radius.is_some() || m.vis.clip_corners.is_some()
-                || m.vis.layer_opacity != 1.0 || m.vis.group_opacity.is_some() || m.group_fade || m.collapsing
-                || m.vis.cold.get().is_some_and(|vc| {
-                    vc.shader.is_some() || vc.hairline || vc.paint_contain.is_some()
-                        || vc.motion_snaps || vc.clip_in_scroll || vc.slant != 0.0
-                })
-            {
-                return Err("a marquee over unsupported layer or surface");
-            }
-            if m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || self.is_lifted_anchor(j)
-                || m.vis.clip.is_some() || m.scroll.is_some() || self.row_h[j] >= 0.0 || self.row_mask[j] >= 0.0
-                || (j != i && (m.looping.is_some() || motion.has_loop(m.id)))
-                || m.cold.get().is_some_and(|nc| !nc.live.is_empty() || nc.help_open)
-                || m.elided.is_some() || motion.reveal_fading(m.id)
-            {
-                return Err("a marquee over clips or nested motion");
-            }
-            if let Some(t) = m.text.as_deref()
-                && (t.selectable || t.truncate || t.truncate_fade || t.has_text_gradient() || t.has_glyph_effects()
-                    || t.cold.get().is_some_and(|tc| {
-                        !tc.helps.is_empty() || !tc.links.is_empty() || !tc.line_layouts.is_empty()
-                            || tc.live.is_some() || tc.advance_in.is_some() || !tc.highlights.is_empty()
-                            || !tc.pills.is_empty() || !tc.inline_boxes.is_empty() || tc.text_gradient.is_some()
-                    }))
-            {
-                return Err("a marquee over dynamic or clipped text");
-            }
-            let Some(p) = scene.presented(m.id) else { return Err("a marquee missing presented state") };
-            if p.blur != 0.0 || !p.mask.is_none() || p.transform.rotate != 0.0
-                || (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5
-                || (j == i && p.opacity != 1.0)
-                || (j != i && scene.get(m.id, prop::OFFSET).is_some_and(|o| o != rune_motion::Vec2::ZERO))
-                || (p.rect.x * s).abs() >= MAX_MARQUEE_PX || ((p.rect.x + p.rect.w) * s).abs() >= MAX_MARQUEE_PX
-            {
-                return Err("a marquee over nested transforms");
-            }
-        }
-        Ok(end)
-    }
-
     /// Whether sliding node `i`, drawn at `r` under `clip`, is a window a step can move: its only
     /// child slides back and holds everything under it, nothing under it takes input, clips,
     /// blurs, sticks or moves on its own, and it shows. Its child, one past its subtree, and its
@@ -608,42 +396,6 @@ impl paint_state::PaintState {
         Some((clip, crate::render::pack_fade(fade, origin, clip)))
     }
 
-    fn marquee_pose(
-        sl: &Slide,
-        shown: &[([f32; 4], bool)],
-        glyphs: &[([f32; 4], bool)],
-        ow: [f32; 2],
-    ) -> Result<f32, &'static str> {
-        let SlideKind::Marquee { painted_snap, .. } = sl.kind else {
-            return Err("a slide drew otherwise");
-        };
-        if !ow[0].is_finite() || ow[1] != sl.painted[1] {
-            return Err("a slide up or down");
-        }
-        let target_snap = snap_slide_px(ow[0], sl.s);
-        let total_dx = target_snap - painted_snap;
-        if !total_dx.is_finite() || total_dx.abs() >= MAX_MARQUEE_PX {
-            return Err("a marquee out of range");
-        }
-        let clip = sl.outer[0];
-        if shown[sl.shown.clone()].iter().any(|&(at, was)| {
-            shows([at[0] + total_dx, at[1], at[2] + total_dx, at[3]], clip, sl.vp) != was
-        }) {
-            return Err("a slide shows or hides something");
-        }
-        for &(q, drew) in &glyphs[sl.glyphs.clone()] {
-            let (gx0, gx1) = (q[0] + total_dx, q[2] + total_dx);
-            let out = q[1] > clip[3] || q[3] < clip[1] || gx0 > clip[2] || gx1 < clip[0];
-            if out == drew {
-                return Err("a slide shows or hides something");
-            }
-            if drew && total_dx != 0.0 && !same_sign_away_from_zero(q[0], q[2], gx0, gx1) {
-                return Err("a marquee crossed origin");
-            }
-        }
-        Ok(target_snap)
-    }
-
     /// Computes each recorded slide's pose at animation time `t` into `CyclePaint::slide_poses`,
     /// reusing its buffer with zero allocations in steady state.
     #[allow(clippy::too_many_arguments)]
@@ -691,8 +443,7 @@ impl paint_state::PaintState {
                 }
                 SlideKind::Marquee { .. } => {
                     let ow = at(sl.window)?;
-                    let target_snap = Self::marquee_pose(sl, &c.slide_shown, &c.slide_glyphs, ow)?;
-                    SlidePose::Marquee(target_snap)
+                    SlidePose::Marquee(marquee::pose(sl, &c.slide_shown, &c.slide_glyphs, ow)?)
                 }
             };
             self.keep.cycles.slide_poses.push(pose);
@@ -715,15 +466,7 @@ impl paint_state::PaintState {
                 })
             }
             SlideKind::Marquee { fade_exact, fade_text, .. } => {
-                let clip = sl.outer[0];
-                let here = &instances[range.clone()];
-                here.iter().all(|q| {
-                    q.clip == clip
-                        && (q.fade == fade_exact || (q.params[1] == KIND_GLYPH && q.fade == fade_text))
-                        && translatable_kind(q)
-                        && q.rect.iter().all(|v| v.is_finite() && v.abs() < MAX_MARQUEE_PX)
-                }) && here.iter().filter(|q| q.params[1] == KIND_GLYPH).count()
-                    == c.slide_glyphs[sl.glyphs.clone()].iter().filter(|g| g.1).count()
+                marquee::checked(sl, &instances[range], &c.slide_glyphs[sl.glyphs.clone()], fade_exact, fade_text)
             }
         };
         self.keep.cycles.slides[k].checked = Some(ok);
