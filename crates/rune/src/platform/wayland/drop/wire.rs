@@ -497,19 +497,18 @@ impl Dispatch<WlDataDevice, u32> for QueueState {
                 }
             }
             wl_data_device::Event::Enter { serial, surface, x, y, id } => {
-                let surface_id = surface.id().protocol_id();
-                // Mute self-drops while our own outgoing drag on this seat has `!within_app`.
-                let target = (!state.drag_source.mutes_drop_in(seat_name))
-                    .then(|| state.windows.token(surface_id))
-                    .flatten();
-                let offer = id.and_then(|o| {
-                    let offer_id = o.id().protocol_id();
-                    state.seats.get_mut(&seat_name).and_then(|s| s.pending.take(offer_id))
-                });
-                if state.try_app_drag_enter(seat_name, serial, surface_id, x as f32, y as f32, &offer) {
-                    return;
-                }
-                state.step_seat(seat_name, Event::Enter { serial, surface: surface_id, target, x: x as f32, y: y as f32, offer });
+                let (surface_id, x, y) = (surface.id().protocol_id(), x as f32, y as f32);
+                let offer = id.and_then(|o| state.seats.get_mut(&seat_name).and_then(|s| s.pending.take(o.id().protocol_id())));
+                if state.try_app_drag_enter(seat_name, serial, surface_id, x, y, &offer) { return; }
+                // Unowned surfaces belong to a sibling `wl_data_device` (e.g. layer-shell overlay): never reject.
+                let ev = match state.windows.token(surface_id) {
+                    None => Event::EnterForeign { offer: offer.map(|o| o.id) },
+                    Some(t) => Event::Enter {
+                        serial, surface: surface_id, x, y, offer,
+                        target: (!state.drag_source.mutes_drop_in(seat_name)).then_some(t),
+                    },
+                };
+                state.step_seat(seat_name, ev);
             }
             wl_data_device::Event::Motion { x, y, .. } => {
                 if !state.try_app_drag_motion(seat_name, x as f32, y as f32) {

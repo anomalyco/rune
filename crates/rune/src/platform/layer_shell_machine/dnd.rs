@@ -63,8 +63,9 @@ pub(crate) const fn uses_data_device_release(version: u32) -> bool {
 pub(crate) enum EnterRouting {
     /// Drag entered a different surface (another window, another overlay, or the outside catcher).
     /// Tear down any active hover on our surface and track the offer solely to destroy it on
-    /// leave/replacement — do NOT send `accept(None)` / `set_actions(None)`, which on wlroots
-    /// compositors can overwrite the sibling surface's drag acceptance.
+    /// pre-drop `leave` or replacement (keeping it past `drop` and its post-drop `leave` until
+    /// the next `enter` or teardown so wlroots does not cancel the sibling's transfer) — do NOT
+    /// send `accept(None)` / `set_actions(None)`, which overwrites the sibling's acceptance.
     ForeignSurface,
     /// Drag entered our overlay surface while overlay input is disabled or while our own outgoing
     /// `!within_app` drag is active: reject the offer explicitly on our surface.
