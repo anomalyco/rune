@@ -1,0 +1,1 @@
+- Fixed horizontal `TabStrip` viewports omitting `.scroll_margin(fade)`, so revealing a middle tab stops clear of the left and right edge fades while preserving start/end clamping in LTR and RTL (reported by @Orkunnnn, #4277).
