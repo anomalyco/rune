@@ -7,6 +7,7 @@ pub(super) mod click;
 pub(crate) mod field_lines;
 pub(crate) mod highlight_reads;
 pub(super) mod highlights;
+pub(crate) mod host;
 pub(crate) mod image_menu;
 mod link_decos;
 pub(crate) mod link_menu;

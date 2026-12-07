@@ -67,4 +67,149 @@ impl<S: 'static> Runtime<S> {
         let (core, app) = self.split();
         core.step_selection_copy(&app, job, budget)
     }
+
+    /// Clipped hit-test of window point `(window_x, window_y)` (after zoom) to an element-addressed
+    /// endpoint `(list_path, row_key, child_path, byte_offset)` inside `El::selection_group(true)`
+    /// `group` (key, key path, or full tree path). Returns `None` over no mounted virtual-list
+    /// selectable text, clipped-out text, or non-finite coordinates.
+    #[inline(always)]
+    pub fn virtual_selection_hit_test(
+        &self,
+        group: &str,
+        window_x: f32,
+        window_y: f32,
+    ) -> Option<VirtualSelectionHit> {
+        self.core().virtual_selection_hit_test(group, window_x, window_y)
+    }
+
+    /// Compares two virtual-list endpoints in document order without building unmounted rows.
+    ///
+    /// Orders distinct rows by row index, distinct `child_path`s inside a mounted row by tree
+    /// order (returning [`VirtualSelectionQuery::Unmounted`] when that row is unmounted), and
+    /// matching `(row_key, child_path)` endpoints by UTF-8 byte offset.
+    #[inline(always)]
+    pub fn compare_virtual_endpoints(
+        &self,
+        a: &VirtualSelectionEndpoint,
+        b: &VirtualSelectionEndpoint,
+    ) -> VirtualSelectionQuery<std::cmp::Ordering> {
+        self.core().compare_virtual_endpoints(a, b)
+    }
+
+    /// Clipped caret and visual line geometry for `endpoint` in window points (after zoom), with
+    /// resolved writing direction and `affinity`. Returns [`VirtualSelectionQuery::Unmounted`]
+    /// when the row key exists but is unmounted, or [`VirtualSelectionQuery::Missing`] when the
+    /// list, row key, or mounted `child_path` is gone.
+    #[inline(always)]
+    pub fn virtual_selection_endpoint_geometry(
+        &self,
+        endpoint: &VirtualSelectionEndpoint,
+        affinity: VirtualSelectionAffinity,
+    ) -> VirtualSelectionQuery<VirtualEndpointGeometry> {
+        self.core().virtual_selection_endpoint_geometry(endpoint, affinity)
+    }
+
+    /// Clipped selection highlight rectangles for `anchor..focus` in window points (after zoom),
+    /// tagging which rectangles hold the logical start/end and reporting each endpoint's mount
+    /// status (`Mounted`, `Unmounted`, or `Missing`). Never builds unmounted rows.
+    #[inline(always)]
+    pub fn virtual_selection_range_geometry(
+        &self,
+        anchor: &VirtualSelectionEndpoint,
+        focus: &VirtualSelectionEndpoint,
+    ) -> VirtualRangeGeometry {
+        self.core().virtual_selection_range_geometry(anchor, focus)
+    }
+
+    /// Sets the active host-driven selection from `anchor` to `focus` (preserving backward
+    /// selections) without changing keyboard focus and without building or pinning unmounted
+    /// virtual rows.
+    ///
+    /// Mounted endpoints are clamped to valid UTF-8 character boundaries immediately; unmounted
+    /// endpoints stay symbolic and clamp on mount or copy. Bumps
+    /// [`Self::virtual_selection_revision`] when changed.
+    #[inline(always)]
+    pub fn set_virtual_selection(
+        &mut self,
+        anchor: VirtualSelectionEndpoint,
+        focus: VirtualSelectionEndpoint,
+    ) -> bool {
+        self.core_mut().set_virtual_selection(anchor, focus)
+    }
+
+    /// Reads back the active virtual-list selection (host-driven or user-made) without building
+    /// any unmounted rows.
+    #[inline(always)]
+    pub fn virtual_selection(&self) -> Option<VirtualSelectionRange> {
+        self.core().virtual_selection()
+    }
+
+    /// Clears the active selectable selection without touching keyboard focus and stops any active
+    /// host-driven edge scroll. Returns `true` when a selection was cleared.
+    #[inline(always)]
+    pub fn clear_virtual_selection(&mut self) -> bool {
+        self.core_mut().clear_virtual_selection()
+    }
+
+    /// Pollable monotonic revision counter bumped whenever the selectable selection is set,
+    /// moved, clamped on mount, cleared, or dropped (e.g. when a `row_key` leaves the list).
+    #[inline(always)]
+    pub fn virtual_selection_revision(&self) -> u64 {
+        self.core().virtual_selection_revision()
+    }
+
+    /// Hides or shows Rune's own selectable highlight and selectable `touch_selection_snapshot()`
+    /// for selection group `group` while the host draws native selection chrome, without affecting
+    /// any focused `text_input`. Returns `true` when `group` resolved to a live selection group.
+    #[inline(always)]
+    pub fn set_virtual_selection_ui_hidden(&mut self, group: &str, hidden: bool) -> bool {
+        self.core_mut().set_virtual_selection_ui_hidden(group, hidden)
+    }
+
+    /// Whether Rune's own selectable highlight and touch selection handles are hidden for `group`.
+    #[inline(always)]
+    pub fn virtual_selection_ui_hidden(&self, group: &str) -> bool {
+        self.core().virtual_selection_ui_hidden(group)
+    }
+
+    /// Copies the text between `anchor` and `focus` (forward or reversed) in the same virtual list
+    /// without modifying the active selection or keyboard focus.
+    ///
+    /// Uses an enclosing `El::virtual_document_copy` provider when applicable; otherwise builds
+    /// unmounted rows on demand bounded by Rune's copy limits with UTF-8 char-boundary clamping.
+    #[inline(always)]
+    pub fn virtual_selection_text(
+        &self,
+        anchor: &VirtualSelectionEndpoint,
+        focus: &VirtualSelectionEndpoint,
+    ) -> Option<String> {
+        let (core, app) = self.split();
+        core.virtual_selection_text(&app, anchor, focus)
+    }
+
+    /// Feeds a host handle drag point (in window points, after zoom) for selection group `group`
+    /// into Rune's edge-scroll pump without mutating the selection. Returns the pump status and
+    /// consumes any scroll delta accumulated since the previous update/stop.
+    #[inline(always)]
+    pub fn virtual_selection_edge_scroll_update(
+        &mut self,
+        group: &str,
+        window_x: f32,
+        window_y: f32,
+    ) -> VirtualEdgeScrollStatus {
+        self.core_mut()
+            .virtual_selection_edge_scroll_update(group, window_x, window_y)
+    }
+
+    /// Non-destructive snapshot of the host edge-scroll pump and accumulated scroll delta.
+    #[inline(always)]
+    pub fn virtual_selection_edge_scroll_status(&self) -> VirtualEdgeScrollStatus {
+        self.core().virtual_selection_edge_scroll_status()
+    }
+
+    /// Stops host-driven edge scrolling (call when the native handle drag releases).
+    #[inline(always)]
+    pub fn virtual_selection_edge_scroll_stop(&mut self) {
+        self.core_mut().virtual_selection_edge_scroll_stop();
+    }
 }

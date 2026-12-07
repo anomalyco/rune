@@ -199,6 +199,7 @@ impl RuntimeCore {
 
     /// The selection's focus comes before its anchor.
     pub(in crate::runtime) fn selection_backward(&self) -> bool {
+        if self.is_host_selection() { return self.host_selection_backward(); }
         let Some(h) = self.selection_holder_end() else { return false };
         match self.focus_holder_end(h) {
             Some(f) if f != h => self.tree_order(f) < self.tree_order(h),

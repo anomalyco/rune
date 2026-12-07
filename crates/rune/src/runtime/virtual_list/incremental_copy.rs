@@ -73,6 +73,15 @@ pub struct SelectionCopyResult {
 }
 
 impl SelectionCopyResult {
+    pub(in crate::runtime::selection) fn new(
+        text: String,
+        html: Option<String>,
+        selection: TextSelection,
+        row_limit_reached: bool,
+        byte_limit_reached: bool,
+    ) -> Self {
+        Self { text, html, selection, row_limit_reached, byte_limit_reached }
+    }
     /// Plain text to place on the clipboard (from an enclosing `El::selection_copy` hook or
     /// `El::virtual_document_copy` provider when one answered, else `self.selection().text()`).
     pub fn text(&self) -> &str { &self.text }
@@ -146,7 +155,7 @@ impl VirtualSpanState {
     }
 }
 
-enum JobMode { Immediate, VirtualSpan(VirtualSpanState), Done }
+enum JobMode { Immediate, VirtualSpan(VirtualSpanState), HostVirtual(Box<crate::runtime::selection::host::HostCopyState>), Done }
 
 /// Opaque pull-based incremental copy job returned by
 /// [`Runtime::begin_selection_copy`](crate::Runtime::begin_selection_copy).
@@ -188,6 +197,7 @@ impl SelectionCopyJob {
     pub fn progress(&self) -> SelectionCopyProgress {
         match &self.mode {
             JobMode::VirtualSpan(st) => st.progress(),
+            JobMode::HostVirtual(st) => st.progress(),
             JobMode::Immediate | JobMode::Done => SelectionCopyProgress {
                 rows_processed: 0, total_rows: 0, unbuilt_rows_built: 0, bytes_collected: 0,
             },
@@ -256,6 +266,18 @@ impl RuntimeCore {
     /// Starts an incremental copy job for the active non-empty `El::selectable` selection without
     /// building any unmounted virtual rows.
     pub(crate) fn begin_selection_copy(&self) -> Option<SelectionCopyJob> {
+        if self.is_host_selection() {
+            let st = self.begin_host_selection_copy()?;
+            return Some(SelectionCopyJob {
+                first_id: EndpointId::Mounted { path: String::new(), byte: 0 },
+                last_id: EndpointId::Mounted { path: String::new(), byte: 0 },
+                doc_copy_revision: None,
+                checked_doc_copy: false,
+                max_unbuilt_rows: MAX_VIRTUAL_COPY_ROWS,
+                max_bytes: MAX_VIRTUAL_COPY_BYTES,
+                mode: JobMode::HostVirtual(Box::new(st)),
+            });
+        }
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let sel = self.edit.selectable.phase.selection()?;
@@ -338,6 +360,12 @@ impl RuntimeCore {
         if matches!(job.mode, JobMode::Done) {
             return SelectionCopyStep::Invalidated(SelectionCopyInvalidated::Finished);
         }
+        let (max_unbuilt_host, max_bytes_host) = (job.max_unbuilt_rows, job.max_bytes);
+        if let JobMode::HostVirtual(st) = &mut job.mode {
+            let (step, done) = self.step_host_selection_copy(app, st, budget, max_unbuilt_host, max_bytes_host);
+            if done { job.mode = JobMode::Done; }
+            return step;
+        }
         // Check virtual keys and document-copy revision first so a mutation followed by
         // `prune_text_selection()` still reports `VirtualKeysChanged` instead of `SelectionCleared`.
         let expected_doc_rev = job.doc_copy_revision;
@@ -387,7 +415,7 @@ impl RuntimeCore {
                     return SelectionCopyStep::Invalidated(why);
                 }
             },
-            JobMode::Immediate | JobMode::Done => unreachable!(),
+            JobMode::Immediate | JobMode::HostVirtual(_) | JobMode::Done => unreachable!(),
         };
         if !finished {
             return SelectionCopyStep::Pending(job.progress());

@@ -90,39 +90,33 @@ pub(in crate::runtime) enum HandleDrag {
         pos: (f32, f32),
     },
     /// Dragging `Start` or `End` of an `El::selectable` selection.
-    Selectable {
-        handle: Handle,
-        /// Last drag point in view points (fed to `edge_scroll`).
-        pos: (f32, f32),
-    },
+    Selectable { handle: Handle, pos: (f32, f32) },
+    /// Host-driven handle drag inside `group_path`: pumps `edge_scroll` without mutating selection.
+    Host { group_path: String, pos: (f32, f32) },
 }
 
 impl HandleDrag {
     #[inline]
-    pub(in crate::runtime) fn is_active(&self) -> bool {
-        !matches!(self, Self::Idle)
-    }
-
+    pub(in crate::runtime) fn is_active(&self) -> bool { !matches!(self, Self::Idle) }
     #[inline]
     pub(in crate::runtime) fn pos(&self) -> Option<(f32, f32)> {
         match *self {
             Self::Idle => None,
-            Self::Field { pos, .. } | Self::Selectable { pos, .. } => Some(pos),
+            Self::Field { pos, .. } | Self::Selectable { pos, .. } | Self::Host { pos, .. } => Some(pos),
         }
     }
-
     #[inline]
     pub(in crate::runtime) fn field_path(&self) -> Option<&str> {
-        match self {
-            Self::Field { path, .. } => Some(path.as_str()),
-            Self::Idle | Self::Selectable { .. } => None,
-        }
+        match self { Self::Field { path, .. } => Some(path.as_str()), _ => None }
     }
-
     #[inline]
-    pub(in crate::runtime) fn is_selectable(&self) -> bool {
-        matches!(self, Self::Selectable { .. })
+    pub(in crate::runtime) fn host_group_path(&self) -> Option<&str> {
+        match self { Self::Host { group_path, .. } => Some(group_path.as_str()), _ => None }
     }
+    #[inline]
+    pub(in crate::runtime) fn is_host(&self) -> bool { matches!(self, Self::Host { .. }) }
+    #[inline]
+    pub(in crate::runtime) fn is_selectable(&self) -> bool { matches!(self, Self::Selectable { .. }) }
 }
 
 /// Next UTF-8 char boundary strictly after `byte` in `text`, or `None` at end.
@@ -272,6 +266,7 @@ impl RuntimeCore {
     }
 
     fn selectable_touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
+        if self.is_selection_ui_hidden() { return None; }
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let sel = self.edit.selectable.phase.selection()?;
@@ -396,7 +391,7 @@ impl RuntimeCore {
         }
     }
 
-    fn node_visible_clip(&self, i: usize, extra: Option<[f32; 4]>) -> [f32; 4] {
+    pub(super) fn node_visible_clip(&self, i: usize, extra: Option<[f32; 4]>) -> [f32; 4] {
         let viewport = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let mut clip = if self.tree.built && self.paint.inh_scratch.len() == self.tree.nodes.len() {
             intersect(self.screen_clip_of_parent(Some(i)).map(|v| v / self.env.scale), viewport)
@@ -524,7 +519,7 @@ impl RuntimeCore {
         let zoom = self.host.zoom.k.max(1e-4);
         let (x, y) = (window_x / zoom, window_y / zoom);
         match &mut self.edit.handle_drag {
-            HandleDrag::Idle => return false,
+            HandleDrag::Idle | HandleDrag::Host { .. } => return false,
             HandleDrag::Field { pos, .. } | HandleDrag::Selectable { pos, .. } => *pos = (x, y),
         }
         let changed = match &self.edit.handle_drag {
@@ -538,7 +533,7 @@ impl RuntimeCore {
                 }
                 changed
             }
-            HandleDrag::Idle => false,
+            HandleDrag::Idle | HandleDrag::Host { .. } => false,
         };
         self.edge_scroll_moved(x, y);
         changed
@@ -725,6 +720,7 @@ impl RuntimeCore {
             false
         };
         if changed {
+            self.edit.selectable.bump_revision();
             self.seal_between();
         }
         changed

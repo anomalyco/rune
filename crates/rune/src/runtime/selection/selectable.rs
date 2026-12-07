@@ -292,6 +292,7 @@ impl RuntimeCore {
     /// Every text the selection covers with its selected bytes, in tree order, none empty.
     pub(in crate::runtime) fn selection_ranges(&self) -> Vec<(usize, usize, usize)> {
         use virtual_selection::EndRef;
+        if self.is_host_selection() { return self.host_selection_ranges(); }
         let Some(h) = self.selection_holder_end() else { return Vec::new() };
         let Some(f) = self.focus_holder_end(h) else { return Vec::new() };
         let Some(sel) = self.edit.selectable.phase.selection() else { return Vec::new() };
@@ -360,6 +361,9 @@ impl RuntimeCore {
     /// 4 MiB of UTF-8 text; past either cap, collection stops building further unbuilt rows and
     /// truncates the returned string on a character boundary.
     pub(crate) fn selected_text(&self, app: &dyn ViewDriver) -> Option<String> {
+        if self.is_host_selection() {
+            return self.collect_host_selection(app, None).map(|s| s.text);
+        }
         if self.selection_spans_unmounted() {
             return self.collect_virtual_selection(app, None).map(|s| s.text);
         }
@@ -369,6 +373,14 @@ impl RuntimeCore {
 
     /// The selection as [`Tx::text_selection`] reads it, `None` with nothing selected.
     pub(crate) fn selection(&self, app: &dyn ViewDriver) -> Option<TextSelection> {
+        if self.is_host_selection() {
+            if let Some(lazy) = self.lazy_virtual_selection().filter(LazyVirtualSelection::has_provider)
+                && let Some(sel) = lazy.try_provider_selection()
+            {
+                return Some(sel);
+            }
+            return self.collect_host_selection(app, None);
+        }
         if self.selection_spans_unmounted() {
             if let Some(lazy) = self.lazy_virtual_selection().filter(LazyVirtualSelection::has_provider)
                 && let Some(sel) = lazy.try_provider_selection()
@@ -411,6 +423,9 @@ impl RuntimeCore {
     /// the selection when it answers, with its [`El::selection_copy_html`] when it has one (else
     /// the drawn text's HTML, as before), else the text as drawn and its HTML.
     pub(crate) fn copy_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
+        if self.is_host_selection() {
+            return self.copy_host_content(app);
+        }
         if let Some(text) = self.try_virtual_document_copy() {
             return Some((text, None));
         }
@@ -486,7 +501,21 @@ impl RuntimeCore {
         self.edit.selectable.goal_x = None;
         self.edit.selectable.affinity = parley::Affinity::Downstream;
         self.cancel_pending_caret();
+        let before = self.edit.selectable.phase.selection().map(|s| {
+            (s.path.clone(), s.anchor, s.focus, s.far.as_ref().map(|f| f.path.clone()))
+        });
         let effects = phase::step(&mut self.edit.selectable.phase, event);
+        let after = self.edit.selectable.phase.selection().map(|s| {
+            (s.path.as_str(), s.anchor, s.focus, s.far.as_ref().map(|f| f.path.as_str()))
+        });
+        let same = match (&before, &after) {
+            (None, None) => true,
+            (Some((bp, ba, bf, bfar)), Some((ap, aa, af, afar))) => {
+                bp.as_str() == *ap && *ba == *aa && *bf == *af && bfar.as_deref() == *afar
+            }
+            _ => false,
+        };
+        if !same { self.edit.selectable.bump_revision(); }
         self.carry_select(effects);
     }
 
@@ -555,7 +584,7 @@ impl RuntimeCore {
     /// none does. Text clipped out of sight can lie under the words that show (a folded part
     /// above them, or the hidden lines of a long folded prompt), and a drag that reached it
     /// selected everything between it and the press.
-    fn shown_box(&self, j: usize) -> Option<[f32; 4]> {
+    pub(in crate::runtime) fn shown_box(&self, j: usize) -> Option<[f32; 4]> {
         if self.is_text_hidden(j) { return None; }
         let r = self.drawn_box(j);
         if !self.tree.built || self.paint.inh_scratch.len() != self.tree.nodes.len() {
@@ -615,6 +644,7 @@ impl RuntimeCore {
             phase::Reach::Far { path: &n.path, content: n.text.as_ref().map_or("", |t| t.content_str()) }
         };
         let effects = phase::step(&mut self.edit.selectable.phase, phase::Event::Drag { anchor, focus, reach });
+        if !effects.is_empty() { self.edit.selectable.bump_revision(); }
         self.carry_select(effects);
     }
 

@@ -171,7 +171,7 @@ fn walk_row_el<'a>(
     }
 }
 
-pub(super) fn offscreen_piece(t: &OffscreenText, range: Range<usize>, base: Option<&str>) -> SelectedText {
+pub(in crate::runtime::selection) fn offscreen_piece(t: &OffscreenText, range: Range<usize>, base: Option<&str>) -> SelectedText {
     let path = match base {
         Some(b) if b == t.path => String::new(),
         Some(b) => t.path.strip_prefix(b).and_then(|p| p.strip_prefix('/')).unwrap_or(&t.path).to_owned(),
@@ -375,8 +375,8 @@ impl RuntimeCore {
 
     /// Updates the selection's `anchor_end` and far `end`, and each list's pins.
     pub(crate) fn sync_selection_pins(&mut self) {
-        let Some(sel) = self.edit.selectable.phase.selection() else {
-            // With nothing selected nothing lies between its ends.
+        let Some(sel) = self.edit.selectable.phase.selection().filter(|s| !s.host_owned) else {
+            // Empty or host-owned (symbolic unmounted endpoints are never pinned per commit).
             self.edit.selectable.mounted_between.clear();
             for v in self.commit.virtuals.values_mut() {
                 v.selection.pins.sync(PinsEvent::Clear);
@@ -561,6 +561,7 @@ impl RuntimeCore {
 
     /// True when the current selection is non-empty (mounted or offscreen).
     pub(crate) fn has_nonempty_selection(&self) -> bool {
+        if self.is_host_selection() { return self.has_nonempty_host_selection(); }
         let Some(h) = self.selection_holder_end() else { return false };
         let Some(f) = self.focus_holder_end(h) else { return false };
         if h == f {
@@ -574,6 +575,7 @@ impl RuntimeCore {
 
     /// True when the selection touches any offscreen/unbuilt virtual row.
     pub(crate) fn selection_spans_unmounted(&self) -> bool {
+        if self.is_host_selection() { return self.host_selection_spans_unmounted(); }
         let Some(h) = self.selection_holder_end() else { return false };
         let Some(f) = self.focus_holder_end(h) else { return false };
         if matches!(h, EndRef::Offscreen(..)) || matches!(f, EndRef::Offscreen(..)) {
@@ -672,9 +674,8 @@ impl RuntimeCore {
     /// True when the active selection spans unmounted rows of at least one virtual list that opted
     /// into `El::virtual_selection_skip_eager(true)`.
     pub(crate) fn selection_skips_eager_collection(&self) -> bool {
-        if !self.selection_spans_unmounted() {
-            return false;
-        }
+        if !self.selection_spans_unmounted() { return false; }
+        if self.is_host_selection() { return true; }
         let Some(h) = self.selection_holder_end() else { return false };
         let Some(f) = self.focus_holder_end(h) else { return false };
         for end in [h, f] {
@@ -719,6 +720,7 @@ impl RuntimeCore {
     /// After a commit: drop a selection whose texts went away, stopped being selectable or
     /// changed what it selected, or whose texts between its ends changed.
     pub(crate) fn prune_text_selection(&mut self) {
+        if self.is_host_selection() { self.prune_host_selection(); return; }
         if self.edit.selectable.phase.selection().is_none() { return; }
         let mut rebind = false;
         if self.selection_holder_end().is_none()
