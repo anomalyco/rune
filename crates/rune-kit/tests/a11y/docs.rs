@@ -103,6 +103,71 @@ fn markdown_reads_as_a_document() {
 }
 
 #[test]
+fn markdown_headings_expose_all_six_a11y_levels() {
+    const HEADINGS_DOC: &str = "# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n";
+    let parsed = rune_kit::markdown::parse(HEADINGS_DOC);
+    let levels: Vec<u8> = parsed
+        .iter()
+        .map(|b| match b {
+            rune_kit::markdown::Block::Heading(level, _) => *level,
+            other => panic!("expected heading block, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(levels, [1, 2, 3, 4, 5, 6]);
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let src = s.chosen.as_deref().unwrap_or(HEADINGS_DOC);
+        col().w(600.0).child(Markdown::new(src).build(&kit()).key("doc"))
+    }
+    let mut rt = mount(App::default(), view);
+    let tree = rt.accessibility_json();
+    let headings = with_role(&tree, "heading");
+    assert_eq!(
+        headings.iter().map(|h| (h["name"].as_str().unwrap(), h["level"].as_u64().unwrap())).collect::<Vec<_>>(),
+        [("One", 1), ("Two", 2), ("Three", 3), ("Four", 4), ("Five", 5), ("Six", 6)],
+    );
+
+    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
+    let mirror_headings: Vec<(&str, u64)> = mirror
+        .iter()
+        .filter(|v| v["k"] == "heading")
+        .map(|v| (v["t"].as_str().unwrap(), v["l"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        mirror_headings,
+        [("One", 1), ("Two", 2), ("Three", 3), ("Four", 4), ("Five", 5), ("Six", 6)],
+    );
+
+    let k = kit();
+    let elems = rt.elements();
+    let by_key = |key: &str| elems.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+    for (idx, key) in ["b0", "b1", "b2", "b3", "b4", "b5"].iter().enumerate() {
+        let info = by_key(key);
+        assert_eq!(info.level, Some((idx + 1) as u32), "{key} exposes element level");
+        let want_color = if idx >= 3 { k.c.text_muted } else { k.c.text_base };
+        assert_eq!(info.text_color, Some(want_color), "{key} keeps level 1..=3 text / 4+ muted colour");
+    }
+    let h4 = by_key("b3");
+    let h5 = by_key("b4");
+    let h6 = by_key("b5");
+    assert!((h5.rect[3] - h4.rect[3]).abs() < 0.01, "h5 shares h4 height/font slot");
+    assert!((h6.rect[3] - h4.rect[3]).abs() < 0.01, "h6 shares h4 height/font slot");
+    let gap_4_5 = h5.rect[1] - (h4.rect[1] + h4.rect[3]);
+    let gap_5_6 = h6.rect[1] - (h5.rect[1] + h5.rect[3]);
+    assert!((gap_5_6 - gap_4_5).abs() < 0.01, "h5 and h6 share h4 margin slot");
+
+    // Changing only the heading level (#### -> ##### -> ######) invalidates memoized output.
+    for (src, want_level) in [("#### Same\n", 4u64), ("##### Same\n", 5u64), ("###### Same\n", 6u64)] {
+        rt.update(|s, _| s.chosen = Some(src.to_owned()));
+        rt.frame(1.0 / 60.0);
+        let updated_tree = rt.accessibility_json();
+        let updated = with_role(&updated_tree, "heading");
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0]["level"].as_u64(), Some(want_level), "{src:?} should update a11y level");
+    }
+}
+
+#[test]
 fn markdown_ordered_lists_expose_markers_list_style_nesting_and_web_ol_tags() {
     const LISTS_DOC: &str = "1. First
 2. Second
