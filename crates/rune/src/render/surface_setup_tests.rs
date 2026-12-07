@@ -250,3 +250,26 @@ fn device_and_surface_setup_fallbacks_emit_structured_diagnostics() {
         assert_eq!(d.window(), None);
     }
 }
+
+#[test]
+fn should_refresh_stale_instance_retries_once_when_unpinned_and_not_oom() {
+    use super::should_refresh_stale_instance;
+
+    for kind in [
+        Failure::DeviceCreate,
+        Failure::DeviceLost,
+        Failure::SurfaceCreate,
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+    ] {
+        assert!(
+            should_refresh_stale_instance(false, false, kind, false),
+            "stale unpinned instance should refresh once for {kind:?}"
+        );
+    }
+    assert!(!should_refresh_stale_instance(false, false, Failure::OutOfMemory, false));
+    assert!(!should_refresh_stale_instance(true, false, Failure::DeviceCreate, false));
+    assert!(!should_refresh_stale_instance(false, true, Failure::DeviceCreate, false));
+    assert!(!should_refresh_stale_instance(false, false, Failure::DeviceCreate, true));
+}

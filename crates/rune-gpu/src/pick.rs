@@ -320,8 +320,13 @@ mod dxgi {
     pub(super) fn pick(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, presented: bool) -> Option<Result<(Pick, usize), String>> {
         // SAFETY: wgpu's DX12 instance, borrowed for this call.
         let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
-        // SAFETY: a DXGI factory and its adapters, asked for their descriptions.
-        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+        // SAFETY: borrow the instance's own `IDXGIFactory4` (inherits `IDXGIFactory1`) so
+        // every exposed adapter's LUID exists in the exact factory snapshot `Surface::configure`
+        // passes to `CreateSwapChainForComposition` / `CreateSwapChainForHwnd`. A separate
+        // `CreateDXGIFactory1` call races with driver reinstalls and display changes, yielding a
+        // post-reset LUID unknown to the surface's factory (triggering a null `CDXGIAdapter*`
+        // dereference at `[NULL + 0x2B4]` in Windows 11 `dxgi!InternalGetAdapterDesc`).
+        let factory = unsafe { hal.raw_factory4() };
         let all: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = (0..)
             .map_while(|i| {
                 // SAFETY: `factory` is a live `IDXGIFactory1`; out-of-range `i` returns `DXGI_ERROR_NOT_FOUND`.
@@ -445,8 +450,9 @@ mod dxgi {
     pub(super) fn pick_software(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Option<Result<Pick, String>> {
         // SAFETY: wgpu's DX12 instance, borrowed for this call.
         let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
-        // SAFETY: a DXGI factory and its adapters, asked for their descriptions.
-        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+        // SAFETY: borrow the instance's own `IDXGIFactory4` so the WARP adapter's LUID comes
+        // from the same DXGI factory snapshot used by `Surface::configure`.
+        let factory = unsafe { hal.raw_factory4() };
         let software: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = (0..)
             .map_while(|i| {
                 // SAFETY: `factory` is a live `IDXGIFactory1`; out-of-range `i` returns `DXGI_ERROR_NOT_FOUND`.

@@ -202,6 +202,20 @@ impl super::Instance {
         adapter: &Dxgi::IDXGIAdapter1,
     ) -> Option<crate::ExposedAdapter<super::Api>> {
         use windows::core::Interface as _;
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        if unsafe {
+            self.factory
+                .EnumAdapterByLuid::<Dxgi::IDXGIAdapter>(desc.AdapterLuid)
+        }
+        .is_err()
+        {
+            log::warn!(
+                "Skipping DXGI adapter LUID ({:#x}, {:#x}) absent from instance factory",
+                desc.AdapterLuid.HighPart,
+                desc.AdapterLuid.LowPart,
+            );
+            return None;
+        }
         if !auxil::dxgi::factory::should_keep_adapter(adapter) {
             return None;
         }
