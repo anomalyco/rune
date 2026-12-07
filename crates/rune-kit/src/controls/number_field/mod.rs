@@ -63,6 +63,7 @@ pub struct NumberField {
     decimals: Option<u8>,
     fixed_decimals: bool,
     allow_empty: bool,
+    decimal_separator: char,
     label: Option<String>,
     description: Option<String>,
     placeholder: String,
@@ -111,6 +112,7 @@ impl NumberField {
             decimals: None,
             fixed_decimals: false,
             allow_empty: true,
+            decimal_separator: '.',
             label: None,
             description: None,
             placeholder: String::new(),
@@ -148,7 +150,8 @@ impl NumberField {
     }
 
     /// Installs a non-generic [`NumberFieldCodec`] for exact (non-`f64`) values. Takes precedence
-    /// over `min`, `max`, `step`, `page_step`, `decimals`, `fixed_decimals`, and `allow_empty`.
+    /// over `min`, `max`, `step`, `page_step`, `decimals`, `fixed_decimals`, `allow_empty`, and
+    /// `decimal_separator`.
     pub fn codec(mut self, codec: impl NumberFieldCodec + 'static) -> Self {
         self.codec = Some(Rc::new(codec));
         self
@@ -217,6 +220,16 @@ impl NumberField {
     /// When `false`, committing an empty field restores the last accepted value.
     pub fn allow_empty(mut self, allow: bool) -> Self {
         self.allow_empty = allow;
+        self
+    }
+
+    /// Sets the decimal separator character used when formatting, stepping, scrubbing, and
+    /// committing, while accepting either the configured separator or `'.'` (at most one total)
+    /// during draft and commit parsing. Default `'.'`.
+    ///
+    /// ASCII digits, signs (`'+'`, `'-'`), whitespace, and control characters fall back to `'.'`.
+    pub fn decimal_separator(mut self, sep: char) -> Self {
+        self.decimal_separator = sep;
         self
     }
 
@@ -463,6 +476,7 @@ impl NumberField {
             .step(self.step)
             .fixed_decimals(self.fixed_decimals)
             .allow_empty(self.allow_empty)
+            .decimal_separator(self.decimal_separator)
             .invalid(self.invalid)
             .read_only(self.read_only)
             .disabled(disabled)
