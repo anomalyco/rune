@@ -482,3 +482,250 @@ fn pixels_update_rects_invalidates_paint_keep_and_resumes_copying() {
     assert_same(&copy, &fresh, "after resize update_rects");
     assert_eq!(strict.paint_keep_mismatches(), 0);
 }
+
+#[test]
+fn keep_check_suppresses_pixels_toctou_without_masking_genuine_mismatches() {
+    struct State {
+        steady: Pixels,
+        stream: Pixels,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .padding(8.0)
+            .gap(8.0)
+            .child(el().key("spinner").size(12.0, 12.0).fill(Color::WHITE).looping(LoopSpec::rotation(1.0)))
+            .child(
+                row()
+                    .key("panel")
+                    .gap(8.0)
+                    .on_press(|_: &mut State| {})
+                    .child(el().key("steady").size(16.0, 16.0).pixels(&s.steady))
+                    .child(el().key("stream").size(24.0, 16.0).pixels_fit(&s.stream, SurfaceFit::Fit)),
+            )
+    }
+
+    let dt = 1.0 / 60.0;
+    let steady = solid_pixels(4, 4, [20, 40, 60, 255]);
+    let mut fb = [255, 0, 0, 255].repeat(4 * 4);
+    let stream = Pixels::from_rgba(4, 4, fb.clone());
+    let mut rt = Runtime::new(
+        State { steady: steady.clone(), stream: stream.clone() },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().track_marks = true;
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.frame(dt);
+
+    let panel = idx(&rt, "panel");
+    let run_check_expect_clean = |rt: &mut Runtime<State>, label: &str, expect_inst_diff: bool| {
+        let o = rt.core().paint.keep.old[panel] as usize;
+        let (now, was) = (rt.core().paint.keep.recs[panel], rt.core().paint.keep.prev[o]);
+        let now_imgs = now.images[0] as usize..now.images[1] as usize;
+        let was_imgs = was.images[0] as usize..was.images[1] as usize;
+        assert_ne!(
+            rt.core().paint.keep.images[now_imgs],
+            rt.core().paint.keep.prev_images[was_imgs.clone()],
+            "{label}: expected held images to differ",
+        );
+        assert!(
+            !rt.core().paint.keep.prev_images[was_imgs].iter().all(|h| rt.core().images.can_hold(h)),
+            "{label}: expected can_hold to fail after generation moved",
+        );
+        let bytes = bytemuck::cast_slice::<Instance, u8>;
+        let inst_diff = bytes(&rt.core().instances[now.inst[0] as usize..now.inst[1] as usize])
+            != bytes(&rt.core().paint.keep.instances[was.inst[0] as usize..was.inst[1] as usize]);
+        assert_eq!(inst_diff, expect_inst_diff, "{label}: unexpected instance diff state");
+
+        // Simulate the TOCTOU: `keep_or_paint` accepted `can_hold` before the worker mutated
+        // `stream`, then the fresh debug paint ran and saw the newer generation.
+        rt.core_mut().paint.keep.verify[panel] = o as u32;
+        rt.core_mut().paint.keep.verify_shift[panel] = None;
+        rt.core_mut().keep_check(panel);
+        assert_eq!(rt.paint_keep_mismatches(), 0, "{label}: false-positive mismatch");
+    };
+
+    // 1. Same-size Pixels::set between can_hold and fresh paint (`held images` only).
+    stream.set(4, 4, [0, 255, 0, 255].repeat(16));
+    rt.frame(dt);
+    run_check_expect_clean(&mut rt, "same-size set", false);
+
+    // 2. Same-size Pixels::update_rects between can_hold and fresh paint (`held images` only).
+    rt.frame(dt);
+    fb[0..4].copy_from_slice(&[10, 200, 30, 255]);
+    stream.update_rects(4, 4, &fb, &[[0, 0, 1, 1]]);
+    rt.frame(dt);
+    run_check_expect_clean(&mut rt, "same-size update_rects", false);
+
+    // 3. Dimension-changing Pixels::set (`instances` + `held images`).
+    rt.frame(dt);
+    stream.set(8, 4, [0, 0, 255, 255].repeat(32));
+    rt.frame(dt);
+    run_check_expect_clean(&mut rt, "dimension change set", true);
+
+    // 4. Clearing Pixels to empty with track_marks enabled (`instances` + `marks` + `held images`).
+    rt.frame(dt);
+    stream.set(0, 0, Vec::new());
+    rt.frame(dt);
+    run_check_expect_clean(&mut rt, "clear to empty", true);
+
+    // Restore steady state so `can_hold` is true again.
+    stream.set(4, 4, [255, 255, 0, 255].repeat(16));
+    rt.frame(dt);
+    rt.frame(dt);
+
+    // 5. Genuine `held images` mismatch while `can_hold` is STILL true must still fail/panic.
+    let o = rt.core().paint.keep.old[panel] as usize;
+    let was_imgs = rt.core().paint.keep.prev[o].images[0] as usize..rt.core().paint.keep.prev[o].images[1] as usize;
+    assert!(rt.core().paint.keep.prev_images[was_imgs].iter().all(|h| rt.core().images.can_hold(h)));
+    let saved_now_end = rt.core().paint.keep.recs[panel].images[1];
+    rt.core_mut().paint.keep.recs[panel].images[1] -= 1;
+    rt.core_mut().paint.keep.verify[panel] = o as u32;
+    rt.core_mut().paint.keep.verify_shift[panel] = None;
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.core_mut().keep_check(panel);
+    }))
+    .expect_err("genuine held-images mismatch with valid can_hold must panic in strict mode");
+    let msg = err.downcast_ref::<String>().map_or("", String::as_str);
+    assert!(msg.contains("held images"), "unexpected panic message: {msg}");
+    assert_eq!(rt.paint_keep_mismatches(), 1);
+    rt.core_mut().paint.keep.recs[panel].images[1] = saved_now_end;
+
+    // 6. Genuine `instances` mismatch when fresh paint placed the OLD generation (`held images`
+    //    matches), even if a worker bumps `stream` *after* paint finishes, must still report.
+    rt.core_mut().paint.keep.allow_check_mismatch = true;
+    let inst_idx = rt.core().paint.keep.recs[panel].inst[0] as usize;
+    let saved_rect = rt.core().instances[inst_idx].rect;
+    rt.core_mut().instances[inst_idx].rect[0] += 1.0;
+    stream.set(4, 4, [123, 45, 67, 255].repeat(16));
+    rt.core_mut().keep_check(panel);
+    assert_eq!(rt.paint_keep_mismatches(), 2, "pure instances mismatch must not be masked by post-paint set");
+    rt.core_mut().instances[inst_idx].rect = saved_rect;
+
+    // 7. Genuine non-image mismatch (`hits`) alongside a concurrent `Pixels::set` must still report.
+    rt.frame(dt);
+    rt.frame(dt);
+    stream.set(4, 4, [90, 80, 70, 255].repeat(16));
+    rt.frame(dt);
+    let o = rt.core().paint.keep.old[panel] as usize;
+    let hit_idx = rt.core().paint.keep.recs[panel].hits[0] as usize;
+    rt.core_mut().hit.hits[hit_idx].1[0] += 2.0;
+    rt.core_mut().paint.keep.verify[panel] = o as u32;
+    rt.core_mut().paint.keep.verify_shift[panel] = None;
+    rt.core_mut().keep_check(panel);
+    assert_eq!(rt.paint_keep_mismatches(), 3, "non-image hits mismatch must not be masked by Pixels race");
+}
+
+#[test]
+fn scroll_shifted_check_suppresses_pixels_toctou_and_keeps_genuine_mismatch() {
+    struct State {
+        steady: Pixels,
+        stream: Pixels,
+    }
+    const ROW_H: f32 = 32.0;
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = (0..30).map(|i| {
+            let px = if i == 10 { &s.stream } else { &s.steady };
+            row()
+                .key(format!("r{i}"))
+                .w_full()
+                .h(ROW_H)
+                .child(el().key(format!("img{i}")).size(20.0, 20.0).pixels_fit(px, SurfaceFit::Fit))
+        });
+        col()
+            .w_full()
+            .h_full()
+            .child(col().key("list").w_full().h(240.0).scroll(ScrollSpec { stick_bottom: false }).children(rows))
+    }
+
+    let dt = 1.0 / 60.0;
+    let steady = solid_pixels(4, 4, [40, 120, 220, 255]);
+    let stream = solid_pixels(4, 4, [220, 80, 40, 255]);
+    let mut rt = Runtime::new(
+        State { steady, stream: stream.clone() },
+        view,
+        (240.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_y("list", 8.0 * ROW_H));
+    for _ in 0..4 {
+        rt.frame(dt);
+    }
+
+    // Scroll by a uniform integer offset to capture the exact `ShiftPlan` for row 10.
+    let r10 = idx(&rt, "r10");
+    rt.update(|_, tx| tx.scroll_to_y("list", 8.0 * ROW_H + 8.0));
+    rt.frame(dt);
+    let plan = rt.core().paint.keep.verify_shift[r10].expect("row 10 should have a visible ShiftPlan");
+    assert!(plan.mode == shift::ShiftMode::Visible);
+
+    // Same-delta scroll with a simulated mid-paint `Pixels::set` resize must not report.
+    stream.set(8, 4, [80, 220, 80, 255].repeat(32));
+    rt.update(|_, tx| tx.scroll_to_y("list", 8.0 * ROW_H + 16.0));
+    rt.frame(dt);
+    let o = rt.core().paint.keep.old[r10] as usize;
+    shift::check_shifted(rt.core_mut(), r10, o, plan);
+    assert_eq!(rt.core().paint.keep.verify_mismatches, 0);
+
+    // Steady scroll with a genuine `held images` mismatch (can_hold still true) must still report.
+    rt.update(|_, tx| tx.scroll_to_y("list", 8.0 * ROW_H + 24.0));
+    rt.frame(dt);
+    let o = rt.core().paint.keep.old[r10] as usize;
+    rt.core_mut().paint.keep.allow_check_mismatch = true;
+    rt.core_mut().paint.keep.recs[r10].images[1] -= 1;
+    shift::check_shifted(rt.core_mut(), r10, o, plan);
+    assert_eq!(rt.core().paint.keep.verify_mismatches, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn threaded_pixels_updates_produce_zero_paint_keep_mismatches() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let px = Pixels::from_rgba(16, 16, [0, 0, 0, 255].repeat(16 * 16));
+    let worker_px = px.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let mut s = 1u8;
+        let mut buf = vec![0u8; 16 * 16 * 4];
+        while !worker_stop.load(Ordering::Relaxed) {
+            buf.fill(s);
+            if s.is_multiple_of(16) {
+                worker_px.set(8, 16, vec![s; 8 * 16 * 4]);
+            } else {
+                let recycled = worker_px.replace(16, 16, buf);
+                buf = if recycled.len() == 16 * 16 * 4 { recycled } else { vec![0u8; 16 * 16 * 4] };
+            }
+            s = s.wrapping_add(1);
+        }
+    });
+
+    let view = |p: &Pixels, _: &mut Cx<Pixels>| {
+        col()
+            .child(text("Preview"))
+            .child(el().w(64.0).h(64.0).pixels_fit(p, SurfaceFit::Fit))
+    };
+    let mut rt = Runtime::new(px, view, (200.0, 120.0), Env::default());
+    rt.set_paint_keep_strict(true);
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for _ in 0..400 {
+            rt.frame(1.0 / 60.0);
+        }
+    }));
+    stop.store(true, Ordering::Relaxed);
+    handle.join().expect("worker thread exited cleanly");
+    if let Err(payload) = run {
+        std::panic::resume_unwind(payload);
+    }
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}
