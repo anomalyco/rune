@@ -107,6 +107,10 @@ impl dyn WindowApp + '_ {
         self.driver(|rt, app| rt.resting_wake(app))
     }
 
+    pub(in crate::window) fn app_wake(&mut self) -> Option<bool> {
+        self.driver(|rt, app| rt.app_wake(app))
+    }
+
     pub(in crate::window) fn file_dialog_cancel(&mut self, file_dialog: &mut crate::file_dialog::Presenter) {
         self.driver(|rt, app| file_dialog.cancel_core(rt, app));
     }

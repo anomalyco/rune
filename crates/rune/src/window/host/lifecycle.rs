@@ -429,11 +429,21 @@ impl Host {
         let changed = clipboard || captured || answered || updated || self.app.rt().drag_ends_pending() || self.app.rt().has_pending_frame_captures() || self.app.rt().has_pending_after_presented();
         // Only updates that changed nothing (`AppHandle::update_if`), or an empty startup drain
         // after `try_create` already drew the first frame, ran: no poll, no frame.
-        let quiet = (had_updates || (!wake && !stale_before)) && !changed && requests.only_updates()
+        let mut quiet = (had_updates || (!wake && !stale_before)) && !changed && requests.only_updates()
             && !self.app.rt().patch_pending() && (stale_before || !self.app.rt().needs_commit()) && !self.app.compositor_animating();
         self.clipboard.flush_core(self.app.rt_mut());
         // The next frame polls for the wake.
         if wake && !quiet { self.app.rt_mut().cancel_timer_frame(); }
+        // A plain visible wake polls first. A no-op neither requests pixels nor disqualifies
+        // the next loop-only frame. Covered/hidden hosts keep their own polling and input drain.
+        if wake && !quiet && !changed && requests.poll_only() && shown
+            && self.life.uncovered() && self.win.as_ref().is_some_and(|w| !w.minimized())
+            && !self.app.compositor_animating()
+            && let Some(frame) = self.app.app_wake()
+        {
+            quiet = !frame;
+            self.clipboard.flush_core(self.app.rt_mut());
+        }
         if let Some(after) = requests.quit {
             self.quit_from(event_loop, after);
             return;
@@ -463,6 +473,7 @@ impl Host {
         let answered = quiet && ((!stale_before && self.app.rt().needs_commit()) || self.app.rt().has_pending_input());
         if quiet { self.clipboard.flush_core(self.app.rt_mut()); }
         let (changed, quiet) = (changed || answered || offscreen_changed, quiet && !answered && !offscreen_changed);
+        if wake && !quiet && let Some(w) = &mut self.win { w.loop_frame.touched(); }
         let urgent = requests.urgent || self.app.rt_mut().take_urgent_frame();
         let asked_hold = self.app.rt_mut().take_hold_frame();
         // A launcher's cached reveal draws nothing; a hidden one renders its changes hidden,

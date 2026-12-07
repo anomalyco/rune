@@ -6,6 +6,10 @@ use rune::{Image, Pixels};
 
 use super::*;
 
+#[cfg(test)]
+#[path = "image_tests.rs"]
+mod tests;
+
 /// The picture an app has for an image's source.
 pub(super) type ImageWire = Rc<dyn Fn(&str) -> Option<Image>>;
 /// Wraps a shown image (see [`Markdown::image_frame`]).
@@ -128,7 +132,7 @@ impl Renderer<'_> {
         match self.missing_image {
             MissingImage::Glyph => {
                 let glyph = BROKEN_PIXELS.with(|p| el().size(16.0, 16.0).pixels(p).a11y_hidden());
-                row().role("image").label(alt).w_full().cursor(Cursor::ZoomIn).child(glyph).child(alt_el.shrink())
+                row().role("image").label(alt).w_full().gap(6.0).cursor(Cursor::ZoomIn).child(glyph).child(alt_el.shrink())
             }
             MissingImage::AltText => {
                 let alt_el = if self.selectable { alt_el.selectable(true).selection_color(self.s.selection) } else { alt_el };

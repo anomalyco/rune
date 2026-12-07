@@ -634,7 +634,7 @@ impl RuntimeCore {
     }
 
     /// `poll_hidden`, leaving the poll's `wake_after`s in `pending`.
-    fn poll_alone(&mut self, app: &mut dyn AppDriver) -> bool {
+    pub(in crate::runtime) fn poll_alone(&mut self, app: &mut dyn AppDriver) -> bool {
         self.frame.timer_wake = self.frame.timer_wake.step(TimerWakeEvent::PollAlone).0;
         if let Some(clock) = self.wall_clock() { self.clock = clock; }
         // An `update`'s `wake_after` counts from now; no frame may come to schedule it.

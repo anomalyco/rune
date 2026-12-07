@@ -582,7 +582,7 @@ impl RuntimeCore {
                     let horizontal = match self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
                         Some(h) => h,
                         None => {
-                            let scroller = (dx.abs() > dy.abs()).then(|| self.scroll_at_axis_from(x, y, true, start)).flatten();
+                            let scroller = self.wheel_x_target(x, y, dx, dy, start);
                             self.scroll.wheel_lock.repick(gesture, scroller)
                         }
                     };
@@ -606,7 +606,7 @@ impl RuntimeCore {
         let horizontal = match self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
             Some(h) => h,
             None => {
-                let scroller = (dx.abs() > dy.abs()).then(|| self.scroll_at_axis_from(x, y, true, start)).flatten();
+                let scroller = self.wheel_x_target(x, y, dx, dy, start);
                 self.scroll.wheel_lock.repick(gesture, scroller)
             }
         };

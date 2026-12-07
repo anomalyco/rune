@@ -15,7 +15,8 @@ pub(in crate::window) fn note_wake_pacing(
     if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::Flash(_, _)) {
         timer_frame.no_longer_quiet();
     }
-    if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_) | WakeEvent::Flash(_, _)) {
+    // App wakes decide after draining/polling whether they changed anything.
+    if !matches!(event, WakeEvent::App(_) | WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_) | WakeEvent::Flash(_, _)) {
         loop_frame.touched();
     }
 }

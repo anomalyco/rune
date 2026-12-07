@@ -3,6 +3,45 @@ use winit::dpi::PhysicalPosition;
 use winit::event::MouseScrollDelta::{LineDelta, PixelDelta};
 
 #[test]
+fn first_diagonal_packet_needs_horizontal_intent_and_directional_room() {
+    use crate::{Direction, GesturePhase, WheelEvent, col, el};
+    fn view(s: &(f32, Direction), _: &mut Cx<(f32, Direction)>) -> El {
+        col().key("page").size(300.0, 300.0).scroll(crate::ScrollSpec { stick_bottom: false })
+            .child(col().w_full().h(1000.0)
+                .child(col().key("strip").w_full().h(100.0).dir(s.1).scroll_x()
+                    .child(el().w(s.0).h(100.0))))
+    }
+    for synth in [false, true] {
+        for (width, offset, dx, dy, rtl, horizontal) in [
+            (900.0, 0.0, 0.4, 0.2, false, false), // tiny outward jitter while scrolling up
+            (900.0, 0.0, -0.4, 0.2, false, false), // tiny inward jitter also stays vertical
+            (900.0, 0.0, 4.0, 2.0, false, false), // left edge, no room that way
+            (900.0, 600.0, -4.0, 2.0, false, false), // right edge
+            (100.0, 0.0, -4.0, 2.0, false, false), // no overflow
+            (900.0, 0.0, -4.0, 2.0, false, true), // deliberate inward pan
+            (900.0, 600.0, 4.0, 2.0, false, true),
+            (900.0, 100.0, 4.0, 2.0, false, true), // both directions have room
+            (900.0, 100.0, -4.0, 2.0, false, true),
+            (900.0, 0.0, -0.25, 0.0, false, true), // pure fine horizontal scroll
+            (900.0, 0.0, -4.0, 2.0, true, false), // RTL reverses offset direction
+            (900.0, 0.0, 4.0, 2.0, true, true),
+        ] {
+            let mut rt = Runtime::new((width, if rtl { Direction::Rtl } else { Direction::Ltr }), view, (300.0, 300.0), Env::default());
+            rt.frame(0.0);
+            let strip = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+            rt.scroll.scrolls.get_mut(&strip).unwrap().x.offset = offset;
+            rt.core_mut().set_trackpad_momentum(synth);
+            rt.wheel_event(WheelEvent::new(dx, dy).at(50.0, 50.0).precise(true).phase(GesturePhase::Began));
+            assert_eq!(matches!(rt.scroll.wheel_lock.owner(), WheelOwner::Horizontal(_)), horizontal,
+                "synth={synth} width={width} offset={offset} delta=({dx},{dy}) rtl={rtl}");
+            // Later, strongly vertical packets must not be trapped by an initial jitter packet.
+            rt.wheel_event(WheelEvent::new(0.0, 20.0).at(50.0, 50.0).precise(true).phase(GesturePhase::Moved));
+            assert_eq!(matches!(rt.scroll.wheel_lock.owner(), WheelOwner::Horizontal(_)), horizontal);
+        }
+    }
+}
+
+#[test]
 fn a_gesture_begun_as_one_ends_is_its_momentum_once() {
     use crate::{GesturePhase, WheelEvent};
     fn view(_: &(), _: &mut Cx<()>) -> El {
