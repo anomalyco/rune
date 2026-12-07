@@ -582,7 +582,7 @@ pub use runtime::PanicPhase;
 pub use runtime::PanicReport;
 pub use runtime::Pick;
 pub use runtime::Picked;
-pub use runtime::Pose;
+pub use runtime::{Pose, Provided};
 pub use runtime::ResolvedTextStyle;
 pub use runtime::Runtime;
 pub use runtime::SceneClock;
@@ -599,7 +599,7 @@ pub use runtime::Waker;
 pub use runtime::WheelCurve;
 #[doc(hidden)]
 pub use runtime::child_path;
-pub use runtime::commit_generation;
+pub use runtime::{commit_generation, provided};
 #[doc(hidden)]
 pub use runtime::path_segment;
 #[doc(hidden)]

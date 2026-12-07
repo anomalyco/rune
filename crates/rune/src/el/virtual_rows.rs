@@ -633,6 +633,7 @@ pub(crate) struct RowSource {
     pub(crate) key: Box<KeyFn>,
     pub(crate) build: Box<BuildFn>,
     pub(crate) deps: Option<crate::memo::deferred::Deferred>,
+    pub(crate) provided: Option<Rc<crate::runtime::ScopeNode>>,
     tracked: bool,
 }
 
@@ -662,7 +663,13 @@ impl RowSource {
     }
 
     pub(crate) fn build_row(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
-        self.record_row(index, || (self.build)(state, index))
+        crate::runtime::with_provided(self.provided.as_ref(), || {
+            self.record_row(index, || (self.build)(state, index))
+        })
+    }
+
+    pub(crate) fn build_row_unrecorded(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
+        crate::runtime::with_provided(self.provided.as_ref(), || (self.build)(state, index))
     }
 
     pub(crate) fn retain_rows(&self, live: impl FnMut(usize) -> bool) {
@@ -697,6 +704,7 @@ impl RowSource {
             key,
             build,
             deps: crate::memo::deferred::Deferred::capture(),
+            provided: crate::runtime::capture_provided(),
             tracked: crate::tracked::is_recording(),
         }
     }
