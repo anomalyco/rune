@@ -17,6 +17,9 @@ pub struct Anchor {
     pub side: Side,
     pub align: Align,
     pub gap: f32,
+    /// [`El::anchored_margin`]: distance kept between the overlay and its window or
+    /// [`El::anchored_in`] boundary edges, in window points. Default `8.0`.
+    pub margin: f32,
     /// [`El::anchored_fit`]: at most as long as the room on the side it goes to.
     pub fit: bool,
     /// [`El::anchored_unscaled`]: at window scale, not its anchor's zoom.
@@ -26,6 +29,30 @@ pub struct Anchor {
     /// [`El::anchored_backdrop`]: stays at the bounds origin `(0, 0)` at window scale while
     /// adopting its anchor's modal scope and stacking above it when mounted earlier in tree order.
     pub backdrop: bool,
+}
+
+impl Anchor {
+    /// Default distance an anchored overlay stays inside its bounds (window or
+    /// [`El::anchored_in`] boundary), in window points.
+    pub(crate) const DEFAULT_MARGIN: f32 = 8.0;
+
+    /// Effective edge margin: finite values clamp below at `0.0`, non-finite values fall back to
+    /// [`Self::DEFAULT_MARGIN`].
+    #[inline]
+    pub(crate) fn effective_margin(&self) -> f32 {
+        sanitize_margin(self.margin)
+    }
+}
+
+#[inline]
+fn sanitize_margin(margin: f32) -> f32 {
+    if !margin.is_finite() {
+        Anchor::DEFAULT_MARGIN
+    } else if margin > 0.0 {
+        margin
+    } else {
+        0.0
+    }
 }
 
 impl El {
@@ -47,7 +74,7 @@ impl El {
     pub fn anchored(mut self, key: impl Into<String>, side: Side, align: Align, gap: f32) -> Self {
         self.style.set_position_absolute();
         let cold = self.cold_mut();
-        cold.above = Some(Anchor { key: key.into(), side, align, gap, fit: false, unscaled: false, round: false, backdrop: false });
+        cold.above = Some(Anchor { key: key.into(), side, align, gap, margin: Anchor::DEFAULT_MARGIN, fit: false, unscaled: false, round: false, backdrop: false });
         cold.above_boundary = None;
         self
     }
@@ -82,6 +109,7 @@ impl El {
             side: Side::Bottom,
             align: Align::Start,
             gap: 0.0,
+            margin: Anchor::DEFAULT_MARGIN,
             fit: false,
             unscaled: true,
             round: false,
@@ -104,6 +132,17 @@ impl El {
     pub fn anchored_round(mut self) -> Self {
         if let Some(a) = self.cold.get_mut_if_some().and_then(|c| c.above.as_mut()) {
             a.round = true;
+        }
+        self
+    }
+    /// Distance the fit and edge clamp keep between this [`El::anchored`] or [`El::anchored_fit`]
+    /// overlay and its window or [`El::anchored_in`] boundary edges, in window points. Default `8.0`.
+    ///
+    /// Negative values clamp to `0.0`; non-finite values (`NaN`, infinity) fall back to `8.0`.
+    /// Call it after `anchored`, `anchored_fit`, or `above`.
+    pub fn anchored_margin(mut self, margin: f32) -> Self {
+        if let Some(a) = self.cold.get_mut_if_some().and_then(|c| c.above.as_mut()) {
+            a.margin = sanitize_margin(margin);
         }
         self
     }
@@ -161,7 +200,7 @@ pub fn anchor_rect(trigger: [f32; 4], size: (f32, f32), side: Side, align: Align
 /// assert_eq!(r, [120.0, 100.0, 376.0, 180.0]);
 /// ```
 pub fn anchor_rect_in(trigger: [f32; 4], size: (f32, f32), side: Side, align: Align, gap: f32, bounds: [f32; 4]) -> [f32; 4] {
-    let a = Anchor { key: String::new(), side, align, gap, fit: false, unscaled: false, round: false, backdrop: false };
+    let a = Anchor { key: String::new(), side, align, gap, margin: Anchor::DEFAULT_MARGIN, fit: false, unscaled: false, round: false, backdrop: false };
     let (x, y, _, _) = crate::runtime::anchor_position(&a, trigger, size, bounds);
     [x, y, x + size.0, y + size.1]
 }

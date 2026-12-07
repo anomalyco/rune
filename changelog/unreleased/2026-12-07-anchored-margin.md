@@ -1,0 +1,1 @@
+- Added `El::anchored_margin(margin)` (and `Anchor::margin`, defaulting to `8.0` window points) so `El::anchored` and `El::anchored_fit` overlays can customize the edge margin used by flipping, clamping, and main/cross-axis fitting against the window or `El::anchored_in` boundary—for example passing `0.0` in a layer surface positioned beside a panel (#4243; thanks `@purian23`).
