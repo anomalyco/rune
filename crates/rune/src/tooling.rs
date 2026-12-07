@@ -387,6 +387,8 @@ pub(crate) use eased_input::step_resize;
 mod events;
 #[path = "tooling/flags.rs"]
 mod flags;
+#[path = "tooling/frame_sink.rs"]
+mod frame_sink;
 #[path = "tooling/headless.rs"]
 mod headless;
 #[path = "tooling/loop_check.rs"]
@@ -405,6 +407,7 @@ mod trace;
 pub use args::{Args, is_headless};
 pub use args::{RELAUNCH_DROPS, without_relaunch_drops};
 pub use flags::{FlagSpec, FlagValue, flags};
+pub use frame_sink::{CapturedFrame, FnFrameSink, FrameSink, frame_sink_fn};
 pub(crate) use args::*;
 pub(crate) use events::*;
 pub use headless::headless;
@@ -762,3 +765,6 @@ mod strip_tests;
 #[cfg(test)]
 #[path = "tooling/scene_setup_tests.rs"]
 mod scene_setup_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "tooling/frame_sink_tests.rs"]
+mod frame_sink_tests;

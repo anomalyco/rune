@@ -136,6 +136,7 @@ impl HostedWindow {
             keep_running: spec.keep_running,
             on_top,
             initial_gpu: None,
+            frame_sink: None,
             on_ready,
             on_frame_encoded,
             observability,
