@@ -153,8 +153,8 @@ impl HitState {
 
     /// Topmost help entry whose rect passes `contains`.
     #[inline]
-    pub(in crate::runtime) fn top_help(&self, mut contains: impl FnMut(NodeId, [f32; 4]) -> bool) -> Option<(NodeId, usize, Option<usize>)> {
-        self.help_hits.iter().rev().find(|&&(id, r, _, _)| contains(id, r)).map(|&(id, _, seq, link)| (id, seq, link))
+    pub(in crate::runtime) fn top_help(&self, mut contains: impl FnMut(NodeId, [f32; 4], Option<usize>) -> bool) -> Option<(NodeId, usize, Option<usize>)> {
+        self.help_hits.iter().rev().find(|&&(id, r, _, link)| contains(id, r, link)).map(|&(id, _, seq, link)| (id, seq, link))
     }
 
     /// Topmost resolved hit or drop zone at the point: whichever painted later wins.
@@ -855,7 +855,7 @@ impl RuntimeCore {
             } else { rect_pt };
             self.hit.push_wheel_hit(n.id, r);
         }
-        if self.tree.nodes[i].cold.get().is_some_and(|c| c.help.is_some() && (!c.help_cut || self.tree.nodes[i].text_cut(s))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+        if self.tree.nodes[i].cold.get().is_some_and(|c| c.help.is_some() && (!c.help_cut || c.help_cut_target.is_some() || c.help_cut_rest > 0 || self.tree.nodes[i].text_cut(s))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
             let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
             self.hit.push_help_hit(self.tree.nodes[i].id, r, hits_before, None);

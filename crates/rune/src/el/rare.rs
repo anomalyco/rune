@@ -160,6 +160,10 @@ pub(crate) struct ElCold {
     pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     /// `El::help_when_truncated`: the tooltip shows only while the text is cut short.
     pub(crate) help_cut: bool,
+    /// Relative descendant key path whose visible text node gates `help_cut` (`None` = self).
+    pub(crate) help_cut_target: Option<String>,
+    /// Byte offset inside `help` of trailing rows that remain visible when `help_cut` is untruncated (`0` = none).
+    pub(crate) help_cut_rest: usize,
     /// `El::help_side`: the side the tooltip shows on; None for under the element.
     pub(crate) help_side: Option<crate::Side>,
     /// `El::help_delay`: seconds before the tooltip shows; None for `HelpLook::delay` / `Runtime::help_delay`.
@@ -252,6 +256,8 @@ impl Empty for ElCold {
         help: None,
         help_icons: Vec::new(),
         help_cut: false,
+        help_cut_target: None,
+        help_cut_rest: 0,
         help_side: None,
         help_delay: None,
         help_anchor: None,

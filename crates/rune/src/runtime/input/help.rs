@@ -18,6 +18,7 @@
 //! closes, the closing one fading out under the next.
 use super::*;
 
+mod cut;
 mod machine;
 use machine::*;
 
@@ -300,12 +301,12 @@ impl RuntimeCore {
     }
 
     /// The help text of node `i`, or of its link, inline icon, or `text_help` range `link`.
-    fn help_text(&self, i: usize, link: Option<usize>) -> Option<&String> {
+    pub(in crate::runtime) fn help_text(&self, i: usize, link: Option<usize>) -> Option<&str> {
         match decode_help(link) {
-            HelpKind::Text(k) => self.tree.nodes[i].text.as_ref()?.cold.helps.get(k).map(|h| &h.text),
-            HelpKind::Icon(k) => self.tree.nodes[i].text.as_ref()?.cold.pills.get(k)?.bare.as_deref()?.help.as_ref(),
-            HelpKind::Link(k) => self.tree.nodes[i].text.as_ref()?.cold.links.get(k)?.help.as_ref(),
-            HelpKind::Node => self.tree.nodes[i].help.as_ref(),
+            HelpKind::Text(k) => self.tree.nodes[i].text.as_ref()?.cold.helps.get(k).map(|h| h.text.as_str()),
+            HelpKind::Icon(k) => self.tree.nodes[i].text.as_ref()?.cold.pills.get(k)?.bare.as_deref()?.help.as_deref(),
+            HelpKind::Link(k) => self.tree.nodes[i].text.as_ref()?.cold.links.get(k)?.help.as_deref(),
+            HelpKind::Node => self.node_help_text(i),
         }
     }
 
@@ -335,9 +336,11 @@ impl RuntimeCore {
     /// The topmost help element under (x, y), and whether the pointer reaches it: not behind a
     /// modal, and nothing interactive drawn over it (not inside it) is there too.
     fn help_under(&self, x: f32, y: f32) -> Option<(usize, Option<usize>, bool)> {
-        let (id, seq, link) = self.hit.top_help(|id, r| self.hit_contains(id, r, x, y))?;
+        let (id, seq, link) = self.hit.top_help(|id, r, link| {
+            self.hit_contains(id, r, x, y)
+                && self.tree.node_index.get(&id).is_some_and(|&h| !self.subtree_exiting(h) && (link.is_some() || self.node_help_text(h).is_some()))
+        })?;
         let h = *self.tree.node_index.get(&id)?;
-        if self.subtree_exiting(h) { return None; }
         let over = self.hit.top_hit_index(|id, r| self.hit_contains(id, r, x, y));
         let covered = over.is_some_and(|(k, top)| {
             k >= seq && self.tree.node_index.get(&top).is_some_and(|&t| !std::iter::successors(Some(t), |&p| self.tree.nodes[p].parent).any(|p| p == h))
@@ -373,7 +376,7 @@ impl RuntimeCore {
         // A tooltip held open shows first (a Copy button's "Copied").
         // Noted as the frame's help hits were pushed (`HitState::help_held`): no walk, and no
         // lookup at all when nothing is held open, as almost always.
-        if let Some(i) = self.hit.help_held.and_then(|id| self.tree.node_index.get(&id).copied()) { return (Over::Forced(target(i, None)), Some(i)); }
+        if let Some(i) = self.hit.help_held.and_then(|id| self.tree.node_index.get(&id).copied()).filter(|&i| self.node_help_text(i).is_some()) { return (Over::Forced(target(i, None)), Some(i)); }
         let (over, under) = self.pointer_help_over();
         // With the pointer on no help element, the one the keyboard focused shows its own.
         if matches!(over, Over::Nothing | Over::Away) && self.help_look().on_focus && self.kbd.focus.keyboard()
@@ -381,7 +384,7 @@ impl RuntimeCore {
             && self.allowed(i) && !self.subtree_exiting(i)
         {
             let link = self.link_focus().filter(|&k| self.help_text(i, Some(k)).is_some());
-            if link.is_some() || self.tree.nodes[i].help.is_some() {
+            if link.is_some() || self.node_help_text(i).is_some() {
                 return (Over::Focused(target(i, link)), Some(i));
             }
         }
@@ -469,7 +472,7 @@ impl RuntimeCore {
         if let Tip::Open { target, since } = &self.pointer.help.state {
             let (link, since) = (target.link, *since);
             let node = under.or_else(|| self.hover_live(&target.path));
-            if let Some(i) = node && let Some(text) = self.help_text(i, link).cloned() {
+            if let Some(i) = node && let Some(text) = self.help_text(i, link).map(str::to_owned) {
                 let e = self.drawn_box(i);
                 let kind = decode_help(link);
                 let anchor = match kind {
@@ -494,11 +497,7 @@ impl RuntimeCore {
                         .unwrap_or_else(|| if self.tree.nodes[i].flow == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
                     let t = if motion && look.fade[0] > 0.0 { ((self.clock - since) / look.fade[0]) as f32 } else { 1.0 };
                     let e_in = rune_motion::Easing::EASE_OUT.eval(t.clamp(0.0, 1.0));
-                    let icons = if link.is_none() {
-                        self.tree.nodes[i].cold.get().map(|c| c.help_icons.clone()).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                    let icons = if link.is_none() { self.node_help_icons(i, text.len()) } else { Vec::new() };
                     let d = Drawn { text, icons, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
                     let [x, y, w, h] = self.draw_tooltip(&d);
                     self.pointer.help.tip = Some((crate::el::help_words(&d.text).into_owned(), [x, y, w, h]));

@@ -466,7 +466,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         transition, transition_motion, enter_in_instant, matched, matched_motion, above,
         above_boundary, span_y_of, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, sticky,
         growth, glide, a11y, pixel_aspect, aspect_fit, material, help, help_icons, help_cut,
-        help_side, help_delay, help_anchor, help_open, data, trailing_space_on_double_click,
+        help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, data, trailing_space_on_double_click,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -510,6 +510,8 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && a.help == *help
         && a.help_icons == *help_icons
         && a.help_cut == *help_cut
+        && a.help_cut_target == *help_cut_target
+        && a.help_cut_rest == *help_cut_rest
         && a.help_side == *help_side
         && a.help_delay.map(f64::to_bits) == help_delay.map(f64::to_bits)
         && a.help_anchor == *help_anchor

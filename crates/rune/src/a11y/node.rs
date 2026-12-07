@@ -102,6 +102,7 @@ impl RuntimeCore {
         n.label.hash(&mut h);
         n.help.hash(&mut h);
         n.help_cut.hash(&mut h);
+        self.node_help_text(i).hash(&mut h);
         n.a11y.level.hash(&mut h);
         n.a11y.expanded.hash(&mut h);
         n.a11y.checked.hash(&mut h);
@@ -741,9 +742,7 @@ impl RuntimeCore {
     /// Tooltip words that describe node `i`, omitted when blank, truncation-only while not
     /// cut, or starting with the element's accessible `name`.
     pub(crate) fn a11y_help_description(&self, i: usize, name: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
-        let n = &self.tree.nodes[i];
-        if n.help_cut && !n.text_cut(self.env.scale) { return None; }
-        let words = crate::el::help_words(n.help.as_deref()?);
+        let words = crate::el::help_words(self.node_help_text(i)?);
         let trimmed = words.trim();
         if trimmed.is_empty() || name.is_some_and(|name| trimmed.starts_with(name.trim())) {
             return None;

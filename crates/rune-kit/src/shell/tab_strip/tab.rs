@@ -172,7 +172,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let slot_auto_title = auto_help && (item.pinned || title_hides_on_hover(&at, has_slot, room, k));
     let auto_label_help = auto_help && !slot_auto_title;
     let title = (!icon_only).then(|| {
-        title(&item.title, item.editor, &at, TitleLook { vertical, emphasized: emphasized || touch, has_slot, room, help_when_truncated: auto_label_help }, k)
+        title(&item.title, item.editor, &at, TitleLook { vertical, emphasized: emphasized || touch, has_slot, room }, k)
     });
     pill = match (item.subtitle, title) {
         (Some(sub), Some(t)) if vertical => {
@@ -221,11 +221,25 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let shift = st.drag.tab_shift(at.index, at.unit, vertical);
     let reordering = st.drag.gap_open() || st.drag.reordering_or_pressed();
     let mut slot = el().key(format!("t-{id}"));
+    let detail = item.help_detail.as_deref().filter(|d| !d.is_empty());
     match item.help {
         Some(h) if !h.is_empty() => slot = slot.help(h),
         Some(_) => {}
-        None if slot_auto_title && !item.title.is_empty() => slot = slot.help(item.title.as_ref()),
-        None => {}
+        None if slot_auto_title && !item.title.is_empty() => {
+            slot = slot.help(item.title.as_ref());
+            if let Some(d) = detail {
+                slot = slot.help_row(d);
+            }
+        }
+        None if auto_label_help && !item.title.is_empty() => {
+            let target = if two_line { "pill/lines/line1/title" } else { "pill/title" };
+            slot = slot.help_when_descendant_truncated(target, item.title.as_ref(), detail);
+        }
+        None => {
+            if let Some(d) = detail {
+                slot = slot.help(d);
+            }
+        }
     }
     slot = slot.label(item.title.into_owned());
     slot = match status {
@@ -352,12 +366,11 @@ struct TitleLook {
     emphasized: bool,
     has_slot: bool,
     room: f32,
-    help_when_truncated: bool,
 }
 
 /// The title: clipped, never ellipsised, fading out before the status and close slot.
 fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook, k: &Kit) -> El {
-    let TitleLook { vertical, emphasized, has_slot, room, help_when_truncated } = look;
+    let TitleLook { vertical, emphasized, has_slot, room } = look;
     let c = &k.c;
     let font = title_font(k);
     let ink = if at.active || editor.is_some() { c.text_base } else { c.text_faint };
@@ -368,10 +381,7 @@ fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook, k: &Kit) 
     // fading row (`wrap` or `hovered`) the row itself carries `Direction::Auto` so `label`
     // inherits it and the row's logical end fade (`clip_fade_linear(0, 0, FADE, 0)`) always
     // lands at the end of the title's own text, whether the strip runs LTR or RTL.
-    let mut label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden();
-    if help_when_truncated && !title.is_empty() {
-        label = label.help_when_truncated(title.to_owned());
-    }
+    let label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden();
     let fade = k.text_size(FADE);
     let compact = at.density == TabDensity::Compact && has_slot;
     let open = at.density == TabDensity::Compact && !has_slot;

@@ -759,9 +759,9 @@ impl RuntimeCore {
         for (idx, &(id, r)) in hits.iter().enumerate().skip(min_idx).rev() {
             while hi > 0 && help[hi - 1].2 > idx {
                 hi -= 1;
-                let (hid, hr, _, _) = help[hi];
+                let (hid, hr, _, link) = help[hi];
                 let Some(&j) = self.tree.node_index.get(&hid) else { continue };
-                if self.subtree_exiting(j) || !self.allowed(j) || self.win32_bare_drag_region(j) { continue; }
+                if self.subtree_exiting(j) || !self.allowed(j) || self.win32_bare_drag_region(j) || self.help_text(j, link).is_none() { continue; }
                 let rect = self.to_window(self.hit_screen_rect(hid, hr));
                 if rect[2] <= rect[0] || rect[3] <= rect[1] || !overlaps_bounds(rect) { continue; }
                 out.push(DragHit { rect, drag: false });
