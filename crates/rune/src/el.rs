@@ -84,14 +84,16 @@ pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
 pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers};
 pub use grid::{GridRow, grid};
 pub use handlers::{
-    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, BoolHandler, Drag, DragHandler,
-    DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler,
-    DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler,
-    InputPasteHandler, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler,
-    LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler, PayloadDragEndHandler,
-    PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler,
-    PillPressHandler, PointerEvent, PointerHandler, PointerPress, StepHandler, SwipeEdge,
-    TxHandler, ValueHandler, WheelHandler,
+    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, AnyPressHandler, BoolHandler,
+    ButtonHandler, Drag, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
+    DropFileHandlesHandler, DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler,
+    FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler,
+    LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
+    PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
+    PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
+    PointerEvent, PointerHandler, PointerPress, RotateHandler, ScrollBoolHandler,
+    SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
+    TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
 pub use help::{HelpKey, TextHelp};
@@ -125,6 +127,8 @@ pub use text_spec::LineFill;
 pub use text_spec::TextShadow;
 pub use text_spec::TextSpec;
 pub use text_spec::TextStroke;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use tx::PreparedRequest;
 pub(crate) use tx::{Commit, FocusAsk, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
 pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 pub(crate) use visual::{PaintContain, PassiveShapeMode, ShapeBuilder, VisualFlags};
@@ -431,7 +435,6 @@ pub(crate) struct VirtualDocumentCopy {
 /// `El::on_selection_change`.
 pub(crate) type SelectionChangeFn = Rc<dyn Fn(crate::states::States<'_>, &crate::SelectionChange, &mut Tx)>;
 
-pub(crate) type LayoutFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 4])>;
 pub(crate) type LayoutTxFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 4], &mut Tx)>;
 pub(crate) type ScrollOffsetFn = Rc<dyn Fn(crate::ScrollPos)>;
 pub(crate) type WindowFocusFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;

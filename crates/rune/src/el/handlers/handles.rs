@@ -148,7 +148,7 @@ impl fmt::Debug for BoolHandler {
 ///
 /// Fits `on_key_handler`, `chain_on_key_handler`, `on_key_preview_handler`,
 /// `chain_on_key_preview_handler`, `on_key_up_handler`, `on_input_key_handler`,
-/// `key_layer_handler`, and `key_layer_up_handler`.
+/// `on_menu_bar_key_handler`, `key_layer_handler`, and `key_layer_up_handler`.
 #[derive(Clone)]
 pub struct KeyHandler(pub(crate) InputKeyFn);
 
@@ -236,8 +236,8 @@ impl fmt::Debug for DragHandler {
 
 /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, [f32; 4], &mut Tx)`.
 ///
-/// Fits `on_layout_handler`, `chain_on_layout_handler`, `on_drawn_layout_handler`, and
-/// `chain_on_drawn_layout_handler`.
+/// Fits `on_layout_handler`, `chain_on_layout_handler`, `on_screen_layout_handler`,
+/// `on_drawn_layout_handler`, and `chain_on_drawn_layout_handler`.
 #[derive(Clone)]
 pub struct LayoutHandler(pub(crate) LayoutTxFn);
 

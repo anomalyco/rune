@@ -2,6 +2,7 @@
 
 mod drag_drop;
 mod handles;
+mod observers;
 mod setters;
 mod text;
 #[cfg(test)]
@@ -11,12 +12,9 @@ mod erased_tests;
 #[cfg(test)]
 mod erased_extra_tests;
 
-pub use handles::{
-    A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
-    MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
-    WheelHandler,
-};
+pub use handles::{A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler};
 pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
+pub use observers::{AnyPressHandler, ButtonHandler, DragEndHandler, RotateHandler, ScrollBoolHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, VisibleRowsHandler};
 pub use text::{FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler, PasteHandler, PillPressHandler};
 
 use super::*;

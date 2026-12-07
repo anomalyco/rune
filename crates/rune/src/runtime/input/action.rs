@@ -327,7 +327,7 @@ impl RuntimeCore {
             }
             Action::ScreenLayout(path, rect) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_screen_layout.clone()) else { return false };
-                f(app.states(), rect);
+                f(app.states(), rect, one);
                 true
             }
             Action::DrawnLayout(path, rect, _) => {
