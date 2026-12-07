@@ -327,10 +327,12 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         })
     });
 
+    let kit = Rc::new(k.clone());
     let is_kbd_lifted_any = snapshot.keyboard_lifted_id().is_some();
     let container_ctx = ctx.clone();
+    let container_kit = kit.clone();
     let wire_container: Box<dyn FnOnce(El) -> El> = Box::new(move |list| match container_ctx {
-        Some(c) => wire_virtual_container_handlers(list, &c, is_kbd_lifted_any),
+        Some(c) => wire_virtual_container_handlers(list, &c, is_kbd_lifted_any, &container_kit),
         None => list,
     });
 
@@ -343,8 +345,6 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         SortableDragPresentation::Lift => is_kbd_lifted_any || drag_count > 1,
         SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Indicator => true,
     };
-
-    let kit = Rc::new(k.clone());
     let key_list = list_key.clone();
     let key_id_fn = spec.id_fn.clone();
 
@@ -360,6 +360,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         presentation,
         SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Lift
     );
+    let kbd_focusable = ctx.is_some() && keyboard_mode != SortableKeyboardMode::Disabled;
 
     let row_builder = move |s: &S, index: usize| -> El {
         let item_id = build_id_fn(s, index).into_owned();
@@ -429,7 +430,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         .drawn_rect_into(&rect)
         .child(inner);
 
-        slot = attach_item_press_handlers(slot, item.on_press, item.on_double_press);
+        slot = attach_item_press_handlers(slot, item.on_press, item.on_double_press, kbd_focusable, &kit);
 
         if show_drop_bar {
             slot = attach_drop_indicator(

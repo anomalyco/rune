@@ -740,7 +740,7 @@ impl<S: 'static> SortableList<S> {
             .drawn_rect_into(&rect)
             .child(inner);
 
-            slot = attach_item_press_handlers(slot, item.on_press, item.on_double_press);
+            slot = attach_item_press_handlers(slot, item.on_press, item.on_double_press, self.access.is_some() && self.keyboard_mode != SortableKeyboardMode::Disabled, k);
 
             if show_drop_bar {
                 slot = attach_drop_indicator(slot, &self.key, self.gap, index, count, active_target, k);

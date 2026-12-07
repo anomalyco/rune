@@ -26,6 +26,8 @@ mod virtual_rows;
 #[cfg(test)]
 mod drop_onto_tests;
 #[cfg(test)]
+mod focus_and_return_tests;
+#[cfg(test)]
 mod list_tests;
 #[cfg(test)]
 mod machine_tests;
