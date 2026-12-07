@@ -124,6 +124,9 @@ pub(in crate::window) struct Host {
     pub(in crate::window) placement_watch: super::placement::PlacementWatch,
     pub(in crate::window) args: Args,
     pub(in crate::window) keep_running: bool,
+    /// True for windows opened dynamically (`open_window` / `open_shared_window`): a failed first
+    /// create always finishes the host and frees its key, even when `keep_running` is set.
+    pub(in crate::window) dynamic: bool,
     /// What the window still owes after its first frame (`post_frame`).
     #[cfg(target_os = "windows")]
     pub(in crate::window) chores: super::win32::post_frame::Chores,

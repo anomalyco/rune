@@ -245,8 +245,17 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Runs once with the failure reason when initial native creation fails and the host finishes,
+    /// immediately before [`Self::on_close`]. [`Self::on_ready`] never runs, and the window's
+    /// [`WindowHandle`](crate::WindowHandle) is already closed with its `failure()` set.
+    pub fn on_open_failed(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
+        self.on_open_failed = Some(f);
+        self
+    }
+
     /// Runs whenever the window closes (close button, `Tx::close_window`, `AppHandle::close`,
-    /// macOS Quit from the menu, Cmd-Q or the Dock), before it goes: flush drafts, stop previews.
+    /// macOS Quit from the menu, Cmd-Q or the Dock), and once after [`Self::on_open_failed`] when
+    /// initial native creation fails and the host finishes: flush drafts, stop previews.
     /// Its `Tx::quit` quits.
     pub fn on_close(mut self, f: fn(&mut S, &mut Tx)) -> Self {
         self.on_close = Some(f);

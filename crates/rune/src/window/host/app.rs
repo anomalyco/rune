@@ -27,6 +27,7 @@ pub(crate) trait WindowApp {
     fn run_on_close_request(&mut self) -> Option<crate::CloseResponse>;
     fn has_quit_request(&self) -> bool;
     fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse>;
+    fn run_on_open_failed(&mut self, reason: &str);
     fn run_on_close(&mut self);
     fn run_on_quit(&mut self) -> bool;
     fn quit_cleanup_timeout(&self) -> Option<std::time::Duration>;
@@ -53,7 +54,7 @@ pub(crate) trait WindowApp {
     fn sync_shared_state(&mut self) -> bool;
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
-    fn close_shared_windows(&mut self);
+    fn close_shared(&mut self);
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
     fn compositor_animating(&self) -> bool;
@@ -165,6 +166,7 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         on_frame_drawn: None,
         on_close_request,
         on_quit_request: on_quit_request.map(crate::app::QuitRequestHook::Simple),
+        on_open_failed: None,
         on_close,
         on_rest: None,
         on_quit,
@@ -195,6 +197,7 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) on_frame_drawn: Option<OnFrameDrawn<S>>,
     pub(super) on_close_request: Option<fn(&mut S, &mut Tx) -> crate::CloseResponse>,
     pub(super) on_quit_request: Option<crate::app::QuitRequestHook<S>>,
+    pub(super) on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
@@ -227,6 +230,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_frame_drawn,
             on_close_request: None,
             on_quit_request: None,
+            on_open_failed: None,
             on_close: None,
             on_rest: None,
             on_quit: None,
@@ -284,6 +288,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_frame_drawn: None,
             on_close_request: spec.on_close_request,
             on_quit_request: None,
+            on_open_failed: spec.on_open_failed,
             on_close: spec.on_close,
             on_rest: None,
             on_quit: None,
@@ -306,8 +311,8 @@ impl<S: 'static> TypedWindowApp<S> {
 
     #[cfg(test)]
     pub(crate) fn from_app(mut app: crate::App<S>, waker: crate::runtime::Waker) -> Self {
-        let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_power, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
-            app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
+        let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_reopen, on_power, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
+            app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
         );
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
@@ -329,7 +334,7 @@ impl<S: 'static> TypedWindowApp<S> {
         };
         let turn_scope = rt.take_turn_scope();
         Self {
-            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -435,6 +440,15 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             }
         });
         Some(response)
+    }
+
+    fn run_on_open_failed(&mut self, reason: &str) {
+        if let Some(f) = self.on_open_failed {
+            #[cfg(feature = "hot")]
+            self.rt.update(|s, tx| crate::hot::patched_or_original!("on_open_failed", f, s, reason, tx));
+            #[cfg(not(feature = "hot"))]
+            self.rt.update(|s, tx| f(s, reason, tx));
+        }
     }
 
     fn run_on_close(&mut self) {
@@ -607,8 +621,8 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         specs
     }
 
-    fn close_shared_windows(&mut self) {
-        self.shared.close_shared_windows();
+    fn close_shared(&mut self) {
+        self.shared.close_host();
     }
 
     fn has_compositor(&self) -> bool { self.comp.is_some() }

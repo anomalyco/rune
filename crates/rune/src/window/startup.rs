@@ -3,6 +3,32 @@
 
 use super::*;
 
+/// Admits `spec` when its key is non-empty and not held by any live (`!finished`) host.
+/// Otherwise rejects it by closing its returned [`WindowHandle`] (and independent `AppHandle`
+/// queues) with a failure message naming the error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn admit_open_spec<H: ?Sized>(
+    hosts: &[Option<Box<H>>],
+    spec: AnyWindowSpec,
+    is_finished: impl Fn(&H) -> bool,
+    key_of: impl Fn(&H) -> Option<&str>,
+) -> Option<AnyWindowSpec> {
+    let key = spec.key();
+    if key.is_empty() {
+        let reason = "empty window key".to_owned();
+        eprintln!("rune: {reason}");
+        spec.reject(reason);
+        return None;
+    }
+    if hosts.iter().flatten().any(|h| !is_finished(h) && key_of(h) == Some(key)) {
+        let reason = format!("a window keyed {key:?} is already open");
+        eprintln!("rune: {reason}");
+        spec.reject(reason);
+        return None;
+    }
+    Some(spec)
+}
+
 /// Collects startup creation errors from finished hosts and returns whether any loop-keeping host
 /// remains alive. When another loop-keeping host stays alive or one has already created a window,
 /// a finished host's startup error is logged to stderr; otherwise the first error is stored in
@@ -186,10 +212,9 @@ impl Windows {
             if specs.is_empty() { return; }
             let wayland = is_wayland(event_loop);
             for spec in specs {
-                if self.hosts.iter().flatten().any(|h| !h.finished() && h.key() == Some(spec.key())) {
-                    eprintln!("rune: a window keyed {:?} is already open", spec.key());
+                let Some(spec) = admit_open_spec(&self.hosts, spec, |h| h.finished(), |h| h.key()) else {
                     continue;
-                }
+                };
                 let mut args = self.args.clone();
                 (args.scene, args.size) = (None, None);
                 let mut overlays = Vec::new();
@@ -197,14 +222,20 @@ impl Windows {
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 let mut empty_dev_states = std::collections::HashMap::new();
                 let slot = self.hosts.len();
-                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
+                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, dynamic: true, overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
                 self.hosts.push(host);
+                let mut live = false;
                 if let Some(Some(host)) = self.hosts.get_mut(slot) {
                     host.resumed(event_loop);
-                    self.focus_order.promote(slot);
+                    live = !host.finished();
+                    if live {
+                        self.focus_order.promote(slot);
+                    }
                 }
-                self.display_watch.add_hooks(on_displays, event_loop, None, &self.proxy);
-                self.connect_overlays(overlays, event_loop);
+                if live {
+                    self.display_watch.add_hooks(on_displays, event_loop, None, &self.proxy);
+                    self.connect_overlays(overlays, event_loop);
+                }
             }
             app_events::sync_quit_request_hooks(&self.hosts);
             self.power_watch.sync(&self.hosts, &self.proxy);
@@ -444,6 +475,8 @@ pub(crate) struct Start<'a> {
     pub(super) wayland: bool,
     /// Whether this window records `--native` traces.
     pub(super) traced: bool,
+    /// True for windows opened dynamically (`open_window` / `open_shared_window`).
+    pub(super) dynamic: bool,
     pub(super) overlays: &'a mut Vec<Box<dyn crate::overlay::PendingOverlay>>,
     pub(super) on_display_close: &'a mut Vec<crate::app::OnDisplayClose>,
     pub(super) on_displays: &'a mut Vec<crate::app::OnDisplays>,

@@ -791,7 +791,7 @@ pub(in crate::window) fn record_trace_frame(
         // While the window still shows its last frames.
         trace.settle_presents(crate::frame::present_time::SETTLE);
         host.idle_inhibit.release();
-        host.life.finish();
+        host.finish_host();
         return true;
     }
     false

@@ -12,8 +12,12 @@ thread_local! {
 /// window, or a tab dragged out of its strip. Call it on the UI thread (a handler, an update,
 /// `on_ready`); the window starts at the end of the turn. It keeps the app running as the
 /// factory's windows do, so the app ends when the last of them closes. Its key must differ
-/// from every open window's; a window with a key already open isn't opened. The handle places,
-/// focuses and closes it, and its requests wait for it to start. Headless runs host the window
+/// from every open window's; a duplicate or empty key isn't opened and closes the returned
+/// handle with [`WindowHandle::failure`](crate::WindowHandle::failure) set. If initial native
+/// creation fails, its host finishes (freeing the key even with `keep_running`), closes the
+/// handle with the reason, drops queued/later requests, and runs optional `on_open_failed` then
+/// `on_close` once (never `on_ready`). The handle places, focuses and closes it, and its requests
+/// wait for it to start. Headless runs host the window
 /// too, keyed by its spec key, so `--window KEY` reaches it for `--snap`, `--tree` and
 /// `--script` (and `--desktop` draws it on the virtual desktop).
 pub fn open_window<S: 'static>(spec: WindowSpec<S>) -> crate::WindowHandle {
@@ -42,6 +46,12 @@ pub struct AnyWindowSpec(Box<dyn ErasedWindow>);
 
 impl AnyWindowSpec {
     pub fn key(&self) -> &str { self.0.key() }
+
+    /// Rejects this unstarted window spec (for example due to an empty or duplicate key),
+    /// permanently closing its returned [`WindowHandle`](crate::WindowHandle) with `reason` and
+    /// closing any independent [`AppHandle`](crate::AppHandle) queues.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn reject(self, reason: String) { self.0.reject(reason); }
 
     /// Whether this window shares app state `S` with a primary window
     /// (`App::shared_window`, `Tx::open_shared_window`, or `AppHandle::open_shared_window`).
@@ -130,6 +140,8 @@ impl<S: 'static> From<WindowSpec<S>> for AnyWindowSpec {
 
 trait ErasedWindow {
     fn key(&self) -> &str;
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn reject(self: Box<Self>, reason: String);
     fn is_shared(&self) -> bool { false }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>>;
     fn take_windows(&mut self) -> Vec<AnyWindowSpec>;
@@ -165,6 +177,14 @@ struct Erased<S: 'static> {
 
 impl<S: 'static> ErasedWindow for Erased<S> {
     fn key(&self) -> &str { &self.spec.key }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn reject(self: Box<Self>, reason: String) {
+        if let Some(handle) = &self.handle {
+            handle.mark_closed(Some(reason.clone()));
+        }
+        self.spec.app.shared.set_window_error(Some(reason));
+        self.spec.app.shared.close_host();
+    }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> { Err(self) }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { std::mem::take(&mut self.spec.app.windows) }
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> {
@@ -237,6 +257,10 @@ struct ErasedShared<S: 'static> {
 
 impl<S: 'static> ErasedWindow for ErasedShared<S> {
     fn key(&self) -> &str { &self.spec.key }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn reject(self: Box<Self>, reason: String) {
+        self.handle.mark_closed(Some(reason));
+    }
     fn is_shared(&self) -> bool { true }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> {
         let ErasedShared { spec, handle, .. } = *self;

@@ -82,6 +82,7 @@ impl Host {
     ) -> Self {
         let defaults = shared_state.defaults();
         let mut empty_overlays = Vec::new();
+        let dynamic = cx.dynamic;
         let (prepared, native_handle, slot, gpu_pool, wayland) = HostWaker::prepare(
             &spec.key,
             Some(handle),
@@ -129,6 +130,7 @@ impl Host {
             size,
             min_size,
             on_close_request,
+            on_open_failed,
             on_close,
             options,
             placement,
@@ -193,6 +195,7 @@ impl Host {
             on_frame_drawn,
             on_close_request,
             on_quit_request: None,
+            on_open_failed,
             on_close,
             on_rest: None,
             on_quit: None,
@@ -246,6 +249,7 @@ impl Host {
                 geometry,
                 args,
                 keep_running,
+                dynamic,
                 release_gpu: false,
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 cpu_first: crate::CpuFirst::Auto,

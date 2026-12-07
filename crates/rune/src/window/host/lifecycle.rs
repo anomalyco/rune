@@ -682,34 +682,6 @@ impl Host {
         }
     }
 
-    /// Creates the window. When the first window can't be created and the app didn't ask to stay
-    /// alive without one (`keep_running` / `windowless`), finishes this host with the error so
-    /// `run` / `try_run` ends with it; otherwise logs it and leaves the app windowless so a later
-    /// open can retry.
-    pub(in crate::window) fn create(&mut self, event_loop: &ActiveEventLoop, token: Option<String>, focus: bool) {
-        let result = self.try_create(event_loop, token, focus);
-        if let Err(ref error) = result && self.is_terminal_gpu_policy() {
-            self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, error.clone());
-        }
-        self.finish_create(result);
-    }
-
-    pub(crate) fn finish_create(&mut self, result: Result<(), String>) {
-        match result {
-            Ok(()) => if !self.gpu_loss_failed() { self.shared.set_window_error(None); },
-            Err(error) => {
-                let key = self.native_handle.key();
-                if !self.gpu_loss_failed() {
-                    self.shared.set_window_error(Some(error.clone()));
-                }
-                if self.life.fail_create(self.keep_running, self.shown) {
-                    self.startup_error = Some(format!("could not create the window {key}: {error}"));
-                } else {
-                    eprintln!("rune: could not create the window {key}: {error}");
-                }
-            }
-        }
-    }
 
     /// `cover` starts or stops covering the window. Covered, it stops pacing and rests, and is
     /// no longer live; uncovered, its first frame paints the settled state of what changed

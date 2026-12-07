@@ -109,6 +109,8 @@ pub struct App<S: 'static> {
     pub(crate) keep_running: bool,
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     pub(crate) on_quit_request: Option<QuitRequestHook<S>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) on_quit: Option<fn(&mut S, &mut Tx)>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -247,6 +249,7 @@ impl<S: 'static> App<S> {
             keep_running: false,
             on_close_request: None,
             on_quit_request: None,
+            on_open_failed: None,
             on_close: None,
             on_quit: None,
             on_quit_cleanup: None,

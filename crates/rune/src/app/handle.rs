@@ -220,8 +220,8 @@ impl<S: 'static> AppHandle<S> {
     pub fn open_shared_window(&self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
         let handle = crate::WindowHandle::new(&spec.key);
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = self.shared.push_shared_window(spec, handle.clone());
+        if !self.shared.push_shared_window(spec, handle.clone()) {
+            handle.mark_closed(Some("parent window is closed".into()));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = spec;
