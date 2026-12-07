@@ -36,7 +36,7 @@ pub(crate) fn claim_web_picked_file(id: u32) -> bool {
 
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 mod portal;
-#[cfg(any(all(feature = "native-file-dialog", target_os = "linux"), all(test, unix)))]
+#[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "linux"), test)))]
 mod portal_format;
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 pub(crate) use portal::{window_focus, window_hidden};
