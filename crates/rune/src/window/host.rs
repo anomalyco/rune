@@ -27,6 +27,7 @@ pub(in crate::window) mod draw;
 pub(in crate::window) mod events;
 pub(in crate::window) mod gpu_loss;
 mod init;
+pub(in crate::window) mod inspect;
 pub(in crate::window) mod lifecycle;
 pub(in crate::window) mod render;
 pub(in crate::window) mod shared;
@@ -164,6 +165,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) trace_frames: usize,
     /// `--window-script`: the script this window replays (`window_script`).
     pub(in crate::window) window_script: Option<window_script::WindowScript>,
+    /// `--inspect-socket`: per-window synthetic pointer anchor and optional virtual clock.
+    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,
     pub(in crate::window) meter: SurfaceMeter,
     /// Before `win`: drops and releases the platform hold (including Wayland `zwp_idle_inhibitor_v1`) before `Win` drops.
     pub(in crate::window) idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,

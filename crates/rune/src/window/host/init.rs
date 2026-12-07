@@ -607,6 +607,7 @@ impl Host {
             trace_start: None,
             trace_frames: 0,
             window_script,
+            inspect: Default::default(),
             meter,
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
             #[cfg(target_os = "macos")]

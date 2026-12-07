@@ -138,6 +138,8 @@ pub(super) struct Windows {
     /// Desktop dev-restart state handoff (`App::dev_state` + `RUNE_DEV_STATE_FILE`).
     #[cfg(all(debug_assertions, not(target_os = "android")))]
     pub(super) dev_state: Option<dev_state::DevStateBridge>,
+    /// Optional live inspector and synthetic input socket (`--inspect-socket`, Unix v1).
+    pub(super) inspect: Option<host::inspect::InspectBridge>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Windows {

@@ -351,10 +351,16 @@ pub(crate) struct CaptureQueue {
 impl CaptureQueue {
     pub(crate) fn enqueue(&mut self, request: CaptureRequest) {
         let Some((rect, kind, f)) = request.take() else { return };
+        self.enqueue_raw(rect, kind, f);
+    }
+
+    /// Enqueues a type-erased capture callback directly (used by `--inspect-socket`'s `snap`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn enqueue_raw(&mut self, rect: Option<[f32; 4]>, kind: CaptureKind, callback: CaptureFn) {
         self.next_id += 1;
         let id = self.next_id;
         self.pending.push(PendingCapture { id, rect, kind });
-        self.callbacks.push((id, f));
+        self.callbacks.push((id, callback));
     }
 
     #[inline]

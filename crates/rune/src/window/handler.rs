@@ -214,6 +214,13 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 WakeEvent::SaveDevState(_) => return,
+                WakeEvent::InspectSocket => {
+                    if let Some(inspect) = this.inspect.as_mut() {
+                        inspect.drain_requests(&mut this.hosts, crate::time::now());
+                    }
+                    this.cleanup(event_loop);
+                    return;
+                }
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 WakeEvent::SaveDevStateAndExit => {
                     let needs_save = this.dev_state.as_ref().is_some_and(|b| !b.saved_for_restart());
@@ -386,6 +393,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // The frames windows want next (`redraw`), and on Windows the paints the system keeps
             // putting off behind another window's.
             let now = crate::time::now();
+            if !event_loop.exiting()
+                && let Some(inspect) = this.inspect.as_mut()
+            {
+                inspect.drain_requests(&mut this.hosts, now);
+                inspect.poll_waits(&mut this.hosts, now);
+            }
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
             if !event_loop.exiting() && this.hosts.iter().flatten().any(|host| host.has_pending_focus_window()) {
                 this.cleanup(event_loop);
@@ -426,6 +439,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 .flatten()
                 .filter_map(|host| host.wake_deadline())
                 .chain(this.quit_cleanup.deadline())
+                .chain(this.inspect.as_ref().and_then(|i| i.next_deadline()))
                 .min();
             event_loop.set_control_flow(if animating { ControlFlow::Poll }
                 else { deadline.map_or(ControlFlow::Wait, |at| ControlFlow::WaitUntil(crate::time::for_winit(at))) });
@@ -489,6 +503,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
             if let Some(bridge) = self.dev_state.as_mut() {
                 bridge.shutdown();
             }
+        }
+        if let Some(inspect) = self.inspect.as_mut() {
+            inspect.shutdown();
         }
         self.session_lock.exiting();
         self.display_watch.shutdown();
