@@ -96,10 +96,14 @@ impl DiffState {
 
     /// Handle a key for the diff: `j`/`k` next and previous hunk, `]`/`[` next and previous
     /// file, Escape clears the line selection, and Cmd-C copies it. Call it from the app's
-    /// `on_key`; it returns whether it took the key.
+    /// window `on_key` or from an element's `on_key` wrapping [`DiffView`](crate::diff::DiffView); it
+    /// returns whether it took the key.
+    ///
+    /// Navigation and Escape are ignored while an editable text field has focus, while focus sits
+    /// inside an annotation widget, or when an unrelated control outside this diff has focus.
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         match &ev.key {
-            _ if tx.focused().is_some() && !ev.is_command('c') => false,
+            _ if !ev.is_command('c') && !self.allows_key(tx) => false,
             Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => match t.as_str() {
                 "j" => self.next_hunk(true, tx),
                 "k" => self.next_hunk(false, tx),
@@ -122,6 +126,37 @@ impl DiffState {
         }
     }
 
+    fn allows_key(&self, tx: &Tx) -> bool {
+        if tx.text_focused() {
+            return false;
+        }
+        if tx.focused().is_none() || tx.key_on_focused() {
+            return true;
+        }
+        let scope = self.view_scope.borrow();
+        if scope.root.is_empty() || !tx.focus_within(&scope.root) {
+            return false;
+        }
+        self.annotations.is_empty() || !self.focus_in_annotation(tx, &scope.rows)
+    }
+
+    fn focus_in_annotation(&self, tx: &Tx, rows_prefix: &str) -> bool {
+        let mut selector = String::new();
+        for key in self.by_line.keys() {
+            let Some(&row) = self.row_of.get(key) else { continue };
+            let Some(row_key) = self.keys.get(row as usize) else { continue };
+            selector.clear();
+            selector.push_str(rows_prefix);
+            selector.push('/');
+            selector.push_str(row_key);
+            selector.push_str("/notes");
+            if tx.focus_within(&selector) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The scroll viewport's rect.
     pub(crate) fn set_viewport(&self, r: [f32; 4]) {
         self.view_w.set(r[2]);
@@ -134,6 +169,24 @@ impl DiffState {
 
     pub(crate) fn set_text_scale(&self, s: f32) {
         self.text_scale.set(s);
+    }
+
+    pub(crate) fn set_view_scope(&self, root: &str, scroll_path: &str) {
+        let mut scope = self.view_scope.borrow_mut();
+        if scope.root != root {
+            scope.root.clear();
+            scope.root.push_str(root);
+        }
+        let want_rows_len = scroll_path.len() + "/rows".len();
+        if scope.rows.len() != want_rows_len
+            || !scope.rows.starts_with(scroll_path)
+            || !scope.rows.ends_with("/rows")
+        {
+            scope.rows.clear();
+            scope.rows.reserve(want_rows_len);
+            scope.rows.push_str(scroll_path);
+            scope.rows.push_str("/rows");
+        }
     }
 
     fn header_h(&self) -> f32 {

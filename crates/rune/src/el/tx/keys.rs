@@ -176,6 +176,14 @@ impl Tx {
         super::hover::path_matches_within(path, key)
     }
 
+    /// Whether the currently executing element key handler (`El::on_key`, `El::on_key_preview`,
+    /// or `El::key_layer`) is attached directly to the focused non-input element itself (not
+    /// bubbled from a descendant, not focused on an inline link, and not a window-level handler).
+    #[doc(hidden)]
+    pub fn key_on_focused(&self) -> bool {
+        self.key_on_focused
+    }
+
     /// Synchronous visual-line position `(line, total)` (0-based `line < total`, `total >= 1`) of
     /// the focused text field's caret when that field matches `key` (a key or `/`-separated key
     /// path, as [`Runtime::text_line`](crate::Runtime::text_line) resolves it).

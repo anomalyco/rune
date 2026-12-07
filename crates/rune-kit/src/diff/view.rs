@@ -521,6 +521,7 @@ impl View {
         }
         st.set_line_height(self.look.line_h());
         st.set_text_scale(self.look.scale);
+        st.set_view_scope(&key, &scroll_path);
         let count = st.rows.len();
         let mut list = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(true).role("list").label(self.label(DiffLabel::List));
         if !wrap {

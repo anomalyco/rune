@@ -31,11 +31,86 @@ impl RuntimeCore {
         p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
     }
 
+    /// `El::on_key_preview` handlers on the focused element's allowed ancestors and the focused
+    /// element itself, outermost first (DOM capture-phase `keydown` / WPF `PreviewKeyDown`).
+    /// Runs for focused text fields too (including one scrolled out of a virtual list), stops at
+    /// an active modal or inert boundary, and never runs on key-up.
+    pub(in crate::runtime) fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
+        let focused = self.focused_index();
+        let i = match focused {
+            Some(i) if self.can_focus(i) || (self.is_active_modal(i) && self.reachable(i)) => i,
+            None if self.focused_input().is_some() => {
+                let Some(path) = self.kbd.focus.path() else { return false };
+                let Some(anc) = std::iter::successors(path.rsplit_once('/').map(|(head, _)| head), |p| p.rsplit_once('/').map(|(head, _)| head))
+                    .find_map(|p| self.node_index(p))
+                else {
+                    return false;
+                };
+                if !self.reachable(anc) { return false; }
+                anc
+            }
+            _ => return false,
+        };
+        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
+            .filter_map(|j| Some((j, self.tree.nodes[j].focus.key_preview.clone()?)))
+            .collect();
+        handlers.reverse();
+        let can_target = focused == Some(i)
+            && self.focused_input().is_none()
+            && self.edit.focused_link_id(&self.tree.nodes[i]).is_none();
+        let prev_on_focused = tx.key_on_focused;
+        let mut took = false;
+        for (j, f) in handlers {
+            tx.key_on_focused = can_target && j == i;
+            if Tx::took(f(app.states(), ev, tx), tx) {
+                if self.is_node_local_only(j) { tx.local_only = true; }
+                took = true;
+                break;
+            }
+        }
+        tx.key_on_focused = prev_on_focused;
+        took
+    }
+
+    /// `El::on_key` handlers on the focused element and its ancestors, innermost first. A
+    /// focused text field's keys stay its own.
+    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
+        let Some(i) = self.focused_index() else { return false };
+        if !self.can_focus(i) || self.focused_input().is_some() { return false; }
+        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
+            .filter_map(|j| Some((j, self.tree.nodes[j].focus.key.clone()?)))
+            .collect();
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow == crate::el::Flow::Rtl);
+        let can_target = self.edit.focused_link_id(&self.tree.nodes[i]).is_none();
+        let prev_on_focused = tx.key_on_focused;
+        let mut took = false;
+        for (j, f) in handlers {
+            tx.key_on_focused = can_target && j == i;
+            if Tx::took(f(app.states(), ev, tx), tx) {
+                if self.is_node_local_only(j) { tx.local_only = true; }
+                took = true;
+                break;
+            }
+        }
+        tx.key_on_focused = prev_on_focused;
+        tx.key_rtl = rtl;
+        took
+    }
+
     /// Runs `layer`'s `El::key_layer` handler, returning whether it consumed `ev`.
     pub(in crate::runtime) fn run_key_layer(&mut self, app: &mut dyn AppDriver, layer: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(f) = self.tree.nodes[layer].handlers.get().and_then(|h| h.key_layer.clone()) else { return false };
         let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow == crate::el::Flow::Rtl);
+        let prev_on_focused = std::mem::replace(
+            &mut tx.key_on_focused,
+            self.focused_index() == Some(layer)
+                && self.focused_input().is_none()
+                && self.edit.focused_link_id(&self.tree.nodes[layer]).is_none(),
+        );
         let took = Tx::took(f(app.states(), ev, tx), tx);
+        tx.key_on_focused = prev_on_focused;
         tx.key_rtl = rtl;
         if took && self.is_node_local_only(layer) { tx.local_only = true; }
         took
