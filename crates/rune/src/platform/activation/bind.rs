@@ -235,17 +235,20 @@ impl PendingBind {
         if fatal || !started {
             return None;
         }
-        let (Some(registry), Some(sync)) = (registry, sync) else {
-            if let Some(cb) = sync
-                && cb.is_alive()
-            {
-                conn.backend().destroy_object(&cb.id()).ok();
+        let (registry, sync) = match (registry, sync) {
+            (Some(registry), Some(sync)) => (registry, sync),
+            (registry, sync) => {
+                if let Some(cb) = sync
+                    && cb.is_alive()
+                {
+                    conn.backend().destroy_object(&cb.id()).ok();
+                }
+                if let Some(reg) = registry {
+                    destroy_registry(&conn, reg, state.wl_fixes.take());
+                }
+                queue.flush().ok();
+                return None;
             }
-            if let Some(reg) = registry {
-                destroy_registry(&conn, reg, state.wl_fixes.take());
-            }
-            queue.flush().ok();
-            return None;
         };
         Some(Self {
             inner: Some(PendingBindInner {
