@@ -285,10 +285,25 @@ impl LiveValue for Color {
     }
 }
 
+/// Whether `Live` 128-bit atomic storage is supported on a target.
+///
+/// WebAssembly has no 128-bit atomic instructions, so `AtomicU128::is_lock_free()` is always
+/// `false` there — both single-threaded and under `target_feature = "atomics"`. Allowing wasm
+/// unconditionally is safe because `portable-atomic`'s `fallback` implementation uses a striped,
+/// tear-free, spin-only seqlock (`spin_loop_hint`, plus `yield_now` when its `std` feature is
+/// enabled) with no `memory.atomic.wait` / `Atomics.wait`, so it cannot tear across worker
+/// threads or trap on the browser main thread. Real-time/wait-free native desktop and mobile
+/// threads (such as audio callbacks) still require `AtomicU128::is_lock_free()`.
+#[inline]
+const fn supports_live_atomics(is_wasm: bool, is_lock_free: bool) -> bool {
+    is_wasm || is_lock_free
+}
+
 /// Cloneable, thread-safe, coherent latest value. Equal bit patterns do not wake a window.
 /// NaN is ignored (`set` returns false; `new` starts at zero), ±inf clamps to ±`f32::MAX`. Opacity is clamped by presentation; scale must be nonnegative.
-/// Publication is lock-free on supported desktop CPUs. Window notification is coalesced;
-/// its platform callback is not a hard-real-time API.
+/// Publication is lock-free on supported desktop CPUs (on WebAssembly, `portable-atomic`'s
+/// spin-only seqlock fallback keeps 128-bit reads and writes tear-free without blocking waits).
+/// Window notification is coalesced; its platform callback is not a hard-real-time API.
 pub struct Live<T: LiveValue> { #[doc(hidden)] pub source: Arc<Source>, _t: PhantomData<T> }
 impl<T: LiveValue> Clone for Live<T> {
     fn clone(&self) -> Self { Self { source: self.source.clone(), _t: PhantomData } }
@@ -300,9 +315,8 @@ impl<T: LiveValue> std::fmt::Debug for Live<T> {
 }
 impl<T: LiveValue> Live<T> {
     pub fn new(value: T) -> Self {
-        // Wasm without the atomics feature has one thread, so portable-atomic's fallback can't tear.
         assert!(
-            cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) || AtomicU128::is_lock_free(),
+            supports_live_atomics(cfg!(target_family = "wasm"), AtomicU128::is_lock_free()),
             "Rune Live requires lock-free 128-bit atomics on this CPU"
         );
         Self { source: Source::new(value.encode().unwrap_or(0)), _t: PhantomData }
@@ -691,6 +705,18 @@ mod tests {
         drop(wake);
         live.set(102.0);
         assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn lock_free_policy_allows_wasm_fallback_and_requires_native_lock_free() {
+        assert!(supports_live_atomics(true, false));
+        assert!(supports_live_atomics(true, true));
+        assert!(!supports_live_atomics(false, false));
+        assert!(supports_live_atomics(false, true));
+        assert!(supports_live_atomics(
+            cfg!(target_family = "wasm"),
+            AtomicU128::is_lock_free(),
+        ));
     }
 
     #[test]
