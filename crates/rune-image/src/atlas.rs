@@ -91,14 +91,106 @@ impl AnimTrack {
     }
 }
 
+/// Sampled logical timestamp from [`AnimClock`], converting effective deadlines back to raw
+/// animation-clock time without floating-point drift on resume frames.
+#[derive(Clone, Copy)]
+struct ClockSample {
+    eff: f64,
+    raw_anchor: f64,
+    eff_anchor: f64,
+    paused: bool,
+}
+
+impl ClockSample {
+    #[inline]
+    fn to_raw(self, eff_deadline: f64) -> f64 {
+        let mut raw = self.raw_anchor + (eff_deadline - self.eff_anchor);
+        if raw.is_finite() && self.eff_anchor + (raw - self.raw_anchor) < eff_deadline {
+            raw = raw.next_up();
+        }
+        raw
+    }
+}
+
+/// Per-atlas animation clock gate that freezes animated image playback while paused and absorbs
+/// the paused duration on the first timed animated draw after resume.
+#[derive(Clone, Copy, Debug)]
+enum AnimClock {
+    Running {
+        raw_anchor: f64,
+        eff_anchor: f64,
+        last_eff: Option<f64>,
+    },
+    Paused {
+        frozen_eff: f64,
+    },
+    Resuming {
+        frozen_eff: f64,
+    },
+}
+
+impl Default for AnimClock {
+    fn default() -> Self {
+        Self::Running { raw_anchor: 0.0, eff_anchor: 0.0, last_eff: None }
+    }
+}
+
+impl AnimClock {
+    #[inline]
+    fn is_paused(&self) -> bool {
+        matches!(self, Self::Paused { .. })
+    }
+
+    fn set_paused(&mut self, paused: bool) -> bool {
+        match (*self, paused) {
+            (Self::Running { last_eff, .. }, true) => {
+                *self = Self::Paused { frozen_eff: last_eff.unwrap_or(0.0) };
+                true
+            }
+            (Self::Resuming { frozen_eff }, true) => {
+                *self = Self::Paused { frozen_eff };
+                true
+            }
+            (Self::Paused { frozen_eff }, false) => {
+                *self = Self::Resuming { frozen_eff };
+                true
+            }
+            (Self::Paused { .. }, true) | (Self::Running { .. } | Self::Resuming { .. }, false) => {
+                false
+            }
+        }
+    }
+
+    fn sample(&mut self, now: f64) -> ClockSample {
+        let now = if now.is_finite() { now } else { 0.0 };
+        match self {
+            Self::Running { raw_anchor, eff_anchor, last_eff } => {
+                let eff = *eff_anchor + (now - *raw_anchor);
+                *last_eff = Some(eff);
+                ClockSample { eff, raw_anchor: *raw_anchor, eff_anchor: *eff_anchor, paused: false }
+            }
+            Self::Resuming { frozen_eff } => {
+                let eff = *frozen_eff;
+                *self = Self::Running { raw_anchor: now, eff_anchor: eff, last_eff: Some(eff) };
+                ClockSample { eff, raw_anchor: now, eff_anchor: eff, paused: false }
+            }
+            Self::Paused { frozen_eff } => {
+                ClockSample { eff: *frozen_eff, raw_anchor: now, eff_anchor: *frozen_eff, paused: true }
+            }
+        }
+    }
+}
+
 /// Streaming buffers keep one slot. Static images keep a slot per sampled mip level.
 #[derive(Default)]
 pub struct ImageAtlas {
     pub pages: Vec<ImagePage>,
     pub(crate) slots: Slots,
-    /// When each animated image drawn here started playing, on the animation clock: its first
-    /// draw, kept while the atlas holds it.
+    /// When each animated image drawn here started playing, on the effective animation clock: its
+    /// first draw, kept while the atlas holds it.
     starts: HashMap<u64, AnimTrack>,
+    /// Window-level pause clock gate for animated images drawn through this atlas.
+    anim_clock: AnimClock,
     /// Monotonic frame counter advanced by `end_frame`, used for LRU eviction.
     frame: u64,
     /// Rects of touched slots replaced by a mid-frame resize, held until the frame finishes drawing.
@@ -118,6 +210,27 @@ pub struct ImageAtlas {
 }
 
 impl ImageAtlas {
+    /// Pauses (`true`) or resumes (`false`) every animated image evaluated through this atlas.
+    ///
+    /// Returns `true` when the paused state changed, or `false` when it was already `paused`.
+    /// Unpaused (`false`) by default. While paused, timed placement calls hold each animated
+    /// image's current frame (and newly inserted animated images hold their initial frame),
+    /// return `None` for the next frame deadline, and skip background stream prefetches. Resuming
+    /// re-anchors on the next timed animated draw so playback continues smoothly without
+    /// fast-forwarding across the paused interval. Per-view [`AnimationControl`](crate::AnimationControl)
+    /// pause flags are never mutated, so resuming the atlas never unpauses an individually paused
+    /// view. Preserved across [`Self::clear`].
+    pub fn set_animated_images_paused(&mut self, paused: bool) -> bool {
+        self.anim_clock.set_paused(paused)
+    }
+
+    /// Whether animated images evaluated through this atlas are currently paused (`false` by
+    /// default).
+    #[inline]
+    pub fn animated_images_paused(&self) -> bool {
+        self.anim_clock.is_paused()
+    }
+
     /// The atlas origin and size of `pixels`, copying a new frame in when it changed. None while
     /// it's empty or doesn't fit.
     pub fn place(&mut self, pixels: &Pixels, drawn: [f32; 2]) -> Option<Placed> {
@@ -217,26 +330,43 @@ impl ImageAtlas {
                 animated = decoded.motion.is_some();
                 let mips: &[crate::Mip] = match (&decoded.motion, &pixels.control, now) {
                     (Some(motion), Some(control), now) => {
+                        let sample = now.map(|t| self.anim_clock.sample(t));
+                        let eff_now = sample.map(|s| s.eff);
+                        let paused = sample.map_or_else(|| self.anim_clock.is_paused(), |s| s.paused);
                         if motion.is_stream_backed() {
-                            self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(now.unwrap_or(0.0), motion));
+                            self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(eff_now.unwrap_or(0.0), motion));
                         }
                         let target_level = crate::mips::pick_mip_level(&decoded.mips, drawn, filter, limit);
                         let (mw, mh) = (decoded.mips[target_level].width, decoded.mips[target_level].height);
                         let existing = self.slots.get(&(pixels.id, target_level))
                             .filter(|s| s.generation == generation && s.w == mw && s.h == mh && !s.relocate)
                             .map(|s| s.frame);
-                        let (i, change, streamed) = control.select_for_atlas(motion, now, existing, &pixels.source);
-                        (shown, next) = (i, change);
+                        let (i, change, streamed) = control.select_for_atlas(motion, eff_now, existing, &pixels.source, paused);
+                        (shown, next) = (i, change.zip(sample).map(|(at, s)| s.to_raw(at)));
                         if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
                         else if existing == Some(i) { &decoded.mips[..] }
                         else { motion.eager_frame(&decoded.mips, i) }
                     }
                     (Some(motion), None, Some(now)) => {
-                        let start = self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(now, motion)).start;
-                        let (i, change, streamed) = motion.select(now - start);
-                        (shown, next) = (i, change.map(|t| start + t));
-                        if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
-                        else { motion.eager_frame(&decoded.mips, i) }
+                        let sample = self.anim_clock.sample(now);
+                        let start = self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(sample.eff, motion)).start;
+                        if sample.paused {
+                            let target_level = crate::mips::pick_mip_level(&decoded.mips, drawn, filter, limit);
+                            let (mw, mh) = (decoded.mips[target_level].width, decoded.mips[target_level].height);
+                            let existing = self.slots.get(&(pixels.id, target_level))
+                                .filter(|s| s.generation == generation && s.w == mw && s.h == mh && !s.relocate)
+                                .map(|s| s.frame);
+                            let (i, streamed) = motion.select_paused(sample.eff - start, existing, &pixels.source);
+                            (shown, next) = (i, None);
+                            if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
+                            else if existing == Some(i) { &decoded.mips[..] }
+                            else { motion.eager_frame(&decoded.mips, i) }
+                        } else {
+                            let (i, change, streamed) = motion.select(sample.eff - start);
+                            (shown, next) = (i, change.map(|t| sample.to_raw(start + t)));
+                            if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
+                            else { motion.eager_frame(&decoded.mips, i) }
+                        }
                     }
                     _ => &decoded.mips[..],
                 };

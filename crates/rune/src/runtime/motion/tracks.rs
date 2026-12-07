@@ -37,8 +37,13 @@ pub(crate) struct MotionState {
     /// `Runtime` keeps every commit's motion.
     pub(in crate::runtime) motion_needs_cause: bool,
     pub(super) loops: HashMap<NodeId, rune_motion::LoopTrack>,
-    /// Shared host deadline: unscaled wake time and corresponding animation time.
+    /// Shared host deadline for non-image loops, caret blinks, animated icons, and delayed starts:
+    /// unscaled wake time and corresponding animation time.
     loop_wake: Option<(f64, f64)>,
+    /// Earliest host deadline armed by animated raster images (`ImageAtlas::place_at*`), tracked
+    /// separately so pausing animated images clears only image wakes without disturbing caret
+    /// blinks, ambient loops, or animated icons.
+    image_wake: Option<(f64, f64)>,
     /// `Tx::launch` flights, waiting for their commit or in the air.
     pub(super) launches: flights::Launches,
     pub(in crate::runtime) grows: HashMap<NodeId, GrowTrack>,
@@ -86,6 +91,7 @@ impl MotionState {
             motion_needs_cause: false,
             loops: HashMap::default(),
             loop_wake: None,
+            image_wake: None,
             launches: Default::default(),
             grows: HashMap::default(),
             stacks: HashMap::default(),
@@ -278,12 +284,16 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn loop_wake(&self) -> Option<(f64, f64)> {
-        self.loop_wake
+        match (self.loop_wake, self.image_wake) {
+            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+            (a, b) => a.or(b),
+        }
     }
 
     #[inline]
     pub(in crate::runtime) fn clear_loop_wake(&mut self) {
         self.loop_wake = None;
+        self.image_wake = None;
     }
 
     #[inline]
@@ -296,6 +306,18 @@ impl MotionState {
         if self.loop_wake.is_none_or(|w| wake < w.0) {
             self.loop_wake = Some((wake, at));
         }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn arm_image_wake(&mut self, wake: f64, at: f64) {
+        if self.image_wake.is_none_or(|w| wake < w.0) {
+            self.image_wake = Some((wake, at));
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_image_wake(&mut self) {
+        self.image_wake = None;
     }
 
     #[inline]

@@ -382,6 +382,39 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn srgb_blend(&self) -> bool { self.core().srgb_blend() }
 
+    /// Pauses (`true`) or resumes (`false`) every animated raster image (`GIF`, `WebP`, `APNG`)
+    /// drawn in this runtime without rebuilding the view, matching
+    /// [`Tx::set_animated_images_paused`](crate::Tx::set_animated_images_paused) (`false` by
+    /// default).
+    ///
+    /// While paused, visible animated images hold their currently displayed frame with zero
+    /// frame-advance timer wakes or background stream prefetches, and newly inserted animated
+    /// images hold their initial frame. Resuming continues smoothly from each held frame without
+    /// fast-forwarding across the paused interval. Per-view
+    /// [`AnimationControl`](crate::AnimationControl) pause flags remain independent.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// assert!(!rt.animated_images_paused());
+    /// rt.set_animated_images_paused(true);
+    /// assert!(rt.animated_images_paused());
+    /// rt.set_animated_images_paused(false);
+    /// assert!(!rt.animated_images_paused());
+    /// ```
+    #[inline(always)]
+    pub fn set_animated_images_paused(&mut self, paused: bool) {
+        self.core_mut().set_animated_images_paused(paused);
+    }
+
+    /// Whether animated raster images drawn in this runtime are currently paused (`false` by
+    /// default).
+    #[inline(always)]
+    pub fn animated_images_paused(&self) -> bool {
+        self.core().animated_images_paused()
+    }
+
     /// Enables or disables a transparent alpha background for this runtime, matching
     /// [`WindowOptions::transparent`](crate::WindowOptions::transparent) (`false` by default).
     ///

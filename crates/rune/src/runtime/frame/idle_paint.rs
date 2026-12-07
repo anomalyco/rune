@@ -74,6 +74,7 @@ impl RuntimeCore {
             && !self.paint.fast.had_any_surface
             && self.surfaces.is_empty()
             && !self.paint.fast.had_unkeepable_image
+            && !self.paint.fast.image_resume_pending
             && !self.paint.fast.had_painted_loop
             && !self.paint.fast.last_build_interaction
             && !self.paint.videos_active()
@@ -114,7 +115,12 @@ impl RuntimeCore {
             self.text.smoothing,
         )
             .hash(&mut h);
-        (self.text.font_smoothing(), self.host.page.is_some()).hash(&mut h);
+        (
+            self.text.font_smoothing(),
+            self.host.page.is_some(),
+            self.images.animated_images_paused(),
+        )
+            .hash(&mut h);
         let (page_win_top, page_win_h) = self.page_window();
         for v in [self.root_y_offset(), self.page_scroll_y(), page_win_top, page_win_h] {
             h.write_u32(v.to_bits());

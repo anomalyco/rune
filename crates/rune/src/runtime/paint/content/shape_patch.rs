@@ -93,6 +93,9 @@ pub(in crate::runtime) struct PaintFastState {
     /// Set by `frame_step` right before `step_motion` when no commit, input, handler, scroll
     /// request, live wake, or spellcheck mark ran on this frame.
     pub(in crate::runtime) frame_quiet: bool,
+    /// Set when window-level animated image playback resumes (`true -> false`) so the host paints
+    /// once without rebuilding the view, re-anchoring clocks and re-arming image frame deadlines.
+    pub(in crate::runtime) image_resume_pending: bool,
     pub(in crate::runtime) idle_stamp: Option<crate::runtime::frame::idle_paint::IdlePaintStamp>,
     #[cfg(test)]
     pub(in crate::runtime) last_repaint_spliced: bool,
@@ -107,6 +110,7 @@ impl PaintFastState {
         self.had_any_surface = false;
         self.had_unkeepable_image = false;
         self.had_painted_loop = false;
+        self.image_resume_pending = false;
         self.last_build_tree_order = tree_order;
         self.last_build_interaction = false;
     }

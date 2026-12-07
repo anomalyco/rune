@@ -58,7 +58,10 @@ impl RuntimeCore {
 
     /// The last frame no longer shows the window: state, its size or queued input changed since.
     pub(crate) fn stale(&self) -> bool {
-        self.needs_commit() || self.commit.relayout || !self.frame.queue.is_empty()
+        self.needs_commit()
+            || self.commit.relayout
+            || !self.frame.queue.is_empty()
+            || self.paint.fast.image_resume_pending
     }
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are

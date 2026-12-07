@@ -229,7 +229,7 @@ impl WakeClock {
         if live_visible && time_scale > 0.0 {
             let wake = clock + (at - now).max(0.0) / time_scale as f64;
             paint.keep.cycles.other_deadline();
-            motion.arm_loop_wake(wake, at);
+            motion.arm_image_wake(wake, at);
         }
     }
 }

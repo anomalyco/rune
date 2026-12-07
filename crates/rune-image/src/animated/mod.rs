@@ -21,6 +21,8 @@ use image::{AnimationDecoder, ImageDecoder};
 pub(crate) mod control;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod control_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod pause_tests;
 pub(crate) mod scan;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod stream;
@@ -132,6 +134,32 @@ impl Motion {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Motion::Stream(s) => s.select(t),
+        }
+    }
+
+    /// Selects the frame to display at animation time `t` while window-level animation playback
+    /// is paused, returning no deadline and enqueuing no background prefetch.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    pub(crate) fn select_paused(
+        &self,
+        t: f64,
+        existing_frame: Option<usize>,
+        wake_source: &Arc<rune_core::live::Source>,
+    ) -> (usize, Option<Arc<Vec<Mip>>>) {
+        match self {
+            Motion::Eager(m) => (at_ends(&m.ends, m.plays, t).0, None),
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(s) => {
+                if let Some(prev) = existing_frame {
+                    return (prev, None);
+                }
+                let target = s.target_frame(t);
+                if target == 0 {
+                    return (0, None);
+                }
+                let (got, streamed, _) = s.select_target(target, None, wake_source);
+                (got, streamed)
+            }
         }
     }
 
