@@ -435,7 +435,14 @@ impl RuntimeCore {
                 }
                 TouchEffect::ClearTitlebar => self.host.titlebar.clear(),
                 TouchEffect::BeginPan { origin, horizontal, vertical } => {
-                    let _ = self.touch_scroll_pan(origin.0, origin.1, horizontal, vertical);
+                    if self.touch_scroll_pan(origin.0, origin.1, horizontal, vertical).0.is_some()
+                        && self.pointer.app_drag.is_pending()
+                    {
+                        self.cancel_app_drag_with(false);
+                        if let Some(held) = self.pointer.press.held_mut() {
+                            held.hit = held.hit.step(capture::HitEvent::Cancel);
+                        }
+                    }
                 }
                 TouchEffect::PanMove { scroll, along } => self.touch_scroll_move(scroll, along),
                 TouchEffect::EndScroll { scroll, velocity } => self.touch_scroll_end(scroll, velocity),
@@ -629,24 +636,68 @@ impl RuntimeCore {
         false
     }
 
-    /// Turns the held press into a secondary click where it went down: the press it began lets go
-    /// without a click (a drag it started hears a cancelled `Phase::Up`), and a secondary click
-    /// lands where it went down.
+    /// Turns a long-held pending touch into a lifted in-app payload drag when over a live
+    /// `drag_payload` / `on_drag_payload` source that yields `Some(payload)` (with a medium
+    /// impact haptic tick), or otherwise into a secondary click where the finger went down.
     fn commit_touch_hold(&mut self, app: &dyn ViewDriver) {
-        let effects = step_touch(&mut self.pointer.touch.state, TouchInput::HoldFired);
+        let pending_pos = self
+            .pointer
+            .touch
+            .state
+            .single()
+            .and_then(|f| matches!(f.mode, Mode::Pending { .. }).then_some(f.pos));
+        let lift_drag = pending_pos.is_some_and(|at| self.try_lift_touch_app_drag(app, at));
+        let effects = step_touch(&mut self.pointer.touch.state, TouchInput::HoldFired { lift_drag });
         self.apply_touch_effects(app, effects);
     }
 
-    /// Whether the held press is on an `El::touch_drags_at_once` element.
+    /// Attempts to lift a pending in-app payload drag on touch long-press at `at`.
+    fn try_lift_touch_app_drag(&mut self, app: &dyn ViewDriver, at: (f32, f32)) -> bool {
+        let Some(path) = self.pointer.app_drag.pending_path().map(str::to_owned) else {
+            return false;
+        };
+        if !self.pointer.press.held().is_some_and(|h| h.hit != capture::Hit::Cancelled) {
+            self.cancel_app_drag_with(false);
+            return false;
+        }
+        if !self.pointer_position_locked() {
+            self.pointer.pos = Some(at);
+            if self.in_viewport(at.0, at.1) {
+                self.pointer.set_left(false);
+            }
+        }
+        if !self.try_start_app_drag(app, &path, at) {
+            return false;
+        }
+        self.host
+            .haptics
+            .push_at([crate::Haptic::Impact(crate::ImpactStrength::Medium)], self.now_clock());
+        true
+    }
+
+    fn press_drag_source(&self) -> Option<(&crate::el::Handlers, bool, bool)> {
+        let path = self.pointer.press.path()?;
+        let i = self.live_index(path)?;
+        let n = &self.tree.nodes[i];
+        if self.drags_out(n) { return None; }
+        let h = &*n.handlers;
+        let app_drag = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
+        let on_drag = h.app_drag.is_none() && h.on_drag.is_some();
+        Some((h, on_drag, app_drag))
+    }
+
+    /// Whether the held press is on an `El::touch_drags_at_once` element (`on_drag` or payload source).
     fn press_drags_at_once(&self) -> bool {
-        let Some(path) = self.pointer.press.path() else { return false };
-        self.live_index(path).is_some_and(|i| self.tree.nodes[i].handlers.touch_at_once && self.tree.nodes[i].handlers.on_drag.is_some())
+        self.press_drag_source().is_some_and(|(h, on_drag, app_drag)| h.touch_at_once && (on_drag || app_drag))
     }
 
     /// A non-scrollable finger crossed `TOUCH_SLOP` off any `on_drag` control: start selection
     /// dragging only if it landed on selectable text (cancelling a dragged press on a text input
     /// so it neither steals focus nor fires a press).
     fn begin_touch_selection_drag(&mut self, x: f32, y: f32) {
+        if self.pointer.app_drag.is_pending() {
+            return;
+        }
         let target = self.primary_target(x, y);
         if target.and_then(|t| self.textbox_input(t)).is_some() {
             if let Some(held) = self.pointer.press.held_mut() {
@@ -691,32 +742,29 @@ impl RuntimeCore {
         self.apply_press_focus(ti, x, y, on_link);
     }
 
-    /// Whether the held press suppresses touch long-press context menus: `El::touch_drags_at_once`,
-    /// or any `El::on_drag` element without an `on_secondary_press` of its own.
+    /// Whether the held press suppresses touch long-press recognition: `El::touch_drags_at_once`
+    /// (on `on_drag` or payload sources), or an `El::on_drag` element without its own
+    /// `on_secondary_press`.
     fn press_suppresses_hold(&self) -> bool {
-        let Some(path) = self.pointer.press.path() else { return false };
-        self.live_index(path).is_some_and(|i| {
-            let h = &self.tree.nodes[i].handlers;
-            h.on_drag.is_some()
-                && !self.drags_out(&self.tree.nodes[i])
-                && (h.touch_at_once || h.on_secondary_press.is_none())
+        self.press_drag_source().is_some_and(|(h, on_drag, app_drag)| {
+            (on_drag && (h.touch_at_once || h.on_secondary_press.is_none()))
+                || (app_drag && h.touch_at_once)
         })
     }
 
-    /// Touch drag axis constraint (`El::touch_drag_axis`) on the held `on_drag` element, if any.
+    /// Touch drag axis constraint (`El::touch_drag_axis`) on the held drag or payload source.
     fn press_drag_axis(&self) -> Option<bool> {
-        let path = self.pointer.press.path()?;
-        let i = self.live_index(path)?;
-        let h = &self.tree.nodes[i].handlers;
-        (h.on_drag.is_some() && !self.drags_out(&self.tree.nodes[i]))
-            .then_some(h.touch_drag_axis)
-            .flatten()
+        let (h, on_drag, app_drag) = self.press_drag_source()?;
+        (on_drag || app_drag).then_some(h.touch_drag_axis).flatten()
     }
 
-    /// Whether the held press is on an element that drags, so a finger drags it, not the page.
+    /// Whether the held press immediately claims touch moves past slop instead of panning scroll
+    /// views: any `on_drag`, or a payload source opting into `touch_drags_at_once` or
+    /// `touch_drag_axis`. Plain payload sources pan on quick swipe and lift on long press.
     fn press_drags(&self) -> bool {
-        let Some(path) = self.pointer.press.path() else { return false };
-        self.live_index(path).is_some_and(|i| self.tree.nodes[i].handlers.on_drag.is_some() && !self.drags_out(&self.tree.nodes[i]))
+        self.press_drag_source().is_some_and(|(h, on_drag, app_drag)| {
+            on_drag || (app_drag && (h.touch_at_once || h.touch_drag_axis.is_some()))
+        })
     }
 }
 
@@ -743,3 +791,7 @@ mod drag_axis_tests;
 #[cfg(test)]
 #[path = "touch_modality_tests.rs"]
 mod modality_tests;
+
+#[cfg(test)]
+#[path = "touch_payload_drag_tests.rs"]
+mod payload_drag_tests;

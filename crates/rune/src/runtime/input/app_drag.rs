@@ -208,6 +208,7 @@ impl AppDragState {
 
     #[inline] pub(in crate::runtime) fn is_idle(&self) -> bool { matches!(self.phase, AppDragPhase::Idle) }
     #[inline] pub(in crate::runtime) fn is_pending(&self) -> bool { matches!(self.phase, AppDragPhase::Pending { .. }) }
+    #[inline] pub(in crate::runtime) fn pending_path(&self) -> Option<&str> { match &self.phase { AppDragPhase::Pending { path, .. } => Some(path), _ => None } }
     #[inline] pub(in crate::runtime) fn owns_active(&self) -> bool { matches!(&self.phase, AppDragPhase::Dragging { id, .. } if crate::app_drag::is_global_id(*id)) }
     #[inline] pub(in crate::runtime) fn has_hover(&self) -> bool { self.hovered.is_some() }
 
@@ -280,13 +281,8 @@ impl RuntimeCore {
         started
     }
 
-    fn try_start_app_drag(
-        &mut self,
-        app: &dyn ViewDriver,
-        path: &str,
-        at: (f32, f32),
-    ) -> bool {
-        let Some(i) = self.live_index(path) else {
+    pub(super) fn try_start_app_drag(&mut self, app: &dyn ViewDriver, path: &str, at: (f32, f32)) -> bool {
+        let Some(i) = self.live_index(path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };
