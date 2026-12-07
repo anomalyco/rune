@@ -12,10 +12,10 @@ use std::rc::Rc;
 /// [`El::selection_copy`](crate::El::selection_copy) element sees it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextSelection {
-    pub(super) texts: Vec<SelectedText>,
-    pub(super) text: String,
-    pub(super) backward: bool,
-    pub(super) truncated: bool,
+    pub(in crate::runtime::selection) texts: Vec<SelectedText>,
+    pub(in crate::runtime::selection) text: String,
+    pub(in crate::runtime::selection) backward: bool,
+    pub(in crate::runtime::selection) truncated: bool,
 }
 
 impl TextSelection {
@@ -54,7 +54,7 @@ impl TextSelection {
 /// One [`El::selectable`](crate::El::selectable) text of a [`TextSelection`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedText {
-    pub(super) path: String,
+    pub(in crate::runtime::selection) path: String,
     pub(super) key: Option<String>,
     pub(super) range: Range<usize>,
     pub(super) len: usize,
@@ -102,6 +102,21 @@ pub struct VirtualDocumentEndpoint {
 }
 
 impl VirtualDocumentEndpoint {
+    /// Constructs a logical virtual-list endpoint. Use `child_path: ""` when the row root itself
+    /// is the selectable text element.
+    pub fn new(
+        row_index: usize,
+        row_key: impl Into<String>,
+        child_path: impl Into<String>,
+        byte_offset: usize,
+    ) -> Self {
+        Self {
+            row_index,
+            row_key: row_key.into(),
+            child_path: child_path.into(),
+            byte_offset,
+        }
+    }
     /// The 0-based index of the virtual row containing this endpoint in the current commit.
     pub fn row_index(&self) -> usize { self.row_index }
     /// The stable key of the virtual row containing this endpoint.
@@ -461,6 +476,13 @@ impl crate::runtime::RuntimeCore {
             return Vec::new();
         }
         let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter(|r| r.1 < r.2).map(|r| r.0).collect();
+        if self.has_nonempty_selection()
+            && let Some(lp) = self.host_selection_list_path()
+            && let Some(ln) = self.selection_live(lp)
+            && !selected.contains(&ln)
+        {
+            selected.push(ln);
+        }
         if self.has_nonempty_selection()
             && let Some(h) = self.selection_holder_end()
         {

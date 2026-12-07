@@ -590,8 +590,7 @@ pub use runtime::TextMark;
 pub use runtime::TextSelection;
 pub use runtime::TitlebarAction;
 pub use runtime::{TouchHandleAnchor, TouchPhase, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot};
-pub use runtime::VirtualDocumentCopyRange;
-pub use runtime::VirtualDocumentEndpoint;
+pub use runtime::{VirtualDocumentCopyRange, VirtualDocumentEndpoint, VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry, VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery, VirtualSelectionRange, VirtualSelectionRect};
 pub use runtime::Waker;
 pub use runtime::WheelCurve;
 #[doc(hidden)]

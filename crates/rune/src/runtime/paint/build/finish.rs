@@ -168,7 +168,7 @@ impl RuntimeCore {
             self.scroll.stuck.resize(n_nodes, 0.0);
             self.scroll.sticky_frame.resize(n_nodes, sticky::UNBOUNDED);
         }
-        let sel_ranges = self.selection_ranges();
+        let sel_ranges = self.painted_selection_ranges();
         let mark_ranges = self.mark_ranges();
         self.ime_area = None;
         self.edit.ime_option_as_alt = crate::OptionAsAlt::None;

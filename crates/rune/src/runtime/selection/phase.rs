@@ -2,7 +2,7 @@
 //! A press, a drag, a release and the ways a selection is made at once or cleared are events, and
 //! [`step`] moves between the three; what resolving the selection's texts asks for afterwards
 //! (pinning its virtual rows, sealing the texts between its ends) comes back as effects.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::machine::Effects;
 
@@ -32,6 +32,22 @@ pub(in crate::runtime) struct TextSel {
     pub(in crate::runtime) affinity: parley::Affinity,
     /// Explicit state machine for caret-browsing moves crossing into unmounted virtual rows.
     pub(in crate::runtime) pending_move: super::caret_browse::pending::State,
+    /// Pollable monotonic revision bumped whenever the active selection changes, clamps, or drops.
+    pub(in crate::runtime) revision: u64,
+    /// Monotonic revision bumped whenever host-driven edge scrolling moves a scroll viewport.
+    pub(in crate::runtime) edge_scroll_rev: u64,
+    /// Accumulated view-point scroll delta `[dx, dy]` from host-driven edge scrolling.
+    pub(in crate::runtime) host_scroll_delta: [f32; 2],
+    /// Canonical tree paths of `El::selection_group` nodes whose Rune highlight and selectable
+    /// `touch_selection_snapshot` are hidden while an embedding host draws native selection UI.
+    pub(in crate::runtime) hidden_ui_groups: HashSet<String>,
+}
+
+impl TextSel {
+    #[inline]
+    pub(in crate::runtime) fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
 }
 
 impl Default for TextSel {
@@ -46,6 +62,10 @@ impl Default for TextSel {
             goal_x: None,
             affinity: parley::Affinity::Downstream,
             pending_move: super::caret_browse::pending::State::Idle,
+            revision: 0,
+            edge_scroll_rev: 0,
+            host_scroll_delta: [0.0, 0.0],
+            hidden_ui_groups: HashSet::default(),
         }
     }
 }
@@ -128,12 +148,16 @@ pub(in crate::runtime) struct Selection {
     /// content), taken when the selection changes, so a commit that rewrites, adds or removes
     /// one drops it.
     pub(in crate::runtime) between: u64,
+    /// True when installed by an embedding host via `Runtime::set_virtual_selection`: unmounted
+    /// endpoints stay symbolic (never pinned/built per commit) and kept/reused row keys clamp on
+    /// mount or copy instead of dropping on content edits.
+    pub(in crate::runtime) host_owned: bool,
 }
 
 impl Selection {
     /// `anchor..focus` in text `path` reading `content`, made from the unit range `origin`.
     pub(in crate::runtime) fn new(path: String, content: String, (anchor, focus): (usize, usize), origin: (usize, usize)) -> Self {
-        Self { path, content, anchor, focus, origin, anchor_end: None, far: None, between: 0 }
+        Self { path, content, anchor, focus, origin, anchor_end: None, far: None, between: 0, host_owned: false }
     }
 }
 

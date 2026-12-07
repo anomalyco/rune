@@ -213,6 +213,11 @@ pub use selection::selectable::virtual_selection::incremental_copy::{
     SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob, SelectionCopyProgress,
     SelectionCopyResult, SelectionCopyStep,
 };
+pub use selection::host::{
+    VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
+    VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,
+    VirtualSelectionRange, VirtualSelectionRect,
+};
 pub use selection::touch_ui::{
     TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot,
 };

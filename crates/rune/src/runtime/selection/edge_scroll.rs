@@ -388,22 +388,30 @@ impl RuntimeCore {
     fn edge_scroll_by(&mut self, view: View, by: f64) {
         let id = view.id;
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
-        let moved = if view.horizontal {
+        let delta = if view.horizontal {
             let before = st.x.offset;
             st.x.offset = (st.x.offset + by).clamp(0.0, st.x.max);
             st.x.motion = XMotion::Rest;
             st.moved();
-            st.x.offset != before
+            st.x.offset - before
         } else {
             let before = st.offset;
             st.offset = (st.offset + by).clamp(0.0, st.max);
             st.moved();
             st.land(false);
-            st.offset != before
+            st.offset - before
         };
-        if moved {
+        if delta != 0.0 {
             st.note_source(crate::ScrollSource::Direct);
             self.pointer.scroll_cancels_press(&self.tree, id);
+            if self.edit.handle_drag.is_host() {
+                self.edit.selectable.edge_scroll_rev = self.edit.selectable.edge_scroll_rev.wrapping_add(1);
+                if view.horizontal {
+                    self.edit.selectable.host_scroll_delta[0] += delta as f32;
+                } else {
+                    self.edit.selectable.host_scroll_delta[1] += delta as f32;
+                }
+            }
         }
     }
 
@@ -415,9 +423,13 @@ impl RuntimeCore {
         if !self.edit.handle_drag.is_active() && (!self.dragging_selection() || !self.pointer.pressing()) {
             return None;
         }
-        let holder = self.drag_holder()?;
+        let host_group = self.edit.handle_drag.host_group_path();
+        let holder = if host_group.is_some() { None } else { Some(self.drag_holder()?) };
         let innermost = |horizontal: bool| {
-            std::iter::successors(Some(holder), |&p| self.tree.nodes[p].parent)
+            if let Some(gp) = host_group {
+                return self.host_edge_scroll_viewport(gp, horizontal);
+            }
+            std::iter::successors(holder, |&p| self.tree.nodes[p].parent)
                 .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.has(horizontal))
         };
         let v = innermost(false).and_then(|i| self.edge_of(i, false, y));

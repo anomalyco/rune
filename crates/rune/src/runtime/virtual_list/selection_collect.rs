@@ -12,7 +12,7 @@ use crate::runtime::{RuntimeCore, ViewDriver};
 
 impl TreeState {
     /// Nearest `selection_copy` provider ancestor covering both `n0` and `n1`.
-    pub(super) fn selection_copy_provider(&self, n0: usize, n1: usize) -> Option<(usize, SelectionCopy)> {
+    pub(in crate::runtime::selection) fn selection_copy_provider(&self, n0: usize, n1: usize) -> Option<(usize, SelectionCopy)> {
         let p = std::iter::successors(Some(n0), |&p| self.nodes[p].parent)
             .find(|&p| self.nodes[p].handlers.selection_copy.is_some() && self.is_descendant(n1, p))?;
         Some((p, self.nodes[p].handlers.selection_copy.clone()?))
@@ -46,7 +46,7 @@ impl RuntimeCore {
 
     /// Builds an unmounted row `r` of `list_path` on demand (view only, no layout/mount/GPU) and
     /// collects its selectable texts.
-    pub(super) fn build_unmounted_row(
+    pub(in crate::runtime::selection) fn build_unmounted_row(
         &self,
         app: &dyn ViewDriver,
         list_path: &str,

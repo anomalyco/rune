@@ -13,9 +13,9 @@ use crate::runtime::types::TreeState;
 struct ResolvedVirtualEnds {
     list_node: usize,
     list_path: String,
-    first_end: EndRef,
+    first_end: Option<EndRef>,
     first_byte: usize,
-    last_end: EndRef,
+    last_end: Option<EndRef>,
     last_byte: usize,
     start: VirtualDocumentEndpoint,
     end: VirtualDocumentEndpoint,
@@ -37,7 +37,7 @@ fn relative_path(path: &str, base: Option<&str>) -> String {
 
 impl TreeState {
     /// Nearest `virtual_document_copy` provider on `list_node` or an ancestor wrapping it.
-    pub(super) fn virtual_document_copy_provider(&self, list_node: usize) -> Option<(usize, VirtualDocumentCopy)> {
+    pub(in crate::runtime::selection) fn virtual_document_copy_provider(&self, list_node: usize) -> Option<(usize, VirtualDocumentCopy)> {
         let p = std::iter::successors(Some(list_node), |&p| self.nodes[p].parent)
             .find(|&p| self.nodes[p].handlers.virtual_document_copy.is_some())?;
         Some((p, self.nodes[p].handlers.virtual_document_copy.clone()?))
@@ -52,6 +52,16 @@ impl RuntimeCore {
             return None;
         }
         let sel = self.edit.selectable.phase.selection()?;
+        if sel.host_owned {
+            let (
+                list_node, list_path, first_end, first_byte, last_end, last_byte,
+                start, end, backward, inner_selection_copy,
+            ) = self.resolve_host_document_ends()?;
+            return Some(ResolvedVirtualEnds {
+                list_node, list_path, first_end, first_byte, last_end, last_byte,
+                start, end, backward, inner_selection_copy,
+            });
+        }
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         if h == f {
@@ -81,9 +91,9 @@ impl RuntimeCore {
             return Some(ResolvedVirtualEnds {
                 list_node,
                 list_path: va.list_path,
-                first_end: h,
+                first_end: Some(h),
                 first_byte: a,
-                last_end: h,
+                last_end: Some(h),
                 last_byte: b,
                 start,
                 end,
@@ -125,9 +135,9 @@ impl RuntimeCore {
         Some(ResolvedVirtualEnds {
             list_node,
             list_path: va.list_path,
-            first_end,
+            first_end: Some(first_end),
             first_byte,
-            last_end,
+            last_end: Some(last_end),
             last_byte,
             start,
             end,
@@ -277,28 +287,34 @@ impl RuntimeCore {
         if !resolved.inner_selection_copy
             && let Some((p, provider)) = self.tree.virtual_document_copy_provider(resolved.list_node)
         {
-            let has_middle = if resolved.first_end == resolved.last_end {
+            let same_end = resolved.start.row_key == resolved.end.row_key
+                && resolved.start.child_path == resolved.end.child_path;
+            let has_middle = if same_end {
                 false
             } else if resolved.start.row_index + 1 < resolved.end.row_index {
                 true
+            } else if let (Some(fe), Some(le)) = (resolved.first_end, resolved.last_end) {
+                self.has_group_text_between_endpoints(resolved.list_node, fe, le)
             } else {
-                self.has_group_text_between_endpoints(
-                    resolved.list_node,
-                    resolved.first_end,
-                    resolved.last_end,
-                )
+                true
             };
-            let mut endpoints = Vec::with_capacity(if resolved.first_end == resolved.last_end { 1 } else { 2 });
-            if resolved.first_end == resolved.last_end {
-                if let Some(piece) = self.endpoint_piece(resolved.first_end, resolved.first_byte..resolved.last_byte) {
+            let mut endpoints = Vec::with_capacity(if same_end { 1 } else { 2 });
+            if same_end {
+                if let Some(fe) = resolved.first_end
+                    && let Some(piece) = self.endpoint_piece(fe, resolved.first_byte..resolved.last_byte)
+                {
                     endpoints.push(piece);
                 }
             } else {
-                let first_len = self.end_content(resolved.first_end).len();
-                if let Some(piece) = self.endpoint_piece(resolved.first_end, resolved.first_byte..first_len) {
-                    endpoints.push(piece);
+                if let Some(fe) = resolved.first_end {
+                    let first_len = self.end_content(fe).len();
+                    if let Some(piece) = self.endpoint_piece(fe, resolved.first_byte..first_len) {
+                        endpoints.push(piece);
+                    }
                 }
-                if let Some(piece) = self.endpoint_piece(resolved.last_end, 0..resolved.last_byte) {
+                if let Some(le) = resolved.last_end
+                    && let Some(piece) = self.endpoint_piece(le, 0..resolved.last_byte)
+                {
                     endpoints.push(piece);
                 }
             }
