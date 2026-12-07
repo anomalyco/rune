@@ -285,7 +285,41 @@ fn wayland_blur_variant_is_ineligible_on_windows_and_supported_mask_excludes_blu
     assert!(WindowBackdrop::Acrylic.is_supported_in(mask));
     assert!(!WindowBackdrop::Blur.is_supported_in(mask));
 
-    // Ineligible surface (opaque or old build) reports 0.
-    assert_eq!(super::windows_supported_mask(BackdropInputs { transparent: false, ..blur_inputs }), 0);
+    // Opaque GPU window on Windows 11 DirectComposition reports OS capability so settings UIs can
+    // offer backdrops before switching transparency, while activation remains gated on transparent.
+    let opaque_gpu = BackdropInputs {
+        transparent: false,
+        alpha_mode: Some(wgpu::CompositeAlphaMode::Opaque),
+        ..eligible_inputs(WindowBackdrop::Mica)
+    };
+    assert_eq!(super::windows_supported_mask(opaque_gpu), mask);
+    assert!(!super::surface_supports_dwm(opaque_gpu));
+    assert_eq!(eligible_backdrop(opaque_gpu), None);
+
+    // Opaque CpuFirst window before GPU handover reports 0; transparent surface without
+    // PreMultiplied alpha, WARP, DxgiFromHwnd, and older builds report 0.
+    assert_eq!(super::windows_supported_mask(BackdropInputs { cpu_painter: true, ..opaque_gpu }), 0);
+    assert_eq!(super::windows_supported_mask(BackdropInputs { alpha_mode: None, ..opaque_gpu }), 0);
+    assert_eq!(
+        super::windows_supported_mask(BackdropInputs {
+            device_type: Some(wgpu::DeviceType::Cpu),
+            ..opaque_gpu
+        }),
+        0,
+    );
+    assert_eq!(
+        super::windows_supported_mask(BackdropInputs {
+            swapchain: wgpu::Dx12SwapchainKind::DxgiFromHwnd,
+            ..opaque_gpu
+        }),
+        0,
+    );
+    assert_eq!(
+        super::windows_supported_mask(BackdropInputs {
+            alpha_mode: Some(wgpu::CompositeAlphaMode::Opaque),
+            ..blur_inputs
+        }),
+        0,
+    );
     assert_eq!(super::windows_supported_mask(BackdropInputs { build: Some(22000), ..blur_inputs }), 0);
 }

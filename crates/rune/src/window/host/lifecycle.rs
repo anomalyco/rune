@@ -31,6 +31,7 @@ mod appearance;
 mod close;
 mod outer_frame;
 mod show;
+mod transparency;
 #[cfg(test)]
 pub(in crate::window) use show::flash_applies_in_life;
 
@@ -560,7 +561,7 @@ impl Host {
         self.apply_tx_keep_awake();
 
         if !self.gpu_loss_failed() {
-            self.apply_tx_window_backdrop();
+            self.apply_tx_window_appearance(event_loop);
             if self.life.shown() && let Some(w) = &mut self.win {
                 let focused = w.window.has_focus();
                 let rt = self.app.rt_mut();

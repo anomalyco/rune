@@ -488,56 +488,6 @@ impl WindowHandle {
     pub(crate) fn set_keep_awake_state(&self, keep_awake: bool) {
         self.native.keep_awake.store(if keep_awake { 2 } else { 1 }, Ordering::Release);
     }
-    /// Overrides this window's native light or dark chrome at runtime, retained across native
-    /// recreation.
-    ///
-    /// On Windows this updates the native titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`), on macOS
-    /// `NSWindow.appearance` (and `NSPanel.appearance` for non-activating panels), on Wayland
-    /// client-side decorations, and on X11 `_GTK_THEME_VARIANT`. Passing
-    /// [`ColorScheme::System`](crate::ColorScheme::System) clears the per-window override so the
-    /// window inherits any app-wide override from
-    /// [`AppHandle::set_color_scheme`](crate::AppHandle::set_color_scheme) or the operating
-    /// system's appearance.
-    ///
-    /// Safe to call from any thread; requests made before the window starts apply once it does.
-    /// Ignored on web and headless.
-    ///
-    /// ```no_run
-    /// use rune::{AppSpec, ColorScheme, WindowSpec, el};
-    ///
-    /// let spec = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
-    ///     .on_created(|handle| handle.set_color_scheme(ColorScheme::Dark));
-    /// let _ = spec;
-    /// ```
-    pub fn set_color_scheme(&self, scheme: crate::ColorScheme) {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.send(move |slot| WakeEvent::ColorScheme(slot, scheme));
-        #[cfg(target_arch = "wasm32")]
-        let _ = scheme;
-    }
-    /// Requests a whole-window system backdrop material ([`WindowBackdrop`](crate::WindowBackdrop))
-    /// at runtime, retained across native window recreation.
-    ///
-    /// On Windows 11 Build 22621+ transparent DirectComposition GPU windows, this updates
-    /// `DWMWA_SYSTEMBACKDROP_TYPE` and reports whether the OS accepted the attribute through
-    /// [`Cx::window_backdrop`](crate::Cx::window_backdrop) (Windows draws the live material only
-    /// while the window is the foreground window and shows a flat fallback while unfocused). Safe
-    /// to call from any thread; requests made before the window starts apply once it does. Ignored
-    /// on web and headless.
-    ///
-    /// ```no_run
-    /// use rune::{AppSpec, WindowBackdrop, WindowSpec, el};
-    ///
-    /// let spec = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
-    ///     .on_created(|handle| handle.set_window_backdrop(WindowBackdrop::Mica));
-    /// let _ = spec;
-    /// ```
-    pub fn set_window_backdrop(&self, backdrop: crate::WindowBackdrop) {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.send(move |slot| WakeEvent::WindowBackdrop(slot, backdrop));
-        #[cfg(target_arch = "wasm32")]
-        let _ = backdrop;
-    }
     /// Physical desktop pixels; retained across recreation. On macOS, resolved against connected
     /// displays' backing scales; for unambiguous mixed-scale moves when physical display rects
     /// overlap, use [`Self::set_logical_position`]. Unsupported on Wayland.
@@ -796,6 +746,7 @@ impl ConcealSeam for NativeConcealSeam<'_> {
     }
 }
 
+mod appearance;
 mod frame;
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::window) use frame::{MacZoomAction, macos_zoom_action};

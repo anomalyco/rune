@@ -108,7 +108,8 @@ impl Host {
             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
             WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
             WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
-            WakeEvent::WindowBackdrop(_, backdrop) => self.set_window_backdrop(backdrop),
+            WakeEvent::WindowBackdrop(_, backdrop) => self.set_window_backdrop(event_loop, backdrop),
+            WakeEvent::WindowTransparent(_, transparent) => self.set_window_transparent(event_loop, transparent),
             WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
             WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
             WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
@@ -151,7 +152,10 @@ impl Host {
             #[cfg(not(target_os = "windows"))]
             WakeEvent::FrameSlot(_) => {}
             #[cfg(any(target_os = "windows", target_os = "linux"))]
-            WakeEvent::GpuReady(_) => self.gpu_ready(),
+            WakeEvent::GpuReady(_) => {
+                self.gpu_ready();
+                self.flush_pending_backdrop_transparency(event_loop);
+            }
             #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             WakeEvent::GpuReady(_) => {}
             #[cfg(target_os = "windows")]

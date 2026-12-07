@@ -249,16 +249,32 @@ fn default_none_and_opaque_make_zero_wayland_blur_calls() {
     assert!(!out.needs_commit);
     assert!(seam.ops.is_empty());
 
-    // Opaque window requesting Blur makes zero calls and reports unsupported.
+    // Opaque GPU window requesting Blur makes zero wire calls and stays inactive, while reporting
+    // compositor blur capability so settings UIs can offer Blur before switching transparency.
     let opaque = WaylandBackdropInputs {
         transparent: false,
+        alpha_mode: Some(wgpu::CompositeAlphaMode::Opaque),
         ..wayland_ext_inputs(WindowBackdrop::Blur)
     };
     let out = tracker.sync(opaque, spec, false, false, &mut seam);
     assert_eq!(out.active, WindowBackdrop::None);
-    assert_eq!(out.supported_mask, 0);
+    assert_eq!(out.supported_mask, WindowBackdrop::Blur.support_bit());
     assert!(!out.opaque_fallback);
     assert!(seam.ops.is_empty());
+
+    // Opaque window on CPU painter, without a configured GPU surface, or with revoked capability
+    // still reports supported_mask == 0.
+    let opaque_cpu = WaylandBackdropInputs { cpu_painter: true, ..opaque };
+    assert_eq!(supported_mask(opaque_cpu), 0);
+    let opaque_no_surf = WaylandBackdropInputs { alpha_mode: None, ..opaque };
+    assert_eq!(supported_mask(opaque_no_surf), 0);
+    let opaque_x11 = WaylandBackdropInputs { is_wayland: false, ..opaque };
+    assert_eq!(supported_mask(opaque_x11), 0);
+    let opaque_revoked = WaylandBackdropInputs {
+        protocol: CompositorProtocol::ExtBackgroundEffect { blur_capable: false },
+        ..opaque
+    };
+    assert_eq!(supported_mask(opaque_revoked), 0);
 }
 
 #[test]

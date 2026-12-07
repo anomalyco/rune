@@ -197,12 +197,20 @@ impl Tx {
     /// Requests a whole-window system backdrop material ([`WindowBackdrop`](crate::WindowBackdrop))
     /// after this handler, retained across native window recreation (last call in a turn wins).
     ///
-    /// On Windows 11 Build 22621+ transparent DirectComposition GPU windows and overlays, this
-    /// applies `DWMWA_SYSTEMBACKDROP_TYPE`. Never flips
-    /// [`Cx::window_backdrop`](crate::Cx::window_backdrop) optimistically: views observe the new
-    /// backdrop only once the OS accepts the attribute (Windows draws the live material only while
-    /// the window is the foreground window and shows a flat fallback while unfocused). Ignored on
-    /// web and headless.
+    /// When a non-[`None`](crate::WindowBackdrop::None) backdrop is supported by the operating
+    /// system or compositor and the window is currently opaque, Rune automatically switches the
+    /// window to transparent (reconfiguring in place on Wayland, or recreating the cloaked native
+    /// window under the same [`WindowHandle`](crate::WindowHandle) on Windows while preserving
+    /// placement, maximized state, focus, and in-view keyboard focus). Calling this with an
+    /// unsupported backdrop on an opaque window is a no-op. Passing
+    /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) clears the backdrop without switching
+    /// a transparent window back to opaque; call [`Self::set_window_transparent`] with `false` to
+    /// return to an opaque window and re-enable `ResizeSync`.
+    ///
+    /// Never flips [`Cx::window_backdrop`](crate::Cx::window_backdrop) optimistically: views
+    /// observe the new backdrop only once the OS accepts the attribute (Windows draws the live
+    /// material only while the window is the foreground window and shows a flat fallback while
+    /// unfocused). Ignored on web and headless.
     ///
     /// ```no_run
     /// use rune::{El, WindowBackdrop, el};
@@ -214,6 +222,34 @@ impl Tx {
     /// ```
     pub fn set_window_backdrop(&mut self, backdrop: crate::WindowBackdrop) {
         self.cold_mut().window_backdrop = Some(backdrop);
+    }
+
+    /// Toggles this window's native surface transparency at runtime
+    /// ([`WindowOptions::transparent`](crate::WindowOptions::transparent)) after this handler,
+    /// retained across native window recreation (last call in a turn wins).
+    ///
+    /// A no-op when already in the requested state. On macOS and Linux Wayland GPU windows, the
+    /// native window and swapchain alpha mode reconfigure in place. On Windows
+    /// (`WS_EX_NOREDIRECTIONBITMAP`) and X11 (24-bit vs 32-bit visual depth), Rune recreates the
+    /// native window under the same [`WindowHandle`](crate::WindowHandle)—firing
+    /// `on_window_released` then `on_window` (never `on_close`), holding the replacement cloaked
+    /// until its first frame, and preserving placement, maximized/full-screen state, window focus,
+    /// and in-view keyboard focus. Switching back to opaque (`false`) on Windows restores
+    /// `ResizeSync` eligibility.
+    ///
+    /// Ignored on overlays, web, and headless (use
+    /// [`Runtime::set_transparent`](crate::Runtime::set_transparent) in headless tests).
+    ///
+    /// ```no_run
+    /// use rune::{El, el};
+    ///
+    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    ///     tx.set_window_transparent(true);
+    /// });
+    /// let _ = button;
+    /// ```
+    pub fn set_window_transparent(&mut self, transparent: bool) {
+        self.cold_mut().window_transparent = Some(transparent);
     }
 
     /// Sets or clears this window's represented document path on macOS (`NSWindow.representedURL`),

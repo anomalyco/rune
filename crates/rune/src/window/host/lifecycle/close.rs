@@ -247,7 +247,7 @@ impl Host {
     /// Detaches `self.native_handle` from a released or destroyed native window so queries
     /// (`placement`, `display`, `scale`, `with_raw_handle`, etc.) treat it as closed immediately
     /// even when `self.win` is intentionally kept alive for fast exit after `destroy_window_now`.
-    fn clear_native_handle(&self) {
+    pub(super) fn clear_native_handle(&self) {
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.native.number.store(0, Ordering::Release);

@@ -54,35 +54,49 @@ pub(crate) struct BackdropInputs {
 /// 6. not drawing on the CPU painter;
 /// 7. a hardware/non-CPU GPU adapter is attached (`device_type != DeviceType::Cpu`, excluding WARP).
 ///
-/// Whether this Windows host and surface satisfy the preconditions for DWM system backdrops
-/// (`Mica`, `MicaAlt`, `Acrylic`), independent of `inputs.requested`.
-pub(crate) const fn surface_supports_dwm(inputs: BackdropInputs) -> bool {
+/// Whether the Windows OS, swap-chain path, and GPU adapter support DWM system backdrops
+/// (`Mica`, `MicaAlt`, `Acrylic`), independent of whether the window is currently opaque.
+///
+/// While a window is opaque (`!inputs.transparent`), any configured GPU surface
+/// (`alpha_mode.is_some()`) satisfies the surface check because switching to transparent recreates
+/// the DirectComposition surface with `PreMultiplied` alpha. Once transparent, the live surface
+/// must already hold `PreMultiplied` alpha. CPU-painted windows (including `CpuFirst` before GPU
+/// handover completes) and WARP software adapters return `false`.
+pub(crate) const fn host_supports_dwm(inputs: BackdropInputs) -> bool {
     let Some(build) = inputs.build else {
         return false;
     };
     if build < MIN_BACKDROP_BUILD {
         return false;
     }
-    if !inputs.transparent {
-        return false;
-    }
     if !matches!(inputs.swapchain, wgpu::Dx12SwapchainKind::DxgiFromVisual) {
-        return false;
-    }
-    if !matches!(inputs.alpha_mode, Some(wgpu::CompositeAlphaMode::PreMultiplied)) {
         return false;
     }
     if inputs.cpu_painter {
         return false;
     }
-    !matches!(inputs.device_type, Some(wgpu::DeviceType::Cpu) | None)
+    if matches!(inputs.device_type, Some(wgpu::DeviceType::Cpu) | None) {
+        return false;
+    }
+    if inputs.transparent {
+        matches!(inputs.alpha_mode, Some(wgpu::CompositeAlphaMode::PreMultiplied))
+    } else {
+        inputs.alpha_mode.is_some()
+    }
 }
 
-/// Bitmask of `WindowBackdrop` variants supported by this Windows surface without issuing DWM
-/// calls (`Mica | MicaAlt | Acrylic` when eligible, `0` otherwise; `WindowBackdrop::Blur` is
-/// Wayland-only and never set on Windows).
+/// Whether this Windows host and live transparent surface satisfy the preconditions to activate
+/// DWM system backdrops (`Mica`, `MicaAlt`, `Acrylic`), independent of `inputs.requested`.
+pub(crate) const fn surface_supports_dwm(inputs: BackdropInputs) -> bool {
+    inputs.transparent && host_supports_dwm(inputs)
+}
+
+/// Bitmask of `WindowBackdrop` variants supported by this Windows host without issuing DWM calls
+/// (`Mica | MicaAlt | Acrylic` when supported, independent of current transparency; `0` on older
+/// builds, non-DirectComposition swap chains, WARP, or while CPU-painting before GPU handover).
+/// `WindowBackdrop::Blur` is Wayland-only and never set on Windows.
 pub(crate) const fn windows_supported_mask(inputs: BackdropInputs) -> u8 {
-    if surface_supports_dwm(inputs) {
+    if host_supports_dwm(inputs) {
         WindowBackdrop::Mica.support_bit()
             | WindowBackdrop::MicaAlt.support_bit()
             | WindowBackdrop::Acrylic.support_bit()
