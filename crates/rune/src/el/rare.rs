@@ -136,6 +136,10 @@ pub(crate) struct ElCold {
     pub(crate) virtual_row_heights: Option<crate::el::virtual_rows::RowHeights>,
     /// [`El::virtual_row_heights_version`](crate::El::virtual_row_heights_version), hashed.
     pub(crate) virtual_row_heights_version: Option<u64>,
+    /// [`El::virtual_row_estimates`](crate::El::virtual_row_estimates).
+    pub(crate) virtual_row_estimates: Option<crate::el::virtual_rows::RowHeights>,
+    /// [`El::virtual_row_estimates_version`](crate::El::virtual_row_estimates_version), hashed.
+    pub(crate) virtual_row_estimates_version: Option<u64>,
     /// [`El::virtual_row_set_pos`](crate::El::virtual_row_set_pos).
     pub(crate) virtual_row_set_pos: Option<crate::el::virtual_rows::RowSetPos>,
     /// [`El::virtual_sticky_headers`](crate::El::virtual_sticky_headers), sorted and deduplicated row indices.
@@ -232,6 +236,8 @@ impl Empty for ElCold {
         virtual_overscan: None,
         virtual_row_heights: None,
         virtual_row_heights_version: None,
+        virtual_row_estimates: None,
+        virtual_row_estimates_version: None,
         virtual_row_set_pos: None,
         virtual_sticky_headers: None,
         virtual_items: None,

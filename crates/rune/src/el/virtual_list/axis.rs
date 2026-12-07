@@ -327,6 +327,7 @@ impl super::VirtualList {
         let rows = self.row_count();
         self.measured = vec![None; rows];
         self.known.clear();
+        self.estimates = Vec::new();
         self.heights_cache.clear_stamp();
         self.row_heights = vec![self.estimate; rows];
         self.sums_stale.set(true);

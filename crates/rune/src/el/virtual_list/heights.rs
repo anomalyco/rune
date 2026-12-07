@@ -1,5 +1,6 @@
-//! Known per-row main-axis extents ([`crate::El::virtual_row_heights`]) for [`VirtualList`],
-//! including unchanged-scan skipping and parked-measurement invalidation helpers.
+//! Known per-row main-axis extents ([`crate::El::virtual_row_heights`]) and unmeasured-only
+//! per-row estimates ([`crate::El::virtual_row_estimates`]) for [`VirtualList`], including
+//! unchanged-scan skipping and parked-measurement invalidation helpers.
 
 use std::num::NonZeroU64;
 
@@ -76,7 +77,7 @@ impl VirtualParkEnv {
     }
 }
 
-/// Every external input that can affect known per-row heights on a commit.
+/// Every external input that can affect per-row heights or estimates on a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KnownHeightsKey {
     pub(crate) version: Option<u64>,
@@ -95,7 +96,7 @@ pub(crate) struct KnownHeightsKey {
 const MAX_SUFFIX_READS: usize = 16;
 
 #[derive(Clone, Debug)]
-struct KnownHeightsStamp {
+pub(super) struct KnownHeightsStamp {
     heights_id: NonZeroU64,
     version: Option<u64>,
     item_count: usize,
@@ -133,7 +134,7 @@ impl KnownHeightsStamp {
     }
 
     #[inline]
-    fn replay_reads(&self) {
+    pub(super) fn replay_reads(&self) {
         self.reads.read();
         for r in &self.suffix_reads {
             r.read();
@@ -141,12 +142,193 @@ impl KnownHeightsStamp {
     }
 }
 
-/// Per-list cached metadata for skipping unchanged `sync_known_heights` scans and verifying
-/// environment and cross-axis geometry when a parked [`VirtualList`] is restored after a tab
-/// switch (including across multi-pass retries and `discard_measured`).
+/// Cached scan stamp for either `El::virtual_row_heights` or `El::virtual_row_estimates`.
+#[derive(Debug, Default)]
+pub(super) struct StampSlot {
+    stamp: Option<KnownHeightsStamp>,
+    /// `true` when the last checked sync received a callback (even if every row returned `None`,
+    /// leaving the per-row vec empty, or if a subsequent cross-axis change cleared `stamp`).
+    pub(super) has_callback: bool,
+}
+
+impl StampSlot {
+    #[inline]
+    pub(super) fn clear_stamp(&mut self) {
+        self.stamp = None;
+    }
+
+    #[inline]
+    pub(super) fn clear_all(&mut self) {
+        self.stamp = None;
+        self.has_callback = false;
+    }
+
+    #[inline]
+    fn note_cross(&mut self, prev_measured: Option<u32>, bits: u32) {
+        let Some(stamp) = self.stamp.as_mut() else {
+            return;
+        };
+        if prev_measured.is_some_and(|prev| prev != bits) {
+            self.stamp = None;
+        } else {
+            match stamp.committed_cross_bits {
+                None => stamp.committed_cross_bits = Some(bits),
+                Some(c) if c != bits => self.stamp = None,
+                Some(_) => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nested_holds(
+        &self,
+        vec_empty: bool,
+        item_count: usize,
+        grid_cols: usize,
+        horizontal: bool,
+        env: VirtualParkEnv,
+        cross_bits: Option<u32>,
+        shared_scroll_cross_bound: Option<f32>,
+        state_unchanged: bool,
+    ) -> bool {
+        if !self.has_callback {
+            return vec_empty && self.stamp.is_none();
+        }
+        let Some(stamp) = self.stamp.as_ref() else {
+            return false;
+        };
+        let bounds_match = if horizontal {
+            stamp.bound_bits.1 == env.viewport_bits.1
+                && shared_scroll_cross_bound.is_none_or(|b| stamp.bound_bits.0 == norm_f32_bits(b))
+        } else {
+            stamp.bound_bits.2 == env.viewport_bits.0
+                && shared_scroll_cross_bound.is_none_or(|b| stamp.bound_bits.1 == norm_f32_bits(b))
+        };
+        stamp.item_count == item_count
+            && stamp.grid_cols == grid_cols
+            && stamp.scale_bits == env.scale_bits
+            && stamp.zoom_bits == env.zoom_bits
+            && stamp.text_scale_bits == env.text_scale_bits
+            && stamp.languages_gen == env.languages_gen
+            && stamp.icon_swap == env.icon_swap
+            && stamp.text_epoch == env.text_epoch
+            && bounds_match
+            && cross_bits.is_some()
+            && stamp.committed_cross_bits == cross_bits
+            && (stamp.version.is_some() || state_unchanged)
+            && !stamp.reads.changed()
+            && stamp.suffix_reads.iter().all(|r| !r.changed())
+    }
+
+    #[inline]
+    fn replay_reads(&self) {
+        if let Some(stamp) = self.stamp.as_ref() {
+            stamp.replay_reads();
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_skip(
+        &mut self,
+        heights_id: NonZeroU64,
+        key: KnownHeightsKey,
+        item_count: usize,
+        grid_cols: usize,
+        same_keys: bool,
+        allow_unchanged_skip: bool,
+    ) -> bool {
+        if same_keys
+            && let Some(stamp) = self.stamp.as_mut()
+            && stamp.item_count == item_count
+            && stamp.env_and_shape_match(key, grid_cols)
+            && stamp.version == key.version
+            && (key.version.is_some() || (allow_unchanged_skip && stamp.heights_id == heights_id))
+        {
+            if stamp.committed_cross_bits.is_none() && key.committed_cross_bits.is_some() {
+                stamp.committed_cross_bits = key.committed_cross_bits;
+            }
+            stamp.replay_reads();
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn take_for_suffix(
+        &mut self,
+        start: usize,
+        key: KnownHeightsKey,
+        grid_cols: usize,
+    ) -> Option<KnownHeightsStamp> {
+        if grid_cols == 0
+            && key.version.is_some()
+            && self.stamp.as_ref().is_some_and(|s| {
+                s.version == key.version
+                    && s.item_count == start
+                    && s.suffix_reads.len() < MAX_SUFFIX_READS
+                    && s.env_and_shape_match(key, 0)
+            })
+        {
+            self.stamp.take()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn finish_suffix(
+        &mut self,
+        mut stamp: KnownHeightsStamp,
+        heights_id: NonZeroU64,
+        item_count: usize,
+        committed_cross_bits: Option<u32>,
+        suffix_reads: crate::tracked::Reads,
+    ) {
+        stamp.heights_id = heights_id;
+        stamp.item_count = item_count;
+        if stamp.committed_cross_bits.is_none() && committed_cross_bits.is_some() {
+            stamp.committed_cross_bits = committed_cross_bits;
+        }
+        stamp.suffix_reads.push(suffix_reads);
+        self.stamp = Some(stamp);
+    }
+
+    #[inline]
+    pub(super) fn record_full(
+        &mut self,
+        heights_id: NonZeroU64,
+        key: KnownHeightsKey,
+        item_count: usize,
+        grid_cols: usize,
+        reads: crate::tracked::Reads,
+    ) {
+        self.stamp = Some(KnownHeightsStamp {
+            heights_id,
+            version: key.version,
+            item_count,
+            grid_cols,
+            whole_rows: key.whole_rows,
+            scale_bits: key.scale_bits,
+            zoom_bits: key.zoom_bits,
+            text_scale_bits: key.text_scale_bits,
+            languages_gen: key.languages_gen,
+            icon_swap: key.icon_swap,
+            text_epoch: key.text_epoch,
+            bound_bits: key.bound_bits,
+            committed_cross_bits: key.committed_cross_bits,
+            reads,
+            suffix_reads: Vec::new(),
+        });
+    }
+}
+
+/// Per-list cached metadata for skipping unchanged `sync_known_heights` / `sync_row_estimates`
+/// scans and verifying environment and cross-axis geometry when a parked [`VirtualList`] is
+/// restored after a tab switch (including across multi-pass retries and `discard_measured`).
 #[derive(Debug, Default)]
 pub(crate) struct HeightsCache {
-    stamp: Option<KnownHeightsStamp>,
+    known: StampSlot,
+    pub(super) estimates: StampSlot,
     /// Environment under which all current `measured` row heights were recorded (`None` before
     /// first committed layout or after invalidation).
     measured_env: Option<VirtualParkEnv>,
@@ -159,16 +341,13 @@ pub(crate) struct HeightsCache {
     restored_check_cross: Option<u32>,
     /// `true` from `RecentVirtuals::take` until `commit_mounted()` runs inside `apply()`.
     restored_pending: bool,
-    /// `true` when the last `sync_known_heights_checked` received an `El::virtual_row_heights`
-    /// callback (even if every row returned `None`, leaving `known` empty, or if a subsequent
-    /// cross-axis change cleared `stamp`).
-    has_callback: bool,
 }
 
 impl HeightsCache {
     #[inline]
     pub(crate) fn clear_stamp(&mut self) {
-        self.stamp = None;
+        self.known.clear_stamp();
+        self.estimates.clear_stamp();
     }
 
     #[inline]
@@ -184,8 +363,23 @@ impl VirtualList {
         self.known.get(row).copied().flatten()
     }
 
+    #[inline]
+    pub(crate) fn row_estimate(&self, row: usize) -> Option<f32> {
+        self.estimates.get(row).copied().flatten()
+    }
+
+    /// Effective fallback extent for an unmeasured row: authoritative `known` height, then
+    /// per-row `estimates`, then uniform `self.estimate`.
+    #[inline]
+    pub(super) fn fallback_height(&self, row: usize) -> f32 {
+        self.known_height(row)
+            .or_else(|| self.row_estimate(row))
+            .unwrap_or(self.estimate)
+    }
+
     /// Whether at least one row currently has an app-supplied known height
-    /// (`El::virtual_row_heights`).
+    /// (`El::virtual_row_heights`). Unmeasured estimates (`El::virtual_row_estimates`) do not
+    /// count as known heights.
     #[inline]
     pub(crate) fn has_known_heights(&self) -> bool {
         !self.known.is_empty()
@@ -199,13 +393,19 @@ impl VirtualList {
     #[cfg(test)]
     #[inline]
     pub(crate) fn has_heights_stamp(&self) -> bool {
-        self.heights_cache.stamp.is_some()
+        self.heights_cache.known.stamp.is_some()
     }
 
-    /// Whether a nested list's known per-row heights (`El::virtual_row_heights`) are guaranteed
-    /// unchanged without re-running `sync_known_heights_checked`. Returns `false` conservatively
-    /// when a callback was present on the last window pass and its stamp is absent, expired, or
-    /// unversioned while app state changed.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn measured_height(&self, row: usize) -> Option<f32> {
+        self.measured.get(row).copied().flatten()
+    }
+
+    /// Whether a nested list's known per-row heights (`El::virtual_row_heights`) and unmeasured
+    /// estimates (`El::virtual_row_estimates`) are guaranteed unchanged without re-running sync.
+    /// Returns `false` conservatively when a callback was present on the last window pass and its
+    /// stamp is absent, expired, or unversioned while app state changed.
     pub(crate) fn nested_heights_hold(
         &self,
         env: VirtualParkEnv,
@@ -213,52 +413,46 @@ impl VirtualList {
         shared_scroll_cross_bound: Option<f32>,
         state_unchanged: bool,
     ) -> bool {
-        if !self.heights_cache.has_callback {
-            return self.known.is_empty() && self.heights_cache.stamp.is_none();
-        }
-        let Some(stamp) = self.heights_cache.stamp.as_ref() else {
-            return false;
-        };
         let cross_bits = committed_cross
             .filter(|&c| c > 0.0 && c.is_finite())
             .map(norm_f32_bits);
-        let bounds_match = if self.horizontal {
-            stamp.bound_bits.1 == env.viewport_bits.1
-                && shared_scroll_cross_bound.is_none_or(|b| stamp.bound_bits.0 == norm_f32_bits(b))
-        } else {
-            stamp.bound_bits.2 == env.viewport_bits.0
-                && shared_scroll_cross_bound.is_none_or(|b| stamp.bound_bits.1 == norm_f32_bits(b))
-        };
-        stamp.item_count == self.keys.len()
-            && stamp.grid_cols == self.grid_cols
-            && stamp.scale_bits == env.scale_bits
-            && stamp.zoom_bits == env.zoom_bits
-            && stamp.text_scale_bits == env.text_scale_bits
-            && stamp.languages_gen == env.languages_gen
-            && stamp.icon_swap == env.icon_swap
-            && stamp.text_epoch == env.text_epoch
-            && bounds_match
-            && cross_bits.is_some()
-            && stamp.committed_cross_bits == cross_bits
-            && (stamp.version.is_some() || state_unchanged)
-            && !stamp.reads.changed()
-            && stamp.suffix_reads.iter().all(|r| !r.changed())
+        let len = self.keys.len();
+        self.heights_cache.known.nested_holds(
+            self.known.is_empty(),
+            len,
+            self.grid_cols,
+            self.horizontal,
+            env,
+            cross_bits,
+            shared_scroll_cross_bound,
+            state_unchanged,
+        ) && self.heights_cache.estimates.nested_holds(
+            self.estimates.is_empty(),
+            len,
+            self.grid_cols,
+            self.horizontal,
+            env,
+            cross_bits,
+            shared_scroll_cross_bound,
+            state_unchanged,
+        )
     }
 
-    /// Replays the `Tracked` reads recorded by this list's cached `virtual_row_heights` stamp,
-    /// if any, into the active read scope.
+    /// Replays the `Tracked` reads recorded by this list's cached `virtual_row_heights` and
+    /// `virtual_row_estimates` stamps, if any, into the active read scope.
     #[inline]
     pub(crate) fn replay_heights_reads(&self) {
-        if let Some(stamp) = self.heights_cache.stamp.as_ref() {
-            stamp.replay_reads();
-        }
+        self.heights_cache.known.replay_reads();
+        self.heights_cache.estimates.replay_reads();
     }
 
     /// The uniform environment under which every currently recorded `measured` row height was
     /// laid out, or `None` if unmeasured or mixed across multiple environments.
     #[inline]
     pub(crate) fn measured_env(&self) -> Option<VirtualParkEnv> {
-        (!self.heights_cache.measured_env_mixed).then_some(self.heights_cache.measured_env).flatten()
+        (!self.heights_cache.measured_env_mixed)
+            .then_some(self.heights_cache.measured_env)
+            .flatten()
     }
 
     #[inline]
@@ -303,7 +497,7 @@ impl VirtualList {
     }
 
     /// Records the laid-out cross-axis extent (`local.w` for vertical, `local.h` for horizontal)
-    /// and updates the known-heights stamp + restored cross-axis check. Does NOT consume
+    /// and updates cached height/estimate stamps + restored cross-axis check. Does NOT consume
     /// `restored_check_cross` so multi-pass retries and `discard_measured()` stay protected until
     /// `commit_mounted()` commits the applied frame.
     pub(crate) fn note_measured_cross(&mut self, cross: f32) {
@@ -319,17 +513,8 @@ impl VirtualList {
             self.heights_cache.restored_check_cross = Some(bits);
         }
         let prev_measured = self.heights_cache.measured_cross_bits;
-        if let Some(stamp) = self.heights_cache.stamp.as_mut() {
-            if prev_measured.is_some_and(|prev| prev != bits) {
-                self.heights_cache.stamp = None;
-            } else {
-                match stamp.committed_cross_bits {
-                    None => stamp.committed_cross_bits = Some(bits),
-                    Some(c) if c != bits => self.heights_cache.stamp = None,
-                    Some(_) => {}
-                }
-            }
-        }
+        self.heights_cache.known.note_cross(prev_measured, bits);
+        self.heights_cache.estimates.note_cross(prev_measured, bits);
         self.heights_cache.measured_cross_bits = Some(bits);
     }
 
@@ -357,22 +542,23 @@ impl VirtualList {
         }
     }
 
-    /// Clears all `measured` row heights (and optionally `known` heights, e.g. when orientation
-    /// flips), resetting `row_heights` back to `known[r]` or `self.estimate`. Preserves
-    /// `restored_pending` so multi-pass commit safety flags remain active until `commit_mounted()`.
+    /// Clears all `measured` row heights (and optionally `known` + `estimates`, e.g. when
+    /// orientation flips), resetting `row_heights` back to `known[r]`, then `estimates[r]`, then
+    /// `self.estimate`. Preserves `restored_pending` until `commit_mounted()`.
     pub(crate) fn invalidate_measured(&mut self, clear_known: bool) {
-        self.heights_cache.stamp = None;
+        self.heights_cache.clear_stamp();
         self.heights_cache.measured_env = None;
         self.heights_cache.measured_env_mixed = false;
         self.heights_cache.measured_cross_bits = None;
         self.heights_cache.restored_check_cross = None;
         if clear_known {
             self.known.clear();
+            self.estimates = Vec::new();
         }
         let mut changed = false;
         for r in 0..self.row_heights.len() {
             if self.measured[r].take().is_some() || clear_known {
-                let fallback = self.known_height(r).unwrap_or(self.estimate);
+                let fallback = self.fallback_height(r);
                 if self.row_heights[r] != fallback {
                     self.row_heights[r] = fallback;
                     changed = true;
@@ -387,7 +573,7 @@ impl VirtualList {
     /// Clears `measured` heights for rows NOT currently mounted, keeping the fresh measurements
     /// just recorded by `measure_virtuals` for mounted rows.
     fn invalidate_offscreen_measured(&mut self) {
-        self.heights_cache.stamp = None;
+        self.heights_cache.clear_stamp();
         self.heights_cache.measured_env_mixed = false;
         let mounted_rows = self.mounted_row_range();
         let pinned_row = self.pinned_header.map(|h| self.row_of_item(h));
@@ -397,7 +583,7 @@ impl VirtualList {
                 continue;
             }
             if self.measured[r].take().is_some() {
-                let fallback = self.known_height(r).unwrap_or(self.estimate);
+                let fallback = self.fallback_height(r);
                 if self.row_heights[r] != fallback {
                     self.row_heights[r] = fallback;
                     changed = true;
@@ -415,7 +601,7 @@ impl VirtualList {
         whole_rows: bool,
         mut height_at: impl FnMut(usize) -> Option<f32>,
     ) -> bool {
-        self.heights_cache.stamp = None;
+        self.heights_cache.known.clear_stamp();
         let rows = self.row_count();
         if rows == 0 {
             let changed = !self.known.is_empty();
@@ -466,9 +652,16 @@ impl VirtualList {
                     }
                 }
                 None => {
-                    if self.measured[r].is_none() && self.row_heights[r] != self.estimate {
-                        self.row_heights[r] = self.estimate;
-                        self.sums_stale.set(true);
+                    if self.measured[r].is_none() {
+                        let est = self.row_estimate(r);
+                        if est.is_none() {
+                            self.heights_cache.estimates.clear_stamp();
+                        }
+                        let fallback = est.unwrap_or(self.estimate);
+                        if self.row_heights[r] != fallback {
+                            self.row_heights[r] = fallback;
+                            self.sums_stale.set(true);
+                        }
                     }
                 }
             }
@@ -479,11 +672,10 @@ impl VirtualList {
         changed
     }
 
-    /// Drops any previously supplied known heights, reverting unmeasured rows to `self.estimate`
-    /// while preserving measured layout heights.
+    /// Drops any previously supplied known heights, reverting unmeasured rows to `estimates[r]`
+    /// (or `self.estimate`) while preserving measured layout heights.
     pub(crate) fn clear_known_heights(&mut self) -> bool {
-        self.heights_cache.stamp = None;
-        self.heights_cache.has_callback = false;
+        self.heights_cache.known.clear_all();
         if self.known.is_empty() {
             return false;
         }
@@ -491,12 +683,18 @@ impl VirtualList {
         for (r, old) in self.known.drain(..).enumerate() {
             if old.is_some() {
                 changed = true;
-                if self.measured.get(r).copied().flatten().is_none()
-                    && let Some(h) = self.row_heights.get_mut(r)
-                    && *h != self.estimate
-                {
-                    *h = self.estimate;
-                    self.sums_stale.set(true);
+                if self.measured.get(r).copied().flatten().is_none() {
+                    let est = self.estimates.get(r).copied().flatten();
+                    if est.is_none() {
+                        self.heights_cache.estimates.clear_stamp();
+                    }
+                    let fallback = est.unwrap_or(self.estimate);
+                    if let Some(h) = self.row_heights.get_mut(r)
+                        && *h != fallback
+                    {
+                        *h = fallback;
+                        self.sums_stale.set(true);
+                    }
                 }
             }
         }
@@ -547,65 +745,25 @@ impl VirtualList {
         let Some(heights) = heights else {
             return self.clear_known_heights();
         };
-        self.heights_cache.has_callback = true;
+        self.heights_cache.known.has_callback = true;
         let len = self.keys.len();
         let grid_cols = self.grid_cols;
         let heights_id = heights.id();
-        if same_keys
-            && let Some(stamp) = self.heights_cache.stamp.as_mut()
-            && stamp.item_count == len
-            && stamp.env_and_shape_match(key, grid_cols)
-            && ((key.version.is_some() && key.version == stamp.version)
-                || (allow_unchanged_skip && stamp.heights_id == heights_id))
-        {
-            if stamp.committed_cross_bits.is_none() && key.committed_cross_bits.is_some() {
-                stamp.committed_cross_bits = key.committed_cross_bits;
-            }
-            stamp.replay_reads();
+        if self.heights_cache.known.try_skip(heights_id, key, len, grid_cols, same_keys, allow_unchanged_skip) {
             return false;
         }
-        if grid_cols == 0
-            && let Some(start) = appended_from
-            && key.version.is_some()
-            && self.heights_cache.stamp.as_ref().is_some_and(|s| {
-                s.version == key.version
-                    && s.item_count == start
-                    && s.suffix_reads.len() < MAX_SUFFIX_READS
-                    && s.env_and_shape_match(key, 0)
-            })
+        if let Some(start) = appended_from
+            && let Some(stamp) = self.heights_cache.known.take_for_suffix(start, key, grid_cols)
         {
-            let mut stamp = self.heights_cache.stamp.take().expect("checked above");
             stamp.replay_reads();
             let (changed, suffix_reads) =
                 crate::tracked_reads(|| self.sync_known_heights_suffix(start, key.whole_rows, |i| heights.get(state, i)));
-            stamp.heights_id = heights_id;
-            stamp.item_count = len;
-            if stamp.committed_cross_bits.is_none() && key.committed_cross_bits.is_some() {
-                stamp.committed_cross_bits = key.committed_cross_bits;
-            }
-            stamp.suffix_reads.push(suffix_reads);
-            self.heights_cache.stamp = Some(stamp);
+            self.heights_cache.known.finish_suffix(stamp, heights_id, len, key.committed_cross_bits, suffix_reads);
             return changed;
         }
         let (changed, reads) =
             crate::tracked_reads(|| self.set_known_heights(key.whole_rows, |i| heights.get(state, i)));
-        self.heights_cache.stamp = Some(KnownHeightsStamp {
-            heights_id,
-            version: key.version,
-            item_count: len,
-            grid_cols,
-            whole_rows: key.whole_rows,
-            scale_bits: key.scale_bits,
-            zoom_bits: key.zoom_bits,
-            text_scale_bits: key.text_scale_bits,
-            languages_gen: key.languages_gen,
-            icon_swap: key.icon_swap,
-            text_epoch: key.text_epoch,
-            bound_bits: key.bound_bits,
-            committed_cross_bits: key.committed_cross_bits,
-            reads,
-            suffix_reads: Vec::new(),
-        });
+        self.heights_cache.known.record_full(heights_id, key, len, grid_cols, reads);
         changed
     }
 }

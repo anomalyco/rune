@@ -97,20 +97,26 @@ impl VirtualList {
             .and_then(|o| self.first_visible(o, |_| true))
             .filter(|(_, top)| offset.is_some_and(|o| *top < o + self.viewport));
         let held = offset.is_none_or(|o| anchor.is_some() || self.any_visible_in_viewport(o, |_| true));
-        let sums_fresh =
-            !self.sums_stale.get() && self.sums.borrow().len() == self.row_heights.len() + 1;
+        let prev_len = self.keys.len();
+        let prev_rows = self.row_heights.len();
         let added = new.len();
+        let partial_grid_row = self.grid_cols > 0 && prev_len % self.grid_cols != 0;
+        let sums_fresh = !partial_grid_row
+            && !self.sums_stale.get()
+            && self.sums.borrow().len() == prev_rows + 1;
         let added_rows = if self.grid_cols > 0 {
-            (self.keys.len() + added).div_ceil(self.grid_cols).saturating_sub(self.row_heights.len())
+            (prev_len + added).div_ceil(self.grid_cols).saturating_sub(prev_rows)
         } else {
             added
         };
         let track_known = !self.known.is_empty();
+        let track_estimates = !self.estimates.is_empty();
         let track_no_anchor = !self.row_no_anchor.is_empty();
         self.places.reserve(added);
         self.keys.reserve(added);
         self.measured.reserve(added_rows);
         if track_known { self.known.reserve(added_rows); }
+        if track_estimates { self.estimates.reserve(added_rows); }
         if track_no_anchor { self.row_no_anchor.reserve(added); }
         self.born.reserve(added);
         self.row_heights.reserve(added_rows);
@@ -132,9 +138,17 @@ impl VirtualList {
             if track_no_anchor { self.row_no_anchor.push(false); }
             self.born.push(commit);
         }
+        if partial_grid_row {
+            let last_row = prev_rows - 1;
+            self.measured[last_row] = None;
+            self.row_heights[last_row] = self.fallback_height(last_row);
+            self.sums_stale.set(true);
+            self.heights_cache.clear_stamp();
+        }
         for _ in 0..added_rows {
             self.measured.push(None);
             if track_known { self.known.push(None); }
+            if track_estimates { self.estimates.push(None); }
             self.row_heights.push(self.estimate);
         }
         self.keys_fresh = true;
