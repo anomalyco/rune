@@ -153,7 +153,9 @@ impl<S> Clone for ItemKind<S> {
 }
 
 /// A custom native item. Defaults to the app menu (after its About item, in the order given),
-/// enabled and unchecked, with its title as id.
+/// enabled and unchecked, with its title as id. Picking an item (or pressing its key
+/// equivalent) animates like an in-window input handler unless the action calls
+/// [`Tx::instant`] or [`Tx::settle`].
 pub struct MenuItem<S> {
     meta: ItemMeta,
     kind: ItemKind<S>,
@@ -621,6 +623,10 @@ fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: St
     AppHandle { shared: shared.clone() }.update(move |s, tx| {
         let Some(shared) = weak.upgrade() else { return };
         if let Some(action) = shared.menus.resolve_action(revision, &id) {
+            // A menu pick or key equivalent is user input traveling via `AppHandle::update`;
+            // ask for motion so it animates like `on_press`/`on_key` unless the handler opts out
+            // with `tx.instant()` or `tx.settle()`.
+            tx.animated();
             action.call(s, tx);
         }
     });
