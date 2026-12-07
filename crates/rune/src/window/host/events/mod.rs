@@ -43,7 +43,7 @@ impl Host {
         // Updates queued before launch (the link that launched the app) show in the first frame.
         self.app.drain_startup(&self.shortcuts, &mut self.menus);
         self.apply_tx_color_scheme();
-        self.apply_tx_window_backdrop();
+        self.apply_tx_window_appearance(event_loop);
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();

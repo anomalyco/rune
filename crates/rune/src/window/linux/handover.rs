@@ -480,6 +480,8 @@ impl Host {
         let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
         if on_software && let Some(w) = self.win.as_mut() { w.surface_retries.note_software(); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        self.wayland_backdrop_ready();
+        self.sync_window_backdrop(false);
         crate::marks::mark("gpu.window.attached");
         if let Some(w) = self.win.as_ref() { w.request_redraw(); }
     }

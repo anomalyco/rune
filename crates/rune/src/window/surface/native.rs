@@ -122,6 +122,19 @@ pub(in crate::window) struct Native {
     pub(in crate::window) own_frame: bool,
     /// Last `titlebar::linux::desktop_layout_generation()` synced into this window's caption.
     pub(in crate::window) desktop_layout_gen: std::cell::Cell<u64>,
+    /// X11: keeps a replacement window created for runtime transparency switching unmapped until
+    /// its first frame lands (or `deadline` passes) so no blank frame flashes on screen.
+    #[cfg(x11)]
+    pub(in crate::window) x11_pending_show: std::cell::Cell<Option<X11PendingShow>>,
+}
+
+/// Deferred X11 map state applied once a recreated window's first frame presents.
+#[cfg(x11)]
+#[derive(Clone, Copy)]
+pub(in crate::window) struct X11PendingShow {
+    pub(in crate::window) open_as: crate::windows::OpenAs,
+    pub(in crate::window) focus: bool,
+    pub(in crate::window) deadline: crate::time::Instant,
 }
 
 #[cfg(target_os = "windows")]

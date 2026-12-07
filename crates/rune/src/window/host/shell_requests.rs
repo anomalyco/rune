@@ -70,13 +70,6 @@ impl Host {
         }
     }
 
-    /// `Tx::set_window_backdrop`: applies a per-window system backdrop requested since the shell
-    /// last checked, retaining it on `Host` across native window recreation.
-    pub(in crate::window) fn apply_tx_window_backdrop(&mut self) {
-        if let Some(backdrop) = self.app.rt_mut().host.window_backdrop_request.take() {
-            self.set_window_backdrop(backdrop);
-        }
-    }
 
     /// `Tx::set_resize_anchor`: applies a per-window resize anchor requested since the shell or
     /// frame request last checked, retaining it on `Host` across native window recreation.

@@ -170,12 +170,11 @@ impl Host {
             view_formats: vec![],
             color_space: Default::default(),
         };
-        if self.options.transparent {
-            if !has_alpha {
-                eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
-            }
-            self.app.rt_mut().transparent = has_alpha;
+        let actual_transparent = self.options.transparent && has_alpha;
+        if self.options.transparent && !actual_transparent {
+            eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
         }
+        self.app.rt_mut().set_transparent(actual_transparent);
         let scale = window.scale_factor() as f32;
         {
             let rt = self.app.rt_mut();
@@ -464,6 +463,8 @@ impl FrameHost for CpuWindowFrame<'_> {
         if prepared.is_some() && let Some(l) = self.host.win.as_mut() {
             crate::marks::mark_once(&FIRST_CPU, "frame.first.cpu");
             if !l.first_frame.ready() { l.first_frame.gpu_done(); }
+            #[cfg(x11)]
+            l.reveal_x11_pending();
             if self.host.app.rt().has_pending_subtree_captures() {
                 let rt = self.host.app.rt_mut();
                 let requests = rt.take_subtree_captures();

@@ -82,6 +82,8 @@ pub(crate) struct HostState {
     pub(crate) theme_override: Option<crate::ColorScheme>,
     /// Per-window system backdrop requested via `Tx::set_window_backdrop`, taken by the host.
     pub(crate) window_backdrop_request: Option<crate::WindowBackdrop>,
+    /// Per-window surface transparency requested via `Tx::set_window_transparent`, taken by the host.
+    pub(crate) window_transparent_request: Option<bool>,
     /// Per-window resize anchor requested via `Tx::set_resize_anchor`, taken by the host.
     pub(crate) window_resize_anchor: Option<crate::ResizeAnchor>,
     /// Active resize anchor of the window (seeded from `App::resize_anchor` and updated on
@@ -275,6 +277,7 @@ impl HostState {
             color_scheme: crate::ColorScheme::System,
             theme_override: None,
             window_backdrop_request: None,
+            window_transparent_request: None,
             window_resize_anchor: None,
             resize_anchor: crate::ResizeAnchor::TopLeft,
             committed_resize_anchor: crate::ResizeAnchor::TopLeft,

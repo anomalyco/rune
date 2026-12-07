@@ -79,6 +79,18 @@ fn tx_set_window_backdrop_merges_last_wins() {
 }
 
 #[test]
+fn tx_set_window_transparent_merges_last_wins() {
+    let mut base = Tx::default();
+    base.set_window_transparent(true);
+    let mut later = Tx::default();
+    later.set_window_transparent(false);
+    crate::runtime::input::action::merge(&mut base, later);
+    assert_eq!(base.cold().and_then(|cold| cold.window_transparent), Some(false));
+    crate::runtime::input::action::merge(&mut base, Tx::default());
+    assert_eq!(base.cold().and_then(|cold| cold.window_transparent), Some(false));
+}
+
+#[test]
 fn tx_set_resize_anchor_latches_and_merges_last_wins() {
     use crate::ResizeAnchor;
     let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| crate::el(), (300.0, 200.0), Env::default());

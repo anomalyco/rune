@@ -75,7 +75,7 @@ impl Host {
         let visible = plan.visible;
         let effective_theme = plan.effective_theme;
         let chrome = plan.chrome;
-        #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
+        #[cfg_attr(not(any(target_os = "macos", target_os = "windows", x11)), allow(unused_variables))]
         let focus = plan.focus;
         #[cfg(any(target_os = "windows", target_os = "macos", x11))]
         let open_as = plan.open_as;
@@ -141,7 +141,7 @@ impl Host {
         if visible && !cpu_first {
             // Unfocused (`App::open_inactive` or `WindowsWindowOptions::no_activate`), it never activates.
             let until = crate::time::now() + win::READY_FALLBACK;
-            if open_as.full_screens() { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
+            if open_as.full_screens() || self.recreating_for_transparency { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
             window.set_visible(true);
             chrome::open_as(&window, open_as);
             if open_as != crate::windows::OpenAs::Normal {
@@ -293,19 +293,28 @@ impl Host {
         let transient_outcome = self.transient.parent.as_ref().map(|_| crate::TransientOutcome::Unsupported);
         self.native_handle.set_transient_outcome(transient_outcome);
         #[cfg(x11)]
-        if x11_defer_show && visible {
-            window.set_visible(true);
-            let maximize_first = open_as.maximizes() && !open_as.full_screens();
-            if maximize_first {
-                window.set_maximized(true);
+        let x11_pending_show = if x11_defer_show && visible && self.recreating_for_transparency && !self.wayland {
+            Some(crate::window::surface::native::X11PendingShow {
+                open_as,
+                focus,
+                deadline: crate::time::now() + crate::window::surface::win::READY_FALLBACK,
+            })
+        } else {
+            if x11_defer_show && visible {
+                window.set_visible(true);
+                let maximize_first = open_as.maximizes() && !open_as.full_screens();
+                if maximize_first {
+                    window.set_maximized(true);
+                }
+                if open_as.full_screens() {
+                    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                }
+                if open_as.maximizes() && !maximize_first {
+                    window.set_maximized(true);
+                }
             }
-            if open_as.full_screens() {
-                window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
-            }
-            if open_as.maximizes() && !maximize_first {
-                window.set_maximized(true);
-            }
-        }
+            None
+        };
         #[cfg(target_os = "macos")]
         if !self.is_terminal_gpu_policy() && crate::window::macos::opens_on_cpu(self) {
             match self.open_on_cpu(
@@ -328,7 +337,13 @@ impl Host {
         #[cfg(target_os = "linux")]
         let (window, mut a11y, mut wayland_transient) = if visible && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
             match self.open_on_cpu(event_loop, window, a11y, wayland_transient, crate::window::linux::cpu_frame::CpuOpen { built, own_frame }) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    #[cfg(x11)]
+                    if let (Some(pending), Some(w)) = (x11_pending_show, self.win.as_ref()) {
+                        w.native.x11_pending_show.set(Some(pending));
+                    }
+                    return Ok(());
+                }
                 Err(back) => back,
             }
         } else { (window, a11y, wayland_transient) };
@@ -337,7 +352,13 @@ impl Host {
         let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, &mut wayland_transient, gpu::CreateStage { built, visible, launcher, own_frame }, srgb_blend)?;
         #[cfg(not(target_os = "linux"))]
         let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend)?;
-        let Some(parts) = gpu_parts else { return Ok(()) };
+        let Some(parts) = gpu_parts else {
+            #[cfg(x11)]
+            if let (Some(pending), Some(w)) = (x11_pending_show, self.win.as_ref()) {
+                w.native.x11_pending_show.set(Some(pending));
+            }
+            return Ok(());
+        };
         #[cfg(target_os = "windows")]
         let dcomp_handover = parts.dcomp_handover;
         self.meter.configured();
@@ -346,12 +367,11 @@ impl Host {
         let (config, launch_drawables, renderer) = configured;
         #[cfg(not(target_os = "macos"))]
         let (config, (), renderer) = configured;
-        if self.options.transparent {
-            if config.alpha_mode == wgpu::CompositeAlphaMode::Opaque {
-                eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
-            }
-            self.app.rt_mut().transparent = config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
+        let actual_transparent = self.options.transparent && config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
+        if self.options.transparent && !actual_transparent {
+            eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
         }
+        self.app.rt_mut().set_transparent(actual_transparent);
         let wide_active = is_wide_color_config(&config);
         if wide_active {
             self.app.rt_mut().set_srgb_blend(false);
@@ -469,6 +489,11 @@ impl Host {
             x11_drag_window: (!self.wayland)
                 .then(|| crate::platform::x11::drag_source::WindowGuard::register(&window))
                 .flatten(),
+            #[cfg(x11)]
+            x11_pending_show: std::cell::Cell::new(x11_pending_show.map(|mut pending| {
+                pending.deadline = crate::time::now() + crate::window::surface::win::READY_FALLBACK;
+                pending
+            })),
             float_on_open: float_on_open::State::new(self.float_on_open),
             own_frame,
             ..Default::default()

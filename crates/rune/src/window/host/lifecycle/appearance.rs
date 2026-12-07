@@ -93,9 +93,32 @@ impl Host {
         }
     }
 
-    pub(in crate::window) fn set_window_backdrop(&mut self, backdrop: crate::WindowBackdrop) {
+    pub(in crate::window) fn set_window_backdrop(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        backdrop: crate::WindowBackdrop,
+    ) {
         self.window_backdrop = backdrop;
         self.sync_window_backdrop(false);
+        let supported = self.app.rt().window_backdrop_supported(backdrop);
+        let awaiting = self.awaiting_gpu_handover_for_backdrop(backdrop);
+        match transparency::decide_backdrop_transparency_action(
+            backdrop,
+            self.options.transparent,
+            self.win.is_some(),
+            supported,
+            awaiting,
+        ) {
+            transparency::BackdropTransparencyAction::Keep => {
+                self.backdrop_wants_transparent = false;
+            }
+            transparency::BackdropTransparencyAction::DeferUntilGpuHandover => {
+                self.backdrop_wants_transparent = true;
+            }
+            transparency::BackdropTransparencyAction::SwitchToTransparent => {
+                self.set_window_transparent(event_loop, true);
+            }
+        }
     }
 
     /// Synchronizes the window's OS system backdrop and updates `Cx::window_backdrop()`.
@@ -108,7 +131,13 @@ impl Host {
                 crate::window::app_color_scheme(),
                 self.app.rt().env.system_dark,
             );
-            let device_type = self.gpu.as_ref().map(|(gpu, _)| gpu.adapter.get_info().device_type);
+            let gpu_info = self.gpu.as_ref().map(|(gpu, _)| gpu.adapter.get_info());
+            let device_type = gpu_info.as_ref().map(|info| info.device_type);
+            let swapchain = if gpu_info.as_ref().is_some_and(|info| info.backend != wgpu::Backend::Dx12) {
+                wgpu::Dx12SwapchainKind::DxgiFromHwnd
+            } else {
+                crate::render::Gpu::dx12_swapchain_kind()
+            };
             let transparent = self.options.transparent;
             let Some(w) = self.win.as_mut() else {
                 let rt = self.app.rt_mut();
@@ -133,7 +162,7 @@ impl Host {
                 requested,
                 build: crate::platform::win32::dark_mode::windows_build(),
                 transparent,
-                swapchain: crate::render::Gpu::dx12_swapchain_kind(),
+                swapchain,
                 alpha_mode: w.surface.is_some().then_some(w.config.alpha_mode),
                 cpu_painter: matches!(
                     w.native.mode,
@@ -171,8 +200,8 @@ impl Host {
                 rt.set_backdrop_opaque_fallback(false);
                 return;
             };
-            // Opaque windows and X11/XWayland sessions never bind Wayland blur globals.
-            if !wayland || !transparent {
+            // X11/XWayland sessions never bind Wayland blur globals.
+            if !wayland {
                 let fallback = crate::platform::wayland::backdrop::policy::needs_opaque_fallback(
                     false,
                     transparent,
@@ -197,12 +226,21 @@ impl Host {
             let alpha_mode = w.surface.is_some().then_some(w.config.alpha_mode);
             let translucent_gpu = !cpu_painter
                 && matches!(alpha_mode, Some(m) if m != wgpu::CompositeAlphaMode::Opaque);
+            let surface_can_translucent = if transparent {
+                translucent_gpu
+            } else if !cpu_painter
+                && let (Some((gpu, _)), Some(surface)) = (self.gpu.as_ref(), w.surface.as_ref())
+            {
+                crate::render::translucency::mode(surface, &gpu.adapter).is_some()
+            } else {
+                false
+            };
             // When WindowBackdrop::Blur is requested at creation or runtime, bind immediately so
-            // the first presented frame is blurred; when WindowBackdrop::None is active before
-            // frame 1, defer binding until `prepare_wayland_material_blur` (if materials mount)
-            // or `run_on_ready`.
+            // capability is known (and the first presented frame of a transparent window is
+            // blurred); when WindowBackdrop::None is active before frame 1, defer binding until
+            // `prepare_wayland_material_blur` (if materials mount) or `run_on_ready`.
             if w.native.wayland_backdrop.is_none()
-                && translucent_gpu
+                && surface_can_translucent
                 && requested == crate::WindowBackdrop::Blur
             {
                 w.native.wayland_backdrop =
@@ -246,9 +284,10 @@ impl Host {
                 false,
                 force_reapply,
             );
+            let supported_mask = if surface_can_translucent { outcome.supported_mask } else { 0 };
             let rt = self.app.rt_mut();
             rt.set_window_backdrop(outcome.active);
-            rt.set_window_backdrop_supported_mask(outcome.supported_mask);
+            rt.set_window_backdrop_supported_mask(supported_mask);
             rt.set_wayland_blur_materials(outcome.material_blur_enabled);
             rt.set_backdrop_opaque_fallback(outcome.opaque_fallback);
             if rt.stale() || outcome.needs_commit {

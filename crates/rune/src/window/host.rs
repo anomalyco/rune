@@ -80,6 +80,15 @@ pub(in crate::window) struct Host {
     /// Requested whole-window system backdrop (`App::window_backdrop`, `Tx::set_window_backdrop`,
     /// `WindowHandle::set_window_backdrop`), retained across native window recreation.
     pub(in crate::window) window_backdrop: crate::WindowBackdrop,
+    /// Pending automatic opaque -> transparent switch triggered by `set_window_backdrop` while a
+    /// `CpuFirst` window was still waiting for background GPU handover.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+    pub(in crate::window) backdrop_wants_transparent: bool,
+    /// `true` only while `Host::recreate_for_transparency` calls `try_create`, so Windows holds
+    /// its cloak with DWM transitions suppressed and X11 keeps the replacement window unmapped
+    /// until its first frame lands.
+    #[cfg_attr(not(any(target_os = "windows", x11)), allow(dead_code))]
+    pub(in crate::window) recreating_for_transparency: bool,
     /// Fixed edge or corner for programmatic/content resizes (`App::resize_anchor`,
     /// `Tx::set_resize_anchor`, `WindowHandle::set_resize_anchor`), retained across recreation.
     pub(in crate::window) resize_anchor: crate::ResizeAnchor,

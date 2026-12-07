@@ -301,11 +301,50 @@ impl Win {
         if focus { self.window.focus_window(); }
     }
 
+    /// Maps an X11 replacement window that was kept hidden across runtime transparency recreation
+    /// until its first frame presented (or its fallback deadline elapsed).
+    #[cfg(x11)]
+    pub(in crate::window) fn reveal_x11_pending(&self) {
+        let Some(pending) = self.native.x11_pending_show.take() else { return };
+        self.window.set_visible(true);
+        let maximize_first = pending.open_as.maximizes() && !pending.open_as.full_screens();
+        if maximize_first {
+            self.window.set_maximized(true);
+        }
+        if pending.open_as.full_screens() {
+            self.window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
+        if pending.open_as.maximizes() && !maximize_first {
+            self.window.set_maximized(true);
+        }
+        if pending.focus {
+            self.window.focus_window();
+        }
+    }
+
+    /// Maps a deferred X11 replacement window if `now` reached its first-frame fallback deadline.
+    #[cfg(x11)]
+    pub(in crate::window) fn lift_x11_cloak_if_due(&self, now: Instant) {
+        if self.native.x11_pending_show.get().is_some_and(|pending| now >= pending.deadline) {
+            self.reveal_x11_pending();
+        }
+    }
+
+    /// Records a successfully presented GPU frame and maps any deferred X11 replacement window.
+    pub(in crate::window) fn note_gpu_frame_presented(&self) {
+        #[cfg(x11)]
+        self.reveal_x11_pending();
+        crate::window::frame_presented();
+        crate::render::gpu_events::presented();
+    }
+
     /// When a cloaked window shows without its frame.
     pub(in crate::window) fn cloak_deadline(&self) -> Option<Instant> {
         #[cfg(target_os = "windows")]
         return self.native.cloak.deadline();
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(x11)]
+        return self.native.x11_pending_show.get().map(|pending| pending.deadline);
+        #[cfg(not(any(target_os = "windows", x11)))]
         None
     }
 
@@ -319,6 +358,8 @@ impl Win {
         if let Some(shadow) = &self.native.shadow { shadow.hidden(); }
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.native.panel { panel.hide(std::time::Duration::ZERO); return; }
+        #[cfg(x11)]
+        self.native.x11_pending_show.set(None);
         self.window.set_visible(false);
         // Hidden before its frame: the next show cloaks it again.
         #[cfg(target_os = "windows")]

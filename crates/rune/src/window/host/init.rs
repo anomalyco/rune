@@ -526,6 +526,8 @@ impl Host {
             exclude_from_capture,
             color_scheme,
             window_backdrop,
+            backdrop_wants_transparent: false,
+            recreating_for_transparency: false,
             resize_anchor,
             aspect_ratio,
             frame_latency,

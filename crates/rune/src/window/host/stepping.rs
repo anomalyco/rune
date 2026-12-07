@@ -207,15 +207,16 @@ impl Host {
         crate::platform::ready_signal::ready();
     }
 
-    /// Wayland: lazily binds the shared per-display backdrop controller after the first frame for
-    /// transparent windows opened with `WindowBackdrop::None`, populating
-    /// `Cx::window_backdrop_supported(WindowBackdrop::Blur)` without adding a startup round-trip
-    /// or creating any per-surface blur object.
+    /// Wayland: lazily binds the shared per-display backdrop controller after the first frame (and
+    /// after Linux `CpuFirst` GPU handover), populating
+    /// `Cx::window_backdrop_supported(WindowBackdrop::Blur)` for both opaque and transparent GPU
+    /// windows without adding a startup round-trip or creating any per-surface blur object.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    fn wayland_backdrop_ready(&mut self) {
-        if !self.wayland || !self.options.transparent {
+    pub(in crate::window) fn wayland_backdrop_ready(&mut self) {
+        if !self.wayland {
             return;
         }
+        let transparent = self.options.transparent;
         let needs_attach = self.win.as_ref().is_some_and(|w| {
             #[cfg(target_os = "linux")]
             let cpu = matches!(w.native.mode, crate::window::linux::handover::SurfaceMode::Cpu { .. });
@@ -224,7 +225,7 @@ impl Host {
             w.native.wayland_backdrop.is_none()
                 && !cpu
                 && w.surface.is_some()
-                && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
+                && (!transparent || w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque)
         });
         if needs_attach && let Some(w) = self.win.as_mut() {
             w.native.wayland_backdrop =

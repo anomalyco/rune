@@ -85,32 +85,46 @@ pub(crate) struct WaylandBackdropInputs {
     pub protocol: CompositorProtocol,
 }
 
-/// Whether the surface and Wayland compositor can currently activate `WindowBackdrop::Blur`,
-/// independent of `inputs.requested`.
+/// Whether the Wayland compositor and active GPU path support `WindowBackdrop::Blur`, independent
+/// of whether the window is currently opaque.
 ///
-/// Powers `Cx::window_backdrop_supported(WindowBackdrop::Blur)` even while
-/// `WindowBackdrop::None` is selected so settings UIs and `El::system_material` views can
-/// query blur capability accurately.
+/// Powers `Cx::window_backdrop_supported(WindowBackdrop::Blur)` even on opaque windows and while
+/// `WindowBackdrop::None` is selected so settings UIs can offer blur before switching transparency.
+/// While opaque (`!inputs.transparent`), any configured GPU surface (`alpha_mode.is_some()`)
+/// qualifies; once transparent, the live surface must hold a translucent composite alpha mode.
 #[inline]
-pub(crate) const fn surface_supports_blur(inputs: WaylandBackdropInputs) -> bool {
-    if !inputs.is_wayland || !inputs.transparent || inputs.cpu_painter {
+pub(crate) const fn host_supports_blur(inputs: WaylandBackdropInputs) -> bool {
+    if !inputs.is_wayland || inputs.cpu_painter {
         return false;
     }
-    let has_translucent_alpha = matches!(
-        inputs.alpha_mode,
-        Some(
-            wgpu::CompositeAlphaMode::PreMultiplied
-                | wgpu::CompositeAlphaMode::PostMultiplied
-                | wgpu::CompositeAlphaMode::Inherit
+    let alpha_ok = if inputs.transparent {
+        matches!(
+            inputs.alpha_mode,
+            Some(
+                wgpu::CompositeAlphaMode::PreMultiplied
+                    | wgpu::CompositeAlphaMode::PostMultiplied
+                    | wgpu::CompositeAlphaMode::Inherit
+            )
         )
-    );
-    has_translucent_alpha && inputs.protocol.supports_blur()
+    } else {
+        inputs.alpha_mode.is_some()
+    };
+    alpha_ok && inputs.protocol.supports_blur()
 }
 
-/// Returns the `WindowBackdrop` support bitmask for `inputs` (`Blur` bit when supported, else 0).
+/// Whether the live transparent surface and Wayland compositor can currently activate
+/// `WindowBackdrop::Blur` (or per-element `El::system_material` blur), independent of
+/// `inputs.requested`.
+#[inline]
+pub(crate) const fn surface_supports_blur(inputs: WaylandBackdropInputs) -> bool {
+    inputs.transparent && host_supports_blur(inputs)
+}
+
+/// Returns the `WindowBackdrop` support bitmask for `inputs` (`Blur` bit when supported by the
+/// Wayland compositor and GPU path, independent of current transparency; else 0).
 #[inline]
 pub(crate) const fn supported_mask(inputs: WaylandBackdropInputs) -> u8 {
-    if surface_supports_blur(inputs) {
+    if host_supports_blur(inputs) {
         WindowBackdrop::Blur.support_bit()
     } else {
         0

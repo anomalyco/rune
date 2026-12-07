@@ -435,6 +435,13 @@ impl RuntimeCore {
         if self.host.set_window_backdrop(backdrop) { self.commit.dirty = true; }
     }
 
+    /// Whether `backdrop` is currently reported supported by [`Cx::window_backdrop_supported`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
+        backdrop.is_supported_in(self.host.window_backdrop_supported)
+    }
+
     /// Sets whether `backdrop` is reported supported by [`Cx::window_backdrop_supported`] for
     /// headless tests or hosts; a change re-runs the view and its memos. `WindowBackdrop::None` is
     /// always supported and ignores changes.

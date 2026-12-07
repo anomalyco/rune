@@ -70,7 +70,8 @@ impl Host {
         #[cfg(not(target_os = "macos"))]
         let defer_show = false;
         #[cfg(x11)]
-        let x11_defer_show = x11_defers_initial_show(self.wayland, self.transient.has_parent());
+        let x11_defer_show = x11_defers_initial_show(self.wayland, self.transient.has_parent())
+            || (!self.wayland && self.recreating_for_transparency);
         #[cfg(not(x11))]
         let x11_defer_show = false;
         #[cfg(x11)]

@@ -115,7 +115,49 @@ fn tx_set_window_backdrop_latches_last_wins_without_optimistic_cx_flip() {
         WindowBackdrop::None,
         "Tx::set_window_backdrop must never flip Cx::window_backdrop() optimistically",
     );
+}
 
+#[test]
+fn window_handle_queues_set_transparent_requests_in_order() {
+    let handle = WindowHandle::new("transparent");
+    handle.set_transparent(true);
+    handle.set_transparent(false);
+    handle.set_transparent(true);
+
+    let events = handle.take_headless();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(events.len(), 3);
+        assert!(matches!(events[0], WakeEvent::WindowTransparent(0, true)));
+        assert!(matches!(events[1], WakeEvent::WindowTransparent(0, false)));
+        assert!(matches!(events[2], WakeEvent::WindowTransparent(0, true)));
+    }
+    #[cfg(target_arch = "wasm32")]
+    assert!(events.is_empty());
+}
+
+#[test]
+fn tx_set_window_transparent_latches_last_wins_without_optimistic_flip() {
+    let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::default());
+    rt.frame(0.0);
+    assert!(!rt.transparent());
+    assert_eq!(rt.core().host.window_transparent_request, None);
+
+    rt.update(|_, tx| {
+        tx.set_window_transparent(true);
+        tx.set_window_transparent(false);
+        tx.set_window_transparent(true);
+    });
+    assert_eq!(
+        rt.core_mut().host.window_transparent_request.take(),
+        Some(true),
+        "last Tx::set_window_transparent in a turn wins",
+    );
+    assert_eq!(rt.core().host.window_transparent_request, None);
+    assert!(
+        !rt.transparent(),
+        "Tx::set_window_transparent must not flip Runtime::transparent optimistically",
+    );
 }
 
 #[test]
