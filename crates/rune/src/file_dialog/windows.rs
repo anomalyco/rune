@@ -31,9 +31,10 @@ use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 use super::filter::{FilterPattern, parse_filter_pattern};
 use super::{
     DialogAnswer, DialogOutcome, FileDialogError, FileDialogKind, FileDialogOptions,
+    SaveFileChoice,
 };
 #[cfg(feature = "native-file-dialog")]
-use super::{FileDialogFilesResult, FileDialogResult};
+use super::{FileDialogFilesResult, FileDialogResult, SaveFileDialogResult};
 
 #[cfg(test)]
 #[path = "windows_tests.rs"]
@@ -62,15 +63,19 @@ pub(super) fn dialog_options(
     flags
 }
 
-/// Formats `options.filters` into `(label, spec)` pairs suitable for `COMDLG_FILTERSPEC`.
-/// Empty extension lists and MIME-only patterns (such as `"image/*"`) are skipped so Win32 never
-/// receives bogus `*.image/*` globs; bare extensions become `*.ext`; wildcard entries become
-/// `*.*`; empty labels fall back to the formatted spec.
-pub(super) fn format_filters(options: &FileDialogOptions) -> Vec<(String, String)> {
+/// Formats `options.filters` into `(original_index, label, spec)` tuples suitable for
+/// `COMDLG_FILTERSPEC`, preserving each emitted filter's zero-based index into
+/// `options.filters`. Empty extension lists and MIME-only patterns (such as `"image/*"`) are
+/// skipped so Win32 never receives bogus `*.image/*` globs; bare extensions become `*.ext`;
+/// wildcard entries become `*.*`; empty labels fall back to the formatted spec.
+pub(super) fn format_filters_indexed(
+    options: &FileDialogOptions,
+) -> Vec<(usize, String, String)> {
     options
         .filters
         .iter()
-        .filter_map(|(name, extensions)| {
+        .enumerate()
+        .filter_map(|(original_index, (name, extensions))| {
             let patterns: Vec<String> = extensions
                 .iter()
                 .filter_map(|ext| match parse_filter_pattern(ext)? {
@@ -88,9 +93,25 @@ pub(super) fn format_filters(options: &FileDialogOptions) -> Vec<(String, String
             } else {
                 name.clone()
             };
-            Some((label, spec))
+            Some((original_index, label, spec))
         })
         .collect()
+}
+
+/// Formats `options.filters` into `(label, spec)` pairs suitable for `COMDLG_FILTERSPEC`.
+#[cfg(test)]
+pub(super) fn format_filters(options: &FileDialogOptions) -> Vec<(String, String)> {
+    format_filters_indexed(options)
+        .into_iter()
+        .map(|(_, label, spec)| (label, spec))
+        .collect()
+}
+
+/// Maps a 1-based Win32 `IFileDialog::GetFileTypeIndex` value back to the zero-based index in
+/// [`FileDialogOptions::filters`], returning `None` for `0` (unset) or out-of-range values.
+pub(super) fn resolve_filter_index(com_index: u32, original_indices: &[usize]) -> Option<usize> {
+    let zero_based = usize::try_from(com_index.checked_sub(1)?).ok()?;
+    original_indices.get(zero_based).copied()
 }
 
 /// Returns the first concrete (non-wildcard, non-MIME) extension from `options.filters` for
@@ -175,6 +196,13 @@ pub(super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesRes
 }
 
 #[cfg(feature = "native-file-dialog")]
+pub(super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResult {
+    show_outcome(FileDialogKind::Save, false, options, None)
+        .await
+        .map(DialogAnswer::into_save_choice)
+}
+
+#[cfg(feature = "native-file-dialog")]
 pub(super) fn show_outcome(
     kind: FileDialogKind,
     multiple: bool,
@@ -249,7 +277,7 @@ fn run_dialog(
             };
             let dialog: IFileDialog = open_dialog.cast().map_err(com_error)?;
             // SAFETY: `dialog` is a live COM object created on this STA thread.
-            unsafe { configure_dialog(&dialog, kind, multiple, options)? };
+            let _indices = unsafe { configure_dialog(&dialog, kind, multiple, options)? };
             // SAFETY: `owner` is either null or the parent window's HWND.
             match unsafe { dialog.Show(Some(owner)) } {
                 Ok(()) => {}
@@ -290,12 +318,12 @@ fn run_dialog(
             };
             let dialog: IFileDialog = save_dialog.cast().map_err(com_error)?;
             // SAFETY: `dialog` is a live COM object created on this STA thread.
-            unsafe { configure_dialog(&dialog, kind, false, options)? };
+            let original_indices = unsafe { configure_dialog(&dialog, kind, false, options)? };
             // SAFETY: `owner` is either null or the parent window's HWND.
             match unsafe { dialog.Show(Some(owner)) } {
                 Ok(()) => {}
                 Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => {
-                    return Ok(DialogAnswer::Single(None));
+                    return Ok(DialogAnswer::Saved(None));
                 }
                 Err(err) => return Err(com_error(err)),
             }
@@ -303,7 +331,14 @@ fn run_dialog(
             let item = unsafe { dialog.GetResult().map_err(com_error)? };
             // SAFETY: `item` is a live `IShellItem` on this STA thread.
             let path = unsafe { shell_item_path(&item)? };
-            Ok(DialogAnswer::Single(Some(path)))
+            let filter_index = if original_indices.is_empty() {
+                None
+            } else {
+                // SAFETY: `dialog` completed with `S_OK` after `SetFileTypes` succeeded.
+                unsafe { dialog.GetFileTypeIndex().ok() }
+                    .and_then(|idx| resolve_filter_index(idx, &original_indices))
+            };
+            Ok(DialogAnswer::Saved(Some(SaveFileChoice { path, filter_index })))
         }
     }
 }
@@ -314,7 +349,8 @@ unsafe fn configure_dialog(
     kind: FileDialogKind,
     multiple: bool,
     options: &FileDialogOptions,
-) -> Result<(), FileDialogError> {
+) -> Result<Vec<usize>, FileDialogError> {
+    let mut original_indices = Vec::new();
     // SAFETY: caller guarantees STA COM and a live `IFileDialog`.
     unsafe {
         let base = dialog.GetOptions().map_err(com_error)?;
@@ -340,11 +376,15 @@ unsafe fn configure_dialog(
                 dialog.SetFileName(&HSTRING::from(name)).map_err(com_error)?;
             }
 
-            let formatted = format_filters(options);
+            let formatted = format_filters_indexed(options);
             if !formatted.is_empty() {
+                original_indices.reserve(formatted.len());
                 let wide: Vec<(HSTRING, HSTRING)> = formatted
                     .iter()
-                    .map(|(label, spec)| (HSTRING::from(label), HSTRING::from(spec)))
+                    .map(|(idx, label, spec)| {
+                        original_indices.push(*idx);
+                        (HSTRING::from(label), HSTRING::from(spec))
+                    })
                     .collect();
                 let specs: Vec<COMDLG_FILTERSPEC> = wide
                     .iter()
@@ -364,7 +404,7 @@ unsafe fn configure_dialog(
             }
         }
     }
-    Ok(())
+    Ok(original_indices)
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]

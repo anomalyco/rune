@@ -254,17 +254,11 @@ pub use el::rule;
 pub use el::spacer;
 pub use el::text;
 pub use el::text_input;
-pub use file_dialog::FileDialogError;
-pub use file_dialog::FileDialogFilesResult;
-pub use file_dialog::FileDialogKind;
-pub use file_dialog::FileDialogOptions;
-pub use file_dialog::FileDialogResult;
-pub use file_dialog::FileDialogs;
-pub use file_dialog::FileHandle;
-pub use file_dialog::FileHandleProvider;
-pub use file_dialog::FileHandleResult;
-pub use file_dialog::FileHandlesResult;
-pub use file_dialog::ScriptedFileDialog;
+pub use file_dialog::{
+    FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult,
+    FileDialogs, FileHandle, FileHandleProvider, FileHandleResult, FileHandlesResult,
+    SaveFileChoice, SaveFileDialogResult, ScriptedFileDialog,
+};
 pub use frame::capture::CaptureError;
 pub use frame::capture::FramePixels;
 pub use frame::capture::LinearFramePixels;

@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 
 use super::{
-    OpenPanelConfig, collect_allowed_file_types, outcome_from_response, uses_native_open_panel,
+    DEFAULT_SAVE_FILTER_LABEL, OpenPanelConfig, SaveFilterEntry, SavePanelConfig,
+    collect_allowed_file_types, format_save_filters, outcome_from_response,
+    save_outcome_from_response, uses_native_open_panel, uses_native_save_panel,
 };
-use crate::file_dialog::{FileDialogKind, FileDialogOptions};
+use crate::file_dialog::{FileDialogKind, FileDialogOptions, SaveFileChoice};
 
 #[test]
 fn uses_native_open_panel_only_for_open_with_allow_directories() {
@@ -144,19 +146,141 @@ fn outcome_from_response_maps_ok_cancel_single_and_multi() {
     );
 }
 
+#[test]
+fn uses_native_save_panel_only_for_save_with_usable_extension_filters() {
+    let empty = FileDialogOptions::default();
+    let mime_only = FileDialogOptions::new().filter("Images", &["image/*", "image/png"]);
+    let with_ext = FileDialogOptions::new().filter("DXF", &["dxf"]);
+    let with_wildcard = FileDialogOptions::new().filter("All", &["*"]);
+
+    assert!(!uses_native_save_panel(FileDialogKind::Save, &empty));
+    assert!(!uses_native_save_panel(FileDialogKind::Save, &mime_only));
+    assert!(uses_native_save_panel(FileDialogKind::Save, &with_ext));
+    assert!(uses_native_save_panel(FileDialogKind::Save, &with_wildcard));
+    assert!(!uses_native_save_panel(FileDialogKind::Open, &with_ext));
+    assert!(!uses_native_save_panel(FileDialogKind::Folder, &with_ext));
+}
+
+#[test]
+fn save_panel_config_formats_filters_skips_mime_only_and_defaults_label() {
+    let options = FileDialogOptions {
+        title: "Save As".into(),
+        directory: Some(PathBuf::from("/work/exports")),
+        file_name: Some("plan".into()),
+        ..Default::default()
+    }
+    .filter("Empty", &[])
+    .filter("HRT", &["hrt", ".hrt"])
+    .filter("MIME only", &["image/png"])
+    .filter("", &["ncz", "*.dxf", "ncz"])
+    .filter("All Files", &["*"])
+    .filter("", &["*/*"]);
+
+    let cfg = SavePanelConfig::from_options(&options);
+    assert_eq!(cfg.title.as_deref(), Some("Save As"));
+    assert_eq!(cfg.directory, Some(PathBuf::from("/work/exports")));
+    assert_eq!(cfg.file_name.as_deref(), Some("plan"));
+    assert_eq!(cfg.filter_label, DEFAULT_SAVE_FILTER_LABEL);
+    assert_eq!(
+        cfg.filters,
+        vec![
+            SaveFilterEntry {
+                original_index: 1,
+                label: "HRT".to_owned(),
+                allowed_file_types: Some(vec!["hrt".to_owned()]),
+            },
+            SaveFilterEntry {
+                original_index: 3,
+                label: "*.ncz, *.dxf".to_owned(),
+                allowed_file_types: Some(vec!["ncz".to_owned(), "dxf".to_owned()]),
+            },
+            SaveFilterEntry {
+                original_index: 4,
+                label: "All Files".to_owned(),
+                allowed_file_types: None,
+            },
+            SaveFilterEntry {
+                original_index: 5,
+                label: "*".to_owned(),
+                allowed_file_types: None,
+            },
+        ]
+    );
+
+    let custom_label = options.clone().filter_label("Output format:");
+    assert_eq!(
+        SavePanelConfig::from_options(&custom_label).filter_label,
+        "Output format:"
+    );
+    let blank_label = options.filter_label("   ");
+    assert_eq!(
+        SavePanelConfig::from_options(&blank_label).filter_label,
+        DEFAULT_SAVE_FILTER_LABEL
+    );
+}
+
+#[test]
+fn save_outcome_from_response_maps_selected_index_cancel_and_oob() {
+    let options = FileDialogOptions::new()
+        .filter("MIME only", &["image/*"])
+        .filter("HRT", &["hrt"])
+        .filter("Empty", &[])
+        .filter("DXF", &["dxf"]);
+    let filters = format_save_filters(&options.filters);
+    let path = PathBuf::from("/work/plan");
+
+    assert_eq!(
+        save_outcome_from_response(false, Some(path.clone()), 0, &filters)
+            .unwrap()
+            .into_save_choice(),
+        None
+    );
+    assert_eq!(
+        save_outcome_from_response(true, None, 0, &filters)
+            .unwrap()
+            .into_save_choice(),
+        None
+    );
+    assert_eq!(
+        save_outcome_from_response(true, Some(path.clone()), 0, &filters)
+            .unwrap()
+            .into_save_choice(),
+        Some(SaveFileChoice { path: path.clone(), filter_index: Some(1) })
+    );
+    assert_eq!(
+        save_outcome_from_response(true, Some(path.clone()), 1, &filters)
+            .unwrap()
+            .into_save_choice(),
+        Some(SaveFileChoice { path: path.clone(), filter_index: Some(3) })
+    );
+    assert_eq!(
+        save_outcome_from_response(true, Some(path.clone()), -1, &filters)
+            .unwrap()
+            .into_save_choice(),
+        Some(SaveFileChoice { path: path.clone(), filter_index: None })
+    );
+    assert_eq!(
+        save_outcome_from_response(true, Some(path.clone()), 2, &filters)
+            .unwrap()
+            .into_save_choice(),
+        Some(SaveFileChoice { path, filter_index: None })
+    );
+}
+
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 mod appkit {
     use std::path::PathBuf;
 
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSOpenPanel};
+    use objc2_app_kit::{NSApplication, NSOpenPanel, NSSavePanel};
 
-    use super::super::OpenPanelConfig;
-    use super::super::live::configure_panel;
-    use crate::file_dialog::{FileDialogKind, FileDialogOptions};
+    use super::super::live::{configure_panel, configure_save_panel};
+    use super::super::{OpenPanelConfig, SavePanelConfig, save_outcome_from_response};
+    use crate::file_dialog::{FileDialogKind, FileDialogOptions, SaveFileChoice};
 
     crate::testing::register_main_thread_tests!(
         ns_open_panel_sets_can_choose_files_and_directories => ns_open_panel_sets_can_choose_files_and_directories_on_main,
+        ns_save_panel_configures_format_menu_and_switches_allowed_types => ns_save_panel_configures_format_menu_and_switches_allowed_types_on_main,
     );
 
     #[test]
@@ -205,5 +329,81 @@ mod appkit {
         assert!(single_panel.canChooseFiles());
         assert!(single_panel.canChooseDirectories());
         assert!(!single_panel.allowsMultipleSelection());
+    }
+
+    #[test]
+    fn ns_save_panel_configures_format_menu_and_switches_allowed_types() {
+        crate::testing::on_main();
+    }
+
+    fn ns_save_panel_configures_format_menu_and_switches_allowed_types_on_main(
+        mtm: MainThreadMarker,
+    ) {
+        let _app = NSApplication::sharedApplication(mtm);
+
+        let opts = FileDialogOptions {
+            title: "Export Plan".into(),
+            directory: Some(PathBuf::from("/")),
+            file_name: Some("plan".into()),
+            ..Default::default()
+        }
+        .filter("Empty", &[])
+        .filter("Export", &["hrt"])
+        .filter("Export", &["dxf"])
+        .filter("All Files", &["*"])
+        .filter_label("Export format:");
+        let cfg = SavePanelConfig::from_options(&opts);
+        let panel = NSSavePanel::savePanel(mtm);
+        let accessory = configure_save_panel(mtm, &panel, &cfg).expect("accessory attached");
+
+        assert!(panel.accessoryView().is_some());
+        assert_eq!(panel.title().to_string(), "Export Plan");
+        assert_eq!(panel.nameFieldStringValue().to_string(), "plan");
+        assert_eq!(accessory.label.stringValue().to_string(), "Export format:");
+        // Duplicate "Export" labels must not be collapsed by NSPopUpButton.
+        assert_eq!(accessory.popup.numberOfItems(), 3);
+        assert_eq!(accessory.popup.indexOfSelectedItem(), 0);
+
+        #[allow(deprecated)]
+        let initial_types: Vec<String> = panel
+            .allowedFileTypes()
+            .map(|arr| arr.iter().map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        assert_eq!(initial_types, vec!["hrt".to_owned()]);
+        assert!(!panel.allowsOtherFileTypes());
+
+        // Switching to the second duplicate-titled entry updates allowedFileTypes to dxf.
+        accessory.popup.selectItemAtIndex(1);
+        accessory.target.filter_changed(&accessory.popup);
+        #[allow(deprecated)]
+        let second_types: Vec<String> = panel
+            .allowedFileTypes()
+            .map(|arr| arr.iter().map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        assert_eq!(second_types, vec!["dxf".to_owned()]);
+        assert!(!panel.allowsOtherFileTypes());
+        assert_eq!(
+            save_outcome_from_response(
+                true,
+                Some(PathBuf::from("/tmp/plan.dxf")),
+                accessory.popup.indexOfSelectedItem(),
+                &cfg.filters,
+            )
+            .unwrap()
+            .into_save_choice(),
+            Some(SaveFileChoice {
+                path: PathBuf::from("/tmp/plan.dxf"),
+                filter_index: Some(2),
+            })
+        );
+
+        // Switching to the wildcard entry clears allowedFileTypes and enables other types.
+        accessory.popup.selectItemAtIndex(2);
+        accessory.target.filter_changed(&accessory.popup);
+        #[allow(deprecated)]
+        assert!(panel.allowedFileTypes().is_none());
+        assert!(panel.allowsOtherFileTypes());
+
+        drop(accessory);
     }
 }

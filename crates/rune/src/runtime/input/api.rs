@@ -701,6 +701,13 @@ impl<S: 'static> Runtime<S> {
     pub fn resolve_file_dialog(&mut self, path: Option<PathBuf>) -> Result<(), FileDialogError> {
         self.core_mut().resolve_file_dialog(path)
     }
+    /// Answers the pending file dialog with a [`crate::SaveFileChoice`] (path plus optional
+    /// zero-based index into [`FileDialogOptions::filters`]), or cancels with `None`. Out-of-range
+    /// filter indices are normalized to `None`.
+    #[inline(always)]
+    pub fn resolve_save_file_dialog(&mut self, choice: Option<crate::SaveFileChoice>) -> Result<(), FileDialogError> {
+        self.core_mut().resolve_save_file_dialog(choice)
+    }
     /// Answers the open file dialog as if the user chose `paths`, or cancelled with `None`.
     /// For a single-file dialog, the first path (if any) is delivered. Its callback runs on
     /// the next frame. For tests and headless drivers; native dialogs answer themselves.
