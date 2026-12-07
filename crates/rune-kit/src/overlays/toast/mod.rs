@@ -2,7 +2,7 @@
 
 pub mod stack;
 
-use rune::{Edge, El, Icon, LiveRegion, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{Color, Edge, El, Icon, LiveRegion, TextStyle, Transition, Tx, col, el, icon, row, text};
 
 use crate::{Acts, Button, ButtonVariant, ControlSize, Kit};
 
@@ -10,6 +10,13 @@ const DEFAULT_WIDTH: f32 = 320.0;
 const DEFAULT_INSET_RIGHT: f32 = 32.0;
 const DEFAULT_INSET_BOTTOM: f32 = 48.0;
 const DEFAULT_ROLE: &str = "status";
+const DEFAULT_PROGRESS_HEIGHT: f32 = 3.0;
+const SURFACE_RADIUS: f32 = 8.0;
+
+#[inline]
+fn clamp_unit_f32(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+}
 
 type ToastHook = Box<dyn FnOnce(crate::headless::Toast) -> crate::headless::Toast>;
 
@@ -21,6 +28,9 @@ pub struct Toast {
     children: Vec<El>,
     actions: Vec<El>,
     close: Option<Acts>,
+    progress: Option<f32>,
+    progress_color: Option<Color>,
+    progress_height: f32,
     width: f32,
     role: &'static str,
     live: Option<LiveRegion>,
@@ -40,6 +50,9 @@ impl Toast {
             children: Vec::new(),
             actions: Vec::new(),
             close: None,
+            progress: None,
+            progress_color: None,
+            progress_height: DEFAULT_PROGRESS_HEIGHT,
             width: DEFAULT_WIDTH,
             role: DEFAULT_ROLE,
             live: None,
@@ -154,6 +167,59 @@ impl Toast {
         self.close.get_or_insert_with(Acts::default);
         self
     }
+    /// Displays a decorative bottom-edge progress / countdown bar filled to `fraction`, clamped
+    /// to `0.0..=1.0` (`NaN` maps to `0.0`). Off by default.
+    pub fn progress(mut self, fraction: f32) -> Self {
+        self.progress = Some(clamp_unit_f32(fraction));
+        self
+    }
+    /// Overrides the fill colour of the bottom-edge progress / countdown bar (`k.c.border_active`
+    /// by default).
+    pub fn progress_color(mut self, color: Color) -> Self {
+        self.progress_color = Some(color);
+        self
+    }
+    /// Overrides the thickness in points of the bottom-edge progress / countdown bar (`3.0` pt by
+    /// default). Non-finite values are ignored and negative values clamp to `0.0`.
+    pub fn progress_height(mut self, height: f32) -> Self {
+        if height.is_finite() {
+            self.progress_height = height.max(0.0);
+        }
+        self
+    }
+    /// Computes the remaining countdown fraction (`0.0..=1.0`) for a [`stack::ToastTimer`] given
+    /// its total auto-dismiss duration `total_secs` and current app clock `now` ([`Tx::clock`]).
+    ///
+    /// Returns `None` for [`stack::ToastTimer::Forever`] so persistent toasts omit the countdown
+    /// bar. While paused ([`stack::ToastTimer::Paused`]), the returned fraction stays frozen at
+    /// `left / total_secs` regardless of `now`. Non-finite or non-positive durations clamp to
+    /// `Some(0.0)`.
+    pub fn countdown_fraction(timer: stack::ToastTimer, total_secs: f64, now: f64) -> Option<f32> {
+        let ratio = |rem: f64| -> f32 {
+            if !total_secs.is_finite() || total_secs <= 0.0 || !rem.is_finite() {
+                return 0.0;
+            }
+            (rem / total_secs).clamp(0.0, 1.0) as f32
+        };
+        match timer {
+            stack::ToastTimer::Forever => None,
+            stack::ToastTimer::Running { due } => {
+                if !now.is_finite() || !due.is_finite() {
+                    Some(0.0)
+                } else {
+                    Some(ratio(due - now))
+                }
+            }
+            stack::ToastTimer::Paused { left } => Some(ratio(left)),
+        }
+    }
+    /// Displays an auto-dismiss countdown bar driven by a [`stack::ToastTimer`] (from
+    /// [`stack::ToastStack`]), its total duration `total_secs`, and the app clock `now`.
+    /// [`stack::ToastTimer::Forever`] clears the indicator.
+    pub fn countdown(mut self, timer: stack::ToastTimer, total_secs: f64, now: f64) -> Self {
+        self.progress = Self::countdown_fraction(timer, total_secs, now);
+        self
+    }
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
@@ -189,7 +255,7 @@ impl Toast {
         }
         let mut surface = k
             .elevate(
-                col().w(self.width).padding(12.0).gap(12.0).radius(8.0).fill(c.layer_01),
+                col().w(self.width).padding(12.0).gap(12.0).radius(SURFACE_RADIUS).fill(c.layer_01),
                 &k.elevation.floating,
             )
             .child(top);
@@ -199,6 +265,29 @@ impl Toast {
         if !self.actions.is_empty() {
             let indent = 16.0 + 12.0;
             surface = surface.child(row().key("actions").pl(indent).gap(8.0).flex_wrap().children(self.actions));
+        }
+        if let Some(fraction) = self.progress {
+            let fill_color = self.progress_color.unwrap_or(c.border_active);
+            let track = row()
+                .key("progress")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(self.progress_height)
+                .fill(c.surface_base)
+                .a11y_hidden()
+                .child(
+                    el().key("progress-fill")
+                        .h_full()
+                        .w_frac(fraction)
+                        .fill(fill_color)
+                        .a11y_hidden(),
+                );
+            let clip = el()
+                .key("progress-clip")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .clip_rounded(SURFACE_RADIUS)
+                .a11y_hidden()
+                .child(track);
+            surface = surface.child(clip);
         }
         let mut toast = crate::headless::Toast::new(self.key)
             .role(self.role)
@@ -270,4 +359,8 @@ impl Default for ToastRegion {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
 
