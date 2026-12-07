@@ -18,7 +18,8 @@ use super::{
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-/// How long a warmed device waits for a surface, from the last `warm_gpu`.
+/// How long a built warmed device waits unclaimed for a surface once ready (or from the last
+/// `warm_gpu` while parked).
 pub(super) const LINGER: Duration = Duration::from_secs(30);
 
 /// How long a parked device waits for the next surface.
@@ -83,8 +84,8 @@ type PrepareFn = Box<dyn FnOnce(&wgpu::Device) + Send>;
 type CheckWarmedFn = Box<dyn FnOnce(&Warmed) -> bool + Send>;
 
 /// Starts making a device with `features` (whichever the adapter has) and the renderer,
-/// unless a surface's device lives or one is being made or waits; either way the warmed one
-/// waits `LINGER` from now. `prepare` runs on the warming thread with the new device, or the
+/// unless a surface's device lives or one is being made or waits; once built, the warmed one
+/// waits `LINGER` unclaimed (extended while parked by later calls). `prepare` runs on the warming thread with the new device, or the
 /// live one, so an app can make its own pipelines off the UI thread.
 pub(super) fn warm(features: wgpu::Features, prepare: Option<PrepareFn>) {
     warm_with_owner(features, None, prepare);

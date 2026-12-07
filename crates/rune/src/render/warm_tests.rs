@@ -89,51 +89,103 @@ mod shutdown_machine {
         let t0 = crate::time::now();
         let t1 = t0 + Duration::from_secs(1);
         let t2 = t0 + Duration::from_secs(2);
+        let t20 = t0 + Duration::from_secs(20);
         let t30 = t0 + Duration::from_secs(30);
         let t40 = t0 + Duration::from_secs(40);
+        let s30 = Duration::from_secs(30);
+        let s40 = Duration::from_secs(40);
 
-        let cases: [(&str, State, Event, State, Vec<Effect>); 24] = [
+        let cases: [(&str, State, Event, State, Vec<Effect>); 31] = [
             (
                 "not started -> running on start",
                 State::NotStarted { draining: 0 },
-                Event::Start { until: t30 },
-                State::Running { until: t30, workers: 1 },
+                Event::Start { linger: s30, now: t0 },
+                State::Running { linger: s30, discarded: false, workers: 1 },
                 vec![Effect::SpawnWorker],
             ),
             (
-                "running extends linger deadline without respawning",
-                State::Running { until: t30, workers: 1 },
-                Event::Start { until: t40 },
-                State::Running { until: t40, workers: 1 },
+                "running extends linger duration without respawning",
+                State::Running { linger: s30, discarded: false, workers: 1 },
+                Event::Start { linger: s40, now: t1 },
+                State::Running { linger: s40, discarded: false, workers: 1 },
                 vec![],
             ),
             (
-                "build finished ok before deadline -> parked",
-                State::Running { until: t30, workers: 1 },
-                Event::BuildFinished { ok: true, now: t1 },
+                "running does not shorten linger duration",
+                State::Running { linger: s40, discarded: false, workers: 1 },
+                Event::Start { linger: s30, now: t1 },
+                State::Running { linger: s40, discarded: false, workers: 1 },
+                vec![],
+            ),
+            (
+                "discard while running marks discarded without dropping yet",
+                State::Running { linger: s30, discarded: false, workers: 1 },
+                Event::Discard,
+                State::Running { linger: s30, discarded: true, workers: 1 },
+                vec![Effect::NotifyWaiters],
+            ),
+            (
+                "start while discarded keeps discarded sticky",
+                State::Running { linger: s30, discarded: true, workers: 1 },
+                Event::Start { linger: s40, now: t1 },
+                State::Running { linger: s30, discarded: true, workers: 1 },
+                vec![],
+            ),
+            (
+                "parked extends deadline from now + linger",
                 State::Parked { until: t30, workers: 1 },
+                Event::Start { linger: s30, now: t20 },
+                State::Parked { until: t20 + s30, workers: 1 },
+                vec![],
+            ),
+            (
+                "build finished ok parks with linger measured from completion",
+                State::Running { linger: s30, discarded: false, workers: 1 },
+                Event::BuildFinished { ok: true, now: t40 },
+                State::Parked { until: t40 + s30, workers: 1 },
                 vec![Effect::StorePayload, Effect::NotifyWaiters],
             ),
             (
-                "build finished after discard expiry -> drops payload",
-                State::Running { until: t1, workers: 1 },
+                "build finished after explicit discard -> drops payload",
+                State::Running { linger: s30, discarded: true, workers: 1 },
                 Event::BuildFinished { ok: true, now: t2 },
+                State::NotStarted { draining: 1 },
+                vec![Effect::DropPayload, Effect::NotifyWaiters],
+            ),
+            (
+                "build finished error -> drops payload",
+                State::Running { linger: s30, discarded: false, workers: 1 },
+                Event::BuildFinished { ok: false, now: t40 },
                 State::NotStarted { draining: 1 },
                 vec![Effect::DropPayload, Effect::NotifyWaiters],
             ),
             (
                 "parked -> running during warm frame",
                 State::Parked { until: t30, workers: 2 },
-                Event::BeginWarmFrame,
-                State::Running { until: t30, workers: 2 },
+                Event::BeginWarmFrame { linger: s30 },
+                State::Running { linger: s30, discarded: false, workers: 2 },
                 vec![Effect::TakePayload, Effect::NotifyWaiters],
             ),
             (
-                "finish warm frame ok -> re-parks and notifies done",
-                State::Running { until: t30, workers: 1 },
-                Event::FinishWarmFrame { ok: true, now: t1 },
-                State::Parked { until: t30, workers: 1 },
+                "finish warm frame ok past initial linger -> re-parks from completion and notifies done",
+                State::Running { linger: s30, discarded: false, workers: 1 },
+                Event::FinishWarmFrame { ok: true, now: t40 },
+                State::Parked { until: t40 + s30, workers: 1 },
                 vec![Effect::StorePayload, Effect::NotifyWaiters, Effect::NotifyDone],
+            ),
+            (
+                "finish warm frame after discard -> drops payload and notifies done",
+                State::Running { linger: s30, discarded: true, workers: 1 },
+                Event::FinishWarmFrame { ok: true, now: t2 },
+                State::NotStarted { draining: 1 },
+                vec![Effect::DropPayload, Effect::NotifyWaiters, Effect::NotifyDone],
+            ),
+            (
+                "finish warm frame error -> drops payload and notifies done",
+                State::Running { linger: s30, discarded: false, workers: 1 },
+                Event::FinishWarmFrame { ok: false, now: t2 },
+                State::NotStarted { draining: 1 },
+                vec![Effect::DropPayload, Effect::NotifyWaiters, Effect::NotifyDone],
             ),
             (
                 "finish warm frame while cancelled -> drops payload and skips done",
@@ -172,7 +224,7 @@ mod shutdown_machine {
             ),
             (
                 "early cancel while running -> cancelled with no bound yet",
-                State::Running { until: t30, workers: 2 },
+                State::Running { linger: s30, discarded: false, workers: 2 },
                 Event::Cancel,
                 State::Cancelled { deadline: None, workers: 2 },
                 vec![Effect::NotifyWaiters],
@@ -207,7 +259,7 @@ mod shutdown_machine {
             ),
             (
                 "shutdown while running -> cancelled waiting on workers",
-                State::Running { until: t30, workers: 2 },
+                State::Running { linger: s30, discarded: false, workers: 2 },
                 Event::Shutdown { deadline: t2 },
                 State::Cancelled { deadline: Some(t2), workers: 2 },
                 vec![Effect::NotifyWaiters],
@@ -243,7 +295,7 @@ mod shutdown_machine {
             (
                 "start rejected while cancelled",
                 State::Cancelled { deadline: Some(t2), workers: 1 },
-                Event::Start { until: t30 },
+                Event::Start { linger: s30, now: t0 },
                 State::Cancelled { deadline: Some(t2), workers: 1 },
                 vec![],
             ),
@@ -609,5 +661,265 @@ mod shutdown_machine {
         assert_eq!(slot.shutdown(SHUTDOWN_TIMEOUT), ShutdownOutcome::Drained);
         assert!(!frame_called.load(Ordering::SeqCst), "early cancel must skip frame");
         assert!(!done_called.load(Ordering::SeqCst), "early cancel must skip done");
+    }
+
+    struct Signal(Mutex<bool>, Condvar);
+    impl Signal {
+        fn new() -> Arc<Self> { Arc::new(Self(Mutex::new(false), Condvar::new())) }
+        fn fire(&self) { *self.0.lock().unwrap() = true; self.1.notify_all(); }
+        fn wait(&self) {
+            let mut done = self.0.lock().unwrap();
+            while !*done { done = self.1.wait(done).unwrap(); }
+        }
+    }
+
+    struct TrackedValue { id: u32, drops: Arc<AtomicUsize> }
+    impl Drop for TrackedValue {
+        fn drop(&mut self) { self.drops.fetch_add(1, Ordering::SeqCst); }
+    }
+
+    fn watched_slot<T: Send + 'static>(t0: Instant) -> (Arc<WatchedClock>, Arc<WarmSlot<T, Arc<WatchedClock>>>) {
+        let clock = Arc::new(WatchedClock { at: Mutex::new((t0, false)), read: Condvar::new() });
+        let slot = Arc::new(WarmSlot::new(Arc::clone(&clock)));
+        (clock, slot)
+    }
+
+    /// Regression for #4323: a cold first build (e.g. 31.7 s on Raspberry Pi 5 V3DV) and a slow
+    /// offscreen warm frame both exceeding `LINGER` (30 s) must park from completion and hand the
+    /// built device to the waiting window rather than dropping it.
+    #[test]
+    fn slow_handover_build_and_warm_frame_past_linger_are_adopted() {
+        let t0 = crate::time::now();
+        let (linger, build_dur, frame_dur) = (Duration::from_secs(30), Duration::from_millis(31_700), Duration::from_secs(35));
+        let (clock, slot) = watched_slot::<TrackedValue>(t0);
+        let (make_gate, frame_gate, done_sig) = (Gate::new(), Gate::new(), Signal::new());
+        let (drops, frame_saw, ready_at_done) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+
+        let (mg, dp, fg, fs, sl, rd, ds) = (
+            Arc::clone(&make_gate), Arc::clone(&drops), Arc::clone(&frame_gate),
+            Arc::clone(&frame_saw), Arc::clone(&slot), Arc::clone(&ready_at_done), Arc::clone(&done_sig),
+        );
+        WarmSlot::warm_then(
+            Arc::clone(&slot),
+            linger,
+            move || { mg.enter_and_wait(); Some(TrackedValue { id: 42, drops: dp }) },
+            move |mut v| { fs.store(v.id as usize, Ordering::SeqCst); fg.enter_and_wait(); v.id = 43; Some(v) },
+            move || { rd.store(sl.has_ready(), Ordering::SeqCst); ds.fire(); },
+        ).expect("spawn warm_then");
+
+        make_gate.wait_entered();
+        clock.advance(build_dur);
+        make_gate.release();
+
+        frame_gate.wait_entered();
+        assert_eq!(frame_saw.load(Ordering::SeqCst), 42, "slow build must feed warm frame");
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "built device must not be dropped past LINGER");
+        clock.advance(frame_dur);
+        frame_gate.release();
+
+        done_sig.wait();
+        assert!(ready_at_done.load(Ordering::SeqCst), "warm_gpu_made must be true on slow handover");
+        let expected_until = t0 + build_dur + frame_dur + linger;
+        assert!(
+            matches!(slot.state(), State::Parked { until, .. } if until == expected_until),
+            "linger deadline must start from warm-frame completion, got {:?}",
+            slot.state(),
+        );
+        let taken = slot.take().expect("waiting window must adopt the slow-built device");
+        assert_eq!(taken.id, 43);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(taken);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+    }
+
+    /// When a window closes mid-build without exiting the app (so nobody calls `take()`), the
+    /// finished device stays parked for a full `LINGER` after completion and then drops cleanly.
+    #[test]
+    fn slow_handover_unclaimed_after_window_close_expires_after_linger_from_completion() {
+        let t0 = crate::time::now();
+        let linger = Duration::from_secs(30);
+        let (clock, slot) = watched_slot::<TrackedValue>(t0);
+        let (make_gate, frame_gate, done_sig) = (Gate::new(), Gate::new(), Signal::new());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mg, dp, fg, ds) = (Arc::clone(&make_gate), Arc::clone(&drops), Arc::clone(&frame_gate), Arc::clone(&done_sig));
+
+        WarmSlot::warm_then(
+            Arc::clone(&slot),
+            linger,
+            move || { mg.enter_and_wait(); Some(TrackedValue { id: 1, drops: dp }) },
+            move |v| { fg.enter_and_wait(); Some(v) },
+            move || ds.fire(),
+        ).expect("spawn warm_then");
+
+        make_gate.wait_entered();
+        clock.advance(Duration::from_millis(31_700));
+        make_gate.release();
+
+        frame_gate.wait_entered();
+        clock.advance(Duration::from_millis(300));
+        frame_gate.release();
+
+        done_sig.wait();
+        // Just before LINGER elapses after completion (29.9 s): device is still parked.
+        clock.advance(linger - Duration::from_millis(100));
+        slot.wake_waiters();
+        clock.wait_read();
+        assert!(slot.has_ready(), "unclaimed device must stay parked until LINGER after completion");
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // At LINGER after completion (30.0 s): unclaimed device expires and worker exits.
+        clock.advance(Duration::from_millis(100));
+        slot.wake_waiters();
+        assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+        assert!(!slot.has_ready());
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "expired unclaimed device must be dropped");
+        assert_eq!(slot.state(), State::NotStarted { draining: 0 });
+    }
+
+    /// Cancelling warm-up during a slow build past `LINGER` (e.g. window/app teardown) skips
+    /// `frame` and `done`, drops the late payload immediately, and drains with zero workers.
+    #[test]
+    fn slow_handover_cancelled_mid_build_past_linger_tears_down_and_drops_payload() {
+        let (clock, slot) = watched_slot::<TrackedValue>(crate::time::now());
+        let make_gate = Gate::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (frame_called, done_called) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (mg, dp, fc, dc) = (Arc::clone(&make_gate), Arc::clone(&drops), Arc::clone(&frame_called), Arc::clone(&done_called));
+
+        WarmSlot::warm_then(
+            Arc::clone(&slot),
+            Duration::from_secs(30),
+            move || { mg.enter_and_wait(); Some(TrackedValue { id: 7, drops: dp }) },
+            move |v| { fc.store(true, Ordering::SeqCst); Some(v) },
+            move || dc.store(true, Ordering::SeqCst),
+        ).expect("spawn warm_then");
+
+        make_gate.wait_entered();
+        clock.advance(Duration::from_secs(35));
+        slot.cancel();
+        make_gate.release();
+
+        assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "cancelled slow build must drop its payload");
+        assert!(!frame_called.load(Ordering::SeqCst), "cancelled handover must skip warm frame");
+        assert!(!done_called.load(Ordering::SeqCst), "cancelled handover must skip done wake");
+        assert!(!slot.has_ready());
+        assert_eq!(slot.shutdown(SHUTDOWN_TIMEOUT), ShutdownOutcome::Drained);
+    }
+
+    /// A genuine device creation failure (`make() -> None`) after `LINGER` still wakes `done()`
+    /// with an empty slot so the window falls back to CPU rendering and schedules a retry.
+    #[test]
+    fn slow_handover_make_error_past_linger_notifies_fallback_without_device() {
+        let (clock, slot) = watched_slot::<u32>(crate::time::now());
+        let (make_gate, done_sig) = (Gate::new(), Signal::new());
+        let (frame_called, ready_at_done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let (mg, fc, sl, rd, ds) = (Arc::clone(&make_gate), Arc::clone(&frame_called), Arc::clone(&slot), Arc::clone(&ready_at_done), Arc::clone(&done_sig));
+
+        WarmSlot::warm_then(
+            Arc::clone(&slot),
+            Duration::from_secs(30),
+            move || { mg.enter_and_wait(); None },
+            move |v| { fc.store(true, Ordering::SeqCst); Some(v) },
+            move || { rd.store(sl.has_ready(), Ordering::SeqCst); ds.fire(); },
+        ).expect("spawn warm_then");
+
+        make_gate.wait_entered();
+        clock.advance(Duration::from_secs(35));
+        make_gate.release();
+
+        done_sig.wait();
+        assert!(!frame_called.load(Ordering::SeqCst), "failed build must skip warm frame");
+        assert!(!ready_at_done.load(Ordering::SeqCst), "failed build must leave slot empty");
+        assert!(!slot.has_ready());
+        assert!(slot.take().is_none());
+        assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+    }
+
+    /// An explicit `discard()` mid-build (policy change or launch `discard_prewarm`) drops the
+    /// stale build on completion even if a speculative `start_warm` arrives, while `warm_then`
+    /// waits for the discarded build to drain and runs its fresh build cleanly.
+    #[test]
+    fn handover_waits_for_discarded_build_and_runs_fresh_build() {
+        let linger = Duration::from_secs(30);
+        let (clock, slot) = watched_slot::<TrackedValue>(crate::time::now());
+        let (old_gate, new_gate, done_sig) = (Gate::new(), Gate::new(), Signal::new());
+        let (old_drops, new_drops, frame_saw) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+
+        let (og, od) = (Arc::clone(&old_gate), Arc::clone(&old_drops));
+        WarmSlot::start_warm(
+            Arc::clone(&slot),
+            linger,
+            move || { og.enter_and_wait(); Some(TrackedValue { id: 1, drops: od }) },
+            None,
+        );
+        old_gate.wait_entered();
+
+        slot.discard();
+        assert_eq!(slot.state(), State::Running { linger, discarded: true, workers: 1 });
+
+        // Speculative start_warm must not revive the discarded build or spawn a second builder.
+        WarmSlot::start_warm(
+            Arc::clone(&slot),
+            Duration::from_secs(60),
+            || panic!("must not spawn while discarded build is draining"),
+            None,
+        );
+        assert_eq!(slot.state(), State::Running { linger, discarded: true, workers: 1 });
+
+        let (ng, nd, fs, ds) = (Arc::clone(&new_gate), Arc::clone(&new_drops), Arc::clone(&frame_saw), Arc::clone(&done_sig));
+        WarmSlot::warm_then(
+            Arc::clone(&slot),
+            linger,
+            move || { ng.enter_and_wait(); Some(TrackedValue { id: 99, drops: nd }) },
+            move |v| { fs.store(v.id as usize, Ordering::SeqCst); Some(v) },
+            move || ds.fire(),
+        ).expect("spawn warm_then");
+
+        old_gate.release();
+        new_gate.wait_entered();
+        clock.advance(Duration::from_secs(35));
+        new_gate.release();
+
+        done_sig.wait();
+        assert_eq!(frame_saw.load(Ordering::SeqCst), 99, "stale discarded device must never be reused");
+        let taken = slot.take().expect("fresh slow build must be adopted");
+        assert_eq!(taken.id, 99);
+        assert_eq!(new_drops.load(Ordering::SeqCst), 0);
+        drop(taken);
+        assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+        assert_eq!(old_drops.load(Ordering::SeqCst), 1, "discarded build payload must be dropped");
+        assert_eq!(new_drops.load(Ordering::SeqCst), 1);
+    }
+
+    /// An already-parked overlay device with a longer TTL (`PARKED = 5 min`) keeps at least its
+    /// remaining TTL when `warm_then` runs with a shorter `LINGER`.
+    #[test]
+    fn handover_warm_frame_preserves_longer_parked_ttl() {
+        let t0 = crate::time::now();
+        let parked_ttl = Duration::from_secs(300);
+        let (clock, slot) = watched_slot::<u32>(t0);
+        let done_sig = Signal::new();
+
+        slot.park(Arc::clone(&slot), 55, parked_ttl);
+        clock.advance(Duration::from_secs(10));
+        let ds = Arc::clone(&done_sig);
+        WarmSlot::warm_then(
+            Arc::clone(&slot),
+            Duration::from_secs(30),
+            || panic!("must reuse parked device"),
+            Some,
+            move || ds.fire(),
+        ).expect("spawn warm_then");
+
+        done_sig.wait();
+        assert!(
+            matches!(slot.state(), State::Parked { until, .. } if until == t0 + parked_ttl),
+            "remaining parked TTL must not shrink, got {:?}",
+            slot.state(),
+        );
+        assert_eq!(slot.take(), Some(55));
+        assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
     }
 }

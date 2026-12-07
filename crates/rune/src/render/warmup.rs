@@ -348,7 +348,7 @@ pub(crate) fn park_gpu(gpu: super::Gpu, renderer: super::Renderer) {
 /// Starts making, on a thread, the GPU device and Rune's renderer the next window or overlay
 /// surface would make, so a show soon after (a tray app's HUD, on its shortcut's first key)
 /// doesn't wait for them on the UI thread. That surface takes them, waiting for the thread if
-/// it's still working; unclaimed, they go half a minute after the last call. Does nothing while a
+/// it's still working; unclaimed, they go half a minute after the build finishes (or the last call while waiting). Does nothing while a
 /// surface's device lives. `features` are the ones that surface's compositor asks for
 /// (`Compositor::features`); a device without them isn't taken. Windows and Linux; on macOS
 /// use `prewarm_gpu`. On Windows, the first call in a process also makes the DX12-or-Vulkan

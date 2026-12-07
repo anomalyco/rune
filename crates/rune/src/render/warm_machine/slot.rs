@@ -227,16 +227,34 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         make: impl FnOnce() -> Option<T> + Send + 'static,
         prepare: Option<Box<dyn FnOnce(&T) -> bool + Send>>,
     ) {
+        if let Err(unused_make) = Self::try_start_warm_checked(handle, linger, make, prepare) {
+            drop(unused_make);
+        }
+    }
+
+    /// Starts a warm-up build if the slot is idle, or returns `Err(make)` without consuming
+    /// `make` when an explicitly discarded build is still draining so [`Self::warm_then`] can
+    /// wait for it and launch a fresh build instead of reporting a spurious failure.
+    #[allow(clippy::type_complexity)]
+    fn try_start_warm_checked<H: SlotHandle<T, C>, F: FnOnce() -> Option<T> + Send + 'static>(
+        handle: H,
+        linger: Duration,
+        make: F,
+        prepare: Option<Box<dyn FnOnce(&T) -> bool + Send>>,
+    ) -> Result<(), F> {
         let spawn = {
             let slot = handle.slot();
-            let until = slot.clock.now() + linger;
+            let now = slot.clock.now();
             let mut inner = slot.lock();
-            step(&mut inner.state, Event::Start { until })
+            if matches!(inner.state, State::Running { discarded: true, .. }) {
+                return Err(make);
+            }
+            step(&mut inner.state, Event::Start { linger, now })
                 .into_iter()
                 .any(|e| e == Effect::SpawnWorker)
         };
         if !spawn {
-            return;
+            return Ok(());
         }
         let thread_handle = handle.clone();
         let spawned = std::thread::Builder::new().name("rune-gpu-warm".into()).spawn(move || {
@@ -276,16 +294,18 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             let slot = handle.slot();
             let now = slot.clock.now();
             let mut inner = slot.lock();
-            let _ = step(&mut inner.state, Event::BuildFinished { ok: false, now });
-            let _ = step(&mut inner.state, Event::WorkerExited);
+            for _ in step(&mut inner.state, Event::BuildFinished { ok: false, now }) {}
+            for _ in step(&mut inner.state, Event::WorkerExited) {}
             slot.changed.notify_all();
         }
+        Ok(())
     }
 
     /// Runs `start_warm` (if not already running/parked), waits for the device, draws `frame`
-    /// offscreen while holding the slot in `Running`, re-parks the device, invokes `done`, and
-    /// lingers until claimed or expired. If cancelled at any point before completion, skips
-    /// `frame`, `done`, and linger wait, drops any local payload, and exits promptly.
+    /// offscreen while holding the slot in `Running`, re-parks the device with `linger` starting
+    /// at completion, invokes `done`, and lingers until claimed or expired. If cancelled at any
+    /// point before completion, skips `frame`, `done`, and linger wait, drops any local payload,
+    /// and exits promptly.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn warm_then<H: SlotHandle<T, C>>(
         handle: H,
@@ -296,16 +316,40 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     ) -> std::io::Result<()> {
         let worker_handle = handle.clone();
         Self::spawn_attached(handle, "rune-gpu-window", move || {
-            Self::start_warm(worker_handle.clone(), linger, make, None);
             let slot = worker_handle.slot();
-            let mut inner = slot.lock();
-            while matches!(inner.state, State::Running { .. }) {
-                inner = slot.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
+            let mut make = Some(make);
+            let mut inner = loop {
+                if let Some(build) = make.take()
+                    && let Err(build) =
+                        Self::try_start_warm_checked(worker_handle.clone(), linger, build, None)
+                {
+                    make = Some(build);
+                    let mut inner = slot.lock();
+                    while matches!(inner.state, State::Running { discarded: true, .. }) {
+                        inner = slot.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if inner.state.is_stopped() {
+                        return;
+                    }
+                    continue;
+                }
+                let mut inner = slot.lock();
+                while matches!(inner.state, State::Running { .. }) {
+                    inner = slot.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
+                }
+                break inner;
+            };
             if inner.state.is_stopped() {
                 return;
             }
-            let fx = step(&mut inner.state, Event::BeginWarmFrame);
+            let keep = match inner.state {
+                State::Parked { until, .. } => {
+                    let now = slot.clock.now();
+                    if until > now { (until - now).max(linger) } else { linger }
+                }
+                _ => linger,
+            };
+            let fx = step(&mut inner.state, Event::BeginWarmFrame { linger: keep });
             let settle = slot.apply_effects(&mut inner, fx, &mut None);
             drop(inner);
             drop(settle.dropped);
@@ -387,12 +431,12 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         settle.taken
     }
 
-    /// Non-blocking discard (used at launch and in headless runs): drops any parked payload
-    /// outside the lock and expires any in-flight linger deadline without waiting.
+    /// Non-blocking discard (used at launch, policy changes, and headless runs): drops any parked
+    /// payload outside the lock and marks any in-flight build so its payload is dropped on
+    /// completion without waiting.
     pub(crate) fn discard(&self) {
-        let now = self.clock.now();
         let mut inner = self.lock();
-        let fx = step(&mut inner.state, Event::Discard { now });
+        let fx = step(&mut inner.state, Event::Discard);
         let settle = self.apply_effects(&mut inner, fx, &mut None);
         drop(inner);
         drop(settle.dropped);
