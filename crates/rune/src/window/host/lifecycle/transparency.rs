@@ -483,16 +483,6 @@ impl Host {
             self.cancel_wayland_activation();
             self.flush_wayland_external_links(None);
         }
-        // Release the native hook while the old window handle is still valid (1:1 with on_window).
-        self.notify_window_released();
-        #[cfg(target_os = "windows")]
-        self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
-        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-        if let Some(w) = self.win.as_mut() {
-            let native = &mut w.native;
-            native.materials.teardown(native.mode.handover_mut());
-        }
-        self.reset_frame_presented();
         // Clear held physical keys so a key pressed on the old window cannot stick, without
         // disturbing in-view element keyboard focus (`kbd.focus`).
         self.app.rt_mut().keys_lost();
@@ -521,11 +511,22 @@ impl Host {
             w.apply_cursor_core(self.app.rt(), false);
         }
         self.mods = ModifiersState::empty();
-        #[cfg(target_os = "windows")]
-        self.menus.detach_window();
         if let Some(w) = &self.win {
             w.hide();
         }
+        // Release the native hook while the old window handle is still valid (1:1 with on_window),
+        // matching `Host::release_inner` immediately before dropping `self.win`.
+        self.notify_window_released();
+        #[cfg(target_os = "windows")]
+        self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
+        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+        if let Some(w) = self.win.as_mut() {
+            let native = &mut w.native;
+            native.materials.teardown(native.mode.handover_mut());
+        }
+        self.reset_frame_presented();
+        #[cfg(target_os = "windows")]
+        self.menus.detach_window();
         self.win = None;
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
