@@ -1,0 +1,1 @@
+- Web (`wasm32`, `web-video`): added opt-in `Player::set_pip_native_captions(bool)` and `Player::pip_native_captions()` (default `false`) to switch the active WebVTT track to `"showing"` during browser Picture-in-Picture and restore `"hidden"` on exit so PiP windows show native captions without double-rendering on the main canvas (Follow-up to #4045; reported by @vasilvestre).

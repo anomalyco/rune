@@ -469,12 +469,16 @@ fn normalize_label(label: Option<&str>) -> Option<String> {
 
 /// Desired DOM `TextTrack.mode` for a registered WebVTT subtitle track.
 ///
-/// Active tracks use `"hidden"` so the browser fetches the WebVTT resource, updates `activeCues`,
-/// and fires `cuechange` for Rune-drawn overlays without double-rendering browser captions.
+/// Active tracks default to `"hidden"` so the browser fetches the WebVTT resource, updates
+/// `activeCues`, and fires `cuechange` for Rune-drawn overlays without double-rendering browser
+/// captions. When `pip_native_captions` is opted in and the `<video>` element is in
+/// Picture-in-Picture, the active track switches to `"showing"` so the PiP window renders native
+/// captions while `activeCues` and `cuechange` continue updating per the HTML spec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TrackMode {
     Disabled,
     Hidden,
+    Showing,
 }
 
 impl TrackMode {
@@ -483,7 +487,27 @@ impl TrackMode {
         match self {
             Self::Disabled => "disabled",
             Self::Hidden => "hidden",
+            Self::Showing => "showing",
         }
+    }
+}
+
+/// Computes the desired DOM `TextTrack.mode` for a registered WebVTT track.
+///
+/// Inactive tracks stay [`TrackMode::Disabled`]. Active tracks use [`TrackMode::Showing`] only
+/// while in Picture-in-Picture with native PiP captions enabled; otherwise they use
+/// [`TrackMode::Hidden`] so the main canvas surface never double-renders browser captions.
+pub(super) fn desired_track_mode(
+    is_active: bool,
+    in_pip: bool,
+    pip_native_captions: bool,
+) -> TrackMode {
+    if !is_active {
+        TrackMode::Disabled
+    } else if in_pip && pip_native_captions {
+        TrackMode::Showing
+    } else {
+        TrackMode::Hidden
     }
 }
 
@@ -551,8 +575,8 @@ impl TextTrackRegistry {
         self.tracks.iter().any(|t| t.id == id && t.revision == revision)
     }
 
-    pub(super) fn mode_for(&self, id: u64) -> TrackMode {
-        if self.active == Some(id) { TrackMode::Hidden } else { TrackMode::Disabled }
+    pub(super) fn mode_for(&self, id: u64, in_pip: bool, pip_native_captions: bool) -> TrackMode {
+        desired_track_mode(self.active == Some(id), in_pip, pip_native_captions)
     }
 
     /// Registers a WebVTT track. Returns `Some((id, view_dirty))`, or `None` for an invalid URL.
