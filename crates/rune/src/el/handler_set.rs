@@ -48,6 +48,8 @@ pub(crate) struct Handlers {
     pub key_layer: Option<InputKeyFn>,
     /// `El::key_layer_up`: key-up counterpart to `El::key_layer`.
     pub key_layer_up: Option<InputKeyFn>,
+    /// `El::on_menu_bar_key`: lone-Alt tap, plain `F10`, and `Alt+<char>` mnemonic activator.
+    pub menu_bar_key: Option<InputKeyFn>,
     pub on_press: Option<PressFn>,
     pub on_double_press: Option<PressFn>,
     pub on_secondary_press: Option<PointerFn>,
@@ -205,6 +207,7 @@ impl Empty for Handlers {
         on_escape: None,
         key_layer: None,
         key_layer_up: None,
+        menu_bar_key: None,
         on_press: None,
         on_double_press: None,
         on_secondary_press: None,

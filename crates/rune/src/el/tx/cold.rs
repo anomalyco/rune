@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead, PrimarySelectionRead};
 
-use super::{FocusAsk, FullScreenRequest, KeyedWake, KeyedWakeOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
+use super::{FocusAsk, FullScreenRequest, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
 
 /// Type-erased `SharedWindowSpec<S>` + `WindowHandle` queued by `Tx::open_shared_window`.
 #[derive(Clone)]
@@ -263,6 +263,10 @@ tx_cold_fields! {
             rewind: Option<Option<crate::rewind::Rewind>>,
             /// `Tx::focus` and `Tx::return_focus`: the key, whether its ring shows, and which asked.
             focus_to: Option<(String, bool, FocusAsk)>,
+            /// `Tx::set_keyboard_cues`: latch or clear menu access-key underline cues.
+            keyboard_cues: Option<bool>,
+            /// `Tx::save_menu_return_focus` / `restore_menu_return_focus` / `clear_menu_return_focus`.
+            menu_return_focus: Option<MenuReturnFocusOp>,
             /// `Tx::focus_window`: monotonic request order and key of the open window to activate.
             focus_window: Option<(std::num::NonZeroU64, String)>,
         }

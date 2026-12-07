@@ -30,7 +30,7 @@ mod window;
 pub(crate) use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
 pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
-pub(crate) use focus::{FocusAsk, SelectRequest};
+pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
@@ -129,6 +129,8 @@ pub struct Tx {
     pub(crate) focus_visible: bool,
     /// `Tx::keyboard_focus_only`.
     pub(crate) keyboard_focus_only: bool,
+    /// `Tx::keyboard_cues_latched`.
+    pub(crate) keyboard_cues_latched: bool,
     /// `Tx::assistive_technology`.
     pub(crate) assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.

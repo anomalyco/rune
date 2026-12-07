@@ -81,6 +81,18 @@ impl RuntimeCore {
     /// Latches programmatic focus requests (`Tx::blur`, `Tx::focus*`) so the next commit's
     /// `sync_requested_focus` applies them against the new view's accessors.
     pub(in crate::runtime) fn latch_focus(&mut self, tx: &mut Tx) {
+        if let Some(show) = tx.take_cold(|cold| &mut cold.keyboard_cues)
+            && self.kbd.access_keys.set_cues_latched(show)
+        {
+            self.commit.dirty = true;
+        }
+        let return_op = tx.take_cold(|cold| &mut cold.menu_return_focus);
+        if let Some(crate::el::MenuReturnFocusOp::Save) = return_op {
+            self.kbd.access_keys.save_focus(self.focused_key());
+        } else if let Some(crate::el::MenuReturnFocusOp::Clear) = return_op {
+            self.kbd.access_keys.clear_saved_focus();
+        }
+        let had_explicit = tx.blur || tx.cold().is_some_and(|cold| cold.focus_to.is_some());
         if std::mem::take(&mut tx.blur) {
             if self.kbd.focus.path().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
@@ -96,6 +108,14 @@ impl RuntimeCore {
         if let Some((key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
             self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(key, ring, ask));
             self.commit.dirty = true;
+        } else if !had_explicit && matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
+            if let Some(saved) = self.kbd.access_keys.take_saved_focus() {
+                self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(saved, true, crate::el::FocusAsk::Return));
+                self.commit.dirty = true;
+            } else if self.kbd.focus.path().is_some() {
+                self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
+                self.commit.dirty = true;
+            }
         }
     }
 
@@ -302,7 +322,7 @@ impl RuntimeCore {
         let focused_link = focused_at.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])).map(String::into_boxed_str);
         let (selection, virtual_selection) = self.selection_state_snapshot(app);
         let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, selection,
-            input_time: crate::input::time::current(), clock: self.polled_at(), scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only,
+            input_time: crate::input::time::current(), clock: self.polled_at(), scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
             focused: self.focused_key_at(focused_at).map(String::into_boxed_str), text_focused: self.text_focused(), focused_path: self.kbd.focus.owned().map(String::into_boxed_str), focused_link, hover: self.hover_snapshot(),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
         if let Some(virtual_selection) = virtual_selection {

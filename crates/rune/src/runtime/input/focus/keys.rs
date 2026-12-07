@@ -57,6 +57,7 @@ impl RuntimeCore {
     /// Return with no modifiers presses the window's default button (`El::default_button`)
     /// unless the focused element takes Return itself. Text fields decide in `with_focused`.
     pub(in crate::runtime) fn default_button_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
+        if self.kbd.focus.path().is_none() && self.focus_menu_bar_key(app, ev, tx) { return true; }
         if ev.key != Key::Enter || ev.mods != crate::Mods::default() { return false; }
         if self.focused_input().is_some() || self.focused_index().is_some_and(|i| self.takes_return(i)) { return false; }
         self.press_default_button_in(app, tx, layer_scope)
@@ -154,6 +155,10 @@ impl RuntimeCore {
                 return true;
             }
             return false;
+        }
+        // Windows/Linux-style menu bar activation: plain F10 or pure Alt+<char> access keys.
+        if self.focus_menu_bar_key(app, ev, tx) {
+            return true;
         }
         // With `Cx::option_tab`, Option-Tab (Shift-Option-Tab back) on macOS moves focus as Tab
         // does, through every control whatever the system's Keyboard navigation setting, as

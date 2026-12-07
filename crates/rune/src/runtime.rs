@@ -238,6 +238,7 @@ pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover, scene_window};
+pub use input::focus::access_keys::keyboard_cues_visible;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use frame::scene_setup::downcast_scene_windows;
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};

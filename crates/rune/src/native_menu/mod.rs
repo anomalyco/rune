@@ -56,6 +56,12 @@ pub(crate) use key_equivalent::set_key_equivalent;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Location { App, Named(String), Dock }
 
+/// Normalizes an explicit menu access key, rejecting control characters, whitespace, and `&`
+/// (which cannot serve as a Win32 mnemonic prefix).
+pub(crate) fn normalize_access_key(key: char) -> Option<char> {
+    (!key.is_control() && !key.is_whitespace() && key != '&').then_some(key)
+}
+
 #[derive(Clone)]
 struct ItemMeta {
     id: String,
@@ -63,6 +69,10 @@ struct ItemMeta {
     location: Location,
     after: Option<String>,
     equivalent: Option<Shortcut>,
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    access_key: Option<char>,
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    menu_access_key: Option<char>,
     keys_first: bool,
     enabled: bool,
     checked: bool,
@@ -78,6 +88,8 @@ impl ItemMeta {
             location: Location::App,
             after: None,
             equivalent: None,
+            access_key: None,
+            menu_access_key: None,
             keys_first: false,
             enabled: true,
             checked: false,
@@ -251,6 +263,23 @@ impl<S> MenuItem<S> {
     /// menu without the anchor takes the item at its end, as without one.
     pub fn after(mut self, anchor: impl Into<String>) -> Self { self.meta.after = Some(anchor.into()); self }
     pub fn key_equivalent(mut self, shortcut: Shortcut) -> Self { self.meta.equivalent = Some(shortcut); self }
+    /// Explicit mnemonic access key for this item or submenu on Windows (for example `'s'` on
+    /// `"Save & Close"` underlines `S` while keeping the literal `&`). Appends `(&X)` when the
+    /// character does not appear in the title. Does not alter `title` or the default `id`. Control
+    /// characters, whitespace, and `&` are ignored. Ignored on macOS.
+    pub fn access_key(mut self, key: char) -> Self {
+        self.meta.access_key = normalize_access_key(key);
+        self
+    }
+    /// Explicit mnemonic access key for the named top-level menu ([`Self::menu`]) that holds this
+    /// item on Windows (for example `'f'` on `"File"` emits `&File` so `Alt+F` opens it). When
+    /// multiple items in the same top-level menu set one, the first wins. Does not alter menu
+    /// grouping or `Label::Menu` lookup. Control characters, whitespace, and `&` are ignored.
+    /// Ignored on macOS.
+    pub fn menu_access_key(mut self, key: char) -> Self {
+        self.meta.menu_access_key = normalize_access_key(key);
+        self
+    }
     /// Let the window's own key handling see this item's key equivalent first. AppKit gives a
     /// menu equivalent to the menu before any view, so by default the item takes the chord
     /// even while a field, a modal or `on_key` wants it. With this, the press goes to the key

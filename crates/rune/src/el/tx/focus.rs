@@ -14,6 +14,14 @@ pub(crate) enum FocusAsk {
     Return,
 }
 
+/// Deferred operation on the runtime's saved pre-menubar focus target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuReturnFocusOp {
+    Save,
+    Restore,
+    Clear,
+}
+
 /// A change to the text selection a handler asked for, carried out after its commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SelectRequest {
@@ -83,6 +91,37 @@ impl Tx {
     /// to its trigger with the ring.
     pub fn focus_visible(&self) -> bool {
         self.focus_visible
+    }
+
+    /// Latches or clears menu access-key underline cues for this window (read during view build
+    /// via `rune::runtime::keyboard_cues_visible`). Does not override Windows'
+    /// `SPI_GETKEYBOARDCUES` setting when always-on.
+    pub fn set_keyboard_cues(&mut self, visible: bool) {
+        self.cold_mut().keyboard_cues = Some(visible);
+    }
+
+    /// Whether menu access-key underline cues were latched via [`Self::set_keyboard_cues`] when
+    /// this event arrived (independent of Windows' `SPI_GETKEYBOARDCUES` always-on preference).
+    pub fn keyboard_cues_latched(&self) -> bool {
+        self.keyboard_cues_latched
+    }
+
+    /// Saves the currently focused element key so a later [`Self::restore_menu_return_focus`] can
+    /// hand focus back when dismissing an Alt/F10-activated menu bar.
+    pub fn save_menu_return_focus(&mut self) {
+        self.cold_mut().menu_return_focus = Some(MenuReturnFocusOp::Save);
+    }
+
+    /// Returns focus to the element saved by [`Self::save_menu_return_focus`] (with a keyboard
+    /// focus ring), or blurs if nothing was focused before or the saved element is gone. Ignored
+    /// when this transaction already issued an explicit [`Self::focus`] or [`Self::blur`].
+    pub fn restore_menu_return_focus(&mut self) {
+        self.cold_mut().menu_return_focus = Some(MenuReturnFocusOp::Restore);
+    }
+
+    /// Discards any saved pre-menubar focus target without moving focus.
+    pub fn clear_menu_return_focus(&mut self) {
+        self.cold_mut().menu_return_focus = Some(MenuReturnFocusOp::Clear);
     }
 
     /// Whether a key brought this change: a key handler, or a control that Return or Space

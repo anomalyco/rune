@@ -271,6 +271,7 @@ impl RuntimeCore {
         let consumed = self.offer_physical(app, &event, pending_fallback, tx, &mut live, &mut local);
         let observed = matches!(event, PhysicalInput::FocusLost) && self.observe_focus_lost(app, tx, &mut live, &mut local);
         let modifier = self.modifier_dispatch(app, &event, logical_modifier, consumed, tx, &mut live, &mut local);
+        let (access_consumed, access_cues) = self.handle_physical_access_keys(app, &event, logical_modifier, consumed || modifier, tx, &mut live, &mut local);
         let earlier = consumed || observed || chord;
         let (fallback_consumed, fallback_commits) = if earlier {
             (false, false)
@@ -312,8 +313,8 @@ impl RuntimeCore {
                 None => (false, false),
             }
         };
-        let key_consumed = earlier || modifier || fallback_consumed;
-        let key_commits = earlier || modifier || fallback_commits;
+        let key_consumed = earlier || modifier || access_consumed || fallback_consumed;
+        let key_commits = earlier || modifier || access_consumed || access_cues || fallback_commits;
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) {
             self.kbd.note_key_consumed(key_consumed);
         }

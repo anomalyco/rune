@@ -39,6 +39,9 @@ fn map_entries<S: 'static>(
                 let mut row = MenuItem::new(item.title())
                     .key(format!("{menu_key}-item-{id}"))
                     .disabled(!item.is_enabled());
+                if let Some(key) = item.access_key_char() {
+                    row = row.access_key(key);
+                }
                 if item.is_checked() {
                     row = row.checked(true);
                 }
@@ -63,9 +66,13 @@ fn map_entries<S: 'static>(
                 let toggle_path = path.clone();
                 let click_open = Rc::clone(open_path);
                 let click_path = path;
-                let row = MenuItem::new(title)
+                let mut row = MenuItem::new(title)
                     .key(sub_key)
-                    .disabled(!*enabled)
+                    .disabled(!*enabled);
+                if let Some(key) = menu.access_key_char() {
+                    row = row.access_key(key);
+                }
+                let row = row
                     .submenu(sub_entries, is_open)
                     .on_submenu(move |_: &mut S, open: bool| {
                         let mut cur = toggle_open.borrow_mut();

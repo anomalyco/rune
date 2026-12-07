@@ -15,7 +15,7 @@ macro_rules! measurement {
             titlebar_inset: $core.host.titlebar_inset / $core.host.zoom.k,
             chrome: $core.host.titlebar.insets.zoomed($core.host.zoom.k),
             safe_area: $core.safe_area(),
-            keyboard_inset: $core.keyboard_inset(),
+            keyboard_inset: $core.keyboard_inset(), keyboard_cues: $core.kbd.access_keys.show_cues(),
             display_features: $core.host.display_features.clone(),
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,
@@ -657,7 +657,7 @@ pub(super) struct Measurement<'a> {
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
-    pub(super) clock: f64,
+    pub(super) keyboard_cues: bool, pub(super) clock: f64,
 }
 
 /// Owned result of completed measurement. Scene mutation consumes this once; retries never

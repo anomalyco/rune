@@ -104,6 +104,7 @@ impl RuntimeCore {
     /// finger lifts as a tap. Returns whether the press reached content (not swallowed by a modal,
     /// autoscroll, another held button, or a resize edge).
     pub(in crate::runtime) fn press_down(&mut self, app: &mut dyn AppDriver, x: f32, y: f32, touch: bool) -> bool {
+        self.kbd.access_keys.disarm_alt_tap();
         if !touch && !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }

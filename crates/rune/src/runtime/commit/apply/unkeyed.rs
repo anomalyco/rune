@@ -69,7 +69,7 @@ fn input_handler_mask(n: &Node) -> u32 {
         if h.modal.is_some() { mask |= 1 << 16; }
         if h.gestures.as_ref().is_some_and(|g| g.takes_gestures()) { mask |= 1 << 17; }
         if h.on_a11y_action.is_some() || h.custom_a11y_actions.is_some() { mask |= 1 << 18; }
-        if h.key_layer.is_some() || h.on_escape.is_some() { mask |= 1 << 19; }
+        if h.key_layer.is_some() || h.on_escape.is_some() || h.menu_bar_key.is_some() { mask |= 1 << 19; }
     }
     mask
 }

@@ -246,8 +246,13 @@ impl RuntimeCore {
         let repeat = matches!(action, Action::DragRepeat(..));
         match action {
             Action::WindowFocus(focused) => {
-                if !focused { self.kbd.clear_held(); }
-                let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return false };
+                let mut cues_changed = false;
+                if !focused {
+                    self.kbd.clear_held();
+                    cues_changed = self.kbd.access_keys.clear_transient();
+                    if cues_changed { self.commit.dirty = true; }
+                }
+                let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return cues_changed };
                 f(app.states(), focused, one);
                 true
             }

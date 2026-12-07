@@ -162,6 +162,15 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_tab_visits_controls(&mut self, on: bool) { self.core_mut().set_tab_visits_controls(on); }
 
+    /// Overrides whether menu access-key underline cues are always shown (matching Windows'
+    /// `SPI_GETKEYBOARDCUES` setting). Headless runtimes default to `false`.
+    #[inline(always)]
+    pub fn set_keyboard_cues(&mut self, always_show: bool) { self.core_mut().set_keyboard_cues(always_show); }
+
+    /// Whether menu access-key underline cues are currently visible on this window.
+    #[inline(always)]
+    pub fn keyboard_cues(&self) -> bool { self.core().keyboard_cues() }
+
     /// Whether pop-up and text-field menus route to
     /// [`App::on_popup_menu`](crate::App::on_popup_menu) /
     /// [`App::on_field_menu`](crate::App::on_field_menu) on macOS and Windows too (default `false`).

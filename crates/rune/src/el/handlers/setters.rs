@@ -778,4 +778,13 @@ impl El {
         chain_a11y_action_fn(&mut self.handlers.on_a11y_action, handler.0);
         self
     }
+
+    /// Receives window-wide menu bar activation keys when this element is mounted and reachable
+    /// (not inert or behind an active modal): lone Alt release, plain `F10`, and unconsumed
+    /// `Alt+<char>` mnemonic chords. Unlike [`El::key_layer`], this never scopes `Tab` or blocks
+    /// other popups' key layers.
+    pub fn on_menu_bar_key<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.handlers.menu_bar_key = Some(Rc::new(move |s, key, tx| f(crate::el::downcast::<S>(s), key, tx)));
+        self
+    }
 }

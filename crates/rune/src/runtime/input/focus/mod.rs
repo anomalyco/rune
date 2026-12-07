@@ -3,6 +3,7 @@
 use super::*;
 use crate::edit::Key;
 
+pub(in crate::runtime) mod access_keys;
 mod keys;
 mod query;
 mod set;

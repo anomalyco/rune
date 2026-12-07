@@ -68,20 +68,73 @@ type Sink = Arc<dyn Fn(&str) + Send + Sync>;
 #[cfg(target_os = "windows")]
 static NEXT_SUBCLASS: AtomicUsize = AtomicUsize::new(0x5255_4E4D);
 
+/// Case-insensitive comparison of two Unicode scalar values for menu access keys.
+fn chars_match_ci(a: char, b: char) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a.to_lowercase().eq(b.to_lowercase())
+    }
+}
+
 /// Escapes a title so Windows shows it literally: `&` would underline the next character as a
 /// mnemonic and a tab would start the right-aligned shortcut column. Shared with `popup_menu::win32`.
 pub(crate) fn escape_title(title: &str) -> String {
     title.replace('&', "&&").replace('\t', " ")
 }
 
-/// Formats a menu item's title with its right-aligned shortcut hint after a tab, as Windows menus
-/// draw it. Shared with `popup_menu::win32`.
-pub(crate) fn format_item_label(title: &str, equivalent: Option<&Shortcut>) -> String {
-    let title = escape_title(title);
+/// Escapes `title` for Win32 menus while optionally inserting a single mnemonic `&` before the
+/// first case-insensitive match of `access_key`, or appending `(&X)` when absent (for example on
+/// CJK labels). Literal `&` characters in `title` are always doubled to `&&`. Shared with
+/// `popup_menu::win32`.
+pub(crate) fn format_title_with_access_key(title: &str, access_key: Option<char>) -> String {
+    let Some(key) = access_key.and_then(super::normalize_access_key) else {
+        return escape_title(title);
+    };
+    let mut out = String::with_capacity(title.len() + 4);
+    let mut inserted = false;
+    for ch in title.chars() {
+        if ch == '&' {
+            out.push_str("&&");
+        } else if ch == '\t' {
+            out.push(' ');
+        } else {
+            if !inserted && chars_match_ci(ch, key) {
+                out.push('&');
+                inserted = true;
+            }
+            out.push(ch);
+        }
+    }
+    if !inserted {
+        out.push_str("(&");
+        for up in key.to_uppercase() {
+            out.push(up);
+        }
+        out.push(')');
+    }
+    out
+}
+
+/// Formats a menu item's title with an optional mnemonic `access_key` and its right-aligned
+/// shortcut hint after a tab, as Windows menus draw it. Shared with `popup_menu::win32`.
+pub(crate) fn format_item_label_with_access_key(
+    title: &str,
+    access_key: Option<char>,
+    equivalent: Option<&Shortcut>,
+) -> String {
+    let title = format_title_with_access_key(title, access_key);
     match equivalent {
         Some(shortcut) => format!("{title}\t{}", shortcut.menu_keycaps().join("+")),
         None => title,
     }
+}
+
+/// Formats a menu item's title with its right-aligned shortcut hint after a tab, as Windows menus
+/// draw it. Shared with `popup_menu::win32`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn format_item_label(title: &str, equivalent: Option<&Shortcut>) -> String {
+    format_item_label_with_access_key(title, None, equivalent)
 }
 
 /// Win32 `AppendMenuW` flags for a leaf action item.
@@ -265,7 +318,7 @@ fn plan_entries(
                 }
                 out.push(EntryPlan::Action {
                     command_id,
-                    label: format_item_label(&d.meta.title, d.meta.equivalent.as_ref()),
+                    label: format_item_label_with_access_key(&d.meta.title, d.meta.access_key, d.meta.equivalent.as_ref()),
                     flags: action_flags(effective_enabled, d.meta.checked),
                 });
             }
@@ -274,7 +327,7 @@ fn plan_entries(
                 let child_refs: Vec<&Description> = children.iter().collect();
                 let planned_children = plan_entries(&child_refs, effective_enabled, commands, accelerators);
                 out.push(EntryPlan::Submenu {
-                    label: escape_title(&d.meta.title),
+                    label: format_title_with_access_key(&d.meta.title, d.meta.access_key),
                     flags: submenu_flags(effective_enabled, d.meta.checked),
                     children: planned_children,
                 });
@@ -311,10 +364,11 @@ pub(super) fn plan_menu_bar(
     let tops = groups
         .into_iter()
         .map(|(name, items)| {
+            let top_access_key = items.iter().find_map(|d| d.meta.menu_access_key);
             let entries = plan_entries(&items, true, &mut commands, &mut accelerators);
             TopMenuPlan {
                 name: name.to_owned(),
-                title: escape_title(&label_menu(name)),
+                title: format_title_with_access_key(&label_menu(name), top_access_key),
                 entries,
             }
         })
