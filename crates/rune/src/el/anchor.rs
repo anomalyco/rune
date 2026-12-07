@@ -23,6 +23,9 @@ pub struct Anchor {
     pub unscaled: bool,
     /// [`El::anchored_round`]: at whole points.
     pub round: bool,
+    /// [`El::anchored_backdrop`]: stays at the bounds origin `(0, 0)` at window scale while
+    /// adopting its anchor's modal scope and stacking above it when mounted earlier in tree order.
+    pub backdrop: bool,
 }
 
 impl El {
@@ -44,7 +47,7 @@ impl El {
     pub fn anchored(mut self, key: impl Into<String>, side: Side, align: Align, gap: f32) -> Self {
         self.style.set_position_absolute();
         let cold = self.cold_mut();
-        cold.above = Some(Anchor { key: key.into(), side, align, gap, fit: false, unscaled: false, round: false });
+        cold.above = Some(Anchor { key: key.into(), side, align, gap, fit: false, unscaled: false, round: false, backdrop: false });
         cold.above_boundary = None;
         self
     }
@@ -62,6 +65,30 @@ impl El {
             a.fit = true;
         }
         e
+    }
+    /// Associates a full-window out-of-flow layer (such as a non-modal popover's outside-press
+    /// dismiss scrim) with the element keyed `key` without repositioning or scaling it beside
+    /// that element.
+    ///
+    /// The layer stays pinned at the origin of its bounds (`(0, 0)` for the window) at window
+    /// scale, joins the enclosing [`El::modal`] layer's live surface (and any host-scoped modal's
+    /// isolated mask) whenever `key` does, lifts in paint and hit order above `key` when mounted
+    /// earlier in tree order, and is suppressed while `key` is not mounted.
+    pub fn anchored_backdrop(mut self, key: impl Into<String>) -> Self {
+        self.style.set_position_absolute();
+        let cold = self.cold_mut();
+        cold.above = Some(Anchor {
+            key: key.into(),
+            side: Side::Bottom,
+            align: Align::Start,
+            gap: 0.0,
+            fit: false,
+            unscaled: true,
+            round: false,
+            backdrop: true,
+        });
+        cold.above_boundary = None;
+        self
     }
     /// Keep this [`El::anchored`] overlay at window scale instead of its anchor's zoom, for an
     /// overlay that zooms its own content (or must not zoom). Call it after `anchored`.
@@ -134,7 +161,7 @@ pub fn anchor_rect(trigger: [f32; 4], size: (f32, f32), side: Side, align: Align
 /// assert_eq!(r, [120.0, 100.0, 376.0, 180.0]);
 /// ```
 pub fn anchor_rect_in(trigger: [f32; 4], size: (f32, f32), side: Side, align: Align, gap: f32, bounds: [f32; 4]) -> [f32; 4] {
-    let a = Anchor { key: String::new(), side, align, gap, fit: false, unscaled: false, round: false };
+    let a = Anchor { key: String::new(), side, align, gap, fit: false, unscaled: false, round: false, backdrop: false };
     let (x, y, _, _) = crate::runtime::anchor_position(&a, trigger, size, bounds);
     [x, y, x + size.0, y + size.1]
 }

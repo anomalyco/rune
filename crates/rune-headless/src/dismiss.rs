@@ -139,9 +139,25 @@ impl Dismiss {
     /// Pushes the optional scrim into `layer` and returns `surface` wrapped with modal or
     /// Escape dismissal.
     pub fn mount(self, surface: El, layer: &mut Vec<El>) -> El {
+        self.mount_with(surface, None, layer)
+    }
+
+    /// Like [`Self::mount`], associating a non-modal outside-press scrim with `anchor_key` via
+    /// [`El::anchored_backdrop`] so an enclosing modal adopts the scrim into its live surface and
+    /// lifts it above the trigger when mounted earlier in tree order.
+    pub fn mount_anchored(self, surface: El, anchor_key: &str, layer: &mut Vec<El>) -> El {
+        self.mount_with(surface, Some(anchor_key), layer)
+    }
+
+    fn mount_with(self, surface: El, anchor_key: Option<&str>, layer: &mut Vec<El>) -> El {
         if let Some(mut s) = self.scrim {
-            if self.wheel_outside && !self.is_modal {
-                s = s.wheel_dismiss_below(true);
+            if !self.is_modal {
+                if let Some(key) = anchor_key {
+                    s = s.anchored_backdrop(key);
+                }
+                if self.wheel_outside {
+                    s = s.wheel_dismiss_below(true);
+                }
             }
             layer.push(s);
         }

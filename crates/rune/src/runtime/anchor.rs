@@ -69,9 +69,10 @@ pub(super) fn anchor_index_live_in(nodes: &[Node], index: Option<&KeyIndex>, ove
     pick_keyed(nodes, index, overlay, &a.key, exiting)
 }
 
-/// Where a walk from node `i` goes next: the node it is anchored above, else its parent.
+/// Where a walk from node `i` goes next: the node it is anchored above (excluding full-window
+/// `El::anchored_backdrop` layers that do not track their anchor's rect), else its parent.
 pub(super) fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
-    nodes[i].above.as_ref().and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent)
+    nodes[i].above.as_ref().filter(|a| !a.backdrop).and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent)
 }
 
 /// Walks upward from `start` via [`step_up`], stopping before any cycle.
@@ -177,6 +178,9 @@ const MARGIN: f32 = 8.0;
 pub(crate) fn anchor_position(a: &Anchor, t: [f32; 4], size: (f32, f32), bounds: [f32; 4]) -> (f32, f32, Side, Align) {
     debug_assert!(t.iter().all(|v| v.is_finite()), "anchor_position called with non-finite target {t:?}");
     debug_assert!(bounds.iter().all(|v| v.is_finite()), "anchor_position called with non-finite bounds {bounds:?}");
+    if a.backdrop {
+        return (bounds[0], bounds[1], a.side, a.align);
+    }
     let (w, h) = size;
     let margin = MARGIN;
     let (left_min, top_min) = (bounds[0] + margin, bounds[1] + margin);
