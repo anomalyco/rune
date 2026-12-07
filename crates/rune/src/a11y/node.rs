@@ -119,10 +119,10 @@ impl RuntimeCore {
             (m.proxy.clip, m.proxy.scroll_y.map(|v| v.map(f64::to_bits)), m.proxy.selected,
                 m.proxy.actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.delegated_a11y).hash(&mut h);
             if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
-            rels.active_descendant(self, i).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
             m.controls.as_deref().and_then(|k| rels.related_target(self, i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
             m.owns.as_deref().and_then(|k| rels.related_target(self, i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
         }
+        rels.active_descendant(self, i).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
         n.text_cut(self.env.scale).hash(&mut h);
         let secure = n.is_secure();
         let long_field = self.a11y_uses_long_field(i);
@@ -210,7 +210,7 @@ impl RuntimeCore {
         } else {
             0usize.hash(&mut h);
         }
-        (n.focus.selected, n.focus.step.is_some(), n.focus.set_value.is_some(), n.focus.default, n.focus.caret_browsing, n.focus.opt_out, self.focus_group(i).is_some()).hash(&mut h);
+        (n.focus.selected, n.focus.step.is_some(), n.focus.set_value.is_some(), n.focus.default, n.focus.caret_browsing, n.focus.caret_row_stops, n.focus.opt_out, self.focus_group(i).is_some()).hash(&mut h);
         // Selection scope and group host: `Node::selection_group` is private to `runtime`, so hash
         // the host flag it decides (`is_caret_browsing_node`, the one thing in this print the flag
         // changes) alongside the scope that turns it off.
@@ -362,7 +362,6 @@ impl RuntimeCore {
                 Some(false) => node.set_sort_direction(accesskit::SortDirection::Descending),
                 None => {}
             }
-            if let Some(j) = rels.active_descendant(self, i) { node.set_active_descendant(element_id(self.tree.nodes[j].id)); }
             if m.busy { node.set_busy(); }
             if m.multiselectable { node.set_multiselectable(); }
             if m.required { node.set_required(); }
@@ -485,6 +484,7 @@ impl RuntimeCore {
         {
             node.set_bounds(bounds);
         }
+        if let Some(j) = rels.active_descendant(self, i) { node.set_active_descendant(element_id(self.tree.nodes[j].id)); }
         if let Some(input) = input {
             self.a11y_input(i, input, &mut node);
         } else if self.is_caret_browsing_node(n) {
@@ -551,7 +551,9 @@ impl RuntimeCore {
 
     /// The element node `i`'s `El::active_descendant` names, if it is in the tree.
     pub(crate) fn a11y_active_descendant(&self, i: usize) -> Option<usize> {
-        let key = self.tree.nodes[i].a11y.more.as_deref()?.active.as_deref()?;
+        let Some(key) = self.tree.nodes[i].a11y.more.as_deref().and_then(|m| m.active.as_deref()) else {
+            return self.a11y_caret_active_descendant(i);
+        };
         // Its own rows first: a row id may also key something elsewhere.
         let inside = |j: &usize| std::iter::successors(self.tree.nodes[*j].parent, |&p| self.tree.nodes[p].parent).any(|p| p == i);
         let own = (i + 1..self.tree.nodes.len())

@@ -461,6 +461,24 @@ impl RuntimeCore {
         Some(TextSelection { anchor: pos_in(ai, a_byte)?, focus: pos_in(fi, f_byte)? })
     }
 
+    /// Implicit active-descendant row node for a focused `El::caret_row_stops(true)` host when
+    /// no explicit `El::active_descendant` is set: prefers the mounted row container when it
+    /// appears in the accessibility tree, falling back to the focus text node so AccessKit never
+    /// receives a dangling id.
+    pub(crate) fn a11y_caret_active_descendant(&self, host: usize) -> Option<usize> {
+        let n = &self.tree.nodes[host];
+        if !self.is_caret_row_stops_host(n) || n.is_secure() {
+            return None;
+        }
+        let (h, _, _, fi, _) = self.caret_browse_endpoints()?;
+        if h != host {
+            return None;
+        }
+        self.caret_row_owner(host, fi)
+            .filter(|&r| self.a11y_in_tree(r))
+            .or_else(|| self.a11y_in_tree(fi).then_some(fi))
+    }
+
     /// The value and state a text field adds to its node.
     pub(super) fn a11y_input(&self, i: usize, input: &crate::el::InputSpec, node: &mut AkNode) {
         if !input.placeholder.is_empty() { node.set_placeholder(input.placeholder.as_str()); }

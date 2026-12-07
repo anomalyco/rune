@@ -100,6 +100,29 @@ impl RuntimeCore {
         true
     }
 
+    /// Tab stops filtered by the active modal trap, key layer, and keyboard navigation policy.
+    pub(in crate::runtime) fn filtered_tab_order(&self, ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx) -> Vec<usize> {
+        let mut order = self.tab_order();
+        if let Some(mp) = ctx.trap_modal_path.as_deref() && let Some(m) = self.live(mp) {
+            order.retain(|&i| self.modal_own_member(m, i));
+        }
+        if let Some(lp) = ctx.layer_scope_path.as_deref() && let Some(layer) = self.live(lp) {
+            order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
+        }
+        if !self.kbd.tab_visits_all() && !ctx.option_tab {
+            // A control that owns its keyboard (`El::on_key`) is a list of its own;
+            // `El::tab_always(true)` opts an individual control (or roving focus group) in.
+            order.retain(|&i| self.tree.nodes[i].input.is_some()
+                || self.tree.nodes[i].focus.key.is_some()
+                || self.tree.nodes[i].focus.tab_always
+                || self.is_caret_browsing_node(&self.tree.nodes[i])
+                || self.focus_group(i).is_some_and(|g| {
+                    LIST_ROLES.contains(&self.tree.nodes[g].role) || self.tree.nodes[g].focus.tab_always
+                }));
+        }
+        order
+    }
+
     /// Focuses element `target`, and scrolls it into view unless it reveals its own caret
     /// ([`El::reveal_caret_on_focus`]), as Tab, F6 and arrow keys move focus.
     pub(in crate::runtime) fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
@@ -191,25 +214,17 @@ impl RuntimeCore {
                 tx.local_only = true;
                 return true;
             }
-            let mut order = self.tab_order();
             let trap_modal = self.modal_tab_scope();
-            if let Some(m) = trap_modal {
-                order.retain(|&i| self.modal_own_member(m, i));
+            let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
+                trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.clone()),
+                layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.clone()),
+                option_tab,
+            };
+            if self.caret_row_tab(app, ev.mods.shift, &tab_ctx, tx) {
+                tx.local_only = true;
+                return true;
             }
-            if let Some(layer) = layer_scope {
-                order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
-            }
-            if !self.kbd.tab_visits_all() && !option_tab {
-                // A control that owns its keyboard (`El::on_key`) is a list of its own;
-                // `El::tab_always(true)` opts an individual control (or roving focus group) in.
-                order.retain(|&i| self.tree.nodes[i].input.is_some()
-                    || self.tree.nodes[i].focus.key.is_some()
-                    || self.tree.nodes[i].focus.tab_always
-                    || self.is_caret_browsing_node(&self.tree.nodes[i])
-                    || self.focus_group(i).is_some_and(|g| {
-                        LIST_ROLES.contains(&self.tree.nodes[g].role) || self.tree.nodes[g].focus.tab_always
-                    }));
-            }
+            let order = self.filtered_tab_order(&tab_ctx);
             if order.is_empty() {
                 if trap_modal.is_some() { tx.local_only = true; return true; }
                 return false;
@@ -239,8 +254,14 @@ impl RuntimeCore {
             } else {
                 order[next]
             };
-            self.focus_and_reveal(app, target, tx);
-            self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
+            if let Some(host) = self.caret_row_stops_host_of(target)
+                .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+            {
+                self.enter_caret_row_stops_host(app, host, ev.mods.shift, &tab_ctx, tx);
+            } else {
+                self.focus_and_reveal(app, target, tx);
+                self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
+            }
             tx.local_only = true;
             return true;
         }

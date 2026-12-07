@@ -131,7 +131,8 @@ pub(crate) enum Effect {
 fn scroll_effect(target: &Target) -> Effect {
     let (page_y, down) = match target.landing {
         Landing::PageAt { list_y, down, .. } => (Some(list_y), down),
-        Landing::Start | Landing::WordForward | Landing::TopAtX(_) => (None, true),
+        Landing::Start => (None, target.scan_dir >= 0),
+        Landing::WordForward | Landing::TopAtX(_) => (None, true),
         Landing::End | Landing::WordBackward | Landing::BottomAtX(_) => (None, false),
         Landing::ExactOffset { .. } => (None, target.scan_dir >= 0),
     };

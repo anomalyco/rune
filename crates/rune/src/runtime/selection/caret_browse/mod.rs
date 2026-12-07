@@ -8,6 +8,8 @@
 //! explicit [`pending::State`] state machine.
 
 pub(crate) mod pending;
+mod row_stops;
+pub(in crate::runtime) use row_stops::TabFilterCtx;
 mod steps;
 mod virtual_nav;
 
@@ -68,6 +70,13 @@ impl RuntimeCore {
             && !n.selection_off
             && n.input.is_none()
             && (n.selection_group || n.text.as_ref().is_some_and(|t| t.selectable && !t.redacted))
+    }
+
+    /// Whether node `n` is a `selection_group(true).caret_browsing(true)` host with opt-in
+    /// per-row `Tab` / `Shift+Tab` caret stops (`El::caret_row_stops(true)`).
+    #[inline]
+    pub(crate) fn is_caret_row_stops_host(&self, n: &Node) -> bool {
+        self.is_caret_browsing_node(n) && n.selection_group && n.focus.caret_row_stops
     }
 
     /// The caret-browsing host owning selectable text (or group) node `i`, if any.
@@ -668,6 +677,8 @@ impl RuntimeCore {
     }
 }
 
+#[cfg(test)]
+mod row_stops_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -537,7 +537,8 @@ impl RuntimeCore {
     #[inline]
     fn a11y_caret_sel_hash(&self) -> u64 {
         self.caret_browse_endpoints().map_or(0, |(h, ai, a, fi, f)| {
-            mix(mix(mix(mix(self.tree.nodes[h].id.0, self.tree.nodes[ai].id.0), a as u64), self.tree.nodes[fi].id.0), f as u64)
+            let row = self.a11y_caret_active_descendant(h).map_or(0, |r| self.tree.nodes[r].id.0);
+            mix(mix(mix(mix(mix(self.tree.nodes[h].id.0, self.tree.nodes[ai].id.0), a as u64), self.tree.nodes[fi].id.0), f as u64), row)
         })
     }
 
