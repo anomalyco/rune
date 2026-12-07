@@ -126,6 +126,12 @@ impl RuntimeCore {
         if !open_paths.is_empty() { self.open_paths(open_paths); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
         if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
+        if tx.take_cold(|cold| &mut cold.register_remote_notifications) {
+            #[cfg(target_os = "ios")]
+            if self.host.open_urls_natively {
+                crate::platform::ios::register_remote_notifications();
+            }
+        }
         let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
         if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
         if let Some((order, key)) = tx.take_cold(|cold| &mut cold.focus_window) {

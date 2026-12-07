@@ -69,6 +69,7 @@ pub(crate) mod picker;
 mod picker_tests;
 #[cfg(target_os = "ios")]
 mod presses;
+pub(crate) mod remote_notification;
 #[cfg(test)]
 mod scroll_top_tests;
 pub(crate) mod text;
@@ -87,8 +88,14 @@ mod view {
 }
 
 #[cfg(target_os = "ios")]
+pub use host::app_delegate_class;
+#[cfg(target_os = "ios")]
 pub(crate) use host::run;
 #[cfg(target_os = "ios")]
 pub use links::handle_open_url;
+#[cfg(target_os = "ios")]
+pub use remote_notification::{
+    handle_remote_notification, handle_remote_notification_token, register_remote_notifications,
+};
 #[cfg(target_os = "ios")]
 pub use view::{view, view_app};

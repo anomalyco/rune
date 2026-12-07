@@ -85,7 +85,7 @@ pub use app::CloseResponse;
 pub use app::GpuFallback;
 pub use app::GpuFallbackStage;
 pub use app::IslandHandle;
-pub use app::QuitResponse;
+pub use app::{QuitResponse, RemoteNotificationCompletion, RemoteNotificationFetchResult};
 pub use app::WebIsland;
 pub use app_drag::ActiveAppDragInfo;
 pub use app_drag::AppDragId;

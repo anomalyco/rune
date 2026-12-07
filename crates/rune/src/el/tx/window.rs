@@ -287,6 +287,19 @@ impl Tx {
         Ok(())
     }
 
+    /// iOS: asks UIKit to register for remote (APNs) notifications via
+    /// `UIApplication.sharedApplication.registerForRemoteNotifications` once this handler's
+    /// transaction commits.
+    ///
+    /// The resulting device token or error arrives asynchronously at
+    /// [`App::on_remote_notification_token`](crate::App::on_remote_notification_token). On iOS,
+    /// apps can also call `rune::ios::register_remote_notifications()` directly outside a
+    /// transaction (for example inside `App::on_ready`). Safe no-op on non-iOS platforms and in
+    /// headless runs.
+    pub fn register_remote_notifications(&mut self) {
+        self.cold_mut().register_remote_notifications = true;
+    }
+
     /// Sets which edge or corner of this window stays fixed when Rune resizes it
     /// ([`App::fit_content_height`](crate::App::fit_content_height),
     /// [`Self::resize_window`], [`Self::resize_window_instant`],

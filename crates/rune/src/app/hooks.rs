@@ -504,6 +504,64 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// iOS: runs on the UI thread with the result of registering for remote (APNs) notifications
+    /// via [`Tx::register_remote_notifications`] or `rune::ios::register_remote_notifications`.
+    ///
+    /// Wired to `UIApplicationDelegate`'s `application:didRegisterForRemoteNotificationsWithDeviceToken:`
+    /// (`Ok(raw_token_bytes)`) and `application:didFailToRegisterForRemoteNotificationsWithError:`
+    /// (`Err(localized_description)`). Callbacks arriving before the first frame are buffered in
+    /// arrival order and delivered before the first frame; callbacks arriving while running
+    /// (including while backgrounded) wake the app and run in a normal update transaction.
+    /// `UNUserNotificationCenter.delegate` is left untouched for the app to own. Never called on
+    /// non-iOS platforms.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let spec = AppSpec::new("Push", (390.0, 844.0), Vec::<Result<Vec<u8>, String>>::new, |_, _| el());
+    /// let _app = App::new(spec).on_remote_notification_token(|seen, result, _| {
+    ///     seen.push(result);
+    /// });
+    /// ```
+    pub fn on_remote_notification_token(
+        mut self,
+        f: impl Fn(&mut S, Result<Vec<u8>, String>, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_remote_notification_token = Some(Box::new(f));
+        self
+    }
+
+    /// iOS: runs on the UI thread when UIKit delivers a background or silent remote notification
+    /// (`application:didReceiveRemoteNotification:fetchCompletionHandler:`).
+    ///
+    /// Receives the `userInfo` dictionary serialized as a JSON string alongside a `Send + Sync`
+    /// [`crate::RemoteNotificationCompletion`] token. Call
+    /// [`crate::RemoteNotificationCompletion::finish`] with a
+    /// [`crate::RemoteNotificationFetchResult`] (on the UI thread or from a background worker)
+    /// once refresh work finishes. Dropping the token without calling `finish` (including on early
+    /// return or panic unwind), or leaving this hook unregistered, completes automatically with
+    /// [`crate::RemoteNotificationFetchResult::NoData`] so UIKit's completion block always runs
+    /// once. Deliveries arriving while backgrounded run on CPU without touching Metal or starting
+    /// `CADisplayLink`. `UNUserNotificationCenter.delegate` is left untouched. Never called on
+    /// non-iOS platforms.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, RemoteNotificationFetchResult, el};
+    ///
+    /// let spec = AppSpec::new("Push", (390.0, 844.0), Vec::<String>::new, |_, _| el());
+    /// let _app = App::new(spec).on_remote_notification(|payloads, user_info_json, done, _| {
+    ///     payloads.push(user_info_json);
+    ///     done.finish(RemoteNotificationFetchResult::NewData);
+    /// });
+    /// ```
+    pub fn on_remote_notification(
+        mut self,
+        f: impl Fn(&mut S, String, crate::RemoteNotificationCompletion, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_remote_notification = Some(Box::new(f));
+        self
+    }
+
     /// Runs on the UI thread each time the native window is created (again after a Wayland
     /// close or a GPU release): set its icon or native styles through
     /// `WindowHandle::with_raw_handle`.
