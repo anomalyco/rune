@@ -229,6 +229,17 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(crate) fn display_features(&self) -> &[crate::DisplayFeature] {
+        self.display_features.as_deref().unwrap_or_else(|| crate::runtime::cx::display_features::default_display_features())
+    }
+
+    pub(super) fn set_display_features(&mut self, features: impl IntoIterator<Item = crate::DisplayFeature>) -> bool {
+        if !crate::runtime::cx::display_features::update_slot(&mut self.display_features, features) { return false; }
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    #[inline]
     pub(crate) fn system_scroll_bars_state(&self) -> crate::platform::scroll_bars::SystemScrollBars {
         self.scroll_bars.state
     }
@@ -645,6 +656,13 @@ impl RuntimeCore {
                 self.edit.caret_follow = true;
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn display_features(&self) -> &[crate::DisplayFeature] { self.host.display_features() }
+
+    pub fn set_display_features(&mut self, features: impl IntoIterator<Item = crate::DisplayFeature>) {
+        if self.host.set_display_features(features) { self.commit.dirty = true; }
     }
 
     #[inline]

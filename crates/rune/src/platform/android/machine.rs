@@ -25,7 +25,7 @@ pub(crate) enum Surface {
 }
 
 /// Complete host lifecycle state for one `RuneView` instance.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct State {
     pub(crate) surface: Surface,
     pub(crate) resumed: bool,
@@ -36,6 +36,8 @@ pub(crate) struct State {
     pub(crate) safe_area: [f32; 4],
     /// Software keyboard bottom overlap in logical dp, kept separate from `safe_area`.
     pub(crate) keyboard_inset: f32,
+    /// Foldable display creases/hinges in logical window dp from `androidx.window.extensions`.
+    pub(crate) display_features: Vec<crate::DisplayFeature>,
     /// System long-press delay in seconds from `ViewConfiguration.getLongPressTimeout()`,
     /// when positive (`None` keeps Rune's 0.5 s default).
     pub(crate) long_press_secs: Option<f64>,
@@ -53,6 +55,7 @@ impl Default for State {
             dark: true,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
+            display_features: Vec::new(),
             long_press_secs: None,
             ime_editor: None,
             destroyed: false,
@@ -77,7 +80,7 @@ impl State {
 
 /// Input events delivered by `dev.rune.RuneView`, `dev.rune.RuneActivity`, Choreographer, and
 /// background wake handles.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
     Resumed,
     Paused,
@@ -112,6 +115,8 @@ pub(crate) enum Event {
         keyboard_px: i32,
         scale: f32,
     },
+    /// Foldable display features changed (`WindowLayoutInfo`).
+    DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
     DarkModeChanged(bool),
     /// System Back button or gesture pressed.
     BackPressed,
@@ -135,7 +140,7 @@ pub(crate) enum Event {
 }
 
 /// Side effects the JNI host performs in response to [`step`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Effect {
     AttachSurface {
         viewport: (f32, f32),
@@ -148,6 +153,7 @@ pub(crate) enum Effect {
     DetachSurface,
     SetSafeArea([f32; 4]),
     SetKeyboardInset(f32),
+    SetDisplayFeatures(Vec<crate::DisplayFeature>),
     SetDark(bool),
     /// Update `Runtime::set_touch_long_press` (`None` restores Rune's 0.5 s default).
     SetTouchLongPress(Option<f64>),
@@ -193,6 +199,55 @@ fn px_to_viewport(width_px: u32, height_px: u32, scale: f32) -> (f32, f32) {
 #[inline]
 fn px_to_dp(px: i32, scale: f32) -> f32 {
     (px.max(0) as f32) / scale
+}
+
+#[cfg(any(target_os = "android", test))]
+/// Stride (number of `i32` slots) per feature in `RuneView.nativeDisplayFeatures`:
+/// `[left, top, right, bottom, type, state]`.
+pub(crate) const DISPLAY_FEATURE_STRIDE: usize = 6;
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_FOLD_TYPE_FOLD: i32 = 1;
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_FOLD_TYPE_HINGE: i32 = 2;
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_FOLD_STATE_FLAT: i32 = 1;
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_FOLD_STATE_HALF_OPENED: i32 = 2;
+
+/// Decodes packed physical-pixel `FoldingFeature` tuples (`[left, top, right, bottom, type, state]`)
+/// into logical-dp [`DisplayFeature`]s. Unknown types/states, inverted rects, and degenerate
+/// zero-area point rects (`width == 0 && height == 0`) are skipped; zero-width vertical folds and
+/// zero-height horizontal folds are preserved.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn decode_display_features(packed: &[i32], scale: f32) -> Vec<crate::DisplayFeature> {
+    let scale = sanitize_scale(scale);
+    let mut out = Vec::new();
+    for chunk in packed.chunks_exact(DISPLAY_FEATURE_STRIDE) {
+        let kind = match chunk[4] {
+            ANDROID_FOLD_TYPE_FOLD => crate::DisplayFeatureKind::Fold,
+            ANDROID_FOLD_TYPE_HINGE => crate::DisplayFeatureKind::Hinge,
+            _ => continue,
+        };
+        let state = match chunk[5] {
+            ANDROID_FOLD_STATE_FLAT => crate::DisplayFeatureState::Flat,
+            ANDROID_FOLD_STATE_HALF_OPENED => crate::DisplayFeatureState::HalfOpened,
+            _ => continue,
+        };
+        let (left, top, right, bottom) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+        if right < left || bottom < top {
+            continue;
+        }
+        let l = px_to_dp(left, scale);
+        let t = px_to_dp(top, scale);
+        let r = px_to_dp(right, scale);
+        let b = px_to_dp(bottom, scale);
+        if r <= l && b <= t {
+            continue;
+        }
+        out.push(crate::DisplayFeature::from_edges(l, t, r, b, kind, state));
+    }
+    out
 }
 
 /// Schedules a Choreographer frame when drawing is possible and no frame is already scheduled;
@@ -245,6 +300,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             effects.push(Effect::SetDark(state.dark));
             effects.push(Effect::SetSafeArea(state.safe_area));
             effects.push(Effect::SetKeyboardInset(state.keyboard_inset));
+            if !state.display_features.is_empty() {
+                effects.push(Effect::SetDisplayFeatures(state.display_features.clone()));
+            }
             if state.long_press_secs.is_some() {
                 effects.push(Effect::SetTouchLongPress(state.long_press_secs));
             }
@@ -405,6 +463,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 changed = true;
             }
             if changed {
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::DisplayFeaturesChanged(raw) => {
+            let clean: Vec<_> = raw.into_iter().map(crate::DisplayFeature::sanitized).collect();
+            if clean != state.display_features {
+                state.display_features = clean.clone();
+                effects.push(Effect::SetDisplayFeatures(clean));
                 request_frame(state, &mut effects);
             }
         }

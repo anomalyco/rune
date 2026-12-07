@@ -257,6 +257,7 @@ pub(super) fn dispatch(
                 }
                 Effect::SetSafeArea(insets) => host.stack.set_safe_area(insets),
                 Effect::SetKeyboardInset(points) => host.stack.set_keyboard_inset(points),
+                Effect::SetDisplayFeatures(features) => host.stack.set_display_features(features),
                 Effect::SetDark(dark) => host.stack.set_dark(dark),
                 Effect::SetTouchLongPress(secs) => host.stack.set_touch_long_press(secs),
                 Effect::Touch { id, phase, x, y, time_secs } => {

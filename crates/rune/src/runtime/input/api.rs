@@ -632,6 +632,18 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn set_keyboard_inset(&mut self, points: f32) { self.core_mut().set_keyboard_inset(points); }
+    /// Returns the foldable display features currently reported by
+    /// [`Cx::display_features`](crate::Cx::display_features).
+    #[inline(always)]
+    pub fn display_features(&self) -> &[crate::DisplayFeature] { self.core().display_features() }
+    /// Sets the foldable display features reported by
+    /// [`Cx::display_features`](crate::Cx::display_features) in logical window points. Negative
+    /// and non-finite coordinates clamp to `0.0`. Unchanged slices are a no-op; a change re-runs
+    /// the view and its memos.
+    #[inline(always)]
+    pub fn set_display_features(&mut self, features: impl IntoIterator<Item = crate::DisplayFeature>) {
+        self.core_mut().set_display_features(features);
+    }
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn set_caption(&mut self, caption: Option<crate::titlebar::Caption>) { self.core_mut().set_caption(caption); }

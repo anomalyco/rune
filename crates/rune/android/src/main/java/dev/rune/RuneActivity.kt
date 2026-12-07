@@ -34,6 +34,7 @@ open class RuneActivity : Activity() {
     private var backCallback: Any? = null
     private var pendingPickRequestId: Long? = null
     private lateinit var userPresence: RuneUserPresence
+    private lateinit var displayFeatures: RuneDisplayFeatures
 
     /** Override to supply the Rust cdylib name without manifest meta-data. */
     protected open fun nativeLibraryName(): String {
@@ -69,6 +70,7 @@ open class RuneActivity : Activity() {
         lastDark = isDark(resources.configuration)
         runeView = RuneView(this, nativeLibraryName())
         userPresence = RuneUserPresence(this, runeView, REQUEST_CODE_USER_PRESENCE)
+        displayFeatures = RuneDisplayFeatures(this, runeView)
         runeView.onDocumentPick = { requestId, intent ->
             launchDocumentPicker(requestId, intent)
         }
@@ -92,6 +94,11 @@ open class RuneActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        displayFeatures.start()
+    }
+
     override fun onResume() {
         super.onResume()
         runeView.onResume()
@@ -101,6 +108,11 @@ open class RuneActivity : Activity() {
         userPresence.onPause()
         runeView.onPause()
         super.onPause()
+    }
+
+    override fun onStop() {
+        displayFeatures.stop()
+        super.onStop()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -189,6 +201,7 @@ open class RuneActivity : Activity() {
             }
             backCallback = null
         }
+        displayFeatures.stop()
         userPresence.onDestroy()
         runeView.onDestroy()
         super.onDestroy()

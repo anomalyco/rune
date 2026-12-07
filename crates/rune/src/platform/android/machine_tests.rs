@@ -2,7 +2,11 @@
 //! repeated Home/return background trips, rotation, insets and keyboard overlap without viewport
 //! resize, dark mode, Back navigation, IME keyboard sync, and Choreographer deduplication.
 
-use super::machine::{Effect, Event, State, Surface, dispatch_back_escape, step};
+use super::machine::{
+    ANDROID_FOLD_STATE_FLAT, ANDROID_FOLD_STATE_HALF_OPENED, ANDROID_FOLD_TYPE_FOLD,
+    ANDROID_FOLD_TYPE_HINGE, Effect, Event, State, Surface, decode_display_features,
+    dispatch_back_escape, step,
+};
 
 fn run(state: &mut State, event: Event) -> Vec<Effect> {
     step(state, event).into_iter().collect()
@@ -683,4 +687,89 @@ fn rune_activity_requests_no_title_before_content_and_moves_task_root_to_back() 
         3,
         "onUnhandledBack() must be defined once and called by both OnBackInvokedCallback and onBackPressed()",
     );
+}
+
+#[test]
+fn decode_display_features_converts_pixels_filters_invalid_and_preserves_zero_width_folds() {
+    let packed = [
+        // Pixel Fold vertical fold (0px wide, 1840px tall) at density 2.0, half-opened.
+        1100, 0, 1100, 1840, ANDROID_FOLD_TYPE_FOLD, ANDROID_FOLD_STATE_HALF_OPENED,
+        // Horizontal hinge (24px tall) flat.
+        0, 600, 1600, 624, ANDROID_FOLD_TYPE_HINGE, ANDROID_FOLD_STATE_FLAT,
+        // Unknown kind -> skipped.
+        0, 100, 100, 100, 99, ANDROID_FOLD_STATE_FLAT,
+        // Unknown state -> skipped.
+        0, 100, 100, 100, ANDROID_FOLD_TYPE_FOLD, 0,
+        // Inverted rect -> skipped.
+        500, 0, 400, 800, ANDROID_FOLD_TYPE_FOLD, ANDROID_FOLD_STATE_FLAT,
+        // Degenerate 0x0 point -> skipped.
+        200, 200, 200, 200, ANDROID_FOLD_TYPE_FOLD, ANDROID_FOLD_STATE_FLAT,
+        // Trailing partial tuple -> ignored.
+        1, 2, 3,
+    ];
+    let decoded = decode_display_features(&packed, 2.0);
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(
+        decoded[0],
+        crate::DisplayFeature::fold(
+            [550.0, 0.0, 0.0, 920.0],
+            crate::DisplayFeatureOrientation::Vertical,
+            crate::DisplayFeatureState::HalfOpened,
+        ),
+    );
+    assert!(decoded[0].is_book());
+    assert!(decoded[0].is_separating());
+    assert!(!decoded[0].is_occluding());
+
+    assert_eq!(
+        decoded[1],
+        crate::DisplayFeature::hinge(
+            [0.0, 300.0, 800.0, 12.0],
+            crate::DisplayFeatureOrientation::Horizontal,
+            crate::DisplayFeatureState::Flat,
+        ),
+    );
+    assert!(decoded[1].is_occluding());
+    assert!(decoded[1].is_separating());
+    assert!(decode_display_features(&[], 2.0).is_empty());
+}
+
+#[test]
+fn display_features_deduplicate_wake_frame_and_replay_on_surface_created() {
+    let mut s = State::default();
+    let fold = crate::DisplayFeature::fold(
+        [400.0, 0.0, 0.0, 800.0],
+        crate::DisplayFeatureOrientation::Vertical,
+        crate::DisplayFeatureState::HalfOpened,
+    );
+
+    // Empty over default empty is a no-op.
+    assert!(step(&mut s, Event::DisplayFeaturesChanged(Vec::new())).is_empty());
+
+    // Arrival before SurfaceCreated stores and emits SetDisplayFeatures + sets pending_wake.
+    let pre: Vec<_> = step(&mut s, Event::DisplayFeaturesChanged(vec![fold])).into_iter().collect();
+    assert_eq!(pre, vec![Effect::SetDisplayFeatures(vec![fold])]);
+    assert!(s.pending_wake);
+
+    // SurfaceCreated replays non-empty display features.
+    let attach: Vec<_> = step(
+        &mut s,
+        Event::SurfaceCreated { width_px: 1600, height_px: 1600, scale: 2.0, dark: true },
+    )
+    .into_iter()
+    .collect();
+    assert!(attach.contains(&Effect::SetDisplayFeatures(vec![fold])));
+
+    assert!(has(&run(&mut s, Event::Resumed), Effect::ScheduleFrame));
+    assert!(has(&run(&mut s, Event::Frame), Effect::DrawFrame));
+
+    // Duplicate (including unsanitized -0.0 / NaN equivalent) is a no-op.
+    let mut dup = fold;
+    dup.bounds = [400.0, -4.0, f32::NAN, 800.0];
+    assert!(step(&mut s, Event::DisplayFeaturesChanged(vec![dup])).is_empty());
+
+    // Clearing wakes a new frame and pushes empty slice.
+    let cleared: Vec<_> = step(&mut s, Event::DisplayFeaturesChanged(Vec::new())).into_iter().collect();
+    assert_eq!(cleared, vec![Effect::SetDisplayFeatures(Vec::new()), Effect::ScheduleFrame]);
+    assert!(s.display_features.is_empty());
 }

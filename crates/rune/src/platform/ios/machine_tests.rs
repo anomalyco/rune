@@ -895,3 +895,46 @@ fn background_while_short_wake_keeps_link_running_preserves_pending_wake() {
     assert_eq!(s.link, LinkState::Running);
     assert!(!s.pending_wake);
 }
+
+#[test]
+fn display_features_deduplicate_sanitize_wake_and_replay_on_attach() {
+    let mut s = State::default();
+    assert!(s.display_features.is_empty());
+    assert!(collect(&mut s, Event::DisplayFeaturesChanged(Vec::new())).is_empty());
+
+    let fold = crate::DisplayFeature::fold(
+        [390.0, 0.0, 0.0, 844.0],
+        crate::DisplayFeatureOrientation::Vertical,
+        crate::DisplayFeatureState::HalfOpened,
+    );
+    // Before attach: records feature and emits SetDisplayFeatures without starting display link.
+    assert_eq!(
+        collect(&mut s, Event::DisplayFeaturesChanged(vec![fold])),
+        vec![Effect::SetDisplayFeatures(vec![fold])],
+    );
+
+    let attached = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (780.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert!(attached.contains(&Effect::SetDisplayFeatures(vec![fold])));
+
+    // Stop display link to confirm subsequent change wakes it.
+    let idle = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    assert!(idle.contains(&Effect::StopDisplayLink));
+    assert_eq!(s.link, LinkState::Stopped);
+
+    let mut dup = fold;
+    dup.bounds = [390.0, -2.0, f32::NAN, 844.0];
+    assert!(collect(&mut s, Event::DisplayFeaturesChanged(vec![dup])).is_empty());
+    assert_eq!(s.link, LinkState::Stopped);
+
+    let cleared = collect(&mut s, Event::DisplayFeaturesChanged(Vec::new()));
+    assert_eq!(cleared, vec![Effect::SetDisplayFeatures(Vec::new()), Effect::StartDisplayLink]);
+    assert!(s.display_features.is_empty());
+}

@@ -892,6 +892,14 @@ open class RuneView(
         nativeDarkMode(dark)
     }
 
+    /**
+     * Forwards packed foldable display features (`[left, top, right, bottom, type, state, ...]`)
+     * in window physical pixels into `Cx::display_features()`.
+     */
+    fun onDisplayFeaturesChanged(packed: IntArray, density: Float = density()) {
+        nativeDisplayFeatures(packed, density)
+    }
+
     /** Returns true if Rune consumed Back (routed as Escape); false lets the Activity go back. */
     fun handleBack(): Boolean = nativeBack()
 
@@ -943,6 +951,7 @@ open class RuneView(
         imeBottom: Int,
         density: Float,
     )
+    private external fun nativeDisplayFeatures(packed: IntArray, density: Float)
     private external fun nativeDarkMode(dark: Boolean)
     private external fun nativeResume()
     private external fun nativePause()
