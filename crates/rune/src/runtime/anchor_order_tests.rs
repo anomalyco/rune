@@ -129,3 +129,109 @@ fn missing_self_and_cyclic_anchors_do_not_loop_and_missing_stays_suppressed() {
     let _ = rt.presented_pose("cyc-a");
     let _ = rt.presented_pose("cyc-b");
 }
+
+#[test]
+fn anchored_backdrop_keeps_origin_lifts_below_surface_and_respects_scoped_modals() {
+    #[derive(Default)]
+    struct S {
+        backdrop_hits: usize,
+        surface_hits: usize,
+        orphan_hits: usize,
+        pane_b_hits: usize,
+        scoped_dismisses: usize,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        let orphan = el()
+            .key("orphan-backdrop")
+            .w_full()
+            .h_full()
+            .anchored_backdrop("does-not-exist")
+            .on_press(|s: &mut S| s.orphan_hits += 1);
+        let backdrop = el()
+            .key("pop-backdrop")
+            .w_full()
+            .h_full()
+            .anchored_backdrop("zoom-trig")
+            .on_press(|s: &mut S| s.backdrop_hits += 1);
+        let surface = col()
+            .key("pop-surface")
+            .size(80.0, 30.0)
+            .anchored("zoom-trig", Side::Bottom, Align::Start, 4.0)
+            .on_press(|s: &mut S| s.surface_hits += 1);
+        let zoomed = col()
+            .key("zoomed")
+            .absolute(40.0, 40.0)
+            .size(160.0, 100.0)
+            .scale(1.5)
+            .origin(0.0, 0.0)
+            .child(el().key("zoom-trig").absolute(10.0, 10.0).size(40.0, 20.0));
+        col().size(600.0, 400.0).child(orphan).child(backdrop).child(surface).child(zoomed)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Unresolved backdrop is suppressed; resolved backdrop fills the unscaled window at (0, 0).
+    assert_eq!(rt.presented("orphan-backdrop").unwrap().0, [0.0; 4]);
+    assert_eq!(rt.presented("pop-backdrop").unwrap().0, [0.0, 0.0, 600.0, 400.0]);
+
+    // Forward-mounted backdrop lifts above its later anchor, yet stays below its anchored surface.
+    let order = rt.paint.layer_paint_order();
+    let idx = |k: &str| rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    let pos = |k: &str| order.iter().position(|&n| n == idx(k)).unwrap();
+    assert!(pos("zoom-trig") < pos("pop-backdrop"));
+    assert!(pos("pop-backdrop") < pos("pop-surface"));
+
+    // Clicking the surface hits the surface; clicking elsewhere (including over the trigger) hits backdrop.
+    let sr = rt.presented("pop-surface").unwrap().0;
+    rt.pointer_down(sr[0] + 10.0, sr[1] + 10.0);
+    rt.pointer_up(sr[0] + 10.0, sr[1] + 10.0);
+    rt.frame(0.0);
+    assert_eq!((rt.state.surface_hits, rt.state.backdrop_hits, rt.state.orphan_hits), (1, 0, 0));
+
+    let tr = rt.presented("zoom-trig").unwrap().0;
+    rt.pointer_down(tr[0] + 5.0, tr[1] + 5.0);
+    rt.pointer_up(tr[0] + 5.0, tr[1] + 5.0);
+    rt.frame(0.0);
+    assert_eq!((rt.state.surface_hits, rt.state.backdrop_hits, rt.state.orphan_hits), (1, 1, 0));
+
+    // A host-scoped modal over pane-a that isolates an open pane-a backdrop must not block empty
+    // space in sibling pane-b.
+    fn scoped_view(_: &S, _: &mut Cx<S>) -> El {
+        let pane_a = col()
+            .key("pane-a")
+            .absolute(0.0, 0.0)
+            .size(300.0, 400.0)
+            .child(el().key("a-trig").size(40.0, 20.0));
+        let pane_b = col().key("pane-b").absolute(300.0, 0.0).size(300.0, 400.0);
+        let a_backdrop = el()
+            .key("a-backdrop")
+            .w_full()
+            .h_full()
+            .anchored_backdrop("a-trig")
+            .on_press(|s: &mut S| s.backdrop_hits += 1);
+        let scoped_modal = col()
+            .key("a-modal")
+            .absolute(40.0, 40.0)
+            .size(120.0, 80.0)
+            .modal(true, |s: &mut S| s.scoped_dismisses += 1)
+            .modal_scope("pane-a");
+        col()
+            .size(600.0, 400.0)
+            .on_press(|s: &mut S| s.pane_b_hits += 1)
+            .child(pane_a)
+            .child(pane_b)
+            .child(a_backdrop)
+            .child(scoped_modal)
+    }
+
+    let mut srt = Runtime::new(S::default(), scoped_view, (600.0, 400.0), Env::new(true, 1.0));
+    srt.frame(0.0);
+    assert_eq!(srt.core().modal_blocking_point(450.0, 200.0), None, "pane-b must stay unblocked");
+    assert!(srt.core().modal_blocking_point(200.0, 200.0).is_some(), "pane-a outside modal stays blocked");
+    srt.pointer_down(450.0, 200.0);
+    srt.pointer_up(450.0, 200.0);
+    srt.frame(0.0);
+    assert_eq!((srt.state.pane_b_hits, srt.state.backdrop_hits, srt.state.scoped_dismisses), (1, 0, 0));
+}

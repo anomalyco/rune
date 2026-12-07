@@ -318,7 +318,8 @@ impl Popover {
                 };
                 col().min_w(min_w).max_w(max_w)
             }
-        };
+        }
+        .child(crate::headless::dialog_focus_shield());
         if let Some(t) = &self.title {
             let close = IconButton::new(k.glyph.close)
                 .variant(IconButtonVariant::Ghost)

@@ -470,7 +470,7 @@ impl RuntimeCore {
         }
         (0..self.tree.nodes.len()).any(|j| {
             host_nodes.get(j).copied().unwrap_or(false)
-                && !self.subtree_exiting(j)
+                && !self.subtree_exiting(j) && !self.tree.nodes[j].above.as_ref().is_some_and(|a| a.backdrop)
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
@@ -521,7 +521,7 @@ impl RuntimeCore {
             self.allowed(j)
                 && !self.subtree_exiting(j)
                 && !self.subtree_unmounted(j)
-                && self.tree.nodes[j].above.is_some()
+                && self.tree.nodes[j].above.as_ref().is_some_and(|a| !a.backdrop)
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })

@@ -224,7 +224,7 @@ impl Popover {
             if self.modal_wheel_outside {
                 d = d.modal_wheel_outside(true);
             }
-            surface = d.mount(surface, layer);
+            surface = d.mount_anchored(surface, &anchor_key, layer);
         }
 
         layer.push(self.floating.apply(surface, &anchor_key));
