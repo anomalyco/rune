@@ -13,7 +13,7 @@ use super::selectable::virtual_selection::EndRef;
 
 /// Which handle of a touch selection is being manipulated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Handle {
+pub enum TouchSelectionHandle {
     /// Leading end of a non-empty selection (smaller offset / earlier in tree order).
     Start,
     /// Trailing end of a non-empty selection (larger offset / later in tree order).
@@ -22,25 +22,29 @@ pub(crate) enum Handle {
     Caret,
 }
 
+pub(crate) use self::TouchSelectionHandle as Handle;
+
 /// Where a caret stands at one end of a selection, in window points (after zoom), along with
 /// whether it lies inside its enclosing clip rect and viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct HandleAnchor {
+pub struct TouchHandleAnchor {
     pub x: f32,
     pub top: f32,
     pub bottom: f32,
     pub visible: bool,
 }
 
-impl HandleAnchor {
+pub(crate) use self::TouchHandleAnchor as HandleAnchor;
+
+impl TouchHandleAnchor {
     pub(crate) const fn hidden() -> Self {
         Self { x: 0.0, top: 0.0, bottom: 0.0, visible: false }
     }
 }
 
-/// Active touch selection mode exposed to a native host (e.g. Android handles + floating toolbar).
+/// Active touch selection mode exposed to a native host (e.g. Android/iOS handles + toolbar).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TouchSelectionKind {
+pub enum TouchSelectionKind {
     /// Editable focused text field with a collapsed caret.
     FieldCaret,
     /// Focused text field (editable or read-only) with a non-empty range selection.
@@ -52,7 +56,7 @@ pub(crate) enum TouchSelectionKind {
 /// Snapshot of the active selection's clipped handle geometry and toolbar avoidance rect in
 /// window points (after zoom).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct TouchSelectionSnapshot {
+pub struct TouchSelectionSnapshot {
     pub kind: TouchSelectionKind,
     /// Start handle for a range, or the caret anchor for `FieldCaret`.
     pub start: HandleAnchor,
@@ -667,8 +671,11 @@ impl RuntimeCore {
                     j = hi;
                     at = min_end;
                 } else if j_ord > h_ord && at == 0 && fixed >= h_len
-                    && let Some(min_end) = next_char_boundary(self.content_of(j), 0)
+                    && !self.has_selectable_text_between(g, h, EndRef::Mounted(j))
                 {
+                    let Some(min_end) = next_char_boundary(self.content_of(j), 0) else {
+                        return false;
+                    };
                     at = min_end;
                 }
             }
@@ -681,8 +688,11 @@ impl RuntimeCore {
                     j = hi;
                     at = max_start;
                 } else if j_ord < h_ord && at >= self.content_of(j).len() && fixed == 0
-                    && let Some(max_start) = prev_char_boundary(self.content_of(j), self.content_of(j).len())
+                    && !self.has_selectable_text_between(g, EndRef::Mounted(j), h)
                 {
+                    let Some(max_start) = prev_char_boundary(self.content_of(j), self.content_of(j).len()) else {
+                        return false;
+                    };
                     at = max_start;
                 }
             }

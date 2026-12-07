@@ -8,6 +8,7 @@ mod a11y;
 mod elements;
 mod frame;
 mod motion;
+mod selection;
 mod settings;
 mod test_support;
 mod update;
