@@ -69,7 +69,7 @@ impl RuntimeCore {
         if ev.phase == GesturePhase::Began { self.wheel_began(); }
         let moved = ev.dx != 0.0 || ev.dy != 0.0;
         if moved {
-            self.dismiss_help();
+            self.dismiss_help_on_scroll();
             let now = self.now_clock();
             let pending = self.wheel_pending();
             let (dx, dy) = crate::runtime::scroll_x::shift_scroll_delta(ev);
