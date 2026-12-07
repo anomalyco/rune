@@ -95,6 +95,7 @@ pub(super) fn shot_for(
     snap_frame: usize,
     args: &Args,
     has_video: bool,
+    has_sink: bool,
 ) -> Shot {
     let in_range = k >= start_frame && k < start_frame.saturating_add(frames);
     Shot {
@@ -103,10 +104,12 @@ pub(super) fn shot_for(
             && (args.out.is_some() || args.strip.is_some())
             && (k - start_frame).is_multiple_of(args.every),
         video: in_range && has_video,
+        sink: in_range && has_sink,
         snap: k == snap_frame && args.snap.is_some(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn should_settle_frame(
     k: usize,
     start_frame: usize,
@@ -115,17 +118,19 @@ pub(super) fn should_settle_frame(
     tree_frames: &[(usize, usize)],
     args: &Args,
     has_video: bool,
+    has_sink: bool,
 ) -> bool {
-    let shot = shot_for(k, start_frame, frames, snap_frame, args, has_video);
+    let shot = shot_for(k, start_frame, frames, snap_frame, args, has_video, has_sink);
     let tree_at_snap = k == snap_frame && args.tree.is_some();
     let tree_extra = tree_frames.iter().any(|&(f, _)| f == k);
     let in_range = k >= start_frame && k < start_frame.saturating_add(frames);
     let bare_frames = in_range
         && args.frames.is_some()
         && !has_video
+        && !has_sink
         && args.out.is_none()
         && args.strip.is_none();
-    shot.snap || shot.video || shot.dump || tree_at_snap || tree_extra || bare_frames
+    shot.snap || shot.video || shot.dump || shot.sink || tree_at_snap || tree_extra || bare_frames
 }
 
 /// A frame readback's destination and, when `--chrome` is active, the resolved macOS chrome on
@@ -137,6 +142,7 @@ pub(super) struct FrameShot {
     pub(super) size: (f32, f32),
     pub(super) wp: u32,
     pub(super) hp: u32,
+    pub(super) time_s: f64,
 }
 
 pub(super) struct PreparedHeadlessFrame {
@@ -160,6 +166,7 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) limits: ((f32, f32), Option<(f32, f32)>),
     pub(super) has_comp: bool,
     pub(super) has_video: bool,
+    pub(super) has_sink: bool,
     pub(super) start_frame: usize,
     pub(super) frames: usize,
     pub(super) snap_frame: usize,
@@ -203,11 +210,11 @@ impl HeadlessLoop<'_> {
     }
     #[inline]
     fn frame_shot(&self, k: usize) -> Shot {
-        shot_for(k, self.start_frame, self.frames, self.snap_frame, self.args, self.has_video)
+        shot_for(k, self.start_frame, self.frames, self.snap_frame, self.args, self.has_video, self.has_sink)
     }
     #[inline]
     fn is_settle_frame(&self, k: usize) -> bool {
-        should_settle_frame(k, self.start_frame, self.frames, self.snap_frame, &self.tree_frames, self.args, self.has_video)
+        should_settle_frame(k, self.start_frame, self.frames, self.snap_frame, &self.tree_frames, self.args, self.has_video, self.has_sink)
     }
     #[inline]
     fn reblend_offscreen(&mut self, rt: &mut RuntimeCore) {
@@ -440,13 +447,13 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
         let encoder = s.gpu.device.create_command_encoder(&Default::default());
         let shot = s.frame_shot(self.k);
         let first_pixels = s.args.first_pixels && self.k == 0;
-        let want_pixels = shot.dump || shot.video || shot.snap || first_pixels;
+        let want_pixels = shot.dump || shot.video || shot.sink || shot.snap || first_pixels;
         let chrome = (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());
         self.want_pixels = want_pixels;
         self.first_pixels = first_pixels;
         RenderPrep::Ready(PreparedHeadlessFrame {
             encoder,
-            shot: FrameShot { shot, chrome, size: s.size, wp: s.wp, hp: s.hp },
+            shot: FrameShot { shot, chrome, size: s.size, wp: s.wp, hp: s.hp, time_s: self.real_t },
             capture: None,
         })
     }
@@ -504,7 +511,7 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
             alpha.draw(&mut prepared.encoder, &s.target.view);
         }
         if !s.crop_locked && self.k >= s.start_frame {
-            match crop::clip_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)) {
+            match crop::clip_rect_for(self.app.rt(), s.args, s.scale, (s.wp, s.hp), s.has_sink) {
                 Ok(rect) => {
                     s.clip_crop.set(rect);
                     if let Some(trace) = &mut s.trace { trace.crop(rect, s.scale); }
@@ -525,7 +532,9 @@ impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessF
                     for (shot, px) in done {
                         if let Err(err) = (self.deliver)(shot, px) { s.record_error(err); }
                     }
-                    s.readback.copy(&mut prepared.encoder, &s.target, prepared.shot);
+                    if s.error.is_none() {
+                        s.readback.copy(&mut prepared.encoder, &s.target, prepared.shot);
+                    }
                 }
                 Err(err) => s.record_error(err),
             }

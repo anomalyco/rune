@@ -81,6 +81,7 @@ impl Window {
                 keep_awake: false,
                 min_size,
                 initial_gpu: None,
+                frame_sink: None,
                 on_ready,
                 on_frame_encoded,
                 on_frame_observation,

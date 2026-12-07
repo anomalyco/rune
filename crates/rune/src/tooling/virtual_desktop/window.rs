@@ -49,6 +49,7 @@ pub(crate) trait Member {
     fn shadow(&self) -> bool;
     fn features(&self) -> wgpu::Features;
     fn take_initial_gpu(&mut self) -> Option<Arc<Gpu>> { None }
+    fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> { None }
     /// Its first frame: where it opens on `desktop` when it has no position.
     fn start(&mut self, desktop: &VirtualDesktop);
     fn trace_on(&mut self);
@@ -249,6 +250,7 @@ pub(super) struct WindowInit {
     pub(super) keep_awake: bool,
     pub(super) min_size: Option<(f32, f32)>,
     pub(super) initial_gpu: Option<Arc<Gpu>>,
+    pub(super) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
     pub(super) on_ready: Option<crate::app::OnWindow>,
     pub(super) on_frame_encoded: Option<OnFrameEncoded>,
     pub(super) on_frame_observation: Option<crate::frame::stage::ObservationSlot>,
@@ -269,7 +271,7 @@ pub(crate) struct Window {
     shortcuts: crate::shortcuts::Guard,
     menus: crate::native_menu::MenuGuard,
     handle: Option<WindowHandle>,
-    initial_gpu: Option<Arc<Gpu>>, on_ready: Option<crate::app::OnWindow>,
+    initial_gpu: Option<Arc<Gpu>>, frame_sink: Option<Box<dyn crate::tooling::FrameSink>>, on_ready: Option<crate::app::OnWindow>,
     renderer: Option<Renderer>,
     reports: FrameReports,
     keep_running: bool,
@@ -309,7 +311,7 @@ impl Window {
     pub(crate) fn try_new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Result<Self, crate::tooling::StartError> {
         let WindowSpec { key, mut app, options, .. } = spec;
         let own = app.try_resolve_args(inherited_window_args(args, selected))?;
-        let (initial_gpu, comp) = (app.gpu.take().map(Arc::new), app.compositor.take());
+        let (initial_gpu, frame_sink, comp) = (app.gpu.take().map(Arc::new), app.frame_sink.take(), app.compositor.take());
         let on_ready = app.on_ready.take().filter(|_| args.realtime);
         let on_frame_encoded = app.on_frame_encoded.take();
         let on_frame_observation = app.observability.on_frame_observation.take().map(crate::frame::stage::ObservationSlot::new);
@@ -364,7 +366,7 @@ impl Window {
             aspect_ratio,
             keep_awake,
             min_size,
-            initial_gpu, on_ready,
+            initial_gpu, frame_sink, on_ready,
             on_frame_encoded,
             on_frame_observation,
             fps: args.fps.max(1.0),
@@ -380,7 +382,7 @@ impl Window {
     pub(super) fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
             key, shared_core, shortcuts_core, shortcuts, menus, handle, options, native,
-            chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, on_ready, on_frame_encoded, on_frame_observation, fps, scroll_bars,
+            chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, frame_sink, on_ready, on_frame_encoded, on_frame_observation, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
         let has_comp = app.has_compositor();
@@ -412,7 +414,7 @@ impl Window {
             shortcuts,
             menus,
             handle,
-            initial_gpu, on_ready,
+            initial_gpu, frame_sink, on_ready,
             renderer: None,
             reports,
             keep_running,

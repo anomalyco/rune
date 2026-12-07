@@ -90,6 +90,7 @@ fn output_sink_locks_strip_and_allows_resized_snap_and_out() {
         start_frame: 0,
         gap: 4,
         writer: record::Writer::new((2, 2)),
+        pending_sink: None,
         strip: Vec::new(),
         strip_size: None,
         video_size: None,
@@ -100,19 +101,21 @@ fn output_sink_locks_strip_and_allows_resized_snap_and_out() {
         cpu_boot: &cpu_boot,
     };
     let frame0 = super::super::frame::FrameShot {
-        shot: Shot { k: 0, dump: true, video: false, snap: false },
+        shot: Shot { k: 0, dump: true, video: false, sink: false, snap: false },
         chrome: None,
         size: (2.0, 2.0),
         wp: 2,
         hp: 2,
+        time_s: 0.0,
     };
     sink.deliver(frame0, vec![200; 2 * 2 * 4]).unwrap();
     let frame1 = super::super::frame::FrameShot {
-        shot: Shot { k: 1, dump: true, video: false, snap: true },
+        shot: Shot { k: 1, dump: true, video: false, sink: false, snap: true },
         chrome: None,
         size: (4.0, 3.0),
         wp: 4,
         hp: 3,
+        time_s: 1.0 / 60.0,
     };
     sink.deliver(frame1, vec![100; 4 * 3 * 4]).unwrap();
     let strip_tiles = std::mem::take(&mut sink.strip);

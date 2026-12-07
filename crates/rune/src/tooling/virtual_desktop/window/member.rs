@@ -38,6 +38,7 @@ impl Member for Window {
     fn radius(&self) -> f32 { self.radius }
     fn shadow(&self) -> bool { self.shadow }
     fn take_initial_gpu(&mut self) -> Option<Arc<Gpu>> { self.initial_gpu.take() }
+    fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> { self.frame_sink.take() }
     fn features(&self) -> wgpu::Features { self.app.compositor_features() }
 
     fn start(&mut self, desktop: &VirtualDesktop) {

@@ -483,8 +483,10 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let crops_px = crate::tooling::crops_px(&args.crops, scale, (wp, hp)).map_err(StartError::Headless)?;
     let gap = (4.0 * scale) as u32;
     let mut frames_written = 0usize;
-    let has_video = writer.has_video();
-    let mut deliver = |shot: Shot, px: Vec<u8>| -> Result<(), StartError> {
+    let mut pending_sink = selected.and_then(|i| desk.members[i].take_frame_sink())
+        .or_else(|| desk.members.iter_mut().find_map(|m| m.take_frame_sink()));
+    let (has_video, has_sink) = (writer.has_video(), pending_sink.is_some());
+    let mut deliver = |shot: Shot, mut px: Vec<u8>| -> Result<(), StartError> {
         if shot.dump {
             if args.strip.is_some() { strip.push(crate::tooling::tile(&px, wp, hp, &crops_px, gap)); }
             if let Some(dir) = &args.out {
@@ -494,6 +496,12 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
         }
         if shot.snap {
             writer.png(args.snap.clone().unwrap(), px.clone()).map_err(StartError::Headless)?;
+        }
+        if shot.sink {
+            if let Some(s) = pending_sink.take() { writer.attach_sink(s).map_err(StartError::Headless)?; }
+            let rgba = if shot.video { px.clone() } else { std::mem::take(&mut px) };
+            let frame = crate::tooling::CapturedFrame { width: wp, height: hp, scale, index: shot.k - start_frame, time_s: shot.k as f64 * dt, rgba };
+            writer.sink_frame(frame).map_err(StartError::Headless)?;
         }
         if shot.video {
             frames_written += 1;
@@ -687,10 +695,11 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             k,
             dump: in_range && (args.out.is_some() || args.strip.is_some()) && (k - start_frame).is_multiple_of(args.every),
             video: in_range && has_video,
+            sink: in_range && has_sink,
             snap: k == snap_frame && args.snap.is_some(),
         };
         let first_pixels = args.first_pixels && k == 0;
-        let want_pixels = shot.dump || shot.video || shot.snap || first_pixels;
+        let want_pixels = shot.dump || shot.video || shot.sink || shot.snap || first_pixels;
         if want_pixels {
             for (shot, px) in readback.try_make_room(&gpu.device).map_err(StartError::Headless)? { deliver(shot, px)?; }
             readback.copy(&mut enc, &target, shot);

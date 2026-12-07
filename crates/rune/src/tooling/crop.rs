@@ -47,8 +47,13 @@ pub(crate) fn crop(px: &[u8], w: u32, [x, y, cw, ch]: [u32; 4]) -> Vec<u8> {
 
 /// A clip crop is fixed after the first layout. Playground videos remain whole-window
 /// unless explicitly cropped. Pad the right/bottom by a pixel for 4:2:0 codecs.
+#[cfg(test)]
 pub(crate) fn clip_rect(rt: &crate::runtime::RuntimeCore, args: &Args, scale: f32, size: (u32, u32)) -> Result<Option<[u32; 4]>, String> {
-    if !args.capture_crop_requested() || (args.video.is_none() && args.out.is_none() && args.strip.is_none()) { return Ok(None); }
+    clip_rect_for(rt, args, scale, size, false)
+}
+
+pub(crate) fn clip_rect_for(rt: &crate::runtime::RuntimeCore, args: &Args, scale: f32, size: (u32, u32), has_sink: bool) -> Result<Option<[u32; 4]>, String> {
+    if !args.capture_crop_requested() || (!has_sink && args.video.is_none() && args.out.is_none() && args.strip.is_none()) { return Ok(None); }
     Ok(snap_rect(rt, args, scale, size)?.map(even))
 }
 

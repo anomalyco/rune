@@ -355,6 +355,8 @@ fn run_headless_pool(
     let wall = crate::time::now();
     let mut next_ev = 0;
     let has_video = args.video.is_some();
+    let pending_sink = pool.take_frame_sink();
+    let has_sink = pending_sink.is_some();
     let clip_crop = std::cell::Cell::new(None::<[u32; 4]>);
     let snap_crop = std::cell::Cell::new(None::<[u32; 4]>);
     let cpu_boot = std::cell::RefCell::new(args.cpu_boot.clone().map(|dir| {
@@ -366,6 +368,7 @@ fn run_headless_pool(
         start_frame,
         gap,
         writer,
+        pending_sink,
         strip: Vec::new(),
         strip_size: None,
         video_size: None,
@@ -390,6 +393,7 @@ fn run_headless_pool(
         limits,
         has_comp,
         has_video,
+        has_sink,
         start_frame,
         frames,
         snap_frame,
@@ -708,6 +712,7 @@ pub(crate) struct Shot {
     pub k: usize,
     pub dump: bool,
     pub video: bool,
+    pub sink: bool,
     pub snap: bool,
 }
 

@@ -339,9 +339,11 @@ impl Args {
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.variant.is_some() && self.playground.is_none() { return Err("--variant needs --playground"); }
         let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some();
-        if self.crop_key.is_some() && !pixels { return Err("--crop KEY needs --snap, --video, --out or --strip"); }
-        if self.whole_window && !pixels { return Err("--whole-window needs --snap, --video, --out or --strip"); }
-        if self.stage_only && (self.playground.is_none() || !pixels) { return Err("--stage-only needs --playground and pixel output"); }
+        let frame_range = self.frames.is_some() || self.duration.is_some() || self.until_idle.is_some() || self.max_duration.is_some();
+        let crop_target = pixels || frame_range;
+        if self.crop_key.is_some() && !crop_target { return Err("--crop KEY needs --snap, --video, --out, --strip or a frame range"); }
+        if self.whole_window && !crop_target { return Err("--whole-window needs --snap, --video, --out, --strip or a frame range"); }
+        if self.stage_only && (self.playground.is_none() || !crop_target) { return Err("--stage-only needs --playground and pixel output"); }
         if self.stage_only && self.whole_window { return Err("--stage-only conflicts with --whole-window"); }
         if !self.fps.is_finite() || self.fps <= 0.0 { return Err("--fps must be finite and above zero"); }
         if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }

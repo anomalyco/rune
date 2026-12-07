@@ -229,12 +229,25 @@ pub(crate) fn ffmpeg_args(path: &Path, size: (u32, u32), fps: f64, seekable: boo
     Ok(args)
 }
 
-/// Where finished frames go, off the render thread: ffmpeg's stdin, PNG files, or both.
+/// Messages sent to an attached [`crate::tooling::FrameSink`] worker thread.
+///
+/// Sending [`SinkMsg::Finish`] explicitly distinguishes a completed capture (`Writer::finish`)
+/// from an early abort (`Writer::drop` or sibling writer failure), so `FrameSink::finish` is
+/// only invoked after every captured frame succeeded.
+enum SinkMsg {
+    Frame(crate::tooling::CapturedFrame),
+    Finish,
+}
+
+/// Where finished frames go, off the render thread: ffmpeg's stdin, PNG files, an in-process
+/// [`crate::tooling::FrameSink`], or any combination of them.
 pub(crate) struct Writer {
     #[allow(clippy::type_complexity)]
     video: Option<(mpsc::SyncSender<Vec<u8>>, std::thread::JoinHandle<Result<(), String>>, PathBuf)>,
     #[allow(clippy::type_complexity)]
     pngs: Option<(mpsc::SyncSender<(PathBuf, (u32, u32), Vec<u8>)>, Vec<std::thread::JoinHandle<Result<(), String>>>)>,
+    #[allow(clippy::type_complexity)]
+    sink: Option<(mpsc::SyncSender<SinkMsg>, std::thread::JoinHandle<Result<(), String>>)>,
     size: (u32, u32),
 }
 
@@ -252,7 +265,7 @@ impl Drop for Encoder {
 
 impl Writer {
     pub(crate) fn new(size: (u32, u32)) -> Writer {
-        Writer { video: None, pngs: None, size }
+        Writer { video: None, pngs: None, sink: None, size }
     }
 
     pub(crate) fn set_size(&mut self, size: (u32, u32)) {
@@ -301,9 +314,39 @@ impl Writer {
 
     pub(crate) fn has_video(&self) -> bool { self.video.is_some() }
 
+    pub(crate) fn has_sink(&self) -> bool { self.sink.is_some() }
+
+    /// Starts a dedicated writer thread that delivers frames to `sink` in order and calls
+    /// [`crate::tooling::FrameSink::finish`] once on clean completion.
+    pub(crate) fn attach_sink(&mut self, mut sink: Box<dyn crate::tooling::FrameSink>) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel::<SinkMsg>(DEPTH);
+        let thread = std::thread::Builder::new()
+            .name("rune-frame-sink".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        SinkMsg::Frame(frame) => sink.frame(frame)?,
+                        SinkMsg::Finish => return sink.finish(),
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        self.sink = Some((tx, thread));
+        Ok(())
+    }
+
+    pub(crate) fn sink_frame(&mut self, frame: crate::tooling::CapturedFrame) -> Result<(), String> {
+        if let Some((tx, _)) = &self.sink && tx.send(SinkMsg::Frame(frame)).is_err() {
+            self.finish_inner(false)?;
+            return Err("frame sink disconnected".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn frame(&mut self, pixels: Vec<u8>) -> Result<(), String> {
         if let Some((tx, ..)) = &self.video && tx.send(pixels).is_err() {
-            self.finish_inner()?;
+            self.finish_inner(false)?;
             return Err("video writer disconnected".into());
         }
         Ok(())
@@ -329,19 +372,24 @@ impl Writer {
             (tx, threads)
         });
         if tx.send((path, size, pixels)).is_err() {
-            self.finish_inner()?;
+            self.finish_inner(false)?;
             return Err("PNG writers disconnected".into());
         }
         Ok(())
     }
 
     /// Waits for every frame to be written; the video path when one was made.
-    pub(crate) fn finish(mut self) -> Result<Option<PathBuf>, String> { self.finish_inner() }
+    pub(crate) fn finish(mut self) -> Result<Option<PathBuf>, String> { self.finish_inner(true) }
 
-    fn finish_inner(&mut self) -> Result<Option<PathBuf>, String> {
-        // Close both queues before joining, and always join every writer even if one failed.
+    fn finish_inner(&mut self, finalize_sink: bool) -> Result<Option<PathBuf>, String> {
+        // Close all queues before joining, and always join every writer even if one failed.
         let pngs = self.pngs.take().map(|(tx, threads)| { drop(tx); threads });
         let video = self.video.take().map(|(tx, thread, path)| { drop(tx); (thread, path) });
+        let sink = self.sink.take().map(|(tx, thread)| {
+            if finalize_sink { tx.send(SinkMsg::Finish).ok(); }
+            drop(tx);
+            thread
+        });
         let mut result = Ok(None);
         if let Some(threads) = pngs {
             for t in threads {
@@ -352,13 +400,17 @@ impl Writer {
             let encoded = thread.join().unwrap_or_else(|_| Err("video writer panicked".into()));
             result = result.and(encoded.map(|()| Some(path)));
         }
+        if let Some(thread) = sink {
+            let finished = thread.join().unwrap_or_else(|_| Err("frame sink panicked".into()));
+            if let Err(e) = finished && result.is_ok() { result = Err(e); }
+        }
         result
     }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        if let Err(e) = self.finish_inner() { eprintln!("rune: {e}"); }
+        if let Err(e) = self.finish_inner(false) { eprintln!("rune: {e}"); }
     }
 }
 
