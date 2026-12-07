@@ -11,7 +11,7 @@
 //! machine without a browser.
 
 use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Run, Stage, step};
-use super::super::{Control, Kind, MediaSource, Meta};
+use super::super::{Control, Kind, MediaSource, MediaStream, Meta};
 use rune_core::time::Instant;
 use std::time::Duration;
 
@@ -30,7 +30,9 @@ pub(super) const HAVE_CURRENT_DATA: u16 = 2;
 ///
 /// Custom HTTP request headers fail loudly because `<video>` and `<audio>` elements cannot send
 /// request headers. `file://` URLs and local filesystem paths are rejected; relative asset paths
-/// (such as `Player::audio("sounds/tap.m4a")`) resolve against the document base URL.
+/// (such as `Player::audio("sounds/tap.m4a")`) resolve against the document base URL. In-memory
+/// streams validate to a synthetic `rune-stream:` URL; the browser host replaces it with a Blob
+/// object URL before creating the element.
 pub(super) fn validate_source(
     source: &MediaSource,
     headers: &[(String, String)],
@@ -71,6 +73,7 @@ pub(super) fn validate_source(
             }
             Ok(trimmed.to_owned())
         }
+        MediaSource::Stream(stream) => Ok(format!("rune-stream://{}.{}", stream.id(), stream.ext())),
     }
 }
 
@@ -229,6 +232,11 @@ pub(super) fn sanitize_time(t: f64) -> f64 {
 pub(super) trait WebMediaHost {
     fn has_element(&self) -> bool;
     fn create_element(&mut self, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<(), String>;
+    /// The URL to hand `create_element` for an in-memory stream. Hosts that can serve bytes
+    /// produce an object URL; the default refuses.
+    fn stream_url(&mut self, _stream: &MediaStream) -> Result<String, String> {
+        Err("in-memory media streams aren't supported here".into())
+    }
     fn drop_element(&mut self);
     fn item(&mut self, kind: Kind) -> Item;
     fn meta(&self, kind: Kind) -> Option<Meta>;
@@ -299,12 +307,21 @@ pub(super) fn run_web_turn(
     }
 
     if !c.stage.has_player() || !host.has_element() {
-        let url = match validate_source(source, headers, c.kind) {
-            Ok(url) => url,
-            Err(err) => {
-                c.fail(err);
-                return false;
-            }
+        let url = match source {
+            MediaSource::Stream(stream) => match host.stream_url(stream) {
+                Ok(url) => url,
+                Err(err) => {
+                    c.fail(err);
+                    return false;
+                }
+            },
+            _ => match validate_source(source, headers, c.kind) {
+                Ok(url) => url,
+                Err(err) => {
+                    c.fail(err);
+                    return false;
+                }
+            },
         };
         if let Err(err) = host.create_element(&url, c.kind, c.muted, c.volume) {
             c.fail(err);

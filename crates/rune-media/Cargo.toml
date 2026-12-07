@@ -54,7 +54,7 @@ pollster = { workspace = true }
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = ["Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "MediaError", "Window"] }
+web-sys = { workspace = true, optional = true, features = ["Blob", "BlobPropertyBag", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "MediaError", "Url", "Window"] }
 wgpu = { workspace = true, features = ["webgpu"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -71,9 +71,10 @@ objc2-foundation = { workspace = true, features = ["std", "NSError", "NSObject",
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 objc2 = { workspace = true }
 # Video playback (`Player`) and recording (`Recorder`): AVFoundation, CoreVideo, CoreMedia and CoreGraphics.
-objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVAsset", "AVAssetImageGenerator", "AVAssetTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVAsset", "AVAssetImageGenerator", "AVAssetResourceLoader", "AVAssetTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video"] }
 objc2-core-foundation = { workspace = true, features = ["std", "CFData", "CFCGTypes", "CFDictionary", "CFNumber", "CFString", "objc2"] }
 objc2-core-graphics = { workspace = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMFormatDescription", "CMTime"] }
@@ -102,6 +103,14 @@ libc = { workspace = true }
 # wgpu's Vulkan backend everywhere but Windows (D3D12 above) and Apple (Metal above).
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }
+
+[[test]]
+name = "media_stream_macos"
+harness = false
+
+[[test]]
+name = "media_stream_windows"
+harness = false
 
 [[test]]
 name = "step_after_seek_macos"

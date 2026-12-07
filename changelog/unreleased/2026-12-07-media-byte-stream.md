@@ -1,0 +1,1 @@
+- Added `SurfaceFit::Stretch` (fills the element exactly, ignoring aspect ratio), and in-memory media playback through `rune_media::ByteStream` / `MediaStream` with `MediaSource::Stream`, `Player::stream` and `Player::audio_stream`, playing from bytes with no temporary file on macOS (AVAssetResourceLoader), Windows (IMFByteStream) and web (Blob object URL).
