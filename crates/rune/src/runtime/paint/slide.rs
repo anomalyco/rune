@@ -1,48 +1,98 @@
-//! A loop-only step for a window that slides over content sliding back inside it, as a text
-//! shimmer is made (`El::clip_fade` on a `LoopSpec::slide`, whose only child slides the other
-//! way): the content stays where it is, so a step moves only the window's clip and its soft
-//! edges in the instances under it. The ordinary paint records each such window (`note_slide`),
-//! the glyphs under it it drew or left out, and whether each node under it showed. A step that
-//! would move the content, show or hide anything, or change what the paint drew there any other
-//! way takes an ordinary frame.
+//! Loop-only steps for horizontal `LoopSpec::slide` tracks:
+//! - Counter-sliding shimmers (`El::clip_fade` on a `LoopSpec::slide`, whose only child slides
+//!   the other way): the content stays stationary, so a step updates only `clip` and `fade`.
+//! - Translating marquees (`slide/marquee.rs`, a sideways `LoopSpec::slide` child inside a
+//!   stationary clipped / `clip_fade` viewport): `clip` and `fade` stay stationary, and
+//!   `loop_step` shifts the recorded subtree's instances in place by the exact snapped horizontal
+//!   device-pixel delta.
+//!
+//! Any step that would enter a flat `Easing::Piecewise` dwell segment, show or hide a node or
+//! glyph, cross the text-rounding origin, or otherwise change what an ordinary paint emits
+//! returns `Err` so the host runs an ordinary frame.
 
 use std::ops::Range;
 
 use super::*;
 
+#[path = "slide/marquee.rs"]
+mod marquee;
+
 pub(in crate::runtime) struct Slide {
     pub(super) window: usize,
-    pub(super) counter: usize,
-    /// One past the window's subtree, in node order.
+    /// One past the recorded subtree, in node order.
     pub(super) end: usize,
     pub(super) instances: Range<usize>,
-    /// The window's anchor (`Anchor`: a rect in points, its ancestors' scale applied, at a slide
-    /// offset), the offset this paint drew it at, and that offset with its child's, which cancels it.
-    rect: [f32; 4],
-    offset: [f32; 2],
-    /// Its top and bottom (pixels), snapped as a still box's.
-    y: [f32; 2],
+    /// The slide offset this paint drew `window` at (points).
     painted: [f32; 2],
-    net: [f32; 2],
-    /// The rect's points per offset point (an ancestor's scale), and the display scale.
-    k: f32,
+    /// Display scale.
     s: f32,
-    /// Its laid-out size on the grid, which paint lands a rect's size on.
-    size: [f32; 2],
-    /// The clip, fade widths and fade origins it inherits, and its own fade widths (pixels).
+    /// Outer clip, fade widths, and fade origins (`Counter`), or stationary inherited clip/fade (`Marquee`).
     outer: [[f32; 4]; 3],
-    own: [f32; 4],
     vp: [f32; 4],
-    /// Each node under it: where it showed (pixels) and whether it did.
-    shown: Vec<([f32; 4], bool)>,
-    /// Each glyph under it (x0, y0, x1, y1) and whether it drew.
-    pub(super) glyphs: Vec<([f32; 4], bool)>,
-    /// Its instances are what this record says they are: checked on the first step.
+    /// Range into `CyclePaint::slide_shown`: `(drawn_px, was_seen)` per tracked node.
+    shown: Range<usize>,
+    /// Range into `CyclePaint::slide_glyphs`: `(quad_px, drew)` per visited glyph.
+    pub(super) glyphs: Range<usize>,
+    /// Its instances match this record: verified once on the first step after paint.
     checked: Option<bool>,
+    kind: SlideKind,
 }
 
-/// What a step draws the window's instances with: their clip and packed fade.
-type Pose = ([f32; 4], [u32; 4]);
+enum SlideKind {
+    Counter {
+        counter: usize,
+        /// The window's anchor rect (points, ancestors' scale applied) at `offset`.
+        rect: [f32; 4],
+        offset: [f32; 2],
+        /// Its top and bottom (pixels), snapped as a still box's.
+        y: [f32; 2],
+        /// Sum of window and counter offsets at paint time, which cancels to keep content still.
+        net: [f32; 2],
+        /// Points of rect per offset point (an ancestor's scale).
+        k: f32,
+        /// Laid-out size on the grid, which paint lands a rect's size on.
+        size: [f32; 2],
+        /// Its own fade widths (pixels).
+        own: [f32; 4],
+    },
+    Marquee {
+        /// Whole-pixel snap `(painted[0] * s + 0.5).floor()` emitted during ordinary paint.
+        painted_snap: f32,
+        /// Whole-pixel snap currently reflected in `RuntimeCore::instances`.
+        applied_snap: f32,
+        /// Packed fade of boxes under the stationary viewport (`pack_fade(fade, origin, clip)`).
+        fade_exact: [u32; 4],
+        /// Packed fade used by cached text quads (`pack_fade(fade, clip, clip)`).
+        fade_text: [u32; 4],
+    },
+}
+
+impl Slide {
+    /// How many `MotionState` loop tracks this record accounts for.
+    #[inline]
+    pub(super) fn loop_count(&self) -> usize {
+        match self.kind {
+            SlideKind::Counter { .. } => 2,
+            SlideKind::Marquee { .. } => 1,
+        }
+    }
+
+    /// Whether node index `i` is driven by this slide record.
+    #[inline]
+    pub(super) fn owns_node(&self, i: usize) -> bool {
+        match self.kind {
+            SlideKind::Counter { counter, .. } => self.window == i || counter == i,
+            SlideKind::Marquee { .. } => self.window == i,
+        }
+    }
+}
+
+/// What a step writes into a `Slide`'s instances.
+#[derive(Clone, Copy)]
+pub(super) enum SlidePose {
+    Counter([f32; 4], [u32; 4]),
+    Marquee(f32),
+}
 
 /// Where a sliding window is posed from, kept across paints while its laid-out place holds: its
 /// rect (points) at a slide offset, and the rect's points per offset point, scale and grid size.
@@ -88,14 +138,28 @@ pub(super) fn subtree_end(nodes: &[Node], i: usize) -> usize {
 }
 
 fn slides(spec: Option<&rune_motion::LoopSpec>) -> bool {
-    matches!(spec.map(|l| l.kind), Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. }))
+    matches!(
+        spec.map(|l| l.kind),
+        Some(
+            rune_motion::LoopKind::Slide { .. }
+                | rune_motion::LoopKind::SlideEased { .. }
+                | rune_motion::LoopKind::SlidePaced { .. }
+        )
+    )
 }
 
 /// A slide that moves only sideways. Text paints only the lines in its clip's band, plus two ems
 /// either side (`content.rs`), so a window moving up or down could uncover a line paint never
 /// drew, which no step can draw.
 fn sideways(spec: Option<&rune_motion::LoopSpec>) -> bool {
-    matches!(spec.map(|l| l.kind), Some(rune_motion::LoopKind::Slide { from, to } | rune_motion::LoopKind::SlideEased { from, to, .. }) if from[1] == 0.0 && to[1] == 0.0)
+    matches!(
+        spec.map(|l| l.kind),
+        Some(
+            rune_motion::LoopKind::Slide { from, to }
+                | rune_motion::LoopKind::SlideEased { from, to, .. }
+                | rune_motion::LoopKind::SlidePaced { from, to, .. }
+        ) if from[1] == 0.0 && to[1] == 0.0
+    )
 }
 
 /// Paint's test for whether a box at `r` (x0, y0, x1, y1) under `clip` shows (`build`).
@@ -219,27 +283,31 @@ impl paint_state::PaintState {
         let (ow, oc) = (off(i), off(counter));
         // Posed from its anchor (`slide_anchor`, this paint's), else from this paint's own rect.
         let (rect, offset, y) = match self.keep.cycles.anchor { Some((j, a)) if j == i => (a.rect, a.offset, a.y), _ => (rect, [ow.x, ow.y], [r[1], r[3]]) };
+        let c = &mut self.keep.cycles;
+        let glyph_start = c.slide_glyphs.len();
+        let shown_start = c.slide_shown.len();
         let slide = Slide {
             window: i,
-            counter,
             end,
             instances: instances_len..instances_len,
-            rect,
-            offset,
-            y,
             painted: [ow.x, ow.y],
-            net: [ow.x + oc.x, ow.y + oc.y],
-            k,
             s,
-            size: [grid(n.local.w, s), grid(n.local.h, s)],
             outer,
-            own: f.map(|v| v * sc * s),
             vp,
-            shown: Vec::new(),
-            glyphs: Vec::new(),
+            shown: shown_start..shown_start,
+            glyphs: glyph_start..glyph_start,
             checked: None,
+            kind: SlideKind::Counter {
+                counter,
+                rect,
+                offset,
+                y,
+                net: [ow.x + oc.x, ow.y + oc.y],
+                k,
+                size: [grid(n.local.w, s), grid(n.local.h, s)],
+                own: f.map(|v| v * sc * s),
+            },
         };
-        let c = &mut self.keep.cycles;
         c.open = Some(c.slides.len());
         c.slides.push(slide);
     }
@@ -296,29 +364,40 @@ impl paint_state::PaintState {
     pub(super) fn close_slide(&mut self, len: usize, s: f32) {
         let Some(k) = self.keep.cycles.open.take() else { return };
         let (drawn, seen) = (&self.drawn, &self.seen);
-        let sl = &mut self.keep.cycles.slides[k];
+        let c = &mut self.keep.cycles;
+        let sl = &mut c.slides[k];
         sl.instances.end = len;
-        sl.shown = (sl.window + 1..sl.end)
-            .map(|j| (drawn.get(j).map_or([0.0; 4], |d| [d[0] * s, d[1] * s, (d[0] + d[2]) * s, (d[1] + d[3]) * s]), seen.get(j).copied().unwrap_or(false)))
-            .collect();
+        let shown_start = c.slide_shown.len();
+        let first = match sl.kind {
+            SlideKind::Counter { .. } => sl.window + 1,
+            SlideKind::Marquee { .. } => sl.window,
+        };
+        for j in first..sl.end {
+            let at = drawn.get(j).map_or([0.0; 4], |d| [d[0] * s, d[1] * s, (d[0] + d[2]) * s, (d[1] + d[3]) * s]);
+            c.slide_shown.push((at, seen.get(j).copied().unwrap_or(false)));
+        }
+        sl.shown = shown_start..c.slide_shown.len();
     }
 
-    /// Where window `sl` would clip and fade its content with its own offset at `ow` (points):
-    /// None when the step can't move it alone (the content would move, or something under it
-    /// would show or hide, or a glyph draw or not).
-    fn slide_pose(sl: &Slide, ow: [f32; 2]) -> Option<Pose> {
-        let r = posed(sl.rect, sl.offset, sl.k, sl.s, sl.size, sl.y, ow);
+    fn counter_pose(
+        sl: &Slide,
+        shown: &[([f32; 4], bool)],
+        glyphs: &[([f32; 4], bool)],
+        ow: [f32; 2],
+    ) -> Option<([f32; 4], [u32; 4])> {
+        let SlideKind::Counter { rect, offset, y, k, size, own, .. } = sl.kind else { return None };
+        let r = posed(rect, offset, k, sl.s, size, y, ow);
         if !shows([r[0], r[1], r[2].max(r[0]), r[3].max(r[1])], sl.outer[0], sl.vp) { return None; }
         let clip = intersect(r, sl.outer[0]);
         let (mut fade, mut origin) = (sl.outer[1], sl.outer[2]);
-        inherit_fade(&mut fade, &mut origin, r, sl.own);
-        if sl.shown.iter().any(|&(at, was)| shows(at, clip, sl.vp) != was) { return None; }
-        if sl.glyphs.iter().any(|&(q, drew)| (q[1] > clip[3] || q[3] < clip[1] || q[0] > clip[2] || q[2] < clip[0]) == drew) { return None; }
+        inherit_fade(&mut fade, &mut origin, r, own);
+        if shown[sl.shown.clone()].iter().any(|&(at, was)| shows(at, clip, sl.vp) != was) { return None; }
+        if glyphs[sl.glyphs.clone()].iter().any(|&(q, drew)| (q[1] > clip[3] || q[3] < clip[1] || q[0] > clip[2] || q[2] < clip[0]) == drew) { return None; }
         Some((clip, crate::render::pack_fade(fade, origin, clip)))
     }
 
-    /// The pose each window's instances take at the loops' offsets at animation time `t`, or
-    /// why a step can't draw one of them.
+    /// Computes each recorded slide's pose at animation time `t` into `CyclePaint::slide_poses`,
+    /// reusing its buffer with zero allocations in steady state.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn slide_poses(
         &mut self,
@@ -329,51 +408,132 @@ impl paint_state::PaintState {
         now_t: f64,
         reduced_motion: bool,
         t: f64,
-    ) -> Result<Vec<Pose>, &'static str> {
-        let at = |j: usize| -> Option<[f32; 2]> {
+    ) -> Result<(), &'static str> {
+        let at = |j: usize| -> Result<[f32; 2], &'static str> {
             let n = &nodes[j];
             let store = scene.store();
             let time = store.node_time(n.id) + (t - now_t) * f64::from(store.node_time_scale(n.id));
-            if !motion.loop_active(n.id, time) { return None; }
-            let [x, y] = motion.loop_offset(n.id, time, reduced_motion)?;
-            Some([x * n.local.w, y * n.local.h])
+            if !motion.loop_active(n.id, time) {
+                return Err("a slide stopped");
+            }
+            if motion.loop_track(n.id).is_some_and(|tr| tr.dwell_remaining(time).is_some()) {
+                return Err("a slide dwelling");
+            }
+            let [x, y] = motion.loop_offset(n.id, time, reduced_motion).ok_or("a slide stopped")?;
+            Ok([x * n.local.w, y * n.local.h])
         };
-        let mut poses = Vec::with_capacity(self.keep.cycles.slides.len());
-        for k in 0..self.keep.cycles.slides.len() {
-            if !self.slide_checked(k, instances) { return Err("a slide drew otherwise"); }
-            let sl = &self.keep.cycles.slides[k];
-            let (ow, oc) = at(sl.window).zip(at(sl.counter)).ok_or("a slide stopped")?;
-            // The content holds still only while the two offsets cancel as they did.
-            if (ow[0] + oc[0] - sl.net[0]).abs() > 1e-3 || (ow[1] + oc[1] - sl.net[1]).abs() > 1e-3 { return Err("a slide's content moves"); }
-            poses.push(Self::slide_pose(sl, ow).ok_or("a slide shows or hides something")?);
+        let count = self.keep.cycles.slides.len();
+        self.keep.cycles.slide_poses.clear();
+        for k in 0..count {
+            if !self.slide_checked(k, instances) {
+                return Err("a slide drew otherwise");
+            }
+            let c = &self.keep.cycles;
+            let sl = &c.slides[k];
+            let pose = match sl.kind {
+                SlideKind::Counter { counter, net, .. } => {
+                    let ow = at(sl.window)?;
+                    let oc = at(counter)?;
+                    if (ow[0] + oc[0] - net[0]).abs() > 1e-3 || (ow[1] + oc[1] - net[1]).abs() > 1e-3 {
+                        return Err("a slide's content moves");
+                    }
+                    let (clip, fade) = Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, ow)
+                        .ok_or("a slide shows or hides something")?;
+                    SlidePose::Counter(clip, fade)
+                }
+                SlideKind::Marquee { .. } => {
+                    let ow = at(sl.window)?;
+                    SlidePose::Marquee(marquee::pose(sl, &c.slide_shown, &c.slide_glyphs, ow)?)
+                }
+            };
+            self.keep.cycles.slide_poses.push(pose);
         }
-        Ok(poses)
+        Ok(())
     }
 
-    /// Window `k`'s instances are what its record says: the pose it was painted at, the glyphs
-    /// it drew, no layer. Asked once a paint.
+    /// Slide `k`'s instances are what its record says: verified once per paint.
     fn slide_checked(&mut self, k: usize, instances: &[Instance]) -> bool {
-        let sl = &self.keep.cycles.slides[k];
+        let c = &self.keep.cycles;
+        let sl = &c.slides[k];
         if let Some(ok) = sl.checked { return ok; }
         let range = sl.instances.clone();
-        let ok = range.end <= instances.len() && Self::slide_pose(sl, sl.painted).is_some_and(|(clip, fade)| {
-            let here = &instances[range.clone()];
-            here.iter().all(|q| q.clip == clip && q.fade == fade && q.params[1] != crate::render::KIND_LAYER && q.params[1] != crate::render::KIND_LAYER_END)
-                && here.iter().filter(|q| q.params[1] == KIND_GLYPH).count() == sl.glyphs.iter().filter(|g| g.1).count()
-        });
+        let ok = range.end <= instances.len() && match sl.kind {
+            SlideKind::Counter { .. } => {
+                Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, sl.painted).is_some_and(|(clip, fade)| {
+                    let here = &instances[range.clone()];
+                    here.iter().all(|q| q.clip == clip && q.fade == fade && q.params[1] != crate::render::KIND_LAYER && q.params[1] != crate::render::KIND_LAYER_END)
+                        && here.iter().filter(|q| q.params[1] == KIND_GLYPH).count() == c.slide_glyphs[sl.glyphs.clone()].iter().filter(|g| g.1).count()
+                })
+            }
+            SlideKind::Marquee { fade_exact, fade_text, .. } => {
+                marquee::checked(sl, &instances[range], &c.slide_glyphs[sl.glyphs.clone()], fade_exact, fade_text)
+            }
+        };
         self.keep.cycles.slides[k].checked = Some(ok);
         ok
     }
 
-    /// Draws each window's instances at its pose; returns the instances it wrote.
-    pub(super) fn apply_slides(&self, poses: &[Pose], instances: &mut [Instance], patched: &mut Vec<u32>) {
-        for (sl, &(clip, fade)) in self.keep.cycles.slides.iter().zip(poses) {
-            for at in sl.instances.clone() {
-                let q = &mut instances[at];
-                q.clip = clip;
-                q.fade = fade;
-                patched.push(at as u32);
+    /// Writes each slide's computed pose into `predicted` for `RUNE_LOOP_CHECK=1`.
+    pub(super) fn predict_slides(&self, predicted: &mut [Instance]) {
+        let c = &self.keep.cycles;
+        for (sl, &pose) in c.slides.iter().zip(&c.slide_poses) {
+            match (pose, &sl.kind) {
+                (SlidePose::Counter(clip, fade), SlideKind::Counter { .. }) => {
+                    for q in &mut predicted[sl.instances.clone()] {
+                        q.clip = clip;
+                        q.fade = fade;
+                    }
+                }
+                (SlidePose::Marquee(target_snap), SlideKind::Marquee { applied_snap, .. }) => {
+                    let step_dx = target_snap - *applied_snap;
+                    if step_dx != 0.0 {
+                        for q in &mut predicted[sl.instances.clone()] {
+                            q.translate_geometry(step_dx, 0.0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Applies each slide's computed pose into `instances` and appends patched indices.
+    pub(super) fn apply_slides(&mut self, instances: &mut [Instance], patched: &mut Vec<u32>) {
+        let keep = &mut self.keep;
+        let c = &mut keep.cycles;
+        for (sl, &pose) in c.slides.iter_mut().zip(&c.slide_poses) {
+            match (pose, &mut sl.kind) {
+                (SlidePose::Counter(clip, fade), SlideKind::Counter { .. }) => {
+                    for at in sl.instances.clone() {
+                        let q = &mut instances[at];
+                        q.clip = clip;
+                        q.fade = fade;
+                        patched.push(at as u32);
+                    }
+                }
+                (SlidePose::Marquee(target_snap), SlideKind::Marquee { applied_snap, .. }) => {
+                    let step_dx = target_snap - *applied_snap;
+                    if step_dx != 0.0 {
+                        for at in sl.instances.clone() {
+                            instances[at].translate_geometry(step_dx, 0.0);
+                            patched.push(at as u32);
+                        }
+                        *applied_snap = target_snap;
+                        // Prevent the next ordinary frame's `PaintKeep` from copying instances that
+                        // `loop_step` shifted in place if the marquee wraps back to the painted pose.
+                        if let Some(recs) = keep.recs.get_mut(sl.window..sl.end) {
+                            for rec in recs {
+                                rec.keep = false;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "slide_tests.rs"]
+mod tests;

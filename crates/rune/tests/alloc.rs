@@ -523,3 +523,35 @@ fn derived_warm_hits_allocate_nothing() {
         assert_eq!(allocs() - before, 0, "cache hit with an enclosing recorder");
     });
 }
+
+#[test]
+fn marquee_steady_frames_allocate_nothing() {
+    use rune::{Color, Easing, LoopSpec, el, row};
+    fn marquee_view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = LoopSpec::slide(8.0, [0.0, 0.0], [-0.5, 0.0]).easing(Easing::LINEAR).fps(30.0);
+        el().size(320.0, 48.0).child(
+            el().absolute(32.0, 12.0)
+                .size(200.0, 24.0)
+                .clip_fade(12.0, 0.0, 12.0, 0.0)
+                .child(
+                    row()
+                        .w(360.0)
+                        .h(24.0)
+                        .gap(12.0)
+                        .looping(spec)
+                        .child(el().size(48.0, 16.0).fill(Color::WHITE))
+                        .child(text("Steady marquee").color(Color::WHITE))
+                        .child(el().size(48.0, 16.0).fill(Color::WHITE)),
+                ),
+        )
+    }
+    let mut rt = Runtime::new((), marquee_view, (320.0, 48.0), Env::new(true, 2.0));
+    for _ in 0..8 {
+        assert!(!rt.frame(1.0 / 30.0));
+    }
+    let before = allocs();
+    for _ in 0..30 {
+        assert!(!rt.frame(1.0 / 30.0));
+    }
+    assert_eq!(allocs() - before, 0, "steady marquee presentation frames must allocate nothing");
+}

@@ -429,6 +429,7 @@ impl RuntimeCore {
                     self_contained = true;
                 }
             }
+            let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree.nodes, &self.motion, self.reduced_motion, i);
             if !self_contained
                 && can_snap
                 && !is_flight
@@ -436,7 +437,7 @@ impl RuntimeCore {
                 && pcold.snap_layer == 0
                 && (pinh.scale - 1.0).abs() <= 1e-5
                 && pcold.anchor == pcold.anchor_to
-                && n.looping.is_none()
+                && (n.looping.is_none() || marquee_snap)
                 && let Some(off_now) = self.scene.get(n.id, prop::OFFSET)
             {
                 let off_anim = self.scene.store().is_animating(n.id, prop::OFFSET);
@@ -502,7 +503,7 @@ impl RuntimeCore {
             let (mut r, snap_rest) = if !snaps {
                 (r_paint_exact, None)
             } else if rest.is_none() && !press_gliding && frac_rest_edges.is_none() && unscaled {
-                self.paint.pixel_snap.at_rest(n.id, r_paint_exact, rigid, pcold.snap_parent)
+                self.paint.pixel_snap.at_rest(n.id, r_paint_exact, rigid, pcold.snap_parent.filter(|_| !marquee_snap))
             } else {
                 let growth_row = self.paint.row_h[i] >= 0.0;
                 let mut frac_applied = false;
@@ -540,7 +541,7 @@ impl RuntimeCore {
                     off_d_now,
                     parent_off_shift,
                 };
-                self.paint.pixel_snap.snapped(n.id, motion, (r_paint_exact, raw), snap_ctx, (snap_layer, sc), pcold.snap_parent)
+                self.paint.pixel_snap.snapped(n.id, motion, (r_paint_exact, raw), snap_ctx, (snap_layer, sc), pcold.snap_parent.filter(|_| !marquee_snap))
             };
             let hairline_alpha = if n.vis.cold.get().is_some_and(|c| c.hairline) {
                 let (hr, a) = pixel_snap::hairline(r, r_paint_exact);
@@ -655,7 +656,7 @@ impl RuntimeCore {
 
             // A slide may sweep wholly outside its clip; judge visibility at its resting place.
             let home = match n.looping.as_ref().map(|l| l.kind) {
-                Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. }) => {
+                Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
                     let o = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
                     [r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s]
                 }
@@ -749,6 +750,11 @@ impl RuntimeCore {
             } else {
                 [r_paint_exact[0] / s, r_paint_exact[1] / s]
             };
+            if marquee_snap {
+                let mq_ok = can_snap && !snap_disabled && !gliding && !isolate && !skip_paint && !in_cache && unscaled && own_offset_snapped && node_turn.is_none();
+                let key_ix = self.tree.has_above.then(|| self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen())).flatten();
+                self.paint.note_marquee(&self.tree.nodes, (self.tree.has_above, key_ix), &self.motion, &self.scene, self.instances.len(), s, self.viewport, &pinh, &pcold, i, mq_ok, [clip, fade, fade_origin]);
+            }
             let (faded_slot, text_start) = if painted {
                 self.paint_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, raw_edges,

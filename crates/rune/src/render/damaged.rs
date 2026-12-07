@@ -488,6 +488,9 @@ impl Renderer {
         );
         // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
         if rects.is_empty() { rects.push([0, 0, 1, 1]); }
+        if patched.iter().any(|&i| { let (a, b) = (&held[i as usize], &instances[i as usize]); a.rect != b.rect || a.clip != b.clip }) {
+            lock(&self.damage).loop_units = None;
+        }
         let units = self.cached_by_paint((paint, size), |d| &mut d.loop_units, || units(instances, size).map(std::sync::Arc::new))?;
         let rect_count = rects.len().min(MAX_RECTS);
         let mut draw = [[0u32; 4]; MAX_RECTS];

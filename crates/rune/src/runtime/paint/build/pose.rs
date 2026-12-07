@@ -552,16 +552,35 @@ impl crate::runtime::tracks::MotionState {
         if let Some(track) = self.loop_track(node_id).copied() {
             let node_k = scene.store().node_time_scale(node_id) as f64;
             let wall_clock = matches!(track.spec().kind, rune_motion::LoopKind::OpacityCycle(_));
-            if let Some(dt) = track.frame_interval().filter(|_| track.active(lnow)) {
-                if wall_clock || (time_scale > 0.0 && node_k > 0.0) {
+            let active = track.active(lnow);
+            let running = time_scale > 0.0 && node_k > 0.0;
+            let armed_dwell = if active && running && let Some(rem) = track.dwell_remaining(lnow) {
+                let window_rem = rem / node_k;
+                let window_wake = now + window_rem;
+                let wall_rem = window_rem / f64::from(time_scale);
+                let wake = clock + wall_rem;
+                if wall_rem.is_finite() && wall_rem > 0.0 && window_wake.is_finite() && wake.is_finite() && wake > clock && window_wake > now {
+                    paint.note_cycle_other_deadline();
+                    self.arm_loop_wake(wake, window_wake);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if armed_dwell {
+                // Single timer wake at the end of the flat `Easing::Piecewise` dwell segment.
+            } else if let Some(dt) = track.frame_interval().filter(|_| active) {
+                if wall_clock || running {
                     *ambient = Some(ambient.map_or(dt as f32, |a| a.min(dt as f32)));
                     let wake = clock + dt;
                     self.arm_loop_wake(wake, now + dt * time_scale as f64);
                 }
-            } else if time_scale > 0.0 && node_k > 0.0 {
-                self.mark_loops_active(track.active(lnow));
+            } else if running {
+                self.mark_loops_active(active);
             }
-            if time_scale > 0.0 && node_k > 0.0 && let Some(start) = track.pending_start(lnow) {
+            if running && let Some(start) = track.pending_start(lnow) {
                 let window_start = now + (start - lnow) / node_k;
                 paint.note_cycle_other_deadline();
                 let wake = clock + (window_start - now) / time_scale as f64;
