@@ -52,6 +52,8 @@ mod render;
 mod tree;
 mod view;
 mod window;
+#[cfg(test)]
+mod custom_tests;
 
 pub use rune_headless::table::SortDir;
 pub use tree::TableRowNesting;
