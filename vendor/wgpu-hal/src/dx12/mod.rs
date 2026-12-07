@@ -2214,14 +2214,18 @@ impl crate::Queue for Queue {
 
         {
             profiling::scope!("ID3D12CommandQueue::ExecuteCommandLists");
+            // SAFETY: every entry in `temp_lists` is a live, closed `ID3D12CommandList` cloned
+            // from `command_buffers`, and `ExecuteCommandLists` reads the pointer array
+            // synchronously during the call.
             unsafe { self.raw.ExecuteCommandLists(&temp_lists) }
         }
 
-        // Rune: per the D3D12 spec, `ExecuteCommandLists` reads `ppCommandLists` synchronously
-        // during the call and takes internal runtime/queue ownership for GPU execution. The
-        // caller's `command_buffers` slice still owns a live ref for every list, so dropping our
-        // temporary clones here only decrements refcount from >= 2 to >= 1 (safe even on a
-        // removed WARP device) and prevents pinning a recreated `ID3D12CommandAllocator`.
+        // Rune: `ExecuteCommandLists` reads the pointer array synchronously during the call;
+        // `command_buffers` holds a live `CommandBuffer::raw` reference across `submit()` (so
+        // dropping the `temp_lists` clones only steps refcount `>= 2 -> >= 1`, safe even on a
+        // removed WARP device), and `wgpu-hal`'s lifetime contract keeps the lists and allocator
+        // alive until GPU fence completion. Clearing here prevents pinning a recreated
+        // `ID3D12CommandAllocator` across idle pauses.
         clear_temp_lists(&mut temp_lists);
 
         if let Err(err) =

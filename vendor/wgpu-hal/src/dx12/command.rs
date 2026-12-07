@@ -2584,7 +2584,7 @@ mod allocator_trim_tests {
         assert!(lists.is_empty());
         assert_eq!(lists.capacity(), mid_cap);
 
-        // Hysteresis holds capacity while usage is above cap / 4 (32 * 4 == 128).
+        // Hysteresis holds capacity while usage is at or above cap / 4 (32 * 4 == 128).
         lists.resize_with(32, || None);
         super::super::clear_temp_lists(&mut lists);
         assert!(lists.is_empty());
@@ -2638,32 +2638,41 @@ mod allocator_trim_tests {
             let refs: Vec<&super::super::CommandBuffer> = buffers.iter().collect();
             *fence_value += 1;
             // SAFETY: all command buffers belong to `open.device` and are closed.
-            unsafe {
-                open.queue
-                    .submit(&refs, &[], (&fence, *fence_value))
-                    .unwrap();
+            let submit_res = unsafe { open.queue.submit(&refs, &[], (&fence, *fence_value)) };
+            // Capture `temp_lists` state immediately after `submit` returns (before waiting for
+            // the GPU or submitting another frame), then wait for GPU idle before asserting so a
+            // failing assertion never unwinds and drops live buffers, fence, or encoder while GPU
+            // work is still in flight.
+            let (was_empty, cap_after) = {
+                let guard = open.queue.temp_lists.lock();
+                (guard.is_empty(), guard.capacity())
+            };
+            // SAFETY: queue is live and idle wait retires all submitted command buffers (or drains
+            // WARP markers and marks `drain` removed on `DeviceError::Lost`).
+            let wait_res = unsafe { open.queue.wait_for_idle() };
+            if wait_res.is_ok() || open.queue.drain.is_removed() {
+                // SAFETY: GPU execution has completed (or `drain.is_removed()` keeps lists parked
+                // without resetting the allocator) and all recorded buffers are returned.
+                unsafe { encoder.reset_all(buffers.into_iter()) };
             }
-            // `temp_lists` must drop all cloned COM refs immediately after `submit` returns,
-            // before waiting for the GPU or submitting another frame.
+            assert!(submit_res.is_ok(), "Queue::submit failed: {submit_res:?}");
+            assert!(wait_res.is_ok(), "Queue::wait_for_idle failed: {wait_res:?}");
             assert!(
-                open.queue.temp_lists.lock().is_empty(),
+                was_empty,
                 "Queue::temp_lists must be empty right after ExecuteCommandLists returns"
             );
-            // SAFETY: queue is live and idle wait retires all submitted command buffers.
-            unsafe { open.queue.wait_for_idle() }.unwrap();
-            // SAFETY: GPU execution has completed and all buffers are returned.
-            unsafe { encoder.reset_all(buffers.into_iter()) };
+            cap_after
         };
 
         let floor = super::super::TEMP_LISTS_RETAIN_CAPACITY;
         let spike_lists = floor + 16;
         let initial_ptr = encoder.allocator.as_raw();
-        submit_and_reset(&mut encoder, spike_lists, &mut fence_value);
-        assert!(open.queue.temp_lists.lock().capacity() >= spike_lists);
+        let spike_cap = submit_and_reset(&mut encoder, spike_lists, &mut fence_value);
+        assert!(spike_cap >= spike_lists);
 
         // Next small submit clears and shrinks `temp_lists` capacity back to `floor`.
-        submit_and_reset(&mut encoder, 1, &mut fence_value);
-        assert!(open.queue.temp_lists.lock().capacity() <= floor);
+        let shrunk_cap = submit_and_reset(&mut encoder, 1, &mut fence_value);
+        assert!(shrunk_cap <= floor);
 
         // Complete cooldown across submitted frames so the final frame recreates the allocator
         // with zero `ID3D12CommandList` refs left in `Queue::temp_lists`.
@@ -2684,11 +2693,12 @@ mod allocator_trim_tests {
         fence_value += 1;
         // SAFETY: `buf` is closed and owned by this test; `drain` is marked removed.
         let err = unsafe { open.queue.submit(&[&buf], &[], (&fence, fence_value)) };
-        assert!(matches!(err, Err(crate::DeviceError::Lost)));
-        assert!(open.queue.temp_lists.lock().is_empty());
+        let empty_after_lost = open.queue.temp_lists.lock().is_empty();
         // SAFETY: `buf` was never submitted after removal.
         unsafe { encoder.reset_all(core::iter::once(buf)) };
         // SAFETY: fence is no longer referenced by any submission.
         unsafe { open.device.destroy_fence(fence) };
+        assert!(matches!(err, Err(crate::DeviceError::Lost)));
+        assert!(empty_after_lost);
     }
 }

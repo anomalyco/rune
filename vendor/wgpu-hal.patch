@@ -32,7 +32,7 @@ index 621eea4..fd5a64e 100644
          })
      }
 diff --git a/src/dx12/command.rs b/src/dx12/command.rs
-index 9e90e26..ffd8251 100644
+index 9e90e26..28daf46 100644
 --- a/src/dx12/command.rs
 +++ b/src/dx12/command.rs
 @@ -19,6 +19,168 @@ use crate::{
@@ -586,7 +586,7 @@ index 9e90e26..ffd8251 100644
              .dispatch;
          unsafe {
              self.list.as_ref().unwrap().ExecuteIndirect(
-@@ -1866,3 +2172,523 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1866,3 +2172,533 @@ impl crate::CommandEncoder for super::CommandEncoder {
          unreachable!("Ray tracing pipelines not supported")
      }
  }
@@ -1002,7 +1002,7 @@ index 9e90e26..ffd8251 100644
 +        assert!(lists.is_empty());
 +        assert_eq!(lists.capacity(), mid_cap);
 +
-+        // Hysteresis holds capacity while usage is above cap / 4 (32 * 4 == 128).
++        // Hysteresis holds capacity while usage is at or above cap / 4 (32 * 4 == 128).
 +        lists.resize_with(32, || None);
 +        super::super::clear_temp_lists(&mut lists);
 +        assert!(lists.is_empty());
@@ -1056,32 +1056,41 @@ index 9e90e26..ffd8251 100644
 +            let refs: Vec<&super::super::CommandBuffer> = buffers.iter().collect();
 +            *fence_value += 1;
 +            // SAFETY: all command buffers belong to `open.device` and are closed.
-+            unsafe {
-+                open.queue
-+                    .submit(&refs, &[], (&fence, *fence_value))
-+                    .unwrap();
++            let submit_res = unsafe { open.queue.submit(&refs, &[], (&fence, *fence_value)) };
++            // Capture `temp_lists` state immediately after `submit` returns (before waiting for
++            // the GPU or submitting another frame), then wait for GPU idle before asserting so a
++            // failing assertion never unwinds and drops live buffers, fence, or encoder while GPU
++            // work is still in flight.
++            let (was_empty, cap_after) = {
++                let guard = open.queue.temp_lists.lock();
++                (guard.is_empty(), guard.capacity())
++            };
++            // SAFETY: queue is live and idle wait retires all submitted command buffers (or drains
++            // WARP markers and marks `drain` removed on `DeviceError::Lost`).
++            let wait_res = unsafe { open.queue.wait_for_idle() };
++            if wait_res.is_ok() || open.queue.drain.is_removed() {
++                // SAFETY: GPU execution has completed (or `drain.is_removed()` keeps lists parked
++                // without resetting the allocator) and all recorded buffers are returned.
++                unsafe { encoder.reset_all(buffers.into_iter()) };
 +            }
-+            // `temp_lists` must drop all cloned COM refs immediately after `submit` returns,
-+            // before waiting for the GPU or submitting another frame.
++            assert!(submit_res.is_ok(), "Queue::submit failed: {submit_res:?}");
++            assert!(wait_res.is_ok(), "Queue::wait_for_idle failed: {wait_res:?}");
 +            assert!(
-+                open.queue.temp_lists.lock().is_empty(),
++                was_empty,
 +                "Queue::temp_lists must be empty right after ExecuteCommandLists returns"
 +            );
-+            // SAFETY: queue is live and idle wait retires all submitted command buffers.
-+            unsafe { open.queue.wait_for_idle() }.unwrap();
-+            // SAFETY: GPU execution has completed and all buffers are returned.
-+            unsafe { encoder.reset_all(buffers.into_iter()) };
++            cap_after
 +        };
 +
 +        let floor = super::super::TEMP_LISTS_RETAIN_CAPACITY;
 +        let spike_lists = floor + 16;
 +        let initial_ptr = encoder.allocator.as_raw();
-+        submit_and_reset(&mut encoder, spike_lists, &mut fence_value);
-+        assert!(open.queue.temp_lists.lock().capacity() >= spike_lists);
++        let spike_cap = submit_and_reset(&mut encoder, spike_lists, &mut fence_value);
++        assert!(spike_cap >= spike_lists);
 +
 +        // Next small submit clears and shrinks `temp_lists` capacity back to `floor`.
-+        submit_and_reset(&mut encoder, 1, &mut fence_value);
-+        assert!(open.queue.temp_lists.lock().capacity() <= floor);
++        let shrunk_cap = submit_and_reset(&mut encoder, 1, &mut fence_value);
++        assert!(shrunk_cap <= floor);
 +
 +        // Complete cooldown across submitted frames so the final frame recreates the allocator
 +        // with zero `ID3D12CommandList` refs left in `Queue::temp_lists`.
@@ -1102,12 +1111,13 @@ index 9e90e26..ffd8251 100644
 +        fence_value += 1;
 +        // SAFETY: `buf` is closed and owned by this test; `drain` is marked removed.
 +        let err = unsafe { open.queue.submit(&[&buf], &[], (&fence, fence_value)) };
-+        assert!(matches!(err, Err(crate::DeviceError::Lost)));
-+        assert!(open.queue.temp_lists.lock().is_empty());
++        let empty_after_lost = open.queue.temp_lists.lock().is_empty();
 +        // SAFETY: `buf` was never submitted after removal.
 +        unsafe { encoder.reset_all(core::iter::once(buf)) };
 +        // SAFETY: fence is no longer referenced by any submission.
 +        unsafe { open.device.destroy_fence(fence) };
++        assert!(matches!(err, Err(crate::DeviceError::Lost)));
++        assert!(empty_after_lost);
 +    }
 +}
 diff --git a/src/dx12/dcomp.rs b/src/dx12/dcomp.rs
@@ -1585,7 +1595,7 @@ index fdb63bc..62e0a77 100644
 +    }
 +}
 diff --git a/src/dx12/mod.rs b/src/dx12/mod.rs
-index 285d635..eacb518 100644
+index 285d635..67e5ef4 100644
 --- a/src/dx12/mod.rs
 +++ b/src/dx12/mod.rs
 @@ -92,7 +92,7 @@ mod suballocation;
@@ -2173,7 +2183,7 @@ index 285d635..eacb518 100644
          // Drain caller-staged waits before ExecuteCommandLists so the
          // GPU queue blocks on each foreign signal before running our
          // command lists. D3D12 queue commands are FIFO - Wait calls
-@@ -1790,25 +2188,64 @@ impl crate::Queue for Queue {
+@@ -1790,25 +2188,68 @@ impl crate::Queue for Queue {
          {
              let mut waits = self.pending_waits.lock();
              for (fence, value) in waits.drain(..) {
@@ -2204,16 +2214,20 @@ index 285d635..eacb518 100644
 +
          {
              profiling::scope!("ID3D12CommandQueue::ExecuteCommandLists");
++            // SAFETY: every entry in `temp_lists` is a live, closed `ID3D12CommandList` cloned
++            // from `command_buffers`, and `ExecuteCommandLists` reads the pointer array
++            // synchronously during the call.
              unsafe { self.raw.ExecuteCommandLists(&temp_lists) }
          }
  
 -        unsafe { self.raw.Signal(&signal_fence.raw, signal_value) }
 -            .into_device_result("Signal fence")?;
-+        // Rune: per the D3D12 spec, `ExecuteCommandLists` reads `ppCommandLists` synchronously
-+        // during the call and takes internal runtime/queue ownership for GPU execution. The
-+        // caller's `command_buffers` slice still owns a live ref for every list, so dropping our
-+        // temporary clones here only decrements refcount from >= 2 to >= 1 (safe even on a
-+        // removed WARP device) and prevents pinning a recreated `ID3D12CommandAllocator`.
++        // Rune: `ExecuteCommandLists` reads the pointer array synchronously during the call;
++        // `command_buffers` holds a live `CommandBuffer::raw` reference across `submit()` (so
++        // dropping the `temp_lists` clones only steps refcount `>= 2 -> >= 1`, safe even on a
++        // removed WARP device), and `wgpu-hal`'s lifetime contract keeps the lists and allocator
++        // alive until GPU fence completion. Clearing here prevents pinning a recreated
++        // `ID3D12CommandAllocator` across idle pauses.
 +        clear_temp_lists(&mut temp_lists);
 +
 +        if let Err(err) =
@@ -2243,7 +2257,7 @@ index 285d635..eacb518 100644
              }
          }
  
-@@ -1838,9 +2275,24 @@ impl crate::Queue for Queue {
+@@ -1838,9 +2279,24 @@ impl crate::Queue for Queue {
          };
  
          profiling::scope!("IDXGISwapchain3::Present");
@@ -2271,7 +2285,7 @@ index 285d635..eacb518 100644
  
          Ok(())
      }
-@@ -1851,18 +2303,51 @@ impl crate::Queue for Queue {
+@@ -1851,18 +2307,51 @@ impl crate::Queue for Queue {
      }
  
      unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
