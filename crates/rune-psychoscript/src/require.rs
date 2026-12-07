@@ -59,6 +59,7 @@ impl ModuleLoader {
     }
 
     fn shrink_after_load(&self) {
+        self.compiled.release_compiled();
         let mut loading = self.loading.borrow_mut();
         if loading.is_empty() && loading.capacity() > 0 {
             loading.shrink_to_fit();
@@ -203,7 +204,14 @@ impl ModuleLoader {
 
         self.loading.borrow_mut().push(path.to_owned());
         let outcome = (|| -> Result<Val, Val> {
-            let factory = ctx.eval_compiled(&compiled_mod)?;
+            let eval_res = ctx.eval_compiled(&compiled_mod);
+            // `Vm::load_module` deep-clones `FuncProto`s into `vm.protos` and clones
+            // `Arc<ModuleSource>` into `vm.loaded_code`, so the decoded `CompiledModule` can be
+            // released immediately (when `.psbc` or source text exists to re-decode on demand)
+            // before descending into recursive `require()` calls.
+            drop(compiled_mod);
+            module.release_compiled();
+            let factory = eval_res?;
             let req = self.make_require(ctx, path.to_owned());
             let exports_obj = ctx.new_object(4);
             let module_obj = ctx.new_object_with(&[(KEY_EXPORTS, exports_obj)]);
