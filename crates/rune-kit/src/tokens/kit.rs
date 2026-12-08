@@ -390,6 +390,19 @@ impl TextRole {
         TextRole::Removed,
         TextRole::Error,
     ];
+
+    /// Lowercase diagnostic name for this role (e.g. `"meta"`, `"link"`), matching
+    /// [`TextShortfall::name`](crate::TextShortfall::name).
+    pub const fn name(self) -> &'static str {
+        match self {
+            TextRole::Meta => "meta",
+            TextRole::Link => "link",
+            TextRole::Code => "code",
+            TextRole::Added => "added",
+            TextRole::Removed => "removed",
+            TextRole::Error => "error",
+        }
+    }
 }
 
 /// Optional semantic text-role colour overrides on [`Kit::roles`].

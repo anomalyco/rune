@@ -483,6 +483,8 @@ pub struct Metrics {
     pub popup_backdrop: Option<PopupBackdrop>,
     /// Active text scale stored by [`Kit::with_text_scale`]; `None` means `1.0`.
     pub(crate) text_scale: Option<f32>,
+    /// Set by [`Kit::increased_contrast`] so contrast-floor helpers use `7.0`/`4.5` floors.
+    pub(crate) increased_contrast: bool,
 }
 
 impl Kit {
