@@ -140,6 +140,11 @@ define_flags! {
         value: FlagValue::Required("OUT.png"),
         description: "render offscreen (no window) to a PNG at --at seconds",
     },
+    Plan => {
+        name: "--plan",
+        value: FlagValue::Required("FILE.json|-"),
+        description: "capture a JSON batch plan of playground snapshots in one process (- for stdin)",
+    },
     Scene => {
         name: "--scene",
         value: FlagValue::Required("NAME"),

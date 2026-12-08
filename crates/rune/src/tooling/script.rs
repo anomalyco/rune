@@ -19,7 +19,7 @@ fn paste_content(e: &Value) -> Result<crate::ClipboardContent, String> {
 
 /// The longest moment a script may name: a day. A finite `1e300` would otherwise reach a
 /// `Duration::from_secs_f64` or ask for an unbounded run.
-const MAX_SCRIPT_SECS: f64 = 86_400.0;
+pub(crate) const MAX_SCRIPT_SECS: f64 = 86_400.0;
 
 #[cfg(test)]
 pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
@@ -567,7 +567,7 @@ fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput), String> 
     Ok((message, input))
 }
 
-fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {
+pub(crate) fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {
     let obj = spec.as_object().ok_or_else(|| {
         "prefer must be a JSON object with boolean keys reduce_motion, reduce_transparency, or increase_contrast".to_owned()
     })?;
@@ -586,7 +586,7 @@ fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {
     Ok(prefs)
 }
 
-fn parse_text_scale_event(spec: &Value) -> Result<f32, String> {
+pub(crate) fn parse_text_scale_event(spec: &Value) -> Result<f32, String> {
     let raw = spec.as_f64().ok_or_else(|| "text_scale must be a finite number above 0".to_owned())?;
     if !raw.is_finite() || raw <= 0.0 {
         return Err(format!("text_scale must be a finite number above 0: {raw}"));

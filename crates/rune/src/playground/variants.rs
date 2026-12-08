@@ -12,18 +12,24 @@ impl LiveCore {
         self.stories.get(i).map_or(&[], |s| &s.variants)
     }
 
-    /// `--variant`: story `name` (else the first) opens on the variant `variant` names, by
-    /// number from 1 or by name.
-    pub(super) fn pick(&mut self, name: Option<&str>, variant: &str) -> Result<(), String> {
-        let i = name.and_then(|n| self.find(n)).unwrap_or(self.selected);
+    /// Resolves `variant` (1-based index or name, exact then ASCII case-insensitive) for story
+    /// `i` without mutating selection state.
+    pub(super) fn resolve_variant(&self, i: usize, variant: &str) -> Result<usize, String> {
         let names = self.variants_of(i);
         let by_number = variant.parse::<usize>().ok().filter(|n| (1..=names.len()).contains(n)).map(|n| n - 1);
         let by_name = || names.iter().position(|n| *n == variant).or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(variant)));
         match by_number.or_else(by_name) {
-            Some(n) => self.variant[i] = n,
-            None if names.is_empty() => return Err(format!("{:?} has no variants", self.path(i))),
-            None => return Err(format!("no variant {variant:?} of {:?}; it has: {}", self.path(i), names.join(", "))),
+            Some(n) => Ok(n),
+            None if names.is_empty() => Err(format!("{:?} has no variants", self.path(i))),
+            None => Err(format!("no variant {variant:?} of {:?}; it has: {}", self.path(i), names.join(", "))),
         }
+    }
+
+    /// `--variant`: story `name` (else the first) opens on the variant `variant` names, by
+    /// number from 1 or by name.
+    pub(super) fn pick(&mut self, name: Option<&str>, variant: &str) -> Result<(), String> {
+        let i = name.and_then(|n| self.find(n)).unwrap_or(self.selected);
+        self.variant[i] = self.resolve_variant(i, variant)?;
         // A story's stage outlives a switch away; made again, it takes the variant.
         if let Some(own) = self.own_slot_mut(i) { own.stage = None; }
         Ok(())
