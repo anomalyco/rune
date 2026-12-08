@@ -51,7 +51,7 @@ impl NodeLists {
                 if h.on_layout.is_some() { put(1, i); }
                 if h.on_screen_layout.is_some() { put(2, i); }
                 if h.on_drawn_layout.is_some() { put(3, i); }
-                if h.on_visible.is_some() { put(4, i); }
+                if h.on_visible.is_some() || h.on_intersection.is_some() { put(4, i); }
                 if h.on_visible_rows.is_some() { put(5, i); }
                 if h.on_scroll_offset.is_some() { put(6, i); }
                 if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() { put(7, i); }

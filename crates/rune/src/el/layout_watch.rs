@@ -64,6 +64,170 @@ pub struct ScrollPos {
     pub source: ScrollSource,
 }
 
+/// Configuration for [`El::on_intersection`] and [`El::on_intersection_any`], modeled on the web
+/// `IntersectionObserver` options.
+///
+/// Defaults to observing against the outer window viewport (`root: None`), zero margin
+/// (`root_margin: [0.0; 4]`), and a single threshold (`thresholds: vec![0.0]`, firing as soon as
+/// any positive area intersects and again when it leaves).
+///
+/// ```
+/// use rune::{El, IntersectionEntry, IntersectionSpec, ScrollSpec, Tx, col, el};
+///
+/// let spec = IntersectionSpec::new()
+///     .root("feed/scroller")
+///     .root_margin([0.0, 0.0, 200.0, 0.0])
+///     .thresholds(&[0.0, 0.5, 1.0]);
+///
+/// let _sentinel: El = col().key("feed").child(
+///     col().key("scroller").scroll(ScrollSpec::default()).child(
+///         el().h(1.0).on_intersection_any(spec, |entry: IntersectionEntry, tx: &mut Tx| {
+///             if entry.is_intersecting && entry.intersection_ratio >= 0.5 {
+///                 tx.live_only();
+///             }
+///         }),
+///     ),
+/// );
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct IntersectionSpec {
+    /// Optional key, key path (such as `"pane/scroller"`), or full element path naming an
+    /// ancestor container to observe against instead of the outer window viewport.
+    ///
+    /// When `None`, intersection is measured against the window viewport after intersecting
+    /// composed ancestor scroll/clip bounds. When `Some`, the nearest matching ancestor's drawn
+    /// rect (expanded or inset by [`Self::root_margin`]) is used as the root, clipped only by
+    /// clipping ancestors strictly between that root and this element so positive margins can
+    /// expand past the root's own clip for lookahead prefetch.
+    pub root: Option<String>,
+    /// Per-side expansion around the root rect as `[top, right, bottom, left]` in window points.
+    /// Positive values expand outward (prefetch/lookahead); negative values shrink inward.
+    /// Non-finite components are treated as `0.0`.
+    pub root_margin: [f32; 4],
+    /// Ratio thresholds in `0.0..=1.0` that trigger a callback when crossed in either direction.
+    /// Normalized when attached: non-finite entries are dropped, values are clamped to
+    /// `0.0..=1.0`, sorted ascending, deduplicated, and an empty list defaults to `[0.0]`.
+    pub thresholds: Vec<f32>,
+}
+
+impl Default for IntersectionSpec {
+    fn default() -> Self {
+        Self {
+            root: None,
+            root_margin: [0.0; 4],
+            thresholds: vec![0.0],
+        }
+    }
+}
+
+impl IntersectionSpec {
+    /// Creates a default [`IntersectionSpec`] (window root, zero margin, threshold `[0.0]`).
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the ancestor container selector (key, key path, or full element path) used as the
+    /// observation root instead of the outer window viewport.
+    pub fn root(mut self, root: impl Into<String>) -> Self {
+        self.root = Some(root.into());
+        self
+    }
+
+    /// Sets per-side `[top, right, bottom, left]` root margin in window points.
+    /// Positive values expand the root outward; negative values shrink it inward.
+    pub fn root_margin(mut self, margin: [f32; 4]) -> Self {
+        self.root_margin = normalize_margin(margin);
+        self
+    }
+
+    /// Sets a uniform root margin on all four sides in window points.
+    pub fn root_margin_all(self, margin: f32) -> Self {
+        self.root_margin([margin; 4])
+    }
+
+    /// Sets a single ratio threshold in `0.0..=1.0`.
+    pub fn threshold(self, threshold: f32) -> Self {
+        self.thresholds(&[threshold])
+    }
+
+    /// Sets multiple ratio thresholds in `0.0..=1.0` (clamped, sorted ascending, deduplicated;
+    /// falls back to `[0.0]` when empty or containing only non-finite values).
+    pub fn thresholds(mut self, thresholds: &[f32]) -> Self {
+        self.thresholds = normalize_thresholds(thresholds);
+        self
+    }
+
+    pub(crate) fn into_observer(self, handler: IntersectionFn) -> crate::el::IntersectionObserver {
+        let thresholds = normalize_thresholds(&self.thresholds);
+        crate::el::IntersectionObserver {
+            root: self.root.map(Rc::from),
+            root_margin: normalize_margin(self.root_margin),
+            thresholds: Rc::from(thresholds),
+            handler,
+        }
+    }
+}
+
+/// Snapshot passed to [`El::on_intersection`] and [`El::on_intersection_any`] whenever an
+/// element crosses one of its configured [`IntersectionSpec::thresholds`].
+///
+/// All rects are `[x, y, w, h]` in window points, after subtracting any
+/// [`App::web_document`](crate::App::web_document) page scroll offset.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IntersectionEntry {
+    /// Whether the element currently overlaps the effective root (and any clipping ancestors
+    /// inside that root) with positive area and non-zero effective opacity.
+    pub is_intersecting: bool,
+    /// Visible fraction of the target element's area in `0.0..=1.0`.
+    /// Always `0.0` when clipped out, non-intersecting, zero-sized, or when effective opacity is
+    /// `<= 0.0`.
+    pub intersection_ratio: f32,
+    /// Visible intersection rect `[x, y, w, h]` in window points, or `[0.0; 4]` when not
+    /// intersecting.
+    pub intersection_rect: [f32; 4],
+    /// Element's drawn bounding rect `[x, y, w, h]` in window points.
+    pub target_rect: [f32; 4],
+    /// Effective root rect `[x, y, w, h]` in window points after applying
+    /// [`IntersectionSpec::root_margin`], or `[0.0; 4]` when a custom root was not found or the
+    /// margin collapsed the root to an empty rect.
+    pub root_rect: [f32; 4],
+}
+
+pub(crate) type IntersectionFn =
+    Rc<dyn Fn(crate::states::States<'_>, IntersectionEntry, &mut Tx)>;
+
+pub(crate) fn normalize_margin(raw: [f32; 4]) -> [f32; 4] {
+    raw.map(|v| {
+        if v.is_finite() {
+            if v == 0.0 { 0.0 } else { v }
+        } else {
+            0.0
+        }
+    })
+}
+
+pub(crate) fn normalize_thresholds(raw: &[f32]) -> Vec<f32> {
+    let mut out: Vec<f32> = raw
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite())
+        .map(|t| {
+            let c = t.clamp(0.0, 1.0);
+            if c == 0.0 { 0.0 } else { c }
+        })
+        .collect();
+    if out.is_empty() {
+        out.push(0.0);
+        return out;
+    }
+    out.sort_by(f32::total_cmp);
+    out.dedup_by(|a, b| a.to_bits() == b.to_bits());
+    out
+}
+
 impl El {
     /// Called with this element's laid-out rect `[x, y, w, h]` in window points, after scrolling
     /// (as [`Cx::window_layout`](crate::Cx::window_layout) reads it): once after its first
@@ -270,6 +434,39 @@ impl El {
     /// ```
     pub fn on_visible_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
         self.handlers.on_visible = Some(Rc::new(move |_, on, tx| f(on, tx)));
+        self
+    }
+    /// Configurable `IntersectionObserver` callback supporting an optional ancestor scroll/clip
+    /// container root (key, key path, or full element path), positive or negative per-side
+    /// `root_margin`, multiple ratio `thresholds`, and an [`IntersectionEntry`] payload containing
+    /// `intersection_ratio` and the intersection/target/root rects.
+    ///
+    /// Fires strictly when the element crosses a configured threshold in either direction (never
+    /// between thresholds or on unchanged frames). Like [`El::on_visible`], effective opacity
+    /// `<= 0.0` (self, ancestor, [`El::live_opacity`], animated opacity, or [`El::layer_opacity`])
+    /// reports `is_intersecting = false` and `intersection_ratio = 0.0`. Starts below all
+    /// thresholds (non-intersecting), so the first report fires once a threshold is reached.
+    /// Independent of [`El::on_visible`], so both may coexist on the same element. Call
+    /// [`Tx::live_only`] when the handler only updates [`Live`](crate::Live) values or schedules
+    /// wakes.
+    pub fn on_intersection<S: 'static>(
+        mut self,
+        spec: IntersectionSpec,
+        f: impl Fn(&mut S, IntersectionEntry, &mut Tx) + 'static,
+    ) -> Self {
+        let handler = Rc::new(move |s, entry, tx| f(downcast::<S>(s), entry, tx));
+        self.handlers.on_intersection = Some(Box::new(spec.into_observer(handler)));
+        self
+    }
+    /// [`El::on_intersection`] for a component that doesn't read the app's state, so it works in
+    /// any app.
+    pub fn on_intersection_any(
+        mut self,
+        spec: IntersectionSpec,
+        f: impl Fn(IntersectionEntry, &mut Tx) + 'static,
+    ) -> Self {
+        let handler = Rc::new(move |_, entry, tx| f(entry, tx));
+        self.handlers.on_intersection = Some(Box::new(spec.into_observer(handler)));
         self
     }
     /// Called once when this element mounts into the tree, in the same frame before drawing, so

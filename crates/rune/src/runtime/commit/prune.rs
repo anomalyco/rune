@@ -44,7 +44,7 @@ impl RuntimeCore {
             }
             let mut press_hand = false;
             if let Some(h) = n.handlers.get() {
-                drawn_ly |= h.on_drawn_layout.is_some() || h.on_visible.is_some() || h.drawn_rect.is_some();
+                drawn_ly |= h.on_drawn_layout.is_some() || h.on_visible.is_some() || h.on_intersection.is_some() || h.drawn_rect.is_some();
                 mount |= h.on_mount.is_some();
                 key_up |= h.key_layer_up.is_some();
                 any_press |= h.on_any_press.is_some();

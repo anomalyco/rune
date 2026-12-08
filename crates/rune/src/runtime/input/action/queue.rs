@@ -66,6 +66,7 @@ impl RuntimeCore {
             | Action::ScreenLayout(p, _)
             | Action::DrawnLayout(p, ..)
             | Action::Visible(p, _)
+            | Action::Intersection(p, _)
             | Action::Hover(p)
             | Action::HoverChange(p, _)
             | Action::SelectionChange(p, _)
@@ -115,6 +116,7 @@ impl Action {
             | Action::ScreenLayout(..)
             | Action::DrawnLayout(..)
             | Action::Visible(..)
+            | Action::Intersection(..)
             | Action::VisibleRows(..)
             | Action::AtBottom(..)
             | Action::GrowthSettled(..)
@@ -251,6 +253,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::WindowFocus(_) => "on_window_focus",
         Action::DrawnLayout(..) => "on_drawn_layout_tx",
         Action::Visible(..) => "on_visible",
+        Action::Intersection(..) => "on_intersection",
         Action::Layout(..) => "on_layout_tx",
         Action::ScreenLayout(..) => "on_screen_layout",
         Action::PointerMove(..) => "on_pointer_move_local",
@@ -290,7 +293,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
     match action {
         Action::PointerMove(path, _) | Action::PointerLockMotion(path, _) | Action::DrawnLayout(path, ..) | Action::Layout(path, _) | Action::ScreenLayout(path, _) | Action::Hover(path) | Action::HoverChange(path, _) | Action::SelectionChange(path, _) | Action::Press(path, ..) | Action::DoublePress(path, ..) | Action::MiddlePress(path, ..) | Action::AnyPress(path, ..)
         | Action::Link(path, ..) | Action::LinkSecondary(path, ..) | Action::LinkHover(path, ..) | Action::SecondaryPress(path, _) | Action::Drag(path, ..) | Action::DragRepeat(path, ..) | Action::DragStart(path)
-        | Action::DragEnd(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) => Some(path),
+        | Action::DragEnd(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) | Action::Intersection(path, _) => Some(path),
         Action::Wheel { chain, .. } => chain.as_deref().and_then(|c| c.first()).map(String::as_str),
         Action::Gesture(chain, _) => chain.first().map(String::as_str),
         _ => None,
@@ -328,7 +331,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::FieldMenu(..) => "a field menu",
         Action::HandleDrag(..) => "a selection handle drag",
         Action::A11y(..) => "an accessibility action",
-        Action::WindowFocus(_) | Action::DrawnLayout(..) | Action::Visible(..) | Action::Layout(..) | Action::ScreenLayout(..)
+        Action::WindowFocus(_) | Action::DrawnLayout(..) | Action::Visible(..) | Action::Intersection(..) | Action::Layout(..) | Action::ScreenLayout(..)
         | Action::PointerMove(..) | Action::PointerLockMotion(..) | Action::Hover(_) | Action::HoverChange(..)
         | Action::SelectionChange(..) | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
         | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..) | Action::LinkHover(..)
