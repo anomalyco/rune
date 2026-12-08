@@ -97,7 +97,7 @@ impl RuntimeCore {
                 pinh.opacity *= shown;
                 pinh.paint_opacity *= shown;
             }
-            scroll_pose::apply_row_dy(&mut pinh, &mut pcold_buf, &self.paint, self.paint.row_dy[i], s);
+            scroll_pose::apply_row_dy(&mut pinh, &mut pcold_buf, &self.paint, self.paint.row_dy[i], self.virtual_growth_origin(i), self.virtual_child_sub_err(i), s);
             if let Some(a) = self.tree.nodes[i].above.as_ref() {
                 if let Some(j) = anchor_index_live_in(&self.tree.nodes, self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()), i, a, |idx| self.subtree_exiting(idx)) {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
@@ -470,7 +470,7 @@ impl RuntimeCore {
                 }
                 self.paint.offset_snap_now[i] = Some(off_d_now);
             }
-            let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), scroll_pose::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, s)];
+            let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), scroll_pose::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s)];
             let exact_snap = !snap_disabled && (off_d_rest != [0.0; 2] || pcold.in_scroll);
             let sz = [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)];
             let sp = scroll_pose::resolve_scroll_pose_y(

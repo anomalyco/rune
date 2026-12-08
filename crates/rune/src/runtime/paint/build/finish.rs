@@ -351,11 +351,7 @@ impl RuntimeCore {
                     next_rigid[1] -= drawn;
                     next_cold.in_scroll = true;
                 }
-                (next_cold.snap_phase, next_cold.snap_phase_exact, next_cold.snap_shift_int) =
-                    scroll::drawn::combine_phase_triple(
-                        (next_cold.snap_phase, next_cold.snap_phase_exact, next_cold.snap_shift_int),
-                        phase_triple,
-                    );
+                scroll_pose::combine_phase_quad(&mut next_cold, phase_triple);
             }
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);
             if n.scroll_axes.x() && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
@@ -425,6 +421,7 @@ impl RuntimeCore {
                 cover.is_none()
                     && next_rigid == pinh.rigid
                     && next_cold.snap_phase == pcold.snap_phase
+                    && next_cold.snap_phase_err == pcold.snap_phase_err
                     && next_cold.snap_phase_exact == pcold.snap_phase_exact
                     && next_cold.snap_shift_int == pcold.snap_shift_int
                     && next_cold.scroll_dy_err == pcold.scroll_dy_err
