@@ -326,6 +326,7 @@ fn mac_clipboard_watch_polls_counter_dedups_and_stops_immediately() {
                 Duration::from_millis(10),
                 move || Some(counter_poll.load(Ordering::Acquire)),
             )
+            .map(|(w, rev)| (w, Some(rev)))
         },
     );
 

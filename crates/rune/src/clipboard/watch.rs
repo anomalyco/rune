@@ -171,7 +171,7 @@ impl LinuxRevision {
 
     /// Marks one active watcher session stopped.
     pub(crate) fn deactivate(&self) {
-        self.active_count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).ok();
+        self.active_count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).ok();
     }
 
     /// Returns `Some(rev)` while at least one watcher session is active, otherwise `None`.

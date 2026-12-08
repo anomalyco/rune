@@ -104,7 +104,7 @@ fn headless_run_clipboard_change_invokes_hook_and_ignores_plain_app() {
             app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_open_url, app.on_open_files,
         );
         let (spec, state, shared, _) = app.into_parts(None);
-        let rt = Runtime::new(state, spec.view, spec.size, crate::runtime::Env::default());
+        let rt = Runtime::new(*state, spec.view, spec.size, Env::default());
         TypedHeadlessApp { rt: rt.into(), shared: Arc::clone(&shared), shared_waker: Arc::new(|| {}), shared_defaults: None, comp: None, on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup: None, keep_visible_during_quit_cleanup: false, on_reopen, on_power, on_clipboard_change, on_open_url, on_open_files, on_services: Default::default(), settle_ready: None }
     };
 
