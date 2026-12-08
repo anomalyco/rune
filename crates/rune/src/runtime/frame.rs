@@ -605,7 +605,7 @@ impl RuntimeCore {
         if filling { self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL); }
         self.animating = (animating && self.time_scale > 0.0) || filling;
         #[cfg(debug_assertions)]
-        {
+        if !self.paint.is_snapshot() {
             let clear = self.clear_color();
             let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons() || self.paint.shader_clocks_active();
             let title = self.host.window_title.current();

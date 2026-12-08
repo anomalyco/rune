@@ -148,7 +148,7 @@ impl paint_state::PaintState {
 impl RuntimeCore {
     // Phases of `build`'s single paint loop; keep them inlined into it.
     #[inline(always)]
-    fn clamp_to_scroll_viewport(&self, node_idx: usize, mut mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
+    pub(super) fn clamp_to_scroll_viewport(&self, node_idx: usize, mut mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
         let n = &self.tree.nodes[node_idx];
         if !n.vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
             return mask;
@@ -218,6 +218,7 @@ impl RuntimeCore {
         layers: &mut Vec<(usize, usize, usize)>,
         s: f32,
     ) {
+        if self.paint.is_snapshot() { self.snapshot_reopen_raised_layers(node_parent, stop_at, pinh, pcold); return; }
         // Out of its ancestors' layers: their opacity applies directly instead.
         pinh.paint_opacity = pinh.opacity;
         pinh.paint_clip = pinh.clip;
@@ -282,6 +283,7 @@ impl RuntimeCore {
         active_cache: &mut Option<ActiveCache>,
         glyph_count: &mut usize,
     ) {
+        if self.paint.is_snapshot() { self.snapshot_close_layers(to_parent); return; }
         let mut sink = LayerSink {
             nodes: &self.tree.nodes,
             instances: &mut self.instances,
@@ -302,6 +304,7 @@ impl RuntimeCore {
 
     #[inline(always)]
     pub(super) fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope {
+        if self.paint.is_snapshot() { return self.snapshot_open_node_layers(node); }
         let NodeLayers {
             i, s, now, p, pinh, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
             base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,

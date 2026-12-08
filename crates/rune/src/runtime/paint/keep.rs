@@ -337,7 +337,7 @@ impl RuntimeCore {
         // paints in one run unless it holds a node lifted out to paint last.
         let lifted = !self.motion.flying.is_empty() || self.tree.has_raise || self.paint.has_lifted_anchors();
         let shareable = !lifted && self.motion.flights().is_empty() && self.paint.paint_rank.is_none()
-            && !self.commit.defaults.force_focus_rings && !disabled();
+            && !self.commit.defaults.force_focus_rings && !disabled() && !self.paint.is_snapshot();
         let cur_focus = self.kbd.focus.path();
         let cur_focus_flags = (
             self.kbd.focus.keyboard(),
@@ -357,8 +357,9 @@ impl RuntimeCore {
         if logging() && !shareable {
             eprintln!("rune: paint keep off: raise {}, text flights {}, flying {}, rank {}", self.tree.has_raise, self.motion.flights().len(), self.motion.flying.len(), self.paint.paint_rank.is_some());
         }
+        let is_snap = self.paint.is_snapshot();
         let k = &mut self.paint.keep;
-        k.recording = !lifted;
+        k.recording = !lifted && !is_snap;
         k.on = key.is_some() && key == k.key && !second && !std::mem::take(&mut k.off_once) && !k.prev.is_empty();
         k.key = key;
         k.vp = vp;

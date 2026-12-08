@@ -580,7 +580,7 @@ pub use runtime::ClickError;
 pub use runtime::{Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use runtime::ElementInfo;
 pub use runtime::elements::inspect::{FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage};
-pub use runtime::Env;
+pub use runtime::{Env, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 pub use runtime::gesture_arena;
 pub use runtime::gesture_arena::{ArenaContact, ArenaDecision, ArenaEvent, ArenaMember, ArenaMemberId, ArenaMemberStatus, ArenaOutput, ArenaPointerEvent, ArenaPointerKind, ArenaResolution, ArenaState, ContactTracker, DEFAULT_DOUBLE_TAP_INTERVAL, DEFAULT_LONG_PRESS_DELAY, DoubleTapRecognizer, GestureArena, GestureChannel, GestureDominance, LongPressRecognizer, PanAxis, PanRecognizer, PinchRotateRecognizer, RecognizerOutput, TapRecognizer};
 pub use runtime::HelpLook;

@@ -57,6 +57,12 @@ impl state::PaintState {
             f.target_alpha = target_alpha;
             let final_fade = n.parent.and_then(|p| self.inh_scratch.get(p)).map_or([0.0; 4], |h| self.inh_cold_of(h).fade.map(|v| v / s));
             let fade = [0.0; 4];
+            if self.is_snapshot() {
+                if source_alpha > 0.0 || target_alpha > 0.0 {
+                    self.snapshot_warn("text_flight", n.key.as_deref());
+                }
+                continue;
+            }
             if source_alpha > 0.0 {
                 let source_rect = if reduced { f.source } else { current };
                 let source_clip = if reduced { f.source_clip } else { clip };

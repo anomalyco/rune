@@ -8,6 +8,7 @@ pub(in crate::runtime) mod pose;
 mod primitives;
 pub(in crate::runtime) mod scaled;
 mod scroll_pose;
+pub(super) mod snapshot;
 pub(in crate::runtime) mod subtree;
 
 impl RuntimeCore {
@@ -573,8 +574,8 @@ impl RuntimeCore {
             if let Some(angle) = own_turn {
                 if direct_shape_turn.is_none() {
                     if !pinh.skip_paint() {
-                        open_turned_layer(&mut self.instances, &mut layers, (i, self.surfaces.len()), [r[0], r[1], w, h],
-                            (angle, turn_pivot), (&mut clip, &mut fade, &mut fade_origin, &mut rounded));
+                        snapshot::open_turned_or_snapshot(&mut self.paint, &mut self.instances, &mut layers, (i, n.key.as_deref(), self.surfaces.len()),
+                            [r[0], r[1], w, h], (angle, turn_pivot), (&mut clip, &mut fade, &mut fade_origin, &mut rounded), s);
                     } else {
                         (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
                     }
@@ -687,7 +688,7 @@ impl RuntimeCore {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
                 m, base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
-                additive_parent, is_flight, allow_cache: true, own_turn,
+                additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn,
                 node_turn: node_turn.as_ref(),
                 next, scale_motion, vp, paint_state_hash, glyph_count,
                 clip: &mut clip,
@@ -749,7 +750,7 @@ impl RuntimeCore {
                 self.paint.note_marquee(&self.tree.nodes, (self.tree.has_above, key_ix), &self.motion, &self.scene, self.instances.len(), s, self.viewport, &pinh, &pcold, i, mq_ok, [clip, fade, fade_origin]);
             }
             let (faded_slot, text_start) = if painted {
-                self.paint_node_box(primitives::NodePaint {
+                self.paint_or_snapshot_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact: r_paint_exact, raw_edges,
                     shape: (snaps, shape_origin, shape_size),
                     radii, w, h, sc,

@@ -98,6 +98,8 @@ pub(in crate::runtime) struct PaintFastState {
     /// once without rebuilding the view, re-anchoring clocks and re-arming image frame deadlines.
     pub(in crate::runtime) image_resume_pending: bool,
     pub(in crate::runtime) idle_stamp: Option<crate::runtime::frame::idle_paint::IdlePaintStamp>,
+    /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
+    pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,
     #[cfg(test)]
     pub(in crate::runtime) last_repaint_spliced: bool,
     #[cfg(test)]
