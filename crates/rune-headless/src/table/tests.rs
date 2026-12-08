@@ -15,11 +15,11 @@ fn find_a11y<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a serde_json::Va
 fn table_state_sort_visibility_order_widths_and_selection() {
     let mut st = TableState::new();
     assert_eq!(st.sort(), None);
-    assert_eq!(st.toggle_sort("name"), SortDir::Asc);
-    assert_eq!(st.sort_for("name"), Some(SortDir::Asc));
-    assert_eq!(st.toggle_sort("name"), SortDir::Desc);
+    assert_eq!(st.toggle_sort("name"), SortDir::Ascending);
+    assert_eq!(st.sort_for("name"), Some(SortDir::Ascending));
+    assert_eq!(st.toggle_sort("name"), SortDir::Descending);
     assert_eq!(st.cycle_sort("name"), None);
-    assert_eq!(st.cycle_sort("size"), Some(SortDir::Asc));
+    assert_eq!(st.cycle_sort("size"), Some(SortDir::Ascending));
 
     let cols = ["name", "kind", "size"];
     st.hide_column("kind");
@@ -124,7 +124,7 @@ fn headless_virtualized_table_builder_wires_aria_sort_and_keys() {
     rt.pointer_up(cx, cy);
     rt.frame(0.016);
 
-    assert_eq!(rt.state.last_sort, Some(("name".into(), Some(SortDir::Asc))));
+    assert_eq!(rt.state.last_sort, Some(("name".into(), Some(SortDir::Ascending))));
     let a11y2 = rt.accessibility_json();
     assert_eq!(find_a11y(&a11y2, "items-col-name").expect("name")["sort"], "ascending");
 }

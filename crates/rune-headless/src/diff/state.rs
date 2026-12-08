@@ -346,18 +346,21 @@ impl DiffState {
 
     fn rebuild_rows(&mut self) {
         self.rows.clear();
-        for (fi, file) in self.files.iter().enumerate() {
+        let file_count = self.files.len();
+        for fi in 0..file_count {
             let collapsed = self.collapsed_files.contains(&fi);
             self.rows.push(DiffVisibleRow::FileHeader { file: fi, collapsed });
             if collapsed {
                 continue;
             }
-            for (hi, hunk) in file.hunks.iter().enumerate() {
+            let hunk_count = self.files[fi].hunks.len();
+            for hi in 0..hunk_count {
                 self.push_gap_rows(fi, hi);
                 self.rows.push(DiffVisibleRow::HunkHeader { file: fi, hunk: hi });
                 match self.mode {
                     DiffMode::Unified => {
-                        for li in 0..hunk.lines.len() {
+                        let line_count = self.files[fi].hunks[hi].lines.len();
+                        for li in 0..line_count {
                             self.rows.push(DiffVisibleRow::UnifiedLine {
                                 file: fi,
                                 hunk: hi,
@@ -366,7 +369,8 @@ impl DiffState {
                         }
                     }
                     DiffMode::Split => {
-                        for pair in pair_hunk_lines(&hunk.lines) {
+                        let pairs = pair_hunk_lines(&self.files[fi].hunks[hi].lines);
+                        for pair in pairs {
                             self.rows.push(DiffVisibleRow::SplitLine {
                                 file: fi,
                                 hunk: hi,
@@ -377,8 +381,8 @@ impl DiffState {
                     }
                 }
             }
-            if !file.hunks.is_empty() {
-                self.push_gap_rows(fi, file.hunks.len());
+            if hunk_count > 0 {
+                self.push_gap_rows(fi, hunk_count);
             }
         }
     }

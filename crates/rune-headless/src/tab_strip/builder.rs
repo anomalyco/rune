@@ -599,7 +599,7 @@ impl TabStrip {
                             false
                         }
                     }
-                    RovingOutcome::Ignored => false,
+                    RovingOutcome::Ignored | RovingOutcome::Escape => false,
                 }
             }));
         }
