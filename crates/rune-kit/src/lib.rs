@@ -44,6 +44,7 @@ pub mod swipe_row;
 pub mod syntax;
 mod tokens;
 mod tree;
+pub mod wheel_picker;
 pub mod zoom_pan;
 
 pub use ansi_log::AnsiColor;
@@ -408,6 +409,17 @@ pub use tree::TreeRow;
 pub use tree::TreeStyle;
 pub use tree::file_icon;
 pub use tree::natural_cmp;
+pub use wheel_picker::DateWheel;
+pub use wheel_picker::DateWheelState;
+pub use wheel_picker::RowLook;
+pub use wheel_picker::TimeWheel;
+pub use wheel_picker::TimeWheelState;
+pub use wheel_picker::WheelIndicatorStyle;
+pub use wheel_picker::WheelOption;
+pub use wheel_picker::WheelPhase;
+pub use wheel_picker::WheelPicker;
+pub use wheel_picker::WheelPickerState;
+pub use wheel_picker::WheelRole;
 pub use zoom_pan::Canvas;
 pub use zoom_pan::ZoomPan;
 
