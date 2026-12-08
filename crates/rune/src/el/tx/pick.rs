@@ -1,9 +1,9 @@
-//! Presented-frame element picking, text hit-testing and line queries on [`Tx`].
+//! Presented-frame element picking, text hit-testing, line queries and virtual-list scroll anchor reads on [`Tx`].
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::el::{PickFn, PickRead, PickStackFn, TextLineFn, TextOffsetFn};
+use crate::el::{AnchorReadFn, PickFn, PickRead, PickStackFn, TextLineFn, TextOffsetFn};
 use crate::states::StateAccess;
 use crate::Tx;
 
@@ -311,4 +311,87 @@ impl Tx {
             f: Rc::new(Cell::new(Some(f))),
         });
     }
+
+    /// Read the current scroll anchor `(raw_row_key, offset)` of the live virtual list named
+    /// `list_key` (a bare key or scoped key path such as `"pane/rows"`), covering
+    /// [`El::virtual_rows`](crate::El::virtual_rows),
+    /// [`El::virtual_cols`](crate::El::virtual_cols),
+    /// [`El::virtual_grid`](crate::El::virtual_grid), and
+    /// [`El::virtualize`](crate::El::virtualize).
+    ///
+    /// The returned key is the raw row key produced by the list (without ancestor path segments).
+    /// The returned `offset` is the row's start edge relative to its scroll viewport's start edge
+    /// (`list.top + row_start - scroll_offset`), negative when partially scrolled off the start
+    /// edge. For vertical lists and grids this matches
+    /// [`Tx::scroll_key_to`](crate::Tx::scroll_key_to) directly for exact round-tripping; for
+    /// horizontal lists it is measured from the viewport's left edge. Rows opted out with
+    /// [`El::no_scroll_anchor`](crate::El::no_scroll_anchor) are skipped.
+    ///
+    /// Runs `f` after this handler, before its view commit, with zero per-frame scroll cost, so it
+    /// captures an outgoing list's position before a tab or view switch unmounts it and runs
+    /// synchronously inside [`App::on_close`](crate::App::on_close) and
+    /// [`App::on_quit`](crate::App::on_quit). `f` receives `None` when `list_key` is missing,
+    /// exiting, not a virtual list, opted out of anchoring via `El::no_scroll_anchor`, empty, or
+    /// has no anchor-eligible visible row inside its viewport. Queries queued by `f` itself wait
+    /// until the next frame.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el};
+    ///
+    /// #[derive(Default)]
+    /// struct State { anchor: Option<(String, f32)> }
+    ///
+    /// fn view(_: &State, _: &mut Cx<State>) -> El {
+    ///     col().key("scroll").size(120.0, 100.0).scroll(ScrollSpec { stick_bottom: false }).child(
+    ///         col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+    ///             20,
+    ///             40.0,
+    ///             |_: &State, i| format!("row-{i}").into(),
+    ///             |_: &State, _| el().w_full().h(40.0),
+    ///         ),
+    ///     )
+    /// }
+    ///
+    /// let mut rt = Runtime::new(State::default(), view, (120.0, 100.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 55.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| {
+    ///     tx.read_anchor("rows", |s: &mut State, anchor, _| s.anchor = anchor);
+    /// });
+    /// assert_eq!(rt.state.anchor, Some(("row-1".into(), -15.0)));
+    /// ```
+    pub fn read_anchor<S: 'static>(
+        &mut self,
+        list_key: impl Into<String>,
+        f: impl FnOnce(&mut S, Option<(String, f32)>, &mut Tx) + 'static,
+    ) {
+        let f: AnchorReadFn = Box::new(move |s, anchor, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, anchor, tx); }
+        });
+        self.cold_mut().pick_reads.push(PickRead::Anchor {
+            key: list_key.into(),
+            f: Rc::new(Cell::new(Some(f))),
+        });
+    }
+
+    /// [`Self::read_anchor`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can read a virtual list's scroll anchor without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn read_anchor_erased(
+        &mut self,
+        list_key: impl Into<String>,
+        f: impl FnOnce(StateAccess<'_>, Option<(String, f32)>, &mut Tx) + 'static,
+    ) {
+        let f: AnchorReadFn = Box::new(move |s, anchor, tx| f(StateAccess::new(s), anchor, tx));
+        self.cold_mut().pick_reads.push(PickRead::Anchor {
+            key: list_key.into(),
+            f: Rc::new(Cell::new(Some(f))),
+        });
+    }
 }
+
+#[cfg(test)]
+#[path = "pick_tests.rs"]
+mod tests;

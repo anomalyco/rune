@@ -204,4 +204,39 @@ impl VirtualList {
     pub fn passed(&self) -> bool {
         self.passed
     }
+
+    /// First anchor-eligible visible item's raw key and viewport-relative offset
+    /// (`self.top + row_start - scroll_offset`, negative when partially scrolled off the start
+    /// edge) for a viewport scrolled to `scroll_offset` along this list's axis.
+    ///
+    /// Stops once rows start at or past `scroll_offset + self.viewport` and skips
+    /// `El::no_scroll_anchor` rows, matching [`Self::first_visible`].
+    pub(crate) fn scroll_anchor(&self, scroll_offset: f64) -> Option<(String, f32)> {
+        if self.no_anchor || !scroll_offset.is_finite() || !(self.viewport > 0.0) {
+            return None;
+        }
+        let top = f64::from(self.top);
+        let list_offset = (scroll_offset - top).max(0.0);
+        let limit = scroll_offset + f64::from(self.viewport) - top;
+        if !(limit > list_offset) {
+            return None;
+        }
+        let pad = self.pad_start();
+        let sums = self.sums();
+        let rows = self.row_count();
+        let first_row = sums[1..].partition_point(|&s| f64::from(pad + (s - self.gap)) <= list_offset);
+        let cols = self.grid_cols.max(1);
+        for r in (first_row..rows).take_while(|&r| f64::from(pad + sums[r]) < limit) {
+            let lo = r * cols;
+            let hi = (lo + cols).min(self.keys.len());
+            if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i)) {
+                let row_start = pad + sums[r];
+                let rel = (top + f64::from(row_start) - scroll_offset) as f32;
+                if rel < self.viewport {
+                    return Some((self.keys[i].clone(), rel));
+                }
+            }
+        }
+        None
+    }
 }

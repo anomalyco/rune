@@ -243,4 +243,18 @@ impl RuntimeCore {
         if key.is_empty() { return None; }
         self.layout_of(&self.tree.nodes, None, &crate::runtime::layout_read::window_key(key))
     }
+
+    /// Current scroll anchor `(raw_row_key, viewport_relative_offset)` of the live virtual list
+    /// named `key` (bare key or scoped key path), for [`Tx::read_anchor`](crate::Tx::read_anchor).
+    pub(super) fn virtual_anchor(&self, key: &str) -> Option<(String, f32)> {
+        if self.commit.virtuals.is_empty() { return None; }
+        let i = self.live_named(None, key)?;
+        let n = &self.tree.nodes[i];
+        if !n.virtual_list { return None; }
+        let v = self.commit.virtuals.get(&n.path)?;
+        let scroll_offset = self.tree.id_of_path(&v.scroll_path)
+            .and_then(|id| self.scroll.scrolls.get(&id))
+            .map_or(0.0, |s| if v.horizontal { s.x.offset } else { s.offset });
+        v.scroll_anchor(scroll_offset)
+    }
 }

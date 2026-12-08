@@ -367,6 +367,7 @@ pub(crate) type TextLineFn = Box<dyn FnOnce(crate::states::States<'_>, Option<cr
 pub(crate) type ElementsReadFn = Box<dyn FnOnce(crate::states::States<'_>, &[crate::ElementInfo], &mut Tx)>;
 pub(crate) type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
 pub(crate) type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
+pub(crate) type AnchorReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<(String, f32)>, &mut Tx)>;
 
 #[derive(Clone)]
 pub(crate) enum PickRead {
@@ -406,6 +407,10 @@ pub(crate) enum PickRead {
         key: String,
         f: Rc<std::cell::Cell<Option<PresentedReadFn>>>,
     },
+    Anchor {
+        key: String,
+        f: Rc<std::cell::Cell<Option<AnchorReadFn>>>,
+    },
 }
 impl std::fmt::Debug for PickRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -417,6 +422,7 @@ impl std::fmt::Debug for PickRead {
             Self::Elements { .. } => f.write_str("PickRead::Elements"),
             Self::Layout { .. } => f.write_str("PickRead::Layout"),
             Self::Presented { .. } => f.write_str("PickRead::Presented"),
+            Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
         }
     }
 }
