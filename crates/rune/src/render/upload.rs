@@ -13,6 +13,8 @@ use rune_staging::Staging;
 
 use super::*;
 
+mod occlude;
+
 /// Upload state: the staging, and what the instance and globals buffers hold.
 pub(super) struct Uploads {
     /// Made on the first upload, which brings the queue.
@@ -45,6 +47,8 @@ pub(super) struct Uploads {
     atlas_rect: Vec<u8>,
     /// Concatenated instance scratch for [`Renderer::prepare_lists`].
     lists: Vec<Instance>,
+    /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
+    pub(super) occlusion: occlude::Occlusion,
     #[cfg(test)]
     pub(super) globals_writes: u64,
     #[cfg(test)]
@@ -53,7 +57,7 @@ pub(super) struct Uploads {
 
 impl Default for Uploads {
     fn default() -> Uploads {
-        Uploads { staging: None, frame_writes: None, instances: Vec::new(), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(),
+        Uploads { staging: None, frame_writes: None, instances: Vec::new(), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), occlusion: occlude::Occlusion::default(),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -64,6 +68,7 @@ impl Uploads {
         self.instances.clear();
         self.batched = false;
         self.held_paint = None;
+        self.occlusion.invalidate();
     }
 
     pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
@@ -75,6 +80,7 @@ impl Uploads {
     pub(super) fn give_back_rect(&mut self) {
         self.atlas_rect = Vec::new();
         self.lists = Vec::new();
+        self.occlusion.give_back();
     }
 
     /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
@@ -488,6 +494,7 @@ impl Renderer {
             // Same batches: only the effects' copies of their instances can be out of date.
             for (at, effect) in &mut self.effects { *effect = instances[*at as usize]; }
         }
+        if self.springs.is_some() { self.uploads.occlusion.invalidate(); } else { self.uploads.occlusion.ensure(instances, self.surfaces.as_ref()); }
         let has_layers = self.uploads.has_layers;
         // A loop-only frame that draws no layer leaves them as the last frame drew them.
         let layers_kept = self.uploads.patched && self.cycle_leaves_layers();
@@ -571,6 +578,7 @@ impl Renderer {
         } else if let Some(importer) = &mut self.surface_importer {
             importer.prune_stale();
         }
+        self.uploads.occlusion.sync_surfaces(self.surfaces.as_ref());
         if self.layers.targets.iter().any(Option::is_some) { self.position_layer_surfaces(queue); }
     }
 
@@ -681,6 +689,7 @@ impl Renderer {
         let held = &mut self.uploads.instances;
         let shared = instances.len().min(held.len());
         let mut rebatch = instances.len() != held.len();
+        let mut changed = rebatch;
         held.resize(instances.len(), Instance::zeroed());
         let mut open: Option<std::ops::Range<usize>> = None;
         for start in (0..shared).step_by(BLOCK) {
@@ -691,11 +700,13 @@ impl Renderer {
                 (start + 1..end).find(differs).unwrap_or(start)
             };
             let last = (first..end).rfind(differs).map_or(end, |i| i + 1);
+            changed = true;
             rebatch |= Self::join(self.instances.buffer(), held, staging, instances, &mut open, first..last);
         }
-        if instances.len() > shared { rebatch |= Self::join(self.instances.buffer(), held, staging, instances, &mut open, shared..instances.len()); }
+        if instances.len() > shared { changed = true; rebatch |= Self::join(self.instances.buffer(), held, staging, instances, &mut open, shared..instances.len()); }
         if let Some(span) = open { rebatch |= Self::write_span(self.instances.buffer(), held, staging, instances, span); }
         self.uploads.batched &= !rebatch;
+        if changed { self.uploads.occlusion.invalidate(); }
     }
 
     /// Writes only `patched` (ascending): the instances a loop-only frame changed (a dot's colour,
@@ -709,6 +720,7 @@ impl Renderer {
         debug_assert!(held.iter().zip(instances).enumerate().all(|(n, (h, i))| patched.binary_search(&(n as u32)).is_ok() || same(std::slice::from_ref(h), std::slice::from_ref(i))),
             "a loop-only frame changed an instance that isn't one of its slots");
         let mut rebatch = false;
+        let mut changed = false;
         let mut k = 0;
         while k < patched.len() {
             let start = patched[k] as usize;
@@ -716,6 +728,7 @@ impl Renderer {
             while k + 1 < patched.len() && patched[k + 1] as usize == end { k += 1; end += 1; }
             k += 1;
             if end > instances.len() || same(&instances[start..end], &held[start..end]) { continue; }
+            changed = true;
             rebatch |= held[start..end].iter().zip(&instances[start..end]).any(|(h, i)| {
                 h.params[1] != i.params[1]
                     || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
@@ -726,6 +739,7 @@ impl Renderer {
             staging.write_buffer(self.instances.buffer(), offset, bytemuck::cast_slice(&instances[start..end]));
         }
         self.uploads.batched &= !rebatch;
+        if changed { self.uploads.occlusion.invalidate(); }
     }
 
     /// The instances the buffer holds, when they are paint `paint`'s and `len` of them.
@@ -774,6 +788,8 @@ impl Renderer {
 
 #[cfg(test)]
 mod atlas_tests;
+#[cfg(test)]
+mod occlude_tests;
 #[cfg(test)]
 mod pixels_tests;
 #[cfg(test)]
