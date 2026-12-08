@@ -195,7 +195,7 @@ impl TextEdit {
             {
                 let h = Arc::make_mut(&mut self.history);
                 if let Some(last) = h.undo.back_mut() {
-                    h.bytes -= last.bytes();
+                    let old_bytes = last.bytes();
                     let last_end = last.at + last.inserted.len();
                     let amend_end = amend.at + amend.removed.len();
                     if last.shifts.is_empty() && (last_end < amend.at || amend_end < last.at) {
@@ -223,11 +223,13 @@ impl TextEdit {
                         && last.before.marks == last.after.marks
                         && last.before.blocks == last.after.blocks
                         && last.before.soft_breaks == last.after.soft_breaks;
+                    let new_bytes = if unchanged { 0 } else { last.bytes() };
+                    h.sub_bytes(old_bytes);
                     if unchanged {
                         h.undo.pop_back();
                         h.run = Run::Closed;
                     } else {
-                        h.bytes += last.bytes();
+                        h.add_bytes(new_bytes);
                         h.trim();
                     }
                 }

@@ -74,7 +74,7 @@ impl TextEdit {
 
     fn marks_are_canonical(&self, bits: u16, has_strip: bool) -> bool {
         let (marks, bytes, len) = (self.marks.as_slice(), self.text.as_bytes(), self.text.len());
-        let (mut last_kind, mut prev_key, mut max_end) = ([None::<usize>; 8], None, 0usize);
+        let (mut last_kind, mut prev_key) = ([None::<usize>; 8], None);
         for (i, m) in marks.iter().enumerate() {
             let k = m.mark.kind_order();
             if bits & (1 << k) == 0 || m.start >= m.end || m.end > len
@@ -93,7 +93,6 @@ impl TextEdit {
             let key = (m.start, m.end, k);
             if prev_key.is_some_and(|pk| pk > key) { return false; }
             prev_key = Some(key);
-            max_end = max_end.max(m.end);
             if let Some(prev) = last_kind[k as usize].map(|pi| &marks[pi]) {
                 let ok = match k {
                     6 => prev.end <= m.start,
@@ -105,20 +104,30 @@ impl TextEdit {
             last_kind[k as usize] = Some(i);
         }
         if has_strip && !marks.is_empty() {
-            let min_start = marks[0].start;
-            let hits = |blk: Block, ls: usize, le: usize| {
-                let all = matches!(blk, Block::Code | Block::Rule);
-                (all || blk.is_heading()) && le > min_start && ls < max_end
-                    && marks.iter().take_while(|m| m.start < le).any(|m| m.end > ls && (all || m.mark == Mark::Bold))
+            let runs = self.blocks.runs();
+            let stop_line = runs.last().map_or(0, |r| r.end as usize);
+            let (mut mi, mut max_any, mut max_bold, mut ri) = (0usize, 0usize, 0usize, 0usize);
+            let mut line_bad = |idx: usize, ls: usize, le: usize| -> bool {
+                while mi < marks.len() && marks[mi].start < le {
+                    let m = &marks[mi];
+                    max_any = max_any.max(m.end);
+                    if m.mark == Mark::Bold { max_bold = max_bold.max(m.end); }
+                    mi += 1;
+                }
+                while ri < runs.len() && (runs[ri].end as usize) <= idx { ri += 1; }
+                let blk = runs.get(ri).filter(|r| (r.start as usize) <= idx).map_or(Block::Paragraph, |r| r.block);
+                (matches!(blk, Block::Code | Block::Rule) && max_any > ls)
+                    || (blk.is_heading() && max_bold > ls)
             };
             let (mut ls, mut idx) = (0, 0);
             for (i, &b) in bytes.iter().enumerate() {
                 if b == b'\n' {
-                    if hits(self.blocks.get(idx), ls, i + 1) { return false; }
+                    if line_bad(idx, ls, i + 1) { return false; }
                     (ls, idx) = (i + 1, idx + 1);
+                    if idx >= stop_line { return true; }
                 }
             }
-            if hits(self.blocks.get(idx), ls, len) { return false; }
+            if idx < stop_line && line_bad(idx, ls, len) { return false; }
         }
         true
     }

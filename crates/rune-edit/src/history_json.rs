@@ -31,34 +31,34 @@ impl TextEdit {
             .chain(self.history.redo.iter())
             .any(|c| !c.before.blocks.is_empty() || !c.after.blocks.is_empty());
         let doc_lines = if any_styled { 1 + count_newlines(self.text.as_bytes()) } else { 0 };
-        let (mut steps, mut bytes) = (0, 0);
-        // The newest undo step first: it's the way back from what was done last.
-        let mut undo_lines = doc_lines;
-        let newest = self.history.undo.back().map(|c| {
-            steps += 1;
-            bytes += c.bytes();
-            let after_l = undo_lines;
-            let before_l = if any_styled {
-                undo_lines
+        let (mut steps, mut bytes) = (0usize, 0usize);
+        let step_before_lines = |after_l: usize, c: &Change| {
+            if any_styled {
+                after_l
                     .saturating_add(count_newlines(c.removed.as_bytes()))
                     .saturating_sub(count_newlines(c.inserted.as_bytes()))
             } else {
                 0
-            };
+            }
+        };
+        // The newest undo step first: it's the way back from what was done last.
+        let mut undo_lines = doc_lines;
+        let newest = self.history.undo.back().map(|c| {
+            let after_l = undo_lines;
+            let before_l = step_before_lines(after_l, c);
             undo_lines = before_l;
+            steps += 1;
+            bytes = bytes.saturating_add(change_json_bytes(c, before_l, after_l));
             change_json(c, before_l, after_l)
         });
-        let mut fits = |c: &Change| {
+        let mut fits = |c: &Change, before_l: usize, after_l: usize| {
             steps += 1;
-            bytes += c.bytes();
+            bytes = bytes.saturating_add(change_json_bytes(c, before_l, after_l));
             steps <= max_steps && bytes <= max_bytes
         };
         let mut redo_lines = doc_lines;
         let mut redo = Vec::new();
         for c in self.history.redo.iter().rev() {
-            if !fits(c) {
-                break;
-            }
             let before_l = redo_lines;
             let after_l = if any_styled {
                 redo_lines
@@ -67,23 +67,20 @@ impl TextEdit {
             } else {
                 0
             };
+            if !fits(c, before_l, after_l) {
+                break;
+            }
             redo_lines = after_l;
             redo.push(change_json(c, before_l, after_l));
         }
         let older = self.history.undo.len().saturating_sub(1);
         let mut undo = Vec::new();
         for c in self.history.undo.iter().take(older).rev() {
-            if !fits(c) {
+            let after_l = undo_lines;
+            let before_l = step_before_lines(after_l, c);
+            if !fits(c, before_l, after_l) {
                 break;
             }
-            let after_l = undo_lines;
-            let before_l = if any_styled {
-                undo_lines
-                    .saturating_add(count_newlines(c.removed.as_bytes()))
-                    .saturating_sub(count_newlines(c.inserted.as_bytes()))
-            } else {
-                0
-            };
             undo_lines = before_l;
             undo.push(change_json(c, before_l, after_l));
         }
@@ -139,7 +136,7 @@ impl TextEdit {
             let stored = Snapshot::from_text_and_meta(Arc::new(Wiped(doc.to_string())), last);
             undo.push(Change::between(&stored, &now));
         }
-        let mut h = History { undo: undo.into(), redo, bytes: 0, run: Run::Closed };
+        let mut h = History { undo: undo.into(), redo, bytes: 0, trim_after_bytes: 0, run: Run::Closed };
         h.bytes = h.undo.iter().chain(h.redo.iter()).map(Change::bytes).sum();
         h.trim();
         self.history = Arc::new(h);
@@ -218,6 +215,25 @@ fn meta_holds(m: &Meta, k_len: Option<usize>, text: &str) -> bool {
         && k_len.is_none_or(|n| n == lines)
         && m.blocks.fits_lines(lines)
         && m.soft_breaks.iter().all(|&n| n > 0 && (n as usize) < lines)
+}
+
+/// Serialized byte budget estimate for one JSON history step.
+/// JSON does not share `Arc` buffers across `before`/`after` and expands non-empty `SparseBlocks`
+/// into dense per-line `"k"` arrays (`"p",` is at least 4 bytes per line).
+fn change_json_bytes(c: &Change, before_lines: usize, after_lines: usize) -> usize {
+    let meta_cost = |m: &Meta, lines: usize| {
+        let blocks = if m.blocks.is_empty() { 0 } else { lines.saturating_mul(4) };
+        m.secondary
+            .bytes()
+            .saturating_add(m.marks.bytes())
+            .saturating_add(m.soft_breaks.bytes())
+            .saturating_add(blocks)
+    };
+    c.removed
+        .len()
+        .saturating_add(c.inserted.len())
+        .saturating_add(meta_cost(&c.before, before_lines))
+        .saturating_add(meta_cost(&c.after, after_lines))
 }
 
 fn change_json(c: &Change, before_lines: usize, after_lines: usize) -> serde_json::Value {

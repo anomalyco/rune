@@ -427,6 +427,8 @@ impl SparseBlocks {
         added: usize,
         next_blk: Block,
     ) -> bool {
+        let merged = merged.normalize();
+        let next_blk = next_blk.normalize();
         let removed = line_b - line_a;
         let runs = self.0.as_slice();
         if runs.is_empty()

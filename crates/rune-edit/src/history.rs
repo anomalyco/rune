@@ -50,21 +50,13 @@ pub(super) enum Group {
 }
 
 impl Group {
-    pub(super) fn is_open(&self) -> bool {
-        !matches!(self, Group::Closed)
-    }
+    pub(super) fn is_open(&self) -> bool { !matches!(self, Group::Closed) }
 }
-
 impl Clone for Group {
-    fn clone(&self) -> Self {
-        Group::Closed
-    }
+    fn clone(&self) -> Self { Group::Closed }
 }
-
 impl PartialEq for Group {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
+    fn eq(&self, _: &Self) -> bool { true }
 }
 
 /// Non-content-derived edit state. Never retain a fingerprint of a secret.
@@ -72,9 +64,7 @@ impl PartialEq for Group {
 pub(super) struct EditedTag(pub(super) bool);
 
 impl PartialEq for EditedTag {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
+    fn eq(&self, _: &Self) -> bool { true }
 }
 
 /// What an edit that replaces some bytes starts from (`TextEdit::ranged`): those bytes, where
@@ -141,6 +131,7 @@ impl Meta {
             && self.same_attrs(edit)
     }
 
+    /// Refresh from live edit fields. Returns `true` if any shared metadata slice changed.
     fn update_from(
         &mut self,
         anchor: usize,
@@ -149,23 +140,17 @@ impl Meta {
         marks: &SharedSlice<MarkRange>,
         blocks: &BlockStore,
         soft_breaks: &SharedSlice<u32>,
-    ) {
-        self.anchor = anchor;
-        self.focus = focus;
+    ) -> bool {
+        (self.anchor, self.focus) = (anchor, focus);
+        let mut changed = false;
         if !self.secondary.is_empty() || !secondary.is_empty() {
-            self.secondary = SharedSlice::from_vec(
-                secondary.iter().map(|c| (c.anchor, c.focus)).collect(),
-            );
+            self.secondary = SharedSlice::from_vec(secondary.iter().map(|c| (c.anchor, c.focus)).collect());
+            changed = true;
         }
-        if !self.marks.ptr_eq(marks) {
-            self.marks = marks.clone();
-        }
-        if !self.blocks.ptr_eq(blocks) {
-            self.blocks = blocks.snapshot_sparse();
-        }
-        if !self.soft_breaks.ptr_eq(soft_breaks) {
-            self.soft_breaks = soft_breaks.clone();
-        }
+        if !self.marks.ptr_eq(marks) { self.marks = marks.clone(); changed = true; }
+        if !self.blocks.ptr_eq(blocks) { self.blocks = blocks.snapshot_sparse(); changed = true; }
+        if !self.soft_breaks.ptr_eq(soft_breaks) { self.soft_breaks = soft_breaks.clone(); changed = true; }
+        changed
     }
 
     fn bytes(&self) -> usize {
@@ -179,18 +164,13 @@ impl Meta {
             + (if self.soft_breaks.ptr_eq(&other.soft_breaks) { 0 } else { self.soft_breaks.bytes() })
     }
 
-    fn add_unique_bytes(&self, seen: &mut HashSet<usize>, total: &mut usize) {
-        let mut add = |ptr: Option<usize>, bytes: usize| {
-            if let Some(p) = ptr
-                && seen.insert(p)
-            {
-                *total += bytes;
-            }
-        };
-        add(self.secondary.data_ptr(), self.secondary.bytes());
-        add(self.marks.data_ptr(), self.marks.bytes());
-        add(self.blocks.data_ptr(), self.blocks.bytes());
-        add(self.soft_breaks.data_ptr(), self.soft_breaks.bytes());
+    fn slice_ptrs(&self) -> [(Option<usize>, usize); 4] {
+        [
+            (self.secondary.data_ptr(), self.secondary.bytes()),
+            (self.marks.data_ptr(), self.marks.bytes()),
+            (self.blocks.data_ptr(), self.blocks.bytes()),
+            (self.soft_breaks.data_ptr(), self.soft_breaks.bytes()),
+        ]
     }
 }
 
@@ -211,12 +191,14 @@ pub(super) struct Change {
 }
 
 impl Change {
-    pub(super) fn bytes(&self) -> usize {
+    fn text_bytes(&self) -> usize {
         self.removed.len()
             + self.inserted.len()
-            + self.before.bytes()
-            + self.after.unshared_bytes(&self.before)
             + self.shifts.len() * std::mem::size_of::<TransformShift>()
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.text_bytes() + self.before.bytes() + self.after.unshared_bytes(&self.before)
     }
 
     /// The step from `before` to `after`.
@@ -332,7 +314,8 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
     if !prior.leads {
         *h = History::default();
     }
-    h.bytes -= h.redo.iter().map(Change::bytes).sum::<usize>();
+    let redo_bytes: usize = h.redo.iter().map(Change::bytes).sum();
+    h.sub_bytes(redo_bytes);
     h.redo.clear();
     let record = step(&mut h.run, kind, into_empty);
     if record == Record::Join
@@ -341,11 +324,13 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
         && let Some(last) = h.undo.back_mut().filter(|c| c.after == change.before)
     {
         let (s, e) = last.window(&change);
-        h.bytes -= last.bytes();
+        let old = last.bytes();
         last.join(&mid(s, e), change);
-        h.bytes += last.bytes();
+        let new = last.bytes();
+        h.sub_bytes(old);
+        h.add_bytes(new);
     } else {
-        h.bytes += change.bytes();
+        h.add_bytes(change.bytes());
         h.undo.push_back(change);
     }
     h.trim();
@@ -368,42 +353,79 @@ pub(super) fn diff(a: &str, b: &str) -> (usize, usize, usize) {
 
 // Rendering clones TextEdit. Share immutable history so a view never copies the undo stack.
 #[doc(hidden)]
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct History {
     pub(super) undo: VecDeque<Change>,
     pub(super) redo: Vec<Change>,
     /// Sum of `Change::bytes()` across `undo` and `redo` (fast upper bound over shared slices).
     pub(super) bytes: usize,
+    /// Upper watermark on `bytes` guaranteeing `unique_bytes() <= HISTORY_BYTES` without rescanning.
+    pub(super) trim_after_bytes: usize,
     pub(super) run: Run,
 }
 
+impl PartialEq for History {
+    fn eq(&self, other: &Self) -> bool {
+        self.undo == other.undo && self.redo == other.redo && self.run == other.run
+    }
+}
+
 impl History {
-    /// Evict oldest undo steps beyond `HISTORY_STEPS` or `HISTORY_BYTES` of unique memory,
-    /// always keeping the newest step.
-    pub(super) fn trim(&mut self) {
-        while self.undo.len() > HISTORY_STEPS {
-            if let Some(evicted) = self.undo.pop_front() {
-                self.bytes -= evicted.bytes();
-            }
-        }
-        if self.undo.len() > 1 && self.bytes > HISTORY_BYTES {
-            while self.undo.len() > 1 && self.unique_bytes() > HISTORY_BYTES {
-                if let Some(evicted) = self.undo.pop_front() {
-                    self.bytes -= evicted.bytes();
-                }
-            }
-        }
+    #[inline]
+    pub(super) fn add_bytes(&mut self, n: usize) { self.bytes += n; }
+
+    #[inline]
+    pub(super) fn sub_bytes(&mut self, n: usize) {
+        self.bytes -= n;
+        self.trim_after_bytes = self.trim_after_bytes.saturating_sub(n);
     }
 
+    /// Evict oldest undo steps beyond `HISTORY_STEPS` or `HISTORY_BYTES` of unique memory in a
+    /// single newest-to-oldest pass, always keeping the newest step.
+    pub(super) fn trim(&mut self) {
+        while self.undo.len() > HISTORY_STEPS {
+            if let Some(evicted) = self.undo.pop_front() { self.sub_bytes(evicted.bytes()); }
+        }
+        if self.undo.len() <= 1 || self.bytes <= HISTORY_BYTES || self.bytes <= self.trim_after_bytes {
+            return;
+        }
+        let (mut seen, mut total, mut drop_count) = (HashSet::new(), 0usize, 0usize);
+        for c in &self.redo {
+            total = total.saturating_add(c.text_bytes());
+            for (ptr, b) in c.before.slice_ptrs().into_iter().chain(c.after.slice_ptrs()) {
+                if let Some(p) = ptr && seen.insert(p) { total = total.saturating_add(b); }
+            }
+        }
+        for (i, c) in self.undo.iter().enumerate().rev() {
+            let (mut extra, mut trial, mut tlen) = (c.text_bytes(), [0usize; 8], 0usize);
+            for (ptr, b) in c.before.slice_ptrs().into_iter().chain(c.after.slice_ptrs()) {
+                if let Some(p) = ptr && !seen.contains(&p) && !trial[..tlen].contains(&p) {
+                    trial[tlen] = p;
+                    tlen += 1;
+                    extra = extra.saturating_add(b);
+                }
+            }
+            if i + 1 < self.undo.len() && total.saturating_add(extra) > HISTORY_BYTES {
+                drop_count = i + 1;
+                break;
+            }
+            for &p in &trial[..tlen] { seen.insert(p); }
+            total = total.saturating_add(extra);
+        }
+        for _ in 0..drop_count {
+            if let Some(evicted) = self.undo.pop_front() { self.bytes -= evicted.bytes(); }
+        }
+        self.trim_after_bytes = self.bytes.saturating_add(HISTORY_BYTES.saturating_sub(total));
+    }
+
+    #[cfg(test)]
     pub(super) fn unique_bytes(&self) -> usize {
-        let mut seen = HashSet::new();
-        let mut total = 0usize;
+        let (mut seen, mut total) = (HashSet::new(), 0usize);
         for c in self.undo.iter().chain(self.redo.iter()) {
-            total += c.removed.len()
-                + c.inserted.len()
-                + c.shifts.len() * std::mem::size_of::<TransformShift>();
-            c.before.add_unique_bytes(&mut seen, &mut total);
-            c.after.add_unique_bytes(&mut seen, &mut total);
+            total += c.text_bytes();
+            for (ptr, b) in c.before.slice_ptrs().into_iter().chain(c.after.slice_ptrs()) {
+                if let Some(p) = ptr && seen.insert(p) { total += b; }
+            }
         }
         total
     }
@@ -624,35 +646,31 @@ impl TextEdit {
             let Some(last) = h.undo.back_mut() else {
                 return;
             };
-            h.bytes -= last.bytes();
-            if shifts.is_empty()
-                && last.shifts.is_empty()
-                && rem.is_empty()
+            let old = last.bytes();
+            let pure_delta = if shifts.is_empty() && last.shifts.is_empty() && rem.is_empty()
                 && next_at == last.at + last.inserted.len()
             {
                 append_wiped(&mut last.inserted, ins);
                 last.lens[1] = self.text.len();
-            } else if shifts.is_empty()
-                && last.shifts.is_empty()
-                && ins.is_empty()
-                && last.inserted.is_empty()
-                && next_at == last.at
+                Some(ins.len())
+            } else if shifts.is_empty() && last.shifts.is_empty() && ins.is_empty()
+                && last.inserted.is_empty() && next_at == last.at
             {
                 append_wiped(&mut last.removed, rem);
                 last.lens[1] = self.text.len();
+                Some(rem.len())
             } else {
                 let (s, e) = last.window_span(next_at, rem.len());
                 last.join_parts(&mid(s, e), next_at, rem, ins, self.text.len(), &shifts);
-            }
-            last.after.update_from(
-                self.anchor,
-                self.focus,
-                &self.secondary,
-                &self.marks,
-                &self.blocks,
-                &self.soft_breaks,
+                None
+            };
+            let attrs_changed = last.after.update_from(
+                self.anchor, self.focus, &self.secondary, &self.marks, &self.blocks, &self.soft_breaks,
             );
-            h.bytes += last.bytes();
+            match (pure_delta, attrs_changed) {
+                (Some(delta), false) => h.add_bytes(delta),
+                _ => { let new = last.bytes(); h.sub_bytes(old); h.add_bytes(new); }
+            }
             h.trim();
             return;
         };
