@@ -329,7 +329,7 @@ impl RuntimeCore {
             let cur_cold = self.paint.inh_cold_of(pinh);
             if edge != crate::el::StickyEdge::Left
                 && shift != 0.0
-                && (cur_cold.in_scroll || cur_cold.snap_phase != 0.0 || cur_cold.snap_phase_exact != 0.0)
+                && (cur_cold.in_scroll || cur_cold.snap_phase != 0.0 || cur_cold.snap_phase_err != 0.0 || cur_cold.snap_phase_exact != 0.0)
             {
                 let pc = pcold_buf.get_or_insert_with(|| *cur_cold);
                 pc.clear_scroll_snap();

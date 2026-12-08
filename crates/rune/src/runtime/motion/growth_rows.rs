@@ -19,9 +19,38 @@ impl RuntimeCore {
         if self.motion.grows.get(&self.tree.nodes[i].id).is_some_and(|g| g.linear_edge) { -width } else { width }
     }
 
+    /// Exact unquantized virtual prefix `v.before` restored on growth-row virtual list `i`
+    /// (matching `scene_rect.y -= v.before` applied to its direct children during commit).
+    #[inline]
+    pub(in crate::runtime) fn virtual_growth_origin(&self, i: usize) -> f32 {
+        let n = &self.tree.nodes[i];
+        if n.virtual_list() && n.growth.is_some() && self.motion.stacks.contains_key(&n.id) {
+            self.commit.virtuals
+                .get(&n.path)
+                .filter(|v| v.uses_growth_rows())
+                .map_or(0.0, |v| v.before)
+        } else {
+            0.0
+        }
+    }
+
+    /// Exact `f64` rounding residual lost by `scene_rect.y = local.y - v.before` in `f32` for a
+    /// direct child `i` of a growth-row virtual list (`0.0` when the subtraction is exact).
+    #[inline]
+    pub(in crate::runtime) fn virtual_child_sub_err(&self, i: usize) -> f64 {
+        let n = &self.tree.nodes[i];
+        let Some(p) = n.parent else { return 0.0 };
+        let origin = self.virtual_growth_origin(p);
+        if origin == 0.0 || self.is_exiting(n.id) {
+            return 0.0;
+        }
+        let ly = n.local.y;
+        (f64::from(ly) - f64::from(origin)) - f64::from(ly - origin)
+    }
+
     /// Fills `row_dy`, `row_h` and `row_mask` for this frame's nodes.
     pub(in crate::runtime) fn place_growth_rows(&mut self) {
-        let (s, n_nodes) = (self.env.scale, self.tree.nodes.len());
+        let n_nodes = self.tree.nodes.len();
         self.paint.row_dy.clear();
         self.paint.row_dy.resize(n_nodes, 0.0);
         self.paint.row_h.clear();
@@ -34,20 +63,31 @@ impl RuntimeCore {
         for (cid, stack) in &self.motion.stacks {
             let Some(&ci) = self.tree.node_index.get(cid) else { continue };
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
-            let origin = self.commit.virtuals.get(&self.tree.nodes[ci].path).map_or(0.0, |v| v.before);
-            self.paint.row_dy[ci] = grid(origin, s);
-            let mut y = stack.pad_top - origin;
+            let origin = self.commit.virtuals
+                .get(&self.tree.nodes[ci].path)
+                .filter(|v| v.uses_growth_rows())
+                .map_or(0.0, |v| v.before);
+            // Restore raw `v.before` (matching commit's `scene_rect.y -= v.before`) rather than
+            // `grid(origin, scale)`, so changing the mount window leaves zero quantization residual.
+            self.paint.row_dy[ci] += origin;
+            let mut y = f64::from(stack.pad_top) - f64::from(origin);
             let mut first_row = true;
+            let mut settled_prefix = true;
             for id in &stack.order {
                 let Some(g) = self.motion.grows.get(id) else { continue };
-                if !first_row { y += stack.gap; }
+                if !first_row { y += f64::from(stack.gap); }
                 first_row = false;
-                let top_rel = stack.tops.get(id).copied().unwrap_or(0.0) - origin;
+                let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - f64::from(origin);
                 let cur = y;
                 if let Some(&ri) = self.tree.node_index.get(id) {
                     let target = self.tree.nodes[ri].target;
-                    any_row_unsettled |= (g.h - (target[3] - target[1])).abs() > 1e-4;
-                    self.paint.row_dy[ri] = cur - top_rel;
+                    let row_unsettled = (g.h - (target[3] - target[1])).abs() > 1e-4;
+                    any_row_unsettled |= row_unsettled;
+                    let diff = (cur - top_rel) as f32;
+                    if !(settled_prefix && origin != 0.0 && diff.abs() <= 1e-3) {
+                        self.paint.row_dy[ri] += diff;
+                    }
+                    settled_prefix &= !row_unsettled;
                     self.paint.row_h[ri] = g.h;
                     let withheld = if g.streaming { (self.tree.nodes[ri].local.h - g.target).max(0.0) } else { 0.0 };
                     let rewrap = stack.pending_heights.contains_key(id) && self.tree.nodes[ri].local.h > g.h + 0.01;
@@ -78,11 +118,13 @@ impl RuntimeCore {
                     if lift > 0.0 {
                         self.paint.push_row_lift(ri, lift);
                     }
+                } else if g.h > 1e-4 {
+                    settled_prefix = false;
                 }
-                y = cur + g.h;
+                y = cur + f64::from(g.h);
             }
             // The stack itself presents the rows' heights, which scrolling follows.
-            self.paint.row_h[ci] = y + stack.pad_bottom;
+            self.paint.row_h[ci] = (y + f64::from(stack.pad_bottom)) as f32;
             for (id, dy) in stack.slides.shifts() {
                 if let Some(&i) = self.tree.node_index.get(&id) { self.paint.row_dy[i] += dy; }
             }

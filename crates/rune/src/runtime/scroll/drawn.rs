@@ -417,6 +417,7 @@ pub(in crate::runtime) fn pair_phase_px(phase_px: f64, quant_px: f64) -> (f32, f
 
 /// Composes two `(rigid_px, exact_px, shift_int)` triples from nested scroll viewports while
 /// keeping both fractional components and integer wrap count aligned.
+#[cfg(test)]
 #[inline]
 pub(in crate::runtime) fn combine_phase_triple(a: (f32, f64, i64), b: (f32, f64, i64)) -> (f32, f64, i64) {
     let exact_sum = a.1 + b.1;
@@ -728,10 +729,9 @@ impl RuntimeCore {
                 }
             }
         }
-        let virtual_before = self.commit.virtuals
-            .get(&self.tree.nodes[container].path)
-            .filter(|v| v.uses_growth_rows())
-            .map_or(0.0, |v| grid(v.before, self.env.scale));
+        // Growth-row virtual origins (`v.before`) are compensated per-list in `scroll_pose` for
+        // that list's descendants only, avoiding double compensation and sibling phase shifts.
+        let virtual_before = 0.0;
         let mut base_y64 = 0.0f64;
         let mut cur = container;
         while cur != i {
@@ -745,7 +745,7 @@ impl RuntimeCore {
             let n = &self.tree.nodes[j];
             let row_h = self.paint.row_h[j];
             let h_settled = row_h < 0.0 || (row_h - n.local.h).abs() <= 1e-4;
-            let row_dy = f64::from(self.paint.row_dy[j]);
+            let row_dy = f64::from(self.paint.row_dy[j] - self.virtual_growth_origin(j));
             let settled = row_dy.abs() <= 1e-4 && h_settled;
             let (row_top, row_bottom) = if use_local {
                 let y = base_y64 + f64::from(n.local.y);
@@ -787,6 +787,10 @@ mod snap_phase_glyph_tests;
 #[cfg(test)]
 #[path = "snap_phase_matrix_tests.rs"]
 mod snap_phase_matrix_tests;
+
+#[cfg(test)]
+#[path = "virtual_window_origin_tests.rs"]
+mod virtual_window_origin_tests;
 
 #[cfg(test)]
 mod tests {

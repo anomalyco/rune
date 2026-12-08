@@ -197,6 +197,9 @@ pub(in crate::runtime) struct InhCold {
     /// Vertical device-pixel phase in `[-0.5, 0.5)` (1/64 px grid) absorbed from reflow above
     /// stationary rows inside an ancestor scroll viewport (`scroll_drawn::SnapPhase`).
     pub(in crate::runtime) snap_phase: f32,
+    /// Exact `f64` residual of the rigid vertical phase (`snap_phase + snap_phase_err`) when a
+    /// virtual list origin shifts `pinh.rigid[1]` by an off-1/64-px amount.
+    pub(in crate::runtime) snap_phase_err: f64,
     /// Exact unquantized vertical layout-reflow device-pixel phase paired with `snap_phase` on
     /// the same integer wrap branch, cancelled before 1/64-px quantization in `paint_exact_rect`.
     pub(in crate::runtime) snap_phase_exact: f64,
@@ -253,6 +256,7 @@ impl InhCold {
         snap_contain: [0.0; 2],
         snap_offset: [0.0; 2],
         snap_phase: 0.0,
+        snap_phase_err: 0.0,
         snap_phase_exact: 0.0,
         snap_shift_int: 0,
         scroll_dy_err: 0.0,
@@ -282,6 +286,7 @@ impl InhCold {
     #[inline]
     pub(in crate::runtime) fn clear_scroll_snap(&mut self) {
         self.snap_phase = 0.0;
+        self.snap_phase_err = 0.0;
         self.snap_phase_exact = 0.0;
         self.snap_shift_int = 0;
         self.scroll_dy_err = 0.0;
@@ -384,7 +389,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         hash_f32s(&mut h, &c.snap_contain);
         hash_f32s(&mut h, &c.snap_offset);
         hash_f32s(&mut h, &[c.snap_phase]);
-        for v in [c.snap_phase_exact, c.scroll_dy_err, c.scroll_rigid_err, c.exact_anchor_y, c.exact_anchor_to_y] {
+        for v in [c.snap_phase_err, c.snap_phase_exact, c.scroll_dy_err, c.scroll_rigid_err, c.exact_anchor_y, c.exact_anchor_to_y] {
             h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
         }
         h.write_i64(c.snap_shift_int);
