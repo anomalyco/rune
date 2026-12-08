@@ -504,7 +504,7 @@ fn return_inserts_newline_handles_plain_primary_selection_undo_budget_and_blocks
     let out = rich.key(&key(Key::Enter, Mods { shift: true, ..Mods::default() }), None);
     assert!(!out.submit);
     assert_eq!(rich.text, "item\n");
-    assert_eq!(rich.soft_breaks, vec![1]);
+    assert_eq!(rich.soft_breaks(), &[1]);
     let out = rich.key(&key(Key::Enter, primary), None);
     assert!(out.submit, "primary+Return submits even inside a bullet block");
     assert_eq!(rich.text, "item\n");

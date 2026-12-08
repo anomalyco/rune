@@ -25,14 +25,12 @@ impl TextEdit {
         let pos = a;
         let line_idx = self.line_of_byte(pos);
         let line_range = self.line_range(line_idx);
-        let cur_blk = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
-        let is_last = line_idx + 1 >= self.blocks.len();
+        let cur_blk = self.blocks.get(line_idx);
+        let is_last = line_range.end == self.text.len();
 
         self.typing = Typing::Inherited;
         if line_range.is_empty() && cur_blk != Block::Rule {
-            if let Some(slot) = self.blocks.get_mut(line_idx) {
-                *slot = Block::Rule;
-            }
+            self.blocks.set(line_idx, Block::Rule);
             if is_last {
                 self.apply_text_and_attr_replace((pos, pos), "\n", &[], Some(Block::Paragraph), false);
                 crate::display_map::push_transform_shift(
@@ -56,18 +54,14 @@ impl TextEdit {
                 &mut shifts,
                 crate::display_map::TransformShift { at: pos, del: 0, ins: 1 },
             );
-            if let Some(slot) = self.blocks.get_mut(line_idx) {
-                *slot = Block::Rule;
-            }
+            self.blocks.set(line_idx, Block::Rule);
         } else {
             self.apply_text_and_attr_replace((pos, pos), "\n\n", &[], Some(Block::Paragraph), false);
             crate::display_map::push_transform_shift(
                 &mut shifts,
                 crate::display_map::TransformShift { at: pos, del: 0, ins: 2 },
             );
-            if let Some(slot) = self.blocks.get_mut(line_idx + 1) {
-                *slot = Block::Rule;
-            }
+            self.blocks.set(line_idx + 1, Block::Rule);
         }
         self.sync_invariants();
         self.record_change_with_shifts(before, EditKind::Other, &shifts);
@@ -75,29 +69,25 @@ impl TextEdit {
 
     /// Whether byte `i` falls on a [`Block::Rule`] line.
     pub(crate) fn on_rule(&self, i: usize) -> bool {
-        self.blocks.get(self.line_of_byte(i)) == Some(&Block::Rule)
+        !self.blocks.is_empty() && self.blocks.get(self.line_of_byte(i)) == Block::Rule
     }
 
     /// Move `i` off any [`Block::Rule`] line in direction `forward`, falling back to the opposite
     /// side if no non-rule line exists ahead (or returning `i` if every line is a rule).
     pub(crate) fn out_of_rule(&self, i: usize, forward: bool) -> usize {
-        if !self.blocks.contains(&Block::Rule) {
+        if !self.blocks.contains(Block::Rule) {
             return i;
         }
         let line = self.line_of_byte(i);
-        if self.blocks.get(line) != Some(&Block::Rule) {
+        if self.blocks.get(line) != Block::Rule {
             return i;
         }
+        let line_count = 1 + count_newlines(self.text.as_bytes());
         let find_after = || {
-            (line + 1..self.blocks.len())
-                .find(|&l| self.blocks[l] != Block::Rule)
-                .map(|l| self.line_range(l).start)
+            self.blocks.find_next_not(line, line_count, Block::Rule).map(|l| self.line_range(l).start)
         };
         let find_before = || {
-            (0..line)
-                .rev()
-                .find(|&l| self.blocks[l] != Block::Rule)
-                .map(|l| self.line_range(l).end)
+            self.blocks.find_prev_not(line, Block::Rule).map(|l| self.line_range(l).end)
         };
         if forward {
             find_after().or_else(find_before).unwrap_or(i)
@@ -109,21 +99,21 @@ impl TextEdit {
     /// Step an extending selection endpoint `i` over interior [`Block::Rule`] lines in direction
     /// `forward`, while still letting the selection reach leading or trailing rules.
     pub(crate) fn extend_out_of_rule(&self, i: usize, forward: bool) -> usize {
-        if !self.blocks.contains(&Block::Rule) {
+        if !self.blocks.contains(Block::Rule) {
             return i;
         }
         let line = self.line_of_byte(i);
-        if self.blocks.get(line) != Some(&Block::Rule) {
+        if self.blocks.get(line) != Block::Rule {
             return i;
         }
         if forward {
-            (line + 1..self.blocks.len())
-                .find(|&l| self.blocks[l] != Block::Rule)
+            let line_count = 1 + count_newlines(self.text.as_bytes());
+            self.blocks
+                .find_next_not(line, line_count, Block::Rule)
                 .map_or(self.text.len(), |l| self.line_range(l).start)
         } else {
-            (0..line)
-                .rev()
-                .find(|&l| self.blocks[l] != Block::Rule)
+            self.blocks
+                .find_prev_not(line, Block::Rule)
                 .map_or(0, |l| self.line_range(l).end)
         }
     }

@@ -32,7 +32,7 @@ fn emit_block(edit: &TextEdit, paras: &[(usize, Range<usize>, Block, bool)], dir
 pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
     let start = range.start.min(edit.text.len());
     let end = range.end.min(edit.text.len()).max(start);
-    if start == end && edit.blocks().iter().all(|&b| b == Block::Paragraph) {
+    if start == end && edit.blocks.is_empty() {
         return String::new();
     }
 

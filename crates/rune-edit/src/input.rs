@@ -35,11 +35,12 @@ impl TextEdit {
         {
             return;
         }
-        let before = self.snapshot();
+        let before = self.ranged(a, b, EditKind::LineBreak);
         let inserted_marks = self.typing.take_at((self.anchor, self.focus)).unwrap_or_else(|| self.inherited_marks_at(a));
         self.apply_text_and_attr_replace((a, b), "\n", &inserted_marks, Some(block_for_new_line), soft);
-        self.record_change_with_shifts(
+        self.record_ranged_with_shifts(
             before,
+            "\n",
             EditKind::LineBreak,
             &[crate::display_map::TransformShift { at: a, del: b - a, ins: 1 }],
         );
@@ -232,9 +233,17 @@ impl TextEdit {
                 if a != b || (self.is_hidden_multiline() && self.is_pristine()) {
                     self.replace(self.range(), "", EditKind::Delete);
                 } else {
-                    let line_idx = self.line_of_byte(a);
-                    let line_range = self.line_range(line_idx);
-                    let blk = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
+                    let line_idx = if self.blocks.is_empty() && self.soft_breaks.is_empty() {
+                        0
+                    } else {
+                        self.line_of_byte(a)
+                    };
+                    let blk = self.blocks.get(line_idx);
+                    let line_range = if blk != Block::Paragraph {
+                        self.line_range(line_idx)
+                    } else {
+                        0..0
+                    };
                     let is_soft = self.soft_breaks.binary_search(&(line_idx as u32)).is_ok();
                     if !line && !word && a == line_range.start && !is_soft && blk != Block::Paragraph {
                         match blk {
@@ -257,7 +266,7 @@ impl TextEdit {
                                 self.set_block(Block::Paragraph);
                             }
                             Block::Rule => {
-                                if self.blocks.len() <= 1 {
+                                if !self.text.contains('\n') {
                                     self.set_block(Block::Paragraph);
                                 } else if a > 0 {
                                     self.replace((a - 1, a), "", EditKind::Delete);
@@ -390,11 +399,15 @@ impl TextEdit {
         if self.secure || self.is_single_line() || self.preedit().is_some() || self.anchor != self.focus {
             return false;
         }
+        if self.blocks.is_empty() {
+            return false;
+        }
         let n = self.text.len();
-        match self.blocks.last().copied() {
-            Some(Block::Code | Block::Quote) => self.focus == n,
-            Some(Block::Rule) => {
-                let last_editable = self.blocks.iter().rposition(|&b| b != Block::Rule);
+        let line_count = 1 + count_newlines(self.text.as_bytes());
+        match self.blocks.get(line_count - 1) {
+            Block::Code | Block::Quote => self.focus == n,
+            Block::Rule => {
+                let last_editable = self.blocks.find_prev_not(line_count, Block::Rule);
                 let stop = last_editable.map_or(n, |l| self.line_range(l).end);
                 self.focus == stop || self.focus == n
             }
@@ -585,8 +598,8 @@ impl TextEdit {
         // editor's copy on a field that has not opted into colour) would collapse plain
         // whitespace for nothing.
         let frag = self.keep_allowed(frag);
-        let has_rule = frag.blocks.contains(&Block::Rule);
-        let unformatted = frag.marks.is_empty() && frag.blocks.iter().all(|&b| b == Block::Paragraph);
+        let has_rule = frag.blocks.contains(Block::Rule);
+        let unformatted = frag.marks.is_empty() && frag.blocks.is_empty();
         if !plain.is_empty() && ((frag.text.is_empty() && !has_rule) || unformatted) {
             return self.paste(plain);
         }
@@ -597,7 +610,7 @@ impl TextEdit {
         // A code block takes the plain text, whose whitespace HTML would have collapsed.
         if !self.is_single_line() {
             let (a, _) = self.range();
-            if self.blocks.get(self.line_of_byte(a)) == Some(&Block::Code) {
+            if !self.blocks.is_empty() && self.blocks.get(self.line_of_byte(a)) == Block::Code {
                 return self.paste(if plain.is_empty() { frag.text.as_str() } else { plain });
             }
         }
@@ -622,13 +635,11 @@ impl TextEdit {
             }
             byte_map[frag.text.len()] = clean.len();
             self.apply_text_and_attr_replace((a, b), &clean, &[], None, false);
-            for m in &frag.marks {
+            self.marks.extend_from_iter(frag.marks.iter().filter_map(|m| {
                 let s_idx = a + byte_map[m.start.min(frag.text.len())];
                 let e_idx = a + byte_map[m.end.min(frag.text.len())];
-                if s_idx < e_idx {
-                    self.marks.push(MarkRange { start: s_idx, end: e_idx, mark: m.mark.clone() });
-                }
-            }
+                (s_idx < e_idx).then(|| MarkRange { start: s_idx, end: e_idx, mark: m.mark.clone() })
+            }));
             self.typing = Typing::Inherited;
             self.normalize_marks();
             self.record_change_with_shifts(
@@ -649,7 +660,7 @@ impl TextEdit {
         let line_idx = self.line_of_byte(ins_at);
         let line_range = self.line_range(line_idx);
         let line_was_empty = line_range.is_empty();
-        let orig_block = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
+        let orig_block = self.blocks.get(line_idx);
 
         self.apply_text_and_attr_replace((ins_at, ins_at), &frag.text, &[], None, false);
         crate::display_map::push_transform_shift(
@@ -658,63 +669,48 @@ impl TextEdit {
         );
 
         // Apply `frag.blocks` and `frag.soft_breaks`.
-        let frag_lines = frag.blocks.len();
+        let frag_lines = 1 + count_newlines(frag.text.as_bytes());
+        let first_frag_blk = frag.blocks.get(0);
         if frag_lines == 1 {
-            if frag.blocks[0] == Block::Rule && !line_was_empty {
+            if first_frag_blk == Block::Rule && !line_was_empty {
                 if ins_at == line_range.start {
                     self.apply_text_and_attr_replace((ins_at, ins_at), "\n", &[], Some(orig_block), false);
                     crate::display_map::push_transform_shift(
                         &mut shifts,
                         crate::display_map::TransformShift { at: ins_at, del: 0, ins: 1 },
                     );
-                    if let Some(slot) = self.blocks.get_mut(line_idx) {
-                        *slot = Block::Rule;
-                    }
+                    self.blocks.set(line_idx, Block::Rule);
                 } else {
                     self.apply_text_and_attr_replace((ins_at, ins_at), "\n\n", &[], Some(Block::Paragraph), false);
                     crate::display_map::push_transform_shift(
                         &mut shifts,
                         crate::display_map::TransformShift { at: ins_at, del: 0, ins: 2 },
                     );
-                    if let Some(slot) = self.blocks.get_mut(line_idx + 1) {
-                        *slot = Block::Rule;
-                    }
+                    self.blocks.set(line_idx + 1, Block::Rule);
                 }
             } else if line_was_empty
                 && orig_block == Block::Paragraph
-                && frag.blocks[0] != Block::Paragraph
-                && let Some(slot) = self.blocks.get_mut(line_idx)
+                && first_frag_blk != Block::Paragraph
             {
-                *slot = frag.blocks[0];
+                self.blocks.set(line_idx, first_frag_blk);
             }
         } else if frag_lines > 1 {
-            if (line_was_empty || ins_at == line_range.start)
-                && orig_block == Block::Paragraph
-                && let Some(slot) = self.blocks.get_mut(line_idx)
-            {
-                *slot = frag.blocks[0];
+            if (line_was_empty || ins_at == line_range.start) && orig_block == Block::Paragraph {
+                self.blocks.set(line_idx, first_frag_blk);
             }
-            for k in 1..frag_lines {
-                if let Some(slot) = self.blocks.get_mut(line_idx + k) {
-                    *slot = frag.blocks[k];
-                }
-            }
-            for &sb in &frag.soft_breaks {
+            self.blocks.overlay_from(line_idx + 1, &frag.blocks, 1, frag_lines);
+            self.soft_breaks.extend_from_iter(frag.soft_breaks.iter().filter_map(|&sb| {
                 let target = line_idx + sb as usize;
-                if target > 0 {
-                    self.soft_breaks.push(target as u32);
-                }
-            }
+                (target > 0).then_some(target as u32)
+            }));
         }
 
         // Add `frag.marks` shifted by `ins_at`.
-        for m in &frag.marks {
-            self.marks.push(MarkRange {
-                start: ins_at + m.start,
-                end: ins_at + m.end,
-                mark: m.mark.clone(),
-            });
-        }
+        self.marks.extend_from_iter(frag.marks.iter().map(|m| MarkRange {
+            start: ins_at + m.start,
+            end: ins_at + m.end,
+            mark: m.mark.clone(),
+        }));
         self.typing = Typing::Inherited;
         self.sync_invariants();
         self.record_change_with_shifts(before, EditKind::Other, &shifts);
@@ -725,9 +721,12 @@ impl TextEdit {
 impl TextEdit {
     fn enter_single_caret(&mut self, m: Mods, newline_in_paragraph: bool) -> bool {
         let (a, b) = self.range();
-        let line_idx = self.line_of_byte(a);
-        let blk = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
-        let line_range = self.line_range(line_idx);
+        let (line_idx, blk, line_range) = if self.blocks.is_empty() {
+            (0, Block::Paragraph, 0..0)
+        } else {
+            let idx = self.line_of_byte(a);
+            (idx, self.blocks.get(idx), self.line_range(idx))
+        };
         if m.shift && self.rich {
             // Shift+Return: soft line break keeping the current paragraph's block
             // (rules are standalone dividers and always break into a paragraph).
@@ -743,7 +742,7 @@ impl TextEdit {
         let empty = a == b && line_range.is_empty();
         match blk {
             Block::Code | Block::Bullet(_) | Block::Numbered(_) | Block::Quote => {
-                let next_is_code = self.blocks.get(line_idx + 1) == Some(&Block::Code);
+                let next_is_code = self.blocks.get(line_idx + 1) == Block::Code;
                 if empty && !continues_on_empty_line(blk, next_is_code) {
                     self.set_block(Block::Paragraph);
                 } else {

@@ -306,23 +306,22 @@ impl TextEdit {
             for (i, b) in disp_text.bytes().enumerate() {
                 if b == b'\n' {
                     let ml = cursor.line_of_byte(map.display_to_model(line_start));
-                    out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+                    out.push(self.blocks.get(ml));
                     line_start = i + 1;
                 }
             }
             let ml = cursor.line_of_byte(map.display_to_model(line_start));
-            out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+            out.push(self.blocks.get(ml));
             return out;
         }
         if self.preedit().is_none() {
-            let mut out = self.blocks.clone();
-            out.resize(line_count, Block::Paragraph);
-            return out;
+            return self.blocks.to_dense(line_count);
         }
         let (a, b) = self.range();
         let line_a = self.line_of_byte(a);
         let line_b = self.line_of_byte(b);
-        let mut out = self.blocks.clone();
+        let model_lines = 1 + count_newlines(self.text.as_bytes());
+        let mut out = self.blocks.to_dense(model_lines);
         if line_b > line_a && line_b < out.len() {
             out.drain(line_a + 1..=line_b);
         }
@@ -384,7 +383,7 @@ impl TextEdit {
     #[doc(hidden)]
     pub fn display_soft_breaks(&self) -> Vec<u32> {
         if self.soft_breaks.is_empty() || !self.has_display_transforms() {
-            return self.soft_breaks.clone();
+            return self.soft_breaks.to_vec();
         }
         let (disp_text, _) = self.display();
         let map = self.display_map_cow();

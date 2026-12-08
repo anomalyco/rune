@@ -5,7 +5,7 @@
 //!
 //! Invariants: `anchor` and `focus` are byte offsets on char boundaries of `text`; preedit text
 //! is never part of `text` until committed; inline `marks` are non-empty char-boundary byte
-//! ranges sorted by start; `blocks` has one entry per `\n`-separated line of `text`.
+//! ranges sorted by start; `blocks()` exposes one entry per `\n`-separated line of `text` (stored sparsely).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use rune_core::color::Color;
 use rune_text::Link;
 
 mod amend;
+mod blocks;
 mod budget;
 mod caret_motion;
 mod direction_keys;
@@ -22,6 +23,7 @@ mod display;
 mod display_map;
 mod format;
 mod history;
+mod history_json;
 mod html;
 mod ime;
 mod input;
@@ -114,6 +116,7 @@ pub use secure::MULTILINE_SECURE_MASK;
 #[doc(hidden)]
 pub use secure::Masking;
 
+use blocks::{BlockStore, SharedSlice, SparseBlocks};
 use budget::EditOrigin;
 use caret_motion::Column;
 use direction_keys::FieldDir;
@@ -135,11 +138,11 @@ pub struct TextEdit {
     /// The input method's composition (`TextEdit::preedit`).
     composition: ime::Composition,
     pub focused: bool,
-    marks: Vec<MarkRange>,
-    blocks: Vec<Block>,
+    marks: SharedSlice<MarkRange>,
+    blocks: BlockStore,
     /// Line indices (`> 0`) created by `Shift+Return` (`<br>`): indented with their block,
     /// without starting a new list marker or incrementing list numbering.
-    pub(crate) soft_breaks: Vec<u32>,
+    pub(crate) soft_breaks: SharedSlice<u32>,
     /// The style the next typed text takes: a mark toggled on an empty selection arms it.
     typing: Typing,
     history: Arc<History>,
@@ -325,7 +328,6 @@ impl TextEdit {
     pub fn new(text: impl Into<String>) -> TextEdit {
         let text = text.into();
         let n = text.len();
-        let line_count = 1 + count_newlines(text.as_bytes());
         TextEdit {
             text,
             anchor: n,
@@ -333,9 +335,9 @@ impl TextEdit {
             secondary: Vec::new(),
             composition: ime::Composition::Idle,
             focused: false,
-            marks: Vec::new(),
-            blocks: vec![Block::Paragraph; line_count],
-            soft_breaks: Vec::new(),
+            marks: SharedSlice::EMPTY,
+            blocks: BlockStore::default(),
+            soft_breaks: SharedSlice::EMPTY,
             typing: Typing::Inherited,
             history: Arc::default(),
             group: Group::Closed,
@@ -378,9 +380,8 @@ impl TextEdit {
         if marks.iter().any(|m| matches!(m.mark, Mark::Color(_))) {
             edit.allowed_marks = Some(Self::DEFAULT_ALLOWED_MARKS | (1 << Mark::Color(String::new()).kind_order()));
         }
-        edit.marks = marks;
-        edit.blocks = blocks;
-        edit.clamp_list_levels();
+        edit.marks = SharedSlice::from_vec(marks);
+        edit.blocks.set_dense(&blocks);
         edit.sync_invariants();
         edit.snap_off_rules(false);
         edit
@@ -397,19 +398,12 @@ impl TextEdit {
     ) -> TextEdit {
         let mut edit = Self::new(text).rich();
         edit.allowed_marks = Some(Self::DEFAULT_ALLOWED_MARKS | (1 << Mark::Color(String::new()).kind_order()));
-        edit.marks = marks;
-        edit.blocks = blocks;
-        edit.soft_breaks = soft_breaks;
-        edit.clamp_list_levels();
+        edit.marks = SharedSlice::from_vec(marks);
+        edit.blocks.set_dense(&blocks);
+        edit.soft_breaks = SharedSlice::from_vec(soft_breaks);
         edit.sync_invariants();
         edit.snap_off_rules(false);
         edit
-    }
-
-    fn clamp_list_levels(&mut self) {
-        for b in &mut self.blocks {
-            *b = b.normalize();
-        }
     }
 
     /// Rich editing: `⌘B` / `⌘I` / `⌘U` toggle marks, `Shift+Return` inserts a soft break and
@@ -511,34 +505,32 @@ impl TextEdit {
 
     /// Inline [`MarkRange`]s on `self.text`, sorted by start byte.
     pub fn marks(&self) -> &[MarkRange] {
-        &self.marks
+        self.marks.as_slice()
     }
 
     /// Paragraph [`Block`] attributes, one per `\n`-delimited line of `self.text`.
     pub fn blocks(&self) -> &[Block] {
-        if self.blocks.is_empty() {
-            &[Block::Paragraph]
-        } else {
-            &self.blocks
+        if self.secure {
+            return blocks::single_paragraph_slice();
         }
+        self.blocks.as_dense_slice(1 + count_newlines(self.text.as_bytes()))
     }
 
     /// Replace the inline [`MarkRange`]s on `self.text` and canonicalize them.
     pub fn set_marks(&mut self, marks: Vec<MarkRange>) {
-        self.marks = marks;
+        self.marks = SharedSlice::from_vec(marks);
         self.sync_invariants();
     }
 
     /// Replace the per-line [`Block`] list on `self.text`.
     pub fn set_blocks(&mut self, blocks: Vec<Block>) {
-        self.blocks = blocks;
-        self.clamp_list_levels();
+        self.blocks.set_dense(&blocks);
         self.sync_invariants();
     }
 
     /// Line indices (`> 0`) created by `Shift+Return` (`<br>`) rather than a hard paragraph break.
     pub fn soft_breaks(&self) -> &[u32] {
-        &self.soft_breaks
+        self.soft_breaks.as_slice()
     }
 
     /// `self` with soft breaks before lines `lines` (indices into `\n`-delimited lines, as
@@ -561,7 +553,7 @@ impl TextEdit {
     /// Replace the soft breaks (see [`with_soft_breaks`](Self::with_soft_breaks)). Like
     /// `set_marks` and `set_blocks`, this isn't an undo step.
     pub fn set_soft_breaks(&mut self, lines: Vec<u32>) {
-        self.soft_breaks = lines;
+        self.soft_breaks = SharedSlice::from_vec(lines);
         self.sync_invariants();
     }
 
@@ -572,14 +564,14 @@ impl TextEdit {
         let mut idx = 0;
         for (i, b) in self.text.bytes().enumerate() {
             if b == b'\n' {
-                let block = self.blocks.get(idx).copied().unwrap_or(Block::Paragraph);
+                let block = self.blocks.get(idx);
                 let soft_break = self.soft_breaks.binary_search(&(idx as u32)).is_ok();
                 out.push(ParagraphInfo { index: idx, range: line_start..i, block, soft_break });
                 line_start = i + 1;
                 idx += 1;
             }
         }
-        let block = self.blocks.get(idx).copied().unwrap_or(Block::Paragraph);
+        let block = self.blocks.get(idx);
         let soft_break = self.soft_breaks.binary_search(&(idx as u32)).is_ok();
         out.push(ParagraphInfo { index: idx, range: line_start..self.text.len(), block, soft_break });
         out
@@ -656,13 +648,12 @@ impl TextEdit {
     pub fn replace_text(&mut self, text: impl Into<String>) {
         let text = text.into();
         wipe(&mut self.text);
-        let line_count = if self.secure { 0 } else { 1 + count_newlines(text.as_bytes()) };
         self.text = text;
         self.anchor = self.text.len();
         self.focus = self.anchor;
         self.secondary.clear();
         self.marks.clear();
-        self.blocks = vec![Block::Paragraph; line_count];
+        self.blocks.clear();
         self.soft_breaks.clear();
         self.concealed.clear();
         self.replacements.clear();
