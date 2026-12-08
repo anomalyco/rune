@@ -242,7 +242,7 @@ fn color_glyph_stays_cached_across_repaints_and_subpixel_phases() {
         ([0.0, 0.0], [0.0, 0.0], false),
         ([12.0, 24.0], [0.0, 0.0], true),
         ([12.37, 24.81], [0.0, 0.0], true),
-        ([3.14, 7.62], [0.25, -0.5], false),
+        ([3.37, 7.62], [0.25, -0.5], false),
     ];
     for (origin, glide, bytes) in cases {
         ts.begin_frame();
