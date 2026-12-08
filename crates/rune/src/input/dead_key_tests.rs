@@ -347,6 +347,8 @@ fn same_field_pointer_press_resets_pending_dead_key_without_focus_move() {
     #[derive(Default)]
     struct S {
         field: TextEdit,
+        keep_clicks: usize,
+        editor_clicks: usize,
     }
     fn view(s: &S, _: &mut Cx<S>) -> El {
         col().size(280.0, 160.0).children([
@@ -356,18 +358,25 @@ fn same_field_pointer_press_resets_pending_dead_key_without_focus_move() {
                 .on_edit(|s: &mut S| &mut s.field),
             el().key("keep")
                 .size(120.0, 36.0)
-                .hit()
-                .preserve_focus_on_press(true),
+                .preserve_focus_on_press(true)
+                .on_press(|s: &mut S| s.keep_clicks += 1),
             el().key("app_editor")
                 .size(220.0, 48.0)
-                .hit()
+                .focusable(true)
+                .on_press(|s: &mut S| s.editor_clicks += 1)
                 .child(el().key("caret").absolute(10.0, 10.0).size(2.0, 16.0).ime_cursor()),
         ])
     }
 
     let mut field = TextEdit::new("hello world");
     field.focused = true;
-    let mut rt = Runtime::new(S { field }, view, (280.0, 160.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        S { field, keep_clicks: 0, editor_clicks: 0 },
+        view,
+        (280.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.hooks.on_ime = Some(|_, _, _| true);
     rt.frame(0.0);
 
     let mut ime = ImeSync::default();
@@ -437,17 +446,22 @@ fn same_field_pointer_press_resets_pending_dead_key_without_focus_move() {
         assert_eq!(s.set_allowed, None, "{action} click must not toggle SetAllowed");
         assert!(!ime.step_dead_key_parts(&WKey::Named(NamedKey::Escape), None, true, false));
     }
+    assert_eq!(rt.state.keep_clicks, 1, "preserve_focus_on_press button handled the click");
+    assert!(rt.state.field.focused, "preserve_focus_on_press kept the field focused");
 
     // 4. Same-target click in a custom App::on_ime + El::ime_cursor editor (no focused input,
     //    focus_moved == false) cancels pending dead key too.
-    rt.update(|s, _| s.field.focused = false);
-    rt.frame(0.0);
-    let _synced = ime_sync_step(rt.core_mut(), &mut ime, true);
-    let app_gen = rt.core().focus_gen();
-    assert!(!ime.step_dead_key_parts(&WKey::Dead(Some('`')), None, true, false));
     rt.pointer_down(ex, ey);
     rt.pointer_up(ex, ey);
     rt.frame(0.0);
+    let _synced = ime_sync_step(rt.core_mut(), &mut ime, true);
+    assert!(ime.is_enabled(), "El::ime_cursor with App::on_ime keeps IME enabled");
+    let app_gen = rt.core().focus_gen();
+    assert!(!ime.step_dead_key_parts(&WKey::Dead(Some('`')), None, true, false));
+    rt.pointer_down(ex + 8.0, ey);
+    rt.pointer_up(ex + 8.0, ey);
+    rt.frame(0.0);
+    assert_eq!(rt.state.editor_clicks, 2);
     assert_eq!(rt.core().focus_gen(), app_gen);
     let app_step = ime_sync_step(rt.core_mut(), &mut ime, true);
     assert!(app_step.cancel, "click in App::on_ime target must cancel pending dead key");
