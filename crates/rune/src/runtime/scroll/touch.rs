@@ -311,7 +311,10 @@ impl RuntimeCore {
                         let (offset, old_max) = st.axis(horizontal);
                         let old_raw = inv_rubber_band(*offset, old_max);
                         let max = overflow.max(0.0);
-                        if self.reduced_motion || self.settled {
+                        // Direct finger drag stays rubber-banded under reduced motion so
+                        // pull-to-refresh still sees overscroll; only deliberate settle cuts
+                        // clamp while held (`Coast` skips the spring return on release).
+                        if self.settled {
                             *offset = offset.clamp(0.0, max);
                         }
                         // Bounds can expand or shrink past the elastic edge mid-drag (for
