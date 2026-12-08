@@ -115,6 +115,8 @@ pub(crate) struct NodeCold {
     pub(super) data: Vec<crate::el::data::ElData>,
     /// `El::trailing_space_on_double_click`.
     pub(in crate::runtime) trailing_space_on_double_click: Option<bool>,
+    /// Public `memo` / `region` `(path, version)` identity stamped on a memo root node.
+    pub(super) memo: Option<(Rc<str>, u64)>,
     #[cfg(debug_assertions)]
     pub(super) scroll_source: Option<&'static std::panic::Location<'static>>,
 }
@@ -170,6 +172,7 @@ impl crate::cold::Empty for NodeCold {
         help_open: false,
         data: Vec::new(),
         trailing_space_on_double_click: None,
+        memo: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
     };
@@ -300,6 +303,10 @@ impl Node {
     #[inline(always)] pub(super) const fn in_flow(&self) -> bool { self.flags.has(NodeFlags::IN_FLOW) }
     #[inline(always)] pub(super) const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
     #[inline(always)] pub(super) fn set_collapsing(&mut self, on: bool) { self.flags.set(NodeFlags::COLLAPSING, on); }
+    #[inline(always)] pub(super) const fn rebuilt(&self) -> bool { self.flags.has(NodeFlags::REBUILT) }
+    #[inline(always)] pub(super) const fn repainted(&self) -> bool { self.flags.has(NodeFlags::REPAINTED) }
+    #[inline(always)] pub(super) fn clear_repainted(&mut self) { self.flags.set(NodeFlags::REPAINTED, false); }
+    #[inline(always)] pub(super) fn clear_commit_marks(&mut self) { self.flags.clear_commit_marks(); }
 
     /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
     /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's

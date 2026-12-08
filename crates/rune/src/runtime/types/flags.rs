@@ -43,6 +43,12 @@ impl NodeFlags {
     pub(in crate::runtime) const IN_FLOW: u32 = 1 << 25;
     pub(in crate::runtime) const COLLAPSING: u32 = 1 << 26;
     pub(in crate::runtime) const MOVED_STUB: u32 = 1 << 27;
+    /// Flattened by the last commit rather than reused from a memo/virtual-list cache.
+    pub(in crate::runtime) const REBUILT: u32 = 1 << 28;
+    /// Subset of `REBUILT` whose paint epoch changed after `preserve_unchanged_epochs`.
+    pub(in crate::runtime) const REPAINTED: u32 = 1 << 29;
+
+    const COMMIT_MARKS: u32 = Self::REBUILT | Self::REPAINTED;
 
     const MOVED_STUB_KEEP: u32 = Self::INSTANT_CHANGES
         | Self::ANIMATED_CHANGES
@@ -70,6 +76,16 @@ impl NodeFlags {
         } else {
             self.0 &= !bit;
         }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn same_for_epoch(self, other: Self) -> bool {
+        (self.0 & !Self::COMMIT_MARKS) == (other.0 & !Self::COMMIT_MARKS)
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn clear_commit_marks(&mut self) {
+        self.0 &= !Self::COMMIT_MARKS;
     }
 
     #[inline(always)]

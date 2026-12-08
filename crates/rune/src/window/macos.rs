@@ -586,6 +586,9 @@ mod live {
         ) -> Instant {
             self.encoded = self.host.frame_reports.stamp();
             crate::window::frame_presented();
+            if let Some(rects) = prepared.as_deref() {
+                self.host.app.rt_mut().record_presented_damage_u32(rects);
+            }
             if prepared.is_some()
                 && let Some(l) = self.host.win.as_mut()
             {

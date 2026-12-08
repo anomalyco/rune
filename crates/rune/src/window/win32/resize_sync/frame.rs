@@ -266,6 +266,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     frame_scope.end();
     consumers.frame_reports.set_cache_counts(consumers.app.rt().cache_counts());
     let _ = consumers.frame_reports.drawn_with_present(encoded, present_returned, None, now, update_ms, false);
+    consumers.app.rt_mut().record_presented_damage_whole("drag resize sync");
     consumers.app.inspect_frame();
 
     let mut trace_finished = false;

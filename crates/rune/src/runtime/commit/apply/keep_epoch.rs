@@ -481,6 +481,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         above_boundary, span_y_of, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, stick_bottom_stop, sticky,
         growth, glide, a11y, pixel_aspect, aspect_fit, material, help, help_icons, help_cut,
         help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, data, trailing_space_on_double_click,
+        memo: _,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -563,7 +564,7 @@ fn same_node(
     // Cheap scalar checks first to reject changed nodes without touching cold allocations.
     if old.id != *id
         || old.role != *role
-        || old.flags != *flags
+        || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
         || old.inert != *inert
         || old.selection_off != *selection_off
@@ -663,6 +664,7 @@ pub(super) fn preserve_unchanged_epochs(
             .map(|(_, lid)| lid);
         if same_node(old, &nodes[ni], released, text) {
             nodes[ni].epoch = old.epoch;
+            nodes[ni].clear_repainted();
         }
     }
 }
