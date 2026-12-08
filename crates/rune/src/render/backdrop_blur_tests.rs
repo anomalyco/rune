@@ -50,6 +50,10 @@ fn pyramid_target_size_shrinks_past_four_times_area_and_keeps_hysteresis() {
     assert_eq!(pyramid_target_size(Some([1408, 768]), [64, 64], cap), [64, 64]);
     // Mild window shrink within 4× area clamps to the new cap.
     assert_eq!(pyramid_target_size(Some([1408, 768]), [960, 576], [1024, 640]), [1024, 640]);
+    // Orientation flip whose union would overshoot 4× area switches directly to `need`.
+    assert_eq!(pyramid_target_size(Some([64, 512]), [256, 64], cap), [256, 64]);
+    // Degenerate zero `need` clamps to `STEP`.
+    assert_eq!(pyramid_target_size(None, [0, 0], cap), [super::STEP, super::STEP]);
 }
 
 #[test]

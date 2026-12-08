@@ -2,7 +2,8 @@
 //! the pass splits (`ActivePass::split`) and copies what is below into the pooled backdrop, a
 //! dual-filter pyramid blurs it at half resolution inside the record's rect plus the blur's reach,
 //! and a composite quad draws the result inside the record's rounded rect and clip. The pyramid
-//! covers only that region, not the window, and grows to the largest one seen. Built on the
+//! covers only that region, not the window, grows to fit, shrinks past 4× area hysteresis, and
+//! releases after idle frames. Built on the
 //! first record; frames without one never touch it.
 use bytemuck::{Pod, Zeroable};
 
@@ -392,9 +393,14 @@ pub(super) struct BackdropBlur {
 /// while its area is at most four times `need`'s area, and shrinks directly to `need` once a large
 /// transient blur (such as a full-window dropzone) closes and leaves only a small control.
 pub(super) fn pyramid_target_size(have: Option<[u32; 2]>, need: [u32; 2], cap: [u32; 2]) -> [u32; 2] {
+    let need = [need[0].max(STEP), need[1].max(STEP)];
     let area = |s: [u32; 2]| u64::from(s[0]) * u64::from(s[1]);
+    let limit = area(need).saturating_mul(4);
     match have {
-        Some(h) if area(h) <= 4 * area(need) => [0, 1].map(|k| h[k].min(cap[k]).max(need[k])),
+        Some(h) if area(h) <= limit => {
+            let grown = [0, 1].map(|k| h[k].min(cap[k]).max(need[k]));
+            if area(grown) <= limit { grown } else { need }
+        }
         _ => need,
     }
 }

@@ -500,6 +500,7 @@ fn main_pass_backdrop_skips_rgba16float_after_isolated_layer_runs() {
     assert!(fresh.backdrop_blur.is_none(), "hidden layer blur must not allocate a blur pyramid");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn layer_backdrop_and_pyramid_shrink_and_release_when_unused() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
@@ -546,4 +547,66 @@ fn layer_backdrop_and_pyramid_shrink_and_release_when_unused() {
     }
     assert!(renderer.backdrops.is_empty(), "idle backdrop copies release automatically");
     assert!(renderer.backdrop_blur.as_ref().unwrap().pyramid_size().is_none(), "idle pyramid releases automatically");
+}
+
+#[test]
+fn explicit_add_format_rgba16float_keeps_main_pass_backdrop() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let size = (256, 128);
+
+    // Caller explicitly registers `Rgba16Float` as a compositor target format.
+    renderer.add_format(device, layers::FORMAT);
+    let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
+    slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
+    renderer.prepare(device, queue, &mut text.atlas, &[slot], size);
+    assert!(
+        renderer.backdrops.iter().any(|b| b.format == layers::FORMAT),
+        "explicit add_format(Rgba16Float) must keep an Rgba16Float backdrop for main-pass effects",
+    );
+    assert!(renderer.backdrops.iter().any(|b| b.format == OFFSCREEN_FORMAT));
+}
+
+#[test]
+fn format_change_seeds_active_backdrop_and_ignores_idle_cooldown() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let size = (1024, 768);
+
+    // Frame 1: full-window root-pass `effect_backdrop` -> OFFSCREEN_FORMAT copy is 1024x768.
+    let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
+    slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
+    renderer.prepare(device, queue, &mut text.atlas, &[slot], size);
+    assert_eq!(renderer.backdrops.len(), 1);
+    assert_eq!((renderer.backdrops[0].texture.width(), renderer.backdrops[0].texture.height()), size);
+
+    // Frame 2: only a tiny layer-scoped blur -> OFFSCREEN_FORMAT enters IdleCounting at 1024x768,
+    // while `layers::FORMAT` is Active at a small region around (480, 700).
+    let tiny_layer_blur = [
+        Instance::begin_layer([460.0, 680.0, 100.0, 60.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() }),
+        blur([480.0, 700.0, 32.0, 16.0], 2.0),
+        Instance::end_layer(),
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &tiny_layer_blur, size);
+    let active_layer = renderer.backdrops.iter().find(|b| b.format == layers::FORMAT).unwrap();
+    let expected = (active_layer.origin, active_layer.texture.width(), active_layer.texture.height());
+    assert!(expected.1 < size.0 && expected.2 < size.1, "layer backdrop is region-sized: {expected:?}");
+
+    // Adding a new format must seed from the Active layer backdrop, NOT the stale IdleCounting root copy.
+    renderer.add_format(device, OFFSCREEN_FORMAT_LINEAR);
+    let seeded = renderer.backdrops.iter().find(|b| b.format == OFFSCREEN_FORMAT_LINEAR).unwrap();
+    assert_eq!((seeded.origin, seeded.texture.width(), seeded.texture.height()), expected);
+
+    // Frame 3: no backdrop effects (`backdrop_used == false`, all copies now in IdleCounting cooldown).
+    // Registering another format must NOT allocate a fresh Active backdrop during idle cooldown.
+    let plain = [rect([0.0, 0.0, 64.0, 64.0], [1.0; 4])];
+    renderer.prepare(device, queue, &mut text.atlas, &plain, size);
+    let count_before = renderer.backdrops.len();
+    renderer.add_format(device, wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(renderer.backdrops.len(), count_before, "idle cooldown must not seed new backdrop formats");
+    assert!(!renderer.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8Unorm));
 }

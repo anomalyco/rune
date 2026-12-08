@@ -44,26 +44,30 @@ pub(super) fn work_target_size(have: Option<[u32; 2]>, target: [f32; 2], cap: [u
     let cap = [cap[0].max(1), cap[1].max(1)];
     let need = [0, 1].map(|k| {
         let px = (target[k].ceil().max(1.0) as u32).min(cap[k]);
-        px.next_multiple_of(WORK_BUCKET).min(cap[k])
+        px.checked_next_multiple_of(WORK_BUCKET).unwrap_or(cap[k]).min(cap[k])
     });
     let area = |s: [u32; 2]| u64::from(s[0]) * u64::from(s[1]);
+    let limit = area(need).saturating_mul(4);
     match have {
         Some(h)
             if h[0] >= need[0]
                 && h[1] >= need[1]
                 && h[0] <= cap[0]
                 && h[1] <= cap[1]
-                && area(h) <= 4 * area(need) =>
+                && area(h) <= limit =>
         {
             h
         }
-        Some(h) if area(h) <= 4 * area(need) => [0, 1].map(|k| {
-            if h[k] < need[k] {
-                h[k].saturating_mul(2).max(need[k]).min(cap[k])
-            } else {
-                h[k].min(cap[k])
-            }
-        }),
+        Some(h) if area(h) <= limit => {
+            let grown = [0, 1].map(|k| {
+                if h[k] < need[k] {
+                    h[k].saturating_mul(2).max(need[k]).min(cap[k])
+                } else {
+                    h[k].min(cap[k])
+                }
+            });
+            if area(grown) <= limit { grown } else { need }
+        }
         _ => need,
     }
 }

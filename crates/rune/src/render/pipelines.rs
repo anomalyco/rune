@@ -379,15 +379,18 @@ impl Renderer {
     fn register_dependent_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, seed_backdrop: bool) {
         if self.layers.has_targets() { self.add_layer_format(device, format); }
         let [vw, vh] = self.target_frame(None).1;
-        // A format that joins while backdrops are pooled gets its copy before the next draw, at
-        // the place and size of the active copy the last frame made.
+        // A format that joins while backdrops are active gets its copy before the next draw, at
+        // the place and size of an active copy from the last frame (never an idle-counting one).
+        let active = super::pass::BackdropRetention::Active;
+        let already_active = self.backdrops.iter().any(|b| b.format == format && b.retention == active);
         if seed_backdrop
+            && self.backdrop_used
+            && !already_active
             && let Some((origin, size)) = self
                 .backdrops
                 .iter()
-                .find(|b| b.format == self.format)
-                .or_else(|| self.backdrops.iter().find(|b| b.retention == super::pass::BackdropRetention::Active))
-                .or_else(|| self.backdrops.first())
+                .find(|b| b.format == self.format && b.retention == active)
+                .or_else(|| self.backdrops.iter().find(|b| b.retention == active))
                 .map(|b| (b.origin, [b.texture.width(), b.texture.height()]))
             && vw > 0
             && vh > 0
@@ -405,9 +408,9 @@ impl Renderer {
         }
     }
 
-    /// Like `add_format`, without eagerly allocating a backdrop texture: used by `prepare_layers`
-    /// immediately before `prepare_backdrops` decides whether any active backdrop effect actually
-    /// renders inside an isolated layer.
+    /// Like `add_format`, without eagerly allocating a backdrop texture or marking `layers::FORMAT`
+    /// as an explicit main-pass target: used by `prepare_layers` immediately before
+    /// `prepare_backdrops` decides whether any active backdrop effect renders inside a layer.
     pub(super) fn add_layer_target_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         self.ensure_extra_pipeline(device, format);
         self.register_dependent_format(device, format, false);
@@ -415,6 +418,9 @@ impl Renderer {
 
     /// Builds the pipeline for another target format (e.g. an `Rgba16Float` layer), once.
     pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if format == super::layers::FORMAT {
+            self.layers.explicit_layer_format_target = true;
+        }
         self.ensure_extra_pipeline(device, format);
         self.register_dependent_format(device, format, true);
     }
@@ -462,6 +468,9 @@ impl Renderer {
                 }
             }
         };
+        if self.format == super::layers::FORMAT || format == super::layers::FORMAT {
+            self.layers.explicit_layer_format_target = true;
+        }
         let old = std::mem::replace(&mut self.pipeline, next);
         self.extra.push((self.format, old));
         // The pinned pipelines go with the frame pipeline: kept for the old format, made on their thread for a new one.

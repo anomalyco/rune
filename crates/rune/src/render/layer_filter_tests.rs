@@ -465,6 +465,8 @@ fn work_target_size_buckets_tightly_grows_geometrically_and_shrinks() {
     assert_eq!(work_target_size(Some([1536, 768]), [2000.0, 1000.0], cap), [2816, 1472]);
     // Shrinking past 4× area reclaims back to tight bucket.
     assert_eq!(work_target_size(Some([2816, 1472]), [348.0, 180.0], cap), [384, 192]);
+    // Orientation flip whose grown union exceeds 4× area switches directly to `need`.
+    assert_eq!(work_target_size(Some([64, 512]), [256.0, 64.0], cap), [256, 64]);
 }
 
 #[test]
@@ -474,12 +476,10 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
     let mut atlas = crate::text::TextSystem::default().atlas;
     let viewport = (1024, 512);
     let bounds = [0.0, 0.0, 1024.0, 512.0];
-    let primary_bytes = 1024u64 * 512 * 8;
 
     // Sigma 24 -> 1/8 reduced resolution (plus 3*sigma=72 px filter halo on each side -> 1168x656,
     // primary bucket 1216x704; reduced 146x82 -> bucket 192x128): both scratch textures use 192x128
     // instead of two extra 1216x704 full-layer textures.
-    let _ = primary_bytes;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 24.0), viewport);
     let t0 = renderer.layers.targets[0].as_ref().unwrap();
     let reduced_primary = u64::from(t0.texture.width()) * u64::from(t0.texture.height()) * 8;

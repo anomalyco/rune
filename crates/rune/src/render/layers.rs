@@ -76,6 +76,9 @@ pub(super) struct Layers {
     /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
     /// and cleared once `encode_layers_timed` populates it.
     cache_render_pending: std::sync::atomic::AtomicBool,
+    /// True once a caller explicitly registers `FORMAT` (`Rgba16Float`) via `add_format` or
+    /// `set_format` (distinct from internal isolated-layer pipeline registration).
+    pub(super) explicit_layer_format_target: bool,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
     #[cfg(test)]
     peak: u64,
@@ -171,6 +174,7 @@ impl Default for Layers {
             cache_budget: DEFAULT_CACHE_BUDGET,
             frame_stamp: 0,
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
+            explicit_layer_format_target: false,
             #[cfg(test)]
             peak: 0,
             #[cfg(test)]
