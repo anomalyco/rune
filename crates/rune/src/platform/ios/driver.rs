@@ -61,6 +61,8 @@ pub(super) trait IosApp {
     fn set_dark(&mut self, dark: bool);
     fn set_accent(&mut self, accent: SystemAccent);
     fn set_reduced_motion(&mut self, reduced: bool);
+    fn set_increased_contrast(&mut self, increased: bool);
+    fn set_reduced_transparency(&mut self, reduced: bool);
     fn set_text_scale(&mut self, scale: f32);
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
@@ -134,6 +136,8 @@ pub(super) struct BoxedApp<S: 'static> {
     system_dark: bool,
     accent: SystemAccent,
     reduced_motion: bool,
+    increased_contrast: bool,
+    reduced_transparency: bool,
     text_scale: f32,
     safe_area: [f32; 4],
     keyboard_inset: f32,
@@ -184,6 +188,8 @@ impl<S: 'static> BoxedApp<S> {
             system_dark: true,
             accent: SystemAccent::DEFAULT,
             reduced_motion: false,
+            increased_contrast: false,
+            reduced_transparency: false,
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
@@ -203,6 +209,8 @@ impl<S: 'static> BoxedApp<S> {
             rt.set_system_dark(dark);
             rt.set_system_accent(self.accent);
             rt.set_system_reduced_motion(self.reduced_motion);
+            rt.set_system_increased_contrast(self.increased_contrast);
+            rt.set_system_reduced_transparency(self.reduced_transparency);
             rt.set_system_text_scale(self.text_scale);
             rt.set_safe_area(self.safe_area);
             rt.set_keyboard_inset(self.keyboard_inset);
@@ -337,6 +345,20 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.reduced_motion = reduced;
         if let Some(host) = &mut self.host {
             host.runtime_mut().set_system_reduced_motion(reduced);
+        }
+    }
+
+    fn set_increased_contrast(&mut self, increased: bool) {
+        self.increased_contrast = increased;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_increased_contrast(increased);
+        }
+    }
+
+    fn set_reduced_transparency(&mut self, reduced: bool) {
+        self.reduced_transparency = reduced;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_reduced_transparency(reduced);
         }
     }
 

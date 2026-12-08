@@ -48,12 +48,14 @@ pub(crate) enum LinkState {
 }
 
 /// The environment preferences the UIKit host reports into the runtime: appearance, tint,
-/// motion, Dynamic Type, safe-area insets and the software keyboard's overlap.
+/// motion, contrast, transparency, Dynamic Type, safe-area insets and the keyboard's overlap.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SystemPrefs {
     pub(crate) dark: bool,
     pub(crate) accent: SystemAccent,
     pub(crate) reduced_motion: bool,
+    pub(crate) increased_contrast: bool,
+    pub(crate) reduced_transparency: bool,
     pub(crate) text_scale: f32,
     /// Hardware safe-area insets `[top, right, bottom, left]` in logical points.
     pub(crate) safe_area: [f32; 4],
@@ -67,6 +69,8 @@ impl Default for SystemPrefs {
             dark: true,
             accent: SystemAccent::DEFAULT,
             reduced_motion: false,
+            increased_contrast: false,
+            reduced_transparency: false,
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
@@ -82,6 +86,8 @@ impl SystemPrefs {
         out.push(Effect::SetDark(self.dark));
         out.push(Effect::SetAccent(self.accent));
         out.push(Effect::SetReduceMotion(self.reduced_motion));
+        out.push(Effect::SetIncreasedContrast(self.increased_contrast));
+        out.push(Effect::SetReducedTransparency(self.reduced_transparency));
         out.push(Effect::SetTextScale(self.text_scale));
         out.push(Effect::SetSafeArea(self.safe_area));
         out.push(Effect::SetKeyboardInset(self.keyboard_inset));
@@ -147,44 +153,18 @@ impl State {
             && matches!(self.surface, Surface::Attached { .. })
     }
 
-    /// Applies one reported environment preference, and on an attached surface tells the host
-    /// about it and keeps frames coming. Unchanged values are ignored.
-    fn set_pref(&mut self, effects: &mut Effects<Effect>, next: Pref) {
-        let changed = match next {
-            Pref::Dark(v) => std::mem::replace(&mut self.prefs.dark, v) != v,
-            Pref::Accent(v) => std::mem::replace(&mut self.prefs.accent, v) != v,
-            Pref::ReduceMotion(v) => std::mem::replace(&mut self.prefs.reduced_motion, v) != v,
-            Pref::TextScale(v) => {
-                let old = std::mem::replace(&mut self.prefs.text_scale, v);
-                old.to_bits() != v.to_bits()
-            }
-            Pref::SafeArea(v) => std::mem::replace(&mut self.prefs.safe_area, v) != v,
-            Pref::KeyboardInset(v) => std::mem::replace(&mut self.prefs.keyboard_inset, v) != v,
-        };
-        if !changed || !matches!(self.surface, Surface::Attached { .. }) {
-            return;
+    /// Emits a preference effect and wakes the display link when attached.
+    fn emit_pref(&mut self, effects: &mut Effects<Effect>, effect: Effect) {
+        if matches!(self.surface, Surface::Attached { .. }) {
+            effects.push(effect);
+            ensure_link_running(self, effects);
         }
-        effects.push(match next {
-            Pref::Dark(v) => Effect::SetDark(v),
-            Pref::Accent(v) => Effect::SetAccent(v),
-            Pref::ReduceMotion(v) => Effect::SetReduceMotion(v),
-            Pref::TextScale(v) => Effect::SetTextScale(v),
-            Pref::SafeArea(v) => Effect::SetSafeArea(v),
-            Pref::KeyboardInset(v) => Effect::SetKeyboardInset(v),
-        });
-        ensure_link_running(self, effects);
     }
 }
 
-/// One environment preference reported by the host (see [`SystemPrefs`]).
-#[derive(Clone, Copy)]
-enum Pref {
-    Dark(bool),
-    Accent(SystemAccent),
-    ReduceMotion(bool),
-    TextScale(f32),
-    SafeArea([f32; 4]),
-    KeyboardInset(f32),
+#[inline]
+fn replace_ne<T: Copy + PartialEq>(slot: &mut T, next: T) -> bool {
+    std::mem::replace(slot, next) != next
 }
 
 // Host code reads the environment preferences straight off the state (`state.dark`,
@@ -236,6 +216,10 @@ pub(crate) enum Event {
     TintChanged(SystemAccent),
     /// `UIAccessibilityReduceMotionStatusDidChangeNotification` (or launch/foreground sync).
     ReduceMotionChanged(bool),
+    /// `UIAccessibilityDarkerSystemColorsStatusDidChangeNotification` (or launch/foreground sync).
+    IncreasedContrastChanged(bool),
+    /// `UIAccessibilityReduceTransparencyStatusDidChangeNotification` (or launch/foreground sync).
+    ReducedTransparencyChanged(bool),
     /// `UIContentSizeCategoryDidChangeNotification` or `traitCollectionDidChange:` Dynamic Type.
     TextScaleChanged(f32),
     /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
@@ -286,6 +270,8 @@ pub(crate) enum Effect {
     SetDark(bool),
     SetAccent(SystemAccent),
     SetReduceMotion(bool),
+    SetIncreasedContrast(bool),
+    SetReducedTransparency(bool),
     SetTextScale(f32),
     SetSafeArea([f32; 4]),
     SetKeyboardInset(f32),
@@ -580,10 +566,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::SafeAreaChanged(raw) => {
-            state.set_pref(&mut effects, Pref::SafeArea(raw.map(insets::sanitize_inset)));
+            let v = raw.map(insets::sanitize_inset);
+            if replace_ne(&mut state.prefs.safe_area, v) { state.emit_pref(&mut effects, Effect::SetSafeArea(v)); }
         }
         Event::KeyboardInsetChanged(raw) => {
-            state.set_pref(&mut effects, Pref::KeyboardInset(insets::sanitize_keyboard_inset(raw)));
+            let v = insets::sanitize_keyboard_inset(raw);
+            if replace_ne(&mut state.prefs.keyboard_inset, v) { state.emit_pref(&mut effects, Effect::SetKeyboardInset(v)); }
         }
         Event::DisplayFeaturesChanged(raw) => {
             let clean: Vec<_> = raw.into_iter().map(crate::DisplayFeature::sanitized).collect();
@@ -593,13 +581,16 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 if matches!(state.surface, Surface::Attached { .. }) { ensure_link_running(state, &mut effects); }
             }
         }
-        Event::TraitDarkChanged(dark) => state.set_pref(&mut effects, Pref::Dark(dark)),
-        Event::TintChanged(accent) => state.set_pref(&mut effects, Pref::Accent(accent)),
-        Event::ReduceMotionChanged(reduced) => {
-            state.set_pref(&mut effects, Pref::ReduceMotion(reduced));
-        }
+        Event::TraitDarkChanged(v) => if replace_ne(&mut state.prefs.dark, v) { state.emit_pref(&mut effects, Effect::SetDark(v)); }
+        Event::TintChanged(v) => if replace_ne(&mut state.prefs.accent, v) { state.emit_pref(&mut effects, Effect::SetAccent(v)); }
+        Event::ReduceMotionChanged(v) => if replace_ne(&mut state.prefs.reduced_motion, v) { state.emit_pref(&mut effects, Effect::SetReduceMotion(v)); }
+        Event::IncreasedContrastChanged(v) => if replace_ne(&mut state.prefs.increased_contrast, v) { state.emit_pref(&mut effects, Effect::SetIncreasedContrast(v)); }
+        Event::ReducedTransparencyChanged(v) => if replace_ne(&mut state.prefs.reduced_transparency, v) { state.emit_pref(&mut effects, Effect::SetReducedTransparency(v)); }
         Event::TextScaleChanged(raw) => {
-            state.set_pref(&mut effects, Pref::TextScale(lifecycle::sanitize_text_scale(raw)));
+            let v = lifecycle::sanitize_text_scale(raw);
+            if std::mem::replace(&mut state.prefs.text_scale, v).to_bits() != v.to_bits() {
+                state.emit_pref(&mut effects, Effect::SetTextScale(v));
+            }
         }
         Event::ScrollToTop => {
             if state.can_draw() {

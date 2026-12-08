@@ -50,6 +50,9 @@ unsafe extern "C" {
     static UIAccessibilityPageScrolledNotification: u32;
 
     fn UIAccessibilityPostNotification(notification: u32, argument: *const AnyObject);
+    static UIAccessibilityDarkerSystemColorsStatusDidChangeNotification: &'static NSString;
+    static UIAccessibilityReduceTransparencyStatusDidChangeNotification: &'static NSString;
+
     fn UIAccessibilityIsVoiceOverRunning() -> Bool;
     fn UIAccessibilityIsSwitchControlRunning() -> Bool;
 }
@@ -608,7 +611,7 @@ unsafe fn dispatch_a11y_wake(view_ptr: *mut AnyObject, attempt: Attempt) {
 
 unsafe fn add_a11y_observer(
     center: &AnyObject,
-    name: &str,
+    ns_name: &NSString,
     slot: Arc<WakeSlot>,
     deliver: unsafe fn(&Retained<AnyObject>),
 ) -> Option<Retained<AnyObject>> {
@@ -632,12 +635,11 @@ unsafe fn add_a11y_observer(
             ObserverDispatch::DropDead => {}
         }
     });
-    let ns_name = NSString::from_str(name);
     // SAFETY: returned token is retained and removed on `RuneView` teardown.
     unsafe {
         msg_send![
             center,
-            addObserverForName: &*ns_name,
+            addObserverForName: ns_name,
             object: ptr::null::<AnyObject>(),
             queue: ptr::null::<AnyObject>(),
             usingBlock: &*block
@@ -657,24 +659,29 @@ pub(super) unsafe fn register_a11y_observers(slot: Arc<WakeSlot>) -> Vec<Retaine
         "UIAccessibilityVoiceOverStatusDidChangeNotification",
         "UIAccessibilitySwitchControlStatusDidChangeNotification",
     ];
-    let setting_names = [
-        "UIAccessibilityDarkerSystemColorsStatusDidChangeNotification",
-        "UIAccessibilityReduceTransparencyStatusDidChangeNotification",
-    ];
+    // SAFETY: immutable, non-null `NSNotificationName` (`NSString * const`) constants exported by
+    // UIKit since iOS 8.0 (Rune targets iOS 15.0+).
+    let setting_names: [&NSString; 2] = unsafe {
+        [
+            UIAccessibilityDarkerSystemColorsStatusDidChangeNotification,
+            UIAccessibilityReduceTransparencyStatusDidChangeNotification,
+        ]
+    };
 
     let mut tokens = Vec::with_capacity(status_names.len() + setting_names.len());
     for name in status_names {
+        let ns_name = NSString::from_str(name);
         // SAFETY: `center` is a valid `NSNotificationCenter` and `slot` outlives observer block.
         if let Some(token) = unsafe {
-            add_a11y_observer(&center, name, Arc::clone(&slot), dispatch_a11y_status_changed)
+            add_a11y_observer(&center, &ns_name, Arc::clone(&slot), dispatch_a11y_status_changed)
         } {
             tokens.push(token);
         }
     }
-    for name in setting_names {
+    for ns_name in setting_names {
         // SAFETY: `center` is a valid `NSNotificationCenter` and `slot` outlives observer block.
         if let Some(token) = unsafe {
-            add_a11y_observer(&center, name, Arc::clone(&slot), dispatch_a11y_settings_changed)
+            add_a11y_observer(&center, ns_name, Arc::clone(&slot), dispatch_a11y_settings_changed)
         } {
             tokens.push(token);
         }

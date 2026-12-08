@@ -39,6 +39,12 @@ pub(crate) const UI_APP_DID_RECEIVE_MEMORY_WARNING: &str =
 /// `UIAccessibilityReduceMotionStatusDidChangeNotification`.
 pub(crate) const UI_A11Y_REDUCE_MOTION_CHANGED: &str =
     "UIAccessibilityReduceMotionStatusDidChangeNotification";
+/// `UIAccessibilityDarkerSystemColorsStatusDidChangeNotification`.
+pub(crate) const UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED: &str =
+    "UIAccessibilityDarkerSystemColorsStatusDidChangeNotification";
+/// `UIAccessibilityReduceTransparencyStatusDidChangeNotification`.
+pub(crate) const UI_A11Y_REDUCE_TRANSPARENCY_CHANGED: &str =
+    "UIAccessibilityReduceTransparencyStatusDidChangeNotification";
 /// `UIContentSizeCategoryDidChangeNotification`.
 pub(crate) const UI_CONTENT_SIZE_CATEGORY_CHANGED: &str =
     "UIContentSizeCategoryDidChangeNotification";
@@ -53,6 +59,8 @@ pub(crate) enum LifecycleNotification {
     WillTerminate,
     DidReceiveMemoryWarning,
     ReduceMotionChanged,
+    IncreasedContrastChanged,
+    ReducedTransparencyChanged,
     ContentSizeCategoryChanged,
 }
 
@@ -65,6 +73,8 @@ pub(crate) const OBSERVED_NOTIFICATIONS: &[(&str, LifecycleNotification)] = &[
     (UI_APP_WILL_TERMINATE, LifecycleNotification::WillTerminate),
     (UI_APP_DID_RECEIVE_MEMORY_WARNING, LifecycleNotification::DidReceiveMemoryWarning),
     (UI_A11Y_REDUCE_MOTION_CHANGED, LifecycleNotification::ReduceMotionChanged),
+    (UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED, LifecycleNotification::IncreasedContrastChanged),
+    (UI_A11Y_REDUCE_TRANSPARENCY_CHANGED, LifecycleNotification::ReducedTransparencyChanged),
     (UI_CONTENT_SIZE_CATEGORY_CHANGED, LifecycleNotification::ContentSizeCategoryChanged),
 ];
 

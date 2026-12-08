@@ -940,3 +940,31 @@ fn checked_enum_maps_through_runtime_into_ios_element_values() {
     assert!(tab.traits.contains(IosTraits::BUTTON));
     assert!(tab.traits.contains(IosTraits::SELECTED));
 }
+
+#[test]
+fn settings_refresh_propagates_increased_contrast_and_reduced_transparency() {
+    use crate::platform::preferences::test_overrides;
+
+    let (waker, wakes) = counting_waker();
+    let mut rt = Runtime::new((), |_: &(), _| el().size(200.0, 100.0), (200.0, 100.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    let mut adapter = IosAdapter::new(waker);
+    let _c_guard = test_overrides::set_contrast(None, true);
+    let _t_guard = test_overrides::set_reduced_transparency(true);
+
+    adapter.request_settings_refresh();
+    assert!(wakes.load(Ordering::SeqCst) >= 1);
+    let queued = adapter.receive(rt.core_mut(), "Settings");
+    assert!(queued);
+    assert!(rt.core().system_increased_contrast());
+    assert!(rt.core().host.system_reduced_transparency());
+
+    rt.frame(0.0);
+    let _c_off = test_overrides::set_contrast(None, false);
+    let _t_off = test_overrides::set_reduced_transparency(false);
+    adapter.request_settings_refresh();
+    assert!(adapter.receive(rt.core_mut(), "Settings"));
+    assert!(!rt.core().system_increased_contrast());
+    assert!(!rt.core().host.system_reduced_transparency());
+}

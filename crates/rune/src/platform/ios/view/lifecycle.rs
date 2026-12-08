@@ -22,9 +22,27 @@ use super::super::machine::Event;
 use super::step_view_retained;
 use super::tint::read_view_accent;
 
+#[link(name = "UIKit", kind = "framework")]
+unsafe extern "C" {
+    // SAFETY: immutable, non-null `NSNotificationName` (`NSString * const`) constants exported by
+    // UIKit since iOS 8.0 (Rune targets iOS 15.0+).
+    static UIAccessibilityDarkerSystemColorsStatusDidChangeNotification: &'static NSString;
+    static UIAccessibilityReduceTransparencyStatusDidChangeNotification: &'static NSString;
+}
+
 /// Reads the live iOS Reduce Motion setting (`UIAccessibilityIsReduceMotionEnabled`).
 pub(super) fn read_reduce_motion() -> bool {
     crate::platform::preferences::reduced_motion()
+}
+
+/// Reads the live iOS Increase Contrast setting (`UIAccessibilityDarkerSystemColorsEnabled`).
+pub(super) fn read_increased_contrast() -> bool {
+    crate::platform::preferences::increased_contrast_with(false)
+}
+
+/// Reads the live iOS Reduce Transparency setting (`UIAccessibilityIsReduceTransparencyEnabled`).
+pub(super) fn read_reduced_transparency() -> bool {
+    crate::platform::preferences::reduced_transparency()
 }
 
 /// Reads the effective Dynamic Type text scale for `view`, checking the view's own
@@ -51,15 +69,19 @@ pub(super) unsafe fn read_view_text_scale(view: &AnyObject) -> f32 {
     lifecycle::sanitize_text_scale(crate::platform::text_scale::current())
 }
 
-/// Re-samples Reduce Motion, Dynamic Type, and tint color for a strongly retained live `RuneView`
-/// (called on attach, foreground, and become-active).
+/// Re-samples Reduce Motion, Increase Contrast, Reduce Transparency, Dynamic Type, and tint
+/// color for a strongly retained live `RuneView` (called on attach, foreground, and become-active).
 pub(super) unsafe fn sync_system_preferences(view: &Retained<AnyObject>) {
     // SAFETY: caller holds a strongly retained live `RuneView` on UIKit's main thread.
     unsafe {
         let reduced = read_reduce_motion();
+        let increased_contrast = read_increased_contrast();
+        let reduced_transparency = read_reduced_transparency();
         let text_scale = read_view_text_scale(&**view);
         let accent = read_view_accent(&**view);
         step_view_retained(view, Event::ReduceMotionChanged(reduced));
+        step_view_retained(view, Event::IncreasedContrastChanged(increased_contrast));
+        step_view_retained(view, Event::ReducedTransparencyChanged(reduced_transparency));
         step_view_retained(view, Event::TextScaleChanged(text_scale));
         step_view_retained(view, Event::TintChanged(accent));
     }
@@ -91,6 +113,15 @@ unsafe fn deliver_notification(view: &Retained<AnyObject>, kind: LifecycleNotifi
             }
             LifecycleNotification::ReduceMotionChanged => {
                 step_view_retained(view, Event::ReduceMotionChanged(read_reduce_motion()));
+            }
+            LifecycleNotification::IncreasedContrastChanged => {
+                step_view_retained(view, Event::IncreasedContrastChanged(read_increased_contrast()));
+            }
+            LifecycleNotification::ReducedTransparencyChanged => {
+                step_view_retained(
+                    view,
+                    Event::ReducedTransparencyChanged(read_reduced_transparency()),
+                );
             }
             LifecycleNotification::ContentSizeCategoryChanged => {
                 let scale = read_view_text_scale(&**view);
@@ -134,12 +165,26 @@ pub(super) unsafe fn register_observers(slot: Arc<WakeSlot>) -> Vec<Retained<Any
                 lifecycle::ObserverDispatch::DropDead => {}
             }
         });
-        let ns_name = NSString::from_str(name);
+        let ns_name_owned;
+        let ns_name: &NSString = match kind {
+            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 8.0+).
+            LifecycleNotification::IncreasedContrastChanged => unsafe {
+                UIAccessibilityDarkerSystemColorsStatusDidChangeNotification
+            },
+            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 8.0+).
+            LifecycleNotification::ReducedTransparencyChanged => unsafe {
+                UIAccessibilityReduceTransparencyStatusDidChangeNotification
+            },
+            _ => {
+                ns_name_owned = NSString::from_str(name);
+                &ns_name_owned
+            }
+        };
         // SAFETY: `addObserverForName:object:queue:usingBlock:` returns a retained token removed on teardown.
         let token: Option<Retained<AnyObject>> = unsafe {
             msg_send![
                 &*center,
-                addObserverForName: &*ns_name,
+                addObserverForName: ns_name,
                 object: ptr::null::<AnyObject>(),
                 queue: ptr::null::<AnyObject>(),
                 usingBlock: &*block
