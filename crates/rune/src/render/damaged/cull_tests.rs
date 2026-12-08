@@ -225,3 +225,297 @@ fn arm_damage_culled_matches_cull_runs_and_reuses_scratch_capacity() {
     assert_eq!(d.armed.capacity(), 0);
     assert!(d.scratch.runs.is_none());
 }
+
+fn pop_last_two_area(mut rects: Vec<[i32; 4]>, max: usize) -> u128 {
+    while rects.len() > max {
+        let (Some(a), Some(b)) = (rects.pop(), rects.pop()) else { break };
+        rects.push(rect_union(a, b));
+    }
+    rects.iter().map(|r| u128::from(rect_area(r))).sum()
+}
+
+fn assert_all_covered(inputs: &[[i32; 4]], outputs: &[[i32; 4]], size: (u32, u32)) {
+    let w = size.0.min(i32::MAX as u32) as i32;
+    let h = size.1.min(i32::MAX as u32) as i32;
+    assert!(outputs.len() <= MAX_RECTS, "expected <= {MAX_RECTS} rects, got {}", outputs.len());
+    for &o in outputs {
+        assert!(!rect_empty(&o), "output rect must be non-empty: {o:?}");
+        assert!(o[0] >= 0 && o[1] >= 0 && o[2] <= w && o[3] <= h, "output rect out of bounds {size:?}: {o:?}");
+    }
+    for &b in inputs {
+        if rect_empty(&b) || w == 0 || h == 0 {
+            continue;
+        }
+        let padded = [
+            b[0].saturating_sub(2).max(0),
+            b[1].saturating_sub(2).max(0),
+            b[2].saturating_add(2).min(w),
+            b[3].saturating_add(2).min(h),
+        ];
+        if rect_empty(&padded) {
+            continue;
+        }
+        assert!(
+            outputs.iter().any(|o| rect_contains(o, &padded)),
+            "padded input rect {padded:?} (from {b:?}) not covered by outputs {outputs:?}",
+        );
+    }
+}
+
+#[test]
+fn gather_bounds_keeps_up_to_max_rects_disjoint_indicators_separate() {
+    assert_eq!(MAX_RECTS, 8);
+    let size = (3840, 2160);
+    let indicators = [
+        [20, 20, 40, 40],       // sidebar spinner
+        [600, 20, 620, 40],     // tab spinner
+        [1800, 20, 1840, 40],   // titlebar status
+        [3760, 20, 3820, 40],   // clock
+        [400, 1000, 404, 1020], // caret
+        [1900, 900, 2100, 940], // streaming pane line
+        [20, 2100, 120, 2140],  // statusbar left
+        [3700, 2100, 3820, 2140], // statusbar right
+    ];
+    for count in 1..=MAX_RECTS {
+        let slice = &indicators[..count];
+        let out = gather_bounds(slice.iter().copied(), size);
+        assert_eq!(out.len(), count, "expected {count} disjoint rects without merging: {out:?}");
+        assert_all_covered(slice, &out, size);
+    }
+}
+
+#[test]
+fn gather_bounds_min_waste_merges_adjacent_pairs_over_opposite_corners() {
+    let size = (3840, 2160);
+    // 10 disjoint 20x20 rects: two nearby horizontal pairs (16 px padded gap > 8 px near threshold),
+    // four mid-screen indicators, and opposite 4K corners placed LAST to trigger worst-case pop-last-two.
+    let inputs = [
+        [100, 100, 120, 120],
+        [140, 100, 160, 120],
+        [100, 500, 120, 520],
+        [140, 500, 160, 520],
+        [900, 300, 920, 320],
+        [1900, 700, 1920, 720],
+        [2800, 1200, 2820, 1220],
+        [1200, 1800, 1220, 1820],
+        [10, 10, 30, 30],
+        [3800, 2120, 3820, 2140],
+    ];
+    let padded: Vec<[i32; 4]> = inputs.iter().map(|b| [b[0] - 2, b[1] - 2, b[2] + 2, b[3] + 2]).collect();
+    let naive_area = pop_last_two_area(padded, MAX_RECTS);
+
+    let out = gather_bounds(inputs.iter().copied(), size);
+    assert_eq!(out.len(), MAX_RECTS);
+    assert_all_covered(&inputs, &out, size);
+
+    // Both adjacent pairs merged tightly; opposite 4K corners stayed untouched.
+    assert!(out.contains(&[98, 98, 162, 122]), "first adjacent pair must merge: {out:?}");
+    assert!(out.contains(&[98, 498, 162, 522]), "second adjacent pair must merge: {out:?}");
+    assert!(out.contains(&[8, 8, 32, 32]), "top-left corner must stay separate: {out:?}");
+    assert!(out.contains(&[3798, 2118, 3822, 2142]), "bottom-right corner must stay separate: {out:?}");
+
+    let merged_area: u128 = out.iter().map(|r| u128::from(rect_area(r))).sum();
+    assert_eq!(merged_area, 6 * (24 * 24) + 2 * (64 * 24));
+    assert!(
+        merged_area * 1000 < naive_area,
+        "min-waste area ({merged_area}) must be orders of magnitude smaller than pop-last-two ({naive_area})",
+    );
+
+    // Same merge result regardless of whether opposite corners appear first instead of last.
+    let mut reversed = inputs;
+    reversed.reverse();
+    let out_rev = gather_bounds(reversed.iter().copied(), size);
+    let rev_area: u128 = out_rev.iter().map(|r| u128::from(rect_area(r))).sum();
+    assert_eq!(rev_area, merged_area);
+    assert_all_covered(&reversed, &out_rev, size);
+}
+
+#[test]
+fn gather_bounds_deterministic_fuzz_always_covers_every_pixel_and_beats_or_ties_pop_last_two() {
+    let size = (2560, 1440);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+    let mut strictly_better = 0usize;
+    for case in 0..40usize {
+        let count = (case % 30) + 1;
+        let mut inputs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let x = (next() % (size.0 as u64 - 40)) as i32;
+            let y = (next() % (size.1 as u64 - 40)) as i32;
+            let w = (next() % 36 + 4) as i32;
+            let h = (next() % 36 + 4) as i32;
+            inputs.push([x, y, x + w, y + h]);
+        }
+        let mut pre = Vec::new();
+        for &b in &inputs {
+            let padded = [(b[0] - 2).max(0), (b[1] - 2).max(0), (b[2] + 2).min(size.0 as i32), (b[3] + 2).min(size.1 as i32)];
+            push_near_rect(&mut pre, padded);
+        }
+        let out = gather_bounds(inputs.iter().copied(), size);
+        assert_all_covered(&inputs, &out, size);
+        if pre.len() > MAX_RECTS {
+            let got: u128 = out.iter().map(|r| u128::from(rect_area(r))).sum();
+            let naive = pop_last_two_area(pre, MAX_RECTS);
+            if got < naive {
+                strictly_better += 1;
+            }
+        }
+    }
+    assert!(strictly_better >= 15, "min-waste should beat pop-last-two on most overflow cases, got {strictly_better}");
+}
+
+#[test]
+fn gather_bounds_and_merge_min_waste_handle_degenerate_overlapping_duplicate_and_contained_rects() {
+    // Empty sizes and empty iterators produce no rects.
+    assert!(gather_bounds(std::iter::empty(), (800, 600)).is_empty());
+    assert!(gather_bounds([[10, 10, 20, 20]].into_iter(), (0, 600)).is_empty());
+    assert!(gather_bounds([[10, 10, 20, 20]].into_iter(), (800, 0)).is_empty());
+
+    // Zero-area, inverted, and fully off-screen rects are skipped; edge bleed inside 2 px pad is kept.
+    let mixed = [
+        [10, 10, 10, 20],     // zero width
+        [10, 20, 30, 20],     // zero height
+        [30, 10, 10, 20],     // inverted x
+        [10, 30, 20, 10],     // inverted y
+        [-100, -100, -50, -50], // fully left/above
+        [120, 10, 150, 30],   // fully right of 100x100 viewport
+        [10, 120, 30, 150],   // fully below 100x100 viewport
+        [-5, 10, -1, 20],     // 1 px left of viewport -> +2 pad enters [0, 8, 1, 22]
+        [40, 40, 60, 60],     // duplicate #1
+        [40, 40, 60, 60],     // duplicate #2
+        [45, 45, 55, 55],     // strictly contained
+        [52, 42, 70, 58],     // overlapping
+    ];
+    let out = gather_bounds(mixed.iter().copied(), (100, 100));
+    assert_eq!(out.len(), 2, "expected edge bleed + coalesced overlapping cluster: {out:?}");
+    assert!(out.contains(&[0, 8, 1, 22]));
+    assert!(out.contains(&[38, 38, 72, 62]));
+    assert_all_covered(&mixed, &out, (100, 100));
+
+    // Direct merge_min_waste: negative waste prefers duplicate/overlapping/contained pairs over disjoint ones,
+    // and absorbs a 3rd identical rect at zero extra area so disjoint rects stay untouched.
+    let mut rects = vec![
+        [0, 0, 20, 20],
+        [0, 0, 20, 20], // duplicate #1 (waste = -400)
+        [0, 0, 20, 20], // duplicate #2 (absorbed for free by retain)
+        [100, 0, 120, 20],
+        [200, 0, 220, 20],
+        [10, 10, 10, 10], // empty (dropped)
+    ];
+    merge_min_waste(&mut rects, 3);
+    assert_eq!(rects.len(), 3);
+    assert!(rects.contains(&[0, 0, 20, 20]));
+    assert!(rects.contains(&[100, 0, 120, 20]));
+    assert!(rects.contains(&[200, 0, 220, 20]));
+
+    // Tie-breaking: equal zero waste prefers the smaller union box.
+    let mut ties = vec![
+        [0, 0, 100, 20],
+        [100, 0, 200, 20], // touching, waste = 0, union area = 4000
+        [0, 100, 10, 110],
+        [10, 100, 20, 110], // touching, waste = 0, union area = 200 (wins tie)
+    ];
+    merge_min_waste(&mut ties, 3);
+    assert_eq!(ties.len(), 3);
+    assert!(ties.contains(&[0, 100, 20, 110]), "smaller zero-waste pair should merge first: {ties:?}");
+
+    // max == 1 collapses to exact bounding box; max == 0 clears.
+    let mut one = vec![[10, 20, 30, 40], [100, 5, 120, 80], [50, 50, 60, 60]];
+    merge_min_waste(&mut one, 1);
+    assert_eq!(one, vec![[10, 5, 120, 80]]);
+    merge_min_waste(&mut one, 0);
+    assert!(one.is_empty());
+}
+
+#[test]
+fn gather_bounds_and_merge_min_waste_avoid_u32_and_i32_area_overflow() {
+    // 100_000 x 100_000 union = 10_000_000_000 > u32::MAX (4_294_967_295).
+    // With u32/i32 multiplication, the opposite-corner union wraps and could falsely beat nearby pairs.
+    let big = (100_000u32, 100_000u32);
+    let mut inputs = vec![
+        [1_000, 1_000, 1_020, 1_020],
+        [1_060, 1_000, 1_080, 1_020], // nearby pair: padded gap 36 px, waste = 36 * 24 = 864
+        [20_000, 20_000, 20_020, 20_020],
+        [40_000, 20_000, 40_020, 20_020],
+        [60_000, 20_000, 60_020, 20_020],
+        [20_000, 60_000, 20_020, 60_020],
+        [40_000, 60_000, 40_020, 60_020],
+        [0, 0, 20, 20],
+        [99_980, 99_980, 100_000, 100_000],
+    ];
+    let out = gather_bounds(inputs.iter().copied(), big);
+    assert_eq!(out.len(), MAX_RECTS);
+    assert!(out.contains(&[998, 998, 1_082, 1_022]), "nearby pair must win on >u32::MAX canvas: {out:?}");
+    assert!(out.contains(&[0, 0, 22, 22]));
+    assert!(out.contains(&[99_978, 99_978, 100_000, 100_000]));
+    assert_all_covered(&inputs, &out, big);
+
+    // Full-range signed i32 rects: area = (u32::MAX)^2 fits in u64, and area(a) + area(b) > u64::MAX
+    // is handled cleanly in i128 without panic or saturation bugs.
+    let full = [i32::MIN, i32::MIN, i32::MAX, i32::MAX];
+    assert_eq!(rect_area(&full), u64::from(u32::MAX) * u64::from(u32::MAX));
+    let mut extreme = vec![full, full, [0, 0, 10, 10]];
+    merge_min_waste(&mut extreme, 1);
+    assert_eq!(extreme, vec![full]);
+
+    // Coordinates near i32::MAX and u32::MAX size never wrap/panic on +2 pad or +8 proximity check.
+    inputs.clear();
+    inputs.push([i32::MAX - 20, 0, i32::MAX - 10, 10]);
+    inputs.push([i32::MAX - 5, 0, i32::MAX, 10]);
+    inputs.push([i32::MIN, i32::MIN, i32::MIN + 10, i32::MIN + 10]); // far off-screen
+    let clamped = gather_bounds(inputs.iter().copied(), (u32::MAX, u32::MAX));
+    assert_eq!(clamped, vec![[i32::MAX - 22, 0, i32::MAX, 12]]);
+    assert_all_covered(&inputs, &clamped, (u32::MAX, u32::MAX));
+}
+
+#[test]
+fn gather_bounds_and_merge_min_waste_prebin_1000_disjoint_rects_with_full_coverage() {
+    // 40 x 25 = 1,000 disjoint 10x10 rects spaced 100 px apart (> 8 px near threshold after +2 pad).
+    let size = (4000u32, 2500u32);
+    let mut grid = Vec::with_capacity(1000);
+    for row in 0..25i32 {
+        for col in 0..40i32 {
+            let x = col * 100 + 10;
+            let y = row * 100 + 10;
+            grid.push([x, y, x + 10, y + 10]);
+        }
+    }
+    let out = gather_bounds(grid.iter().copied(), size);
+    assert!(!out.is_empty() && out.len() <= MAX_RECTS, "expected 1..={MAX_RECTS} rects, got {}", out.len());
+    assert_all_covered(&grid, &out, size);
+
+    // Direct merge_min_waste with negative & full-range [i32::MIN, i32::MAX] coords (> 64 rects),
+    // including a huge rect spanning all cells: zero overflow and 100% coverage.
+    let mut extreme = Vec::with_capacity(81);
+    for i in 0..80i64 {
+        let x = (i64::from(i32::MIN) + i * 50_000_000) as i32;
+        let y = (-1_000_000 + i * 25_000) as i32;
+        extreme.push([x, y, x + 100, y + 100]);
+    }
+    extreme.push([i32::MIN, i32::MIN, i32::MAX, i32::MAX]);
+    let extreme_inputs = extreme.clone();
+    merge_min_waste(&mut extreme, MAX_RECTS);
+    assert!(extreme.len() <= MAX_RECTS);
+    for r in &extreme_inputs {
+        assert!(extreme.iter().any(|o| rect_contains(o, r)), "missed extreme rect {r:?}");
+    }
+
+    // Collinear vertical column (1-px wide shared x span) + max >= 64 preservation check.
+    let mut col_rects: Vec<[i32; 4]> = (0..80i32).map(|i| [42, i * 30, 43, i * 30 + 10]).collect();
+    let col_inputs = col_rects.clone();
+    merge_min_waste(&mut col_rects, 80);
+    assert_eq!(col_rects.len(), 80, "must not pre-bin when len <= max");
+    merge_min_waste(&mut col_rects, 64);
+    assert!(col_rects.len() <= 64);
+    for r in &col_inputs {
+        assert!(col_rects.iter().any(|o| rect_contains(o, r)), "missed collinear rect {r:?}");
+    }
+    merge_min_waste(&mut col_rects, MAX_RECTS);
+    assert!(col_rects.len() <= MAX_RECTS);
+    for r in &col_inputs {
+        assert!(col_rects.iter().any(|o| rect_contains(o, r)), "missed collinear rect after cap {r:?}");
+    }
+}
