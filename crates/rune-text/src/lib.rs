@@ -104,6 +104,8 @@ pub use fonts::script_fonts::clear_script_fonts;
 pub use fonts::script_fonts::parse_script_families;
 pub use fonts::script_fonts::set_script_fonts;
 pub use fonts::system_fonts::InstalledFamily;
+pub use fonts::system_fonts::family_coverage;
+pub use fonts::system_fonts::family_maps;
 pub use fonts::system_fonts::installed_families;
 pub use fonts::system_fonts::prewarm_system_fonts;
 pub use fonts::system_fonts::set_system_fonts;

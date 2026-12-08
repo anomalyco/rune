@@ -72,6 +72,72 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
     })
 }
 
+/// The default (regular upright, or first available) local face `(path, index)` of `name` in
+/// DirectWrite's system font collection, read from Windows' font cache without opening font files.
+pub(super) fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
+    DW.with(|dw| {
+        let dw = dw.as_ref()?;
+        let (mut index, mut exists) = (0u32, BOOL(0));
+        // SAFETY: `dw.collection` is a live thread-local `IDWriteFontCollection1`; all calls read
+        // immutable system font metadata without retaining raw pointers beyond the call.
+        unsafe {
+            if dw.collection.FindFamilyName(&HSTRING::from(name), &mut index, &mut exists).is_err()
+                || !exists.as_bool()
+            {
+                return None;
+            }
+            let family = dw.collection.GetFontFamily(index).ok()?;
+            let font = pick_default_font(&family)?;
+            let face_ref = font.GetFontFaceReference().ok()?;
+            let path = path_of(&face_ref)?;
+            Some(super::installed::FamilyFace::from_path(path, face_ref.GetFontFaceIndex()))
+        }
+    })
+}
+
+/// Picks the family's regular upright normal-stretch face, preferring non-simulated faces over
+/// DirectWrite-synthesized bold/oblique faces, and falling back to the matched or first face.
+unsafe fn pick_default_font(family: &IDWriteFontFamily1) -> Option<IDWriteFont3> {
+    // SAFETY: `family` is a live `IDWriteFontFamily1`; queried strictly within `GetFontCount()`.
+    unsafe {
+        let matched = family
+            .GetFirstMatchingFont(
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+            )
+            .ok()
+            .and_then(|f| f.cast::<IDWriteFont3>().ok());
+        if let Some(ref font) = matched
+            && font.GetSimulations() == DWRITE_FONT_SIMULATIONS_NONE
+        {
+            return matched;
+        }
+        let count = family.GetFontCount();
+        let mut best: Option<((u8, u32, u32), IDWriteFont3)> = None;
+        for i in 0..count {
+            let Ok(font) = family.GetFont(i) else { continue };
+            if font.GetSimulations() != DWRITE_FONT_SIMULATIONS_NONE {
+                continue;
+            }
+            let style_rank = match font.GetStyle() {
+                DWRITE_FONT_STYLE_NORMAL => 0u8,
+                DWRITE_FONT_STYLE_OBLIQUE => 1,
+                _ => 2,
+            };
+            let stretch_dist = font.GetStretch().0.abs_diff(DWRITE_FONT_STRETCH_NORMAL.0);
+            let weight_dist = font.GetWeight().0.abs_diff(DWRITE_FONT_WEIGHT_NORMAL.0);
+            let rank = (style_rank, stretch_dist, weight_dist);
+            if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                best = Some((rank, font));
+            }
+        }
+        best.map(|(_, font)| font)
+            .or(matched)
+            .or_else(|| (count > 0).then(|| family.GetFont(0).ok()).flatten())
+    }
+}
+
 /// Every installed font family in DirectWrite's system font collection, read from Windows' font
 /// cache without listing the Fonts folder or opening font files.
 pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {

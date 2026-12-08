@@ -237,6 +237,12 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
     out
 }
 
+/// The default (regular, or first available) face of the installed family `name` from the shared
+/// process-wide fontconfig collection (`SYSTEM`), releasing the lock before any file is mapped.
+pub(super) fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
+    with_system(|system| super::installed::default_face_in_collection(system, name))
+}
+
 /// Every installed font family from fontconfig's system collection, without walking font folders.
 pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {
     with_system(installed_families_from_collection)
