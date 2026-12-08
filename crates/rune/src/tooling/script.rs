@@ -514,9 +514,9 @@ fn script_secs(v: &Value, key: &str, default: f64) -> Result<f64, String> {
 }
 
 fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput), String> {
-    let obj = spec.as_object().ok_or_else(|| "service must be a JSON object with "message"".to_owned())?;
+    let obj = spec.as_object().ok_or_else(|| "service must be a JSON object with \"message\"".to_owned())?;
     let message = obj.get("message").and_then(Value::as_str).filter(|s| !s.is_empty())
-        .ok_or_else(|| "service needs a non-empty "message" string".to_owned())?.to_owned();
+        .ok_or_else(|| "service needs a non-empty \"message\" string".to_owned())?.to_owned();
     let opt_str = |key: &str| -> Result<Option<String>, String> {
         match obj.get(key) {
             None | Some(Value::Null) => Ok(None),
