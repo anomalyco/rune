@@ -76,6 +76,7 @@ mod frame;
 mod hot_state;
 mod init;
 mod input;
+pub use input::arena as gesture_arena;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
 #[cfg(any(target_os = "ios", test))]
