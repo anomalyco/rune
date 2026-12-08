@@ -1,6 +1,18 @@
 //! Live-binding handoff and retiring/concealing removed nodes during `RuntimeCore::apply`.
 use super::*;
 
+#[inline]
+pub(super) fn sync_transition_motion(scene: &mut rune_motion::Scene, id: NodeId, node: &Node) {
+    match node.transition_motion.as_deref() {
+        Some(&(enter, exit)) => scene.set_transition_motion(id, enter, exit),
+        None => scene.clear_transition_motion(id),
+    }
+    match node.transition_opacity_motion.as_deref() {
+        Some(&(enter, exit)) => scene.set_transition_opacity_motion(id, enter, exit),
+        None => scene.clear_transition_opacity_motion(id),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FlexCollapse {
     horizontal: bool,
@@ -532,6 +544,27 @@ pub(super) fn retire_removed_nodes(
                             |&(enter, _)| enter,
                         );
                         scene.set_transition_motion(old.id, enter, exit);
+                    }
+                    if !is_exiting
+                        && let Some(exit) = vis.child_exit_opacity_motion.as_deref().copied()
+                    {
+                        let enter = old
+                            .transition_opacity_motion
+                            .as_deref()
+                            .or_else(|| old.transition_motion.as_deref())
+                            .map_or_else(
+                                || {
+                                    let t = vis
+                                        .child_exit
+                                        .as_deref()
+                                        .copied()
+                                        .or_else(|| old.transition.as_deref().copied())
+                                        .unwrap_or_else(Transition::opacity);
+                                    Anim::from(t.springs.enter)
+                                },
+                                |&(enter, _)| enter,
+                            );
+                        scene.set_transition_opacity_motion(old.id, enter, exit);
                     }
                 }
                 scene.remove(old.id);

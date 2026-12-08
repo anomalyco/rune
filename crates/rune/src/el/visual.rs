@@ -145,6 +145,9 @@ pub struct VisualCold {
     pub(crate) child_exit: Option<Box<Transition>>,
     /// `El::child_exit_motion`: explicit exit curve override for children removed in a commit.
     pub(crate) child_exit_motion: Option<Box<Anim>>,
+    /// `El::child_exit_opacity_motion`: explicit exit effects curve override (`opacity` and `blur`)
+    /// for children removed in a commit.
+    pub(crate) child_exit_opacity_motion: Option<Box<Anim>>,
     /// `El::enter_delay`: seconds a new element holds its insertion effect before entering.
     pub(crate) enter_delay: f32,
     /// `El::motion_intent`: authored motion traits inherited by this subtree.
@@ -270,6 +273,7 @@ impl Empty for VisualCold {
         rotate_motion: None,
         child_exit: None,
         child_exit_motion: None,
+        child_exit_opacity_motion: None,
         enter_delay: 0.0,
         motion_intent: crate::el::motion::MotionIntent::NONE,
         instant_motion: false,

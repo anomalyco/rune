@@ -57,10 +57,18 @@ impl Scene {
         } else {
             Anim::from(spec.transition.springs.enter)
         };
+        let base_fx_enter = if !self.transition_opacity_motion.is_empty() {
+            self.transition_opacity_motion.get(&id.0).map(|&(enter, _)| enter)
+        } else {
+            None
+        };
         let base_delay = if base_enter.delay.is_finite() { base_enter.delay.max(0.0) } else { 0.0 };
+        let base_fx_delay = base_fx_enter.map_or(0.0, |a| if a.delay.is_finite() { a.delay.max(0.0) } else { 0.0 });
         let extra_delay = if delay.is_finite() { delay.max(0.0) } else { 0.0 };
         let total_delay = base_delay + extra_delay;
-        let plain = total_delay <= 0.0 && spec.transition.insertion == Transition::opacity().insertion;
+        let plain = total_delay <= 0.0
+            && base_fx_delay <= 0.0
+            && spec.transition.insertion == Transition::opacity().insertion;
         let rides_parent = {
             let mut a = parent;
             loop {
@@ -68,7 +76,10 @@ impl Scene {
                 match self.nodes[a as usize].presence {
                     Presence::Present { .. } if plain => a = self.nodes[a as usize].parent,
                     Presence::Present { .. } => break false,
-                    Presence::Entering { .. } => break self.presence_now(a as usize) < 0.5,
+                    Presence::Entering { .. } => {
+                        let p = self.presence_now(a as usize);
+                        break p.min(self.presence_opacity_now(a as usize, p)) < 0.5;
+                    }
                     Presence::Exiting { .. } => break true,
                 }
             }
@@ -80,9 +91,16 @@ impl Scene {
         if !ins.is_opacity_only() {
             entrance.preserve_reduced_easing = false;
         }
+        let fx_entrance = base_fx_enter.map(|base_fx| {
+            let mut a = Anim { delay: base_fx_delay + extra_delay, ..base_fx };
+            if !ins.is_opacity_only() {
+                a.preserve_reduced_easing = false;
+            }
+            a
+        });
         let mut generation = 0;
         let mut presence = Presence::LANDED;
-        let acts = phase::step(&mut presence, &mut generation, PhaseEvent::Mount { ins, animate, entrance });
+        let acts = phase::step(&mut presence, &mut generation, PhaseEvent::Mount { ins, animate, entrance, fx_entrance });
         let node = Node {
             id,
             parent,
@@ -186,6 +204,76 @@ impl Scene {
         }
     }
 
+    /// Overrides the enter and exit curves for `id`'s non-spatial transition effects (`opacity`,
+    /// including [`Effect::opacity_window`], and `blur`), leaving spatial lanes (`scale`, `offset`,
+    /// `offset_fraction`, `reveal`, and `draw`) on [`Transition::springs`] or
+    /// [`set_transition_motion`](Self::set_transition_motion).
+    ///
+    /// Call before [`insert`](Self::insert) / [`insert_delayed`](Self::insert_delayed) so the
+    /// initial entrance uses `enter`, or on a present node so its next exit or revive uses them.
+    /// An entrance or exit already running is left undisturbed. Entrances stay in
+    /// [`Phase::Entering`] until both spatial and effects tracks settle; exits retire once opacity
+    /// drops below `1 / 255` (sampled from the effects track) or once both presence tracks settle.
+    pub fn set_transition_opacity_motion(&mut self, id: NodeId, enter: impl Into<Anim>, exit: impl Into<Anim>) {
+        self.transition_opacity_motion.insert(id.0, (enter.into(), exit.into()));
+    }
+
+    /// Removes any effects curve override installed by
+    /// [`set_transition_opacity_motion`](Self::set_transition_opacity_motion) for `id`, so future
+    /// phases fall back to the spatial presence curve.
+    pub fn clear_transition_opacity_motion(&mut self, id: NodeId) {
+        if !self.transition_opacity_motion.is_empty() {
+            self.transition_opacity_motion.remove(&id.0);
+        }
+    }
+
+    pub(super) fn enter_opacity_anim(&self, i: usize) -> Option<Anim> {
+        if !self.transition_opacity_motion.is_empty() {
+            self.transition_opacity_motion.get(&self.nodes[i].id.0).map(|&(enter, _)| enter)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn exit_opacity_anim(&self, i: usize) -> Option<Anim> {
+        if !self.transition_opacity_motion.is_empty() {
+            self.transition_opacity_motion.get(&self.nodes[i].id.0).map(|&(_, exit)| exit)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn presence_opacity_track(&self, i: usize) -> Option<TrackId> {
+        if self.presence_opacity_tracks.is_empty() {
+            None
+        } else {
+            self.presence_opacity_tracks.get(&self.nodes[i].id.0).copied()
+        }
+    }
+
+    #[inline]
+    pub(super) fn presence_opacity_value(&self, i: usize, spatial_p: f32) -> f32 {
+        self.presence_opacity_track(i)
+            .and_then(|t| self.store.values_of(t))
+            .map_or(spatial_p, |v| v[0])
+    }
+
+    #[inline]
+    pub(super) fn presence_opacity_now(&self, i: usize, spatial_p: f32) -> f32 {
+        self.presence_opacity_track(i)
+            .and_then(|t| self.sample(t))
+            .map_or(spatial_p, |(x, _)| x[0])
+    }
+
+    #[inline]
+    pub(super) fn presence_settled(&self, i: usize) -> bool {
+        let spatial = self.nodes[i].tracks[prop::PRESENCE.id.0 as usize]
+            .is_none_or(|t| self.store.is_settled(t));
+        let fx = self.presence_opacity_track(i).is_none_or(|t| self.store.is_settled(t));
+        spatial && fx
+    }
+
     pub(super) fn enter_anim(&self, i: usize) -> Anim {
         if !self.transition_motion.is_empty()
             && let Some(&(enter, _)) = self.transition_motion.get(&self.nodes[i].id.0)
@@ -214,10 +302,18 @@ impl Scene {
             return;
         }
         let p = self.presence_now(i);
+        let p_fx = self.presence_opacity_now(i, p);
         let rem = self.nodes[i].transition.removal.kit_rules(true);
         let mut exit = self.exit_anim(i);
         exit.preserve_reduced_easing = false;
-        let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Exit { p, rem, exit });
+        let fx_exit = self
+            .exit_opacity_anim(i)
+            .or_else(|| self.presence_opacity_track(i).map(|_| exit))
+            .map(|mut a| {
+                a.preserve_reduced_easing = false;
+                a
+            });
+        let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Exit { p, p_fx, rem, exit, fx_exit });
         self.apply(i, acts);
     }
 
@@ -243,9 +339,11 @@ impl Scene {
     pub fn land_waiting(&mut self, id: NodeId) {
         if let Some(i) = self.slot(id)
             && self.nodes[i].presence.entering()
-            && self.presence_now(i) < 1e-3
         {
-            self.present_now(i);
+            let p = self.presence_now(i);
+            if p < 1e-3 && self.presence_opacity_now(i, p) < 1e-3 {
+                self.present_now(i);
+            }
         }
     }
 
@@ -256,18 +354,31 @@ impl Scene {
             && self.nodes[i].presence.resting()
         {
             self.track_set(i, prop::PRESENCE, 0.0);
+            if self.presence_opacity_track(i).is_some() || self.enter_opacity_anim(i).is_some() {
+                self.track_set(i, prop::PRESENCE_OPACITY, 0.0);
+            }
             self.revive(i);
         }
     }
 
     fn revive(&mut self, i: usize) {
         let p = self.presence_now(i);
+        let p_fx = self.presence_opacity_now(i, p);
         let ins = self.nodes[i].transition.insertion.kit_rules(false);
         let mut entrance = self.enter_anim(i);
         if !ins.is_opacity_only() {
             entrance.preserve_reduced_easing = false;
         }
-        let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Revive { p, ins, entrance });
+        let fx_entrance = self
+            .enter_opacity_anim(i)
+            .or_else(|| self.presence_opacity_track(i).map(|_| entrance))
+            .map(|mut a| {
+                if !ins.is_opacity_only() {
+                    a.preserve_reduced_easing = false;
+                }
+                a
+            });
+        let acts = self.nodes[i].phase_step(&mut self.exiting, PhaseEvent::Revive { p, p_fx, ins, entrance, fx_entrance });
         self.apply(i, acts);
     }
 
@@ -288,13 +399,25 @@ impl Scene {
         for act in acts {
             match act {
                 Act::Land(v) => self.track_set(i, prop::PRESENCE, v),
+                Act::LandFx(v) => self.track_set(i, prop::PRESENCE_OPACITY, v),
+                Act::LandFxIfTracked(v) => {
+                    if self.presence_opacity_track(i).is_some() {
+                        self.track_set(i, prop::PRESENCE_OPACITY, v);
+                    }
+                }
                 Act::LandIfNeeded(v) => {
                     if !self.at_base(i, prop::PRESENCE, v) {
                         self.track_set(i, prop::PRESENCE, v);
                     }
                 }
                 Act::Ensure => self.ensure_prop(i, prop::PRESENCE),
+                Act::EnsureFx(seed) => {
+                    if !self.has_track(i, prop::PRESENCE_OPACITY) {
+                        self.track_set(i, prop::PRESENCE_OPACITY, seed);
+                    }
+                }
                 Act::Run { target, anim } => self.track_animate(i, prop::PRESENCE, target, anim),
+                Act::RunFx { target, anim } => self.track_animate(i, prop::PRESENCE_OPACITY, target, anim),
                 Act::Dirty => self.mark_dirty(i),
                 Act::Anchor(a) => self.nodes[i].anchor = a,
                 Act::Reveal(r) => self.nodes[i].reveal = r,

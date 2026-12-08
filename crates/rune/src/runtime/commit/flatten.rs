@@ -316,7 +316,7 @@ fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || c.stick_bottom_stop.is_some()
         || c.above.is_some() || c.above_boundary.is_some() || c.span_y_of.is_some() || c.growth.is_some() || c.sticky.is_some()
         || c.trace_name.is_some() || c.ride_bottom.is_some() || c.looping.is_some() || c.loop_times.is_some() || c.frame_motion.is_some() || c.opacity_motion.is_some()
-        || c.transition_motion.is_some() || c.enter_in_instant || c.matched_motion.is_some()
+        || c.transition_motion.is_some() || c.transition_opacity_motion.is_some() || c.enter_in_instant || c.matched_motion.is_some()
         || c.lead.is_some() || c.glide.is_some() || c.material.is_some()
         || c.help_cut || c.help_cut_target.is_some() || c.help_cut_rest != 0 || c.help_side.is_some() || c.help_delay.is_some() || c.help_anchor.is_some() || c.help_open || !c.data.is_empty()
         || c.trailing_space_on_double_click.is_some()
@@ -338,7 +338,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
         time_scale: meta.time_scale,
         trace_name: None, trace_namespace: meta.trace_namespace, ride_bottom: None, label: None, live: Vec::new(),
         run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None, looping: None, loop_times: None, frame_motion: None, opacity_motion: None, lead: None,
-        transition: None, transition_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, span_y_of: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
+        transition: None, transition_motion: None, transition_opacity_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, span_y_of: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
         scroll_edges: crate::el::ScrollEdges::default(), wheel_scrolls: None, stick_bottom_stop: None, sticky: None, growth: None, glide: None,
         a11y: crate::el::A11y::EMPTY, pixel_aspect: meta.pixel_aspect, aspect_fit: meta.aspect_fit,
         material: None, help: None, help_icons: Vec::new(), help_cut: false, help_cut_target: None, help_cut_rest: 0, help_side: None, help_delay: None, help_anchor: None, help_open: false, data: Vec::new(),
@@ -371,7 +371,7 @@ macro_rules! node_cold_from {
             run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None,
             looping: take_field!($mode, $c.looping), loop_times: $c.loop_times, frame_motion: take_field!($mode, $c.frame_motion),
             opacity_motion: take_field!($mode, $c.opacity_motion), lead: $c.lead,
-            transition: take_field!($mode, $c.transition), transition_motion: take_field!($mode, $c.transition_motion),
+            transition: take_field!($mode, $c.transition), transition_motion: take_field!($mode, $c.transition_motion), transition_opacity_motion: take_field!($mode, $c.transition_opacity_motion),
             enter_in_instant: $c.enter_in_instant,
             matched, matched_motion: take_field!($mode, $c.matched_motion), above, above_boundary: take_field!($mode, $c.above_boundary), span_y_of: take_field!($mode, $c.span_y_of), resolved_anchor: None,
             scroll: $c.scroll, scroll_axes: $c.scroll_axes, scroll_edges: $c.scroll_edges,

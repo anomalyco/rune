@@ -159,7 +159,7 @@ impl RuntimeCore {
             let mut own = p.opacity;
             // An actively running presence entrance (not delayed or frozen) takes hits at its
             // pre-entrance opacity from frame 0, while visual paint still fades from 0.
-            let entering_own = if p.phase == rune_motion::Phase::Entering && self.scene.store().is_moving(n.id, prop::PRESENCE) {
+            let entering_own = if p.phase == rune_motion::Phase::Entering && (self.scene.store().is_moving(n.id, prop::PRESENCE) || self.scene.store().is_moving(n.id, prop::PRESENCE_OPACITY)) {
                 self.scene.get(n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0)
             } else {
                 own

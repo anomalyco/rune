@@ -303,7 +303,7 @@ impl RuntimeCore {
         }
         if self.scene.store().active_len() > 0 {
             for (id, p) in self.scene.store().active() {
-                if p == prop::PRESENCE.id { add_chain(self.tree.node_index.get(&id).copied()); }
+                if p == prop::PRESENCE.id || p == prop::PRESENCE_OPACITY.id { add_chain(self.tree.node_index.get(&id).copied()); }
             }
         }
         if self.tree.has_group_motion || self.tree.has_hover_share {
