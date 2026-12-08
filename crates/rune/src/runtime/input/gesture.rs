@@ -660,6 +660,7 @@ impl RuntimeCore {
         self.interrupt_scroll_coast(None);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(button);
+        self.queue_press_finish_ime();
         if self.pointer.autoscroll_press(button) { self.pointer.clear_press_clicks(); self.pointer.pos = Some((x, y)); return; }
         if self.pointer.press.is_held() { self.pointer.clear_press_clicks(); return; }
         let activation = Some(self.classify_mouse_press());

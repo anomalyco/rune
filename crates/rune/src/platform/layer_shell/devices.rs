@@ -82,6 +82,9 @@ impl Dispatch<WlPointer, ()> for State {
             }
             wl_pointer::Event::Button { serial, button, state: wayland_client::WEnum::Value(button_state), .. } if state.over.inside_overlay() => {
                 let pressed = button_state == wl_pointer::ButtonState::Pressed;
+                if pressed {
+                    state.reset_compose();
+                }
                 state.input_serial.step(activation_machine::InputEvent::PointerButton { serial, inside: true, pressed });
                 state.dnd.record_pointer_button(serial, true, pressed);
                 match pointer::button_from_linux(button) {

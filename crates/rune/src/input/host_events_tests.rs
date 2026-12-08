@@ -3,7 +3,7 @@ use winit::event::{MouseScrollDelta, TouchPhase};
 use winit::keyboard::ModifiersState;
 
 use super::*;
-use crate::{Cx, El, Env, GesturePhase, Runtime, WheelEvent, el};
+use crate::{Cx, El, Env, GesturePhase, Ime, Runtime, WheelEvent, el};
 
 #[test]
 fn gesture_phase_maps_every_winit_touch_phase() {

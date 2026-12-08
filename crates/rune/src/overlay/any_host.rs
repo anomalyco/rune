@@ -316,6 +316,13 @@ impl AnyHost for OverlayHost {
             }
         }
         let input_enabled = core.options.input.resolved(core.interactive) != OverlayInput::None;
+        if input_enabled
+            && core.options.keys.takes_keys()
+            && matches!(event, WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. })
+            && let Some(window) = core.live_window().cloned()
+        {
+            host_events::reset_dead_keys_on_pointer_press(&window, &mut core.ime, app.rt().has_focus());
+        }
         match event {
             WindowEvent::Moved(_) => {
                 core.position_owner.step(input::PositionEvent::WindowMoved);

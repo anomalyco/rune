@@ -370,12 +370,50 @@ impl RuntimeCore {
     /// `Runtime::finish_composition`: the focused field's composition becomes its text, or the
     /// app's editor hears its last preedit committed. When `reset_ime` is false (the input method
     /// itself ended its composition), `ime_reset` is left clear so the host does not restart it.
+    /// Records that a mouse press occurred so host IME sync clears any pending dead key
+    /// (for example Linux XKB `Key::Dead` compose state) even when focus stays on the same field.
+    pub(in crate::runtime) fn note_press_dead_key_reset(&mut self) {
+        self.edit.dead_key_reset = true;
+    }
+
+    /// Whether an IME composition is currently open in `App::on_ime` or the focused `text_input`
+    /// after accounting for any IME actions already queued ahead of this event in the same turn.
+    fn has_active_or_queued_ime_composition(&self) -> bool {
+        let mut active = self.edit.app_ime_composing()
+            || self.focused_input().is_some_and(|i| i.edit.is_composing());
+        for action in self.frame.queue.iter() {
+            match action {
+                Action::Ime(ev) | Action::KeyboardEdit { edit: KeyboardEdit::Ime(ev), .. } => match ev {
+                    Ime::Preedit(s, ..) => active = !s.is_empty(),
+                    Ime::Commit(_) | Ime::Disabled => active = false,
+                    Ime::Enabled | Ime::Select(_) => {}
+                },
+                Action::FinishIme { .. }
+                | Action::KeyboardEdit { edit: KeyboardEdit::FinishComposition, .. }
+                | Action::KeyboardClosed(_) => active = false,
+                _ => {}
+            }
+        }
+        active
+    }
+
+    /// Records a pointer press for host dead-key reset and, when an `App::on_ime` or focused
+    /// `text_input` composition is active (or queued ahead of this press), queues
+    /// `Action::FinishIme { reset_ime: true }` ahead of the press's own actions.
+    pub(in crate::runtime) fn queue_press_finish_ime(&mut self) {
+        self.note_press_dead_key_reset();
+        if self.has_active_or_queued_ime_composition() {
+            self.frame.queue.push(Action::FinishIme { reset_ime: true });
+        }
+    }
+
     pub(in crate::runtime) fn finish_ime(&mut self, app: &mut dyn AppDriver, one: &mut Tx, reset_ime: bool) -> bool {
         if self.app_ime_composing(app) {
             let Some(text) = self.edit.take_app_ime_composing() else { return false };
             self.edit.app_ime_owner = None;
             self.kbd.clear_ime_key_up();
             if reset_ime {
+                self.edit.ime_reset = true;
                 self.edit.composition_gen = self.edit.composition_gen.wrapping_add(1);
             }
             return self.app_ime_event(app, &Ime::Commit(text), one);

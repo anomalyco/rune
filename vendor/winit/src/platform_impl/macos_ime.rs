@@ -36,6 +36,41 @@ enum KeyDownPhase {
     Committed,
 }
 
+/// Phase within a single `mouseDown:` / `rightMouseDown:` / `otherMouseDown:` marked-text
+/// flush (`-[NSTextInputContext handleEvent:]` plus fallback `discardMarkedText`).
+#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+enum MouseDownPhase {
+    /// Outside a mouse-down marked-text flush.
+    #[default]
+    Idle,
+
+    /// Inside a mouse-down marked-text flush, before any `insertText:` commit.
+    Active,
+
+    /// `insertText:replacementRange:` committed during this mouse-down flush.
+    Committed,
+}
+
+/// Decision returned by [`MacosIme::finish_mouse_down`].
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub(crate) enum MouseDownAction {
+    /// Nothing left to emit (no marked text existed, `insertText:` already committed, or IME
+    /// disabled re-entrantly).
+    None,
+    /// Clear remaining `marked_text` and emit empty `Ime::Preedit` without committing (for
+    /// example after a commit left residual marked text, or when marked text holds only control
+    /// characters).
+    ClearOnly,
+    /// `marked_text` was cleared by `unmarkText` or empty `setMarkedText:` without an
+    /// `insertText:` commit: emit `Ime::Commit` with the pre-flush marked text so the
+    /// composition becomes text rather than vanishing.
+    CommitUnmarked,
+    /// `marked_text` survived `handleEvent:` and `discardMarkedText`: clear `marked_text`,
+    /// return to `Ground`, emit empty `Ime::Preedit`, and emit `Ime::Commit` with the remaining
+    /// marked text.
+    ClearAndCommit,
+}
+
 /// Decision returned by [`MacosIme::insert_text`].
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
 pub(crate) enum InsertTextAction {
@@ -119,6 +154,7 @@ impl LazyInputContext {
 pub(crate) struct MacosIme {
     state: ImeState,
     key_down_phase: KeyDownPhase,
+    mouse_down_phase: MouseDownPhase,
     forward_key_to_app: bool,
 }
 
@@ -136,6 +172,7 @@ impl MacosIme {
         let was_enabled = self.is_enabled();
         self.state = ImeState::Disabled;
         self.key_down_phase = KeyDownPhase::Idle;
+        self.mouse_down_phase = MouseDownPhase::Idle;
         self.forward_key_to_app = false;
         was_enabled
     }
@@ -205,6 +242,9 @@ impl MacosIme {
                 self.state = ImeState::Committed;
                 self.key_down_phase = KeyDownPhase::Committed;
             }
+            if self.mouse_down_phase == MouseDownPhase::Active {
+                self.mouse_down_phase = MouseDownPhase::Committed;
+            }
             return InsertTextAction::CommitMarked;
         }
 
@@ -218,6 +258,9 @@ impl MacosIme {
         {
             if self.state == ImeState::Committed {
                 self.state = ImeState::Ground;
+            }
+            if self.mouse_down_phase == MouseDownPhase::Active {
+                self.mouse_down_phase = MouseDownPhase::Committed;
             }
             return InsertTextAction::CommitDirect;
         }
@@ -272,6 +315,59 @@ impl MacosIme {
         !had_ime_input || forward
     }
 
+    /// Called at the start of `mouseDown:` / `rightMouseDown:` / `otherMouseDown:`.
+    /// Returns `true` when marked text is active and the caller should forward the event to
+    /// `NSTextInputContext` (`handleEvent:` + fallback `discardMarkedText`) and then call
+    /// [`Self::finish_mouse_down`].
+    pub(crate) fn begin_mouse_down(&mut self, has_marked_text: bool) -> bool {
+        if !has_marked_text {
+            self.mouse_down_phase = MouseDownPhase::Idle;
+            return false;
+        }
+        self.mouse_down_phase = MouseDownPhase::Active;
+        true
+    }
+
+    /// Called after `handleEvent:` (and fallback `discardMarkedText`) during a mouse-down flush.
+    /// Guarantees marked text is cleared and committed exactly once without wiping compositions
+    /// when `unmarkText` ran without `insertText:`, while skipping control-only text or
+    /// re-entrantly disabled IME sessions.
+    pub(crate) fn finish_mouse_down(
+        &mut self,
+        has_marked_text: bool,
+        text: &str,
+    ) -> MouseDownAction {
+        let phase = self.mouse_down_phase;
+        self.mouse_down_phase = MouseDownPhase::Idle;
+        if phase == MouseDownPhase::Idle {
+            return MouseDownAction::None;
+        }
+        let committable = !text.is_empty() && !text.chars().any(char::is_control);
+        if phase == MouseDownPhase::Committed {
+            if has_marked_text {
+                if self.is_enabled() {
+                    self.state = ImeState::Ground;
+                }
+                return MouseDownAction::ClearOnly;
+            }
+            return MouseDownAction::None;
+        }
+        if has_marked_text {
+            if self.is_enabled() {
+                self.state = ImeState::Ground;
+            }
+            if committable {
+                MouseDownAction::ClearAndCommit
+            } else {
+                MouseDownAction::ClearOnly
+            }
+        } else if committable {
+            MouseDownAction::CommitUnmarked
+        } else {
+            MouseDownAction::None
+        }
+    }
+
     /// Returns `true` if `keyUp:` should emit `WindowEvent::KeyboardInput` (Released).
     pub(crate) fn should_emit_key_up(&self) -> bool {
         matches!(self.state, ImeState::Ground | ImeState::Disabled)
@@ -282,7 +378,7 @@ impl MacosIme {
 mod tests {
     use super::{
         ImeState, InputContextAction, InputContextState, InsertTextAction, LazyInputContext,
-        MacosIme,
+        MacosIme, MouseDownAction,
     };
 
     #[derive(Debug, Default)]
@@ -856,5 +952,70 @@ mod tests {
 
         // Re-enabling IME while active reuses the cached context and activates it again.
         assert_eq!(ctx.on_ime_allowed_changed(true, true), InputContextAction::Activate);
+    }
+
+    #[test]
+    fn mouse_down_commits_and_clears_marked_text_across_all_input_context_outcomes() {
+        // 1. No marked text: no-op so lazy NSTextInputContext stays untouched.
+        let mut h = Harness::default();
+        assert!(!h.ime.begin_mouse_down(false));
+        assert_eq!(h.ime.finish_mouse_down(false, ""), MouseDownAction::None);
+
+        // 2. handleEvent: commits via insertText: (CommitMarked): no duplicate commit.
+        h.set_marked_text("か");
+        h.events.clear();
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        let action = h.ime.insert_text(h.has_marked(), "家");
+        assert_eq!(action, InsertTextAction::CommitMarked);
+        h.marked.clear();
+        assert_eq!(h.ime.finish_mouse_down(h.has_marked(), "か"), MouseDownAction::None);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        assert!(h.ime.should_emit_key_up());
+
+        // 3. handleEvent: calls unmarkText then insertText: (CommitDirect): no duplicate commit.
+        h.set_marked_text("にほん");
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        h.marked.clear();
+        assert!(h.ime.unmark_text());
+        assert_eq!(h.ime.insert_text(h.has_marked(), "日本"), InsertTextAction::CommitDirect);
+        assert_eq!(h.ime.finish_mouse_down(h.has_marked(), "にほん"), MouseDownAction::None);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+
+        // 4. handleEvent: or discardMarkedText calls unmarkText without insertText::
+        //    CommitUnmarked preserves the pre-flush composition as text instead of dropping it.
+        h.set_marked_text("か");
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        h.marked.clear();
+        assert!(h.ime.unmark_text());
+        assert_eq!(h.ime.finish_mouse_down(h.has_marked(), "か"), MouseDownAction::CommitUnmarked);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+
+        // 5. handleEvent: and discardMarkedText leave marked text open (dead key / right-click /
+        //    characterIndexForPoint returning 0): ClearAndCommit drops mark, returns to Ground,
+        //    and commits the remaining text.
+        h.set_marked_text("´");
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        assert_eq!(h.ime.finish_mouse_down(h.has_marked(), "´"), MouseDownAction::ClearAndCommit);
+        h.marked.clear();
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        assert!(h.ime.should_emit_key_up());
+
+        // 6. Control-only marked text is cleared without emitting a bogus commit.
+        h.set_marked_text("\u{001b}");
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        assert_eq!(
+            h.ime.finish_mouse_down(h.has_marked(), "\u{001b}"),
+            MouseDownAction::ClearOnly
+        );
+        h.marked.clear();
+        assert_eq!(h.ime.state(), ImeState::Ground);
+
+        // 7. Re-entrant disable() during handleEvent: returns None (never commits after Disabled).
+        h.set_marked_text("か");
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        h.marked.clear();
+        assert!(h.ime.disable());
+        assert_eq!(h.ime.finish_mouse_down(false, "か"), MouseDownAction::None);
+        assert_eq!(h.ime.state(), ImeState::Disabled);
     }
 }

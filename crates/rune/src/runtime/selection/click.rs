@@ -544,7 +544,7 @@ impl RuntimeCore {
                 // A press mid-composition writes it into the text first, as a browser's field
                 // does, then puts the caret where it landed: the layout it hits already shows
                 // the composition in place.
-                self.finish_field_composition(app, one);
+                self.finish_ime(app, one, true);
                 let changed_sel = {
                     let e = access(app.states());
                     e.set_single_line(single);
