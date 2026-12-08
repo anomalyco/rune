@@ -10,9 +10,12 @@ use crate::line_selection::{Column, LineEvent, LinePoint, LineSelection, Lines};
 use crate::syntax::Highlighter;
 
 mod chunks;
+mod cursor;
 mod layout;
 mod measure;
 mod nav;
+
+pub use cursor::DiffAction;
 
 use chunks::ChunkCache;
 use layout::gaps;
@@ -174,6 +177,14 @@ pub struct DiffState {
     by_line: HashMap<(u32, Side, u32), Vec<u32>>,
     /// The selected lines and the gesture on the line numbers making them.
     lines: LineSelection<DiffLine>,
+    /// Active keyboard line cursor, when present in the current rows.
+    cursor: Option<DiffLine>,
+    /// Preferred side when stepping vertically across two-sided rows in split mode.
+    cursor_side: Side,
+    /// Cursor saved at pointer-down on line numbers, restored if the drag is cancelled.
+    cursor_before_drag: Option<DiffLine>,
+    /// Whether the last built view installed an annotation builder (affects `cursor_key`).
+    has_annotation: std::cell::Cell<bool>,
     /// The side text selection copies, which follows the pointer.
     copy: CopySide,
     highlighter: Highlighter,
@@ -241,6 +252,10 @@ impl DiffState {
             annotations: Vec::new(),
             by_line: HashMap::new(),
             lines: LineSelection::default(),
+            cursor: None,
+            cursor_side: Side::New,
+            cursor_before_drag: None,
+            has_annotation: std::cell::Cell::new(false),
             copy: CopySide::default(),
             highlighter: Highlighter::builtin(),
             chunks: RefCell::new(ChunkCache::default()),
@@ -306,6 +321,9 @@ impl DiffState {
         *self.file_widths.borrow_mut() = None;
         self.files = files;
         self.set_selection(None);
+        self.cursor = None;
+        self.cursor_before_drag = None;
+        self.cursor_side = Side::New;
         self.chunks.borrow_mut().clear();
         self.visible = 0;
         self.reported = None;
@@ -435,6 +453,16 @@ impl DiffState {
         self.by_line.get(&(file as u32, at.side, at.line)).into_iter().flatten().map(|&i| &self.annotations[i as usize])
     }
 
+    pub(crate) fn row_has_annotations(&self, r: Row) -> bool {
+        if self.annotations.is_empty() {
+            return false;
+        }
+        let f = r.file();
+        [Side::Old, Side::New]
+            .into_iter()
+            .any(|side| self.row_line(r, side).is_some_and(|n| self.annotations_at(f, LineRef::new(side, n)).next().is_some()))
+    }
+
     fn index_annotations(&mut self) {
         self.by_line.clear();
         for (i, a) in self.annotations.iter().enumerate() {
@@ -494,23 +522,39 @@ impl DiffState {
     /// A press on line `at`'s number: a new selection, or with `shift` one extended to it.
     /// Pressing the one selected line clears it on release, unless the press drags.
     pub(crate) fn press_line(&mut self, file: usize, at: LineRef, shift: bool) {
-        let event = LineEvent::Press { at: DiffLine { file, at }, column: Column::Numbers, shift };
+        self.cursor_before_drag = self.cursor;
+        let point = DiffLine { file, at };
+        let event = LineEvent::Press { at: point, column: Column::Numbers, shift };
         let row_of = &self.row_of;
         let _ = self.lines.step(event, |p| row_of.get(&(p.file as u32, p.at.side, p.at.line)).copied());
+        if self.cursor_valid(point) {
+            self.cursor = Some(point);
+            self.cursor_side = at.side;
+        }
     }
 
     /// The pointer, dragging from a line number, reached line `at`.
     pub(crate) fn drag_to(&mut self, file: usize, at: LineRef) {
-        let _ = self.lines.step(LineEvent::Move { at: DiffLine { file, at } }, |_| None);
+        let point = DiffLine { file, at };
+        let _ = self.lines.step(LineEvent::Move { at: point }, |_| None);
+        if self.lines.tracking() && self.cursor_valid(point) {
+            self.cursor = Some(point);
+            self.cursor_side = at.side;
+        }
     }
 
     /// The press on the line numbers ended: the selection it leaves.
     pub(crate) fn release_line(&mut self) -> Option<LineRange> {
+        self.cursor_before_drag = None;
         let _ = self.lines.step(LineEvent::Release, |_| None);
         self.selection()
     }
 
     pub(crate) fn cancel_line(&mut self) {
+        self.cursor = self.cursor_before_drag.take();
+        if let Some(c) = self.cursor {
+            self.cursor_side = c.at.side;
+        }
         let _ = self.lines.step(LineEvent::Cancel, |_| None);
     }
 
@@ -538,6 +582,8 @@ impl DiffState {
     }
 }
 
+#[cfg(test)]
+mod cursor_tests;
 #[cfg(test)]
 mod key_tests;
 #[cfg(test)]
