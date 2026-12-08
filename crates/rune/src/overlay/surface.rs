@@ -17,7 +17,13 @@ pub(super) enum Surface<L = Live, B = Backing> {
     /// The native window without a GPU surface.
     Parked { backing: B, announced: bool },
     /// The native window and its GPU surface.
-    Live { live: L, announced: bool },
+    Live {
+        live: L,
+        announced: bool,
+        /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC).
+        #[cfg(target_os = "macos")]
+        copy_src: crate::window::MetalCopySrc,
+    },
 }
 
 impl<L, B> Default for Surface<L, B> {
@@ -55,7 +61,12 @@ impl<L, B> Surface<L, B> {
         match event {
             SurfaceEvent::Made(live) => {
                 debug_assert!(matches!(self, Surface::None { .. }), "an overlay makes a window only while it holds none");
-                *self = Surface::Live { live, announced };
+                *self = Surface::Live {
+                    live,
+                    announced,
+                    #[cfg(target_os = "macos")]
+                    copy_src: crate::window::MetalCopySrc::FramebufferOnly,
+                };
             }
             SurfaceEvent::Park(backing) => {
                 debug_assert!(matches!(self, Surface::None { .. }), "an overlay parks a window only while it holds none");
@@ -92,6 +103,22 @@ impl<L, B> Surface<L, B> {
     pub(super) fn live_mut(&mut self) -> Option<&mut L> {
         match self {
             Surface::Live { live, .. } => Some(live),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn copy_src(&self) -> Option<crate::window::MetalCopySrc> {
+        match self {
+            Surface::Live { copy_src, .. } => Some(*copy_src),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn live_and_copy_src_mut(&mut self) -> Option<(&mut L, &mut crate::window::MetalCopySrc)> {
+        match self {
+            Surface::Live { live, copy_src, .. } => Some((live, copy_src)),
             _ => None,
         }
     }

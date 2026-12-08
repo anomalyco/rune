@@ -23,6 +23,92 @@ impl OverlayFrame<'_> {
         if ok { let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured); }
         ok
     }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn frame_needs_copy_src(&self) -> bool {
+        let Some(live) = self.core.surface.live() else { return false };
+        let rt = self.app.rt();
+        crate::window::frame_needs_drawable_copy_src(
+            &rt.instances,
+            (live.config.width, live.config.height),
+            self.app.has_compositor(),
+            rt.has_pending_frame_captures(),
+            live.alpha.is_some(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_copy_src_before_acquire(&mut self) -> bool {
+        let Some(gpu) = self.core.gpu.as_ref() else { return true };
+        let rt = self.app.rt();
+        let has_compositor = self.app.has_compositor();
+        let Some((live, copy_src)) = self.core.surface.live_and_copy_src_mut() else { return true };
+        let size = (live.config.width, live.config.height);
+        let has_alpha = live.alpha.is_some();
+        match crate::window::sync_metal_copy_src_before_acquire(
+            &live.surface,
+            gpu,
+            &mut live.config,
+            copy_src,
+            || crate::window::frame_needs_drawable_copy_src(&rt.instances, size, has_compositor, rt.has_pending_frame_captures(), has_alpha),
+            Some(&mut self.core.meter),
+        ) {
+            Ok(true) => {
+                live.reset_damage();
+                let effects = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
+                debug_assert!(effects.is_empty());
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                eprintln!("rune: could not reconfigure an overlay Metal surface for COPY_SRC: {error}");
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn needs_copy_src_upgrade(&self) -> bool {
+        self.core.gpu.as_ref().is_some_and(|gpu| gpu.backend() == wgpu::Backend::Metal)
+            && self.core.surface.copy_src().is_some_and(crate::window::MetalCopySrc::needs_post_step_check)
+            && self.frame_needs_copy_src()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn upgrade_copy_src(&mut self) -> bool {
+        let (Some((live, copy_src)), Some(gpu)) = (self.core.surface.live_and_copy_src_mut(), self.core.gpu.as_ref()) else {
+            return false;
+        };
+        match crate::window::upgrade_metal_copy_src(&live.surface, gpu, &mut live.config, copy_src, Some(&mut self.core.meter)) {
+            Ok(true) => {
+                live.reset_damage();
+                let effects = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
+                debug_assert!(effects.is_empty());
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                eprintln!("rune: could not upgrade an overlay Metal surface for COPY_SRC: {error}");
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn record_copy_src_usage(&mut self) {
+        self.used_copy_src = self.core.surface.copy_src().is_some_and(crate::window::MetalCopySrc::tracks_presented)
+            && self.frame_needs_copy_src();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn settle_copy_src(&mut self) {
+        let used = self.used_copy_src;
+        if let Some((_, copy_src)) = self.core.surface.live_and_copy_src_mut()
+            && (used || !self.prewarm)
+        {
+            copy_src.note_presented(used);
+        }
+    }
 }
 
 impl FrameHost for OverlayFrame<'_> {
@@ -357,7 +443,7 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
     }
     #[cfg(target_os = "macos")]
     overlay.core.restore_hidden_drawable();
-    let (Some(live), Some(gpu)) = (overlay.core.surface.live(), overlay.core.gpu.as_ref()) else {
+    let (Some(live), Some(_gpu)) = (overlay.core.surface.live(), overlay.core.gpu.as_ref()) else {
         return Acquire::Missed(crate::window::Missed::Unconfigured);
     };
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -376,6 +462,13 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
             return Acquire::Missed(crate::window::Missed::Occluded);
         }
     }
+    #[cfg(target_os = "macos")]
+    if !overlay.sync_copy_src_before_acquire() {
+        return Acquire::Missed(crate::window::Missed::Unconfigured);
+    }
+    let (Some(live), Some(gpu)) = (overlay.core.surface.live(), overlay.core.gpu.as_ref()) else {
+        return Acquire::Missed(crate::window::Missed::Unconfigured);
+    };
     // wgpu checks the panel's occlusion itself before it hands out a drawable.
     #[cfg(target_os = "macos")]
     let _shown = if overlay.presume { crate::platform::macos::PresumeShown::new(&live.surface) } else { None };

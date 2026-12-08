@@ -673,3 +673,68 @@ fn layer_occluded_skips_delegates_without_a_window() {
         let _: () = msg_send![&*parent, setDelegate: null];
     }
 }
+
+/// Verifies on a standalone detached `CAMetalLayer` (never attached to any `NSWindow` or
+/// `NSView`) that `surface_config_with` omits both `COPY_DST` and `COPY_SRC` on Metal so
+/// `CAMetalLayer.framebufferOnly` starts `true` (preserving Apple Silicon AFBC), flips to
+/// `false` when lazily upgraded to `COPY_SRC`, exposes `COPY_SRC` (without `COPY_DST`) on the
+/// acquired drawable, and restores `framebufferOnly == true` when reverted to
+/// `RENDER_ATTACHMENT` — on both Rune's native Metal backend and wgpu's Metal backend (#4388).
+#[test]
+fn metal_layer_starts_framebuffer_only_and_upgrades_copy_src_lazily() {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+
+    let check_instance = |instance: wgpu::Instance, label: &str| {
+        // SAFETY: new off-screen layer, never added to a window or view, used on this thread only.
+        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
+        // SAFETY: `layer` outlives `surface`.
+        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .expect("Metal adapter");
+        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let framebuffer_only = || -> bool {
+            // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
+            let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
+            on.as_bool()
+        };
+
+        let (mut config, _) = crate::window::surface_config_with(&surface, &adapter, (64, 32), true, false, false, true)
+            .expect("Metal surface config");
+        assert_eq!(
+            config.usage,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            "{label}: steady-state Metal config omits COPY_DST and defers COPY_SRC",
+        );
+        surface.configure(&device, &config);
+        assert!(framebuffer_only(), "{label}: steady-state Metal layer keeps framebufferOnly = YES (AFBC)");
+
+        // Lazy upgrade to COPY_SRC disables framebufferOnly without adding dead COPY_DST.
+        config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        surface.configure(&device, &config);
+        assert!(!framebuffer_only(), "{label}: upgraded COPY_SRC layer sets framebufferOnly = NO");
+        if let wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) =
+            surface.get_current_texture()
+        {
+            assert!(frame.texture.usage().contains(wgpu::TextureUsages::COPY_SRC), "{label}: drawable exposes COPY_SRC");
+            assert!(!frame.texture.usage().contains(wgpu::TextureUsages::COPY_DST), "{label}: drawable omits dead COPY_DST");
+            drop(frame);
+        }
+
+        // Revert to RENDER_ATTACHMENT after cooldown restores framebufferOnly = YES.
+        config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        surface.configure(&device, &config);
+        assert!(framebuffer_only(), "{label}: reverted Metal layer restores framebufferOnly = YES (AFBC)");
+        drop(surface);
+    };
+
+    #[cfg(feature = "metal-backend")]
+    check_instance(crate::gpu::metal::instance(), "native-metal");
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::METAL;
+    check_instance(wgpu::Instance::new(desc), "wgpu-metal");
+}

@@ -360,12 +360,10 @@ impl FrameHost for WindowFrame<'_> {
             AcquirePrep::Ready => {}
         }
         #[cfg(target_os = "macos")]
-        {
-            l.restore_hidden_drawable();
-            if !self.state.hidden && self.host.app.rt().has_pending_after_presented() {
-                l.ensure_after_presented_hook();
-            }
-        }
+        if !self.prepare_macos_acquire() { return Acquire::Missed(Missed::Unconfigured); }
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return Acquire::Missed(Missed::Unconfigured);
+        };
         let Some(surface) = l.surface.as_ref() else { return Acquire::Missed(Missed::Unconfigured) };
         let frame = {
             let _acquire = StageGuard::enter(FrameStage::Acquire);
@@ -513,6 +511,10 @@ impl FrameHost for WindowFrame<'_> {
         if self.needs_reblend() {
             return PostStepCheck::Reacquire(ReacquireReason::Reblend);
         }
+        #[cfg(target_os = "macos")]
+        if self.needs_copy_src_upgrade() {
+            return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
+        }
         PostStepCheck::Keep
     }
 
@@ -549,6 +551,10 @@ impl FrameHost for WindowFrame<'_> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
+            #[cfg(target_os = "macos")]
+            ReacquireReason::SurfaceUsage => self.upgrade_copy_src(),
+            #[cfg(all(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"), not(target_os = "macos")))]
+            ReacquireReason::SurfaceUsage => true,
         }
     }
 
@@ -598,6 +604,8 @@ impl FrameHost for WindowFrame<'_> {
         sync_platform_core(l, self.host.app.rt_mut(), &mut self.host.secure_input, &mut self.host.ime, self.host.ime_waits, &self.host.clipboard, menu_scheme);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.host.sync_wayland_drop();
+        #[cfg(target_os = "macos")]
+        self.record_copy_src_usage();
     }
 
     fn prepare_render(&mut self, drawable: wgpu::SurfaceTexture, info: &mut StepInfo) -> RenderPrep<PreparedWindowFrame> {
@@ -657,6 +665,7 @@ impl FrameHost for WindowFrame<'_> {
         if !self.state.hidden { self.host.note_desktop_frame_presented(now, submitted); }
         #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_mut() {
+            l.native.copy_src.note_presented(self.state.used_copy_src);
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
             if let Some(pacing) = &mut l.native.pacing { pacing.presented(submitted); }
             l.note_frame_submitted(self.state.drawable, self.state.target, submitted.saturating_duration_since(self.state.report_started.unwrap_or(now)), self.state.hidden, self.state.live_resize, self.state.transactional);
@@ -741,24 +750,8 @@ impl FrameHost for WindowFrame<'_> {
         // A drawn frame asks for nothing: it only puts the rest off.
         if !self.state.hidden { let _ = rest::step(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() }); }
         #[cfg(target_os = "macos")]
-        if !self.state.hidden && let Some(latency) = l.native.launch_drawables.settle(self.host.idle, now) {
-            l.config.desired_maximum_frame_latency = latency;
-            let configured = match (l.surface.as_ref(), self.host.gpu.as_ref()) {
-                (Some(surface), Some((gpu, _))) => Some(configure(surface, gpu, &l.config)),
-                _ => None,
-            };
-            match configured {
-                Some(Ok(())) => {
-                    l.note_surface_configured();
-                    self.host.meter.configured();
-                }
-                Some(Err(error)) => {
-                    eprintln!("rune: a window's surface refused its frame latency: {error}");
-                    l.surface_ok = false;
-                }
-                None => {}
-            }
-        }
+        self.settle_launch_drawables(now);
+        let Some(l) = self.host.win.as_mut() else { return };
         if !self.state.hidden && (!self.host.idle || (self.host.trace.is_some() && self.host.args.frames.is_some())) {
             // Without a running display link, macOS hands out drawables faster than the
             // display shows them, so a timer paces the next frame instead of the loop.

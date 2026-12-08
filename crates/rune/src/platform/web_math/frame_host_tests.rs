@@ -264,6 +264,8 @@ impl FrameHost for MockWebHost {
             ReacquireReason::NativeMaterials => true,
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
+            #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+            ReacquireReason::SurfaceUsage => true,
         }
     }
 

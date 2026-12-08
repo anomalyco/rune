@@ -41,6 +41,9 @@ struct OverlayFrame<'a> {
     /// This frame draws presuming the panel on screen (`OverlayCore::prime`).
     #[cfg(target_os = "macos")]
     presume: bool,
+    /// Whether this frame required drawable `COPY_SRC` (captured before `take_frame_captures`).
+    #[cfg(target_os = "macos")]
+    used_copy_src: bool,
     only_loops: bool,
     looped: Option<Vec<u32>>,
     now: Option<Instant>,
@@ -302,6 +305,8 @@ impl OverlayCore {
             materials_checked: false,
             #[cfg(target_os = "macos")]
             presume: false,
+            #[cfg(target_os = "macos")]
+            used_copy_src: false,
             only_loops: false,
             looped: None,
             now: None,

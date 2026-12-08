@@ -97,6 +97,12 @@ use pass::{ActivePass, Backdrop};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use damaged::{KeptDraw, restore_via_copy as damage_restore_via_copy};
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(test, target_vendor = "apple")), allow(dead_code))]
+#[inline]
+pub(crate) fn backdrop_blur_visible(instance: &Instance, viewport: (u32, u32)) -> bool {
+    backdrop_blur::plan_region(instance, viewport).is_some()
+}
 pub(crate) use damaged::MAX_RECTS;
 pub(crate) use damaged::supports_clear;
 #[cfg(target_arch = "wasm32")]
