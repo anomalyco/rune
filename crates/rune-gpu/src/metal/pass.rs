@@ -225,8 +225,9 @@ impl MetalPass {
 
     pub(super) fn begin(rec: Arc<Mutex<Rec>>, desc: &wgpu::RenderPassDescriptor<'_>) -> Self {
         let shared = rec.lock().shared_arc();
-        if desc.color_attachments.len() > shared.max_color_attachments {
-            super::unsupported_call!(shared, "more than {} color attachments", shared.max_color_attachments);
+        let max_color_attachments = shared.max_color_attachments;
+        if desc.color_attachments.len() > max_color_attachments {
+            super::unsupported_call!(shared, "more than {max_color_attachments} color attachments");
             return Self::invalid(rec);
         }
         let valid_ts = desc.timestamp_writes.as_ref().is_none_or(|ts| ts.query_set.as_custom::<QuerySet>().expect("a Metal query set").raw.0.is_some());
