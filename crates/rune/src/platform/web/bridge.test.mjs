@@ -7016,3 +7016,139 @@ test('appIme activates in document (page) mode on user gesture and stays parked 
     }
 });
 
+test('appIme leaves Ctrl+V and Cmd+V un-prevented so native paste reaches on_paste without breaking other chords or stray proxies', () => {
+    const { doc, canvas, events, h } = setup();
+    try {
+        canvas.focus();
+        bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        assert.equal(doc.activeElement, h.textarea);
+        events.length = 0;
+
+        // Ctrl+V, Cmd+V, and uppercase Ctrl+Shift+V / CapsLock stay un-prevented with no synthetic keydown.
+        for (const extra of [
+            { key: 'v', code: 'KeyV', ctrlKey: true },
+            { key: 'v', code: 'KeyV', metaKey: true },
+            { key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true },
+            { key: 'V', code: 'KeyV', metaKey: true, shiftKey: true },
+        ]) {
+            assert.equal(dispatchKeydown(h.textarea, extra), false, `appIme must not prevent ${JSON.stringify(extra)}`);
+            assert.equal(doc.activeElement, h.textarea);
+        }
+        assert.deepEqual(events, []);
+
+        // Following native paste event is prevented on the DOM textarea and forwarded to Rune.
+        let pastePrevented = false;
+        h.textarea.dispatchEvent({
+            type: 'paste',
+            clipboardData: {
+                getData(mime) {
+                    if (mime === 'text/plain') return 'pasted text';
+                    if (mime === 'text/html') return '<b>pasted text</b>';
+                    return '';
+                },
+                items: [],
+                files: [],
+            },
+            preventDefault() { pastePrevented = true; },
+        });
+        assert.equal(pastePrevented, true);
+        assert.equal(h.textarea.value, '');
+        assert.equal(doc.activeElement, h.textarea);
+        assert.deepEqual(events, [{
+            kind: 'paste',
+            text: 'pasted text',
+            html: '<b>pasted text</b>',
+            image: false,
+            files: [],
+        }]);
+        events.length = 0;
+
+        // AltGr+V is not a paste chord; it stays prevented and forwards as a printable key.
+        assert.equal(dispatchKeydown(h.textarea, {
+            key: 'v',
+            code: 'KeyV',
+            ctrlKey: true,
+            altKey: true,
+            getModifierState: mod => mod === 'AltGraph',
+        }), true);
+        assert.equal(events.length, 1);
+        assert.equal(events[0].key, 'v');
+        events.length = 0;
+
+        // Cut (Ctrl+X) and editing chords (Ctrl+A) remain prevented and forwarded; Ctrl+R stays browser-owned.
+        assert.equal(dispatchKeydown(h.textarea, { key: 'x', code: 'KeyX', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(h.textarea, { key: 'a', code: 'KeyA', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(h.textarea, { key: 'r', code: 'KeyR', ctrlKey: true }), false);
+        assert.deepEqual(events.map(e => e.key), ['x', 'a', 'r']);
+        assert.equal(doc.activeElement, h.textarea);
+        events.length = 0;
+
+        // Plain Ctrl+C stays un-prevented when unused (so selectable copy works) and stays prevented if consumed without copyText.
+        bridge.syncCopy(h, '');
+        assert.equal(dispatchKeydown(h.textarea, { key: 'c', code: 'KeyC', ctrlKey: true }), false);
+        assert.equal(events.length, 1);
+        events.length = 0;
+
+        // While appIme owns textarea, stray input/password proxies still forward Ctrl+V and ignore paste.
+        for (const stray of [h.input, h.password]) {
+            events.length = 0;
+            stray._inert = false;
+            doc.activeElement = stray;
+            assert.equal(dispatchKeydown(stray, { key: 'v', code: 'KeyV', ctrlKey: true }), true, stray.tagName);
+            assert.deepEqual(events.map(e => e.key), ['v']);
+            events.length = 0;
+            let strayPastePrevented = false;
+            stray.dispatchEvent({
+                type: 'paste',
+                clipboardData: { getData: () => 'ignored', items: [], files: [] },
+                preventDefault() { strayPastePrevented = true; },
+            });
+            assert.equal(strayPastePrevented, false);
+            assert.deepEqual(events, []);
+        }
+
+        // After appIme turns off, stray textarea proxy resumes preventing/forwarding Ctrl+V and returning focus to canvas.
+        bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false);
+        events.length = 0;
+        h.textarea._inert = false;
+        doc.activeElement = h.textarea;
+        assert.equal(dispatchKeydown(h.textarea, { key: 'v', code: 'KeyV', ctrlKey: true }), true);
+        assert.equal(doc.activeElement, canvas);
+        assert.deepEqual(events.map(e => e.key), ['v']);
+        events.length = 0;
+        let inactivePastePrevented = false;
+        h.textarea.dispatchEvent({
+            type: 'paste',
+            clipboardData: { getData: () => 'ignored', items: [], files: [] },
+            preventDefault() { inactivePastePrevented = true; },
+        });
+        assert.equal(inactivePastePrevented, false);
+        assert.deepEqual(events, []);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('appIme Ctrl+C stays prevented when consumed without copyText and un-prevented when copyText is set', () => {
+    const { doc, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    let h = null;
+    h = bridge.mount(canvas, msg => {
+        const ev = JSON.parse(msg);
+        if (ev.kind === 'key' && ev.key === 'c' && h) bridge.syncKey(h, true);
+    }, false, false, false);
+    try {
+        canvas.focus();
+        bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        bridge.syncCopy(h, '');
+        assert.equal(dispatchKeydown(h.textarea, { key: 'c', code: 'KeyC', ctrlKey: true }), true);
+        bridge.syncCopy(h, 'selectable copy');
+        assert.equal(dispatchKeydown(h.textarea, { key: 'c', code: 'KeyC', ctrlKey: true }), false);
+        assert.equal(doc.activeElement, h.textarea);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+

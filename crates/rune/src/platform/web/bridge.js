@@ -912,6 +912,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.shift = event.shiftKey;
             if (event.isComposing || h.composing || event.keyCode === 229) return;
             const inField = !!h.key;
+            const appImeField = isAppImeField(field);
             // On Windows European layouts AltGr sets both ctrlKey and altKey; let those characters type.
             const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
             const editing = ['Enter', 'Tab', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
@@ -939,13 +940,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             const printableKey = !inField && !chord && typeof event.key === 'string'
                 && Array.from(event.key).length === 1 && !/[\u0000-\u001f\u007f-\u009f]/.test(event.key);
             if (!chord && !functionKey && !mediaKey && !browserNavKey && !printableKey && !editing.includes(event.key)) return;
-            if (inField && chord && event.key.toLowerCase() === 'v') return;
+            if ((inField || appImeField) && chord && event.key.toLowerCase() === 'v') return;
             // Browser-reserved chords stay un-prevented unless a Rune handler consumes them
             // synchronously (signaled via `syncKey`), while text-editing chords always preventDefault.
             const browser = browserShortcut(event, inField);
             if (!browser) event.preventDefault();
             h.keyUsed = false;
-            key(event.key, event, !inField && !isAppImeField(field) ? () => releaseProxyFocus(field) : undefined);
+            key(event.key, event, !inField && !appImeField ? () => releaseProxyFocus(field) : undefined);
             const used = h.keyUsed;
             h.keyUsed = false;
             if (browser && shouldPreventKeydown(event, inField, used, h.copyText)) event.preventDefault();
