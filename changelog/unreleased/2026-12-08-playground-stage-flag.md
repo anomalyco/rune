@@ -1,0 +1,1 @@
+- Tooling: added `--stage WxH` for `--playground` runs so the window automatically sizes around the playground's sidebar and side-column widths (including custom `Playground::widths` and narrow stages below `STAGE_MIN`), producing an exact `W × H` point stage for `--snap` and `--stage-only` captures while keeping `--size` backward-compatible (reported by @danieljvdm, #4482).

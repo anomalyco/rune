@@ -141,7 +141,7 @@ impl Host {
         incoming: crate::open_url::incoming::Listeners,
     ) -> Self {
         let WindowSpec { mut app, options, key, on_created } = window_spec;
-        let args = app.resolve_args(args);
+        let mut args = app.resolve_args(args);
         if let Some(hook) = app.on_display_close.take() {
             cx.on_display_close.push(hook);
         }
@@ -260,6 +260,10 @@ impl Host {
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true)
                 .unwrap_or_else(|e| crate::tooling::die(&e));
+        }
+        if args.playground.is_some() && let Some(stage) = args.stage.take() && let Some(window) = crate::playground::window_size_for_stage(&rt, stage) {
+            args.size = Some(window);
+            rt.set_viewport(window, 1.0);
         }
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());

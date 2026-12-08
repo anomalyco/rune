@@ -340,10 +340,11 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn secondary_args(secondary: bool, key: &str, mut inherited: crate::tooling::Args) -> crate::tooling::Args {
-    // A secondary window is not what --scene or --size describe unless --window selects it.
+    // A secondary window is not what --scene, --size or --stage describe unless --window selects it.
     if secondary && inherited.window.as_deref() != Some(key) {
         inherited.scene = None;
         inherited.size = None;
+        inherited.stage = None;
     }
     inherited
 }

@@ -234,6 +234,11 @@ define_flags! {
         value: FlagValue::Required("WxH"),
         description: "viewport size in points",
     },
+    Stage => {
+        name: "--stage",
+        value: FlagValue::Required("WxH"),
+        description: "playground stage size in points (sizes the window around it)",
+    },
     Scale => {
         name: "--scale",
         value: FlagValue::Required("N"),
