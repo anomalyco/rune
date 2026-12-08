@@ -33,7 +33,7 @@ fn views_see_whether_the_delivered_menu_is_still_open() {
     // Pure state helper: `is_open()` is true ONLY in `Open`, never in `Idle` or `DeferredPick`.
     assert!(!PopupFallbackState::Idle.is_open());
     assert!(!PopupFallbackState::Idle.is_active());
-    let open_state = PopupFallbackState::Open { token: 1, anchor_key: None, field_path: None, queued_behind: 0 };
+    let open_state = PopupFallbackState::Open { token: 1, anchor_key: None, field_path: None, queued_at_open: 0 };
     assert!(open_state.is_open() && open_state.is_active());
     let deferred_state = PopupFallbackState::DeferredPick { token: 1, id: "ok".into(), field_path: None };
     assert!(!deferred_state.is_open() && deferred_state.is_active());
