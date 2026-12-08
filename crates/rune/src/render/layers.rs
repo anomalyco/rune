@@ -115,13 +115,15 @@ impl Layers {
     }
 
     /// Whether every group of the frame lands where its instances say: drawn straight into its
-    /// parent's pass, or into a target composited back at its own place, neither turned nor
-    /// blurred, so a changed instance changes only the pixels its bounds cover
-    /// (`Renderer::redraws_in_place`).
+    /// parent's pass, or into a target composited back at its own place, neither turned, blurred,
+    /// nor shaded by a custom element shader, so a changed instance changes only the pixels its
+    /// bounds cover (`Renderer::redraws_in_place`).
     pub(super) fn in_place(&self) -> bool {
         self.plan.iter().enumerate().all(|(i, l)| match self.planner.dispositions.get(i) {
             Some(Disposition::Inline | Disposition::Skip) | None => true,
-            Some(Disposition::Render { .. } | Disposition::Cached { .. }) => l.turn.is_none() && !l.free && l.blur == 0.0,
+            Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
+                l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none()
+            }
         })
     }
 

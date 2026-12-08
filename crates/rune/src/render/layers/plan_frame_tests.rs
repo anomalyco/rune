@@ -391,6 +391,54 @@ fn spec_isolates_cached_hit_shader_search_and_dependent_formats_stay_in_lockstep
     renderer.prepare_layers(&gpu.device, &gpu.queue, &shader_scene, (64, 64));
     assert_eq!(renderer.layers.plan[0].shader, Some(0));
     assert_eq!(renderer.layers.plan[1].shader, Some(1));
+    assert!(!renderer.layers.in_place(), "prepared element shader layer must disable in-place partial damage");
+    assert_eq!(renderer.redraws_in_place(false), Err("layer"));
+
+    // Plain isolated layers stay in-place once no shader layer is active.
+    renderer.set_element_shaders(&[]);
+    renderer.prepare_layers(&gpu.device, &gpu.queue, &cached_scene, (64, 64));
+    assert!(renderer.layers.in_place());
+    assert!(renderer.redraws_in_place(false).is_ok());
+}
+
+#[test]
+fn in_place_rejects_active_element_shader_layers() {
+    let base_layer = |shader: Option<usize>| Layer {
+        begin: 0,
+        end: 2,
+        parent: None,
+        edges: [0.0, 0.0, 32.0, 32.0],
+        vis: [0.0, 0.0, 32.0, 32.0],
+        clip: NO_CLIP,
+        limit: NO_CLIP,
+        fade: [0; 4],
+        opacity: 1.0,
+        blend: Blend::SourceOver,
+        blur: 0.0,
+        shader,
+        support: 0.0,
+        cache: None,
+        cached_hit: false,
+        planned: Planned::Inline,
+        turn: None,
+        free: false,
+        frame: [0.0; 4],
+        hole: [0.0; 4],
+    };
+    let rect = [0.0, 0.0, 32.0, 32.0];
+    let cases = [
+        (None, Disposition::Render { rect, cache: None }, true, "plain isolated layer is in-place"),
+        (Some(0), Disposition::Render { rect, cache: None }, false, "rendered shader layer is not in-place"),
+        (Some(0), Disposition::Cached { rect, cache: None }, false, "cached shader layer is not in-place"),
+        (Some(0), Disposition::Inline, true, "inline disposition stays in-place"),
+        (Some(0), Disposition::Skip, true, "skipped/hidden shader layer stays in-place"),
+    ];
+    for (shader, disposition, expected, label) in cases {
+        let mut layers = Layers::default();
+        layers.plan.push(base_layer(shader));
+        layers.planner.dispositions.push(disposition);
+        assert_eq!(layers.in_place(), expected, "{label}");
+    }
 }
 
 /// High-layer-count headroom regression test: a 1,280-layer burst (25% above the 1,024-layer

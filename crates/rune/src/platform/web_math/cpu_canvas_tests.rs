@@ -50,6 +50,7 @@ fn classify_cpu_needs_gpu_degrades_all_degradable_and_holds_non_degradable() {
         NeedsGpu::LinearBlend,
         NeedsGpu::NativeSurface,
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
@@ -77,6 +78,8 @@ fn needs_gpu_log_mask_reports_each_reason_once() {
     let mut mask = NeedsGpuLogMask::default();
     assert!(mask.note(NeedsGpu::LayerBlur));
     assert!(!mask.note(NeedsGpu::LayerBlur));
+    assert!(mask.note(NeedsGpu::ElementShader));
+    assert!(!mask.note(NeedsGpu::ElementShader));
     assert!(mask.note(NeedsGpu::TurnedLayer));
     assert!(!mask.note(NeedsGpu::TurnedLayer));
     assert!(mask.note(NeedsGpu::SlugText));

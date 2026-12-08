@@ -145,6 +145,7 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
         // NativeSurface, LinearBlend): paints degraded live and hands over to WARP.
         for reason in [
             NeedsGpu::LayerBlur,
+            NeedsGpu::ElementShader,
             NeedsGpu::TurnedLayer,
             NeedsGpu::BackdropBlur,
             NeedsGpu::Effect,
@@ -258,6 +259,7 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
         NeedsGpu::NativeSurface,
         NeedsGpu::SlugText,
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
@@ -269,6 +271,7 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
         NeedsGpu::LinearBlend,
         NeedsGpu::NativeSurface,
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,

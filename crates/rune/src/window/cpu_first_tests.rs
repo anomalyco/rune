@@ -163,6 +163,7 @@ fn linux_transparent_gpu_fallback_decision_matrix() {
     // for degradable NeedsGpu reasons.
     for reason in [
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
@@ -233,6 +234,7 @@ fn macos_opens_on_cpu_decision_matrix() {
     // Degradable NeedsGpu reasons paint degraded on macOS CPU windows; non-degradable do not.
     for reason in [
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
