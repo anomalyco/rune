@@ -491,7 +491,7 @@ impl RuntimeCore {
                     self.kbd.note_key_consumed(false);
                     return false;
                 }
-                if ! matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, repeat); }
+                if !matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, None, Some(&ev.key), repeat); }
                 let outcome = if stage { self.route_stage_key(app, &ev, one) } else { self.route_key(app, &ev, repeat, one) };
                 self.kbd.note_key_consumed(outcome.consumed());
                 outcome.commits()

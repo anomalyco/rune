@@ -457,8 +457,13 @@ impl KeyboardState {
     }
 
     #[inline]
-    pub(super) fn composing_release(&mut self) {
-        self.key_releases.composing_release();
+    pub(super) fn release_unrouted_key(
+        &mut self,
+        composing: bool,
+        physical: Option<crate::PhysicalKeyCode>,
+        logical: Option<&crate::Key>,
+    ) {
+        self.key_releases.release_unrouted(composing, physical, logical);
     }
 
     #[inline]

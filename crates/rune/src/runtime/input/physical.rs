@@ -233,12 +233,13 @@ impl RuntimeCore {
                     self.kbd.note_key_consumed(false);
                     return false;
                 }
-                if !is_mod(key) { self.note_key_down(app, repeat); }
+                if !is_mod(key) { self.note_key_down(app, Some(key), fallback.as_ref().map(|f| &f.key.key), repeat); }
             }
             PhysicalInput::Key { key, pressed: false, .. } => {
                 self.kbd.release_held(key);
-                if fallback.is_none() && !is_mod(key) && self.composing(app) {
-                    self.kbd.composing_release();
+                if fallback.is_none() && !is_mod(key) {
+                    let composing = self.composing(app);
+                    self.kbd.release_unrouted_key(composing, Some(key), None);
                 }
             }
             PhysicalInput::FocusLost => {
@@ -274,6 +275,13 @@ impl RuntimeCore {
         let (access_consumed, access_cues) = self.handle_physical_access_keys(app, &event, logical_modifier, consumed || modifier, tx, &mut live, &mut local);
         let earlier = consumed || observed || chord;
         let (fallback_consumed, fallback_commits) = if earlier {
+            if let PhysicalInput::Key { key, pressed: false, .. } = event
+                && let Some(fb) = fallback.as_ref()
+                && !is_mod(key)
+            {
+                let composing = self.composing(app);
+                self.kbd.release_unrouted_key(composing, Some(key), Some(&fb.key.key));
+            }
             (false, false)
         } else {
             match fallback {
