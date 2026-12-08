@@ -97,12 +97,17 @@ fn plan_region_handles_zero_tiny_huge_negative_nan_and_edges() {
     assert_eq!(tiny.region[1], 0.0);
     assert!(tiny.size[0] >= STEP && tiny.size[1] >= STEP);
 
-    // Huge sigma caps at top mip level (MIPS - 1) and clamps region to viewport.
+    // Huge sigma caps at top mip level (MIPS - 1), capping reach to 3 * SIGMAS[MIPS - 1] + 2 (470.6 px).
+    let max_reach = SIGMAS[MIPS as usize - 1] * 3.0 + 2.0;
     let huge = plan_region(&blur_inst([400.0, 400.0, 200.0, 200.0], 10_000.0), vp).unwrap();
     assert_eq!((huge.levels, huge.share), (MIPS as usize - 1, 1.0));
-    assert_eq!(huge.region[0], 0.0);
-    assert_eq!(huge.region[1], 0.0);
-    assert_eq!(huge.region[2], 1080.0);
+    assert_eq!(huge.region, [0.0, 0.0, 600.0 + max_reach, 600.0 + max_reach]);
+    assert_eq!(huge.region[2], 1070.6);
+
+    // Huge sigma near the right/bottom edges clamps cleanly to viewport bounds.
+    let far = plan_region(&blur_inst([700.0, 2000.0, 200.0, 200.0], 10_000.0), vp).unwrap();
+    assert_eq!((far.levels, far.share), (MIPS as usize - 1, 1.0));
+    assert_eq!(far.region, [700.0 - max_reach, 2000.0 - max_reach, 1080.0, 2424.0]);
 
     // Off-viewport and non-finite inputs return None.
     assert!(plan_region(&blur_inst([2000.0, 2000.0, 20.0, 20.0], 4.0), vp).is_none());
