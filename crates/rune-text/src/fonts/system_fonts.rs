@@ -57,7 +57,7 @@ mod platform {
     pub(super) fn prewarm() {}
 }
 pub use dirs::system_font_files;
-pub use installed::{InstalledFamily, installed_families};
+pub use installed::{InstalledFamily, family_coverage, family_maps, installed_families};
 pub use switch::{set_system_fonts, system_fonts_enabled};
 
 #[cfg_attr(

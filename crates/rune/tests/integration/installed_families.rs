@@ -2,7 +2,7 @@
 //! `rune::text::InstalledFamily`: re-export, caching, and switching slots via
 //! `Tx::set_font_families` to an installed system family.
 
-use rune::text::{InstalledFamily, installed_families};
+use rune::text::{InstalledFamily, family_coverage, family_maps, installed_families};
 use rune::{Direction, El, Env, Runtime, TextStyle, col, row, text};
 
 const STYLE: TextStyle = TextStyle::new(14.0, 400.0);
@@ -31,6 +31,8 @@ fn quote_css(name: &str) -> String {
 fn rune_text_installed_families_round_trip_with_tx_set_font_families() {
     let families: &'static [InstalledFamily] = installed_families();
     assert_eq!(families.as_ptr(), installed_families().as_ptr());
+    assert_eq!(family_coverage("Nonexistent Font Family 4538", &['a']), None);
+    assert_eq!(family_maps("Nonexistent Font Family 4538", 'a'), None);
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     std::thread::spawn(move || {
@@ -39,6 +41,8 @@ fn rune_text_installed_families_round_trip_with_tx_set_font_families() {
         assert!(!families.is_empty());
         let Some(mono) = families.iter().find(|f| f.monospace()) else { return };
         let Some(prop) = families.iter().find(|f| !f.monospace()) else { return };
+        assert_eq!(prop.coverage(&['a', 'z']), family_coverage(prop.name(), &['a', 'z']));
+        assert_eq!(prop.maps('a'), family_maps(prop.name(), 'a'));
 
         let mut rt = Runtime::new((), view, (600.0, 300.0), Env::new(true, 2.0));
         rt.frame(0.0);
