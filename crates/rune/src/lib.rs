@@ -607,7 +607,7 @@ pub use runtime::{commit_generation, provided};
 #[doc(hidden)]
 pub use runtime::path_segment;
 #[doc(hidden)]
-pub use runtime::register_thread_rest_hook;
+pub use runtime::{is_live_commit, register_thread_rest_hook, runtime_commit_generation, runtime_slot};
 pub use runtime::scene_clock;
 pub use runtime::scene_focus;
 pub use runtime::scene_hover;

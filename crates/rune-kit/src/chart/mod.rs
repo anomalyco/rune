@@ -140,46 +140,38 @@ const PLOT_WIDTH_EPS: f32 = 0.5;
 /// Fallback cap on sequential stride probes before jumping to a widest-label bound.
 const MAX_STRIDE_PROBES: usize = 64;
 
-thread_local! {
-    static PLOT_WIDTHS: RefCell<HashMap<u64, HashMap<String, f32>>> = {
-        rune::register_thread_rest_hook(rest_plot_widths);
-        RefCell::new(HashMap::new())
-    };
-}
+#[derive(Default)]
+pub(crate) struct PlotWidths(HashMap<String, f32>);
 
-fn rest_plot_widths() {
-    if PLOT_WIDTHS
-        .try_with(|m| {
-            if let Ok(mut m) = m.try_borrow_mut() {
-                m.clear();
-                m.shrink_to_fit();
-            }
-        })
-        .is_err()
-    {}
-}
-
-pub(crate) fn cached_plot_width(runtime_id: u64, key: &str) -> Option<f32> {
-    PLOT_WIDTHS.with_borrow(|m| m.get(&runtime_id).and_then(|by_key| by_key.get(key).copied()))
-}
-
-pub(crate) fn update_plot_width(runtime_id: u64, key: &str, width: f32) -> bool {
-    if !width.is_finite() || width <= 0.0 {
-        return false;
+impl PlotWidths {
+    fn rest(&mut self, _commit_gen: u64) {
+        self.0.clear();
+        self.0.shrink_to_fit();
     }
-    PLOT_WIDTHS.with_borrow_mut(|m| {
-        if let Some(&prev) = m.get(&runtime_id).and_then(|by_key| by_key.get(key))
+
+    pub(crate) fn get(&self, key: &str) -> Option<f32> {
+        self.0.get(key).copied()
+    }
+
+    pub(crate) fn update(&mut self, key: &str, width: f32) -> bool {
+        if !width.is_finite() || width <= 0.0 {
+            return false;
+        }
+        if let Some(&prev) = self.0.get(key)
             && (prev - width).abs() <= PLOT_WIDTH_EPS
         {
             return false;
         }
-        let exists = m.get(&runtime_id).is_some_and(|by_key| by_key.contains_key(key));
-        if !exists && m.values().map(HashMap::len).sum::<usize>() >= MAX_PLOT_WIDTHS {
-            m.clear();
+        if !self.0.contains_key(key) && self.0.len() >= MAX_PLOT_WIDTHS {
+            self.0.clear();
         }
-        m.entry(runtime_id).or_default().insert(key.to_owned(), width);
+        self.0.insert(key.to_owned(), width);
         true
-    })
+    }
+}
+
+pub(crate) fn plot_widths_slot() -> Rc<RefCell<PlotWidths>> {
+    rune::runtime_slot(PlotWidths::default, Some(PlotWidths::rest))
 }
 
 /// Every how many bands an x label shows, so at most `max` of `n` do.
@@ -467,17 +459,17 @@ impl Frame<'_> {
                 measure_x_labels(self.labels, self.bands, font)
             };
             let has_labels = widths.iter().any(Option::is_some);
-            let runtime_id = rune::current_runtime_id();
-            let plot_width = if has_labels { cached_plot_width(runtime_id, self.key) } else { None };
+            let widths_slot = has_labels.then(plot_widths_slot);
+            let plot_width = widths_slot.as_ref().and_then(|s| s.borrow().get(self.key));
             let placed = plan_x_labels(self.bands, &widths, plot_width, self.max_x_labels, X_LABEL_MIN_GAP);
-            if self.bands > 1 && has_labels && !hide_strip {
+            if self.bands > 1 && let Some(widths_slot) = widths_slot && !hide_strip {
                 let cache_key = self.key.to_owned();
                 let bands = self.bands;
                 let max_x = self.max_x_labels;
                 let rendered = placed.clone();
                 let widths_for_layout = Rc::clone(&widths);
                 plot = plot.on_layout_any(move |rect, tx| {
-                    if !update_plot_width(runtime_id, &cache_key, rect[2]) {
+                    if !widths_slot.borrow_mut().update(&cache_key, rect[2]) {
                         tx.live_only();
                         return;
                     }

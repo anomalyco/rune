@@ -1,12 +1,12 @@
 use super::*;
 
 fn reset() {
-    SCENES.with_borrow_mut(|c| *c = Cache::default());
+    *scenes_slot().borrow_mut() = Cache::default();
     BUILDS.set(0);
 }
 
 fn kept(src: &str, style: &DiagramStyle) -> bool {
-    SCENES.with_borrow(|c| c.contains(&Lookup::new(src, style, None, true)))
+    scenes_slot().borrow().contains(&Lookup::new(src, style, None, true))
 }
 
 fn none() -> Built {
@@ -42,7 +42,7 @@ fn a_line_longer_than_the_cache_keeps_the_line_before_and_builds_once_per_token(
     assert!(counts.iter().all(|&n| n == 1), "each token builds its own string once, held to the line before: {counts:?}");
     // The first line, the second, and the string asked for last: each shorter string of the
     // third line went as the next one replaced it.
-    assert_eq!(SCENES.with_borrow(Cache::len), 3);
+    assert_eq!(scenes_slot().borrow().len(), 3);
     assert!(!kept(&src[..src.len() - token(TOKENS - 1).len()], &style), "an outgrown string is dropped");
 }
 
@@ -245,4 +245,71 @@ fn stale_scenes_evict_by_commit_age_on_insert() {
     assert!(c.contains(&warm_k), "recently used scene stays cached");
     assert!(c.contains(&bump_k));
     assert!(c.contains(&fresh_k));
+}
+
+#[test]
+fn scenes_slot_isolates_rests_and_drops_per_runtime() {
+    use std::cell::RefCell;
+    use std::rc::{Rc, Weak};
+
+    struct SceneApp {
+        src: &'static str,
+        draw: bool,
+        style: DiagramStyle,
+        out: Rc<RefCell<Option<Weak<RefCell<Cache>>>>>,
+    }
+
+    fn scene_view(s: &SceneApp, _: &mut rune::Cx<SceneApp>) -> rune::El {
+        let slot = scenes_slot();
+        *s.out.borrow_mut() = Some(Rc::downgrade(&slot));
+        if s.draw {
+            drop(growing(s.src, &s.style, None));
+        }
+        rune::el()
+    }
+
+    std::thread::spawn(|| {
+        let style = DiagramStyle::neutral(true);
+        let slot_a: Rc<RefCell<Option<Weak<RefCell<Cache>>>>> = Rc::new(RefCell::new(None));
+        let slot_b: Rc<RefCell<Option<Weak<RefCell<Cache>>>>> = Rc::new(RefCell::new(None));
+
+        let mut rt_a = rune::Runtime::new(
+            SceneApp { src: "flowchart LR\n  A --> B", draw: true, style, out: Rc::clone(&slot_a) },
+            scene_view,
+            (100.0, 100.0),
+            rune::Env::new(true, 1.0),
+        );
+        let mut rt_b = rune::Runtime::new(
+            SceneApp { src: "flowchart LR\n  X --> Y", draw: true, style, out: Rc::clone(&slot_b) },
+            scene_view,
+            (100.0, 100.0),
+            rune::Env::new(true, 1.0),
+        );
+
+        rt_a.frame(0.0);
+        rt_b.frame(0.0);
+        let wa = slot_a.borrow().clone().unwrap();
+        let wb = slot_b.borrow().clone().unwrap();
+        assert!(!Rc::ptr_eq(&wa.upgrade().unwrap(), &wb.upgrade().unwrap()));
+        assert!(wa.upgrade().unwrap().borrow().len() > 0);
+        assert!(wb.upgrade().unwrap().borrow().len() > 0);
+
+        // Advance rt_b without drawing a diagram and rest it; rt_a's scene cache stays intact.
+        rt_b.update(|s, _| s.draw = false);
+        rt_b.frame(0.0);
+        rt_b.rest();
+        assert_eq!(wb.upgrade().unwrap().borrow().len(), 0);
+        assert!(
+            wa.upgrade().unwrap().borrow().len() > 0,
+            "resting rt_b must not clear rt_a's Mermaid scenes"
+        );
+
+        // Dropping rt_a releases its scene cache immediately.
+        drop(rt_a);
+        assert!(wa.upgrade().is_none(), "rt_a's SCENES slot must drop with Runtime");
+        drop(rt_b);
+        assert!(wb.upgrade().is_none(), "rt_b's SCENES slot must drop with Runtime");
+    })
+    .join()
+    .unwrap();
 }

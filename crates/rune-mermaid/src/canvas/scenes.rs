@@ -134,11 +134,6 @@ impl Default for Cache {
 }
 
 impl Cache {
-    fn new() -> Self {
-        rune::register_thread_rest_hook(rest_scenes);
-        Cache::default()
-    }
-
     #[inline]
     fn sync_gauge(&mut self) {
         self.gauge.set(self.bytes);
@@ -149,7 +144,7 @@ impl Cache {
         let e = self.entries.iter_mut().find(|e| e.is(k))?;
         self.clock += 1;
         e.used = self.clock;
-        e.commit = rune::commit_generation();
+        e.commit = rune::runtime_commit_generation();
         Some(e.built.clone())
     }
 
@@ -160,7 +155,7 @@ impl Cache {
 
     /// Keeps `built` for `k`, estimated at `bytes`, making room for it.
     pub(crate) fn insert_sized(&mut self, k: &Lookup<'_>, built: Built, bytes: usize) {
-        let now = rune::commit_generation();
+        let now = rune::runtime_commit_generation();
         self.entries.retain(|e| !e.superseded_by(k));
         self.recount();
         if now > 0 && self.bytes > CACHE_BYTES / 2 {
@@ -207,28 +202,22 @@ impl Cache {
         self.entries.iter().any(|e| e.is(k))
     }
 
-    /// Drops what the last commit didn't use, and the spare room.
-    fn rest(&mut self) {
-        let now = rune::commit_generation();
+    /// Drops what `now` (the runtime's last commit) didn't use, and the spare room.
+    pub(crate) fn rest_at(&mut self, now: u64) {
         self.entries.retain(|e| now > 0 && e.commit == now);
         self.entries.shrink_to_fit();
         self.recount();
+    }
+
+    #[cfg(test)]
+    fn rest(&mut self) {
+        self.rest_at(rune::runtime_commit_generation());
     }
 
     fn recount(&mut self) {
         self.bytes = self.entries.iter().map(|e| e.bytes).sum();
         self.sync_gauge();
     }
-}
-
-fn rest_scenes() {
-    SCENES
-        .try_with(|c| {
-            if let Ok(mut c) = c.try_borrow_mut() {
-                c.rest();
-            }
-        })
-        .ok();
 }
 
 fn points(op: &Op) -> &[[f32; 2]] {
@@ -252,8 +241,8 @@ fn built_bytes(src: &str, built: &Built) -> usize {
     std::mem::size_of::<Entry>() + src.len() + scene + built.1.as_ref().map_or(0, |m| m.heap_bytes())
 }
 
-thread_local! {
-    pub(crate) static SCENES: RefCell<Cache> = RefCell::new(Cache::new());
+pub(crate) fn scenes_slot() -> Rc<RefCell<Cache>> {
+    rune::runtime_slot(Cache::default, Some(Cache::rest_at))
 }
 
 #[cfg(test)]
@@ -267,7 +256,7 @@ thread_local! {
 pub(crate) type Built = (Result<Rc<Scene>, MermaidError>, Option<Rc<steady::Memory>>);
 
 fn cached(k: &Lookup<'_>) -> Option<Built> {
-    SCENES.with_borrow_mut(|c| c.get(k))
+    scenes_slot().borrow_mut().get(k)
 }
 
 /// Returns the epoch to tag a freshly built scene with, or `None` if `font_epoch()` changed
@@ -281,18 +270,18 @@ fn settled_epoch(pre: u64, post: u64) -> Option<u64> {
     }
 }
 
-/// Keeps `b` in [`SCENES`] when `font_epoch()` stayed settled across `build` (or completed cold
-/// global font initialization `0 -> 1`).
+/// Keeps `b` in the active runtime's scene cache when `font_epoch()` stayed settled across `build`
+/// (or completed cold global font initialization `0 -> 1`).
 fn cache_built(pre: &Lookup<'_>, b: &Built) {
     let now = rune::text::font_epoch();
     let Some(epoch) = settled_epoch(pre.font_epoch, now) else {
         return;
     };
     if epoch == pre.font_epoch {
-        SCENES.with_borrow_mut(|c| c.insert(pre, b.clone()));
+        scenes_slot().borrow_mut().insert(pre, b.clone());
     } else {
         let post = Lookup::with_epoch(pre.src, pre.style, pre.hover, pre.growing, epoch);
-        SCENES.with_borrow_mut(|c| c.insert(&post, b.clone()));
+        scenes_slot().borrow_mut().insert(&post, b.clone());
     }
 }
 

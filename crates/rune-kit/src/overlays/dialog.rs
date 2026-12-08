@@ -14,33 +14,34 @@ use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 type CloseAttach = Box<dyn FnOnce(crate::headless::Dialog) -> crate::headless::Dialog>;
 type MoveFn = Rc<dyn Fn(&mut dyn Any, [f32; 2])>;
-type MoveAttach = Box<dyn FnOnce(El, u64, String) -> El>;
+type MoveAttach = Box<dyn FnOnce(El, Rc<RefCell<ActiveDrags>>, String) -> El>;
 type ResizeAttach = Box<dyn FnOnce(El, [f32; 2], Option<([f32; 2], MoveFn)>) -> El>;
 
 const MAX_ACTIVE_DRAGS: usize = 64;
 
-thread_local! {
-    static ACTIVE_DRAGS: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
+#[derive(Default)]
+struct ActiveDrags(Vec<String>);
+
+fn active_drags() -> Rc<RefCell<ActiveDrags>> {
+    rune::runtime_slot(ActiveDrags::default, None)
 }
 
-fn is_dragging(rt_id: u64, key: &str) -> bool {
-    ACTIVE_DRAGS.with(|drags| drags.borrow().iter().any(|(id, k)| *id == rt_id && k == key))
+fn is_dragging(drags: &RefCell<ActiveDrags>, key: &str) -> bool {
+    drags.borrow().0.iter().any(|k| k == key)
 }
 
-fn set_dragging(rt_id: u64, key: &str, active: bool) {
-    ACTIVE_DRAGS.with(|drags| {
-        let mut drags = drags.borrow_mut();
-        if active {
-            if drags.len() >= MAX_ACTIVE_DRAGS {
-                drags.retain(|(id, _)| *id == rt_id);
-            }
-            if !drags.iter().any(|(id, k)| *id == rt_id && k == key) {
-                drags.push((rt_id, key.to_owned()));
-            }
-        } else {
-            drags.retain(|(id, k)| !(*id == rt_id && k == key));
+fn set_dragging(drags: &RefCell<ActiveDrags>, key: &str, active: bool) {
+    let mut drags = drags.borrow_mut();
+    if active {
+        if drags.0.len() >= MAX_ACTIVE_DRAGS {
+            drags.0.clear();
         }
-    });
+        if !drags.0.iter().any(|k| k == key) {
+            drags.0.push(key.to_owned());
+        }
+    } else {
+        drags.0.retain(|k| k != key);
+    }
 }
 
 struct Movable {
@@ -179,11 +180,11 @@ impl Dialog {
         self.movable = Some(Movable {
             offset: start,
             on_move: move_any,
-            attach: Box::new(move |handle, rt_id, key| {
-                let cursor = if is_dragging(rt_id, &key) { Cursor::Grabbing } else { Cursor::Grab };
+            attach: Box::new(move |handle, drags, key| {
+                let cursor = if is_dragging(&drags, &key) { Cursor::Grabbing } else { Cursor::Grab };
                 handle.cursor(cursor).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
                     Phase::Down => {
-                        set_dragging(rt_id, &key, true);
+                        set_dragging(&drags, &key, true);
                         d.set_data_xy(start);
                     }
                     Phase::Move => {
@@ -192,12 +193,12 @@ impl Dialog {
                         move_header(s, sanitize_offset([ox + d.dx, oy + d.dy]));
                     }
                     Phase::Up if d.cancelled() => {
-                        set_dragging(rt_id, &key, false);
+                        set_dragging(&drags, &key, false);
                         tx.instant();
                         move_header(s, d.data_xy());
                     }
                     Phase::Up => {
-                        set_dragging(rt_id, &key, false);
+                        set_dragging(&drags, &key, false);
                     }
                 })
             }),
@@ -528,9 +529,9 @@ impl Dialog {
         self
     }
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) {
-        let rt_id = rune::current_runtime_id();
+        let drags = active_drags();
         if !self.open {
-            set_dragging(rt_id, &self.key, false);
+            set_dragging(&drags, &self.key, false);
             return;
         }
         let dm = k.dialog_metrics();
@@ -572,7 +573,7 @@ impl Dialog {
         let movable_state = self.movable.as_ref().map(|m| (m.offset, Rc::clone(&m.on_move)));
         let offset = movable_state.as_ref().map(|(o, _)| *o);
         if !self.header || self.movable.is_none() {
-            set_dragging(rt_id, &self.key, false);
+            set_dragging(&drags, &self.key, false);
         }
         if self.header {
             let title_font = dm.title.unwrap_or_else(|| {
@@ -602,7 +603,7 @@ impl Dialog {
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                     .a11y_hidden()
                     .focusable(false);
-                header = header.child((movable.attach)(handle, rt_id, self.key.clone()));
+                header = header.child((movable.attach)(handle, drags, self.key.clone()));
             }
             header = header.child(title);
             if let Some(button) = self.button.filter(|_| self.close_button) {

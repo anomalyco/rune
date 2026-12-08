@@ -8,7 +8,7 @@
 //! without owning search state: callers keep their own [`TextEdit`] query buffer and match
 //! indices.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{
@@ -31,23 +31,22 @@ struct ReleaseGate {
     escape: bool,
 }
 
-thread_local! {
-    static RELEASE_GATE: Cell<ReleaseGate> = const { Cell::new(ReleaseGate { enter: None, escape: false }) };
+fn release_gate() -> Rc<RefCell<ReleaseGate>> {
+    rune::runtime_slot(ReleaseGate::default, None)
 }
 
-fn update_gate<R>(f: impl FnOnce(&mut ReleaseGate) -> R) -> R {
-    RELEASE_GATE.with(|cell| {
-        let mut gate = cell.get();
-        let out = f(&mut gate);
-        cell.set(gate);
-        out
-    })
+fn note_enter_down(gate: &RefCell<ReleaseGate>, consumed: bool) {
+    gate.borrow_mut().enter = Some(consumed);
 }
-
-fn note_enter_down(consumed: bool) { update_gate(|g| g.enter = Some(consumed)); }
-fn note_escape_down() { update_gate(|g| g.escape = true); }
-fn take_enter_release() -> Option<bool> { update_gate(|g| g.enter.take()) }
-fn take_escape_release() -> bool { update_gate(|g| std::mem::replace(&mut g.escape, false)) }
+fn note_escape_down(gate: &RefCell<ReleaseGate>) {
+    gate.borrow_mut().escape = true;
+}
+fn take_enter_release(gate: &RefCell<ReleaseGate>) -> Option<bool> {
+    gate.borrow_mut().enter.take()
+}
+fn take_escape_release(gate: &RefCell<ReleaseGate>) -> bool {
+    std::mem::replace(&mut gate.borrow_mut().escape, false)
+}
 
 fn is_step_enter(ev: &KeyEvent) -> bool {
     ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo
@@ -90,6 +89,7 @@ pub(crate) fn format_status(
 }
 
 struct InputKeyHandlers {
+    gate: Rc<RefCell<ReleaseGate>>,
     lens: Option<EditLens>,
     snapshot_composing: bool,
     user_key: Option<KeyHandler>,
@@ -104,9 +104,9 @@ impl InputKeyHandlers {
             && user_key.call(s.reborrow(), ev, tx)
         {
             if is_step_enter(ev) {
-                note_enter_down(true);
+                note_enter_down(&self.gate, true);
             } else if is_plain_escape(ev) {
-                note_escape_down();
+                note_escape_down(&self.gate);
             }
             return true;
         }
@@ -126,12 +126,12 @@ impl InputKeyHandlers {
             let forward = !ev.mods.shift;
             if let Some(on_enter) = &self.on_enter {
                 let took = on_enter(s, forward, tx);
-                note_enter_down(took);
+                note_enter_down(&self.gate, took);
                 return took;
             }
             if let Some(on_step) = &self.on_step {
                 on_step.call(s, forward, tx);
-                note_enter_down(true);
+                note_enter_down(&self.gate, true);
                 return true;
             }
             return false;
@@ -142,7 +142,7 @@ impl InputKeyHandlers {
             if !tx.key_repeat() {
                 on_close.call(s, tx);
             }
-            note_escape_down();
+            note_escape_down(&self.gate);
             return true;
         }
         false
@@ -150,6 +150,7 @@ impl InputKeyHandlers {
 }
 
 fn handle_bar_key_up(
+    gate: &RefCell<ReleaseGate>,
     s: StateAccess<'_>,
     ev: &KeyEvent,
     tx: &mut Tx,
@@ -157,8 +158,8 @@ fn handle_bar_key_up(
     has_enter: bool,
     has_close: bool,
 ) -> bool {
-    let pending_enter = is_step_enter(ev).then(take_enter_release).flatten();
-    let pending_escape = is_plain_escape(ev) && take_escape_release();
+    let pending_enter = if is_step_enter(ev) { take_enter_release(gate) } else { None };
+    let pending_escape = is_plain_escape(ev) && take_escape_release(gate);
     if let Some(f) = user_key_up
         && f.call(s, ev, tx)
     {
@@ -453,6 +454,8 @@ impl FindBar {
         let mut next = icon_btn(k.glyph.chevron_down, self.control_size, resolve(labels.next, rune::Label::NextMatch), labels.next_shortcut, step_disabled);
         let mut close = icon_btn(k.glyph.close, self.control_size, resolve(labels.close, rune::Label::Close), labels.close_shortcut, disabled);
 
+        let gate = (!disabled && (hooks.on_key.is_some() || hooks.on_key_up.is_some() || has_enter || has_close))
+            .then(release_gate);
         let snapshot_composing = self.edit.preedit().is_some();
         if !disabled {
             if let Some(lens) = &hooks.lens { field = field.on_edit_lens(lens.clone()); }
@@ -460,8 +463,9 @@ impl FindBar {
             if let Some(paste) = hooks.on_input_paste { field = field.on_input_paste_handler(paste); }
             if let Some(blur) = hooks.on_blur { field = field.on_blur_handler(blur); }
             if let Some(fc) = hooks.on_focus_change { field = field.on_focus_change_handler(fc); }
-            if hooks.on_key.is_some() || has_enter || has_close {
+            if let Some(gate) = gate.as_ref().filter(|_| hooks.on_key.is_some() || has_enter || has_close) {
                 let handlers = InputKeyHandlers {
+                    gate: Rc::clone(gate),
                     lens: hooks.lens,
                     snapshot_composing,
                     user_key: hooks.on_key,
@@ -551,20 +555,20 @@ impl FindBar {
         if !disabled {
             // When focus is on a non-input control inside the bar (Previous/Next/Close/option
             // toggle), bare Escape closes the bar while Enter stays on the focused button.
-            if let Some(close_cb) = hooks.on_close {
+            if let (Some(close_cb), Some(key_gate)) = (hooks.on_close, gate.clone()) {
                 bar = bar.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
                     if is_plain_escape(ev) {
                         if !tx.key_repeat() { close_cb.call(s, tx); }
-                        note_escape_down();
+                        note_escape_down(&key_gate);
                         return true;
                     }
                     false
                 }));
             }
-            if hooks.on_key_up.is_some() || has_enter || has_close {
+            if let Some(up_gate) = gate.filter(|_| hooks.on_key_up.is_some() || has_enter || has_close) {
                 let user_key_up = hooks.on_key_up;
                 bar = bar.on_key_up_handler(KeyHandler::from_erased(move |s, ev, tx| {
-                    handle_bar_key_up(s, ev, tx, &user_key_up, has_enter, has_close)
+                    handle_bar_key_up(&up_gate, s, ev, tx, &user_key_up, has_enter, has_close)
                 }));
             }
         }

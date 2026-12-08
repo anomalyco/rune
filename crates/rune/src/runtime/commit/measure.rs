@@ -107,6 +107,7 @@ impl RuntimeCore {
         self.commit.note_view_commit();
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+        let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
         let selection = self.selection_by_path();
         let (m, text) = self.measurement(app, true);
         Measured { selection, ..m.finish_from(text, tx, 1) }
@@ -118,6 +119,7 @@ impl RuntimeCore {
         if committing { self.commit.note_view_commit(); }
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+        let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
         let selection = self.selection_by_path();
         let (m, text) = self.measurement(app, committing);
         Measured { selection, ..m.finish(text, tx) }

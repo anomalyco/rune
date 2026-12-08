@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::canvas::Scene;
-use crate::canvas::scenes::{Cache, SCENES, growing as growing_scene};
+use crate::canvas::scenes::{Cache, growing as growing_scene, scenes_slot};
 use crate::{DiagramStyle, scene};
 
 /// A reply's flowchart whose fourth line pulls `On` a rank further, which used to leave the
@@ -115,7 +115,7 @@ fn a_finished_stream_lays_out_as_if_it_never_streamed() {
 fn a_growing_build_is_the_same_however_many_lines_arrived_at_once() {
     let paint = DiagramStyle::neutral(true);
     let by_line = stream(RETRIES).pop().unwrap();
-    SCENES.with_borrow_mut(|c| *c = Cache::default());
+    *scenes_slot().borrow_mut() = Cache::default();
     let at_once = growing_scene(RETRIES, &paint, None).unwrap();
     assert_eq!(centres(&by_line), centres(&at_once));
     assert_eq!(by_line.size, at_once.size);

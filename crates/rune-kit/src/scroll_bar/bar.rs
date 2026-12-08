@@ -106,21 +106,24 @@ pub(super) struct Bar {
     pub(super) arrow_end_ink: Live<Color>,
 }
 
-thread_local! {
-    pub(super) static BARS: RefCell<HashMap<(u64, String), Rc<Bar>>> = RefCell::new(HashMap::new());
+#[derive(Default)]
+pub(super) struct BarMap(pub(super) HashMap<String, Rc<Bar>>);
+
+pub(super) fn bar_map() -> Rc<RefCell<BarMap>> {
+    rune::runtime_slot(BarMap::default, None)
 }
 
 pub(super) fn kept(area_path: &str) -> Rc<Bar> {
-    let id = (rune::current_runtime_id(), area_path.to_owned());
-    BARS.with(|bars| {
-        let mut bars = bars.borrow_mut();
-        if bars.len() >= KEPT && !bars.contains_key(&id) {
-            bars.retain(|_, bar| Rc::strong_count(bar) > 1);
-            if bars.len() >= KEPT {
-                bars.clear();
-            }
+    let slot = bar_map();
+    let mut guard = slot.borrow_mut();
+    let bars = &mut guard.0;
+    if bars.len() >= KEPT && !bars.contains_key(area_path) {
+        bars.retain(|_, bar| Rc::strong_count(bar) > 1);
+        if bars.len() >= KEPT {
+            bars.clear();
         }
-        bars.entry(id)
+    }
+    bars.entry(area_path.to_owned())
             .or_insert_with(|| {
                 Rc::new(Bar {
                     pos: Cell::new(ScrollPos::default()),
@@ -155,7 +158,6 @@ pub(super) fn kept(area_path: &str) -> Rc<Bar> {
                 })
             })
             .clone()
-    })
 }
 
 /// The thumb's top and length on a track `track` points long, for a viewport scrolled to `at`.

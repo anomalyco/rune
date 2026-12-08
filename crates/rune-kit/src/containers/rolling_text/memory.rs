@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rune::TextStyle;
 
@@ -113,22 +114,22 @@ impl Memory {
 
 #[derive(Default)]
 struct Store {
-    labels: HashMap<(u64, String), Memory>,
+    labels: HashMap<String, Memory>,
     tick: u64,
     bytes: usize,
 }
 
 impl Store {
-    /// Drops the least recently built labels until both bounds hold, never `(keep_rt, keep_key)`
+    /// Drops the least recently built labels until both bounds hold, never `keep_key`
     /// (the label being built, so one label bigger than the byte bound is still remembered).
-    fn evict(&mut self, keep_rt: u64, keep_key: &str) {
+    fn evict(&mut self, keep_key: &str) {
         if self.labels.len() <= MAX_LABELS && self.bytes <= MAX_BYTES {
             return;
         }
-        let mut order: Vec<(u64, (u64, String))> = self
+        let mut order: Vec<(u64, String)> = self
             .labels
             .iter()
-            .filter(|((rt, k), _)| *rt != keep_rt || k.as_str() != keep_key)
+            .filter(|(k, _)| k.as_str() != keep_key)
             .map(|(k, m)| (m.used, k.clone()))
             .collect();
         order.sort_unstable();
@@ -139,57 +140,53 @@ impl Store {
                 break;
             }
             if let Some(m) = self.labels.remove(&k) {
-                self.bytes -= m.bytes(&k.1);
+                self.bytes -= m.bytes(&k);
             }
         }
     }
 }
 
-thread_local! {
-    static MEMORY: RefCell<Store> = RefCell::new(Store::default());
+fn memory_slot() -> Rc<RefCell<Store>> {
+    rune::runtime_slot(Store::default, None)
 }
 
 #[cfg(test)]
 pub(crate) fn stored() -> (usize, usize) {
-    MEMORY.with(|m| {
-        let m = m.borrow();
-        (m.labels.len(), m.bytes)
-    })
+    let slot = memory_slot();
+    let m = slot.borrow();
+    (m.labels.len(), m.bytes)
 }
 
 /// Plans this build of label `key` showing `text` and remembers it.
 pub(crate) fn plan(key: &str, text: &str, font: TextStyle, o: Opts) -> Plan {
-    let runtime_id = rune::current_runtime_id();
-    MEMORY.with(|m| {
-        let mut store = m.borrow_mut();
-        store.tick += 1;
-        let tick = store.tick;
-        let Store { labels, bytes, .. } = &mut *store;
-        let id = (runtime_id, key.to_owned());
-        let known = labels.contains_key(&id);
-        let mem = labels.entry(id).or_default();
-        mem.used = tick;
-        if known {
-            *bytes -= mem.bytes(key);
-        }
-        let previous = rune::memo::snapshot(key, mem);
-        let mut next = (*previous).clone();
-        next.used = tick;
-        let plan = if previous.seen && previous.text == text && previous.font == Some(font) {
-            Plan { cols: previous.cols.clone(), kiss: false }
-        } else {
-            change(&previous, &mut next, text, font, o)
-        };
-        next.seen = true;
-        next.text = text.to_owned();
-        next.font = Some(font);
-        // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
-        next.cols = plan.cols.iter().map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() }).collect();
-        *mem = next;
-        *bytes += mem.bytes(key);
-        store.evict(runtime_id, key);
-        plan
-    })
+    let slot = memory_slot();
+    let mut store = slot.borrow_mut();
+    store.tick += 1;
+    let tick = store.tick;
+    let Store { labels, bytes, .. } = &mut *store;
+    let known = labels.contains_key(key);
+    let mem = labels.entry(key.to_owned()).or_default();
+    mem.used = tick;
+    if known {
+        *bytes -= mem.bytes(key);
+    }
+    let previous = rune::memo::snapshot(key, mem);
+    let mut next = (*previous).clone();
+    next.used = tick;
+    let plan = if previous.seen && previous.text == text && previous.font == Some(font) {
+        Plan { cols: previous.cols.clone(), kiss: false }
+    } else {
+        change(&previous, &mut next, text, font, o)
+    };
+    next.seen = true;
+    next.text = text.to_owned();
+    next.font = Some(font);
+    // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
+    next.cols = plan.cols.iter().map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() }).collect();
+    *mem = next;
+    *bytes += mem.bytes(key);
+    store.evict(key);
+    plan
 }
 
 fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: Opts) -> Plan {
@@ -323,34 +320,39 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
     Plan { cols, kiss: kiss && !leaving_digit }
 }
 
-/// A grapheme's advance in `font`, remembered per thread for the fonts in use.
+#[derive(Default)]
+struct Advances(Vec<(TextStyle, u64, HashMap<String, f32>)>);
+
+fn rest_advances(a: &mut Advances, _commit_gen: u64) {
+    a.0.clear();
+    a.0.shrink_to_fit();
+}
+
+/// A grapheme's advance in `font`, remembered per runtime for the fonts in use.
 fn advance(g: &str, font: TextStyle) -> f32 {
-    type Fonts = Vec<(TextStyle, u64, HashMap<String, f32>)>;
-    thread_local! {
-        static ADVANCES: RefCell<Fonts> = const { RefCell::new(Vec::new()) };
-    }
+    let slot = rune::runtime_slot(Advances::default, Some(rest_advances));
     let epoch = rune::text::font_epoch();
-    ADVANCES.with_borrow_mut(|fonts| {
-        let i = match fonts.iter().position(|(f, e, _)| *f == font && *e == epoch) {
-            Some(i) => i,
-            None => {
-                if fonts.len() >= 16 {
-                    fonts.remove(0);
-                }
-                fonts.push((font, epoch, HashMap::new()));
-                fonts.len() - 1
+    let mut guard = slot.borrow_mut();
+    let fonts = &mut guard.0;
+    let i = match fonts.iter().position(|(f, e, _)| *f == font && *e == epoch) {
+        Some(i) => i,
+        None => {
+            if fonts.len() >= 16 {
+                fonts.remove(0);
             }
-        };
-        let map = &mut fonts[i].2;
-        if let Some(&a) = map.get(g) {
-            return a;
+            fonts.push((font, epoch, HashMap::new()));
+            fonts.len() - 1
         }
-        let a = rune::text::advance(g, font);
-        if map.len() < 4096 {
-            map.insert(g.to_owned(), a);
-        }
-        a
-    })
+    };
+    let map = &mut fonts[i].2;
+    if let Some(&a) = map.get(g) {
+        return a;
+    }
+    let a = rune::text::advance(g, font);
+    if map.len() < 4096 {
+        map.insert(g.to_owned(), a);
+    }
+    a
 }
 
 /// For each grapheme of `new`, the index of the `old` grapheme it continues, if any. Matches

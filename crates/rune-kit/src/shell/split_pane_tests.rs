@@ -29,27 +29,27 @@ fn ratio_bounds_handle_zero_and_non_finite_inputs() {
 
 #[test]
 fn split_drag_recovers_from_lost_release_on_unheard_pointer_moves() {
-    let rt_id = 99_999_001;
-    let outer = kept(rt_id, "/outer", SplitAxis::Horizontal);
-    let inner = kept(rt_id, "/outer/split-panes/split-second/inner", SplitAxis::Vertical);
+    let map = RefCell::new(SplitMap::default());
+    let outer = kept(&map, "/outer", SplitAxis::Horizontal);
+    let inner = kept(&map, "/outer/split-panes/split-second/inner", SplitAxis::Vertical);
     assert!(!outer.is_dragging() && !inner.is_dragging());
-    assert_eq!(active_drag(rt_id), None);
+    assert_eq!(active_drag(&map), None);
 
     inner.press(DragStart { ratio: 0.5, available: 400.0, min_first: 0.0 }, [350.0, 200.0]);
     assert!(inner.is_dragging());
-    assert_eq!(active_drag(rt_id).map(|(_, a)| a), Some(SplitAxis::Vertical));
+    assert_eq!(active_drag(&map).map(|(_, a)| a), Some(SplitAxis::Vertical));
 
     // Normal drag: observer and drag hear the same point.
-    assert!(!pointer_all(rt_id, [350.0, 220.0]));
+    assert!(!pointer_all(&map, [350.0, 220.0]));
     assert!(inner.moved([350.0, 220.0]).is_some());
     assert!(inner.is_dragging());
 
     // Lost release: pointer moves to two distinct points that Drag::Move never hears.
-    assert!(!pointer_all(rt_id, [100.0, 100.0]), "first unheard move waits for drag");
+    assert!(!pointer_all(&map, [100.0, 100.0]), "first unheard move waits for drag");
     assert!(inner.is_dragging());
-    assert!(pointer_all(rt_id, [110.0, 105.0]), "second unheard move releases stale grip");
+    assert!(pointer_all(&map, [110.0, 105.0]), "second unheard move releases stale grip");
     assert!(!inner.is_dragging());
-    assert_eq!(active_drag(rt_id), None);
+    assert_eq!(active_drag(&map), None);
 }
 
 #[test]
@@ -112,25 +112,25 @@ fn overlay_below_builder_ignores_non_positive_and_non_finite_values() {
 
 #[test]
 fn cached_span_requires_unique_live_entry_with_matching_axis() {
-    let rt_id = 99_999_002;
-    let first = kept(rt_id, "/a/shared", SplitAxis::Horizontal);
+    let map = RefCell::new(SplitMap::default());
+    let first = kept(&map, "/a/shared", SplitAxis::Horizontal);
     first.key.get_or_init(|| "shared".to_owned());
     first.span.set(480.0);
-    assert_eq!(cached_span(rt_id, "shared", SplitAxis::Horizontal), Some(480.0));
-    assert_eq!(cached_span(rt_id, "shared", SplitAxis::Vertical), None);
+    assert_eq!(cached_span(&map, "shared", SplitAxis::Horizontal), Some(480.0));
+    assert_eq!(cached_span(&map, "shared", SplitAxis::Vertical), None);
 
     // A second live mounted split with the same short key forces fallback to layout read.
-    let second = kept(rt_id, "/b/shared", SplitAxis::Horizontal);
+    let second = kept(&map, "/b/shared", SplitAxis::Horizontal);
     second.key.get_or_init(|| "shared".to_owned());
     second.span.set(320.0);
-    assert_eq!(cached_span(rt_id, "shared", SplitAxis::Horizontal), None);
+    assert_eq!(cached_span(&map, "shared", SplitAxis::Horizontal), None);
 
     // Dropping the first entry leaves a single live entry (strong_count > 1); stale unmounted
     // entries (strong_count == 1) are ignored.
     drop(first);
-    assert_eq!(cached_span(rt_id, "shared", SplitAxis::Horizontal), Some(320.0));
+    assert_eq!(cached_span(&map, "shared", SplitAxis::Horizontal), Some(320.0));
     drop(second);
-    assert_eq!(cached_span(rt_id, "shared", SplitAxis::Horizontal), None);
+    assert_eq!(cached_span(&map, "shared", SplitAxis::Horizontal), None);
 }
 
 #[test]

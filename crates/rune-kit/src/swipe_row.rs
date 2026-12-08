@@ -158,20 +158,18 @@ impl LiveSwipeSlot {
     }
 }
 
-thread_local! {
-    static SWIPE_SLOTS: RefCell<HashMap<(u64, String), Rc<LiveSwipeSlot>>> = RefCell::new(HashMap::new());
-}
+#[derive(Default)]
+struct SwipeSlotMap(HashMap<String, Rc<LiveSwipeSlot>>);
 
-fn live_slot(rt_id: u64, key: &str) -> Rc<LiveSwipeSlot> {
-    let entry_key = (rt_id, key.to_owned());
-    SWIPE_SLOTS.with(|map| {
-        let mut map = map.borrow_mut();
-        if map.len() >= KEPT_ROWS && !map.contains_key(&entry_key) {
-            map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
-            if map.len() >= KEPT_ROWS { map.retain(|_, v| v.drag_active.get()); }
-        }
-        Rc::clone(map.entry(entry_key).or_insert_with(|| Rc::new(LiveSwipeSlot::new())))
-    })
+fn live_slot(key: &str) -> Rc<LiveSwipeSlot> {
+    let slot = rune::runtime_slot(SwipeSlotMap::default, None);
+    let mut guard = slot.borrow_mut();
+    let map = &mut guard.0;
+    if map.len() >= KEPT_ROWS && !map.contains_key(key) {
+        map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
+        if map.len() >= KEPT_ROWS { map.retain(|_, v| v.drag_active.get()); }
+    }
+    Rc::clone(map.entry(key.to_owned()).or_insert_with(|| Rc::new(LiveSwipeSlot::new())))
 }
 
 fn is_context_menu_key(ev: &KeyEvent) -> bool {
@@ -277,7 +275,7 @@ impl<'a, Id: Clone + PartialEq + 'static> SwipeRow<'a, Id> {
         let has_actions = !self.leading.is_empty() || !self.trailing.is_empty();
         let open_side = self.state.open_row().filter(|(id, _)| *id == &self.id).map(|(_, s)| s);
         let anim: Anim = if reduced { Anim::INSTANT } else { self.motion.unwrap_or(k.motion.control).into() };
-        let slot = live_slot(rune::current_runtime_id(), &self.key);
+        let slot = live_slot(&self.key);
 
         if !self.state.is_dragging(&self.id) {
             slot.drag_active.set(false);

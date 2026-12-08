@@ -343,17 +343,15 @@ fn movable_close_button_keeps_normal_cursor_and_respects_cx_defaults() {
 
 #[test]
 fn movable_drag_cursor_isolated_between_sibling_dialogs() {
-    use std::cell::Cell;
-
     #[derive(Default)]
     struct PairApp {
-        rt_id: Cell<u64>,
+        drags: RefCell<Option<Rc<RefCell<ActiveDrags>>>>,
         at_a: [f32; 2],
         at_b: [f32; 2],
     }
 
     fn pair_view(s: &PairApp, _: &mut Cx<PairApp>) -> El {
-        s.rt_id.set(rune::current_runtime_id());
+        *s.drags.borrow_mut() = Some(active_drags());
         let k = Kit::neutral(true);
         let mut layer = Vec::new();
         Dialog::new("a", "First")
@@ -376,7 +374,7 @@ fn movable_drag_cursor_isolated_between_sibling_dialogs() {
     }
 
     let mut rt = Runtime::new(
-        PairApp { rt_id: Cell::new(0), at_a: [-140.0, 0.0], at_b: [140.0, 0.0] },
+        PairApp { drags: RefCell::new(None), at_a: [-140.0, 0.0], at_b: [140.0, 0.0] },
         pair_view,
         (600.0, 400.0),
         Env::new(true, 1.0),
@@ -385,10 +383,9 @@ fn movable_drag_cursor_isolated_between_sibling_dialogs() {
     rt.settle_all();
     rt.frame(0.0);
 
-    let rt_id = rt.state.rt_id.get();
-    assert_ne!(rt_id, 0);
-    assert!(!is_dragging(rt_id, "a"));
-    assert!(!is_dragging(rt_id, "b"));
+    let drags = rt.state.drags.borrow().clone().expect("runtime drags slot");
+    assert!(!is_dragging(&drags, "a"));
+    assert!(!is_dragging(&drags, "b"));
 
     let header_a = rt
         .elements()
@@ -408,15 +405,24 @@ fn movable_drag_cursor_isolated_between_sibling_dialogs() {
     rt.pointer_down(ax, ay);
     rt.frame(0.016);
     assert_eq!(rt.cursor(), Cursor::Grabbing);
-    assert!(is_dragging(rt_id, "a"), "dialog a marked dragging");
-    assert!(!is_dragging(rt_id, "b"), "dialog b not marked dragging");
+    assert!(is_dragging(&drags, "a"), "dialog a marked dragging");
+    assert!(!is_dragging(&drags, "b"), "dialog b not marked dragging");
 
     rt.pointer_up(ax, ay);
     rt.frame(0.032);
     assert_eq!(rt.cursor(), Cursor::Grab);
-    assert!(!is_dragging(rt_id, "a"), "dialog a drag cleared on release");
-    assert!(!is_dragging(rt_id, "b"));
+    assert!(!is_dragging(&drags, "a"), "dialog a drag cleared on release");
+    assert!(!is_dragging(&drags, "b"));
 
     rt.pointer_move(bx, by);
     assert_eq!(rt.cursor(), Cursor::Grab, "dialog b header stays Grab");
+
+    // Dropping the runtime mid-drag releases its active-drag store immediately.
+    let weak = Rc::downgrade(&drags);
+    drop(drags);
+    rt.pointer_down(ax, ay);
+    rt.frame(0.016);
+    assert_eq!(rt.cursor(), Cursor::Grabbing);
+    drop(rt);
+    assert!(weak.upgrade().is_none(), "ActiveDrags must drop with its Runtime even mid-drag");
 }

@@ -18,6 +18,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::panic::Location;
 use std::rc::Rc;
 
@@ -158,13 +159,13 @@ impl ScrollBar for El {
     fn scroll_bar_hover(self, viewport_key: &str) -> El {
         let area_seg = rune::path_segment(&format!("{viewport_key}-scroll-area"));
         self.bind_path(move |scope, patch| {
-            let runtime_id = rune::current_runtime_id();
+            let bars = bar_map();
             let scope = scope.to_owned();
             let area_seg = area_seg.clone();
             patch.on_hover_change_any(move |inside, tx| {
                 tx.live_only();
                 let now = tx.clock();
-                for bar in bars_for_hover(runtime_id, &scope, &area_seg).into_iter().flatten() {
+                for bar in bars_for_hover(&bars, &scope, &area_seg).into_iter().flatten() {
                     bar.note_now(now);
                     bar.hover_target(inside);
                 }
@@ -177,37 +178,36 @@ impl ScrollBar for El {
 /// whose wrapper ends with `area_seg` nearest `scope` in the tree: inside `scope` first, then
 /// walking up ancestors innermost-first (matching `El::wheel_scrolls`), preferring mounted bars
 /// (`Rc::strong_count > 1`) when more than one path is cached.
-fn bars_for_hover(runtime_id: u64, scope: &str, area_seg: &str) -> [Option<Rc<Bar>>; 2] {
-    BARS.with(|bars| {
-        let bars = bars.borrow();
-        let mut cur = Some(scope);
-        while let Some(prefix) = cur {
-            let mut mounted: Option<(&str, &Rc<Bar>)> = None;
-            let mut any: Option<(&str, &Rc<Bar>)> = None;
-            for ((rid, path), bar) in bars.iter() {
-                if *rid != runtime_id || path.rsplit('/').next() != Some(area_seg) {
-                    continue;
-                }
-                let in_scope = path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
-                if !in_scope {
-                    continue;
-                }
-                let better = |best: Option<(&str, &Rc<Bar>)>| best.is_none_or(|(bp, _)| (path.len(), path.as_str()) < (bp.len(), bp));
-                if Rc::strong_count(bar) > 1 && better(mounted) {
-                    mounted = Some((path.as_str(), bar));
-                }
-                if better(any) {
-                    any = Some((path.as_str(), bar));
-                }
+fn bars_for_hover(slot: &RefCell<BarMap>, scope: &str, area_seg: &str) -> [Option<Rc<Bar>>; 2] {
+    let guard = slot.borrow();
+    let bars = &guard.0;
+    let mut cur = Some(scope);
+    while let Some(prefix) = cur {
+        let mut mounted: Option<(&str, &Rc<Bar>)> = None;
+        let mut any: Option<(&str, &Rc<Bar>)> = None;
+        for (path, bar) in bars.iter() {
+            if path.rsplit('/').next() != Some(area_seg) {
+                continue;
             }
-            if let Some((path, bar)) = mounted.or(any) {
-                let horiz = bars.get(&(runtime_id, format!("{path}#x"))).cloned();
-                return [Some(bar.clone()), horiz];
+            let in_scope = path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
+            if !in_scope {
+                continue;
             }
-            cur = prefix.rsplit_once('/').map(|(parent, _)| parent);
+            let better = |best: Option<(&str, &Rc<Bar>)>| best.is_none_or(|(bp, _)| (path.len(), path.as_str()) < (bp.len(), bp));
+            if Rc::strong_count(bar) > 1 && better(mounted) {
+                mounted = Some((path.as_str(), bar));
+            }
+            if better(any) {
+                any = Some((path.as_str(), bar));
+            }
         }
-        [None, None]
-    })
+        if let Some((path, bar)) = mounted.or(any) {
+            let horiz = bars.get(&format!("{path}#x")).cloned();
+            return [Some(bar.clone()), horiz];
+        }
+        cur = prefix.rsplit_once('/').map(|(parent, _)| parent);
+    }
+    [None, None]
 }
 
 pub(crate) fn wrap(style: ScrollBarStyle, viewport: El, site: &'static Location<'static>) -> El {

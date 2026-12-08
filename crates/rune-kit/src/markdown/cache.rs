@@ -157,6 +157,7 @@ fn rest_caches() {
 }
 
 thread_local! {
+    // Pure font-independent parsed-document caches shared across windows; rested once all runtimes rest.
     pub(super) static CACHE: RefCell<Cache> = RefCell::new(Cache::new(CACHE_BYTES));
     /// Sources drawn while still arriving ([`Markdown::streaming`]), parsed with their tail
     /// settled (see [`super::stream`]); kept apart, since the same string parses differently.

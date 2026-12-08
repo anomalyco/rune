@@ -173,6 +173,7 @@ impl RuntimeCore {
         if kind == CommitKind::Remount {
             let _blend = crate::theme::scope(self.paint.srgb_blend());
             let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+            let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
             let reads = self.commit.layout_seen.reads.clone();
             let caret_read = self.edit.caret_watch;
             let window_size_read = self.commit.reuse.window_size_read;
