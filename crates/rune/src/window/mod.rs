@@ -227,12 +227,10 @@ pub(crate) fn frame_presented() {
 // loop itself already reach them.
 #[cfg(test)]
 pub(crate) use helpers::covered_step;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use host::{TypedWindowApp, WindowApp};
 #[cfg(test)]
 pub(in crate::window) use startup::collect_startup_errors;
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) use helpers::gesture_phase;
+pub(in crate::window) use helpers::gesture_step;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use helpers::{backing_scale, is_wayland, screen_origin, sync_screen_origin_core, touch_core};
 pub(crate) use helpers::pointer_button;
