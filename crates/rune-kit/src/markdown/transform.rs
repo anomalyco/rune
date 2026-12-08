@@ -3,7 +3,7 @@
 
 use std::any::TypeId;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -249,10 +249,8 @@ fn shift_doc(doc: ParsedDoc, base_raw: usize) -> ParsedDoc {
         return doc;
     }
     let (blocks, sources, mut tasks, mut cuts, mut starts, maps) = doc;
-    for task in &mut tasks {
-        if let Some((_, at)) = task {
-            *at += base_raw;
-        }
+    for (_, at) in tasks.iter_mut().flatten() {
+        *at += base_raw;
     }
     for start in &mut starts {
         *start += base_raw;
@@ -273,10 +271,8 @@ fn remap_parsed_doc(
 ) -> ParsedDoc {
     let (blocks, sources, mut tasks, cuts, mut starts, mut maps) = doc;
     let raw_len = raw.len();
-    for task in &mut tasks {
-        if let Some((_, at)) = task {
-            *at = base_raw + map_point_start(edits, (*at).min(transformed_len), raw_len);
-        }
+    for (_, at) in tasks.iter_mut().flatten() {
+        *at = base_raw + map_point_start(edits, (*at).min(transformed_len), raw_len);
     }
     for start in &mut starts {
         let r = map_point_start(edits, (*start).min(transformed_len), raw_len);

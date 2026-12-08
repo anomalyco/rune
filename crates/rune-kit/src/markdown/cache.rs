@@ -480,7 +480,7 @@ fn cached_in(
             })
             .cloned()
             .collect();
-        candidates.sort_unstable_by(|a, b| b.src.len().cmp(&a.src.len()));
+        candidates.sort_unstable_by_key(|k| std::cmp::Reverse(k.src.len()));
         let mut extend = None;
         let allow_deep_tail = streaming && transform.is_none();
         for last in &candidates {

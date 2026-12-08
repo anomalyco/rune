@@ -115,6 +115,7 @@ fn apply_edits_sanitizes_invalid_overlapping_and_merges_adjacent() {
         raw,
         vec![
             InputEdit::new(2..3, "bad-mid-utf8"),
+            #[allow(clippy::reversed_empty_ranges)]
             InputEdit::new(5..3, "bad-reversed"),
             InputEdit::new(0..99, "bad-oob"),
             InputEdit::new(0..1, "h"), // no-op identity
@@ -585,10 +586,10 @@ fn raw_source_byte_offsets_stay_accurate_for_find_highlights_starts_and_tasks() 
 
     let Block::Para(inl) = &blocks[0] else { panic!("expected para") };
     let BlockMap::Inline(span_map) = &maps[0] else { panic!("expected inline map") };
-    let cat_rendered = span_map.map_ranges(&[img_cat_start..img_cat_end], &inl.text);
+    let cat_rendered = span_map.map_ranges(std::slice::from_ref(&(img_cat_start..img_cat_end)), &inl.text);
     assert_eq!(cat_rendered.len(), 1);
     assert_eq!(&inl.text[cat_rendered[0].clone()], "[image: cat]");
-    let here_rendered = span_map.map_ranges(&[here_start..here_start + 4], &inl.text);
+    let here_rendered = span_map.map_ranges(std::slice::from_ref(&(here_start..here_start + 4)), &inl.text);
     assert_eq!(here_rendered.len(), 1);
     assert_eq!(&inl.text[here_rendered[0].clone()], "here");
 
