@@ -20,7 +20,8 @@ use wgpu::naga;
 use super::cache::PipelineCache;
 use super::derive::{self, Use};
 use super::layout::{LayoutRaw, PipelineLayout};
-use super::resource::{Live, compare, pixel_format};
+use super::format::try_pixel_format;
+use super::resource::{Live, compare};
 use super::shader::{Stage, compile};
 use super::{Obj, Shared, send_sync};
 
@@ -250,7 +251,12 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
                 // SAFETY: at most four attachments, checked above.
                 let attachment = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
                 let Some(target) = target else { attachment.setPixelFormat(MTLPixelFormat::Invalid); continue };
-                attachment.setPixelFormat(pixel_format(target.format));
+                if target.format.is_compressed() {
+                    return Err(format!("compressed texture format {:?} cannot be used as a color attachment", target.format));
+                }
+                let fmt = try_pixel_format(target.format)
+                    .ok_or_else(|| super::unsupported_message(format_args!("texture format {:?}", target.format)))?;
+                attachment.setPixelFormat(fmt);
                 attachment.setWriteMask(write_mask(target.write_mask));
                 if let Some(blend) = target.blend {
                     attachment.setBlendingEnabled(true);
@@ -268,7 +274,11 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
         }
         let depth_stencil = match &desc.depth_stencil {
             Some(ds) => {
-                let fmt = pixel_format(ds.format);
+                if ds.format.is_compressed() {
+                    return Err(format!("compressed texture format {:?} cannot be used as a depth-stencil attachment", ds.format));
+                }
+                let fmt = try_pixel_format(ds.format)
+                    .ok_or_else(|| super::unsupported_message(format_args!("texture format {:?}", ds.format)))?;
                 if ds.format.has_depth_aspect() {
                     d.setDepthAttachmentPixelFormat(fmt);
                 }

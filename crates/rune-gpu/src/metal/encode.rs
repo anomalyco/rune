@@ -512,14 +512,16 @@ pub(super) fn buffer_to_texture(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>
     span: Span, dst: TextureCopy<'_>, size: wgpu::Extent3d) {
     let Some(dst_raw) = &dst.texture.raw else { return };
     let (row, image) = (span.row(), span.image());
+    // Metal expects virtual (unrounded) mip extents for buffer-texture copies.
+    let (copy_w, copy_h) = crate::features::clamp_copy_size_to_mip_virtual(dst.texture.size, dst.mip, dst.origin, size);
     let options = blit_option(dst.texture.format, dst.aspect);
     for (slice, z, depth, i) in layers(dst.texture, dst.origin, size) {
         let per_image = if depth > 1 { image } else { 0 };
         // SAFETY: the check that made `span` bounded the region by `dst` and the bytes it reads
-        // at these strides by `buffer`.
+        // at these strides by `buffer`; `(copy_w, copy_h)` clamps tail compressed blocks to the mip's virtual edge.
         unsafe {
             blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                buffer, span.offset() + image * i, row, per_image, extent(size.width, size.height, depth),
+                buffer, span.offset() + image * i, row, per_image, extent(copy_w, copy_h, depth),
                 dst_raw, slice, dst.mip as usize, origin(dst.origin, z), options)
         }
     }
@@ -531,14 +533,16 @@ fn texture_to_buffer(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, src: Text
     buffer: &ProtocolObject<dyn MTLBuffer>, span: Span, size: wgpu::Extent3d) {
     let Some(src_raw) = &src.texture.raw else { return };
     let (row, image) = (span.row(), span.image());
+    // Metal expects virtual (unrounded) mip extents for texture-buffer copies.
+    let (copy_w, copy_h) = crate::features::clamp_copy_size_to_mip_virtual(src.texture.size, src.mip, src.origin, size);
     let options = blit_option(src.texture.format, src.aspect);
     for (slice, z, depth, i) in layers(src.texture, src.origin, size) {
         let per_image = if depth > 1 { image } else { 0 };
         // SAFETY: `check_texel_copy` bounded the region by `src` and the bytes it writes at
-        // these strides by `buffer`.
+        // these strides by `buffer`; `(copy_w, copy_h)` clamps tail compressed blocks to the mip's virtual edge.
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                src_raw, slice, src.mip as usize, origin(src.origin, z), extent(size.width, size.height, depth),
+                src_raw, slice, src.mip as usize, origin(src.origin, z), extent(copy_w, copy_h, depth),
                 buffer, span.offset() + image * i, row, per_image, options)
         }
     }

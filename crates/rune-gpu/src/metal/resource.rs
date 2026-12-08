@@ -20,73 +20,9 @@ use objc2_metal::{
 use wgpu::custom::*;
 
 use crate::lazy_init::{LazyInit, SubresourceRange};
+use super::format::{try_pixel_format, try_view_pixel_format};
 use super::store::Store;
 use super::{Obj, Owner, Shared, send_sync};
-
-pub(crate) fn pixel_format(format: wgpu::TextureFormat) -> MTLPixelFormat {
-    use MTLPixelFormat as M;
-    use wgpu::TextureFormat as F;
-    match format {
-        F::R8Unorm => M::R8Unorm,
-        F::R8Snorm => M::R8Snorm,
-        F::R8Uint => M::R8Uint,
-        F::R8Sint => M::R8Sint,
-        F::R16Unorm => M::R16Unorm,
-        F::R16Uint => M::R16Uint,
-        F::R16Sint => M::R16Sint,
-        F::R16Float => M::R16Float,
-        F::Rg8Unorm => M::RG8Unorm,
-        F::Rg8Snorm => M::RG8Snorm,
-        F::Rg8Uint => M::RG8Uint,
-        F::R32Uint => M::R32Uint,
-        F::R32Sint => M::R32Sint,
-        F::R32Float => M::R32Float,
-        F::Rg16Unorm => M::RG16Unorm,
-        F::Rg16Uint => M::RG16Uint,
-        F::Rg16Float => M::RG16Float,
-        F::Rgba8Unorm => M::RGBA8Unorm,
-        F::Rgba8UnormSrgb => M::RGBA8Unorm_sRGB,
-        F::Rgba8Snorm => M::RGBA8Snorm,
-        F::Rgba8Uint => M::RGBA8Uint,
-        F::Bgra8Unorm => M::BGRA8Unorm,
-        F::Bgra8UnormSrgb => M::BGRA8Unorm_sRGB,
-        F::Rgb10a2Unorm => M::RGB10A2Unorm,
-        F::Rg11b10Ufloat => M::RG11B10Float,
-        F::Rg32Uint => M::RG32Uint,
-        F::Rg32Float => M::RG32Float,
-        F::Rgba16Unorm => M::RGBA16Unorm,
-        F::Rgba16Uint => M::RGBA16Uint,
-        F::Rgba16Float => M::RGBA16Float,
-        F::Rgba32Uint => M::RGBA32Uint,
-        F::Rgba32Float => M::RGBA32Float,
-        F::Stencil8 => M::Stencil8,
-        F::Depth16Unorm => M::Depth16Unorm,
-        F::Depth24Plus => M::Depth32Float,
-        F::Depth24PlusStencil8 => M::Depth32Float_Stencil8,
-        F::Depth32Float => M::Depth32Float,
-        F::Depth32FloatStencil8 => M::Depth32Float_Stencil8,
-        other => super::unsupported!("texture format {other:?}"),
-    }
-}
-
-/// Metal pixel format for a texture view over a texture of `texture_format`.
-/// Combined depth-stencil formats use `X32_Stencil8` for stencil-only views and keep
-/// `Depth32Float_Stencil8` for depth-only views (Metal forbids aliasing combined depth-stencil
-/// textures to `Depth32Float`).
-fn view_pixel_format(
-    texture_format: wgpu::TextureFormat,
-    view_format: Option<wgpu::TextureFormat>,
-    aspect: wgpu::TextureAspect,
-) -> MTLPixelFormat {
-    if texture_format.is_combined_depth_stencil_format() {
-        return match aspect {
-            wgpu::TextureAspect::StencilOnly => MTLPixelFormat::X32_Stencil8,
-            wgpu::TextureAspect::DepthOnly | wgpu::TextureAspect::All => pixel_format(texture_format),
-            other => super::unsupported!("texture aspect {other:?}"),
-        };
-    }
-    pixel_format(view_format.unwrap_or(texture_format))
-}
 
 /// A buffer's storage, which its CPU pointer stays valid with.
 #[derive(Debug)]
@@ -409,7 +345,25 @@ impl TextureRaw {
 }
 
 impl MetalTexture {
-    pub(crate) fn new(shared: &Arc<Shared>, desc: &wgpu::TextureDescriptor<'_>) -> Self {
+    pub(crate) fn new(shared: &Arc<Shared>, device_features: wgpu::Features, desc: &wgpu::TextureDescriptor<'_>) -> Self {
+        if let Err(message) = crate::features::validate_compressed_texture(desc, device_features) {
+            shared.report(wgpu::ErrorFilter::Validation, message);
+            return Self::invalid(shared, desc);
+        }
+        let Some(mtl_format) = try_pixel_format(desc.format) else {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                super::unsupported_message(format_args!("texture format {:?}", desc.format)),
+            );
+            return Self::invalid(shared, desc);
+        };
+        if let Some(&bad_view) = desc.view_formats.iter().find(|&&vf| try_pixel_format(vf).is_none()) {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                super::unsupported_message(format_args!("texture view format {bad_view:?}")),
+            );
+            return Self::invalid(shared, desc);
+        }
         let sample_count = desc.sample_count.max(1);
         if sample_count > 1 {
             if desc.dimension != wgpu::TextureDimension::D2 {
@@ -421,7 +375,7 @@ impl MetalTexture {
         }
         let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
-        let Some((mtl, is_shared)) = device_texture(shared, desc, layers, raw_type, sample_count) else {
+        let Some((mtl, is_shared)) = device_texture(shared, desc, mtl_format, layers, raw_type, sample_count) else {
             let name = desc.label.unwrap_or("texture");
             shared.report(
                 wgpu::ErrorFilter::OutOfMemory,
@@ -481,6 +435,7 @@ fn lazy_clear_texture(desc: &wgpu::TextureDescriptor<'_>, is_shared: bool) -> bo
 fn device_texture(
     shared: &Shared,
     desc: &wgpu::TextureDescriptor<'_>,
+    mtl_format: MTLPixelFormat,
     layers: u32,
     kind: MTLTextureType,
     sample_count: u32,
@@ -492,7 +447,7 @@ fn device_texture(
     }
     let d = MTLTextureDescriptor::new();
     d.setTextureType(kind);
-    d.setPixelFormat(pixel_format(desc.format));
+    d.setPixelFormat(mtl_format);
     // SAFETY: nonzero sizes and validated sample count, within the device's limits.
     unsafe {
         d.setWidth(usize::try_from(desc.size.width.max(1)).ok()?);
@@ -527,52 +482,73 @@ impl TextureInterface for MetalTexture {
         let dimension = desc.dimension.unwrap_or_else(|| t.view_dimension());
         let mips = desc.mip_level_count.unwrap_or_else(|| t.mips.saturating_sub(desc.base_mip_level)).max(1);
         let layers = desc.array_layer_count.unwrap_or_else(|| t.layers.saturating_sub(desc.base_array_layer)).max(1);
-        let raw_format = view_pixel_format(t.format, desc.format, desc.aspect);
-        let raw_type = texture_type(dimension, t.sample_count);
-        let whole = raw_format == pixel_format(t.format) && raw_type == t.raw_type && desc.base_mip_level == 0 && mips == t.mips
-            && desc.base_array_layer == 0 && layers == t.layers;
         let raw = match &t.raw {
             None => None,
-            Some(tex) if whole => Some(tex.clone()),
             Some(tex) => {
-                let in_bounds = desc.base_mip_level.checked_add(mips).is_some_and(|e| e <= t.mips)
-                    && desc.base_array_layer.checked_add(layers).is_some_and(|e| e <= t.layers);
-                if !in_bounds {
+                let base_format = try_pixel_format(t.format);
+                let view_format = try_view_pixel_format(t.format, desc.format, desc.aspect);
+                let (Some(base_format), Some(raw_format)) = (base_format, view_format) else {
                     if let Some(shared) = &self.shared {
                         let name = desc.label.unwrap_or("texture view");
-                        shared.report(wgpu::ErrorFilter::Validation, format!("{name}: texture view range out of bounds"));
+                        shared.report(
+                            wgpu::ErrorFilter::Validation,
+                            format!(
+                                "{name}: {}",
+                                super::unsupported_message(format_args!("texture view format {format:?} (aspect {:?})", desc.aspect)),
+                            ),
+                        );
                     }
-                    None
+                    let texture = t.is_lazy().then(|| self.raw.clone());
+                    let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
+                    return DispatchTextureView::custom(MetalView { raw: Arc::new(ViewRaw {
+                        raw: None, format, aspect: desc.aspect, drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
+                    }) });
+                };
+                let raw_type = texture_type(dimension, t.sample_count);
+                let whole = raw_format == base_format && raw_type == t.raw_type && desc.base_mip_level == 0 && mips == t.mips
+                    && desc.base_array_layer == 0 && layers == t.layers;
+                if whole {
+                    Some(tex.clone())
                 } else {
-                    #[cfg(test)]
-                    let injected = self.shared.as_ref().is_some_and(|s| s.take_fault(super::device::fault::TEXTURE_VIEW));
-                    #[cfg(not(test))]
-                    let injected = false;
-                    let levels = NSRange::new(desc.base_mip_level as usize, mips as usize);
-                    let slices = NSRange::new(desc.base_array_layer as usize, layers as usize);
-                    // SAFETY: `in_bounds` verified the mip and slice ranges lie within `tex`.
-                    let view = (!injected)
-                        .then(|| unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices(raw_format, raw_type, levels, slices) })
-                        .flatten();
-                    match view {
-                        Some(view) => {
-                            #[cfg(debug_assertions)]
-                            if let Some(label) = desc.label {
-                                view.setLabel(Some(&NSString::from_str(label)));
-                            } else if let Some(label) = tex.label() {
-                                view.setLabel(Some(&label));
-                            }
-                            Some(view)
+                    let in_bounds = desc.base_mip_level.checked_add(mips).is_some_and(|e| e <= t.mips)
+                        && desc.base_array_layer.checked_add(layers).is_some_and(|e| e <= t.layers);
+                    if !in_bounds {
+                        if let Some(shared) = &self.shared {
+                            let name = desc.label.unwrap_or("texture view");
+                            shared.report(wgpu::ErrorFilter::Validation, format!("{name}: texture view range out of bounds"));
                         }
-                        None => {
-                            if let Some(shared) = &self.shared {
-                                let name = desc.label.unwrap_or("texture view");
-                                let undeclared = raw_format != pixel_format(t.format)
-                                    && !tex.usage().contains(MTLTextureUsage::PixelFormatView);
-                                let filter = if undeclared { wgpu::ErrorFilter::Validation } else { wgpu::ErrorFilter::OutOfMemory };
-                                shared.report(filter, format!("{name}: Metal could not create {format:?} texture view"));
+                        None
+                    } else {
+                        #[cfg(test)]
+                        let injected = self.shared.as_ref().is_some_and(|s| s.take_fault(super::device::fault::TEXTURE_VIEW));
+                        #[cfg(not(test))]
+                        let injected = false;
+                        let levels = NSRange::new(desc.base_mip_level as usize, mips as usize);
+                        let slices = NSRange::new(desc.base_array_layer as usize, layers as usize);
+                        // SAFETY: `in_bounds` verified the mip and slice ranges lie within `tex`.
+                        let view = (!injected)
+                            .then(|| unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices(raw_format, raw_type, levels, slices) })
+                            .flatten();
+                        match view {
+                            Some(view) => {
+                                #[cfg(debug_assertions)]
+                                if let Some(label) = desc.label {
+                                    view.setLabel(Some(&NSString::from_str(label)));
+                                } else if let Some(label) = tex.label() {
+                                    view.setLabel(Some(&label));
+                                }
+                                Some(view)
                             }
-                            None
+                            None => {
+                                if let Some(shared) = &self.shared {
+                                    let name = desc.label.unwrap_or("texture view");
+                                    let undeclared = raw_format != base_format
+                                        && !tex.usage().contains(MTLTextureUsage::PixelFormatView);
+                                    let filter = if undeclared { wgpu::ErrorFilter::Validation } else { wgpu::ErrorFilter::OutOfMemory };
+                                    shared.report(filter, format!("{name}: Metal could not create {format:?} texture view"));
+                                }
+                                None
+                            }
                         }
                     }
                 }
