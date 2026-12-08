@@ -281,10 +281,15 @@ fn plan_layers_into(
     }
 }
 
-/// The tiles holding any of `reg`'s pixels (`[x0, y0, x1, y1)`, device px).
+/// The tiles holding any of `reg`'s pixels (`[x0, y0, x1, y1)`, device px), including the 1 px
+/// bilinear border that `backdrop::blur` may sample at the region's clamped edges.
 pub(super) fn region_tiles(reg: [f32; 4], cols: u32, rows: u32) -> impl Iterator<Item = usize> {
-    let (tx0, tx1) = (reg[0] as u32 / TILE_W, (reg[2].ceil() as u32).div_ceil(TILE_W).min(cols));
-    ((reg[1] as u32 / TILE_H)..(reg[3].ceil() as u32).div_ceil(TILE_H).min(rows)).flat_map(move |ty| (tx0..tx1).map(move |tx| (ty * cols + tx) as usize))
+    let x0 = (reg[0].floor() as u32).saturating_sub(1);
+    let y0 = (reg[1].floor() as u32).saturating_sub(1);
+    let x1 = (reg[2].ceil() as u32).saturating_add(1);
+    let y1 = (reg[3].ceil() as u32).saturating_add(1);
+    let (tx0, tx1) = (x0 / TILE_W, x1.div_ceil(TILE_W).min(cols));
+    ((y0 / TILE_H)..y1.div_ceil(TILE_H).min(rows)).flat_map(move |ty| (tx0..tx1).map(move |tx| (ty * cols + tx) as usize))
 }
 
 pub(super) fn cut(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {

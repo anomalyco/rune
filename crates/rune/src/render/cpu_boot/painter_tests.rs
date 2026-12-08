@@ -1,0 +1,371 @@
+use super::super::{CpuPainter, Scene, Target, paint};
+use super::propagate_blur_damage;
+use crate::pixels::ImageAtlas;
+use super::super::bin::{Bins, TILE_H, TILE_W};
+use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_RECT, NO_CLIP};
+use crate::text::Atlas;
+
+const CLEAR: [f32; 4] = [0.06, 0.08, 0.12, 1.0];
+
+fn rect(bounds: [f32; 4], fill: [f32; 4]) -> Instance {
+    rect_clipped(bounds, fill, NO_CLIP)
+}
+
+fn rect_clipped(bounds: [f32; 4], fill: [f32; 4], clip: [f32; 4]) -> Instance {
+    Instance {
+        rect: bounds,
+        radii: [0.0; 4],
+        fill,
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip,
+        fade: [0; 4],
+    }
+}
+
+fn blur(bounds: [f32; 4], sigma: f32, alpha: f32) -> Instance {
+    Instance {
+        rect: bounds,
+        radii: [6.0; 4],
+        fill: [0.0, 0.0, 0.0, alpha],
+        border: [0.0; 4],
+        params: [sigma, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    }
+}
+
+fn full_frame(instances: &[Instance], size: (u32, u32)) -> Vec<u8> {
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = Scene::new(instances, &atlas, &images, size, CLEAR).srgb_blend(true);
+    let mut out = vec![0u8; (size.0 * size.1 * 4) as usize];
+    paint(&scene, &mut Target::new(&mut out, size.0, size.1), 1)
+        .expect("full-frame CPU paint must succeed");
+    out
+}
+
+/// High-contrast backdrop + 3 cascading overlapping frosted panels (A, B, C in paint order)
+/// plus a disjoint 4th frosted panel (D) separated by a clean tile column.
+///
+/// With `sigma = 6.0`, `reach = 20.0`:
+/// - Blur A: rect `[8..104]`, region `[0..124]` -> tile cols `0..=1`
+/// - Blur B: rect `[100..196]`, region `[80..216]` -> tile cols `1..=3` (overlaps A in col 1)
+/// - Blur C: rect `[192..288]`, region `[172..308]` -> tile cols `2..=4` (overlaps B in cols 2..=3)
+/// - Clean gap: tile col `5` (`x = 320..384`)
+/// - Blur D: rect `[408..488]`, region `[388..508]` -> tile cols `6..=7` (disjoint)
+fn cascading_scene(
+    left_badge: ([f32; 4], [f32; 4]),
+    mid_badge: ([f32; 4], [f32; 4]),
+    right_badge: ([f32; 4], [f32; 4]),
+    extra: &[Instance],
+) -> Vec<Instance> {
+    let (w, h) = (512u32, 64u32);
+    let mut out = Vec::new();
+    for y in (0..h).step_by(8) {
+        for x in (0..w).step_by(8) {
+            let fill = if ((x / 8) + (y / 8)) % 2 == 0 {
+                [0.88, 0.14, 0.12, 1.0]
+            } else {
+                [0.10, 0.78, 0.86, 1.0]
+            };
+            out.push(rect([x as f32, y as f32, 8.0, 8.0], fill));
+        }
+    }
+    out.push(rect(left_badge.0, left_badge.1));
+    out.push(rect(mid_badge.0, mid_badge.1));
+    out.push(rect(right_badge.0, right_badge.1));
+    out.extend_from_slice(extra);
+
+    // Three cascading frosted panels (blur + premultiplied translucent tint overlay so sampling
+    // previous-frame post-blur/post-tint pixels would produce strong compounding halos).
+    out.push(blur([8.0, 8.0, 96.0, 48.0], 6.0, 0.92));
+    out.push(rect([8.0, 8.0, 96.0, 48.0], [0.35, 0.08, 0.05, 0.45]));
+
+    out.push(blur([100.0, 8.0, 96.0, 48.0], 6.0, 0.90));
+    out.push(rect([100.0, 8.0, 96.0, 48.0], [0.05, 0.32, 0.10, 0.45]));
+
+    out.push(blur([192.0, 8.0, 96.0, 48.0], 6.0, 0.88));
+    out.push(rect([192.0, 8.0, 96.0, 48.0], [0.06, 0.10, 0.38, 0.45]));
+
+    // Disjoint panel in tile cols 6..=7.
+    out.push(blur([408.0, 8.0, 80.0, 48.0], 6.0, 0.90));
+    out.push(rect([408.0, 8.0, 80.0, 48.0], [0.30, 0.25, 0.05, 0.40]));
+    out
+}
+
+#[test]
+fn cascading_backdrop_blurs_forward_damage_matches_full_frame() {
+    let size = (512u32, 64u32);
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(2);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+
+    let frames = [
+        cascading_scene(
+            ([4.0, 12.0, 20.0, 20.0], [0.95, 0.95, 0.10, 1.0]),
+            ([140.0, 16.0, 18.0, 18.0], [0.20, 0.20, 0.90, 1.0]),
+            ([272.0, 16.0, 20.0, 20.0], [0.90, 0.10, 0.85, 1.0]),
+            &[],
+        ),
+        // Non-recolour change in col 0 (under Blur A only): moved badge + added quad.
+        cascading_scene(
+            ([12.0, 24.0, 24.0, 24.0], [0.10, 0.95, 0.20, 1.0]),
+            ([140.0, 16.0, 18.0, 18.0], [0.20, 0.20, 0.90, 1.0]),
+            ([272.0, 16.0, 20.0, 20.0], [0.90, 0.10, 0.85, 1.0]),
+            &[rect([2.0, 2.0, 14.0, 14.0], [1.0, 1.0, 1.0, 1.0])],
+        ),
+        // Repeat updates in col 0 to verify zero multi-frame compounding smear.
+        cascading_scene(
+            ([20.0, 10.0, 22.0, 36.0], [0.05, 0.05, 0.05, 1.0]),
+            ([140.0, 16.0, 18.0, 18.0], [0.20, 0.20, 0.90, 1.0]),
+            ([272.0, 16.0, 20.0, 20.0], [0.90, 0.10, 0.85, 1.0]),
+            &[],
+        ),
+        cascading_scene(
+            ([6.0, 28.0, 28.0, 18.0], [0.98, 0.45, 0.05, 1.0]),
+            ([140.0, 16.0, 18.0, 18.0], [0.20, 0.20, 0.90, 1.0]),
+            ([272.0, 16.0, 20.0, 20.0], [0.90, 0.10, 0.85, 1.0]),
+            &[rect([30.0, 8.0, 16.0, 16.0], [0.95, 0.05, 0.95, 1.0])],
+        ),
+    ];
+
+    for (idx, insts) in frames.iter().enumerate() {
+        let scene = Scene::new(insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        let painted = painter
+            .paint(&scene, &mut Target::new(&mut buf, size.0, size.1))
+            .expect("partial-damage paint must succeed");
+        if idx > 0 {
+            assert!(
+                painted.dirty_tiles < painted.tiles,
+                "frame {idx}: disjoint blur column should stay clean (dirty={}, total={})",
+                painted.dirty_tiles,
+                painted.tiles,
+            );
+            assert_eq!(
+                painted.dirty_tiles, 10,
+                "frame {idx}: expected cols 0..=4 (5x2 = 10 tiles) dirty",
+            );
+        }
+        assert_eq!(
+            buf,
+            full_frame(insts, size),
+            "frame {idx}: forward cascading BackdropBlur partial render drifted from full frame",
+        );
+    }
+}
+
+#[test]
+fn cascading_backdrop_blurs_reverse_damage_matches_full_frame() {
+    let size = (512u32, 64u32);
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(2);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+
+    let frames = [
+        cascading_scene(
+            ([8.0, 14.0, 20.0, 20.0], [0.95, 0.95, 0.10, 1.0]),
+            ([140.0, 16.0, 18.0, 18.0], [0.20, 0.20, 0.90, 1.0]),
+            ([270.0, 12.0, 20.0, 20.0], [0.90, 0.10, 0.85, 1.0]),
+            &[],
+        ),
+        // Non-recolour change in col 4 (under Blur C only): must propagate C -> B -> A.
+        cascading_scene(
+            ([8.0, 14.0, 20.0, 20.0], [0.95, 0.95, 0.10, 1.0]),
+            ([140.0, 16.0, 18.0, 18.0], [0.20, 0.20, 0.90, 1.0]),
+            ([264.0, 28.0, 26.0, 22.0], [0.10, 0.98, 0.30, 1.0]),
+            &[rect([290.0, 4.0, 14.0, 14.0], [1.0, 1.0, 1.0, 1.0])],
+        ),
+        cascading_scene(
+            ([8.0, 14.0, 20.0, 20.0], [0.95, 0.95, 0.10, 1.0]),
+            ([140.0, 16.0, 18.0, 18.0], [0.20, 0.20, 0.90, 1.0]),
+            ([276.0, 6.0, 18.0, 42.0], [0.02, 0.02, 0.02, 1.0]),
+            &[],
+        ),
+    ];
+
+    for (idx, insts) in frames.iter().enumerate() {
+        let scene = Scene::new(insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        let painted = painter
+            .paint(&scene, &mut Target::new(&mut buf, size.0, size.1))
+            .expect("partial-damage paint must succeed");
+        if idx > 0 {
+            assert_eq!(
+                painted.dirty_tiles, 10,
+                "frame {idx}: reverse cascade must dirty cols 0..=4 (10 tiles) and keep col 5 + D clean",
+            );
+        }
+        assert_eq!(
+            buf,
+            full_frame(insts, size),
+            "frame {idx}: reverse cascading BackdropBlur partial render drifted from full frame",
+        );
+    }
+}
+
+#[test]
+fn cascading_backdrop_blurs_recoloured_fast_path_matches_full_frame() {
+    let size = (512u32, 64u32);
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(2);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+
+    let left = [10.0, 14.0, 20.0, 20.0];
+    let mid = [142.0, 18.0, 18.0, 18.0];
+    let right = [272.0, 16.0, 20.0, 20.0];
+
+    let frames = [
+        cascading_scene((left, [0.95, 0.95, 0.10, 1.0]), (mid, [0.20, 0.20, 0.90, 1.0]), (right, [0.90, 0.10, 0.85, 1.0]), &[]),
+        // Reverse trigger in recoloured() fast path (col 4 under Blur C -> B -> A).
+        cascading_scene((left, [0.95, 0.95, 0.10, 1.0]), (mid, [0.20, 0.20, 0.90, 1.0]), (right, [0.05, 0.95, 0.15, 1.0]), &[]),
+        // Forward trigger in recoloured() fast path (col 0 under Blur A -> B -> C).
+        cascading_scene((left, [0.05, 0.15, 0.98, 1.0]), (mid, [0.20, 0.20, 0.90, 1.0]), (right, [0.05, 0.95, 0.15, 1.0]), &[]),
+        // Middle trigger in recoloured() fast path (col 2 under Blur B -> A and C).
+        cascading_scene((left, [0.05, 0.15, 0.98, 1.0]), (mid, [0.98, 0.98, 0.98, 1.0]), (right, [0.05, 0.95, 0.15, 1.0]), &[]),
+        // Second reverse trigger to catch any compounding drift in recoloured().
+        cascading_scene((left, [0.05, 0.15, 0.98, 1.0]), (mid, [0.98, 0.98, 0.98, 1.0]), (right, [0.02, 0.02, 0.02, 1.0]), &[]),
+    ];
+
+    for (idx, insts) in frames.iter().enumerate() {
+        let scene = Scene::new(insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        let painted = painter
+            .paint(&scene, &mut Target::new(&mut buf, size.0, size.1))
+            .expect("paint must succeed");
+        if idx > 0 {
+            assert_eq!(painted.report.binned, 0, "frame {idx}: expected recoloured() fast path");
+            assert_eq!(painted.dirty_tiles, 10, "frame {idx}: expected cols 0..=4 (10 tiles) dirty");
+        }
+        assert_eq!(
+            buf,
+            full_frame(insts, size),
+            "frame {idx}: recoloured() cascading BackdropBlur drifted from full frame",
+        );
+    }
+}
+
+#[test]
+fn two_backdrop_blurs_region_overlap_and_exact_tile_boundary_match_full_frame() {
+    let size = (256u32, 64u32);
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(2);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+
+    // Blur B has sigma = 4.0 -> reach = 14.0, rect.x0 = 78.0 -> rec.region[0] = 64.0 (exact tile
+    // boundary between col 0 and col 1). Its first down-pass bilinear clamp samples pixel x = 63
+    // in col 0 with weight 0.5. Blur A sits in col 0 ([4..50], region [0..64]), completely
+    // disjoint from Blur B's unpadded region, and `edge_strip` is clipped strictly to col 0 so
+    // only the 1 px bilinear border couples col 0 and col 1.
+    let make_scene = |edge_color: [f32; 4], blur_a_width: f32, extra_right: Option<Instance>| {
+        let mut out = vec![
+            rect_clipped([0.0, 0.0, 64.0, 64.0], [0.18, 0.18, 0.22, 1.0], [0.0, 0.0, 64.0, 64.0]),
+            rect_clipped([48.0, 0.0, 16.0, 64.0], edge_color, [0.0, 0.0, 64.0, 64.0]),
+            rect([64.0, 0.0, 64.0, 64.0], [0.10, 0.25, 0.85, 1.0]),
+            rect([128.0, 0.0, 128.0, 64.0], [0.85, 0.70, 0.12, 1.0]),
+            blur([4.0, 8.0, blur_a_width, 48.0], 4.0, 0.92),
+            rect([4.0, 8.0, blur_a_width, 48.0], [0.35, 0.05, 0.30, 0.45]),
+            blur([78.0, 8.0, 44.0, 48.0], 4.0, 0.92),
+            rect([78.0, 8.0, 44.0, 48.0], [0.05, 0.35, 0.25, 0.45]),
+        ];
+        if let Some(inst) = extra_right {
+            out.insert(4, inst);
+        }
+        out
+    };
+
+    // f1 -> f2: recolour strip strictly in col 0 touching pixel x = 63 against Blur B's x = 64 edge.
+    let f1 = make_scene([0.95, 0.12, 0.10, 1.0], 46.0, None);
+    let f2 = make_scene([0.10, 0.95, 0.18, 1.0], 46.0, None);
+    // f3: disjoint bounds ([4..60] vs [78..122]) whose dilated regions overlap ([0..74] vs [64..136]).
+    let f3 = make_scene([0.10, 0.95, 0.18, 1.0], 56.0, Some(rect([96.0, 12.0, 20.0, 20.0], [1.0, 0.2, 0.0, 1.0])));
+
+    for (idx, insts) in [&f1, &f2, &f3].into_iter().enumerate() {
+        let scene = Scene::new(insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        painter
+            .paint(&scene, &mut Target::new(&mut buf, size.0, size.1))
+            .expect("paint must succeed");
+        assert_eq!(
+            buf,
+            full_frame(insts, size),
+            "frame {idx}: tile-boundary adjacent BackdropBlur drifted from full frame",
+        );
+    }
+}
+
+#[test]
+fn scroll_shift_straddling_overlapping_backdrop_blurs_matches_full_frame() {
+    let size = (384u32, 320u32); // 6x10 = 60 tiles
+    let clip = [0.0, 0.0, 256.0, 320.0];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(2);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+
+    let make_scene = |scroll_y: f32| {
+        let mut out = vec![
+            rect([0.0, 0.0, 384.0, 320.0], [0.12, 0.14, 0.18, 1.0]),
+        ];
+        // Scrolling rows inside x = 0..192 (leaving x = 192..256 uniform under Blur A so A's
+        // hash inside the scroll clip stays unchanged while `touched(s, t)` still dirties it).
+        for row in 0..16 {
+            let y = row as f32 * 24.0 + scroll_y;
+            let shade = if row % 2 == 0 { [0.85, 0.22, 0.18, 1.0] } else { [0.18, 0.72, 0.85, 1.0] };
+            out.push(rect_clipped([8.0, y, 160.0, 16.0], shade, clip));
+        }
+        // High-contrast static stripes behind the right-side overlapping frosted panels.
+        for x in (256..384).step_by(8) {
+            let fill = if (x / 8) % 2 == 0 { [0.92, 0.82, 0.12, 1.0] } else { [0.14, 0.20, 0.82, 1.0] };
+            out.push(rect([x as f32, 64.0, 8.0, 128.0], fill));
+        }
+        // Blur A straddles the scroll clip right edge (x = 256) and overlaps Blur B outside it.
+        out.push(blur([236.0, 80.0, 64.0, 80.0], 6.0, 0.90));
+        out.push(rect([236.0, 80.0, 64.0, 80.0], [0.35, 0.10, 0.10, 0.45]));
+        out.push(blur([288.0, 80.0, 72.0, 80.0], 6.0, 0.90));
+        out.push(rect([288.0, 80.0, 72.0, 80.0], [0.10, 0.10, 0.35, 0.45]));
+        out
+    };
+
+    for (idx, sy) in [0.0f32, -32.0, -64.0, -32.0].into_iter().enumerate() {
+        let insts = make_scene(sy);
+        let scene = Scene::new(&insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        painter
+            .paint(&scene, &mut Target::new(&mut buf, size.0, size.1))
+            .expect("scroll paint must succeed");
+        assert_eq!(
+            buf,
+            full_frame(&insts, size),
+            "frame {idx}: scroll straddling overlapping BackdropBlurs drifted from full frame",
+        );
+    }
+}
+
+#[test]
+fn propagate_blur_damage_handles_reverse_chain_and_preserves_disjoint_blurs() {
+    let size = (512u32, 32u32); // 8x1 tiles
+    let insts = [
+        blur([8.0, 4.0, 96.0, 24.0], 6.0, 1.0),    // cols 0..=1
+        blur([100.0, 4.0, 96.0, 24.0], 6.0, 1.0),  // cols 1..=3
+        blur([192.0, 4.0, 96.0, 24.0], 6.0, 1.0),  // cols 2..=4
+        blur([408.0, 4.0, 80.0, 24.0], 6.0, 1.0),  // cols 6..=7
+    ];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = Scene::new(&insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+    let bins = Bins::of(&scene);
+    assert_eq!((bins.cols, bins.rows), (512 / TILE_W, 32 / TILE_H));
+
+    // Clean mask stays clean.
+    let mut dirty = vec![false; bins.tile_count()];
+    propagate_blur_damage(&bins, &mut dirty);
+    assert!(dirty.iter().all(|&d| !d));
+
+    // Single dirty tile at tail of reverse chain expands cols 0..=4 only.
+    dirty[4] = true;
+    propagate_blur_damage(&bins, &mut dirty);
+    assert_eq!(dirty, vec![true, true, true, true, true, false, false, false]);
+
+    // Empty blurs list is a no-op.
+    let empty_scene = Scene::new(&[], &atlas, &images, size, CLEAR).srgb_blend(true);
+    let empty_bins = Bins::of(&empty_scene);
+    let mut single = vec![false, true, false, false, false, false, false, false];
+    propagate_blur_damage(&empty_bins, &mut single);
+    assert_eq!(single, vec![false, true, false, false, false, false, false, false]);
+}
