@@ -70,7 +70,7 @@ pub(crate) fn power_poll_due(last_check: Option<Instant>, now: Instant) -> bool 
 }
 
 #[cfg(test)]
-pub(crate) use crate::window::frame_cap::{STEERED_IDLE, STEERED_RUN_GAP, STEERED_RUN_MAX, SteeredRun};
+pub(crate) use crate::window::frame_cap::{STEERED_IDLE, SteeredRun};
 pub(crate) use crate::window::frame_cap::{Steering, SteeringEvent, step_steering};
 
 /// How long a running display link coasts after a visible window settles idle before stopping.

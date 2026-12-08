@@ -21,7 +21,7 @@ use crate::window::state::{Life, ReopenState, Rest};
 use crate::window::{WakeEvent, WakeGate};
 use crate::windows::{WindowOptions, WindowSpec};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 use super::PacingConfig;
 use super::app::{TypedWindowApp, WindowApp};
 use super::{Host, SpecGeometry, any_host, gpu_loss, setup_waker, window_script};
