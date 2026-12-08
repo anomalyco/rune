@@ -468,11 +468,19 @@ fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_sl
     let _ = text.animated_icon_quad(&ANIM_ICON, (24, 24.0), [0.0, 0.0], crate::Facing::Upright, 0.0, 0.0, 1);
     assert_eq!(text.animated_icons.slot_count(), 1);
     let anim_before = text.animated_icons.gauge_bytes();
-    assert!(anim_before > 0);
+    if procwatch::gauges_enabled() {
+        assert!(anim_before > 0);
+    }
+
+    // Active (used) slot survives soft trim_unused() (trim(true)).
+    text.trim_unused();
+    assert_eq!(text.animated_icons.slot_count(), 1, "trim(true) retains active used slot");
 
     text.begin_frame();
     text.rest();
     assert_eq!(text.animated_icons.slot_count(), 0, "rest() drops unused animated icon slots");
-    assert!(text.animated_icons.gauge_bytes() < anim_before, "animated icon gauge shrinks after rest()");
+    if procwatch::gauges_enabled() {
+        assert!(text.animated_icons.gauge_bytes() < anim_before, "animated icon gauge shrinks after rest()");
+    }
     assert!(text.has_animated_icons(), "compiled plan stays cached for IconKind classification");
 }

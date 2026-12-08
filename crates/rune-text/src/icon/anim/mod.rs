@@ -119,7 +119,11 @@ pub(crate) struct AnimatedIcons {
 impl AnimatedIcons {
     #[inline]
     fn sync_gauge(&mut self) {
-        let scratch = self.scratch_cov.capacity() + self.scratch_probe_cov.capacity() + self.scratch_buf.capacity() + self.scratch_layers.bytes();
+        if !procwatch::gauges_enabled() { return; }
+        let ov = self.scratch_overrides.capacity() * std::mem::size_of::<NodeOverrides>()
+            + self.scratch_overrides.iter().map(NodeOverrides::heap_bytes).sum::<usize>();
+        let sc = self.scratch_scopes.capacity() * std::mem::size_of::<RenderScope>();
+        let scratch = self.scratch_cov.capacity() + self.scratch_probe_cov.capacity() + self.scratch_buf.capacity() + self.scratch_layers.bytes() + ov + sc;
         self.gauge.set(self.plan_bytes.saturating_add(self.cov_bytes).saturating_add(scratch));
     }
 
@@ -137,6 +141,7 @@ impl AnimatedIcons {
         (self.slots, self.cov_bytes) = (FxMap::default(), 0);
         (self.scratch_cov, self.scratch_probe_cov, self.scratch_buf) = (Vec::new(), Vec::new(), Vec::new());
         self.scratch_layers.trim();
+        (self.scratch_overrides, self.scratch_scopes) = (Vec::new(), Vec::new());
         self.sync_gauge();
     }
 
@@ -577,6 +582,7 @@ impl AnimatedIcons {
         let eval = self.eval_into_scratch(
             key, icon_ptr, px, snapped_size, facing, stroke_scale, rate, t, sample_t, hold_end, advancing, input,
         )?;
+        self.sync_gauge();
         let state = eval.state;
 
         if self.slots.contains_key(&key) {
@@ -717,6 +723,7 @@ impl AnimatedIcons {
         let eval = self.eval_into_scratch(
             key, icon_ptr, px, snapped_size, facing, stroke_scale, rate, t, sample_t, hold_end, advancing, input,
         )?;
+        self.sync_gauge();
         let state = eval.state;
         let upload_gen = atlas.upload_gen();
 
@@ -812,7 +819,6 @@ impl AnimatedIcons {
             entry.last_cov.resize(self.scratch_cov.len(), 0);
         }
         entry.last_cov.copy_from_slice(&self.scratch_cov);
-        self.sync_gauge();
         Some(())
     }
 }

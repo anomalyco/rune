@@ -26,6 +26,7 @@ fn into_owned_family(f: FontFamilyName<'_>) -> FontFamilyName<'static> {
 }
 
 /// Base family stack returned for a single shaping call without allocating on cache hits.
+#[derive(Clone)]
 pub(crate) enum FamilyStack {
     Shared(Rc<[FontFamilyName<'static>]>),
     Owned(Vec<FontFamilyName<'static>>),
@@ -336,7 +337,13 @@ impl TextSystem {
                 }
             }
         };
-        let mono = has_mono_span.then(|| get_mono(self));
+        let mono = if !has_mono_span {
+            None
+        } else if family == Family::Mono {
+            Some(primary.clone())
+        } else {
+            Some(get_mono(self))
+        };
         (primary, mono)
     }
 

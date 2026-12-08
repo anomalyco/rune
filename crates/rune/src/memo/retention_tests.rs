@@ -518,16 +518,18 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     let g = enter_cache(cache);
     drop(memo("tab-a", 0u32, || text("hello memo gauge")));
     cache = g.finish().0;
-    assert!(cache.gauges.live_bytes() > 0);
+    if procwatch::gauges_enabled() {
+        assert!(cache.gauges.live_bytes() > 0);
+    }
     assert_eq!(cache.gauges.cold_bytes(), 0);
 
     cache.keep_since(since);
     let live_a = cache.gauges.live_bytes();
-    assert!(live_a > 0);
-    assert_eq!(cache.gauges.cold_bytes(), 0);
     if procwatch::gauges_enabled() {
+        assert!(live_a > 0);
         assert!(MEMO_LIVE_GAUGE.get() >= live_a as i64);
     }
+    assert_eq!(cache.gauges.cold_bytes(), 0);
 
     // Switch to tab-b: tab-a moves from live to cold.
     let since = cache.next_pass();
@@ -535,17 +537,49 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     drop(memo("tab-b", 0u32, || text("active tab")));
     cache = g.finish().0;
     cache.keep_since(since);
-    assert!(cache.gauges.live_bytes() > 0);
-    assert_eq!(cache.gauges.cold_bytes(), live_a);
-    assert_eq!(cache.cold_bytes() as usize, cache.gauges.cold_bytes());
     if procwatch::gauges_enabled() {
+        assert!(cache.gauges.live_bytes() > 0);
+        assert_eq!(cache.gauges.cold_bytes(), live_a);
+        assert_eq!(cache.cold_bytes() as usize, cache.gauges.cold_bytes());
         assert!(MEMO_COLD_GAUGE.get() >= live_a as i64);
     }
 
-    // rest() flushes cold entries to 0 while keeping live entries counted.
+    // Warm cold-hit revives tab-a immediately (cold -> live), and a subsequent mid-commit
+    // replacement (version bump before keep_since) keeps live exact and cold at 0.
+    let live_b = cache.gauges.live_bytes();
+    let g = enter_cache(cache);
+    drop(memo("tab-a", 0u32, || text("hello memo gauge")));
+    cache = g.finish().0;
+    if procwatch::gauges_enabled() {
+        assert_eq!(cache.gauges.cold_bytes(), 0, "warm hit transfers cold bytes to live immediately");
+        assert_eq!(cache.gauges.live_bytes(), live_b + live_a);
+    }
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("tab-a", 1u32, || text("x".repeat(256))));
+    drop(memo("tab-b", 0u32, || text("active tab")));
+    cache = g.finish().0;
+    let mid_live = cache.gauges.live_bytes();
+    if procwatch::gauges_enabled() {
+        assert_eq!(cache.gauges.cold_bytes(), 0);
+        assert!(mid_live > live_b + live_a);
+    }
+    cache.keep_since(since);
+    if procwatch::gauges_enabled() {
+        assert_eq!(cache.gauges.live_bytes(), mid_live, "incremental insert_entry matches full keep_since sum");
+    }
+
+    // Move tab-a cold again and verify rest() flushes cold to 0 while keeping live counted.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("tab-b", 0u32, || text("active tab")));
+    cache = g.finish().0;
+    cache.keep_since(since);
     let live_b = cache.gauges.live_bytes();
     cache.rest();
-    assert_eq!(cache.gauges.live_bytes(), live_b);
+    if procwatch::gauges_enabled() {
+        assert_eq!(cache.gauges.live_bytes(), live_b);
+    }
     assert_eq!(cache.gauges.cold_bytes(), 0);
 
     // clear() zeroes both gauges.

@@ -867,5 +867,6 @@ fn a11y_gauge_tracks_activation_and_releases_on_drop() {
         assert!(leased > 0, "activated A11yTree reports positive rune.runtime.a11y bytes");
         assert!(procwatch::gauges().iter().any(|&(name, bytes)| name == "rune.runtime.a11y" && bytes >= leased as i64));
     }
-    drop(rt);
+    rt.a11y_deactivate();
+    assert!(rt.core().host.a11y().is_none(), "a11y_deactivate drops A11yTree and releases its lease");
 }

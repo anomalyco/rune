@@ -603,7 +603,7 @@ impl RuntimeCore {
             tree.sub_stack = sub_stack;
             TreeUpdate { nodes: out, tree: full.then(|| self.a11y_info()), tree_id: TreeId::ROOT, focus }
         };
-        if !focus_only && let Some(tree) = self.host.a11y_mut() { tree.sync_gauge(); }
+        if !focus_only && !scrolled_only && let Some(tree) = self.host.a11y_mut() { tree.sync_gauge(); }
         #[cfg(test)]
         self.a11y_check_sent();
         Some(update)

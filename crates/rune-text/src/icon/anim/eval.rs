@@ -116,6 +116,11 @@ pub(super) struct NodeOverrides {
 }
 
 impl NodeOverrides {
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.transforms.capacity() * std::mem::size_of::<(Transform, bool)>()
+    }
+
     fn clear(&mut self) {
         if self.has_any {
             self.nums = [None; 18];
