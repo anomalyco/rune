@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ansi_log;
 mod budget;
 mod chart;
 pub mod code_editor;
@@ -44,6 +45,17 @@ mod tokens;
 mod tree;
 pub mod zoom_pan;
 
+pub use ansi_log::AnsiColor;
+pub use ansi_log::AnsiLine;
+pub use ansi_log::AnsiLog;
+pub use ansi_log::AnsiLogView;
+pub use ansi_log::AnsiMatch;
+pub use ansi_log::AnsiPalette;
+pub use ansi_log::AnsiResolved;
+pub use ansi_log::AnsiRun;
+pub use ansi_log::AnsiStyle;
+pub use ansi_log::AnsiUnderline;
+pub use ansi_log::LogView;
 pub use chart::BarChart;
 pub use chart::LineChart;
 pub use code_editor::CodeEditor;
