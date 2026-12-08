@@ -415,6 +415,31 @@ pub enum TextFlow<'a> {
     Paragraphs(&'a ParagraphLayout),
 }
 
+impl TextFlow<'_> {
+    /// First visual line's alphabetic baseline offset from the layout's top edge in device px
+    /// (`parley::LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
+    #[doc(hidden)]
+    pub fn first_baseline(self) -> Option<f32> {
+        let b = match self {
+            TextFlow::Single(l) => l.get(0).map(|line| line.metrics().baseline),
+            TextFlow::Columns(c) => match c.columns.first() {
+                Some(col) => c.layout.get(col.lines.start).map(|line| line.metrics().baseline + col.y_offset),
+                None => c.layout.get(0).map(|line| line.metrics().baseline),
+            },
+            TextFlow::Paragraphs(p) => {
+                let first = p.paragraphs.first()?;
+                let base = if !first.shaped || first.start == first.end {
+                    p.blank_box[0]
+                } else {
+                    first.layout.get(0).map_or(p.blank_box[0], |line| line.metrics().baseline)
+                };
+                Some(first.y + base)
+            }
+        }?;
+        b.is_finite().then_some(b)
+    }
+}
+
 /// Where a point lands in a text.
 pub struct Hit {
     pub index: usize,

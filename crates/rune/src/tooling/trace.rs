@@ -509,6 +509,7 @@ fn shadow_json(s: &crate::el::Shadow) -> Value {
 pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
     let videos = rt.tree.videos();
     let shadows = rt.presented_shadows_by_path();
+    let baselines = rt.presented_baselines_by_path();
     // The pointer's shape (`Runtime::cursor`) and the element it is read from.
     let cursor = rt.cursor().css_name();
     let cursor_path = rt.cursor_path();
@@ -589,6 +590,9 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             }
             if let Some(sz) = e.text_size && !secure {
                 v["textSize"] = sz.map(r2).to_vec().into();
+            }
+            if let Some(&b) = baselines.get(&e.path) && !secure {
+                v["baseline"] = r2(e.rect[1] + b * e.scale).into();
             }
             if e.truncate {
                 v["truncate"] = true.into();

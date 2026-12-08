@@ -677,6 +677,29 @@ impl RuntimeCore {
         }).collect()
     }
 
+    /// Unscaled local first-baseline offset (layout points from the element's top border edge)
+    /// for each presented node that produced one, keyed by element path, for `--tree` JSON.
+    pub(crate) fn presented_baselines_by_path(&self) -> HashMap<String, f32> {
+        let s = self.env.scale;
+        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+            self.scene.presented(n.id)?;
+            let mounted = self.commit.layout.mounted_node_index(n.id.0) == Some(i);
+            let local_b = mounted
+                .then(|| self.commit.layout.first_baseline(n.taffy))
+                .flatten()
+                .or_else(|| {
+                    let spec = n.text.as_deref()?;
+                    let flow = n.text_layout.as_ref()?.view();
+                    let base_px = flow.first_baseline()?;
+                    let th = commit::text_layout::text_height(spec, flow, s) / s;
+                    let oy = commit::text_layout::text_y(spec, n.inset[1], n.local.h - n.inset[3], th);
+                    let b = oy + base_px / s;
+                    b.is_finite().then_some(b)
+                })?;
+            Some((n.path.clone(), local_b))
+        }).collect()
+    }
+
     pub fn presented_pose(&self, key: &str) -> Option<Pose> {
         let i = self.presented_index(key)?;
         let n = &self.tree.nodes[i];

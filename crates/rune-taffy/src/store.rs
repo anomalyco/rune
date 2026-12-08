@@ -523,6 +523,13 @@ impl LayoutStore {
         self.slots[id.0 as usize].box_layout
     }
 
+    /// First baseline offset from `id`'s top border edge in layout points, when the most recent
+    /// `PerformLayout` produced one (a text leaf or a container with an in-flow baseline).
+    #[inline(always)]
+    pub fn first_baseline(&self, id: SlotId) -> Option<f32> {
+        self.slots[id.0 as usize].cache.final_first_baseline()
+    }
+
     /// Returns the index in the current commit's `nodes` slice for `key`, if mounted this commit.
     #[inline]
     pub fn mounted_node_index(&self, key: u64) -> Option<usize> {
@@ -640,5 +647,34 @@ mod store_tests {
 
         let nonzero = LayoutStore::with_capacity(8);
         assert!(nonzero.child_scratch.capacity() >= 64);
+    }
+
+    #[test]
+    fn first_baseline_reads_cached_perform_layout_entry() {
+        use taffy::geometry::Size;
+        use taffy::style::AvailableSpace;
+        use taffy::tree::{Baselines, LayoutOutput};
+        use crate::style::CompactStyle;
+
+        let mut store = LayoutStore::new();
+        store.begin_commit();
+        let mark = store.begin_children();
+        let (mut root, _) = store.sync_node(1, 0, CompactStyle::default(), Some(7), false, mark, false);
+        store.end_commit(&mut root, |_, _| {});
+        assert_eq!(store.first_baseline(root), None);
+
+        let room = Size {
+            width: AvailableSpace::MaxContent,
+            height: AvailableSpace::MaxContent,
+        };
+        store.compute_layout(root, room, |_, _, _| {
+            let mut out = LayoutOutput::from_outer_size(Size { width: 40.0, height: 20.0 });
+            out.baselines = Baselines::from_first(Some(14.5));
+            out
+        });
+        assert_eq!(store.first_baseline(root), Some(14.5));
+
+        store.mark_all_dirty();
+        assert_eq!(store.first_baseline(root), None);
     }
 }
