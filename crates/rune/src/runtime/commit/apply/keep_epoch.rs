@@ -90,29 +90,27 @@ fn same_text_help(a: &crate::el::TextHelp, b: &crate::el::TextHelp) -> bool {
         && a.delay.map(f64::to_bits) == b.delay.map(f64::to_bits)
 }
 
-fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::Cold<crate::el::TextCold>) -> bool {
+fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::Cold<crate::el::TextRare>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
         return a.live.is_none();
     }
-    let crate::el::TextCold {
-        source,
-        live,
+    let crate::el::TextRare {
+        source, live,
         #[cfg(debug_assertions)]
         live_source: _,
-        positioned, links, helps, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
-        caret, caret_style, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
-        text_indent, hanging_indent, line_layouts, align_y, fade_em, middle_truncate, strikes, double_strikes,
-        double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements, source_uncopied, a11y_replacements, source_a11y_replacements,
-        span_styles, font_features, mono_tab_columns, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
+        positioned, links, helps, on_link, on_link_secondary, on_link_hover, advance_in,
+        caret, caret_style, selection_style, uncopied, rings,
+        hanging_indent, line_layouts, middle_truncate, strikes, double_strikes,
+        double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements,
+        source_uncopied, a11y_replacements, source_a11y_replacements,
+        span_styles, font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
-        text_stroke, text_shadows, code_block_style, text_gradient, secure_revealed,
+        text_stroke, text_shadows, code_block_style, text_gradient,
     } = &**b;
     // LiveText and run-measured cells never preserve epochs across rebuilds.
     opt_box_eq(&a.source, source)
-        && a.live.is_none()
-        && live.is_none()
-        && a.advance_in.is_none()
-        && advance_in.is_none()
+        && a.live.is_none() && live.is_none()
+        && a.advance_in.is_none() && advance_in.is_none()
         && match (&a.positioned, positioned) {
             (None, None) => true,
             (Some(pa), Some(pb)) => pa.id() == pb.id() && pa.view_box_size() == pb.view_box_size(),
@@ -124,22 +122,14 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.on_link.is_some() == on_link.is_some()
         && a.on_link_secondary.is_some() == on_link_secondary.is_some()
         && a.on_link_hover.is_some() == on_link_hover.is_some()
-        && a.link_cursor == *link_cursor
         && a.caret == *caret
         && a.caret_style.map(crate::CaretStyle::bits) == caret_style.map(crate::CaretStyle::bits)
-        && a.selection == *selection
         && a.selection_style == *selection_style
         && a.uncopied == *uncopied
-        && a.copy_breaks == *copy_breaks
-        && a.copy_prefix == *copy_prefix
         && a.rings == *rings
-        && a.span_radius.to_bits() == span_radius.to_bits()
-        && a.text_indent.to_bits() == text_indent.to_bits()
         && a.hanging_indent == *hanging_indent
         && a.line_layouts.len() == line_layouts.len()
         && a.line_layouts.iter().zip(line_layouts).all(|(x, y)| x.hash_bits() == y.hash_bits())
-        && a.align_y == *align_y
-        && a.fade_em.to_bits() == fade_em.to_bits()
         && a.middle_truncate == *middle_truncate
         && a.strikes == *strikes
         && a.double_strikes == *double_strikes
@@ -155,7 +145,6 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.source_a11y_replacements == *source_a11y_replacements
         && a.span_styles == *span_styles
         && a.font_features == *font_features
-        && a.mono_tab_columns == *mono_tab_columns
         && a.line_height_mode == *line_height_mode
         && a.text_columns.hash_bits() == text_columns.hash_bits()
         && a.inline_boxes == *inline_boxes
@@ -175,7 +164,27 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.text_shadows == *text_shadows
         && a.code_block_style == *code_block_style
         && opt_box_eq(&a.text_gradient, text_gradient)
+}
+
+fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::Cold<crate::el::TextCold>) -> bool {
+    if crate::cold::Cold::ptr_eq(a, b) {
+        return a.live.is_none();
+    }
+    let crate::el::TextCold {
+        rare, selection, copy_prefix, span_radius, text_indent, fade_em,
+        copy_breaks, align_y, mono_tab_columns, link_cursor, secure_revealed,
+    } = &**b;
+    a.selection == *selection
+        && a.copy_prefix == *copy_prefix
+        && a.span_radius.to_bits() == span_radius.to_bits()
+        && a.text_indent.to_bits() == text_indent.to_bits()
+        && a.fade_em.to_bits() == fade_em.to_bits()
+        && a.copy_breaks == *copy_breaks
+        && a.align_y == *align_y
+        && a.mono_tab_columns == *mono_tab_columns
+        && a.link_cursor == *link_cursor
         && a.secure_revealed == *secure_revealed
+        && same_text_rare(&a.rare, rare)
 }
 
 fn same_text_spec(a: &crate::cold::SharedBox<TextSpec>, b: &crate::cold::SharedBox<TextSpec>) -> bool {

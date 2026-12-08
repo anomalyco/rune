@@ -302,21 +302,20 @@ pub(super) fn prepare_window_render(
         // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).
         let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
-        let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(&rt.instances, p, size, rt.clear_color(), swap, atlas) {
+        let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, rt.clear_color(), swap, atlas) {
             Ok(()) => true,
             Err(why) => { profile.set_loop_why(why); false }
         });
         let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
             match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
-                Ok(rects) => Some((p, rects)),
+                Ok(rects) => Some(rects),
                 Err(why) => { profile.set_loop_why(why); None }
             }
         });
-        if let Some((p, present)) = armed {
-            l.damage.patched(&rt.instances, p);
+        if let Some(present) = armed {
             (Some(present), None)
         } else {
-            match l.damage.plan(&rt.instances, size, rt.clear_color(), swap, atlas, whole.is_none()) {
+            match l.damage.plan(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, whole.is_none()) {
                 damage::Plan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
                 damage::Plan::Part { draw, present } => {
                     renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, rt.clear_color(), size, l.config.format, copy_dst);

@@ -1,6 +1,13 @@
 use bytemuck::Zeroable;
-
 use super::*;
+#[derive(Default)] struct TrackedDamage { inner: Damage, last: Option<Vec<Instance>> }
+#[allow(clippy::too_many_arguments)] impl TrackedDamage {
+    fn plan(&mut self, i: &[Instance], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, ip: bool) -> Plan { self.plan_with(i, s, c, sw, a, ip, whole_frames()) }
+    fn plan_with(&mut self, i: &[Instance], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, ip: bool, w: bool) -> Plan { let p = self.inner.plan_with(self.last.as_deref(), i, s, c, sw, a, ip, w); if s.0 > 0 && s.1 > 0 { self.last = Some(i.to_vec()); } p }
+    fn can_patch_loop(&self, i: &[Instance], p: &[u32], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas) -> Result<(), &'static str> { self.inner.can_patch_loop(self.last.as_deref(), i, p, s, c, sw, a) }
+    fn can_patch_loop_with(&self, i: &[Instance], p: &[u32], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, w: bool) -> Result<(), &'static str> { self.inner.can_patch_loop_with(self.last.as_deref(), i, p, s, c, sw, a, w) }
+    fn reset(&mut self) { self.inner.reset(); }
+}
 use crate::render::{KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, NO_CLIP, cpu_boot};
 
 fn old_bounds(i: &Instance, size: (u32, u32)) -> Option<[u32; 4]> {
@@ -177,7 +184,7 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
     let base_instances = [glyph(10.0, [1.0, 1.0, 16.0, 16.0]), caret(30.0)];
 
     // First frame always draws whole and records the baseline atlas state.
-    let mut damage = Damage::default();
+    let mut damage = TrackedDamage::default();
     assert!(matches!(
         damage.plan(&base_instances, size, clear, swap, GlyphAtlas::of(&text.atlas), true),
         Plan::All(_)
@@ -224,7 +231,7 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
     let after_drain = GlyphAtlas::of(&text.atlas);
     assert!(!after_drain.pending_fills && !after_drain.dirty_rows);
 
-    let mut d_before = Damage::default();
+    let mut d_before = TrackedDamage::default();
     let baseline = GlyphAtlas { resets: before_drain.resets, rasterized: before_drain.rasterized - 1, dirty_rows: false, pending_fills: false };
     let _ = d_before.plan(&with_new_glyph, size, clear, swap, baseline, true);
     assert!(
@@ -232,7 +239,7 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
         "pending GPU fills with unchanged instances must redraw whole"
     );
 
-    let mut d_after = Damage::default();
+    let mut d_after = TrackedDamage::default();
     let _ = d_after.plan(&with_new_glyph, size, clear, swap, baseline, true);
     assert!(
         matches!(d_after.plan(&with_new_glyph, size, clear, swap, after_drain, true), Plan::All(_)),
@@ -293,7 +300,7 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
         matches!(damage.plan(&caret_moved, size, clear, swap, after_reset, true), Plan::All(_)),
         "atlas reset with unchanged instances must redraw whole even with dirty cleared"
     );
-    let mut d_reset_partial = Damage::default();
+    let mut d_reset_partial = TrackedDamage::default();
     let before_reset = GlyphAtlas { resets: resets_before, rasterized: rasterized_before, dirty_rows: false, pending_fills: false };
     let _ = d_reset_partial.plan(&caret_moved, size, clear, swap, before_reset, true);
     assert!(
@@ -307,7 +314,7 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
     let icon_b = [glyph(10.0, [20.0, 1.0, 18.0, 18.0])];
     let clean = GlyphAtlas { resets: 3, rasterized: 10, dirty_rows: false, pending_fills: false };
     let icon_dirty = GlyphAtlas { dirty_rows: true, ..clean };
-    let mut d_icon = Damage::default();
+    let mut d_icon = TrackedDamage::default();
     let _ = d_icon.plan(&icon_a, size, clear, swap, clean, true);
     assert!(d_icon.can_patch_loop(&icon_b, &[0], size, clear, swap, icon_dirty).is_ok());
     assert!(d_icon.can_patch_loop(&icon_a, &[0], size, clear, swap, icon_dirty).is_err());
@@ -343,7 +350,7 @@ fn damage_plan_redraws_whole_for_translucent_clear_and_keeps_partial_for_opaque(
 
     // Transparent black clear ([0.0; 4], e.g. transparent windows / active WindowBackdrop):
     // `render::damaged` clears damaged rects with a non-blending pipeline, so partial damage stays active.
-    let mut transparent = Damage::default();
+    let mut transparent = TrackedDamage::default();
     let _ = transparent.plan(&frame1, size, [0.0; 4], swap, atlas, true);
     assert!(
         matches!(transparent.plan(&frame2, size, [0.0; 4], swap, atlas, true), Plan::Part { .. }),
@@ -352,7 +359,7 @@ fn damage_plan_redraws_whole_for_translucent_clear_and_keeps_partial_for_opaque(
 
     // Non-zero translucent clears (0 < alpha < 1 or non-zero RGB with alpha 0) must still draw whole.
     for translucent_clear in [[0.0, 0.0, 0.0, 0.5], [0.1, 0.1, 0.1, 0.0]] {
-        let mut translucent = Damage::default();
+        let mut translucent = TrackedDamage::default();
         let _ = translucent.plan(&frame1, size, translucent_clear, swap, atlas, true);
         assert_eq!(
             translucent.plan(&frame2, size, translucent_clear, swap, atlas, true),
@@ -362,7 +369,7 @@ fn damage_plan_redraws_whole_for_translucent_clear_and_keeps_partial_for_opaque(
     }
 
     // Opaque clear (alpha 1.0): partial damage stays active as before.
-    let mut opaque = Damage::default();
+    let mut opaque = TrackedDamage::default();
     let _ = opaque.plan(&frame1, size, [0.1, 0.1, 0.1, 1.0], swap, atlas, true);
     assert!(
         matches!(opaque.plan(&frame2, size, [0.1, 0.1, 0.1, 1.0], swap, atlas, true), Plan::Part { .. }),
@@ -393,7 +400,7 @@ fn damage_invalidates_on_first_frame_resize_swap_generation_reset_in_place_and_e
     let gen1 = configured_key(key);
     assert!(gen1 > gen0 && generation_for_key(key) == gen1);
 
-    let mut damage = Damage::default();
+    let mut damage = TrackedDamage::default();
     // 1. First frame always draws whole.
     assert!(matches!(damage.plan(&frame_a, size, clear, gen1, atlas, true), Plan::All(_)));
 
@@ -613,23 +620,11 @@ fn whole_frames_env_escape_hatch_disables_window_and_overlay_damage() {
     let size = (200, 80);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let atlas = GlyphAtlas::default();
-    let frame_a = [Instance {
-        rect: [10.0, 10.0, 20.0, 20.0],
-        fill: [1.0, 0.0, 0.0, 1.0],
-        params: [0.0, KIND_RECT, 0.0, 1.0],
-        clip: NO_CLIP,
-        ..Instance::zeroed()
-    }];
-    let frame_b = [Instance {
-        rect: [40.0, 10.0, 20.0, 20.0],
-        fill: [0.0, 1.0, 0.0, 1.0],
-        params: [0.0, KIND_RECT, 0.0, 1.0],
-        clip: NO_CLIP,
-        ..Instance::zeroed()
-    }];
+    let frame_a = [Instance { rect: [10.0, 10.0, 20.0, 20.0], fill: [1.0, 0.0, 0.0, 1.0], params: [0.0, KIND_RECT, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed() }];
+    let frame_b = [Instance { rect: [40.0, 10.0, 20.0, 20.0], fill: [0.0, 1.0, 0.0, 1.0], params: [0.0, KIND_RECT, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed() }];
 
     // Window planner: baseline established, then whole_frames=true forces Plan::All and blocks loop patch.
-    let mut damage = Damage::default();
+    let mut damage = TrackedDamage::default();
     assert!(matches!(damage.plan_with(&frame_a, size, clear, 1, atlas, true, false), Plan::All(_)));
     assert!(matches!(damage.plan_with(&frame_b, size, clear, 1, atlas, true, false), Plan::Part { .. }));
     assert_eq!(damage.plan_with(&frame_a, size, clear, 1, atlas, true, true), Plan::All("whole frames"));
@@ -857,7 +852,7 @@ fn overlay_card_layout_change_bounds_reorder_and_many_to_single_union_rect() {
     // whose matching LayerEnd lives in the common suffix -> single tight union rect; header/footer untouched.
     let frame_a = vec![header, layer_old, card_old, row_a, row_b, Instance::end_layer(), footer];
     let frame_b = vec![header, layer_new, card_new, row_b, row_new, row_a, Instance::end_layer(), footer];
-    let mut damage = Damage::default();
+    let mut damage = TrackedDamage::default();
     let atlas = GlyphAtlas::default();
     assert!(matches!(damage.plan_with(&frame_a, size, [0.0; 4], 1, atlas, true, false), Plan::All(_)));
     match damage.plan_with(&frame_b, size, [0.0; 4], 1, atlas, true, false) {

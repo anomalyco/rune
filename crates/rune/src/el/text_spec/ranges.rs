@@ -158,7 +158,7 @@ impl TextSpec {
             return;
         }
         let len = self.content.len();
-        let cold = &mut *self.cold;
+        let cold = &mut *self.cold.rare;
         for (b, a) in cold.inline_boxes.iter_mut().zip(&cold.inline_anchors) {
             let at = if a.trailing {
                 len
@@ -369,43 +369,44 @@ impl TextCold {
     /// Clears every byte-, line-, or paragraph-indexed vector tied to [`TextSpec::content`]
     /// (`wipe_links` when `wipe_sensitive`, else `links.clear()`).
     pub(crate) fn clear_content_ranges(&mut self, wipe_sensitive: bool) {
+        let Some(r) = self.rare.get_mut_if_some() else { return };
         if wipe_sensitive {
-            crate::el::wipe_links(&mut self.links);
-            wipe_text_helps(&mut self.helps);
+            crate::el::wipe_links(&mut r.links);
+            wipe_text_helps(&mut r.helps);
         } else {
-            self.links.clear();
-            self.helps.clear();
+            r.links.clear();
+            r.helps.clear();
         }
-        self.uncopied.clear();
-        self.rings.clear();
-        self.strikes.clear();
-        self.double_strikes.clear();
-        self.double_underlines.clear();
-        self.overlines.clear();
-        self.span_boxes.clear();
-        self.no_wrap_ranges.clear();
-        self.case_ranges.clear();
-        self.concealed.clear();
+        r.uncopied.clear();
+        r.rings.clear();
+        r.strikes.clear();
+        r.double_strikes.clear();
+        r.double_underlines.clear();
+        r.overlines.clear();
+        r.span_boxes.clear();
+        r.no_wrap_ranges.clear();
+        r.case_ranges.clear();
+        r.concealed.clear();
         if wipe_sensitive {
-            wipe_replacements(&mut self.replacements);
-            wipe_replacements(&mut self.a11y_replacements);
-            wipe_replacements(&mut self.source_a11y_replacements);
+            wipe_replacements(&mut r.replacements);
+            wipe_replacements(&mut r.a11y_replacements);
+            wipe_replacements(&mut r.source_a11y_replacements);
         } else {
-            self.replacements.clear();
-            self.a11y_replacements.clear();
-            self.source_a11y_replacements.clear();
+            r.replacements.clear();
+            r.a11y_replacements.clear();
+            r.source_a11y_replacements.clear();
         }
-        self.source_uncopied.clear();
-        self.span_styles.clear();
-        self.highlights.clear();
-        self.line_fills.clear();
-        self.isolates.clear();
-        self.inline_boxes.clear();
-        self.inline_anchors.clear();
-        self.line_widgets.clear();
-        self.pills.clear();
-        self.blocks.clear();
-        self.soft_breaks.clear();
+        r.source_uncopied.clear();
+        r.span_styles.clear();
+        r.highlights.clear();
+        r.line_fills.clear();
+        r.isolates.clear();
+        r.inline_boxes.clear();
+        r.inline_anchors.clear();
+        r.line_widgets.clear();
+        r.pills.clear();
+        r.blocks.clear();
+        r.soft_breaks.clear();
     }
 }
 
@@ -421,7 +422,7 @@ impl TextSpec {
         for span in &mut self.spans {
             (span.start, span.end) = map_range(span.start, span.end);
         }
-        if let Some(cold) = self.cold.get_mut_if_some() {
+        if let Some(cold) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
             for link in &mut cold.links {
                 (link.start, link.end) = map_range(link.start, link.end);
             }

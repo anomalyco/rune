@@ -547,8 +547,10 @@ impl Renderer {
             self.clear_images();
             self.release_damage_retained();
             self.uploads.give_back_rect();
+            self.uploads.give_back_instances();
         } else {
             self.prune_images(images);
+            self.uploads.shrink_idle();
         }
         self.drop_cached_hit_scratches();
         // The backdrop copies and the blur pyramid: out of sight, or when the last frame read

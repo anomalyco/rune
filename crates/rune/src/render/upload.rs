@@ -24,6 +24,8 @@ pub(super) struct Uploads {
     frame_writes: Option<Staging>,
     /// The instance buffer's contents, so a frame writes only the span that changed.
     instances: Vec<Instance>,
+    /// Whether `instances` holds the last `prepare_ui` frame (false initially, after `prepare`, or after `forget_instances`).
+    ui_instances_valid: bool,
     /// Whether `image_batches`, `effects` and `has_layers` were made from `instances`: false
     /// once the list's length or an instance's `params` change, which can move a batch.
     batched: bool,
@@ -57,7 +59,7 @@ pub(super) struct Uploads {
 
 impl Default for Uploads {
     fn default() -> Uploads {
-        Uploads { staging: None, frame_writes: None, instances: Vec::new(), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), occlusion: occlude::Occlusion::default(),
+        Uploads { staging: None, frame_writes: None, instances: Vec::new(), ui_instances_valid: false, batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(), occlusion: occlude::Occlusion::default(),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -66,6 +68,7 @@ impl Uploads {
     /// Forgets what the instance buffer holds, so the next frame writes and batches it all.
     pub(super) fn forget_instances(&mut self) {
         self.instances.clear();
+        self.ui_instances_valid = false;
         self.batched = false;
         self.held_paint = None;
         self.occlusion.invalidate();
@@ -82,6 +85,15 @@ impl Uploads {
         self.lists = Vec::new();
         self.occlusion.give_back();
     }
+    /// Shrinks excess instance-shadow capacity and releases empty `lists` scratch at visible rest (`give_back(false)`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn shrink_idle(&mut self) {
+        let target = self.instances.len().max(256);
+        if self.instances.capacity() > target.saturating_mul(2) { self.instances.shrink_to(target); }
+        if self.lists.is_empty() { self.lists = Vec::new(); }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn give_back_instances(&mut self) { self.forget_instances(); self.instances = Vec::new(); }
 
     /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -347,6 +359,7 @@ impl Renderer {
             ranges.push(a..all.len() as u32);
         }
         self.prepare(device, queue, atlas, &all, viewport);
+        all.clear();
         self.uploads.lists = all;
         ranges
     }
@@ -373,6 +386,7 @@ impl Renderer {
     ) {
         // A caller may draw these lists into several different formats with draw_range.
         self.prepare_with_precision(device, queue, atlas, instances, viewport, false);
+        self.uploads.ui_instances_valid = false;
     }
 
     /// The default UI pass draws the root into one known target. Its float intermediate layers
@@ -381,6 +395,7 @@ impl Renderer {
         instances: &[Instance], viewport: (u32, u32)) {
         let bytes = self.srgb_blend && matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm);
         self.prepare_with_precision(device, queue, atlas, instances, viewport, bytes);
+        self.uploads.ui_instances_valid = true;
     }
 
     pub(super) fn prepare_with_precision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
@@ -742,6 +757,10 @@ impl Renderer {
         if changed { self.uploads.occlusion.invalidate(); }
     }
 
+    /// The last `prepare_ui` frame's instances, shared with `Damage` to avoid a duplicate copy.
+    pub(crate) fn last_instances(&self) -> Option<&[Instance]> {
+        self.uploads.ui_instances_valid.then_some(&self.uploads.instances[..])
+    }
     /// The instances the buffer holds, when they are paint `paint`'s and `len` of them.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn held_instances(&self, paint: u64, len: usize) -> Option<&[Instance]> {

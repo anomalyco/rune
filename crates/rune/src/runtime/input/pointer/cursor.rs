@@ -353,7 +353,7 @@ impl RuntimeCore {
             // The hand, unless the text names another shape for its links (`El::link_cursor`).
             return self.tree.nodes[i].text.as_ref().and_then(|t| t.cold.link_cursor).unwrap_or(crate::el::Cursor::Pointer);
         }
-        if self.tree.nodes[i].handlers.cursor.is_none()
+        if self.explicit_cursor(i).is_none()
             && let Some(edge) = self.bare_resize_edge(i)
         {
             return edge.cursor();
@@ -425,12 +425,17 @@ impl RuntimeCore {
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some()))
     }
 
-    /// The explicit cursor set on node `i`, ignoring `TextFlags::SELECTABLE_CURSOR` when text
-    /// selection is disabled.
+    /// The explicit cursor set on node `i`, or implicit `Cursor::Text` from
+    /// `TextFlags::SELECTABLE_CURSOR` while text selection is enabled.
     #[inline]
     pub(in crate::runtime) fn explicit_cursor(&self, i: usize) -> Option<crate::el::Cursor> {
         let n = &self.tree.nodes[i];
-        let c = n.handlers.cursor?;
+        let Some(c) = n.handlers.cursor else {
+            let auto = n.text
+                .as_ref()
+                .is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR));
+            return (auto && self.is_selectable(i)).then_some(crate::el::Cursor::Text);
+        };
         if n.text.as_ref().is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR))
             && !self.is_selectable(i)
         {

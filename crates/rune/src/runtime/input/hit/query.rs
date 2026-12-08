@@ -616,7 +616,7 @@ impl RuntimeCore {
                     let has_cursor = !wants_default
                         && std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent)
                             .filter(|&p| p == i || self.is_disabled_control(p))
-                            .any(|p| self.tree.nodes[p].handlers.cursor.is_some());
+                            .any(|p| self.explicit_cursor(p).is_some());
                     if wants_default || has_cursor {
                         cache.entries.push((k as u32, i as u32, true));
                     }

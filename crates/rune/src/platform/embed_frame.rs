@@ -515,7 +515,7 @@ impl EmbedDamage {
         let clear = rt.clear_color();
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());
-        self.armed = match self.damage.plan(&rt.instances, target.size, clear, target.swap, atlas, in_place) {
+        self.armed = match self.damage.plan(renderer.last_instances(), &rt.instances, target.size, clear, target.swap, atlas, in_place) {
             crate::window::damage::Plan::All(_) => false,
             crate::window::damage::Plan::Part { draw, .. } => {
                 renderer.arm_damage_culled(

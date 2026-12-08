@@ -493,10 +493,9 @@ impl PaintKeep {
 
     /// Releases excess capacity in `PaintKeep`'s stale swap buffers and live record arrays at rest
     /// while keeping the last paint's `recs`/`shift`/`pages` intact for the next paint.
-    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize) {
+    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, _live_inst: usize) {
         use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
         let nf = (live_nodes.saturating_mul(2)).max(64);
-        let inf = (live_inst.saturating_mul(2)).max(128);
         shrink_vec(&mut self.recs, nf);
         shrink_vec(&mut self.shift, nf);
         shrink_vec(&mut self.pages, 64);
@@ -506,8 +505,8 @@ impl PaintKeep {
         shrink_clear(&mut self.prev_shift, nf);
         shrink_clear(&mut self.prev_pages, 64);
         shrink_clear(&mut self.prev_images, 64);
-        shrink_clear(&mut self.instances, inf);
-        shrink_clear(&mut self.marks, inf);
+        shrink_clear(&mut self.instances, 256);
+        shrink_clear(&mut self.marks, 256);
         shrink_clear(&mut self.hits, nf);
         shrink_clear(&mut self.wheel, nf);
         shrink_clear(&mut self.overlay, 32);

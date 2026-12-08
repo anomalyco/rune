@@ -449,7 +449,7 @@ pub(super) fn prepare_gpu_frame(
     let in_place = in_place && rt.surfaces.is_empty();
     let cycle_ok = tick
         && in_place
-        && side.damage.can_patch_loop(&rt.instances, &slots, size, rt.clear_color(), swap, atlas).is_ok();
+        && side.damage.can_patch_loop(side.renderer.last_instances(), &rt.instances, &slots, size, rt.clear_color(), swap, atlas).is_ok();
     let armed_cycle = cycle_ok
         && side.renderer.arm_cycle(
             &side.gpu.device,
@@ -463,7 +463,6 @@ pub(super) fn prepare_gpu_frame(
             copy_dst,
         ).is_ok();
     let (part, whole_why) = if armed_cycle {
-        side.damage.patched(&rt.instances, &slots);
         let rects = slots.iter().filter_map(|&slot| {
             let [x, y, w, h] = rt.instances.get(slot as usize)?.rect;
             (w > 0.0 && h > 0.0).then(|| [
@@ -475,7 +474,7 @@ pub(super) fn prepare_gpu_frame(
         }).collect();
         (Some(rects), None)
     } else {
-        match side.damage.plan(&rt.instances, size, rt.clear_color(), swap, atlas, in_place) {
+        match side.damage.plan(side.renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, in_place) {
             crate::window::damage::Plan::All(why) => {
                 let reason = if images_changed {
                     "image"

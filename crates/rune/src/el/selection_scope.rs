@@ -81,7 +81,10 @@ pub(crate) fn apply_selection_off(
     if !t.selectable { return; }
     let t: &mut TextSpec = t;
     t.selectable = false;
-    if t.flags.has(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR) && handlers.cursor == Some(Cursor::Text) {
-        handlers.cursor = None;
+    if t.flags.has(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR) {
+        t.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false);
+        if handlers.cursor == Some(Cursor::Text) {
+            handlers.cursor = None;
+        }
     }
 }
