@@ -147,6 +147,7 @@ impl TextInputState {
             ime_option_as_alt: crate::OptionAsAlt::None,
             ime_purpose: crate::ImePurpose::Normal,
             ime_reset: false,
+            dead_key_reset: false,
             field_tap: false,
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
