@@ -524,7 +524,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
     let (el, states) = if region {
         let scope = crate::tracked::ReadScope::new();
         let el = keyed(build(), key);
-        (el, scope.finish())
+        (el, scope.finish_generational())
     } else {
         let _paused = crate::tracked::Paused::new();
         let el = keyed(build(), key);
@@ -577,8 +577,8 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
         };
         return eprintln!("rune-miss {key} {why}");
     }
-    if let Some(&(id, v)) = reads.states.iter().find(|&&(id, v)| crate::tracked::version(id) != v) {
-        eprintln!("rune-miss {key} state {id} v{v}");
+    if let Some(&(state_key, v)) = reads.states.iter().find(|&&(k, v)| !crate::tracked::key_holds(k, v)) {
+        eprintln!("rune-miss {key} state {} v{}", crate::tracked::key_slot(state_key), crate::tracked::key_version(v));
     }
 }
 
