@@ -153,9 +153,9 @@ impl State {
             && matches!(self.surface, Surface::Attached { .. })
     }
 
-    /// Emits a preference effect and wakes the display link when `changed` and attached.
-    fn emit_pref(&mut self, effects: &mut Effects<Effect>, changed: bool, effect: Effect) {
-        if changed && matches!(self.surface, Surface::Attached { .. }) {
+    /// Emits a preference effect and wakes the display link when attached.
+    fn emit_pref(&mut self, effects: &mut Effects<Effect>, effect: Effect) {
+        if matches!(self.surface, Surface::Attached { .. }) {
             effects.push(effect);
             ensure_link_running(self, effects);
         }
@@ -567,11 +567,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         Event::SafeAreaChanged(raw) => {
             let v = raw.map(insets::sanitize_inset);
-            state.emit_pref(&mut effects, replace_ne(&mut state.prefs.safe_area, v), Effect::SetSafeArea(v));
+            if replace_ne(&mut state.prefs.safe_area, v) { state.emit_pref(&mut effects, Effect::SetSafeArea(v)); }
         }
         Event::KeyboardInsetChanged(raw) => {
             let v = insets::sanitize_keyboard_inset(raw);
-            state.emit_pref(&mut effects, replace_ne(&mut state.prefs.keyboard_inset, v), Effect::SetKeyboardInset(v));
+            if replace_ne(&mut state.prefs.keyboard_inset, v) { state.emit_pref(&mut effects, Effect::SetKeyboardInset(v)); }
         }
         Event::DisplayFeaturesChanged(raw) => {
             let clean: Vec<_> = raw.into_iter().map(crate::DisplayFeature::sanitized).collect();
@@ -581,15 +581,16 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 if matches!(state.surface, Surface::Attached { .. }) { ensure_link_running(state, &mut effects); }
             }
         }
-        Event::TraitDarkChanged(v) => state.emit_pref(&mut effects, replace_ne(&mut state.prefs.dark, v), Effect::SetDark(v)),
-        Event::TintChanged(v) => state.emit_pref(&mut effects, replace_ne(&mut state.prefs.accent, v), Effect::SetAccent(v)),
-        Event::ReduceMotionChanged(v) => state.emit_pref(&mut effects, replace_ne(&mut state.prefs.reduced_motion, v), Effect::SetReduceMotion(v)),
-        Event::IncreasedContrastChanged(v) => state.emit_pref(&mut effects, replace_ne(&mut state.prefs.increased_contrast, v), Effect::SetIncreasedContrast(v)),
-        Event::ReducedTransparencyChanged(v) => state.emit_pref(&mut effects, replace_ne(&mut state.prefs.reduced_transparency, v), Effect::SetReducedTransparency(v)),
+        Event::TraitDarkChanged(v) => if replace_ne(&mut state.prefs.dark, v) { state.emit_pref(&mut effects, Effect::SetDark(v)); }
+        Event::TintChanged(v) => if replace_ne(&mut state.prefs.accent, v) { state.emit_pref(&mut effects, Effect::SetAccent(v)); }
+        Event::ReduceMotionChanged(v) => if replace_ne(&mut state.prefs.reduced_motion, v) { state.emit_pref(&mut effects, Effect::SetReduceMotion(v)); }
+        Event::IncreasedContrastChanged(v) => if replace_ne(&mut state.prefs.increased_contrast, v) { state.emit_pref(&mut effects, Effect::SetIncreasedContrast(v)); }
+        Event::ReducedTransparencyChanged(v) => if replace_ne(&mut state.prefs.reduced_transparency, v) { state.emit_pref(&mut effects, Effect::SetReducedTransparency(v)); }
         Event::TextScaleChanged(raw) => {
             let v = lifecycle::sanitize_text_scale(raw);
-            let changed = std::mem::replace(&mut state.prefs.text_scale, v).to_bits() != v.to_bits();
-            state.emit_pref(&mut effects, changed, Effect::SetTextScale(v));
+            if std::mem::replace(&mut state.prefs.text_scale, v).to_bits() != v.to_bits() {
+                state.emit_pref(&mut effects, Effect::SetTextScale(v));
+            }
         }
         Event::ScrollToTop => {
             if state.can_draw() {
