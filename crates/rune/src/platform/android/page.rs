@@ -575,17 +575,20 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         if self.renderer.is_none() {
             let renderer = surface.new_renderer(rt.core_mut())?;
             self.renderer = Some(renderer);
+            self.damage.reset();
             self.renderer_generation = generation;
         } else if self.renderer_generation != generation {
             if let Some(renderer) = &mut self.renderer {
                 surface.sync_renderer(renderer, rt.core_mut());
             }
+            self.damage.reset();
             self.renderer_generation = generation;
         }
         let _ = self.clipboard.receive_core(rt.core_mut());
         let renderer = self.renderer.as_mut().expect("renderer initialized above");
+        let damage = &mut self.damage;
         let outcome = rt.with_runtime_mut(|rt| {
-            surface.draw_page(renderer, clock, &mut self.compositor, rt)
+            surface.draw_page(renderer, damage, clock, &mut self.compositor, rt)
         });
         self.clipboard.flush_core(rt.core_mut());
         if outcome.drew {

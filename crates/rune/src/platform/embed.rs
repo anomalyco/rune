@@ -15,7 +15,7 @@ use crate::compose::Compositor;
 use crate::frame::compositor::{self, CompositorArgs};
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire};
-use crate::platform::embed_frame::{self, EmbedSurface, EmbedSurfaceEvent, EmbedSurfaceHealth, FrameSummary};
+use crate::platform::embed_frame::{self, EmbedDamage, EmbedDamageTarget, EmbedSurface, EmbedSurfaceEvent, EmbedSurfaceHealth, FrameSummary};
 use crate::render::{Gpu, Renderer};
 use crate::runtime::{AppDriver, Env, Runtime, RuntimeCore, Waker};
 use crate::time::Instant;
@@ -139,6 +139,7 @@ struct LayerHostCore {
     gpu: Arc<Gpu>,
     surface: Option<AttachedSurface>,
     renderer: Renderer,
+    damage: EmbedDamage,
     clock: FrameClock,
     suspended: bool,
     wide_color: bool,
@@ -194,6 +195,7 @@ impl LayerHostCore {
             gpu,
             surface: Some(AttachedSurface { surface, config, #[cfg(target_vendor = "apple")] copy_src: Default::default() }),
             renderer,
+            damage: EmbedDamage::default(),
             clock: FrameClock::new(now),
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
             wide_color,
@@ -265,10 +267,7 @@ impl LayerHostCore {
         }
     }
 
-    fn detach_surface(&mut self) {
-        self.surface = None;
-        self.suspended = true;
-    }
+    fn detach_surface(&mut self) { self.surface = None; self.suspended = true; self.damage.reset(); }
 
     #[cfg(any(target_vendor = "apple", target_os = "android"))]
     fn attach_surface(
@@ -304,6 +303,7 @@ impl LayerHostCore {
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         self.surface = Some(AttachedSurface { surface, config, #[cfg(target_vendor = "apple")] copy_src: Default::default() });
+        self.damage.reset();
         self.surface_health.step(EmbedSurfaceEvent::Resized);
         self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
         rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
@@ -322,7 +322,7 @@ impl LayerHostCore {
             return Err("null CAMetalLayer pointer".into());
         }
         // Drop any previous swapchain before creating a new surface.
-        self.surface = None;
+        self.detach_surface();
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
         let surface = unsafe {
             self.gpu
@@ -342,32 +342,30 @@ impl LayerHostCore {
         scale: f32,
     ) -> Result<(), String> {
         // Drop any previous swapchain before creating a new surface.
-        self.surface = None;
+        self.detach_surface();
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
         let surface = unsafe { create_android_surface(&self.gpu.instance, native_window) }?;
         self.attach_surface(rt, surface, viewport, scale, "Android ANativeWindow has no supported wgpu surface configuration")
     }
 
     fn resize(&mut self, rt: &mut RuntimeCore, viewport: (f32, f32), scale: f32) {
-        if viewport.0 <= 0.0 || viewport.1 <= 0.0 {
-            self.suspended = true;
-            return;
-        }
+        if viewport.0 <= 0.0 || viewport.1 <= 0.0 { self.suspended = true; self.damage.reset(); return; }
         let scale = scale.max(1.0);
         let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0 * scale).round() as u32).clamp(1, max_dim);
         let px_h = ((viewport.1 * scale).round() as u32).clamp(1, max_dim);
+        let mut reset = rt.env.scale.to_bits() != scale.to_bits();
         if let Some(attached) = &mut self.surface {
             self.suspended = false;
             self.surface_health.step(EmbedSurfaceEvent::Resized);
             if attached.config.width != px_w || attached.config.height != px_h {
-                attached.config.width = px_w;
-                attached.config.height = px_h;
+                (attached.config.width, attached.config.height, reset) = (px_w, px_h, true);
                 if let Err(error) = crate::window::configure(&attached.surface, &self.gpu, &attached.config) {
                     eprintln!("rune: embedded layer surface refused its new size: {error}");
                 }
             }
         }
+        if reset { self.damage.reset(); }
         rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
     }
 
@@ -384,6 +382,7 @@ impl LayerHostCore {
             match attached.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => return Acquire::Ready(f),
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    self.damage.reset();
                     if let Err(error) = crate::window::configure(&attached.surface, &self.gpu, &attached.config) {
                         eprintln!("rune: embedded layer surface refused reconfiguration: {error}");
                         return Acquire::Missed(Missed::Unconfigured);
@@ -397,14 +396,14 @@ impl LayerHostCore {
     }
 
     fn reblend(&mut self, rt: &mut RuntimeCore) -> bool {
-        let Some(attached) = &mut self.surface else {
-            return false;
-        };
+        let Some(attached) = &mut self.surface else { return false };
         let mut alpha = None;
-        crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, &mut self.renderer, &mut alpha, rt, None)
+        let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, &mut self.renderer, &mut alpha, rt, None);
+        if ok { self.damage.reset(); }
+        ok
     }
 
-    fn prepare_draw(&mut self, rt: &mut RuntimeCore, frame: wgpu::SurfaceTexture) -> PreparedEmbedFrame {
+    fn prepare_draw(&mut self, rt: &mut RuntimeCore, frame: wgpu::SurfaceTexture, has_compositor: bool) -> PreparedEmbedFrame {
         let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
         let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor {
@@ -412,7 +411,8 @@ impl LayerHostCore {
             ..Default::default()
         });
         let size = (attached.config.width, attached.config.height);
-        host_step::prepare_gpu_resources(&mut self.renderer, &self.gpu, rt, size, true);
+        let dmg_target = EmbedDamageTarget::for_surface(&attached.surface, &attached.config, has_compositor, false);
+        self.damage.prepare(&mut self.renderer, &self.gpu, rt, dmg_target);
         let encoder = self.gpu.device.create_command_encoder(&Default::default());
         PreparedEmbedFrame { frame, target, encoder, size, format: target_format }
     }
@@ -705,6 +705,7 @@ impl<S: 'static> LayerHost<S> {
         rt.rest();
         self.core.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
         if all {
+            self.core.damage.reset();
             rune_gpu::health::poll(&self.core.gpu.device, wgpu::PollType::Poll).ok();
             self.core.renderer.trim_uploads();
         }
@@ -744,36 +745,31 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     fn reblend(&mut self) -> bool { self.core.reblend(self.rt.core_mut()) }
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> { self.core.acquire() }
     #[cfg(target_vendor = "apple")]
-    fn sync_copy_src_before_acquire(&mut self) -> bool { embed_frame::sync_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &self.rt.core().instances, self.compositor.is_some()) }
+    fn sync_copy_src_before_acquire(&mut self) -> bool { embed_frame::sync_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage, &self.rt.core().instances, self.compositor.is_some()) }
     #[cfg(target_vendor = "apple")]
     fn needs_copy_src_upgrade(&self) -> bool { embed_frame::embed_needs_copy_src_upgrade(&self.core.gpu, self.core.surface.as_ref().map(|a| (&a.config, a.copy_src)), &self.rt.core().instances, self.compositor.is_some()) }
     #[cfg(target_vendor = "apple")]
-    fn upgrade_copy_src(&mut self) -> bool { embed_frame::upgrade_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src))) }
+    fn upgrade_copy_src(&mut self) -> bool { embed_frame::upgrade_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &mut self.core.damage) }
     #[cfg(target_vendor = "apple")]
     fn settle_copy_src(&mut self) { embed_frame::settle_embed_copy_src(self.core.surface.as_mut().map(|a| (&a.config, &mut a.copy_src)), &self.rt.core().instances, self.compositor.is_some()); }
-    fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedEmbedFrame {
-        self.core.prepare_draw(self.rt.core_mut(), drawable)
-    }
+    fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedEmbedFrame { self.core.prepare_draw(self.rt.core_mut(), drawable, self.compositor.is_some()) }
     fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.core().frame.compositor_redraw_requested() }
 
     fn render(&mut self, prepared: &mut PreparedEmbedFrame, dt: f64, update_ms: f64) -> bool {
-        if self.compositor.is_some() {
+        let animating = if self.compositor.is_some() {
             let args = CompositorArgs {
-                device: &self.core.gpu.device,
-                queue: &self.core.gpu.queue,
-                encoder: &mut prepared.encoder,
-                target: &prepared.target,
-                format: prepared.format,
-                size: prepared.size,
-                dt,
-                update_ms,
+                device: &self.core.gpu.device, queue: &self.core.gpu.queue,
+                encoder: &mut prepared.encoder, target: &prepared.target,
+                format: prepared.format, size: prepared.size, dt, update_ms,
                 ui: &mut self.core.renderer,
             };
             compositor::render(self.compositor.as_deref_mut(), &mut self.rt, args)
         } else {
             self.core.draw_default(self.rt.core_mut(), prepared);
             false
-        }
+        };
+        self.core.damage.finish(&self.core.renderer);
+        animating
     }
 
     fn submit_and_present(&mut self, prepared: PreparedEmbedFrame) -> Instant {
