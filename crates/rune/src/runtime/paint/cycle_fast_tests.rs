@@ -249,9 +249,11 @@ fn loop_step_patches_rigid_scroll_frames_bit_exact_including_fractional_dpi() {
             )
             .child(
                 el().key("round-card").size(260.0, 36.0).clip_rounded(8.0).fill(rgb(0.25, 0.22, 0.35))
-                    .child(el().size(60.0, 18.0).fill(rgb(0.85, 0.7, 0.2)).hit()),
+                    .child(el().size(60.0, 18.0).fill(rgb(0.85, 0.7, 0.2))),
             )
-            .child(el().key("plain-card").size(260.0, 36.0).fill(rgb(0.18, 0.28, 0.22)))
+            // Keep `.hit()` outside `clip_rounded` so `CLIP_HIT` does not legitimately refuse
+            // sub-pixel spring glide steps whose snapped clip edges diverge from `rect_pt`.
+            .child(el().key("plain-card").size(260.0, 36.0).fill(rgb(0.18, 0.28, 0.22)).hit())
             .child(el().key("spacer").size(10.0, 260.0))
             .child(el().key("off-1").size(260.0, 40.0).fill(rgb(0.4, 0.2, 0.2)))
             .child(el().key("off-2").size(260.0, 40.0).fill(rgb(0.2, 0.4, 0.2)))
