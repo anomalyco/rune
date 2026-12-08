@@ -20,6 +20,8 @@ mod group_tests;
 #[cfg(test)]
 mod help_tests;
 mod layout;
+#[cfg(test)]
+mod overflow_tests;
 mod tab;
 #[cfg(test)]
 mod tests;
@@ -76,6 +78,22 @@ impl TabOverflow {
     pub const HORIZONTAL_DEFAULT: Self = Self::ShrinkThenScroll { min_width: 28.0, max_width: 224.0, pinned_width: 36.0, fade_width: 24.0 };
     /// OpenCode's side tabs: 16 point fades.
     pub const VERTICAL_DEFAULT: Self = Self::Scroll { fade_width: 16.0 };
+    /// Minimum horizontal tab width at large text (points at text scale 1); see [`TabStrip::title_floor`].
+    pub const TITLE_FLOOR: f32 = 96.0;
+
+    /// Raises `ShrinkThenScroll::min_width` toward `floor * scale` between text scale `1.0` and `1.3`.
+    pub fn with_title_floor(self, floor: f32, scale: f32) -> Self {
+        let Self::ShrinkThenScroll { min_width, max_width, pinned_width, fade_width } = self else { return self };
+        if !scale.is_finite() || !floor.is_finite() || min_width.is_nan() {
+            return self;
+        }
+        let ramp = ((scale - 1.0) / 0.3).clamp(0.0, 1.0);
+        if ramp <= 0.0 {
+            return self;
+        }
+        let raised = min_width + (floor.max(0.0) * scale - min_width) * ramp;
+        Self::ShrinkThenScroll { min_width: min_width.max(raised), max_width, pinned_width, fade_width }
+    }
 
     pub fn density_for(width: f32) -> TabDensity {
         if width <= 44.0 {
@@ -659,6 +677,10 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// The overflow policy (default [`TabOverflow::HORIZONTAL_DEFAULT`] or
     /// [`TabOverflow::VERTICAL_DEFAULT`]).
     pub fn overflow(mut self, policy: TabOverflow) -> Self { self.core.overflow = Some(policy); self }
+    /// Narrowest horizontal tab at large text in points at text scale 1 (default `Some(TabOverflow::TITLE_FLOOR)`). `None` disables the floor.
+    pub fn title_floor(mut self, points: Option<f32>) -> Self { self.core.title_floor = points; self }
+    /// Whether a horizontal strip overlays [`ScrollOverflow`](crate::ScrollOverflow) paging chevrons when overflowing (default `true`).
+    pub fn overflow_chevrons(mut self, on: bool) -> Self { self.core.chevrons = on; self }
     /// Whether an unconsumed plain vertical mouse wheel scrolls an overflowing horizontal strip
     /// sideways (default `true`; ignored on vertical strips). Pass `false` to opt out and let
     /// plain vertical wheels pass through to enclosing vertical scrollers (see

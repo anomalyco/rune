@@ -239,3 +239,24 @@ fn focusable_split_grip_advertises_focus_custom_step_and_localized_labels() {
     assert!(act(&mut rt, "sidebar-grip", Action::Increment));
     assert_eq!(rt.state.sidebar.width(), 256.0, "Increment uses configured fine grip_step");
 }
+
+fn crowded_tabs(_: &App, _: &mut Cx<App>) -> El {
+    let k = kit();
+    let tabs = (0..10).map(|i| rune_kit::shell::TabItem::new(format!("tab{i}"), format!("Session {i}")));
+    let strip = rune_kit::shell::TabStrip::<App>::new("strip", rune_kit::shell::TabOrientation::Horizontal)
+        .tabs(tabs)
+        .active(Some("tab0"))
+        .viewport_width(Some(300.0))
+        .build(&k);
+    col().child(col().w(300.0).child(strip))
+}
+
+#[test]
+fn overflow_chevrons_stay_out_of_the_accessibility_tree() {
+    let rt = mount(App::default(), crowded_tabs);
+    assert!(rt.presented("overflow-end").is_some_and(|(_, o)| o > 0.99), "strip overflows and shows trailing chevron");
+    let tree = rt.accessibility_json();
+    assert!(find(&tree, "overflow-start").is_none() && find(&tree, "overflow-end").is_none(), "{tree}");
+    assert!(with_role(&tree, "button").is_empty(), "only tabs are exposed in the strip: {tree}");
+    assert_eq!(with_role(&tree, "tab").len(), 10, "every tab is exposed, scrolled out of view or not");
+}

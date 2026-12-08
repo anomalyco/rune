@@ -643,3 +643,80 @@ fn segment_size_metrics_grooves_fallback_and_edge_cases_work_cleanly() {
     assert!(san.iter().all(|v| v.is_finite()) && san[2] >= 1.0 && san[3] >= 1.0, "sanitized: {san:?}");
     assert!(!has("/sanitized/indicator"), "out-of-range selection omits grid indicator");
 }
+
+const SECTIONS: [&str; 6] = ["General", "Appearance", "Notifications", "Privacy", "Accounts", "Advanced"];
+
+#[derive(Clone, Copy)]
+struct ScrollCfg {
+    tabs: bool,
+    scrolls: Option<bool>,
+}
+
+fn sections(cfg: &ScrollCfg, _: &mut Cx<ScrollCfg>) -> El {
+    let k = Kit::neutral(true).with_text_scale(2.5);
+    let mut control = SegmentedControl::new(&SECTIONS, Some(0)).fit();
+    if cfg.tabs {
+        control = control.as_tabs();
+    }
+    if let Some(on) = cfg.scrolls {
+        control = control.scrolls(on);
+    }
+    rune::col().size(600.0, 200.0).child(rune::col().w(400.0).child(control.build(&k)))
+}
+
+fn at(rt: &Runtime<ScrollCfg>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no {key}"))
+        .rect
+}
+
+#[test]
+fn tabs_that_overflow_at_large_text_scroll_with_their_titles_whole() {
+    let mut rt = Runtime::new(ScrollCfg { tabs: true, scrolls: None }, sections, (600.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+    let viewport = at(&rt, "segments");
+    assert!(viewport[2] <= 400.5, "tab row stays inside 400 pt pane: {viewport:?}");
+    let label = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.text.as_deref() == Some("Notifications"))
+        .map(|e| e.rect[2])
+        .next()
+        .unwrap();
+    assert!(at(&rt, "segment2")[2] >= label, "segment title shows whole");
+    assert_eq!(rt.presented("overflow-start").unwrap().1, 0.0);
+    assert!(rt.presented("overflow-end").unwrap().1 > 0.99, "trailing chevron visible");
+    let before = at(&rt, "segment5")[0];
+    let (x, y) = rt.find("overflow-end").unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(at(&rt, "segment5")[0] < before - 100.0, "pressing chevron pages the row");
+}
+
+#[test]
+fn segmented_scrolls_defaults_and_overrides() {
+    // Radio groups stay unscrolled unless explicitly opted in.
+    let mut radio = Runtime::new(ScrollCfg { tabs: false, scrolls: None }, sections, (600.0, 200.0), Env::new(true, 1.0));
+    radio.frame(0.0);
+    assert!(radio.elements().into_iter().all(|e| e.key.as_deref() != Some("segments")));
+
+    let mut radio_on = Runtime::new(ScrollCfg { tabs: false, scrolls: Some(true) }, sections, (600.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..90 {
+        radio_on.frame(1.0 / 60.0);
+    }
+    assert!(at(&radio_on, "segments")[2] <= 400.5);
+    assert!(radio_on.presented("overflow-end").unwrap().1 > 0.99);
+
+    // Tab rows can opt out via scrolls(false).
+    let mut tabs_off = Runtime::new(ScrollCfg { tabs: true, scrolls: Some(false) }, sections, (600.0, 200.0), Env::new(true, 1.0));
+    tabs_off.frame(0.0);
+    assert!(tabs_off.elements().into_iter().all(|e| e.key.as_deref() != Some("segments")));
+}
