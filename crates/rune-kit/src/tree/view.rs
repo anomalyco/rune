@@ -569,6 +569,10 @@ impl TreeCore {
 }
 
 /// A virtualised tree over a [`TreeModel`] in the app's state `S`.
+///
+/// Inside a [`crate::Sidebar`], pass the built tree to [`crate::Sidebar::body`] (or mount it
+/// directly in [`crate::shell::SplitView::sidebar`]) instead of [`crate::Sidebar::child`], whose
+/// outer scroll column collapses the tree's viewport.
 pub struct Tree<S, T> {
     core: TreeCore,
     handlers: TreeHandlers<S, T>,
@@ -735,7 +739,8 @@ impl<S: 'static, T: 'static> Tree<S, T> {
     /// ([`TreeModel::set_right_to_left`]).
     pub fn right_to_left(mut self, on: bool) -> Self { self.core.rtl = on; self }
 
-    /// The tree, filling the height its parent gives it (set one with `.h(..)` or `.grow(..)`).
+    /// The tree, filling the height its parent gives it (set one with `.h(..)`, `.grow(..)`,
+    /// or [`crate::Sidebar::body`]).
     pub fn build(self, s: &S, k: &Kit) -> El {
         let model = (self.handlers.get)(s);
         let (key, count, cursor) = (model.meta.key_str().to_owned(), model.visible_len(), model.cursor().map(str::to_owned));

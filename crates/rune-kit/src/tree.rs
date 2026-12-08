@@ -9,6 +9,10 @@
 //! Return opens, and typing a name jumps to it. With [`TreeModel::multi_select`], Shift extends
 //! the selection and Cmd-A selects every row.
 //!
+//! Inside a [`crate::Sidebar`], pass the built tree to [`crate::Sidebar::body`] (or mount it
+//! directly in [`crate::shell::SplitView::sidebar`]) rather than [`crate::Sidebar::child`] so
+//! its viewport gets a bounded height instead of collapsing inside `sidebar-scroll`.
+//!
 //! ```
 //! # use rune::{PointerPress, Tx};
 //! # use rune_kit::{FileNode, FileTree, Kit, Tree, TreeItem, TreeModel};
