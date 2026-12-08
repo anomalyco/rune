@@ -31,12 +31,7 @@ fn view(s: &App, _: &mut Cx<App>) -> El {
     let mut list = PopupListCore::new("big".into(), String::new());
     list.rows = Some(Rc::new(Counting { items, built: s.built.clone() }));
     list.active = s.active;
-    let handlers = PopupHandlers::<App> {
-        on_active: None,
-        on_hover_change: None,
-        on_choose: None,
-        on_close: None,
-    };
+    let handlers = PopupHandlers::<App>::default();
     col().w_full().h_full().child(list.build_list(&Kit::neutral(true), &handlers))
 }
 
