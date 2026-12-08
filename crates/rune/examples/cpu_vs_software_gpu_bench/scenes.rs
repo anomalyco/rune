@@ -45,7 +45,10 @@ pub(crate) fn shell_view(s: &ShellState, _: &mut Cx<ShellState>) -> El {
     match s.trigger {
         HandoverTrigger::None => {}
         HandoverTrigger::Rotate => {
-            main = main.child(el().key("needs-gpu-rotate").size(220.0, 48.0).radius(8.0).fill(accent).rotate(0.15));
+            main = main.child(
+                el().key("needs-gpu-rotate").size(220.0, 48.0).radius(8.0).fill(accent).rotate(0.15)
+                    .child(text("Rotated").color(Color::WHITE)),
+            );
         }
         HandoverTrigger::Blur => {
             main = main.child(el().key("needs-gpu-blur").size(220.0, 48.0).radius(8.0).fill(accent.alpha(0.85)).blur(8.0));

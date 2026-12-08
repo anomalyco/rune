@@ -481,9 +481,9 @@ impl RuntimeCore {
                 if under.rect[2] > 0.0 && under.rect[3] > 0.0 { self.instances.push(under); }
             }
         } else if has_area && (fill[3] > 0.0005 || border_a > 0.0005) {
-            if fill == [0.0; 4] && border_kind == KIND_RECT && bw > 0.0 && sides.is_none() {
-                bands::push_ring(&mut self.instances, ring);
-            } else if upright_border && fill[3] > 0.0005 {
+            if let Some(turn) = direct_shape_turn { crate::runtime::paint::shape::push_rotated_box(&mut self.instances, [r[0], r[1], w, h], radii, fill, border, bw, o, turn, clip, fade); }
+            else if fill == [0.0; 4] && border_kind == KIND_RECT && bw > 0.0 && sides.is_none() { bands::push_ring(&mut self.instances, ring); }
+            else if upright_border && fill[3] > 0.0005 {
                 self.instances.push(Instance { fill, border: [0.0; 4], params: [0.0, KIND_RECT, blur * s, 1.0], uv: slant_uv, ..ring });
                 self.instances.push(ring);
             } else {

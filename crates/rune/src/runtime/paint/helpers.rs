@@ -526,77 +526,94 @@ pub(in crate::runtime) fn fades(looping: Option<rune_motion::LoopSpec>) -> bool 
     matches!(looping.map(|l| l.kind), Some(rune_motion::LoopKind::Opacity { .. } | rune_motion::LoopKind::OpacityCycle(_) | rune_motion::LoopKind::Sequence(_)))
 }
 
-/// Whether rotated node `i` is a pure vector-shape leaf whose geometry can rotate directly
-/// about its pivot without allocating an offscreen `Kind::Layer` pass.
+/// How a rotated leaf node rotates its own geometry directly about its pivot without allocating
+/// an offscreen turned `Kind::Layer` pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum DirectTurn {
+    /// Pure vector-shape leaf (`El::shape` / `El::shape_with`, no box fill or border).
+    Shape,
+    /// Plain box leaf (solid fill and/or uniform solid border, no shape or children).
+    /// `overlap` is true when both fill and border may paint on this frame.
+    Box { overlap: bool },
+}
+
+/// Whether rotated node `i` is a pure vector-shape leaf or a plain box leaf whose geometry can
+/// rotate directly about its pivot without allocating an offscreen turned `Kind::Layer` pass.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) fn can_direct_rotate_shape(
+pub(in crate::runtime) fn can_direct_rotate_leaf(
     nodes: &[Node],
     i: usize,
     next: Option<usize>,
     p: &rune_motion::Presented,
     rounded: Option<([f32; 4], [f32; 4])>,
+    row_mask: f32,
+    hairline_alpha: f32,
     scene: &Scene,
     node_index: &node_index::NodeIndex,
-    default_ring: Option<usize>,
-) -> bool {
+    has_focus_ring: bool,
+) -> Option<DirectTurn> {
     let n = &nodes[i];
-    if !n.vis.has_shape()
-        || rounded.is_some()
-        || !p.mask.is_none()
-        || p.blur > 0.0
-        || n.vis_flags.cache()
-        || default_ring == Some(i)
+    if !p.mask.is_none() || p.blur > 0.0 || row_mask >= 0.0 || n.vis_flags.cache()
+        || has_focus_ring || n.matched.is_some() || n.collapsing()
     {
-        return false;
+        return None;
     }
     if next.is_some_and(|j| nodes[j].parent == Some(i))
         || nodes.get(i + 1).is_some_and(|c| c.parent == Some(i))
-        || scene
-            .exiting()
-            .iter()
-            .any(|&eid| node_index.get(&eid).is_some_and(|&ci| nodes[ci].parent == Some(i)))
+        || scene.exiting().iter().any(|&eid| node_index.get(&eid).is_some_and(|&ci| nodes[ci].parent == Some(i)))
     {
-        return false;
-    }
-    let store = scene.store();
-    if store.is_animating(n.id, P_FILL)
-        || store.is_animating(n.id, P_BORDER)
-        || store.is_animating(n.id, P_HOVER_C)
-        || store.is_animating(n.id, P_PRESS_C)
-    {
-        return false;
+        return None;
     }
     let v = &n.vis;
-    v.fill.a == 0.0
-        && v.group_fill.is_none()
-        && v.hover_fill.is_none()
-        && v.press_fill.is_none()
-        && v.hover().a == 0.0
-        && v.press().a == 0.0
-        && v.border_width() == 0.0
-        && v.border_bottom.is_none()
-        && v.group_border.is_none()
-        && v.hover_border.is_none()
-        && v.press_border.is_none()
-        && v.gradient.is_none()
-        && v.radial.is_none()
-        && v.outline.is_none()
-        && v.shadows.is_empty()
-        && v.icon.is_none()
-        && v.pixels.is_none()
-        && v.surface.is_none()
-        && v.grid.is_none()
-        && v.effect.is_none()
-        && v.backdrop_blur == 0.0
-        && v.clip.is_none()
-        && v.clip_radius.is_none()
-        && v.cutouts.is_empty()
-        && v.cold.get().is_none_or(|c| c.web_image.is_none())
-        && n.text.is_none()
-        && n.input.is_none()
-        && n.material.is_none()
-        && n.sticky.is_none()
-        && n.focus.get().is_none_or(|f| !f.enabled && f.fill.is_none() && f.highlight.is_none() && f.border.is_none())
+    let common_ok = v.gradient.is_none() && v.radial.is_none() && v.outline.is_none()
+        && v.shadows.is_empty() && v.icon.is_none() && v.pixels.is_none() && v.surface.is_none()
+        && v.grid.is_none() && v.effect.is_none() && v.backdrop_blur == 0.0
+        && v.clip.is_none() && v.clip_radius.is_none() && v.cutouts.is_empty()
+        && v.cold.get().is_none_or(|c| {
+            c.web_image.is_none() && c.shader.is_none() && c.clip_corners.is_none() && c.growth_card.is_none()
+        })
+        && n.text.is_none() && n.input.is_none() && n.material.is_none() && n.sticky.is_none()
+        && n.focus.get().is_none_or(|f| {
+            !f.enabled && f.fill.is_none() && f.highlight.is_none() && f.border.is_none()
+                && f.ring.is_none() && f.ring_for.is_none() && !f.within
+        });
+    if !common_ok {
+        return None;
+    }
+    let store = scene.store();
+    if v.has_shape() {
+        let pure_shape = rounded.is_none()
+            && !store.is_animating(n.id, P_FILL) && !store.is_animating(n.id, P_BORDER)
+            && !store.is_animating(n.id, P_HOVER_C) && !store.is_animating(n.id, P_PRESS_C)
+            && v.fill.a == 0.0 && v.group_fill.is_none() && v.hover_fill.is_none()
+            && v.press_fill.is_none() && v.hover().a == 0.0 && v.press().a == 0.0
+            && v.border_width() == 0.0 && v.border_bottom.is_none() && v.group_border.is_none()
+            && v.hover_border.is_none() && v.press_border.is_none();
+        return pure_shape.then_some(DirectTurn::Shape);
+    }
+    let border_bottom_spring = store.has(n.id, P_BORDER_BOTTOM)
+        && (store.is_animating(n.id, P_BORDER_BOTTOM) || store.is_animating(n.id, P_BORDER));
+    if v.slant != 0.0
+        || (n.vis_flags.continuous_corners() && p.radius.0.iter().any(|&r| r > 0.0))
+        || v.border_bottom.is_some() || border_bottom_spring
+        || v.border_sides.is_some() || v.border_dash.is_some()
+    {
+        return None;
+    }
+    let may_fill = v.fill.a > 0.0 || v.hover().a > 0.0 || v.press().a > 0.0
+        || v.group_fill.is_some_and(|c| c.a > 0.0) || v.hover_fill.is_some_and(|c| c.a > 0.0)
+        || v.press_fill.is_some_and(|c| c.a > 0.0)
+        || store.is_animating(n.id, P_FILL) || store.is_animating(n.id, P_HOVER_C)
+        || store.is_animating(n.id, P_PRESS_C);
+    let may_border = v.border_width() > 0.0
+        && (v.border().a > 0.0 || v.group_border.is_some_and(|c| c.a > 0.0)
+            || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0)
+            || store.is_animating(n.id, P_BORDER));
+    let overlap = may_fill && may_border;
+    if overlap && (v.paint_alpha < 0.999 || hairline_alpha < 0.999) {
+        return None;
+    }
+    Some(DirectTurn::Box { overlap })
 }
 
 /// How many separate things node `n` paints itself (fill, border, gradient, shape, image,
