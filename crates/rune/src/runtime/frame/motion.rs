@@ -2,6 +2,20 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Effective reduced-motion flag from the last commit (seeded from
+    /// [`Self::set_system_reduced_motion`] and optionally overridden by [`Cx::reduced_motion`]).
+    #[inline]
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    /// Effective animation time scale from the last commit (`1.0` by default, configured via
+    /// [`Cx::time_scale`] in `0.0..=8.0`).
+    #[inline]
+    pub fn time_scale(&self) -> f32 {
+        self.time_scale
+    }
+
     /// frame-profile: the paths of drawn nodes whose loop is running, which wake the window.
     #[cfg(feature = "frame-profile")]
     pub(crate) fn fp_loops(&self) -> Vec<String> {

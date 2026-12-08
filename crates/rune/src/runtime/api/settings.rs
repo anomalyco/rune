@@ -26,6 +26,8 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_window_key(&mut self, key: Option<&str>) { self.core_mut().set_window_key(key); }
 
+    /// Sets the host dark-mode preference reflected in [`Self::env`] and
+    /// [`Cx::system_dark`](crate::Cx::system_dark), marking the view dirty when it changes.
     #[inline(always)]
     pub fn set_system_dark(&mut self, dark: bool) { self.core_mut().set_system_dark(dark); }
 
@@ -196,11 +198,56 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn system_reduced_transparency(&self) -> bool { self.core().host.system_reduced_transparency() }
 
+    /// Sets the host reduced-motion preference, marking the view dirty when it changes.
+    ///
+    /// [`Self::system_reduced_motion`] updates immediately; [`Self::reduced_motion`] and the
+    /// retained animation scene reflect the new effective value on the next committed
+    /// [`Self::frame`] (unless the view overrides it with
+    /// [`Cx::reduced_motion`](crate::Cx::reduced_motion)).
     #[inline(always)]
     pub fn set_system_reduced_motion(&mut self, reduced: bool) { self.core_mut().set_system_reduced_motion(reduced); }
 
+    /// The host reduced-motion preference set via [`Self::set_system_reduced_motion`] (`false` by
+    /// default). Contrast with [`Self::reduced_motion`], which returns the effective committed
+    /// value after any per-commit [`Cx::reduced_motion`](crate::Cx::reduced_motion) override.
     #[inline(always)]
     pub fn system_reduced_motion(&self) -> bool { self.core().host.system_reduced_motion() }
+
+    /// Effective reduced-motion flag from the last commit (`false` by default).
+    ///
+    /// Each commit seeds this from [`Self::system_reduced_motion`], applies any
+    /// [`Cx::reduced_motion`](crate::Cx::reduced_motion) override, and synchronizes the retained
+    /// animation scene. Copy this `bool` out before borrowing `&mut self.state` when both are
+    /// needed in the same scope.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (100.0, 100.0), Env::default());
+    /// rt.set_system_reduced_motion(true);
+    /// rt.frame(0.0);
+    /// assert!(rt.reduced_motion());
+    /// ```
+    #[inline(always)]
+    pub fn reduced_motion(&self) -> bool { self.core().reduced_motion() }
+
+    /// Effective animation clock scale from the last commit (`1.0` by default; `0.0` pauses
+    /// window-clock motion).
+    ///
+    /// Configured from the view via [`Cx::time_scale`](crate::Cx::time_scale), which clamps to
+    /// `0.0..=8.0` and normalizes `NaN` to `1.0`.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, el};
+    ///
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El { cx.time_scale(0.5); el() }
+    /// let mut rt = Runtime::new((), view, (100.0, 100.0), Env::default());
+    /// assert_eq!(rt.time_scale(), 1.0);
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.time_scale(), 0.5);
+    /// ```
+    #[inline(always)]
+    pub fn time_scale(&self) -> f32 { self.core().time_scale() }
 
     /// Sets the host caret blink `(on, off)` durations in seconds, or `None` when the OS
     /// disables caret blinking (steady caret). Non-positive or non-finite values disable blinking.
@@ -444,6 +491,9 @@ impl<S: 'static> Runtime<S> {
     pub fn set_transparent(&mut self, transparent: bool) { self.core_mut().set_transparent(transparent); }
 
     /// Whether this runtime uses a transparent alpha background (`false` by default).
+    ///
+    /// In compositors that also hold `&mut rt.state`, copy `let transparent = rt.transparent();`
+    /// before taking the mutable borrow on `rt.state` so the borrow checker sees disjoint usage.
     #[inline(always)]
     pub fn transparent(&self) -> bool { self.core().transparent() }
 

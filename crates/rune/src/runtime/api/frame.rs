@@ -225,6 +225,43 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn zoom(&self) -> f32 { self.core().host.zoom() }
 
+    /// A copy of the view's current [`Env`] (`system_dark` and effective view `scale`, equal to
+    /// `window_scale() * zoom()`), matching [`Cx::env`](crate::Cx::env).
+    ///
+    /// Update `system_dark` through [`Self::set_system_dark`] and `scale` through
+    /// [`Self::set_viewport`] (or [`Cx::zoom`](crate::Cx::zoom)) so dirty flags, relayout, and
+    /// retained scene pixel scale stay synchronized. Because [`Env`] is `Copy`, copy it out
+    /// before taking a mutable borrow of `self.state` when both are needed in the same scope.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 2.0));
+    /// assert!(rt.env().system_dark);
+    /// assert_eq!(rt.env().scale, 2.0);
+    /// rt.set_system_dark(false);
+    /// assert!(!rt.env().system_dark);
+    /// ```
+    #[inline(always)]
+    pub fn env(&self) -> Env { self.core().env() }
+
+    /// The view's viewport in view points ([`Self::window_viewport`] divided by [`Self::zoom`]).
+    ///
+    /// Update it through [`Self::set_viewport`] so zoom, relayout, flight cancellation, layout
+    /// feedback, and retained scene pixel scale stay synchronized. Because the returned tuple is
+    /// `Copy`, copy it out before taking a mutable borrow of `self.state` when both are needed.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (320.0, 240.0), Env::default());
+    /// assert_eq!(rt.viewport(), (320.0, 240.0));
+    /// rt.set_viewport((640.0, 360.0), 2.0);
+    /// assert_eq!(rt.viewport(), (640.0, 360.0));
+    /// ```
+    #[inline(always)]
+    pub fn viewport(&self) -> (f32, f32) { self.core().viewport() }
+
     /// The window's size in its own points, before the view's zoom.
     #[inline(always)]
     pub fn window_viewport(&self) -> (f32, f32) { self.core().host.window_viewport() }

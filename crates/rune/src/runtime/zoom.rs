@@ -77,6 +77,18 @@ impl window_requests::HostState {
 }
 
 impl RuntimeCore {
+    /// The view's current [`Env`] (`system_dark` and effective view `scale = window_scale * zoom`).
+    #[inline]
+    pub fn env(&self) -> Env {
+        self.env
+    }
+
+    /// The view's viewport in view points (`window_viewport / zoom`).
+    #[inline]
+    pub fn viewport(&self) -> (f32, f32) {
+        self.viewport
+    }
+
     /// The view's UI zoom ([`Cx::zoom`]), 1 unzoomed.
     #[inline]
     pub fn zoom(&self) -> f32 {

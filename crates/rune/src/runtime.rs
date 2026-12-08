@@ -530,21 +530,30 @@ macro_rules! runtime_core_fields {
 // per node or per frame during paint, commit and idle walks, so they are kept together and first
 // ahead of colder input, text and host state.
 runtime_core_fields! {
+    /// View environment. Prefer [`Runtime::env`] / [`Runtime::set_system_dark`] / [`Runtime::set_viewport`]
+    /// (kept `pub` temporarily for additive migration; planned `pub(crate)` in `#4055`).
     pub env: Env,
-    /// Viewport in points: the view's, the window's over the zoom.
+    /// Viewport in points: the view's, the window's over the zoom. Prefer [`Runtime::viewport`] /
+    /// [`Runtime::set_viewport`] (planned `pub(crate)` in `#4055`).
     pub viewport: (f32, f32),
     /// Animation time (seconds, scaled by the time scale).
     pub t: f64,
     /// Seconds since the first frame, unscaled (virtual when headless).
     pub clock: f64,
     pub ime_area: Option<[f32; 4]>,
+    /// Effective animation clock scale. Prefer [`Runtime::time_scale`] and [`Cx::time_scale`]
+    /// (planned `pub(crate)` in `#4055`).
     pub time_scale: f32,
+    /// Effective reduced-motion flag from the last commit. Prefer [`Runtime::reduced_motion`],
+    /// [`Runtime::set_system_reduced_motion`], and [`Cx::reduced_motion`] (planned `pub(crate)` in `#4055`).
     pub reduced_motion: bool,
     pub track_marks: bool,
     pub animating: bool,
     /// This frame's commit landed every track (`Tx::settle`): a deliberate cut.
     pub settled: bool,
-    /// Transparent native surfaces/headless exports clear to transparent black.
+    /// Transparent native surfaces/headless exports clear to transparent black. Prefer
+    /// [`Runtime::transparent`] / [`Runtime::set_transparent`] (copy before borrowing `&mut rt.state`;
+    /// planned `pub(crate)` in `#4055`).
     pub transparent: bool,
 
     /// Retained node tree, id/key lookup tables and per-commit capability flags.
@@ -571,6 +580,7 @@ runtime_core_fields! {
     pub(crate) motion: tracks::MotionState,
     /// Scroll viewports, wheel axis locking, scroll requests and sticky headers.
     pub(crate) scroll: requests::ScrollTables,
+    /// Retained animation scene (internal; planned `pub(crate)` in `#4055`).
     pub scene: Scene,
     /// Action queue, pending `Tx`, wake deadlines, live latch, tracing and hot reload.
     pub(crate) frame: timer_wake::FrameState,
@@ -595,7 +605,7 @@ runtime_core_fields! {
     pub copy_request: Option<crate::ClipboardWrite>,
     /// A handler or `update` asked to close the window or quit (the shell takes it).
     pub shell_request: Option<Shell>,
-    /// Windowed runs read the clock from the wall instead of summing frame steps.
+    /// Windowed runs read the clock from the wall instead of summing frame steps (internal; planned `pub(crate)` in `#4055`).
     pub wall_start: Option<crate::time::Instant>,
     /// Input markers for traces and headless tests, at most `event_log::CAP` of them unread.
     pub events: Vec<String>,

@@ -2,6 +2,18 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Takes and clears the pending clipboard write requested by a focused field or handler.
+    #[inline]
+    pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> {
+        self.copy_request.take()
+    }
+
+    /// Takes and clears the pending window-close, quit, or relaunch request.
+    #[inline]
+    pub fn take_shell_request(&mut self) -> Option<Shell> {
+        self.shell_request.take()
+    }
+
     /// Starts an [`Runtime::update`] transaction with the clock reading now and begins its
     /// stall timer right before the app callback runs.
     pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {

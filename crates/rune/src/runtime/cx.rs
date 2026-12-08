@@ -280,7 +280,7 @@ impl CxCore {
     pub(crate) fn overlay_scroll_bars(&self) -> bool { self.system_scroll_bars.is_overlay() }
     pub(crate) fn is_reduced_motion(&self) -> bool { self.reduced_motion }
     pub(crate) fn reduced_motion(&mut self, on: bool) { self.reduced_motion = on; }
-    pub(crate) fn time_scale(&mut self, scale: f32) { self.time_scale = scale.clamp(0.0, 8.0); }
+    pub(crate) fn time_scale(&mut self, scale: f32) { self.time_scale = if scale.is_nan() { 1.0 } else { scale.clamp(0.0, 8.0) }; }
     pub(crate) fn zoom(&mut self, k: f32) { self.zoom = super::zoom::clamp(k); }
     pub(crate) fn caret(&self, key: &str) -> Option<[f32; 4]> {
         self.caret_read.set(true);
