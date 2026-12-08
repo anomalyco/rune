@@ -346,6 +346,45 @@ impl Node {
         self.moved_stub
     }
 
+    #[inline]
+    pub(crate) fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    #[inline]
+    pub(crate) fn text_epoch(&self) -> u64 {
+        self.text_epoch
+    }
+
+    #[inline]
+    pub(crate) fn has_live_range(&self) -> bool {
+        self.cold.get().is_some_and(|c| {
+            c.live.iter().any(|b| b.property == crate::live::Property::RangeValue)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn has_help_cut_target(&self) -> bool {
+        self.cold.get().is_some_and(|c| c.help_cut && c.help_cut_target.is_some())
+    }
+
+    #[inline]
+    pub(crate) fn has_live_geometry(&self) -> bool {
+        self.cold.get().is_some_and(|c| {
+            c.live.iter().any(|b| {
+                !b.property.is_color()
+                    && !matches!(
+                        b.property,
+                        crate::live::Property::Blur
+                            | crate::live::Property::Trim
+                            | crate::live::Property::RangeValue
+                            | crate::live::Property::IconProgress
+                            | crate::live::Property::Opacity
+                    )
+            })
+        })
+    }
+
     /// Whether its text is a secret: marked secure, redacted, or a secure field.
     pub(crate) fn is_secure(&self) -> bool {
         self.cold.get().is_some_and(|c| c.a11y.secure)

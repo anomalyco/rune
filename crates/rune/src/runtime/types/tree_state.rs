@@ -198,7 +198,7 @@ impl TreeState {
     pub(in crate::runtime) fn nodes_changed(&mut self) { self.nodes_gen = self.nodes_gen.wrapping_add(1); }
     /// Bumped by [`Self::nodes_changed`]: unchanged, `nodes` are the nodes they were.
     #[inline]
-    pub(in crate::runtime) fn nodes_gen(&self) -> u64 { self.nodes_gen }
+    pub(crate) fn nodes_gen(&self) -> u64 { self.nodes_gen }
 
     /// Whether `nodes` are the nodes the last build indexed its scratch by.
     #[inline]

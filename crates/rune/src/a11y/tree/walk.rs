@@ -4,8 +4,60 @@ use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 
 use super::super::key_index::Relations;
 use super::super::node::A11yModalMask;
-use super::{ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, element_id, hash_str, link_id, mix, rect, round};
-use crate::runtime::RuntimeCore;
+use super::{ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, WalkView, element_id, hash_str, link_id, mix, rect, round};
+use crate::runtime::{Node, RuntimeCore};
+
+/// Own-node text/label hash folded bottom-up by `a11y_content_prints`.
+#[inline]
+pub(in crate::a11y) fn own_content_print(n: &Node) -> u64 {
+    if n.a11y.hidden || n.role == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
+        0
+    } else if let Some(l) = n.label.as_deref() {
+        hash_str(l)
+    } else {
+        n.text
+            .as_deref()
+            .filter(|_| n.input.is_none())
+            .map_or(0, |t| hash_str(&super::super::text::spoken_text(t)))
+    }
+}
+
+/// Associative `size_of_set` merge for ordered-set containers: keeps the last item achieving the
+/// minimum hierarchical `level` (`u32::MAX` when unset).
+#[inline]
+pub(super) fn merge_set_size(dst: &mut Option<(usize, u32)>, incoming: (usize, u32)) {
+    if dst.is_none_or(|(_, cur)| incoming.1 <= cur) {
+        *dst = Some(incoming);
+    }
+}
+
+/// Immutable per-walk parameters shared across [`RuntimeCore::a11y_visit_node`] calls.
+pub(super) struct WalkCtx<'a> {
+    pub(super) modal_mask: Option<&'a A11yModalMask>,
+    pub(super) rels: &'a Relations<'a>,
+    pub(super) focused: Option<usize>,
+    pub(super) has_sticky: bool,
+}
+
+/// Mutable output buffers written by [`RuntimeCore::a11y_visit_node`].
+pub(super) struct WalkOut<'a> {
+    pub(super) slots: &'a mut Vec<Slot>,
+    pub(super) kids: &'a mut Vec<(usize, AkId)>,
+    pub(super) scrollers: &'a mut Vec<(usize, Walk)>,
+    pub(super) sticky_nodes: &'a mut Vec<(usize, [f32; 2])>,
+    pub(super) long_fields: &'a mut Vec<(usize, Walk, u64)>,
+    pub(super) modal_hidden_live: &'a mut Vec<(u64, u64)>,
+    pub(super) spoken: &'a mut rustc_hash::FxHashMap<usize, Option<String>>,
+    pub(super) focus: &'a mut AkId,
+    pub(super) proxy_focus: &'a mut Option<AkId>,
+}
+
+/// Summary returned by [`RuntimeCore::a11y_visit_node`] for incremental cache recording.
+pub(super) struct VisitResult {
+    pub(super) emitted: bool,
+    pub(super) set_size_for_parent: Option<(usize, usize, u32)>,
+    pub(super) proxy_focus: Option<AkId>,
+}
 
 impl RuntimeCore {
     /// Whether node `i`, inside the control at `slot`, would only say again what that control
@@ -52,6 +104,119 @@ impl RuntimeCore {
             })
     }
 
+    /// Shared per-node walk visitor used by both the reference full-tree [`Self::a11y_walk`] and
+    /// the incremental cached walk in `cache.rs`.
+    pub(super) fn a11y_visit_node(
+        &self,
+        i: usize,
+        w: &mut Walk,
+        content_print: u64,
+        ctx: &WalkCtx<'_>,
+        out: &mut WalkOut<'_>,
+    ) -> VisitResult {
+        let n = &self.tree.nodes[i];
+        w.in_sticky = w.in_sticky || self.has_anchor(i) || (ctx.has_sticky && self.sticky_of(i).is_some());
+        w.secure = w.secure || n.is_secure();
+        if !w.gone {
+            w.gone = n.is_moved_stub() || n.a11y.hidden || n.vis.opacity <= 0.01 || self.is_exiting(n.id)
+                || !self.scene.contains(n.id)
+                || crate::runtime::is_elided_inline_child(&self.tree.nodes, i);
+        }
+        if !w.gone && !w.modal_gone {
+            w.modal_gone = ctx.modal_mask.is_some_and(|m| !m.visible(i));
+        }
+        if w.modal_gone && !w.gone && let Some(sig) = self.a11y_live_sig(i, content_print, ctx.rels) {
+            out.modal_hidden_live.push((element_id(n.id).0, sig));
+        }
+        let role = if w.gone || w.modal_gone { None } else { self.a11y_role(i) };
+        let Some(role) = role.filter(|_| !self.a11y_repeats_control(i, &out.slots[w.slot], out.spoken, ctx.rels)) else {
+            return VisitResult { emitted: false, set_size_for_parent: None, proxy_focus: None };
+        };
+        let id = element_id(n.id);
+        let live_sig = self.a11y_live_sig(i, content_print, ctx.rels);
+        let mut print = mix(self.a11y_print(i, role, w, ctx.rels), content_print);
+        let parent_slot_idx = w.slot;
+        let parent_slot = &out.slots[parent_slot_idx];
+        let parent_role = parent_slot.role;
+        let parent_element = parent_slot.element;
+        let is_set_item = crate::a11y::roles::ordered_set_item_in(role, parent_role);
+        if let Some(list) = self.commit.virtuals.get(&n.path) {
+            if let Some(size) = Self::a11y_virtual_container_set_size(list, role) {
+                print = mix(print, size as u64 + 1);
+            }
+            if crate::a11y::roles::table_container(role)
+                && n.a11y.more.as_ref().and_then(|m| m.row_count).is_none()
+            {
+                print = mix(print, list.keys.len() as u64 + 1);
+            }
+        }
+        let virtual_pos = is_set_item.then(|| self.a11y_virtual_set_pos(i, parent_role)).flatten();
+        if let Some((pos, _, _)) = virtual_pos
+            && n.a11y.more.as_ref().and_then(|m| m.set).is_none()
+        {
+            print = mix(print, pos.saturating_sub(1) as u64 + 1);
+        }
+        if role == Role::Row
+            && crate::a11y::roles::table_container(parent_role)
+            && n.a11y.more.as_ref().and_then(|m| m.row_index).is_none()
+            && let Some(index) = self.a11y_virtual_row_index(i)
+        {
+            print = mix(print, index as u64 + 1);
+        }
+        if let Some(size) = self.a11y_item_set_size(
+            i,
+            is_set_item,
+            parent_role,
+            parent_element,
+            virtual_pos.map(|(_, len, cb)| (len, cb)),
+        ) {
+            print = mix(print, size as u64 + 1);
+        }
+        if n.scroll.is_some() && self.scroll.scrolls.contains_key(&n.id) {
+            out.scrollers.push((i, *w));
+        } else if w.in_sticky {
+            let d = self.paint.drawn[i];
+            out.sticky_nodes.push((i, [d[0] + w.shift[0], d[1] + w.shift[1]]));
+        }
+        if self.a11y_uses_long_field(i) {
+            out.long_fields.push((i, *w, self.a11y_lines_box_print(i, w)));
+        }
+        let explicit_size = n.a11y.more.as_ref().and_then(|m| m.set).map(|(_, size)| size);
+        let callback_size = virtual_pos
+            .filter(|&(_, _, from_cb)| from_cb && parent_element == n.parent)
+            .and_then(|(_, size, _)| size);
+        let mut set_size_for_parent = None;
+        if let Some(size) = explicit_size.or(callback_size)
+            && crate::a11y::roles::ordered_set(parent_role)
+        {
+            let level = n.a11y.level.unwrap_or(u32::MAX);
+            merge_set_size(&mut out.slots[parent_slot_idx].set_size, (size, level));
+            set_size_for_parent = Some((parent_slot_idx, size, level));
+        }
+        out.kids.push((parent_slot_idx, id));
+        let mut node_proxy_focus = None;
+        if n.a11y.more.as_deref().is_some_and(|m| m.proxy.focused) && self.allowed(i) && !n.inert {
+            out.proxy_focus.get_or_insert(id);
+            node_proxy_focus = Some(id);
+        }
+        if ctx.focused == Some(i) {
+            *out.focus = self.link_focus().filter(|&k| n.text.as_ref().is_some_and(|t| k < t.cold.links.len()))
+                .map_or(id, |k| link_id(n.id, k));
+        }
+        out.slots.push(Slot { id, element: Some(i), walk: *w, role, print, live_sig, set_size: None });
+        w.slot = out.slots.len() - 1;
+        VisitResult { emitted: true, set_size_for_parent, proxy_focus: node_proxy_focus }
+    }
+
+    /// Root slot's base fingerprint from viewport, scale, tooltip, window title, and announcer.
+    pub(super) fn a11y_root_print(&self) -> u64 {
+        let tip = self.help_tooltip().map_or(0, |(t, r)| mix(hash_str(t), r.iter().fold(0, |h, v| mix(h, v.to_bits() as u64))));
+        let title = self.host.window_title.current().map_or(0, hash_str);
+        let said = u64::from(self.host.announcement.said());
+        [self.viewport.0.to_bits() as u64, self.viewport.1.to_bits() as u64, self.env.scale.to_bits() as u64, tip, title, said]
+            .into_iter().fold(0, mix)
+    }
+
     /// One pass over the elements: which are nodes, where they sit, and their fingerprints.
     pub(super) fn a11y_walk(&self, modal_mask: Option<&A11yModalMask>, rels: &Relations<'_>) -> Found {
         let n_nodes = self.tree.nodes.len();
@@ -66,119 +231,32 @@ impl RuntimeCore {
         let mut modal_hidden_live = Vec::new();
         let mut focus = ROOT;
         let mut proxy_focus = None;
-        let focused = self.focused_index();
-        let has_sticky = self.tree.has_sticky();
+        let ctx = WalkCtx { modal_mask, rels, focused: self.focused_index(), has_sticky: self.tree.has_sticky() };
         let content = self.a11y_content_prints();
         let mut spoken = rustc_hash::FxHashMap::default();
+        let mut out = WalkOut {
+            slots: &mut slots,
+            kids: &mut kids,
+            scrollers: &mut scrollers,
+            sticky_nodes: &mut sticky_nodes,
+            long_fields: &mut long_fields,
+            modal_hidden_live: &mut modal_hidden_live,
+            spoken: &mut spoken,
+            focus: &mut focus,
+            proxy_focus: &mut proxy_focus,
+        };
         // Behind an open modal the tree holds the modal, its ancestors, and (for an anchored
         // popup modal such as a menu or listbox) its anchor trigger and enclosing modal context.
         for i in 0..n_nodes {
             let n = &self.tree.nodes[i];
             let up = n.parent.map_or(root_walk, |p| walk[p]);
-            let mut w = Walk {
-                slot: up.slot,
-                gone: up.gone || up.secure,
-                modal_gone: up.modal_gone,
-                shift: up.shift,
-                scrolled: up.scrolled,
-                in_sticky: up.in_sticky || self.has_anchor(i) || (has_sticky && self.sticky_of(i).is_some()),
-                clip_y: up.clip_y,
-                clip: up.clip,
-                secure: up.secure || n.is_secure(),
-                delegated_a11y: up.delegated_a11y,
-            };
+            let mut w = Walk { gone: up.gone || up.secure, ..up };
             if let Some(p) = n.parent { self.a11y_enter(p, &mut w); }
-            if !w.gone {
-                w.gone = n.is_moved_stub() || n.a11y.hidden || n.vis.opacity <= 0.01 || self.is_exiting(n.id)
-                    || !self.scene.contains(n.id)
-                    || crate::runtime::is_elided_inline_child(&self.tree.nodes, i);
-            }
-            if !w.gone && !w.modal_gone {
-                w.modal_gone = modal_mask.is_some_and(|m| !m.visible(i));
-            }
             let content_print = content.get(i).copied().unwrap_or(0);
-            if w.modal_gone && !w.gone && let Some(sig) = self.a11y_live_sig(i, content_print, rels) {
-                modal_hidden_live.push((element_id(n.id).0, sig));
-            }
-            let role = if w.gone || w.modal_gone { None } else { self.a11y_role(i) };
-            if let Some(role) = role.filter(|_| !self.a11y_repeats_control(i, &slots[w.slot], &mut spoken, rels)) {
-                let id = element_id(n.id);
-                let live_sig = self.a11y_live_sig(i, content_print, rels);
-                let mut print = mix(self.a11y_print(i, role, &w, rels), content_print);
-                let parent_slot = &slots[w.slot];
-                let parent_role = parent_slot.role;
-                let parent_element = parent_slot.element;
-                let is_set_item = crate::a11y::roles::ordered_set_item_in(role, parent_role);
-                if let Some(list) = self.commit.virtuals.get(&n.path) {
-                    if let Some(size) = Self::a11y_virtual_container_set_size(list, role) {
-                        print = mix(print, size as u64 + 1);
-                    }
-                    if crate::a11y::roles::table_container(role)
-                        && n.a11y.more.as_ref().and_then(|m| m.row_count).is_none()
-                    {
-                        print = mix(print, list.keys.len() as u64 + 1);
-                    }
-                }
-                let virtual_pos = is_set_item.then(|| self.a11y_virtual_set_pos(i, parent_role)).flatten();
-                if let Some((pos, _, _)) = virtual_pos
-                    && n.a11y.more.as_ref().and_then(|m| m.set).is_none()
-                {
-                    print = mix(print, pos.saturating_sub(1) as u64 + 1);
-                }
-                if role == Role::Row
-                    && crate::a11y::roles::table_container(parent_role)
-                    && n.a11y.more.as_ref().and_then(|m| m.row_index).is_none()
-                    && let Some(index) = self.a11y_virtual_row_index(i)
-                {
-                    print = mix(print, index as u64 + 1);
-                }
-                if let Some(size) = self.a11y_item_set_size(
-                    i,
-                    is_set_item,
-                    parent_role,
-                    parent_element,
-                    virtual_pos.map(|(_, len, cb)| (len, cb)),
-                ) {
-                    print = mix(print, size as u64 + 1);
-                }
-                if n.scroll.is_some() && self.scroll.scrolls.contains_key(&n.id) {
-                    scrollers.push((i, w));
-                } else if w.in_sticky {
-                    let d = self.paint.drawn[i];
-                    sticky_nodes.push((i, [d[0] + w.shift[0], d[1] + w.shift[1]]));
-                }
-                if self.a11y_uses_long_field(i) { long_fields.push((i, w, self.a11y_lines_box_print(i, &w))); }
-                let explicit_size = n.a11y.more.as_ref().and_then(|m| m.set).map(|(_, size)| size);
-                let callback_size = virtual_pos
-                    .filter(|&(_, _, from_cb)| from_cb && parent_element == n.parent)
-                    .and_then(|(_, size, _)| size);
-                if let Some(size) = explicit_size.or(callback_size)
-                    && crate::a11y::roles::ordered_set(parent_role)
-                {
-                    let level = n.a11y.level.unwrap_or(u32::MAX);
-                    if slots[w.slot].set_size.is_none_or(|(_, cur)| level <= cur) {
-                        slots[w.slot].set_size = Some((size, level));
-                    }
-                }
-                kids.push((w.slot, id));
-                if n.a11y.more.as_deref().is_some_and(|m| m.proxy.focused) && self.allowed(i) && !n.inert {
-                    proxy_focus.get_or_insert(id);
-                }
-                if focused == Some(i) {
-                    focus = self.link_focus().filter(|&k| n.text.as_ref().is_some_and(|t| k < t.cold.links.len()))
-                        .map_or(id, |k| link_id(n.id, k));
-                }
-                slots.push(Slot { id, element: Some(i), walk: w, role, print, live_sig, set_size: None });
-                w.slot = slots.len() - 1;
-            }
+            self.a11y_visit_node(i, &mut w, content_print, &ctx, &mut out);
             walk[i] = w;
         }
-        // The root: its title, size, scale and the tooltip showing.
-        let tip = self.help_tooltip().map_or(0, |(t, r)| mix(hash_str(t), r.iter().fold(0, |h, v| mix(h, v.to_bits() as u64))));
-        let title = self.host.window_title.current().map_or(0, hash_str);
-        let said = u64::from(self.host.announcement.said());
-        slots[0].print = [self.viewport.0.to_bits() as u64, self.viewport.1.to_bits() as u64, self.env.scale.to_bits() as u64, tip, title, said]
-            .into_iter().fold(0, mix);
+        slots[0].print = self.a11y_root_print();
         // Each node's children and set size are part of what it shows.
         let mut kid_prints = vec![0u64; slots.len()];
         for &(parent, id) in &kids { kid_prints[parent] = mix(kid_prints[parent], id.0); }
@@ -192,25 +270,38 @@ impl RuntimeCore {
     /// (id, node, fingerprint). `hold_words`: the announcer goes without its words for now.
     pub(super) fn a11y_build(
         &self,
-        found: &Found,
+        found: WalkView<'_>,
         changed: &[bool],
         fallback_name: &str,
         hold_words: bool,
         rels: &Relations<'_>,
     ) -> Vec<(AkId, AkNode, u64)> {
-        let mut children: Vec<Vec<AkId>> = vec![Vec::new(); found.slots.len()];
-        for &(parent, id) in &found.kids {
-            if changed[parent] { children[parent].push(id); }
+        let mut slot_bucket = vec![u32::MAX; found.slots.len()];
+        let mut changed_count = 0usize;
+        for (k, &is_changed) in changed.iter().enumerate() {
+            if is_changed {
+                slot_bucket[k] = changed_count as u32;
+                changed_count += 1;
+            }
         }
-        let mut out = Vec::with_capacity(changed.iter().filter(|c| **c).count());
+        let mut children: Vec<Vec<AkId>> = vec![Vec::new(); changed_count];
+        if changed_count > 0 {
+            for &(parent, id) in found.kids {
+                let b = slot_bucket[parent];
+                if b != u32::MAX { children[b as usize].push(id); }
+            }
+        }
+        let mut out = Vec::with_capacity(changed_count);
         for (k, s) in found.slots.iter().enumerate().filter(|(k, _)| changed[*k]) {
+            let bucket = slot_bucket[k] as usize;
+            let slot_print = if self.a11y_live_muted(s.id) { mix(s.print, 1) } else { s.print };
             let Some(i) = s.element else {
                 let mut root = AkNode::new(Role::Window);
                 root.set_transform(Affine::scale(f64::from(self.env.scale)));
                 root.set_bounds(AkRect { x0: 0.0, y0: 0.0, x1: round(self.viewport.0), y1: round(self.viewport.1) });
                 let title = self.host.window_title.current().unwrap_or(fallback_name);
                 if !title.is_empty() { root.set_label(title); }
-                let mut kids = std::mem::take(&mut children[k]);
+                let mut kids = std::mem::take(&mut children[bucket]);
                 // Rune draws `El::help` tooltips itself off macOS: the one showing is the root's child.
                 if let Some((tip, r)) = self.help_tooltip() {
                     let mut node = AkNode::new(Role::Tooltip);
@@ -284,10 +375,10 @@ impl RuntimeCore {
             let mut text = text.into_iter();
             let (id, mut node) = text.next().unwrap_or((s.id, AkNode::new(s.role)));
             let mut kids = node.children().to_vec();
-            kids.append(&mut children[k]);
+            kids.append(&mut children[bucket]);
             node.set_children(kids);
-            out.push((id, node, s.print));
-            out.extend(text.map(|(id, n)| (id, n, s.print)));
+            out.push((id, node, slot_print));
+            out.extend(text.map(|(id, n)| (id, n, slot_print)));
         }
         out
     }

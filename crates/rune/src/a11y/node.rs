@@ -7,7 +7,7 @@ use accesskit::{Action as Ak, Affine, Live, Node as AkNode, Role, Toggled};
 
 use super::key_index::Relations;
 use super::roles::{self, RoleCtx};
-use super::tree::{Walk, element_id, hash_str, mix, rect};
+use super::tree::{Walk, element_id, mix, rect};
 use crate::el::Checked;
 use crate::runtime::RuntimeCore;
 
@@ -279,10 +279,7 @@ impl RuntimeCore {
         let mut sub = vec![0u64; self.tree.nodes.len()];
         for j in (0..self.tree.nodes.len()).rev() {
             let n = &self.tree.nodes[j];
-            let own = if n.a11y.hidden || n.role == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() { 0 }
-                else if let Some(l) = n.label.as_deref() { hash_str(l) }
-                else { n.text.as_deref().filter(|_| n.input.is_none()).map_or(0, |t| hash_str(&super::text::spoken_text(t))) };
-            sub[j] = mix(sub[j], own);
+            sub[j] = mix(sub[j], super::tree::own_content_print(n));
             if let Some(p) = n.parent { sub[p] = mix(sub[p], sub[j]); }
         }
         sub
