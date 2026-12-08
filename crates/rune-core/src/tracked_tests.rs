@@ -88,23 +88,29 @@ fn tracked_versions_and_reads_track_writes_and_drops() {
 
     let (_, before_drop) = tracked_reads(|| *value);
     assert!(!before_drop.changed());
-    let id = Tracked::id(&value);
+    let tok = Tracked::token(&value);
     drop(value);
-    assert_eq!(super::version(id), 3);
+    assert_eq!(tok.version(), 3);
     assert!(before_drop.changed());
 }
 
 #[test]
-fn all_hold_checks_batches_and_detects_single_change() {
-    assert!(super::all_hold(&[]));
+fn all_hold_generational_checks_batches_and_detects_single_change() {
+    assert!(super::all_hold_generational(&[]));
     let mut a = Tracked::new(1u32);
     let b = Tracked::new(2u32);
-    let snap = [(Tracked::id(&a), Tracked::version(&a)), (Tracked::id(&b), Tracked::version(&b))];
-    assert!(super::all_hold(&snap));
+    let snap = [
+        (Tracked::packed_key(&a), Tracked::version(&a)),
+        (Tracked::packed_key(&b), Tracked::version(&b)),
+    ];
+    assert!(super::all_hold_generational(&snap));
     *a = 3;
-    assert!(!super::all_hold(&snap));
-    let updated = [(Tracked::id(&a), Tracked::version(&a)), (Tracked::id(&b), Tracked::version(&b))];
-    assert!(super::all_hold(&updated));
+    assert!(!super::all_hold_generational(&snap));
+    let updated = [
+        (Tracked::packed_key(&a), Tracked::version(&a)),
+        (Tracked::packed_key(&b), Tracked::version(&b)),
+    ];
+    assert!(super::all_hold_generational(&updated));
 }
 
 #[test]
@@ -159,7 +165,7 @@ fn tracked_token_is_copy_pure_and_tracks_writes_touch_and_drop() {
     // marks the scope changed so callers cannot freeze a stale snapshot forever.
     let (_, after_drop) = tracked_reads(|| tok.record());
     assert!(after_drop.changed(), "lingering token for a dropped cell must not hold");
-    assert!(!super::all_hold(&[(tok.id(), tok.version())]));
+    assert!(!super::all_hold_generational(&[(tok.packed_key(), tok.version())]));
 
     // Calling record() outside a scope after drop is also a safe no-op.
     tok.record();
@@ -295,19 +301,25 @@ fn tracked_serialize_records_read() {
 fn tracked_create_drop_10k_cycles_bounds_tls_versions_and_reuses_slots() {
     std::thread::spawn(|| {
         let seed = Tracked::new(0u32);
-        let first_slot = Tracked::id(&seed);
+        let first_slot = Tracked::slot(&seed);
+        let mut prev_id = Tracked::id(&seed);
         let mut prev_tok = Tracked::token(&seed);
         drop(seed);
         assert_eq!(super::tls_allocated_pages(), 0, "dropping untouched seed allocates no TLS page");
 
         for i in 0..10_000u32 {
             let mut cell = Tracked::new(i);
-            assert_eq!(Tracked::id(&cell), first_slot, "single-cell churn reuses local slot");
+            assert_eq!(Tracked::slot(&cell), first_slot, "single-cell churn reuses local slab slot");
             assert_eq!(Tracked::version(&cell), 0, "recycled slot starts at version 0");
+            let id = Tracked::id(&cell);
             let tok = Tracked::token(&cell);
+            assert!(id > prev_id, "public Tracked::id must stay strictly monotonic and never reuse");
+            assert_eq!(tok.id(), id, "TrackedToken::id must match Tracked::id");
+            assert_ne!(tok.id(), prev_tok.id(), "TrackedToken::id must never reuse across drop");
             assert_ne!(tok, prev_tok, "each reuse mints a distinct generation token");
             *cell = i.wrapping_add(1);
             assert_eq!(Tracked::version(&cell), 1);
+            prev_id = id;
             prev_tok = tok;
         }
         assert_eq!(
@@ -320,11 +332,11 @@ fn tracked_create_drop_10k_cycles_bounds_tls_versions_and_reuses_slots() {
         for round in 0..1_000u32 {
             let mut batch: Vec<_> = (0..16).map(|j| Tracked::new(round * 16 + j)).collect();
             for cell in &mut batch {
-                batch_slots.insert(Tracked::id(cell));
+                batch_slots.insert(Tracked::slot(cell));
                 **cell += 1;
             }
         }
-        assert_eq!(batch_slots.len(), 16, "16-cell batch churn reuses the same 16 slots");
+        assert_eq!(batch_slots.len(), 16, "16-cell batch churn reuses the same 16 slab slots");
         assert!(
             super::tls_allocated_pages() <= 16,
             "TLS pages stay bounded by peak live cells, got {}",
@@ -346,7 +358,7 @@ fn tracked_untouched_drop_and_high_slot_avoid_tls_gap_allocations() {
         let mut held = Vec::with_capacity(2_048);
         let mut high = loop {
             let cell = Tracked::new(0u32);
-            if Tracked::id(&cell) >= 2_048 {
+            if Tracked::slot(&cell) >= 2_048 {
                 break cell;
             }
             held.push(cell);
@@ -370,6 +382,7 @@ fn tracked_untouched_drop_and_high_slot_avoid_tls_gap_allocations() {
 fn tracked_slot_reuse_aba_invalidates_stale_reads_tokens_and_derived() {
     std::thread::spawn(|| {
         let mut a = Tracked::new(10u32);
+        let slot_a = Tracked::slot(&a);
         let id_a = Tracked::id(&a);
         let tok_a = Tracked::token(&a);
         let (_, reads_v0) = tracked_reads(|| *a);
@@ -386,12 +399,16 @@ fn tracked_slot_reuse_aba_invalidates_stale_reads_tokens_and_derived() {
         assert!(reads_v0.changed());
         assert!(reads_v2.changed());
 
-        // Immediate allocation on the same thread pops `id_a` from `LOCAL_FREE`.
+        // Immediate allocation on the same thread pops `slot_a` from `LOCAL_FREE` while issuing a
+        // fresh never-reused public `id`.
         let mut b = Tracked::new(100u32);
-        assert_eq!(Tracked::id(&b), id_a, "expected immediate local slot reuse");
+        assert_eq!(Tracked::slot(&b), slot_a, "expected immediate local slab slot reuse");
+        assert_ne!(Tracked::id(&b), id_a, "Tracked::id must never be reused on slot recycling");
         let tok_b = Tracked::token(&b);
+        assert_ne!(tok_a.id(), tok_b.id(), "TrackedToken::id must never be reused");
         assert_ne!(tok_a, tok_b, "recycled slot must have a distinct TrackedToken");
         assert_eq!(Tracked::version(&b), 0);
+        assert_ne!((id_a, 0u64), (Tracked::id(&b), Tracked::version(&b)));
 
         // Stale reads stay invalidated at both v0 and matching write count v2.
         assert!(reads_v0.changed(), "ABA at v0 must invalidate stale reads");
@@ -417,33 +434,58 @@ fn tracked_slot_reuse_aba_invalidates_stale_reads_tokens_and_derived() {
         assert_eq!(*derived_tok.get(|| { tok_a.record(); 2 }), 2);
         drop(b);
 
-        // Mid-scope drop-and-reuse inside a single recording scope must invalidate both
-        // generational and legacy snapshots.
+        // Mid-scope drop-and-reuse inside a single recording scope keeps distinct generations
+        // and invalidates the snapshot.
         let scope = super::ReadScope::new();
         let first = Tracked::new(1u32);
-        let reused_slot = Tracked::id(&first);
+        let reused_slot = Tracked::slot(&first);
+        let first_id = Tracked::id(&first);
         let _ = *first;
         drop(first);
         let second = Tracked::new(2u32);
-        assert_eq!(Tracked::id(&second), reused_slot);
+        assert_eq!(Tracked::slot(&second), reused_slot);
+        assert_ne!(Tracked::id(&second), first_id);
         let _ = *second;
         let gen_states = scope.finish_generational();
         assert_eq!(gen_states.len(), 2, "distinct generations must not collapse");
         assert!(!super::all_hold_generational(&gen_states));
-
-        let legacy_scope = super::ReadScope::new();
-        let old = second;
-        let _ = *old;
-        drop(old);
-        let newer = Tracked::new(3u32);
-        assert_eq!(Tracked::id(&newer), reused_slot);
-        let _ = *newer;
-        let legacy_states = legacy_scope.finish();
-        assert!(!super::all_hold(&legacy_states), "DEAD read must win slot dedup");
-        drop(newer);
+        drop(second);
     })
     .join()
     .expect("ABA test thread panicked");
+}
+
+#[test]
+fn tracked_ids_are_unique_across_all_constructors_even_when_slots_recycle() {
+    std::thread::spawn(|| {
+        let a = Tracked::new(1u32);
+        let slot = Tracked::slot(&a);
+        let id_new = Tracked::id(&a);
+        let tok_new = Tracked::token(&a);
+        let c = a.clone();
+        let id_clone = Tracked::id(&c);
+        drop(c);
+        drop(a);
+
+        let b: Tracked<u32> = Tracked::default();
+        assert_eq!(Tracked::slot(&b), slot, "default() reuses freed slab slot");
+        let id_default = Tracked::id(&b);
+        let tok_default = Tracked::token(&b);
+        drop(b);
+
+        let d = Tracked::from(9u32);
+        assert_eq!(Tracked::slot(&d), slot, "from() reuses freed slab slot");
+        let id_from = Tracked::id(&d);
+        let tok_from = Tracked::token(&d);
+
+        let ids: HashSet<u32> = [id_new, id_clone, id_default, id_from].into_iter().collect();
+        assert_eq!(ids.len(), 4, "all constructors must issue distinct never-reused ids");
+        assert_ne!((tok_new.id(), 0u64), (tok_default.id(), Tracked::version(&d)));
+        assert_ne!(tok_default.id(), tok_from.id());
+        drop(d);
+    })
+    .join()
+    .expect("unique id constructor test thread panicked");
 }
 
 #[test]
@@ -493,17 +535,21 @@ fn tracked_cross_thread_drop_invalidates_and_bounds_producer_consumer() {
         }
         assert_eq!(super::tls_allocated_pages(), 0, "consumer dropping untouched cells allocates 0 pages");
     });
+    const HANDOFFS: u32 = 2_000;
     let mut seen_slots = HashSet::new();
-    for i in 0..1_000u32 {
+    let mut seen_ids = HashSet::with_capacity(HANDOFFS as usize);
+    for i in 0..HANDOFFS {
         let item = Tracked::new(i);
-        seen_slots.insert(Tracked::id(&item));
+        seen_slots.insert(Tracked::slot(&item));
+        seen_ids.insert(Tracked::id(&item));
         tx.send(item).expect("send tracked item");
     }
     drop(tx);
     consumer.join().expect("consumer thread panicked");
+    assert_eq!(seen_ids.len(), HANDOFFS as usize, "every Tracked::id must be unique");
     assert!(
-        seen_slots.len() < 300,
-        "producer-consumer handoff must recycle slots across threads, saw {} distinct slots",
+        seen_slots.len() < (HANDOFFS as usize) / 2,
+        "producer-consumer handoff must recycle slots across threads, saw {} distinct slots out of {HANDOFFS}",
         seen_slots.len()
     );
 }
@@ -570,6 +616,18 @@ fn tracked_set_equality_cutoff_does_not_record_read_or_shadow_inner_set() {
         CheckOnDrop { val: 2, tok: None, saw_version: saw_version.clone() }
     ));
     assert_eq!(saw_version.get(), Some(2), "version must bump before old value drops");
+
+    // Nested Tracked comparison inside Tracked::set runs paused so neither equal nor unequal
+    // updates attach reads of the soon-to-be-dropped inner Tracked cell.
+    #[derive(PartialEq)]
+    struct Nested(Tracked<u32>);
+    let mut nested = Tracked::new(Nested(Tracked::new(1)));
+    let (eq_changed, eq_reads) = tracked_reads(|| Tracked::set(&mut nested, Nested(Tracked::new(1))));
+    assert!(!eq_changed);
+    assert!(!eq_reads.changed(), "equal nested Tracked::set must not record dropped operand");
+    let (neq_changed, neq_reads) = tracked_reads(|| Tracked::set(&mut nested, Nested(Tracked::new(2))));
+    assert!(neq_changed);
+    assert!(!neq_reads.changed(), "unequal nested Tracked::set must not record replaced operand");
 }
 
 #[test]
@@ -690,4 +748,47 @@ fn derived_get_eq_reuses_rc_forwards_reads_and_is_panic_and_drop_safe() {
         let _ = wrap_cache.get_or_compute_eq(1, || Wrapped(Tracked::new(9)));
     });
     assert!(!wrap_reads.changed(), "equality check must pause tracking on discarded nested Tracked");
+
+    // A panic inside PartialEq::eq runs with RefCell unborrowed so dropping the new value during
+    // unwind can safely inspect the cache without double-panic abort, and keeps the old entry.
+    struct PanicOnEq {
+        val: u32,
+        panic_eq: bool,
+        on_drop: Option<Box<dyn FnOnce()>>,
+    }
+    impl PartialEq for PanicOnEq {
+        fn eq(&self, other: &Self) -> bool {
+            if self.panic_eq || other.panic_eq {
+                panic!("eq failed");
+            }
+            self.val == other.val
+        }
+    }
+    impl Drop for PanicOnEq {
+        fn drop(&mut self) {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
+        }
+    }
+    let eq_cache = Rc::new(crate::Derived::new());
+    let eq_weak = Rc::downgrade(&eq_cache);
+    let drop_saw_old = Rc::new(Cell::new(false));
+    let drop_flag = drop_saw_old.clone();
+    let initial = eq_cache.get_or_compute_eq(0, || PanicOnEq { val: 42, panic_eq: false, on_drop: None });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        eq_cache.get_or_compute_eq(1, || PanicOnEq {
+            val: 42,
+            panic_eq: true,
+            on_drop: Some(Box::new(move || {
+                let c = eq_weak.upgrade().unwrap();
+                let hit = c.get_or_compute_eq(0, || panic!("old entry must remain intact"));
+                assert_eq!(hit.val, 42);
+                drop_flag.set(true);
+            })),
+        })
+    }));
+    assert!(unwound.is_err(), "PartialEq panic must unwind cleanly");
+    assert!(drop_saw_old.get(), "Drop during eq unwind saw unborrowed cache with intact old entry");
+    assert!(Rc::ptr_eq(&initial, &eq_cache.get_or_compute_eq(0, || panic!("still cached"))));
 }

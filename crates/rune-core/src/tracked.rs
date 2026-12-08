@@ -29,12 +29,11 @@
 //! differs (`region_warnings`). Versions belong to the UI thread that reads and writes them.
 
 use std::cell::{Cell, RefCell};
-use std::cmp::Reverse;
 
 mod slab;
 
 use slab::{
-    CellKey, DEAD, VersionTable, alloc_cell, dead_entry_version, entry_holds, free_cell,
+    CellKey, DEAD, VersionTable, alloc_cell, alloc_id, dead_entry_version, entry_holds, free_cell,
     slot_generation, snapshot_version,
 };
 
@@ -53,13 +52,14 @@ thread_local! {
 /// when `T: PartialEq` and the new value equals the current one. Assign through it
 /// (`*field = value`).
 pub struct Tracked<T> {
+    id: u32,
     key: CellKey,
     value: T,
 }
 
 impl<T> Tracked<T> {
     pub fn new(value: T) -> Self {
-        Tracked { key: alloc_cell(), value }
+        Tracked { id: alloc_id(), key: alloc_cell(), value }
     }
 
     // These are associated functions (`Tracked::touch(&field)`), as `Rc`'s are, so they never
@@ -74,13 +74,19 @@ impl<T> Tracked<T> {
     /// Replaces the value if it differs from the current one, returning `true` when it changed
     /// and bumped the cell's version.
     ///
-    /// Does not record a read, and leaves the version untouched when `value == *this`.
+    /// Pauses tracked read recording during the equality check so nested `Tracked` fields never
+    /// attach stale reads, leaves the version untouched when `value == *this`, and bumps the
+    /// version before dropping the replaced value.
     #[inline]
     pub fn set(this: &mut Self, value: T) -> bool
     where
         T: PartialEq,
     {
-        if this.value == value {
+        let same = {
+            let _paused = Paused::new();
+            this.value == value
+        };
+        if same {
             return false;
         }
         let prev = std::mem::replace(&mut this.value, value);
@@ -95,12 +101,13 @@ impl<T> Tracked<T> {
         bump(this.key);
     }
 
-    /// The value's cell slot: what `RUNE_REGION_MISS` names a `Tracked` read by.
+    /// The value's unique, strictly monotonic cell id.
     ///
-    /// Slots are recycled after drop with a higher per-slot generation so stale observers never
-    /// alias a new cell occupying the same slot.
+    /// Ids are never reused across drop and recreation, so `(Tracked::id, Tracked::version)` is
+    /// always a unique stamp even while internal version-table slots are recycled with per-slot
+    /// generations.
     pub fn id(this: &Self) -> u32 {
-        this.key.slot
+        this.id
     }
 
     /// How many writes the value has seen on this thread. A region that keeps rebuilding read a
@@ -110,12 +117,22 @@ impl<T> Tracked<T> {
     }
 
     /// A lightweight `Copy` read token for this cell, without recording a read or allocating a
-    /// new cell slot. Pass it alongside a borrowed value (for example in an explicit context
+    /// new cell id or slot. Pass it alongside a borrowed value (for example in an explicit context
     /// object) and call [`TrackedToken::record`] when the value is read inside a `region` or
     /// [`tracked_reads`] scope.
     #[inline]
     pub fn token(this: &Self) -> TrackedToken {
-        TrackedToken(this.key)
+        TrackedToken { id: this.id, key: this.key }
+    }
+
+    #[cfg(test)]
+    fn slot(this: &Self) -> u32 {
+        this.key.slot
+    }
+
+    #[cfg(test)]
+    fn packed_key(this: &Self) -> u64 {
+        this.key.pack()
     }
 }
 
@@ -131,30 +148,39 @@ impl<T> Tracked<T> {
 /// Dropping the owning [`Tracked`] (on any thread) invalidates any scope that recorded its token,
 /// even after the underlying slot is recycled for a new [`Tracked`]. Calling
 /// [`record`](Self::record) after drop never panics and marks the recording scope dirty so it
-/// rebuilds instead of caching a stale snapshot. Token identities `(slot, generation)` are
-/// globally unique while versions belong to the thread that reads and writes them.
+/// rebuilds instead of caching a stale snapshot. Cell ids and token identities are strictly
+/// monotonic and globally unique while versions belong to the thread that reads and writes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TrackedToken(CellKey);
+pub struct TrackedToken {
+    id: u32,
+    key: CellKey,
+}
 
 impl TrackedToken {
     /// Records a read of the underlying [`Tracked`] cell in the currently active `region` or
     /// [`tracked_reads`] scope on this thread, if any.
     #[inline]
     pub fn record(self) {
-        record_key(self.0);
+        record_key(self.key);
     }
 
-    /// The underlying cell's slot id (matches [`Tracked::id`]); does not record a read.
+    /// The underlying cell's unique, never-reused id (matches [`Tracked::id`]); does not record
+    /// a read.
     #[inline]
     pub fn id(self) -> u32 {
-        self.0.slot
+        self.id
     }
 
     /// How many writes the underlying cell has seen on this thread (matches
     /// [`Tracked::version`]); does not record a read.
     #[inline]
     pub fn version(self) -> u64 {
-        version_key(self.0)
+        version_key(self.key)
+    }
+
+    #[cfg(test)]
+    fn packed_key(self) -> u64 {
+        self.key.pack()
     }
 }
 
@@ -340,51 +366,6 @@ fn version_key(key: CellKey) -> u64 {
         .unwrap_or(0)
 }
 
-/// Cell `id`'s version now.
-#[doc(hidden)]
-pub fn version(id: u32) -> u64 {
-    VERSIONS
-        .try_with(|v| {
-            let slot_gen = slot_generation(id);
-            if slot_gen == 0 {
-                return 0;
-            }
-            let entry = v.borrow().get(id);
-            if slot_gen & 1 == 1 {
-                if entry.generation == slot_gen { entry.raw & !DEAD } else { 0 }
-            } else {
-                dead_entry_version(entry, slot_gen - 1)
-            }
-        })
-        .unwrap_or(0)
-}
-
-/// Whether every `(id, version)` pair still matches its cell's current version, checking all
-/// entries under a single TLS borrow.
-#[doc(hidden)]
-pub fn all_hold(reads: &[(u32, u64)]) -> bool {
-    if reads.is_empty() {
-        return true;
-    }
-    VERSIONS
-        .try_with(|v| {
-            let v = v.borrow();
-            reads.iter().all(|&(id, version)| {
-                if version & DEAD != 0 {
-                    return false;
-                }
-                let slot_gen = slot_generation(id);
-                if slot_gen & 1 == 0 {
-                    return false;
-                }
-                let entry = v.get(id);
-                let current = if entry.generation == slot_gen { entry.raw } else { 0 };
-                current == version
-            })
-        })
-        .unwrap_or_else(|_| reads.iter().all(|&(_, version)| version == 0))
-}
-
 /// Whether every packed generational `(key, version)` pair still matches a live cell at the exact
 /// recorded generation and version, checked under a single TLS borrow.
 #[doc(hidden)]
@@ -408,7 +389,7 @@ pub fn key_holds(key: u64, version: u64) -> bool {
         .unwrap_or(version == 0)
 }
 
-/// The slot id encoded in a packed generational cell key (matches [`Tracked::id`]).
+/// The internal version-table slot encoded in a packed generational cell key (for `RUNE_REGION_MISS` diagnostics).
 #[doc(hidden)]
 #[inline]
 pub fn key_slot(key: u64) -> u32 {
@@ -479,24 +460,9 @@ fn end_keys() -> Vec<(CellKey, u64)> {
         .unwrap_or_else(|_| keys.into_iter().map(|key| (key, 0)).collect())
 }
 
-/// The region that `begin` started finished: the cells it read, each once, with their versions.
-#[doc(hidden)]
-pub fn end() -> Vec<(u32, u64)> {
-    let mut pairs: Vec<(u32, u64)> = end_keys()
-        .into_iter()
-        .map(|(key, ver)| (key.slot, ver))
-        .collect();
-    if pairs.len() >= 2 {
-        // Keep the highest version per slot so any `DEAD`-flagged read wins if a slot was
-        // dropped and recycled mid-scope.
-        pairs.sort_unstable_by_key(|&(slot, ver)| (slot, Reverse(ver)));
-        pairs.dedup_by_key(|(slot, _)| *slot);
-    }
-    pairs
-}
-
-/// Like [`end`], returning packed generational cell keys `(slot << 32 | generation)` so ABA
-/// slot reuse (including mid-scope drop-and-reuse) never aliases a stale dependency.
+/// The region that `begin` started finished: the cells it read, each once, keyed by packed
+/// generational cell key `(slot << 32 | generation)` so ABA slot reuse (including mid-scope
+/// drop-and-reuse) never aliases a stale dependency.
 #[doc(hidden)]
 pub fn end_generational() -> Vec<(u64, u64)> {
     end_keys().into_iter().map(|(key, ver)| (key.pack(), ver)).collect()
@@ -561,11 +527,6 @@ impl ReadScope {
     fn finish_keys(mut self) -> Vec<(CellKey, u64)> {
         self.0 = false;
         end_keys()
-    }
-
-    pub fn finish(mut self) -> Vec<(u32, u64)> {
-        self.0 = false;
-        end()
     }
 
     pub fn finish_generational(mut self) -> Vec<(u64, u64)> {

@@ -59,6 +59,9 @@ struct SlotPool {
     free: BinaryHeap<Reverse<u32>>,
 }
 
+/// Strictly monotonic, never-reused public cell id counter for `Tracked::id` / `TrackedToken::id`.
+static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
 static SLOT_POOL: Mutex<SlotPool> = Mutex::new(SlotPool {
     next: 0,
     free: BinaryHeap::new(),
@@ -144,7 +147,9 @@ impl LocalFree {
 impl Drop for LocalFree {
     fn drop(&mut self) {
         if !self.slots.is_empty() {
-            return_to_global(self.slots.drain(..));
+            // Non-blocking during thread/DLL teardown to avoid Windows loader-lock deadlock;
+            // if contended, harmlessly drop at most LOCAL_FREE_CAP cached slot ids.
+            try_return_to_global(self.slots.drain(..));
         }
     }
 }
@@ -203,6 +208,24 @@ fn return_to_global(slots: impl IntoIterator<Item = u32>) {
     }
 }
 
+fn try_return_to_global(slots: impl IntoIterator<Item = u32>) {
+    let mut pool = match SLOT_POOL.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    for slot in slots {
+        pool.free.push(Reverse(slot));
+    }
+}
+
+pub(super) fn alloc_id() -> u32 {
+    let Ok(id) = NEXT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1)) else {
+        panic!("Tracked cell id space exhausted");
+    };
+    id
+}
+
 fn alloc_slot_global() -> u32 {
     let mut pool = crate::sync::lock_unpoisoned(&SLOT_POOL);
     if let Some(Reverse(slot)) = pool.free.pop() {
@@ -248,7 +271,8 @@ pub(super) fn free_cell(key: CellKey) {
         })
         .is_ok();
     if !returned_local {
-        return_to_global(std::iter::once(key.slot));
+        // Non-blocking fallback when a Tracked drops during TLS teardown.
+        try_return_to_global(std::iter::once(key.slot));
     }
 }
 

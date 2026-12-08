@@ -215,7 +215,7 @@ fn derived_get_eq_inside_region_reuses_rc_and_never_pins_stale() {
 fn region_invalidates_when_dropped_tracked_slot_is_reused() {
     std::thread::spawn(|| {
         let mut cell = Some(Tracked::new(10u32));
-        let old_slot = Tracked::id(cell.as_ref().unwrap());
+        let old_id = Tracked::id(cell.as_ref().unwrap());
         let old_tok = Tracked::token(cell.as_ref().unwrap());
         let mut cache = MemoCache::default();
 
@@ -224,10 +224,11 @@ fn region_invalidates_when_dropped_tracked_slot_is_reused() {
         cache = guard.finish().0;
         assert_eq!(cache.builds, 1);
 
-        // Drop and immediately allocate a replacement on the same thread -> reuses `old_slot`.
+        // Drop and immediately allocate a replacement on the same thread: reuses the internal
+        // slab slot via LOCAL_FREE while issuing a fresh never-reused Tracked::id and token.
         drop(cell.take());
         let replacement = Tracked::new(10u32);
-        assert_eq!(Tracked::id(&replacement), old_slot);
+        assert_ne!(Tracked::id(&replacement), old_id);
         assert_ne!(Tracked::token(&replacement), old_tok);
         cell = Some(replacement);
 

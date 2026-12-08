@@ -558,9 +558,9 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
 }
 
 /// With `RUNE_REGION_MISS` set, prints what made a memo or region build again: the first read
-/// that no longer holds (`state <cell> v<version>` for a [`Tracked`](crate::Tracked) value,
+/// that no longer holds (`state <slot> v<version>` for a [`Tracked`](crate::Tracked) value,
 /// `layout <key>`, `caret <key>`, `selection`), or `version` when its version changed. For
-/// finding what keeps a region rebuilding; `Tracked::id` names the cells.
+/// finding what keeps a region rebuilding.
 fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads, seen: &Seen) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("RUNE_REGION_MISS").is_some()) { return; }
