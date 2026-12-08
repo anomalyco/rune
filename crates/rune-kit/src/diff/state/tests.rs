@@ -18,6 +18,7 @@ fn shown(s: &DiffState) -> Vec<String> {
             Row::Note(_) => "note".into(),
             Row::Gap { gap, .. } => format!("gap{gap}:{}", s.hidden(0, gap as usize).unwrap()),
             Row::Ctx { old, new, .. } => format!("{old}={new}"),
+            Row::EditTail { new, .. } => format!("-|{new}"),
             Row::Line { .. } | Row::Pair { .. } => {
                 let (o, n) = (s.row_line(r, Side::Old), s.row_line(r, Side::New));
                 format!("{}|{}", o.map_or("-".into(), |v| v.to_string()), n.map_or("-".into(), |v| v.to_string()))

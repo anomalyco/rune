@@ -244,7 +244,7 @@ impl DiffState {
         }
     }
 
-    fn scroll_key_into_view(&self, key: &str, tx: &mut Tx) {
+    pub(super) fn scroll_key_into_view(&self, key: &str, tx: &mut Tx) {
         let root = &self.view_scope.borrow().root;
         if root.is_empty() {
             tx.scroll_into_view(key.to_owned());

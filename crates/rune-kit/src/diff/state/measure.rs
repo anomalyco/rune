@@ -45,20 +45,39 @@ impl DiffState {
             return m.widths.get(file).copied().unwrap_or(0.0);
         }
         let ascii = rune::text::ascii_metrics(font);
-        let widths: Vec<f32> = self.files.iter().map(|f| file_max_width(f, font, ascii.as_ref())).collect();
+        let widths: Vec<f32> = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| file_max_width(f, font, ascii.as_ref(), self.editing() == Some(i)))
+            .collect();
         let out = widths.get(file).copied().unwrap_or(0.0);
         *self.file_widths.borrow_mut() = Some(MeasuredWidths { font, epoch, widths });
         out
     }
+
+    /// Re-measure `file` after an in-place edit. While `grow_only` is true, keeps the prior max
+    /// width so the horizontal scroll range does not shrink and jitter while typing.
+    pub(super) fn refresh_file_width(&self, file: usize, grow_only: bool) {
+        let mut slot = self.file_widths.borrow_mut();
+        let Some(m) = slot.as_mut() else { return };
+        if m.epoch != rune::text::font_epoch() || file >= m.widths.len() {
+            *slot = None;
+            return;
+        }
+        let ascii = rune::text::ascii_metrics(m.font);
+        let measured = file_max_width(&self.files[file], m.font, ascii.as_ref(), self.editing() == Some(file));
+        m.widths[file] = if grow_only { m.widths[file].max(measured) } else { measured };
+    }
 }
 
-fn file_max_width(file: &FileDiff, font: TextStyle, ascii: Option<&([f32; 95], f32, bool)>) -> f32 {
+fn file_max_width(file: &FileDiff, font: TextStyle, ascii: Option<&([f32; 95], f32, bool)>, editing: bool) -> f32 {
     let mono_family = matches!(font.family, Family::Mono | Family::SystemMono);
     let mut best_ascii: Option<(u32, &str)> = None;
     let mut best_tabbed: Option<(u32, &str)> = None;
     let mut candidates: Vec<(f32, &str)> = Vec::new();
 
-    file.for_each_line(|line| {
+    file.for_each_line(editing, |line| {
         if line.is_empty() {
             return;
         }

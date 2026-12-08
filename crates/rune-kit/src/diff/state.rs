@@ -5,12 +5,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use super::copy::CopySide;
+use super::edit::Editing;
 use super::model::{FileDiff, Side};
 use crate::line_selection::{Column, LineEvent, LinePoint, LineSelection, Lines};
 use crate::syntax::Highlighter;
 
 mod chunks;
 mod cursor;
+mod edit;
 mod layout;
 mod measure;
 mod nav;
@@ -139,12 +141,21 @@ pub(crate) enum Row {
     Line { f: u32, h: u32, i: u32 },
     /// Split mode: removed line `del` beside added line `add`, both of hunk `h`.
     Pair { f: u32, h: u32, del: u32, add: u32 },
+    /// Empty trailing new-side line kept visible while editing (e.g. an empty file or after
+    /// breaking a line that lacks a trailing newline).
+    EditTail { f: u32, new: u32 },
 }
 
 impl Row {
     pub(crate) fn file(self) -> usize {
         match self {
-            Row::File(f) | Row::Note(f) | Row::Gap { f, .. } | Row::Ctx { f, .. } | Row::Line { f, .. } | Row::Pair { f, .. } => f as usize,
+            Row::File(f)
+            | Row::Note(f)
+            | Row::Gap { f, .. }
+            | Row::Ctx { f, .. }
+            | Row::Line { f, .. }
+            | Row::Pair { f, .. }
+            | Row::EditTail { f, .. } => f as usize,
         }
     }
 }
@@ -222,6 +233,8 @@ pub struct DiffState {
     /// The visible file last reported to the app.
     reported: Option<usize>,
     nav: Option<u32>,
+    /// The file being edited in place, if any ([`DiffState::start_edit`]).
+    edit: Option<Editing>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -281,45 +294,32 @@ impl DiffState {
             visible: 0,
             reported: None,
             nav: None,
+            edit: None,
         };
         s.set_files(files);
         s
     }
 
     /// Show `files` instead, every range collapsed again and the selection cleared.
-    /// Annotations stay; drop or remap them with [`DiffState::set_annotations`].
+    /// Annotations stay; drop or remap them with [`DiffState::set_annotations`]. A file being
+    /// edited stays active when `files` contains it with the same new-side text (such as a diff
+    /// reloaded after a save); otherwise editing ends.
     pub fn set_files(&mut self, files: Vec<FileDiff>) {
+        let edit = self.edit.take().and_then(|e| {
+            let i = files.iter().position(|f| e.matches(f))?;
+            e.carry(i, &files[i])
+        });
         self.ui = files.iter().map(|f| FileUi { collapsed: false, revealed: vec![(0, 0); f.hunks.len() + 1] }).collect();
-        self.side_lines = files
-            .iter()
-            .map(|f| {
-                f.hunks
-                    .iter()
-                    .map(|h| {
-                        let on = |side: Side| (0..h.lines.len() as u32).filter(|&i| h.lines[i as usize].number(side).is_some()).collect();
-                        [on(Side::Old), on(Side::New)]
-                    })
-                    .collect()
-            })
-            .collect();
-        self.hunks_ordered = files
-            .iter()
-            .zip(&self.side_lines)
-            .map(|(f, sl)| {
-                let ordered = |side: Side| {
-                    let counts_match = f.hunks.iter().zip(sl).all(|(h, s)| {
-                        let count = if side == Side::Old { h.old_count } else { h.new_count };
-                        s[side as usize].len() == count as usize
-                    });
-                    counts_match && f.hunks.windows(2).all(|w| w[0].end_u64(side) <= w[1].first_u64(side))
-                };
-                [ordered(Side::Old), ordered(Side::New)]
-            })
-            .collect();
+        self.side_lines = files.iter().map(side_lines).collect();
+        self.hunks_ordered = files.iter().zip(&self.side_lines).map(|(f, sl)| hunks_ordered(f, sl)).collect();
         self.gaps = files.iter().map(gaps).collect();
-        self.digits = files.iter().map(|f| f.last_line().max(1).ilog10() + 1).map(|d| d.max(3)).collect();
+        self.digits = files.iter().map(digits).collect();
         *self.file_widths.borrow_mut() = None;
         self.files = files;
+        if let Some(e) = &edit {
+            self.reveal_all(e.file);
+        }
+        self.edit = edit;
         self.set_selection(None);
         self.cursor = None;
         self.cursor_before_drag = None;
@@ -368,7 +368,11 @@ impl DiffState {
         if self.mode != DiffMode::Split {
             return None;
         }
-        self.files.get(file)?.sole_side()
+        let side = self.files.get(file)?.sole_side()?;
+        if side == Side::Old && self.editing() == Some(file) {
+            return None;
+        }
+        Some(side)
     }
 
     pub fn wrap(&self) -> bool {
@@ -582,8 +586,38 @@ impl DiffState {
     }
 }
 
+/// Per hunk, per side: the index in the hunk of each of its lines on that side.
+fn side_lines(f: &FileDiff) -> Vec<[Vec<u32>; 2]> {
+    f.hunks
+        .iter()
+        .map(|h| {
+            let on = |side: Side| (0..h.lines.len() as u32).filter(|&i| h.lines[i as usize].number(side).is_some()).collect();
+            [on(Side::Old), on(Side::New)]
+        })
+        .collect()
+}
+
+/// Per side: whether `f`'s hunks are sorted, disjoint, and match their line counts.
+fn hunks_ordered(f: &FileDiff, sl: &[[Vec<u32>; 2]]) -> [bool; 2] {
+    let ordered = |side: Side| {
+        let counts_match = f.hunks.iter().zip(sl).all(|(h, s)| {
+            let count = if side == Side::Old { h.old_count } else { h.new_count };
+            s[side as usize].len() == count as usize
+        });
+        counts_match && f.hunks.windows(2).all(|w| w[0].end_u64(side) <= w[1].first_u64(side))
+    };
+    [ordered(Side::Old), ordered(Side::New)]
+}
+
+/// The digits `f`'s line numbers take (at least three).
+fn digits(f: &FileDiff) -> u32 {
+    (f.last_line().max(1).ilog10() + 1).max(3)
+}
+
 #[cfg(test)]
 mod cursor_tests;
+#[cfg(test)]
+mod edit_tests;
 #[cfg(test)]
 mod key_tests;
 #[cfg(test)]

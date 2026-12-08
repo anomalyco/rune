@@ -15,6 +15,7 @@ use crate::{FindHighlightColors, Kit, ScrollBar, ScrollBarStyle};
 
 mod actions;
 mod chrome;
+mod edit;
 mod labels;
 mod line_info;
 mod look;
@@ -22,6 +23,7 @@ mod marks;
 mod rows;
 mod spans;
 
+pub use edit::DiffEdit;
 pub use labels::DiffLabel;
 pub use line_info::FoldRow;
 pub use look::DiffLook;
@@ -70,6 +72,8 @@ trait DiffBind {
     fn bind_expand_both(&self, el: El, f: usize, gap: usize, first: bool, last: bool) -> El;
     fn bind_toggle_file(&self, el: El, f: usize, sticky: bool) -> El;
     fn bind_root_key(&self, el: El, root_key: String) -> El;
+    fn bind_field(&self, el: El) -> El;
+    fn bind_place(&self, el: El, f: usize, line: u32, adv: f32) -> El;
 }
 
 struct DiffHandlers<S> {
@@ -83,6 +87,7 @@ struct DiffHandlers<S> {
     comment_filter: Option<CommentFilterFn>,
     on_visible_file: Option<VisibleFileFn<S>>,
     on_file_toggle: Option<FileToggleFn<S>>,
+    on_edit: Option<edit::EditFn<S>>,
     marks: Option<marks::MarksFn<S>>,
     text_highlights: Option<marks::HighlightsFn<S>>,
 }
@@ -193,6 +198,9 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
             handle_view_key(s, ev, tx, &root_key, &get, on_select.as_ref(), on_comment.as_ref(), filter.as_ref())
         })
     }
+
+    fn bind_field(&self, el: El) -> El { edit::bind_field(self, el) }
+    fn bind_place(&self, el: El, f: usize, line: u32, adv: f32) -> El { edit::bind_place(self, el, f, line, adv) }
 }
 
 // `Copy` per-view builder value; boxing would heap-allocate on every view build.
@@ -261,6 +269,7 @@ impl<S: 'static> DiffView<S> {
                 comment_filter: None,
                 on_visible_file: None,
                 on_file_toggle: None,
+                on_edit: None,
                 marks: None,
                 text_highlights: None,
             },
@@ -665,9 +674,8 @@ impl View {
                 FoldRow::Summary => self.gap(st, f as usize, gap as usize),
                 FoldRow::LineInfo => self.line_info(st, f as usize, gap as usize),
             }),
-            _ if !st.annotations().is_empty() && self.bind.has_annotation() && self.annotated(st, r) => {
-                let highlights = self.row_highlights(s, st, r);
-                self.line(s, st, i, highlights)
+            _ if st.edit_row(i) || (!st.annotations().is_empty() && self.bind.has_annotation() && self.annotated(st, r)) => {
+                self.line(s, st, i, self.row_highlights(s, st, r))
             }
             _ => {
                 let split_w = if !st.wraps() && st.mode() == DiffMode::Split { st.view_width().to_bits() } else { 0 };
@@ -706,6 +714,10 @@ impl View {
             }
             Row::Line { f, h, i } => (Some(of(f, h, i)), None),
             Row::Pair { f, h, del, add } => (Some(of(f, h, del)), Some(of(f, h, add))),
+            Row::EditTail { f, new } => {
+                let kind = if st.files()[f as usize].hunks.is_empty() { LineKind::Context } else { LineKind::Added };
+                (Some(Cell { kind, old: None, new: Some(new), text: "", changes: &[], no_newline: false }), None)
+            }
             _ => (None, None),
         }
     }
@@ -722,6 +734,7 @@ impl View {
                     (Some(b), _) => (Some(a), Some(b)),
                     (None, LineKind::Removed) => (Some(a), None),
                     (None, LineKind::Added) => (None, Some(a)),
+                    (None, LineKind::Context) if a.old.is_none() => (None, Some(a)),
                     (None, LineKind::Context) => (Some(a), Some(a)),
                 };
                 self.split(st, i, f, old, new, highlights)
