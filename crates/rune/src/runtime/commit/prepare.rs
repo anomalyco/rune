@@ -120,6 +120,7 @@ impl RuntimeCore {
             a11y_view: None,
             viewport: size,
             window_size: size,
+            viewport_metrics: self.host.viewport_state.resolve(size, self.host.zoom.k, self.keyboard_inset(), self.host.visual_viewport_y),
             content_sizing: crate::ContentSizing::Fixed,
             content_limits: (None, None),
             caret: None,

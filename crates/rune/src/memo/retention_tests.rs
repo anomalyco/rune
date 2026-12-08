@@ -138,6 +138,7 @@ fn cold_memos_evict_after_grace_window_and_lru_when_over_cap() {
             true,
             [0; 6],
             (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
             None,
             LayoutRects::default(),
         )
@@ -351,6 +352,7 @@ fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
             true,
             [0; 6],
             (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
             None,
             LayoutRects::default(),
         )

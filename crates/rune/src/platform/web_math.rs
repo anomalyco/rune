@@ -10,6 +10,7 @@ pub(crate) mod handover_machine;
 pub(crate) mod islands;
 pub(crate) mod platform_events;
 pub(crate) mod startup;
+pub(crate) mod viewport_keyboard;
 
 #[allow(unused_imports)]
 pub(crate) use startup::{

@@ -576,6 +576,7 @@ pub(super) struct Measurement<'a> {
     pub(super) window_key: Option<Rc<str>>,
     pub(super) viewport: (f32, f32),
     pub(super) window_size: (f32, f32),
+    pub(super) viewport_metrics: cx::viewport::ViewportMetrics,
     pub(super) content_sizing: crate::ContentSizing,
     pub(super) content_limits: crate::overlay::sizing::SizeLimits,
     pub(super) system_reduced_motion: bool,

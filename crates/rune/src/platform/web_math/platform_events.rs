@@ -24,7 +24,7 @@ pub(crate) fn parse_visual_viewport(value: &serde_json::Value) -> Option<[f32; 3
         v.get(1)?.as_f64()? as f32,
         v.get(2)?.as_f64()? as f32,
     );
-    (layout_h > 0.0 && bottom > top).then_some([top, bottom, layout_h])
+    (top.is_finite() && bottom.is_finite() && layout_h.is_finite() && layout_h > 0.0 && bottom > top).then_some([top, bottom, layout_h])
 }
 
 /// Parses the 8 browser `forced-colors` system colour RGB triples:

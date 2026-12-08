@@ -65,7 +65,7 @@ pub(crate) mod anchor;
 mod api;
 mod commit;
 mod cx;
-pub(crate) use cx::PrimaryPointer;
+pub(crate) use cx::{PrimaryPointer, viewport::ViewportMetrics};
 mod drag_out_host;
 mod edge_pump;
 pub(crate) mod elements;

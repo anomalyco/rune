@@ -306,6 +306,7 @@ impl Measurement<'_> {
             crate::theme::blends_srgb(),
             self.memo_chrome_bits(),
             self.window_size,
+            self.viewport_metrics,
             self.caret.clone(),
             self.layout_seen.clone(),
         );

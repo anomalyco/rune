@@ -1,0 +1,393 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use crate::{Cx, El, Env, Runtime, col, el};
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Snapshot {
+    window_size: (f32, f32),
+    visible: [f32; 4],
+    unoccluded: (f32, f32),
+    keyboard_inset: f32,
+    keyboard_resizes: bool,
+}
+
+fn mobile_runtime(size: (f32, f32)) -> (Runtime<ViewState>, Rc<Cell<Snapshot>>, Rc<Cell<u32>>) {
+    let snap = Rc::new(Cell::new(Snapshot::default()));
+    let builds = Rc::new(Cell::new(0));
+    let state = ViewState {
+        snap: snap.clone(),
+        builds: builds.clone(),
+        read_metrics: true,
+    };
+    let rt = Runtime::new(state, view, size, Env::default());
+    (rt, snap, builds)
+}
+
+struct ViewState {
+    snap: Rc<Cell<Snapshot>>,
+    builds: Rc<Cell<u32>>,
+    read_metrics: bool,
+}
+
+fn view(s: &ViewState, cx: &mut Cx<ViewState>) -> El {
+    s.builds.set(s.builds.get() + 1);
+    if s.read_metrics {
+        s.snap.set(Snapshot {
+            window_size: cx.window_size(),
+            visible: cx.visible_viewport(),
+            unoccluded: cx.unoccluded_viewport_size(),
+            keyboard_inset: cx.keyboard_inset(),
+            keyboard_resizes: cx.keyboard_resizes_viewport(),
+        });
+    }
+    col().w_full().h_full().child(el().size(10.0, 10.0))
+}
+
+fn sample(
+    layout_w: f32,
+    layout_h: f32,
+    large_h: f32,
+    visual: Option<[f32; 3]>,
+    hover_none: bool,
+    text_focused: bool,
+) -> WebViewportSample {
+    WebViewportSample {
+        layout_w,
+        layout_h,
+        large_h,
+        visual,
+        embedded: false,
+        hover_none,
+        text_focused,
+    }
+}
+
+#[test]
+fn desktop_default_and_vertical_resize_never_latch_keyboard_mode() {
+    let mut kb = WebViewportKeyboard::default();
+
+    let init = kb.step(sample(1280.0, 900.0, 900.0, Some([0.0, 900.0, 900.0]), false, false));
+    assert_eq!(init, WebViewportResolution::default());
+
+    // Dragging a desktop window much shorter even while a text input has focus updates baseline
+    // cleanly without latching a stale pre-keyboard reference height.
+    let shrunk = kb.step(sample(1280.0, 480.0, 480.0, Some([0.0, 480.0, 480.0]), false, true));
+    assert_eq!(shrunk.keyboard_inset, 0.0);
+    assert_eq!(shrunk.unoccluded_size, None);
+    assert!(!shrunk.keyboard_resizes_viewport);
+    assert_eq!(shrunk.visual_viewport_y, None);
+    assert_eq!(kb, WebViewportKeyboard::Baseline { width: 1280.0, height: 480.0 });
+}
+
+#[test]
+fn overlay_web_keyboard_tracks_visual_viewport_offset_top_resize_and_close() {
+    let (mut rt, snap, builds) = mobile_runtime((390.0, 699.0));
+    let mut kb = WebViewportKeyboard::default();
+    rt.frame(0.0);
+    assert_eq!(builds.get(), 1);
+    assert_eq!(
+        snap.get(),
+        Snapshot {
+            window_size: (390.0, 699.0),
+            visible: [0.0, 0.0, 390.0, 699.0],
+            unoccluded: (390.0, 699.0),
+            keyboard_inset: 0.0,
+            keyboard_resizes: false,
+        }
+    );
+
+    // Cold-boot init snapshot with no keyboard is a no-op (does not force a rebuild).
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some([0.0, 699.0, 699.0]), true, false),
+    );
+    assert!(!applied.needs_frame);
+    assert!(!applied.has_visual_band);
+
+    // iOS Safari opens soft keyboard (310 pt then 337 pt with suggestion bar).
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some([0.0, 389.0, 699.0]), true, true),
+    );
+    assert!(applied.needs_frame);
+    assert!(applied.has_visual_band);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().keyboard_inset, 310.0);
+    assert_eq!(snap.get().visible, [0.0, 0.0, 390.0, 389.0]);
+    assert_eq!(snap.get().unoccluded, (390.0, 699.0));
+    assert!(!snap.get().keyboard_resizes);
+
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some([0.0, 362.0, 699.0]), true, true),
+    );
+    assert!(applied.needs_frame);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().keyboard_inset, 337.0);
+    assert_eq!(snap.get().visible, [0.0, 0.0, 390.0, 362.0]);
+
+    // Safari pans visualViewport downward (offsetTop = 24, height = 362 -> bottom = 386).
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some([24.0, 386.0, 699.0]), true, true),
+    );
+    assert!(applied.needs_frame);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().keyboard_inset, 313.0);
+    assert_eq!(snap.get().visible, [0.0, 24.0, 390.0, 362.0]);
+    assert_eq!(snap.get().unoccluded, (390.0, 699.0));
+    assert!(!snap.get().keyboard_resizes);
+
+    // Top-only pan keeping bottom fixed still dirties readers of `visible_viewport()`.
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some([40.0, 386.0, 699.0]), true, true),
+    );
+    assert!(applied.needs_frame);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().keyboard_inset, 313.0);
+    assert_eq!(snap.get().visible, [0.0, 40.0, 390.0, 346.0]);
+
+    // Dismissing keyboard AFTER input blur still requests a frame to restore zero inset.
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some([0.0, 699.0, 699.0]), true, false),
+    );
+    assert!(applied.needs_frame);
+    assert!(!applied.has_visual_band);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().keyboard_inset, 0.0);
+    assert_eq!(snap.get().visible, [0.0, 0.0, 390.0, 699.0]);
+    assert_eq!(snap.get().unoccluded, (390.0, 699.0));
+    assert!(!snap.get().keyboard_resizes);
+}
+
+#[test]
+fn pinch_zoom_null_visual_viewport_is_ignored_and_recovers() {
+    let (mut rt, snap, _) = mobile_runtime((390.0, 699.0));
+    let mut kb = WebViewportKeyboard::default();
+    rt.frame(0.0);
+
+    apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some([0.0, 362.0, 699.0]), true, true),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().keyboard_inset, 337.0);
+
+    // platform.js reports `visual: null` whenever `visualViewport.scale > 1.01`.
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, None, true, true),
+    );
+    assert!(applied.needs_frame);
+    assert!(!applied.has_visual_band);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().keyboard_inset, 0.0);
+    assert_eq!(snap.get().visible, [0.0, 0.0, 390.0, 699.0]);
+    assert!(!snap.get().keyboard_resizes);
+
+    // Returning to scale = 1.0 restores live overlay occlusion.
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some([0.0, 362.0, 699.0]), true, true),
+    );
+    assert!(applied.needs_frame);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().keyboard_inset, 337.0);
+    assert_eq!(snap.get().visible, [0.0, 0.0, 390.0, 362.0]);
+}
+
+#[test]
+fn resizes_content_prevents_double_padding_and_keeps_stable_pre_keyboard_height() {
+    let (mut rt, snap, _) = mobile_runtime((390.0, 780.0));
+    let mut kb = WebViewportKeyboard::default();
+    rt.frame(0.0);
+
+    apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, false),
+    );
+
+    // Firefox Android / Chrome Android `interactive-widget=resizes-content`: both `innerHeight`
+    // and `visualViewport.height` shrink from 780 to 460 when the 320 pt keyboard opens.
+    rt.set_viewport((390.0, 460.0), 1.0);
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 460.0, 460.0, Some([0.0, 460.0, 460.0]), true, true),
+    );
+    assert!(applied.needs_frame);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().window_size, (390.0, 460.0));
+    assert_eq!(snap.get().visible, [0.0, 0.0, 390.0, 460.0]);
+    assert_eq!(snap.get().unoccluded, (390.0, 780.0));
+    assert_eq!(snap.get().keyboard_inset, 0.0, "resizes-content must NOT report overlay inset (zero double-padding)");
+    assert!(snap.get().keyboard_resizes);
+
+    // Emoji panel grows the keyboard (460 -> 410): baseline stays pinned at 780.
+    rt.set_viewport((390.0, 410.0), 1.0);
+    apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 410.0, 410.0, Some([0.0, 410.0, 410.0]), true, true),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().window_size, (390.0, 410.0));
+    assert_eq!(snap.get().visible, [0.0, 0.0, 390.0, 410.0]);
+    assert_eq!(snap.get().unoccluded, (390.0, 780.0));
+    assert_eq!(snap.get().keyboard_inset, 0.0);
+    assert!(snap.get().keyboard_resizes);
+
+    // Mid-dismiss blur before the keyboard finishes closing keeps the stable baseline.
+    apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 520.0, 520.0, Some([0.0, 520.0, 520.0]), true, false),
+    );
+    rt.set_viewport((390.0, 520.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert!(snap.get().keyboard_resizes);
+    assert_eq!(snap.get().unoccluded, (390.0, 780.0));
+
+    // Keyboard finishes closing (even with a 64 pt URL bar reappearing: 780 -> 720, delta 60 < 80).
+    rt.set_viewport((390.0, 720.0), 1.0);
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 720.0, 844.0, Some([0.0, 720.0, 720.0]), true, false),
+    );
+    assert!(applied.needs_frame);
+    rt.frame(1.0 / 60.0);
+    assert!(!snap.get().keyboard_resizes);
+    assert_eq!(snap.get().unoccluded, (390.0, 720.0));
+    assert_eq!(snap.get().visible, [0.0, 0.0, 390.0, 720.0]);
+    assert_eq!(snap.get().keyboard_inset, 0.0);
+}
+
+#[test]
+fn animated_resizes_content_opening_preserves_original_baseline() {
+    let mut kb = WebViewportKeyboard::default();
+    kb.step(sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, false));
+
+    // Step 1: 60 pt drop while focused (below 100 pt threshold) holds 780 without flipping mode yet.
+    let s1 = kb.step(sample(390.0, 720.0, 720.0, Some([0.0, 720.0, 720.0]), true, true));
+    assert!(!s1.keyboard_resizes_viewport);
+    assert_eq!(s1.unoccluded_size, None);
+
+    // Step 2: 120 pt cumulative drop crosses threshold and retains original 780 baseline.
+    let s2 = kb.step(sample(390.0, 660.0, 660.0, Some([0.0, 660.0, 660.0]), true, true));
+    assert!(s2.keyboard_resizes_viewport);
+    assert_eq!(s2.unoccluded_size, Some((390.0, 780.0)));
+    assert_eq!(s2.keyboard_inset, 0.0);
+
+    // Step 3: final settled height 460 still keeps 780.
+    let s3 = kb.step(sample(390.0, 460.0, 460.0, Some([0.0, 460.0, 460.0]), true, true));
+    assert!(s3.keyboard_resizes_viewport);
+    assert_eq!(s3.unoccluded_size, Some((390.0, 780.0)));
+}
+
+#[test]
+fn url_bar_toggle_and_unfocused_split_screen_update_baseline_without_false_keyboard() {
+    let (mut rt, snap, builds) = mobile_runtime((390.0, 844.0));
+    let mut kb = WebViewportKeyboard::default();
+    rt.frame(0.0);
+    apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 844.0, 844.0, Some([0.0, 844.0, 844.0]), true, false),
+    );
+    let initial_builds = builds.get();
+
+    // Unfocused URL bar appears (64 pt drop): no keyboard, no spurious rebuild request.
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, false),
+    );
+    assert!(!applied.needs_frame);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(builds.get(), initial_builds);
+    assert!(!snap.get().keyboard_resizes);
+
+    // Unfocused vertical split-screen shrinks both innerHeight and 100lvh together: reset baseline.
+    let split = kb.step(sample(390.0, 422.0, 422.0, Some([0.0, 422.0, 422.0]), true, false));
+    assert!(!split.keyboard_resizes_viewport);
+    assert_eq!(split.unoccluded_size, None);
+    assert_eq!(kb, WebViewportKeyboard::Baseline { width: 390.0, height: 422.0 });
+
+    // By contrast, when 100lvh stays pinned at 844 and innerHeight drops >= 150 pt while unfocused
+    // (e.g. keyboard resize arriving right before proxy focus), detect KeyboardResized.
+    kb.step(sample(390.0, 844.0, 844.0, Some([0.0, 844.0, 844.0]), true, false));
+    let early = kb.step(sample(390.0, 460.0, 844.0, Some([0.0, 460.0, 460.0]), true, false));
+    assert!(early.keyboard_resizes_viewport);
+    assert_eq!(early.unoccluded_size, Some((390.0, 844.0)));
+    assert_eq!(early.keyboard_inset, 0.0);
+}
+
+#[test]
+fn orientation_change_surface_resize_hover_switch_and_embedded_reset_cleanly() {
+    let mut kb = WebViewportKeyboard::default();
+    kb.step(sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, false));
+    let opened = kb.step(sample(390.0, 460.0, 460.0, Some([0.0, 460.0, 460.0]), true, true));
+    assert!(opened.keyboard_resizes_viewport);
+
+    // Surface resize on rotation (width 390 -> 780) clears immediately before DOM resize arrives.
+    assert!(kb.on_surface_resize(780.0, 390.0));
+    assert_eq!(kb, WebViewportKeyboard::Baseline { width: 780.0, height: 390.0 });
+    assert!(!kb.on_surface_resize(780.0, 390.0));
+
+    // Re-enter KeyboardResized, then verify step() rotation reset.
+    kb.step(sample(780.0, 220.0, 220.0, Some([0.0, 220.0, 220.0]), true, true));
+    assert!(matches!(kb, WebViewportKeyboard::KeyboardResized { .. }));
+    let rotated = kb.step(sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, true));
+    assert!(!rotated.keyboard_resizes_viewport);
+    assert_eq!(rotated.unoccluded_size, None);
+
+    // Switching primary pointer to Hover clears KeyboardResized.
+    kb.step(sample(390.0, 460.0, 460.0, Some([0.0, 460.0, 460.0]), true, true));
+    assert!(kb.reset_for_hover());
+    assert_eq!(kb, WebViewportKeyboard::Unset);
+    assert!(!kb.reset_for_hover());
+
+    // Embedded / document canvases always clear and report zero occlusion.
+    let mut emb = sample(390.0, 699.0, 844.0, Some([0.0, 362.0, 699.0]), true, true);
+    emb.embedded = true;
+    assert_eq!(kb.step(emb), WebViewportResolution::default());
+    assert_eq!(kb, WebViewportKeyboard::Unset);
+
+    // Non-finite and zero dimensions are rejected without NaN or panic.
+    let bad = kb.step(sample(f32::NAN, 699.0, 844.0, Some([0.0, f32::INFINITY, 699.0]), true, true));
+    assert_eq!(bad, WebViewportResolution::default());
+}
+
+#[test]
+fn parse_visual_viewport_rejects_non_finite_overflow() {
+    let huge = serde_json::json!([0.0, 1e300, 1e300]);
+    assert_eq!(super::super::platform_events::parse_visual_viewport(&huge), None);
+}
+
+#[test]
+fn pinch_zoom_during_resizes_content_keeps_pre_keyboard_baseline_and_zero_inset() {
+    let mut kb = WebViewportKeyboard::default();
+    kb.step(sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, false));
+    kb.step(sample(390.0, 460.0, 460.0, Some([0.0, 460.0, 460.0]), true, true));
+    let zoomed = kb.step(sample(390.0, 460.0, 460.0, None, true, true));
+    assert!(zoomed.keyboard_resizes_viewport);
+    assert_eq!(zoomed.unoccluded_size, Some((390.0, 780.0)));
+    assert_eq!(zoomed.keyboard_inset, 0.0);
+    assert_eq!(zoomed.visual_viewport_y, None);
+}
