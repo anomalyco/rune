@@ -30,6 +30,7 @@ pub mod fonts;
 pub mod icon;
 mod layout;
 mod measure;
+mod measurer;
 #[doc(hidden)]
 pub mod outline;
 mod paragraphs;
@@ -301,6 +302,19 @@ pub use measure::measure_with;
 pub use measure::primary_extents;
 pub use measure::with_families;
 pub use measure::with_fonts;
+pub use measurer::CaretSide;
+pub use measurer::CaretStop;
+#[doc(hidden)]
+pub use measurer::CustomTextLayout;
+pub use measurer::LineEnd;
+pub use measurer::MeasuredLine;
+pub use measurer::MeasuredText;
+pub use measurer::PlainAlign;
+pub use measurer::PlainWrap;
+pub use measurer::TextMeasureRequest;
+pub use measurer::TextMeasurer;
+pub use measurer::TextWidth;
+pub use measurer::VisualCluster;
 pub use outline::Outline;
 #[doc(hidden)]
 pub use paragraphs::AsciiLine;
@@ -346,6 +360,7 @@ pub use rune_motion::AnimPlayback;
 pub use rune_motion::AnimRate;
 pub use rune_motion::PlaybackClock;
 pub use rune_motion::PlaybackSample;
+pub use system::FontConfig;
 
 use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]
@@ -530,6 +545,14 @@ pub struct TextSystem {
     face_kinds: FxHashMap<(u64, u32), windfoil::FaceKind>,
     /// Masks kept across launches (`mask_cache`).
     masks: mask_cache::Masks,
+    /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.
+    pub(crate) instance_id: u64,
+    /// When `true` (`TextSystem::with_config`), never reads or mutates global font/measurement state.
+    isolated: bool,
+    /// Optional per-instance OS system-font discovery override (`None` inherits process switch).
+    system_fonts: Option<bool>,
+    /// Optional pluggable host text measurer (`None` on the default Parley path).
+    measurer: Option<Rc<dyn TextMeasurer>>,
 }
 
 

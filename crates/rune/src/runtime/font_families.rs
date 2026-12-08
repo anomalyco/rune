@@ -101,6 +101,17 @@ impl RuntimeCore {
     /// Whether `self.text.text_epoch()` has moved past the epoch that laid out the committed
     /// tree (for example after synchronous cached fallback registration, `set_language`, or direct
     /// font updates on `TextSystem`).
+    /// Invalidates cached text layouts, memos, and Taffy leaf measurements after an external
+    /// [`TextMeasurer`](crate::text::TextMeasurer)'s metrics change (for example cell size or
+    /// zoom), scheduling a fresh layout pass on the next frame.
+    pub fn invalidate_text_measurements(&mut self) {
+        self.text.invalidate_measurements();
+        self.commit.clear_memo();
+        self.commit.layout.mark_all_dirty();
+        self.commit.dirty = true;
+        self.commit.relayout = true;
+    }
+
     #[inline]
     pub(in crate::runtime) fn text_epoch_behind(&self) -> bool {
         self.commit.commits > 0 && self.commit.text_epoch != self.text.text_epoch()

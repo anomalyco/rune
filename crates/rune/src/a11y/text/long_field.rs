@@ -266,7 +266,7 @@ impl RuntimeCore {
                     || (l.range.start == caret && l.range.end == caret)
                     || (caret == l.range.end && caret == content.len() && !content.ends_with('\n'))
             });
-            if !covered {
+            if !covered && !matches!(layout, crate::text::TextFlow::Custom(_)) {
                 let cp = layout.piece_at(caret);
                 if cp.shaped {
                     let shaped_caret = cp.shaped(caret);

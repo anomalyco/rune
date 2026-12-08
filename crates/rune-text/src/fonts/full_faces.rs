@@ -246,13 +246,13 @@ impl TextSystem {
     /// Whether runtime-added faces arrived since this text system last followed them.
     #[doc(hidden)]
     pub fn full_faces_behind(&self) -> bool {
-        COUNT.load(Ordering::Acquire) > self.faces_taken
+        !self.isolated && COUNT.load(Ordering::Acquire) > self.faces_taken
     }
 
     /// Takes up the faces that arrived since it last looked; true when any did.
     #[doc(hidden)]
     pub fn follow_full_faces(&mut self) -> bool {
-        if COUNT.load(Ordering::Acquire) <= self.faces_taken {
+        if self.isolated || COUNT.load(Ordering::Acquire) <= self.faces_taken {
             return false;
         }
         if let Some(shared) = self.shared_fonts.clone() {

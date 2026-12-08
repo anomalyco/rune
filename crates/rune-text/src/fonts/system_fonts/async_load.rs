@@ -597,7 +597,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn follow_async_fallbacks(&mut self) -> bool {
         let results = self.fallbacks.async_load.drain_ready();
-        if results.is_empty() || !system_fonts_enabled() {
+        if results.is_empty() || !self.allows_system_fonts() {
             return false;
         }
         let mut changed = false;

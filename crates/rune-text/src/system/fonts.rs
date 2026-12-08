@@ -1,6 +1,15 @@
 //! `TextSystem` construction and primary font queries.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::*;
+
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_instance_id() -> u64 {
+    NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 impl Default for TextSystem {
     fn default() -> Self {
@@ -113,16 +122,62 @@ impl TextSystem {
         families: (&str, &str),
         is_default: bool,
     ) -> Self {
+        let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
+        let mut text = Self::finish_new_configured(
+            collection,
+            source_cache,
+            registered,
+            family_aliases,
+            font_files,
+            shared_fonts,
+            families,
+            is_default,
+            false,
+            None,
+            script_fallbacks,
+            None,
+            None,
+            None,
+        );
+        text.script_fonts_epoch = script_fonts_epoch;
+        text.follow_full_faces();
+        text.load_installed(families.0);
+        text.load_installed(families.1);
+        text.sync_cjk_fallbacks();
+        text.load_slot_fallbacks();
+        text
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_new_configured(
+        collection: Collection,
+        source_cache: SourceCache,
+        registered: Vec<FamilyId>,
+        family_aliases: fonts::aliases::FamilyAliases,
+        font_files: LoadedFiles,
+        shared_fonts: Option<std::sync::Arc<super::shared_fonts::SharedCollectionState>>,
+        families: (&str, &str),
+        is_default: bool,
+        isolated: bool,
+        system_fonts: Option<bool>,
+        script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
+        language: Option<parley::fontique::Language>,
+        preferred_emoji: Option<String>,
+        measurer: Option<Rc<dyn TextMeasurer>>,
+    ) -> Self {
         // No system font loads here: each comes the first time a text needs it (`load_fallbacks`).
         #[cfg(target_arch = "wasm32")]
         let families = if is_default { ("Inter", "IBM Plex Mono") } else { families };
         #[cfg(not(target_arch = "wasm32"))]
         let _ = is_default;
         let (sans, mono) = families::slots(families.0, families.1);
-        let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
-        let mut text = TextSystem {
+        TextSystem {
             script_fallbacks,
-            script_fonts_epoch,
+            language,
+            preferred_emoji,
+            isolated,
+            system_fonts,
+            measurer,
             font_cx: FontContext { collection, source_cache },
             families: (families.0.to_owned(), families.1.to_owned()),
             sans,
@@ -134,13 +189,7 @@ impl TextSystem {
             family_aliases,
             atlas: Atlas::new(),
             ..Self::empty()
-        };
-        text.follow_full_faces();
-        text.load_installed(families.0);
-        text.load_installed(families.1);
-        text.sync_cjk_fallbacks();
-        text.load_slot_fallbacks();
-        text
+        }
     }
 
     /// An unallocated placeholder swapped into a caller's slot while [`measure::lend`] holds the
@@ -227,6 +276,10 @@ impl TextSystem {
             paths: Default::default(),
             masks: Default::default(),
             face_kinds: Default::default(),
+            instance_id: next_instance_id(),
+            isolated: false,
+            system_fonts: None,
+            measurer: None,
         }
     }
 

@@ -10,4 +10,6 @@ pub use rune_text::*;
 pub mod pixel_compare;
 
 #[cfg(test)]
+mod measurer_tests;
+#[cfg(test)]
 mod runtime_tests;

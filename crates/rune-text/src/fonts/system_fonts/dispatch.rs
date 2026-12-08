@@ -23,7 +23,7 @@ use super::windows_fast_path::{
     step_segoe,
 };
 use super::{
-    load_preloaded, present_families, system_fonts_enabled,
+    load_preloaded, present_families,
 };
 use super::SYMBOL_FAMILIES;
 #[cfg(not(target_arch = "wasm32"))]
@@ -629,7 +629,7 @@ impl TextSystem {
         if self.system_mono.is_some() {
             return self.system_mono.as_deref().unwrap_or_default();
         }
-        if !system_fonts_enabled() {
+        if !self.allows_system_fonts() {
             self.system_mono = Some(Vec::new());
             return self.system_mono.as_deref().unwrap_or_default();
         }
@@ -686,7 +686,7 @@ impl TextSystem {
     }
 
     pub(crate) fn load_installed_maybe_async(&mut self, list: &str, emoji_mode: bool) {
-        if !system_fonts_enabled() {
+        if !self.allows_system_fonts() {
             return;
         }
         if !emoji_mode && self.installed_lists.contains(list) {

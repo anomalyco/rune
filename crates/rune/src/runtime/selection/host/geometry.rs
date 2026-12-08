@@ -85,6 +85,7 @@ fn cluster_rtl(
 
 fn direction_at_byte(flow: TextFlow<'_>, byte: usize, affinity: parley::Affinity) -> Direction {
     let rtl = match flow {
+        TextFlow::Custom(_) => false,
         TextFlow::Columns(cl) => cluster_rtl(&cl.layout, byte, affinity, cl.layout.is_rtl()),
         TextFlow::Single(_) | TextFlow::Paragraphs(_) => {
             let p = flow.piece_at(byte);
@@ -101,6 +102,7 @@ fn direction_at_byte(flow: TextFlow<'_>, byte: usize, affinity: parley::Affinity
 
 fn line_x_bounds(flow: TextFlow<'_>, byte: usize, affinity: parley::Affinity) -> Option<(f32, f32)> {
     match flow {
+        TextFlow::Custom(c) => c.line_x_bounds(byte, affinity),
         TextFlow::Columns(cl) => {
             let line = find_line_for_cursor(&cl.layout, byte, affinity)?;
             let m = line.metrics();
@@ -124,6 +126,7 @@ fn line_x_bounds(flow: TextFlow<'_>, byte: usize, affinity: parley::Affinity) ->
 
 fn node_direction(flow: TextFlow<'_>, byte: usize) -> Direction {
     let rtl = match flow {
+        TextFlow::Custom(_) => false,
         TextFlow::Columns(cl) => cl.layout.is_rtl(),
         TextFlow::Single(_) | TextFlow::Paragraphs(_) => flow.piece_at(byte).flow == Flow::Rtl,
     };
