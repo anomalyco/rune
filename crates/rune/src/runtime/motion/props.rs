@@ -147,10 +147,10 @@ pub(in crate::runtime) fn land_group_fades(scene: &mut Scene, nodes: &mut [Node]
             rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => node_index.get(&node).copied(),
             _ => None,
         })
-        .filter(|&i| nodes[i].group_fade && !scene.store().is_animating(nodes[i].id, P_GROUP_REST))
+        .filter(|&i| nodes[i].group_fade() && !scene.store().is_animating(nodes[i].id, P_GROUP_REST))
         .collect();
     for i in landed {
-        nodes[i].group_fade = false;
+        nodes[i].set_group_fade(false);
         scene.store_mut().remove(nodes[i].id, P_GROUP_REST);
     }
 }
@@ -167,7 +167,7 @@ pub(in crate::runtime) fn group_factor(
 ) -> f32 {
     let [rest, hovered] = match n.vis.group_opacity {
         Some(g) => g,
-        None if n.group_fade => [1.0, 1.0],
+        None if n.group_fade() => [1.0, 1.0],
         None => return 1.0,
     };
     let rest = scene.get(n.id, P_GROUP_REST).unwrap_or(rest);

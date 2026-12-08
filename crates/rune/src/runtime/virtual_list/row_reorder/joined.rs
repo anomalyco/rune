@@ -42,7 +42,7 @@ impl RuntimeCore {
         let mut saved = paint_tracks::Finder::default();
         for (at, &r) in rows.iter().enumerate() {
             let Some(key) = nodes[r].vis.row_face else { continue };
-            if !nodes[r].whole || nodes[r].streaming || nodes[r].instant_changes {
+            if !nodes[r].whole() || nodes[r].streaming() || nodes[r].instant_changes() {
                 previous = None;
                 continue;
             }

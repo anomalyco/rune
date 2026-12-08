@@ -69,7 +69,7 @@ pub(in crate::runtime) fn trailing_layout(
 ) -> TrailingPlacement {
     let text_h = clamped_height(layout, spec, scale) / scale;
     let shown_lines = if spec.max_lines > 0 {
-        layout.len().min(spec.max_lines)
+        layout.len().min(spec.max_lines as usize)
     } else {
         layout.len()
     };
@@ -374,7 +374,7 @@ pub(in crate::runtime) fn place_inline_children(
 
             for d in child_idx + 1..sub_end {
                 let mut dl = taffy.box_layout(nodes[d].taffy);
-                if let Some(p) = nodes[d].parent.filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin == Pin::Flowing) {
+                if let Some(p) = nodes[d].parent.filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
                     dl.x = nodes[p].local.w - dl.x - dl.w;
                 }
                 if nodes[d].flow == Flow::Rtl {
@@ -467,7 +467,7 @@ fn place_line_widgets(
 
             for d in child_idx + 1..sub_end {
                 let mut dl = taffy.box_layout(nodes[d].taffy);
-                if let Some(p) = nodes[d].parent.filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin == Pin::Flowing) {
+                if let Some(p) = nodes[d].parent.filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
                     dl.x = nodes[p].local.w - dl.x - dl.w;
                 }
                 if nodes[d].flow == Flow::Rtl {

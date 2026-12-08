@@ -70,14 +70,14 @@ fn redacted_label_set_content_wipes_spare_capacity_source_and_links() {
     cased.text.as_mut().unwrap().apply_case();
     let mut cased = cased.secure();
     let (src_ptr, src_len) = {
-        let s = &cased.text.as_ref().unwrap().source.as_ref().unwrap().text;
+        let s = &cased.text.as_ref().unwrap().cold.source.as_ref().unwrap().text;
         (s.as_ptr(), s.len())
     };
     let (_, check) = watch_release(src_ptr, src_len, || {
         cased.set_content("replacement");
     });
     assert_eq!(check, ReleaseCheck::Zeroed, "redacted TextSpec::source must be wiped on set_content");
-    assert!(cased.text.as_ref().unwrap().source.is_none());
+    assert!(cased.text.as_ref().unwrap().cold.source.is_none());
 
     // 3. Links attached to a redacted label have id, label and help wiped on `set_content` and `conceal`.
     let make_linked = || {

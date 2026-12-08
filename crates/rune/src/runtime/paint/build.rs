@@ -224,7 +224,7 @@ impl RuntimeCore {
                 [0.0; 2]
             };
             let loop_scale = track.and_then(|l| l.scale(lnow, self.reduced_motion));
-            let static_k = if n.scale_track { self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale };
+            let static_k = if n.scale_track() { self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale };
             let own_sc_rest = p.transform.scale.x * press_k * loop_scale.unwrap_or(1.0);
             let own_sc = own_sc_rest * static_k;
             // An `El::scale` or `El::live_scale` an app drives from a slider, wheel or pinch
@@ -235,7 +235,7 @@ impl RuntimeCore {
             let has_live_scale = n.live.iter().any(|b| b.property == crate::live::Property::Scale);
             let tracked_scale = if has_live_scale { static_k * p.transform.scale.x } else { static_k };
             let store = self.scene.store();
-            let p_scale_anim = n.scale_track && store.is_animating(n.id, P_SCALE);
+            let p_scale_anim = n.scale_track() && store.is_animating(n.id, P_SCALE);
             let p_scale_target = if !has_live_scale && p_scale_anim {
                 Some(store.target(n.id, P_SCALE).unwrap_or(tracked_scale))
             } else {
@@ -723,10 +723,10 @@ impl RuntimeCore {
                     self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
                     self.edit.ime_purpose = crate::ImePurpose::Normal;
                 }
-            } else if n.ime_cursor && self.ime_area.is_none() && self.allowed(i) && !self.subtree_exiting(i) {
+            } else if n.ime_cursor() && self.ime_area.is_none() && self.allowed(i) && !self.subtree_exiting(i) {
                 self.ime_area = Some(app_ime::area(r, s));
-                self.edit.ime_option_as_alt = n.ime_option_as_alt;
-                self.edit.ime_purpose = n.ime_purpose;
+                self.edit.ime_option_as_alt = n.ime_option_as_alt();
+                self.edit.ime_purpose = n.ime_purpose();
             }
             let paint_visible = if in_cache {
                 let cr = paint_content::clip::expand_text_line_layout_x(n, r, sc, s);

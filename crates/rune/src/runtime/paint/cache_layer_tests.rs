@@ -127,7 +127,7 @@ fn every_paint_cache_walk_matches_dev() {
                 if resident { rt.text.atlas.resident_caches.insert(id.0, entry.signature); }
             }
             if let Some(entry) = &mut old.entry { entry.glyphs = 17; }
-            rt.tree.nodes[i].static_scale = scale;
+            rt.tree.nodes[i].cold_mut().static_scale = scale;
             rt.t = now;
             rt.settled = settled;
             rt.commit.set_commit_gen(generation);
@@ -161,7 +161,7 @@ fn a_scale_that_overflows_at_two_x_stops_asking_for_frames() {
     let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cache")).unwrap();
     let id = rt.tree.nodes[i].id;
     assert!(rt.paint.node_caches.contains_key(&id), "a cached raster to reuse");
-    rt.tree.nodes[i].static_scale = f32::MAX;
+    rt.tree.nodes[i].cold_mut().static_scale = f32::MAX;
     let (mut now, mut generation, mut frames) = (1.0, rt.commit.commit_gen(), 0);
     // A drag commits every frame.
     while now < 1.5 {

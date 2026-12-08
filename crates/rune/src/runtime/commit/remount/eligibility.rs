@@ -101,7 +101,7 @@ pub(super) fn virtual_list_blocker(
     let Some(list_node) = nodes.get(list_idx) else { return Some(RemountBlocker::ListNode) };
     if !(list_node.id == list_id
         && list_node.path == path
-        && list_node.virtual_list
+        && list_node.virtual_list()
         && (list_node.growth.is_some() || !v.uses_growth_rows())
         && list_node.scroll.is_none())
     {
@@ -109,7 +109,7 @@ pub(super) fn virtual_list_blocker(
     }
     // A list that is itself a direct child of a growth stack computes `child_in_row` from its own
     // `animate_layout` flag in `flatten`, which `Node` does not retain.
-    if list_node.in_row == RowLayout::Free && list_node.parent.is_some_and(|p| nodes[p].growth.is_some()) {
+    if list_node.in_row() == RowLayout::Free && list_node.parent.is_some_and(|p| nodes[p].growth.is_some()) {
         return Some(RemountBlocker::DirectInGrowth);
     }
     let Some(&scroll_id) = path_ids.get(&v.scroll_path) else { return Some(RemountBlocker::ScrollViewport) };
@@ -143,13 +143,13 @@ pub(super) fn virtual_items_blocker(
     let Some(&container_id) = path_ids.get(path) else { return Some(RemountBlocker::ListNode) };
     let Some(&container_idx) = node_index.get(&container_id) else { return Some(RemountBlocker::ListNode) };
     let Some(n) = nodes.get(container_idx) else { return Some(RemountBlocker::ListNode) };
-    if !(n.id == container_id && n.path == path && n.virtual_items && !n.virtual_list && n.growth.is_none()) {
+    if !(n.id == container_id && n.path == path && n.virtual_items() && !n.virtual_list() && n.growth.is_none()) {
         return Some(RemountBlocker::ListNode);
     }
     if n.scroll.is_some() && n.scroll_axes.x() {
         return Some(RemountBlocker::VirtualItemsScrollX);
     }
-    if n.in_row == RowLayout::Free && n.parent.is_some_and(|p| nodes[p].growth.is_some()) {
+    if n.in_row() == RowLayout::Free && n.parent.is_some_and(|p| nodes[p].growth.is_some()) {
         return Some(RemountBlocker::DirectInGrowth);
     }
     if has_nested_any(virtuals, virtual_items, path) {

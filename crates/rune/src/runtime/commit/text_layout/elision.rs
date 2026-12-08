@@ -228,7 +228,7 @@ impl Elision {
 }
 
 fn spec_middle_options(spec: &TextSpec) -> Option<&crate::text::MiddleTruncate> {
-    (spec.elide == crate::el::Elide::Middle)
+    (spec.elide() == crate::el::Elide::Middle)
         .then(|| spec.cold.get().and_then(|c| c.middle_truncate.as_ref()))
         .flatten()
 }
@@ -403,7 +403,7 @@ pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, scal
     let ellipsis = mt.map_or(Elision::ELLIPSIS, crate::text::MiddleTruncate::ellipsis_str);
     let ellipsis_len = ellipsis.len();
     let tail_graphemes = mt.and_then(|m| m.tail_graphemes);
-    let keys = spec_elide_keys(spec, scale, 0, spec.elide as usize, max_w, parley::Alignment::Start);
+    let keys = spec_elide_keys(spec, scale, 0, spec.elide() as usize, max_w, parley::Alignment::Start);
     if let Some((_, key)) = keys
         && let Some(hit) = text.get_elision(key)
     {
@@ -417,7 +417,7 @@ pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, scal
     let mut scratch = CutScratch::new(spec, ellipsis_len);
     let input = spec.as_text_input(scale, false);
     let mut make = |text: &mut TextSystem, e: Elision| scratch.layout(text, spec, &input, e, ellipsis, scale, None, parley::Alignment::Start);
-    let (layout, e) = if spec.elide == crate::el::Elide::End || tail_graphemes == Some(0) {
+    let (layout, e) = if spec.elide() == crate::el::Elide::End || tail_graphemes == Some(0) {
         end_truncated(text, content, &bounds, &blank, ellipsis_len, max_w, &mut make)?
     } else if let Some(tail_g) = tail_graphemes {
         if tail_g >= n {
@@ -447,7 +447,7 @@ pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, scal
         }
     } else {
         let cut = |k: usize| {
-            let (mut head, tail) = match spec.elide {
+            let (mut head, tail) = match spec.elide() {
                 crate::el::Elide::Middle => (k - k / 2, k / 2),
                 crate::el::Elide::Head => (0, k),
                 crate::el::Elide::End => unreachable!(),
@@ -565,17 +565,17 @@ where
 }
 
 /// `spec`'s content wrapped at `max_w` device px and cut to at most `spec.max_lines` lines,
-/// placing the ellipsis at the end, middle or start as `spec.elide` asks, with as many whole
+/// placing the ellipsis at the end, middle or start as `spec.elide()` asks, with as many whole
 /// graphemes as fit within `max_w`, a word that wraps or overflows included. None when `full`
 /// (the uncut layout) already fits. Whitespace and line breaks beside the ellipsis are dropped
 /// (except an explicit tail preserved by `El::elide_middle_with`).
 pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, scale: f32, max_w: f32, full: &Layout<Ink>) -> Option<(Rc<Layout<Ink>>, Elision)> {
-    let lines = spec.max_lines;
+    let lines = spec.max_lines as usize;
     let mt = spec_middle_options(spec);
     let ellipsis = mt.map_or(Elision::ELLIPSIS, crate::text::MiddleTruncate::ellipsis_str);
     let ellipsis_len = ellipsis.len();
     let tail_graphemes = mt.and_then(|m| m.tail_graphemes);
-    let end_mode = spec.elide == crate::el::Elide::End || tail_graphemes == Some(0);
+    let end_mode = spec.elide() == crate::el::Elide::End || tail_graphemes == Some(0);
     if lines == 0
         || if end_mode {
             full.len() <= lines && last_line_width(full, lines) <= max_w + 0.5
@@ -586,7 +586,7 @@ pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, scale:
         return None;
     }
     let align = line_alignment(spec);
-    let keys = spec_elide_keys(spec, scale, 1 + spec.elide as u8, lines, max_w, align);
+    let keys = spec_elide_keys(spec, scale, 1 + spec.elide() as u8, lines, max_w, align);
     if let Some((_, key)) = keys
         && let Some(hit) = text.get_elision(key)
     {
@@ -647,7 +647,7 @@ pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, scale:
         let n = bounds.len() - 1;
         let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && content[bounds[g]..bounds[g + 1]].chars().all(char::is_whitespace);
         let cut = |k: usize| {
-            let (mut head, tail_keep) = match spec.elide {
+            let (mut head, tail_keep) = match spec.elide() {
                 crate::el::Elide::Middle => (k - k / 2, k / 2),
                 crate::el::Elide::Head => (0, k),
                 crate::el::Elide::End => unreachable!(),
@@ -667,7 +667,7 @@ pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, scale:
         if lines > 1 && best.as_ref().is_none_or(|(_, l, _)| l.len() < lines) {
             let mut probes = [0usize; 2];
             let mut probe_len = 0usize;
-            if spec.elide == crate::el::Elide::Middle
+            if spec.elide() == crate::el::Elide::Middle
                 && let Some(ws) = (1..n).find(|&g| blank(g) && !blank(g - 1))
             {
                 let k_h = (ws + 2).saturating_mul(2).saturating_sub(1);
@@ -678,7 +678,7 @@ pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, scale:
             }
             if let Some(ws) = (0..n.saturating_sub(1)).rev().find(|&g| blank(g) && !blank(g + 1)) {
                 let tail_need = (n - ws) + 1;
-                let k_t = if spec.elide == crate::el::Elide::Middle { tail_need.saturating_mul(2) } else { tail_need };
+                let k_t = if spec.elide() == crate::el::Elide::Middle { tail_need.saturating_mul(2) } else { tail_need };
                 if k_t > lo && k_t <= hi_max {
                     probes[probe_len] = k_t;
                     probe_len += 1;

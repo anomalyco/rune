@@ -126,7 +126,7 @@ fn node_pointer_interactive(m: &Node) -> bool {
         || m.vis.tracks_press()
         || m.vis_flags.hit()
         || m.vis_flags.hover_group()
-        || m.window_drag != crate::el::WindowDrag::None
+        || m.window_drag() != crate::el::WindowDrag::None
         || m.focus.get().is_some_and(|f| f.enabled)
         || m.help.is_some()
         || m.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
@@ -183,7 +183,7 @@ impl RuntimeCore {
         for &v in &lists.scrolls {
             let vn = &self.tree.nodes[v];
             let Some(sp) = vn.scroll else { continue };
-            if sp.stick_bottom || vn.virtual_list || vn.scroll_edges.fade != 0.0
+            if sp.stick_bottom || vn.virtual_list() || vn.scroll_edges.fade != 0.0
                 || vn.vis.clip.is_some_and(|f| f != [0.0; 4])
                 || !vn.vis.cutouts.is_empty() || vn.vis.effect.is_some()
                 || vn.vis.backdrop_blur > 0.0 || vn.vis_flags.cache()
@@ -260,7 +260,7 @@ impl RuntimeCore {
             let mut agg_flags = 0u16;
             for j in v + 1..end {
                 let (m, rec, sr) = (&self.tree.nodes[j], k.recs[j], k.shift[j]);
-                if m.scroll.is_some() || m.virtual_list || m.looping.is_some() || m.sticky.is_some()
+                if m.scroll.is_some() || m.virtual_list() || m.looping.is_some() || m.sticky.is_some()
                     || m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || m.input.is_some()
                     || !m.live.is_empty() || m.handlers.get().is_some_and(|h| h.drawn_rect.is_some())
                     || (axes_x && m.text.as_deref().is_some_and(|t| t.cold.has_nowrap_line_layout()))

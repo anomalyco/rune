@@ -207,13 +207,13 @@ impl state::PaintState {
         // byte-order), and its layout at its box's width when it wraps. Kept owned on `LaidRow`
         // so ephemeral terminal rows never churn `TextSystem`'s shared layout caches.
         let shape = |text: &mut TextSystem, spec: &crate::el::TextSpec, wrap: Option<f32>| {
-            let dir = crate::el::step_text_dir(spec.dir, crate::el::TextDirEvent::Flatten(Some(flow)));
-            if spec.dir == dir && spec.shape.is_none() {
+            let dir = crate::el::step_text_dir(spec.dir(), crate::el::TextDirEvent::Flatten(Some(flow)));
+            if spec.dir() == dir && spec.shape().is_none() {
                 return text.layout_grid_spec(&spec.as_text_input(s, false), s, wrap, line_alignment(spec));
             }
             let mut spec = spec.clone();
-            spec.dir = dir;
-            spec.shape = None;
+            spec.set_dir(dir);
+            spec.clear_shape();
             text.layout_grid_spec(&spec.as_text_input(s, false), s, wrap, line_alignment(&spec))
         };
         let line = shape(text, &row.line, row.line.wrap.then_some(width_pt * s));

@@ -99,7 +99,7 @@ impl CommitState {
             && new_n.local == old_n.local
             && (!any_animating || !scene.store().is_node_animating(new_n.id))
             && scene.phase(new_n.id) == Some(PresencePhase::Present)
-            && !old_n.group_fade
+            && !old_n.group_fade()
             && new_n.cold.get().is_none_or(|c| c.matched.is_none() && c.looping.is_none())
             && (live_rows.is_empty() || !live_rows.contains_key(&new_n.id))
             && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == new_n.id))
@@ -109,7 +109,7 @@ impl CommitState {
 
     fn first_child_snaps_moved(&self, scene: &Scene, nodes: &[Node], i: usize) -> bool {
         let n = &nodes[i];
-        if n.in_row != RowLayout::Snaps || i == 0 || n.parent != Some(i - 1) || n.has_live_rect() {
+        if n.in_row() != RowLayout::Snaps || i == 0 || n.parent != Some(i - 1) || n.has_live_rect() {
             return false;
         }
         let mut sr = n.local;
@@ -148,7 +148,7 @@ impl CommitState {
             if !scene.contains(r_new.id) || matches!(scene.phase(r_new.id), Some(PresencePhase::Exiting { .. })) { continue; }
             let mut scene_rect = r_new.local;
             if !self.virtuals.is_empty() && let Some(v) = r_new.parent.and_then(|p| self.virtuals.get(&nodes[p].path)) && v.uses_growth_rows() { scene_rect.y -= v.before; }
-            let parent_top_clean = r_new.in_row != RowLayout::Snaps
+            let parent_top_clean = r_new.in_row() != RowLayout::Snaps
                 || r_new.parent.is_none_or(|p| {
                     nodes.get(p + 1).is_none_or(|first_sib| {
                         first_sib.has_live_rect() || {
@@ -235,8 +235,8 @@ pub(in crate::runtime) fn inherited_for(
     foreground: Option<Color>,
 ) -> (InheritedFlatten, Option<Rc<(Anim, Anim)>>) {
     let parent_is_stack = parent.is_some_and(|p| nodes[p].growth.is_some());
-    let instant_changes = parent.is_some_and(|p| nodes[p].instant_changes);
-    let instant_entrances = parent.is_some_and(|p| nodes[p].instant_entrances);
+    let instant_changes = parent.is_some_and(|p| nodes[p].instant_changes());
+    let instant_entrances = parent.is_some_and(|p| nodes[p].instant_entrances());
     let inert = parent.is_some_and(|p| nodes[p].inert);
     let trace_namespace = parent.and_then(|p| nodes[p].trace_namespace);
     let hover_within = parent.and_then(|p| nodes[p].hover_within.clone());
@@ -250,7 +250,7 @@ pub(in crate::runtime) fn inherited_for(
             inert,
             selection_off: parent.is_some_and(|p| nodes[p].selection_off),
             flow: parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow),
-            directed: parent.is_some_and(|p| nodes[p].directed),
+            directed: parent.is_some_and(|p| nodes[p].directed()),
             trace_namespace,
             scale_bits: scale.to_bits(),
             foreground,
@@ -279,12 +279,12 @@ fn path_matches(old_path: &str, parent_path: &str, key: Option<&str>, index: usi
 pub(in crate::runtime) fn nodes_reusable(slice: &[Node]) -> bool {
     slice.iter().all(|n| {
         !n.is_secure()
-            && !n.virtual_items
+            && !n.virtual_items()
             && n.handlers.get().is_none_or(|h| h.modal.is_none())
             && n.cold.get().is_none_or(|c| {
                 c.aspect_fit.is_none()
                     && c.above.is_none()
-                    && (c.growth.is_none() || n.virtual_list)
+                    && (c.growth.is_none() || n.virtual_list())
             })
     })
 }
@@ -354,9 +354,9 @@ fn reuse_flattened_slice(
                 clone_reused_node(slot, k, new_start, flat.start, parent, el, slot.id, None)
             } else {
                 let mut n = Node::take_moved(slot);
-                n.scale_track = false;
-                n.group_fade = false;
-                n.virtual_mount = if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false };
+                n.set_scale_track(false);
+                n.set_group_fade(false);
+                n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });
                 n.parent = if k == 0 { parent } else { n.parent.map(|p| new_start + (p - flat.start)) };
                 n.target = [0.0; 4];
                 n.local = MRect::ZERO;
@@ -451,15 +451,15 @@ fn clone_reused_node(
         if !keep_paragraphs {
             n.text_layout = None;
         }
-        n.elided = None;
+        n.set_elided(None);
         n.clear_tabular_layout();
     }
     if old.input.is_some() {
         n.epoch = crate::runtime::paint_keep::next_epoch();
     }
-    n.scale_track = false;
-    n.group_fade = false;
-    n.virtual_mount = if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false };
+    n.set_scale_track(false);
+    n.set_group_fade(false);
+    n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });
     n.parent = if k == 0 { parent } else { old.parent.map(|p| new_start + (p - flat_start)) };
     n.target = [0.0; 4];
     n.local = MRect::ZERO;
@@ -531,10 +531,10 @@ pub(in crate::runtime) fn restore_moved_nodes(
             n.target = stub.target;
             n.local = stub.local;
             n.inset = stub.inset;
-            n.scale_track = stub.scale_track;
-            n.group_fade = stub.group_fade;
+            n.set_scale_track(stub.scale_track());
+            n.set_group_fade(stub.group_fade());
             n.text_layout = None;
-            n.elided = None;
+            n.set_elided(None);
             n.clear_run_layout();
             n.clear_tabular_layout();
             std::mem::swap(&mut old_nodes[span.old_start + k], n);

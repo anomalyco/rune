@@ -190,7 +190,7 @@ impl RuntimeCore {
         let mut reveal_caret = false;
         let mut saw_revealed = false;
         for n in &mut self.tree.nodes {
-            if let Some(input) = &mut n.input {
+            if n.cold.get().is_some_and(|c| c.input.is_some()) && let Some(input) = n.cold.input.as_deref_mut() {
                 let focused = next == Some(n.path.as_str());
                 if moved && focused && input.reveal_caret_on_focus {
                     reveal_caret = true;

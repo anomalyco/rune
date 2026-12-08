@@ -592,7 +592,7 @@ impl Measurement<'_> {
             for (path, quiet) in self.kept_lists.drain(..) {
                 let Some(list) = nodes.iter().position(|n| n.path == path) else { continue };
                 for (n, quiet) in nodes[list + 1..].iter_mut().take_while(|n| n.parent >= Some(list)).filter(|n| n.parent == Some(list)).zip(quiet) {
-                    n.virtual_mount = quiet;
+                    n.set_virtual_mount(quiet);
                 }
             }
             if self.committing { release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts); }

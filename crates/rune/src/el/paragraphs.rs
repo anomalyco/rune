@@ -42,8 +42,9 @@ impl El {
     /// line-clamped text, or a one-line field, stays one text in its first paragraph's direction.
     pub fn dir_by_paragraph(mut self) -> El {
         let Some(t) = self.text.as_mut() else { return self };
-        t.dir = step_text_dir(t.dir, TextDirEvent::ByParagraph);
-        t.shape = None;
+        let next = step_text_dir(t.dir(), TextDirEvent::ByParagraph);
+        t.set_dir(next);
+        t.clear_shape();
         if self.cold.input.is_some() {
             return self;
         }
@@ -175,7 +176,7 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
     }
     // Fractional line heights, so the stacked paragraphs keep the one text's line pitch.
     p.exact_lines = true;
-    p.shape = None;
+    p.clear_shape();
     let links = !p.cold.links.is_empty();
     e.text = Some(crate::cold::SharedBox::new(p));
     links

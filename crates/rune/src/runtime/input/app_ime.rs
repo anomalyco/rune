@@ -178,7 +178,7 @@ impl RuntimeCore {
             });
         }
         for (i, n) in self.tree.nodes.iter().enumerate() {
-            if n.ime_cursor
+            if n.ime_cursor()
                 && self.allowed(i)
                 && !self.subtree_exiting(i)
                 && !is_elided_inline_child(&self.tree.nodes, i)

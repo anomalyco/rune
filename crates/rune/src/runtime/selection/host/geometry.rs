@@ -150,7 +150,7 @@ impl RuntimeCore {
         let idx = self
             .selection_live(group)
             .or_else(|| self.live_named(None, group))?;
-        self.tree.nodes[idx].selection_group.then_some(idx)
+        self.tree.nodes[idx].selection_group().then_some(idx)
     }
 
     /// Resolves `ep` against the current committed tree without building any unmounted row.

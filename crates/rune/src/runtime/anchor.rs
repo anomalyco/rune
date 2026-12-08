@@ -343,7 +343,7 @@ impl Measurement<'_> {
             self.node_index.insert(id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
             // Right to left: laid out left to right, then mirrored inside the parent (`El::dir`).
-            if let Some(p) = nodes[i].parent.filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin == Pin::Flowing) {
+            if let Some(p) = nodes[i].parent.filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin() == Pin::Flowing) {
                 l.x = nodes[p].local.w - l.x - l.w;
             }
             if nodes[i].flow == Flow::Rtl {
@@ -570,7 +570,7 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
     if depth >= MAX_ANCHOR_CHAIN { return 1.0; }
     let n = &nodes[i];
     let Some(a) = n.above.as_ref().filter(|a| !a.unscaled) else { return 1.0 };
-    if n.scale_track || n.static_scale != 1.0 {
+    if n.scale_track() || n.static_scale != 1.0 {
         return 1.0;
     }
     let Some(j) = anchor_index_in(nodes, index, i, a) else { return 1.0 };
@@ -678,7 +678,7 @@ impl RuntimeCore {
     /// `(target, zoom, bounds)` so an exiting overlay can hold its last valid position if its
     /// anchor unmounts.
     pub(super) fn anchored_inh(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, pinh: &mut Inh, pcold: &mut InhCold) -> ([f32; 4], f32, [f32; 4]) {
-        let tracked = |m: &Node| if m.scale_track { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
+        let tracked = |m: &Node| if m.scale_track() { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
         let k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
@@ -699,7 +699,7 @@ impl RuntimeCore {
     /// geometry scaled by `scale_ratio = target_scale / self.env.scale`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn anchored_inh_scaled(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) {
-        let tracked = |m: &Node| if m.scale_track { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
+        let tracked = |m: &Node| if m.scale_track() { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
         let base_k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {

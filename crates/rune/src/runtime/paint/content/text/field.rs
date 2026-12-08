@@ -63,7 +63,7 @@ impl RuntimeCore {
             // A by-paragraph field's placeholder is a `dir="auto"` text of its own, as
             // Desktop's composer draws it: in its own direction, its field's padding with it.
             let own = spec.by_paragraph(true);
-            let options = match spec.dir {
+            let options = match spec.dir() {
                 crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
                 crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
                 crate::el::TextDir::Plaintext(Some(f)) if crate::Direction::of(&inp.placeholder).is_none() => {

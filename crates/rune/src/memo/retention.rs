@@ -13,6 +13,19 @@ pub(crate) const COLD_GRACE_COMMITS: u64 = 32;
 /// Maximum number of unmounted (cold) entries retained across all inactive tabs/subtrees.
 pub(crate) const COLD_MAX_ENTRIES: usize = 512;
 
+/// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
+/// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
+pub(crate) const COLD_MAX_BYTES: usize = 8 << 20;
+
+#[inline]
+fn entry_cold_bytes(e: &super::Entry) -> usize {
+    e.built.own_bytes
+        .saturating_add(std::mem::size_of::<super::Entry>())
+        .saturating_add(e.id.len())
+        .saturating_add(e.key.as_ref().map_or(0, String::capacity))
+        .saturating_add(e.nested.capacity().saturating_mul(std::mem::size_of::<std::rc::Rc<str>>()))
+}
+
 fn own_has_secure(el: &El) -> bool {
     el.cold.get().is_some_and(|c| {
         c.a11y.secure || c.input.as_deref().is_some_and(|i| i.edit.is_secure())
@@ -59,12 +72,24 @@ impl MemoCache {
     }
 
     /// Keeps memos used since pass `since` (live) and retains eligible unmounted memos within the
-    /// bounded `(COLD_GRACE_COMMITS, COLD_MAX_ENTRIES)` grace window for fast warm tab switches.
+    /// bounded `(COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES)` grace window for fast warm
+    /// tab switches without pinning huge unmounted subtrees.
     pub(crate) fn keep_since(&mut self, since: u64) {
-        self.keep_since_with_budget(since, COLD_GRACE_COMMITS, COLD_MAX_ENTRIES);
+        self.keep_since_with_byte_budget(since, COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES);
     }
 
+    #[cfg(test)]
     pub(super) fn keep_since_with_budget(&mut self, since: u64, grace: u64, max_cold: usize) {
+        self.keep_since_with_byte_budget(since, grace, max_cold, COLD_MAX_BYTES);
+    }
+
+    pub(super) fn keep_since_with_byte_budget(
+        &mut self,
+        since: u64,
+        grace: u64,
+        max_cold: usize,
+        max_cold_bytes: usize,
+    ) {
         // A commit that didn't build the view used no memos, and drops none.
         if self.pass < since {
             return;
@@ -74,12 +99,17 @@ impl MemoCache {
         let epoch = self.keep_epoch;
         let before = self.entries.len();
         let mut cold_count = 0usize;
+        let mut cold_bytes = 0usize;
         self.entries.retain(|_, e| {
             if e.pass >= since {
                 e.cold_since = 0;
                 return true;
             }
-            if grace == 0 || max_cold == 0 || e.built.has_pixels || e.built.has_surface {
+            if grace == 0 || max_cold == 0 || max_cold_bytes == 0 || e.built.has_pixels || e.built.has_surface {
+                return false;
+            }
+            let bytes = entry_cold_bytes(e);
+            if bytes > max_cold_bytes {
                 return false;
             }
             if e.cold_since == 0 {
@@ -92,10 +122,10 @@ impl MemoCache {
                 return false;
             }
             cold_count += 1;
+            cold_bytes = cold_bytes.saturating_add(bytes);
             true
         });
-        if cold_count > max_cold {
-            let excess = cold_count - max_cold;
+        if cold_count > max_cold || cold_bytes > max_cold_bytes {
             self.cold_evict_scratch.clear();
             self.cold_evict_scratch.extend(
                 self.entries
@@ -103,11 +133,28 @@ impl MemoCache {
                     .filter(|e| e.cold_since != 0)
                     .map(|e| (e.cold_since, e.pass, e.id.clone())),
             );
-            if excess < self.cold_evict_scratch.len() {
-                self.cold_evict_scratch.select_nth_unstable_by_key(excess, |&(cs, p, _)| (cs, p));
-            }
-            for (_, _, id) in self.cold_evict_scratch.drain(..excess) {
-                self.entries.remove(&id);
+            // Break same-(cold_since, pass) ties by shorter id first so enclosing parent memos
+            // drop before their nested child memos ("parent" before "parent/child"), letting the
+            // children's `Rc<Built>` refcounts reach zero once evicted too.
+            if cold_bytes <= max_cold_bytes {
+                let excess = cold_count - max_cold;
+                if excess < self.cold_evict_scratch.len() {
+                    self.cold_evict_scratch.select_nth_unstable_by_key(excess, |&(cs, p, ref id)| (cs, p, id.len()));
+                }
+                for (_, _, id) in self.cold_evict_scratch.drain(..excess) {
+                    self.entries.remove(&id);
+                }
+            } else {
+                self.cold_evict_scratch.sort_unstable_by_key(|&(cs, p, ref id)| (cs, p, id.len()));
+                for (_, _, id) in self.cold_evict_scratch.drain(..) {
+                    if cold_count <= max_cold && cold_bytes <= max_cold_bytes {
+                        break;
+                    }
+                    if let Some(removed) = self.entries.remove(&id) {
+                        cold_count -= 1;
+                        cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
+                    }
+                }
             }
             self.cold_evict_scratch.clear();
         }
@@ -173,5 +220,10 @@ impl MemoCache {
     pub(crate) fn live_len(&self) -> usize {
         let since = self.last_since;
         self.entries.values().filter(|e| e.pass >= since).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cold_bytes(&self) -> usize {
+        self.entries.values().filter(|e| e.cold_since != 0).map(entry_cold_bytes).sum()
     }
 }

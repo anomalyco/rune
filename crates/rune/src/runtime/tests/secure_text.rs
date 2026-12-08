@@ -108,7 +108,7 @@ fn secure_revealed_display_does_not_survive_in_layout_or_raster_caches() {
     let n = &rt.tree.nodes[i];
     assert!(!rt.is_selectable(i), "selectable cannot opt secure input into text selection");
     assert_eq!(n.text.as_ref().unwrap().content, "sensitive fixture");
-    assert!(n.text.as_ref().unwrap().source.is_none(), "case conversion is ignored on inputs");
+    assert!(n.text.as_ref().unwrap().cold.source.is_none(), "case conversion is ignored on inputs");
     assert_eq!(Rc::strong_count(n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap()), 1, "only the node owns the shaped run");
     assert_eq!(rt.text.cached_layout_count(), cached, "measurement and paint leave no cached run");
     assert!(rt.paint.node_caches.is_empty(), "an unfocused secret also disables ancestor raster caches");
@@ -124,7 +124,7 @@ fn secure_revealed_display_does_not_survive_in_layout_or_raster_caches() {
     // Application key-up hooks may observe their own events, but Rune must not keep
     // typed secrets in the dev/event log when such a hook handles the release.
     let root = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cache")).unwrap();
-    rt.tree.nodes[root].focus.key_up = Some(Rc::new(|_, _, _| true));
+    rt.tree.nodes[root].cold_mut().focus.key_up = Some(Rc::new(|_, _, _| true));
     rt.events.clear();
     assert!(rt.route_key_up(&KeyEvent { key: crate::Key::Text("private fixture".into()), mods: Default::default() }, &mut tx));
     assert!(rt.events.iter().any(|e| e == "key-up [redacted]"));

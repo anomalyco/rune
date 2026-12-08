@@ -129,10 +129,10 @@ impl Drop for TextSpec {
     fn drop(&mut self) {
         if self.redacted {
             wipe_string(&mut self.content);
-            if let Some(src) = &mut self.source {
-                wipe_string(&mut src.text);
-            }
             if let Some(cold) = self.cold.get_mut_if_some() {
+                if let Some(src) = &mut cold.source {
+                    wipe_string(&mut src.text);
+                }
                 wipe_replacements(&mut cold.replacements);
                 wipe_replacements(&mut cold.a11y_replacements);
                 wipe_replacements(&mut cold.source_a11y_replacements);
@@ -146,7 +146,7 @@ impl TextSpec {
     pub(crate) fn replace_content(&mut self, content: String) {
         wipe_string(&mut self.content);
         self.content = content;
-        self.shape = None;
+        self.clear_shape();
     }
 
     /// Re-resolves each `El::inline` box offset from its authored anchor against the new live
@@ -175,12 +175,12 @@ impl TextSpec {
 
     /// The string as authored, before [`El::text_case`](crate::El::text_case).
     pub(crate) fn source_text(&self) -> &str {
-        self.source.as_ref().map_or_else(|| self.content_str(), |s| &s.text)
+        self.cold.source.as_ref().map_or_else(|| self.content_str(), |s| &s.text)
     }
 
     /// The authored text of `content[start..end]`.
     pub(crate) fn source_slice(&self, start: u32, end: u32) -> Option<&str> {
-        match &self.source {
+        match &self.cold.source {
             None => self.content_str().get(start as usize..end as usize),
             Some(s) => {
                 let (a, b) = s.source_range(start, end)?;
@@ -192,7 +192,7 @@ impl TextSpec {
     /// Like [`Self::source_slice`], without expanding `start == 0` across leading concealed bytes
     /// or `end >= content.len()` across trailing concealed bytes (for link and highlight labels).
     pub(crate) fn inner_source_slice(&self, start: u32, end: u32) -> Option<&str> {
-        match &self.source {
+        match &self.cold.source {
             None => self.content_str().get(start as usize..end as usize),
             Some(s) => {
                 let (a, b) = s.inner_source_range(start, end)?;
@@ -230,10 +230,10 @@ impl TextSpec {
     /// when a piece's ends aren't on character boundaries.
     pub(crate) fn extract_slice(&self, start: u32, end: u32, how: Extract) -> Option<std::borrow::Cow<'_, str>> {
         let use_source_cuts = how.authored
-            && self.source.is_some()
+            && self.cold.source.is_some()
             && ((how.drop_uncopied && !self.cold.source_uncopied.is_empty())
                 || (how.a11y_ranges && !self.cold.source_a11y_replacements.is_empty()));
-        if use_source_cuts && let Some(src) = &self.source {
+        if use_source_cuts && let Some(src) = &self.cold.source {
             let (sa, sb) = src.source_range(start, end)?;
             let within = |&(a, b, _): &(u32, u32, Option<&str>)| b > sa && a < sb;
             let mut a11y_reps: Vec<(u32, u32, Option<&str>)> = Vec::new();
@@ -497,7 +497,7 @@ impl TextSpec {
             return;
         }
 
-        self.shape = None;
+        self.clear_shape();
         let mask = if self.content.is_empty() {
             String::new()
         } else {
@@ -505,10 +505,10 @@ impl TextSpec {
         };
         wipe_string(&mut self.content);
         self.content = mask;
-        if let Some(mut src) = self.source.take() {
+        if let Some(mut src) = self.take_source() {
             wipe_string(&mut src.text);
         }
-        self.case = None;
+        self.set_case(None);
         self.spans.clear();
         if let Some(cold) = self.cold.get_mut_if_some() {
             cold.secure_revealed = false;
@@ -520,7 +520,7 @@ impl TextSpec {
             cold.line_height_mode = crate::text::LineHeightMode::Relative;
         }
         self.wrap = false;
-        self.wrap_anywhere = false;
+        self.set_wrap_anywhere(false);
         self.max_lines = 0;
     }
 
@@ -528,9 +528,9 @@ impl TextSpec {
     /// `El::text_case_range`, and static-text `El::conceal` / `El::replace_range`) and moves span,
     /// link, highlight, and other byte-indexed ranges onto it.
     pub(crate) fn apply_case(&mut self) {
-        self.shape = None;
+        self.clear_shape();
         if self.redacted {
-            self.case = None;
+            self.set_case(None);
             if let Some(cold) = self.cold.get_mut_if_some() {
                 cold.case_ranges.clear();
                 cold.concealed.clear();
@@ -583,7 +583,7 @@ impl TextSpec {
         };
         let (shown, source) = crate::text::CaseSource::project(
             std::mem::take(&mut self.content),
-            self.case,
+            self.case(),
             &self.cold.case_ranges,
             &concealed,
             &replacements,
@@ -611,6 +611,6 @@ impl TextSpec {
             }
         }
         self.content = shown;
-        self.source = Some(Box::new(source));
+        self.cold.source = Some(Box::new(source));
     }
 }

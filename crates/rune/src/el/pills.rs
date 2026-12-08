@@ -171,7 +171,7 @@ impl El {
         let at = t.cold.pills.partition_point(|p| p.start < start);
         let bare = Some(Box::new(image.into_bare()));
         t.cold.pills.insert(at, PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare });
-        t.shape = None;
+        t.clear_shape();
         self
     }
 
@@ -267,7 +267,7 @@ impl El {
             t.cold.inline_boxes.push(crate::text::InlineBoxRun { at: at32, slot, child: ord as u32 });
             t.cold.inline_anchors.push(anchor);
         }
-        t.shape = None;
+        t.clear_shape();
         self
     }
 
@@ -369,7 +369,7 @@ impl El {
         }
         self.sync_input_rich();
         if let Some(t) = self.text.as_mut() {
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }

@@ -142,17 +142,17 @@ fn prepare_text(
     flow: Option<crate::el::Flow>,
 ) -> (Option<u64>, bool) {
     if let Some(t) = text
-        && let dir = crate::el::step_text_dir(t.dir, crate::el::TextDirEvent::Flatten(flow))
+        && let dir = crate::el::step_text_dir(t.dir(), crate::el::TextDirEvent::Flatten(flow))
         // A field Ctrl+Shift set reads that way, every line of it — unless byte-order mode locks LTR.
         && let dir = if dir == crate::el::TextDir::ByteOrder {
             dir
         } else {
             input.and_then(|i| i.edit.forced_dir()).map_or(dir, crate::el::TextDir::Fixed)
         }
-        && t.dir != dir
+        && t.dir() != dir
     {
-        t.dir = dir;
-        t.shape = None;
+        t.set_dir(dir);
+        t.clear_shape();
     }
     if let Some(t) = text
         && t.cold.live.is_some()
@@ -197,7 +197,7 @@ fn prepare_text(
         && let Some(t) = text
         && t.redacted
     {
-        t.case = None;
+        t.set_case(None);
         if !t.cold.secure_revealed {
             t.conceal();
         }
@@ -222,16 +222,16 @@ fn prepare_text(
     {
         t.apply_case();
     }
-    if text.as_ref().is_some_and(|t| t.redacted || t.shape.is_none_or(|s| s.0 != scale.to_bits()))
+    if text.as_ref().is_some_and(|t| t.redacted || t.shape().is_none_or(|s| s.0 != scale.to_bits()))
         && let Some(t) = text
     {
         t.key_shape(scale);
     }
-    let measure = text.as_ref().map(|t| t.shape.map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
+    let measure = text.as_ref().map(|t| t.shape().map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
         ^ ((t.max_lines as u64) << 2)
         ^ (u64::from(input.is_some_and(|i| i.edit.is_revealed()) || t.cold.secure_revealed) << 3)
-        ^ (u64::from(t.wrap_anywhere) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
-        ^ ((t.elide as u64) << 7)
+        ^ (u64::from(t.wrap_anywhere()) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
+        ^ ((t.elide() as u64) << 7)
         ^ if t.cold.text_indent == 0.0 { 0 } else { u64::from(t.cold.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) }
         ^ match t.cold.hanging_indent.hash_bits() { (0, 0) => 0, (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
         ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
@@ -254,8 +254,8 @@ fn take_foreground(
     foreground: Option<Color>,
 ) {
     let Some(fg) = foreground else { return };
-    let text_inked = text.as_ref().is_some_and(|t| t.inked);
-    if let Some(t) = text && !t.inked && t.color != fg {
+    let text_inked = text.as_ref().is_some_and(|t| t.inked());
+    if let Some(t) = text && !t.inked() && t.color != fg {
         t.color = fg;
     }
     if let Some(i) = input && !text_inked {
@@ -307,6 +307,9 @@ fn inherit_hover_within_slow(
 #[inline(always)]
 fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
     let base = meta.trace_namespace.is_some() || meta.pixel_aspect.is_some() || meta.aspect_fit.is_some()
+        || meta.input.is_some() || !meta.focus.is_empty()
+        || meta.static_scale.to_bits() != 1.0f32.to_bits()
+        || meta.time_scale.to_bits() != 1.0f32.to_bits()
         || c.label.is_some() || c.help.is_some() || c.transition.is_some()
         || !c.live.is_empty() || c.scroll.is_some() || c.matched.is_some()
         || c.wheel_scrolls.is_some()
@@ -327,6 +330,11 @@ fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
 #[inline(always)]
 fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
     NodeCold {
+        elided: None,
+        input: meta.input,
+        focus: meta.focus,
+        static_scale: meta.static_scale,
+        time_scale: meta.time_scale,
         trace_name: None, trace_namespace: meta.trace_namespace, ride_bottom: None, label: None, live: Vec::new(),
         run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None, looping: None, loop_times: None, frame_motion: None, opacity_motion: None, lead: None,
         transition: None, transition_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, span_y_of: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
@@ -351,6 +359,11 @@ macro_rules! node_cold_from {
         let matched = take_field!($mode, $c.matched).map(|id| (id, $c.motion));
         let help_side = if $m.mirror { $c.help_side.map(crate::el::mirror_side) } else { $c.help_side };
         NodeCold {
+            elided: None,
+            input: $m.input,
+            focus: $m.focus,
+            static_scale: $m.static_scale,
+            time_scale: $m.time_scale,
             trace_name: $c.trace_name, trace_namespace: $m.trace_namespace,
             ride_bottom: $c.ride_bottom,
             label: take_field!($mode, $c.label), live: take_field!($mode, $c.live),
@@ -464,12 +477,12 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         in_row
     };
     let animated_changes = el_ref.cold.animated_changes;
-    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || (parent.is_some_and(|p| t.nodes[p].instant_changes) && !animated_changes);
-    let instant_entrances = el_ref.cold.instant_entrances || parent.is_some_and(|p| t.nodes[p].instant_entrances);
+    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || (parent.is_some_and(|p| t.nodes[p].instant_changes()) && !animated_changes);
+    let instant_entrances = el_ref.cold.instant_entrances || parent.is_some_and(|p| t.nodes[p].instant_entrances());
     let trace_namespace = el_ref.cold.trace_namespace.or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
     let parent_flow = parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow);
     let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
-    let directed = flags.dir().is_some() || parent.is_some_and(|p| t.nodes[p].directed);
+    let directed = flags.dir().is_some() || parent.is_some_and(|p| t.nodes[p].directed());
     let inert = flags.has(ElFlags::INERT) || parent.is_some_and(|p| t.nodes[p].inert);
     let selection_off = crate::el::selection_off(el_ref.cold.selection_enabled, parent.is_some_and(|p| t.nodes[p].selection_off));
     let mirror = dir_effect == crate::el::DirEffect::Mirror;
@@ -611,44 +624,52 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         let st = style.as_ref();
         !matches!(st.position(), Position::Absolute | Position::Fixed) && st.display() != Display::None
     };
-    let cold = if E::cold_is_empty(&cold) && trace_namespace.is_none() && pixel_aspect.is_none() && aspect_fit.is_none() {
+    let cold = if E::cold_is_empty(&cold)
+        && trace_namespace.is_none()
+        && pixel_aspect.is_none()
+        && aspect_fit.is_none()
+        && input.is_none()
+        && focus.is_empty()
+        && static_scale.to_bits() == 1.0f32.to_bits()
+        && time_scale.to_bits() == 1.0f32.to_bits()
+    {
         crate::cold::Cold::default()
     } else {
-        E::pack_cold(cold, ColdMeta { trace_namespace, mirror, pixel_aspect, aspect_fit })
+        E::pack_cold(cold, ColdMeta { trace_namespace, mirror, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale })
     };
+    let mut node_flags = types::NodeFlags::default();
+    node_flags.set_in_row(in_row);
+    node_flags.set(types::NodeFlags::WIDTH_LEADS, flags.has(ElFlags::WIDTH_LEADS));
+    node_flags.set(types::NodeFlags::INSTANT_CHANGES, instant_changes);
+    node_flags.set(types::NodeFlags::ANIMATED_CHANGES, animated_changes);
+    node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, instant_entrances);
+    node_flags.set(types::NodeFlags::STREAMING, flags.has(ElFlags::STREAMING));
+    node_flags.set(types::NodeFlags::WHOLE, flags.has(ElFlags::WHOLE));
+    node_flags.set(types::NodeFlags::DIRECTED, directed);
+    node_flags.set_pin(pin);
+    node_flags.set(types::NodeFlags::VIRTUAL_MOUNT, flags.has(ElFlags::VIRTUAL_MOUNT));
+    node_flags.set(types::NodeFlags::VIRTUAL_LIST, virtual_list);
+    node_flags.set(types::NodeFlags::VIRTUAL_ITEMS, virtual_items);
+    node_flags.set(types::NodeFlags::SELECTION_GROUP, flags.has(ElFlags::SELECTION_GROUP));
+    node_flags.set_window_drag(window_drag);
+    node_flags.set(types::NodeFlags::IME_CURSOR, flags.has(ElFlags::IME_CURSOR));
+    node_flags.set_ime_option_as_alt(option_as_alt);
+    node_flags.set_ime_purpose(ime_purpose);
+    node_flags.set(types::NodeFlags::IN_FLOW, in_flow);
     t.nodes.push(Node {
-        id, path, key, role, parent, taffy: SlotId(0), text, text_layout: None, elided: None,
-        input, focus, handlers, cold, vis, vis_flags, hover_within,
+        id, path, key, role, parent, text, text_layout: None,
+        handlers, cold, vis, hover_within, text_epoch: 0,
         target: [0.0; 4], local: MRect::ZERO, inset: [0.0; 4],
-        motion, static_scale, time_scale, in_row,
-        width_leads: flags.has(ElFlags::WIDTH_LEADS),
-        instant_changes,
-        animated_changes,
-        instant_entrances,
-        streaming: flags.has(ElFlags::STREAMING),
-        whole: flags.has(ElFlags::WHOLE),
-        inert, selection_off, flow, directed, pin, scale_track: false, group_fade: false,
-        virtual_mount: flags.has(ElFlags::VIRTUAL_MOUNT),
-        virtual_list,
-        virtual_items,
-        selection_group: flags.has(ElFlags::SELECTION_GROUP),
-        window_drag,
-        ime_cursor: flags.has(ElFlags::IME_CURSOR),
-        ime_option_as_alt: option_as_alt,
-        ime_purpose,
-        in_flow,
-        collapsing: false,
-        moved_stub: false,
-        text_epoch: 0,
-        epoch: crate::runtime::paint_keep::next_epoch(),
+        motion, taffy: SlotId(0), epoch: crate::runtime::paint_keep::next_epoch(),
+        flags: node_flags, vis_flags, inert, selection_off, flow,
     });
     if t.nodes[me].focus.caret_browsing
         && !t.nodes[me].focus.opt_out
         && !selection_off
         && t.nodes[me].input.is_none()
-        && (t.nodes[me].selection_group || t.nodes[me].text.as_ref().is_some_and(|t| t.selectable && !t.redacted))
+        && (t.nodes[me].selection_group() || t.nodes[me].text.as_ref().is_some_and(|t| t.selectable && !t.redacted))
     {
-        t.nodes[me].focus.enabled = true;
+        t.nodes[me].cold_mut().focus.enabled = true;
     }
     let child_in_row = match in_row {
         RowLayout::Free if parent_is_stack => if animate_layout { RowLayout::Horizontal } else { RowLayout::Snaps },

@@ -434,7 +434,7 @@ impl RuntimeCore {
             Scope::ActiveSelection => {
                 self.selection_holder_end()?;
                 self.live(&target.host_path)
-                    .filter(|&h| self.tree.nodes[h].selection_group || self.is_selectable(h))
+                    .filter(|&h| self.tree.nodes[h].selection_group() || self.is_selectable(h))
             }
         }
     }

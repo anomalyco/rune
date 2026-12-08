@@ -138,8 +138,10 @@ fn many_overlapping_markup_spans_sweep_linearly() {
 fn base_style_redacted_uncopied_and_non_char_boundary_spans() {
     // Heading base weight (>= 600) suppresses <strong>; italic base suppresses <em>.
     let mut heading = TextSpec::new("Hello world".to_owned());
-    heading.style.weight = 700.0;
-    heading.style.italic = true;
+    let mut st = heading.style;
+    st.weight = 700.0;
+    st.italic = true;
+    heading.set_style(st);
     heading.spans = vec![
         Span::new(0, 5).bold(),
         Span::new(0, 11).italic(),

@@ -139,7 +139,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
     let has_round = n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some();
     let common_ok = n.vis.cutouts.is_empty()
         && info.unmasked
-        && !n.collapsing
+        && !n.collapsing()
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none());

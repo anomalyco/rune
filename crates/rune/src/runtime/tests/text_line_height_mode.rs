@@ -50,7 +50,7 @@ fn literal_types_and_struct_sizes_unchanged() {
     assert_eq!(style.line_px(), 20.0);
     assert_eq!(span.size, Some(24.0));
     assert_eq!(std::mem::size_of::<El>(), 192);
-    assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 224);
+    assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 
@@ -64,17 +64,17 @@ fn line_height_mode_avoids_cold_alloc_for_default_and_clears_shape_key() {
 
     let mut el = text("hello");
     el.text.as_mut().unwrap().key_shape(1.0);
-    assert!(el.text.as_ref().unwrap().shape.is_some());
+    assert!(el.text.as_ref().unwrap().shape().is_some());
 
     // Setting the already-active default keeps the cached shape key.
     el.set_line_height_mode(LineHeightMode::Relative);
-    assert!(el.text.as_ref().unwrap().shape.is_some());
+    assert!(el.text.as_ref().unwrap().shape().is_some());
 
     // Switching to FontMetrics allocates cold state and drops shape key.
     el.set_line_height_mode(LineHeightMode::FontMetrics);
     let spec = el.text.as_ref().unwrap();
     assert_eq!(spec.cold.line_height_mode, LineHeightMode::FontMetrics);
-    assert!(spec.shape.is_none());
+    assert!(spec.shape().is_none());
 
     // Concealing a secure text resets line_height_mode to Relative and drops span_styles.
     let mut concealed = text("secret")

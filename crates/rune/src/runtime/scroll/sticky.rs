@@ -184,7 +184,7 @@ fn target_shift(
             let (box_top, box_bottom) = if p == s {
                 (f32::NEG_INFINITY, f32::INFINITY)
             } else if edge == StickyEdge::Top
-                && nodes[p].virtual_list
+                && nodes[p].virtual_list()
                 && let Some(key) = nodes[a].key.as_deref()
                 && let Some(v) = virtuals.get(&nodes[p].path)
                 && let Some(row_idx) = v.index_of(key)
@@ -381,7 +381,7 @@ impl RuntimeCore {
         // header or the list's end) rather than the list's currently mounted window box.
         if edge == StickyEdge::Top
             && let Some(p) = n.parent
-            && self.tree.nodes[p].virtual_list
+            && self.tree.nodes[p].virtual_list()
             && let Some(key) = n.key.as_deref()
             && let Some(v) = self.commit.virtuals.get(&self.tree.nodes[p].path)
             && let Some(row_idx) = v.index_of(key)

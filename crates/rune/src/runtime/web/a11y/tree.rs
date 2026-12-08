@@ -439,7 +439,7 @@ impl RuntimeCore {
             let button_like = raw_href.is_none()
                 && n.handlers.on_a11y_action.is_none()
                 && (n.role == "button" || range_or_combo || stateful_control || n.handlers.on_press.is_some() || delegated_control)
-                && !matches!(n.window_drag, crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_));
+                && !matches!(n.window_drag(), crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_));
             // Only collapse a pressable container into one button when it doesn't wrap an entire
             // multi-block section with independent buttons inside, unless it has an explicit
             // control role (such as a closable tab or treeitem with row actions, whose child
@@ -535,7 +535,7 @@ impl RuntimeCore {
                             None
                         }
                     });
-                    let text_transform = text_transform_name(spec.case);
+                    let text_transform = text_transform_name(spec.case());
                     if plain_text && flow_group.is_some() && flow_group == last_flow_parent
                         && last_item_flow == Some(node_flow)
                         && let Some(prev) = out.last_mut().filter(|it| {
@@ -561,7 +561,7 @@ impl RuntimeCore {
                     let caret_browsable = self.caret_browsing_host_of(i).is_some();
                     if plain_text && !caret_browsable && flow_group.is_none()
                         && let Some(prev) = inline.filter(|l| l.item + 1 == out.len() && l.parent == n.parent)
-                        && let Some(gap) = prev.gap(n.target, spec.style, spec.case, selectable, node_flow)
+                        && let Some(gap) = prev.gap(n.target, spec.style, spec.case(), selectable, node_flow)
                         && let Some(item) = out.last_mut().filter(|it| it.kind == "text" && it.role.is_none() && it.live.is_none() && !it.busy && it.aria.current.is_none() && it.test_id.is_none())
                     {
                         join_inline(item, text_rect, runs, gap > spec.style.size * 0.15);
@@ -613,7 +613,7 @@ impl RuntimeCore {
                         top: n.target[1],
                         bottom: n.target[3],
                         style: spec.style,
-                        case: spec.case,
+                        case: spec.case(),
                         selectable,
                         flow: node_flow,
                     });

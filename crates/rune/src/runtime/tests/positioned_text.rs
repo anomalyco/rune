@@ -82,7 +82,7 @@ fn glyph_quad_count<S: 'static>(rt: &Runtime<S>) -> usize {
 
 #[test]
 fn text_spec_size_unchanged_and_zero_content_copy() {
-    assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 224);
+    assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
     let page = make_pdf_page("P1");
     let elem = positioned_text(&page);
     let spec = elem.text.as_deref().expect("positioned_text sets TextSpec");

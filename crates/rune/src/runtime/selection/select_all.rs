@@ -39,7 +39,7 @@ impl RuntimeCore {
         }
         let live = |i: usize| self.is_selectable(i) && !self.subtree_exiting(i) && self.allowed(i);
         let picked = self.edit.selectable.pick.0.as_deref().and_then(|p| self.live(p)).filter(|&u| {
-            if self.tree.nodes[u].selection_group { (u + 1..self.tree.nodes.len()).any(|j| self.member(j, u)) } else { live(u) }
+            if self.tree.nodes[u].selection_group() { (u + 1..self.tree.nodes.len()).any(|j| self.member(j, u)) } else { live(u) }
         });
         if picked.is_some() {
             return picked;
@@ -89,7 +89,7 @@ impl RuntimeCore {
             }
         }
         let Some(u) = self.select_all_target() else { return false };
-        if self.tree.nodes[u].selection_group
+        if self.tree.nodes[u].selection_group()
             && let Some((first, last)) = self.virtual_span_under(app, u)
         {
             let path = self.tree.nodes[u].path.clone();
@@ -97,7 +97,7 @@ impl RuntimeCore {
             log_event!(self, "select all {path}");
             return true;
         }
-        let (first, last) = if self.tree.nodes[u].selection_group {
+        let (first, last) = if self.tree.nodes[u].selection_group() {
             let texts = self.group_texts(u);
             let (Some(&first), Some(&last)) = (texts.first(), texts.last()) else { return false };
             (first, last)

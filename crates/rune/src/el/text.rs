@@ -55,13 +55,13 @@ impl El {
             let content = content.into();
             if redacted {
                 t.replace_content(content);
-                if let Some(mut src) = t.source.take() {
+                if let Some(mut src) = t.take_source() {
                     text_spec::wipe_string(&mut src.text);
                 }
             } else {
                 t.content = content;
-                t.shape = None;
-                t.source = None;
+                t.clear_shape();
+                t.clear_source();
             }
             t.spans.clear();
             if let Some(cold) = t.cold.get_mut_if_some() {
@@ -74,7 +74,7 @@ impl El {
     #[inline]
     pub fn set_font(&mut self, s: TextStyle) -> &mut Self {
         if let Some(t) = &mut self.text {
-            t.style = s;
+            t.set_style(s);
         }
         if self.cold.input.is_some() {
             self.sync_input_rich();
@@ -141,7 +141,7 @@ impl El {
     pub fn set_color(&mut self, c: Color) -> &mut Self {
         if let Some(t) = &mut self.text {
             t.color = c;
-            t.inked = true;
+            t.set_inked(true);
         }
         if let Some(cold) = self.vis.cold.get_mut_if_some() && let Some((_, ic)) = &mut cold.icon {
             *ic = c;
@@ -213,7 +213,7 @@ impl El {
     /// Text fields draw what is typed and ignore it.
     pub fn text_case(mut self, case: crate::TextCase) -> Self {
         if let Some(t) = &mut self.text {
-            t.case = Some(case);
+            t.set_case(Some(case));
         }
         self
     }
@@ -257,7 +257,7 @@ impl El {
             added = true;
         }
         if added {
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }
@@ -463,7 +463,7 @@ impl El {
             } else {
                 t.cold.mono_tab_columns = columns;
             }
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }
@@ -498,7 +498,7 @@ impl El {
             } else {
                 t.cold.line_height_mode = mode;
             }
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }

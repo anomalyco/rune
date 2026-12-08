@@ -95,7 +95,7 @@ fn prekey_text_shapes(el: &mut El, scale: f32) {
         && !t.redacted
         && !t.has_display_projection()
         && t.cold.rings.is_empty()
-        && t.shape.is_none_or(|s| s.0 != scale.to_bits())
+        && t.shape().is_none_or(|s| s.0 != scale.to_bits())
         && let Some(t) = &mut el.text
     {
         t.key_shape(scale);
@@ -137,6 +137,53 @@ fn el_has_surface(el: &El) -> bool {
         || el.children.iter().any(el_has_surface)
 }
 
+/// Approximate heap bytes owned directly by `el` and its non-memoized descendants (excluding
+/// `size_of::<El>()` for `el` itself, which the caller's `Vec<El>` or `Built` already counts,
+/// and excluding nested `el.memo` subtrees which are accounted on their own `Built` entries).
+fn own_el_heap_bytes(el: &El) -> usize {
+    let mut bytes = el.children.capacity().saturating_mul(std::mem::size_of::<El>());
+    if let Some(k) = el.key.as_deref() {
+        bytes = bytes.saturating_add(k.len());
+    }
+    if let Some(t) = el.text.as_deref() {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<crate::el::TextSpec>())
+            .saturating_add(t.content.capacity())
+            .saturating_add(t.spans.capacity().saturating_mul(std::mem::size_of::<crate::text::Span>()));
+        if let Some(tc) = t.cold.get() {
+            bytes = bytes.saturating_add(std::mem::size_of_val(tc));
+        }
+    }
+    if let Some(vb) = el.vis.box_paint.get() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(vb));
+    }
+    if let Some(vc) = el.vis.cold.get() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(vc));
+    }
+    if let Some(h) = el.handlers.get() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(h));
+    }
+    if let Some(c) = el.cold.get() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(c));
+        if let Some(lbl) = &c.label {
+            bytes = bytes.saturating_add(lbl.len());
+        }
+        if let Some(help) = &c.help {
+            bytes = bytes.saturating_add(help.capacity());
+        }
+        if let Some(target) = &c.help_cut_target {
+            bytes = bytes.saturating_add(target.capacity());
+        }
+        if let Some(anchor) = &c.help_anchor {
+            bytes = bytes.saturating_add(anchor.capacity());
+        }
+    }
+    for child in &el.children {
+        bytes = bytes.saturating_add(own_el_heap_bytes(child));
+    }
+    bytes
+}
+
 /// Whether `el` or anything under it is a focused field.
 pub(crate) fn has_focused_input(el: &El) -> bool {
     el.cold.input.as_ref().is_some_and(|i| i.edit.focused)
@@ -158,6 +205,9 @@ pub(crate) struct Built {
     /// Built by a [`region`](super::region): what it shows is what it read, so its virtual lists'
     /// rows can be kept with it while their reads hold.
     pub(crate) region: bool,
+    /// Approximate heap bytes owned directly by this `Built` (excluding nested memo entries so
+    /// summing across `MemoCache::entries` does not double-count shared subtrees).
+    pub(crate) own_bytes: usize,
     pub(crate) root: El,
     pub(crate) children: Rc<Shared>,
 }
@@ -168,9 +218,10 @@ impl Built {
     pub(super) fn new(mut el: El, scale: f32, region: bool) -> (Rc<Built>, Option<String>) {
         let key = el.key.take_string();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
-        let shared = if el.children.is_empty() && let Some(built) = el.memo.take() {
+        let (shared, shared_bytes) = if el.children.is_empty() && let Some(built) = el.memo.take() {
             prekey_text_shapes(&mut el, scale);
-            built.children.clone()
+            // Shares an inner memo's `Rc<Shared>`; that inner entry already accounts for it.
+            (built.children.clone(), 0)
         } else {
             el.expand_memo();
             prekey_text_shapes(&mut el, scale);
@@ -182,15 +233,27 @@ impl Built {
             let has_path_bind = children.iter().any(has_path_bind);
             let has_pixels = children.iter().any(el_has_pixels);
             let has_surface = children.iter().any(el_has_surface);
-            Rc::new(Shared { children, focused_input, duplicate_keys, has_virtual, reusable, has_path_bind, has_pixels, has_surface })
+            let own_bytes = std::mem::size_of::<Shared>()
+                .saturating_add(children.capacity().saturating_mul(std::mem::size_of::<El>()))
+                .saturating_add(children.iter().fold(0usize, |acc, c| acc.saturating_add(own_el_heap_bytes(c))));
+            (
+                Rc::new(Shared {
+                    children, focused_input, duplicate_keys, has_virtual, reusable,
+                    has_path_bind, has_pixels, has_surface,
+                }),
+                own_bytes,
+            )
         };
         el.flags.set(ElFlags::HAS_VIRTUAL, el.cold.virtual_estimate.is_some() || el.cold.virtual_items.is_some());
         let reusable = shared.reusable && !shared.duplicate_keys && el_flatten_reusable(&el);
         let has_path_bind = shared.has_path_bind || el.cold.get().is_some_and(|c| c.on_path.is_some());
         let has_pixels = shared.has_pixels || own_has_pixels(&el);
         let has_surface = shared.has_surface || own_has_surface(&el);
+        let own_bytes = std::mem::size_of::<Built>()
+            .saturating_add(own_el_heap_bytes(&el))
+            .saturating_add(shared_bytes);
         let id = NEXT_BUILT_ID.fetch_add(1, Ordering::Relaxed);
-        (Rc::new(Built { id, reusable, has_path_bind, has_pixels, has_surface, region, root: el, children: shared }), key)
+        (Rc::new(Built { id, reusable, has_path_bind, has_pixels, has_surface, region, own_bytes, root: el, children: shared }), key)
     }
 
     /// The root, with its children shared rather than copied.

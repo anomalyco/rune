@@ -387,7 +387,7 @@ impl RuntimeCore {
             let sequence = track.filter(|_| {
                 matches!(n.looping.as_ref().map(|l| l.kind), Some(rune_motion::LoopKind::Sequence(_)))
             });
-            let static_k = if n.scale_track { self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale };
+            let static_k = if n.scale_track() { self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale };
             let own_sc_rest = p.transform.scale.x
                 * press_k
                 * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |p| p.scale);
@@ -624,7 +624,7 @@ impl RuntimeCore {
                     crate::render::pack_fade(fade, fade_origin, instance.clip)
                 };
             }
-            let text_clip = if self.tree.nodes[i].collapsing
+            let text_clip = if self.tree.nodes[i].collapsing()
                 && self.tree.nodes[i].vis.clip.is_none()
                 && self.tree.nodes[i].scroll.is_none()
             {
@@ -668,7 +668,7 @@ impl RuntimeCore {
                 clip = intersect(rs, clip);
                 let (own, origin) = self.scroll_edge_fade(i, f, rs, sc * s, p.rect.edges()[3]);
                 inherit_fade(&mut fade, &mut fade_origin, origin, own);
-            } else if n.collapsing {
+            } else if n.collapsing() {
                 clip = intersect(r, clip);
             }
             let n = &self.tree.nodes[i];

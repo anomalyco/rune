@@ -108,7 +108,7 @@ impl RuntimeCore {
                 image: v.pixels.as_ref().map(crate::pixels::Pixels::signature),
                 rank: self.paint.paint_rank(i),
                 intent,
-                instant: n.instant_changes,
+                instant: n.instant_changes(),
                 at_once: crate::motion_gate::check::paint::at_once(v.instant_motion, v.blur_motion.as_deref().map(|a| a.curve == rune_motion::Curve::Instant)),
                 pointer,
             };

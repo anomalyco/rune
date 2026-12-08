@@ -796,7 +796,7 @@ fn truncate_middle_with_cold_alloc_cache_isolation_links_and_max_lines() {
     let edit = TextEdit::new(PATH.to_owned());
     let inp = text_input(&edit, style()).truncate_middle_with(MiddleTruncate::tail(6).ellipsis("..."));
     let inp_t = inp.text.as_ref().unwrap();
-    assert!(!inp_t.truncate && inp_t.elide == Elide::End && inp_t.cold.middle_truncate.is_none());
+    assert!(!inp_t.truncate && inp_t.elide() == Elide::End && inp_t.cold.middle_truncate.is_none());
 
     // Identical content + width with distinct options get distinct elision cache entries, and
     // mutating options invalidates keep_epoch and updates the cut.

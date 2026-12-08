@@ -367,9 +367,9 @@ pub(in crate::runtime) fn unchanged_node_resting(
         })
     };
     n.local == o.local
-        && !o.scale_track
+        && !o.scale_track()
         && n.static_scale == 1.0
-        && !o.group_fade
+        && !o.group_fade()
         && n.parent.map(|p| nodes[p].id) == o.parent.map(|p| tree.nodes[p].id)
         && plain_cold(n)
         && plain_cold(o)

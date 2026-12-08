@@ -505,7 +505,7 @@ impl RuntimeCore {
                         && !g.shut()
                         && (h - g.target).abs() > 1e-4
                     {
-                        if resized || !all_nodes[j].streaming {
+                        if resized || !all_nodes[j].streaming() {
                             *g = g.restarted(h);
                             stack.pending_heights.remove(&id);
                             stack.slides.land(id);

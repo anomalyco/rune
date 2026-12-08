@@ -290,7 +290,7 @@ impl paint_state::PaintState {
             if m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
                 || m.vis_flags.hover_group() || m.vis.tracks_hover_paint() || m.vis.tracks_press()
                 || m.input.is_some() || m.sticky.is_some() || m.help.is_some()
-                || m.ime_cursor || m.window_drag != crate::el::WindowDrag::None
+                || m.ime_cursor() || m.window_drag() != crate::el::WindowDrag::None
             {
                 return Err("a marquee over input");
             }
@@ -300,7 +300,7 @@ impl paint_state::PaintState {
                 || m.vis.icon.is_some() || !m.vis.shadows.is_empty()
                 || m.vis.outline.is_some() || m.vis.has_shape() || m.vis.grid.is_some()
                 || !m.vis.cutouts.is_empty() || m.vis.clip_radius.is_some() || m.vis.clip_corners.is_some()
-                || m.vis.layer_opacity != 1.0 || m.vis.group_opacity.is_some() || m.group_fade || m.collapsing
+                || m.vis.layer_opacity != 1.0 || m.vis.group_opacity.is_some() || m.group_fade() || m.collapsing()
                 || m.vis.cold.get().is_some_and(|vc| {
                     vc.shader.is_some() || vc.hairline || vc.paint_contain.is_some()
                         || vc.motion_snaps || vc.clip_in_scroll || vc.slant != 0.0
@@ -333,7 +333,7 @@ impl paint_state::PaintState {
             }
             let Some(p) = scene.presented(m.id) else { return Err("a marquee missing presented state") };
             if p.blur != 0.0 || !p.mask.is_none() || p.transform.rotate != 0.0
-                || m.static_scale != 1.0 || m.scale_track
+                || m.static_scale != 1.0 || m.scale_track()
                 || (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5
                 || (j == i && p.opacity != 1.0)
                 || (j != i && scene.get(m.id, prop::OFFSET).is_some_and(|o| o != rune_motion::Vec2::ZERO))

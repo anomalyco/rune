@@ -273,6 +273,10 @@ pub(super) struct ColdMeta {
     pub(super) mirror: bool,
     pub(super) pixel_aspect: Option<f32>,
     pub(super) aspect_fit: Option<Box<(f32, CompactStyle)>>,
+    pub(super) input: Option<Box<InputSpec>>,
+    pub(super) focus: crate::cold::Cold<crate::el::FocusSpec>,
+    pub(super) static_scale: f32,
+    pub(super) time_scale: f32,
 }
 
 pub(super) type FinishedWork<S, C, K> = (

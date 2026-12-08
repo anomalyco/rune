@@ -76,7 +76,7 @@ impl RuntimeCore {
                 if opacity <= 0.001 {
                     return true;
                 }
-                let static_k = if n.scale_track {
+                let static_k = if n.scale_track() {
                     self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale)
                 } else {
                     n.static_scale
@@ -99,14 +99,14 @@ impl RuntimeCore {
                 if j != i {
                     let clips = n.vis.clip.is_some()
                         || n.vis.clip_radius.is_some()
-                        || n.collapsing
+                        || n.collapsing()
                         || n.scroll.is_some();
                     if clips && (pw <= 0.0 || ph <= 0.0) {
                         return true;
                     }
                 } else {
                     let self_clips = n.vis.clip_radius.is_some()
-                        || n.collapsing
+                        || n.collapsing()
                         || n.elided.is_some()
                         || n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade);
                     if self_clips {
