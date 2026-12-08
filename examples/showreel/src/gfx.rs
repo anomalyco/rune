@@ -181,11 +181,11 @@ impl Compositor<State> for Gfx {
             let cache = f.pipeline_cache();
             let mut fx = FxRenderer::with_pipeline_cache(device, f.format, FxOptions { dither: true }, cache.as_ref());
             fx.set_fire_sim(device, true);
-            fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
             self.fx = Some(FxCache { device_key, format: f.format, fx, compiled_pipelines: 0 });
         }
         let cache_entry = self.fx.as_mut().unwrap();
         let fx = &mut cache_entry.fx;
+        fx.add_format(device, f.ui.layer_format());
         fx.set_srgb_blend(f.srgb_blend());
         fx.prepare_with_encoder(device, queue, f.encoder, &FxFrame { viewport: [size.0, size.1], scale: 1.0, layers: &layers, backdrop: None, sources: &[] }, &placements);
         if fire {

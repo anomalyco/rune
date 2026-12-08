@@ -63,8 +63,9 @@ fn isolated_layers_match_scalar_overlap_crossfade_and_nesting() {
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 16));
     let out = pixels(&gpu, &renderer, &target);
     for x in [6, 16, 26] { near(&out[(8 * 32 + x) * 4..(8 * 32 + x + 1) * 4], rgba([0.5; 4])); }
+    assert_eq!(renderer.layer_format(), wgpu::TextureFormat::Rgba8UnormSrgb);
     assert_eq!(renderer.layer_stats().targets, 1);
-    assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 8, "minimum bucket");
+    assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 4, "minimum bucket");
     let allocations = renderer.layer_stats().allocations;
 
     // Two opaque states, each with internal overlap. Source-over crossfade is B(1-t) over
@@ -89,7 +90,7 @@ fn isolated_layers_match_scalar_overlap_crossfade_and_nesting() {
     instances = group(bounds, 0.5, [1.0; 4]);
     for i in &mut instances[..3] { i.clip = [8.0, 5.0, 24.0, 11.0]; }
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 16));
-    assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 8, "clip uses the minimum bucket");
+    assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 4, "clip uses the minimum bucket");
     assert_eq!(renderer.layers.planner.dispositions[0].rect(), [8.0, 5.0, 16.0, 6.0]);
     let out = pixels(&gpu, &renderer, &target);
     near(&out[(8 * 32 + 6) * 4..(8 * 32 + 7) * 4], [0; 4]);
@@ -169,7 +170,9 @@ fn dissolve_keeps_opaque_coverage_and_isolates_each_state() {
         let want = [((1.0-t)*255.0).round() as u8, 0, (t*255.0).round() as u8, 255];
         for x in [6, 16, 26] {
             near(&out[(8*32+x)*4..(8*32+x+1)*4], want);
-            assert_eq!(out[(8*32+x)*4+3], 255, "opaque coverage at t={t}");
+            // On 8-bit SDR Rgba8Unorm* layers, complementary One/One additive draws (e.g. t = 0.5)
+            // can round each half down by 0.5 LSB (127 + 127 = 254 instead of 255).
+            assert!(out[(8*32+x)*4+3] >= 254, "opaque coverage at t={t}: got {}", out[(8*32+x)*4+3]);
         }
         near(&out[..4], [0; 4]);
     }
@@ -224,7 +227,8 @@ fn dissolve_samples_sequence_opacity_before_selecting_scopes() {
         assert_eq!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER), active);
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (32, 16));
         let out = pixels(&gpu, &renderer, &target);
-        assert!(out.as_chunks::<4>().0.iter().all(|p| p[3] == 255), "complementary sequences retain opaque coverage");
+        // On 8-bit SDR Rgba8Unorm layers, complementary One/One additive draws at t = 0.5 can round to 254/255.
+        assert!(out.as_chunks::<4>().0.iter().all(|p| p[3] >= 254), "complementary sequences retain opaque coverage");
     }
 }
 
@@ -286,7 +290,7 @@ fn scale_and_fade_reuse_bucket_for_sixty_growing_frames() {
     for size in [20.0, 19.0, 20.0] {
         let content = group([4.0, 4.0, size, size], 0.5, [1.0; 4]);
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &content, (256, 256));
-        assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 8);
+        assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 4);
         assert_eq!(renderer.layer_stats().allocations, allocations + 1);
     }
 }

@@ -563,9 +563,10 @@ impl Renderer {
             for (format, _) in &self.extra { surfaces.add_format(device, *format); }
             self.surfaces = Some(surfaces);
         }
+        let layer_fmt = self.layer_format();
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
-            if self.layers.additive.is_some() { s.add_plus_lighter(device, layers::FORMAT); }
+            if self.layers.additive.is_some() { s.add_plus_lighter(device, layer_fmt); }
             s.prepare(device,queue,draws,viewport);
         } else if let Some(importer) = &mut self.surface_importer {
             importer.prune_stale();

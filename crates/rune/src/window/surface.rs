@@ -418,12 +418,17 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
             meter.configured();
         }
     }
+    let old_layer_fmt = renderer.layer_format();
     let target = blend_target(config.format, srgb);
     if let Err(error) = renderer.try_set_format(&gpu.device, target) {
         eprintln!("rune: could not rebuild the renderer pipeline for a blend switch: {error}");
         return false;
     }
     renderer.set_srgb_blend(rt.srgb_blend());
+    if renderer.layer_format() != old_layer_fmt && !rt.text.atlas.resident_caches.is_empty() {
+        rt.text.atlas.resident_caches.clear();
+        rt.invalidate();
+    }
     renderer.attach_text(&mut rt.text.atlas);
     if alpha.is_some() {
         *alpha = Some(crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target, (config.width, config.height)));
@@ -434,8 +439,13 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
 /// Switches `renderer` to `target` when its format changed, keeping its atlases, layer targets
 /// and extra pipelines, and sets its blend mode to `rt`'s.
 pub(crate) fn rebuild_renderer_core(device: &wgpu::Device, renderer: &mut Renderer, target: wgpu::TextureFormat, rt: &mut RuntimeCore) {
+    let old_layer_fmt = renderer.layer_format();
     renderer.set_format(device, target);
     renderer.set_srgb_blend(rt.srgb_blend());
+    if renderer.layer_format() != old_layer_fmt && !rt.text.atlas.resident_caches.is_empty() {
+        rt.text.atlas.resident_caches.clear();
+        rt.invalidate();
+    }
     // Before the first frame, so its glyph masks go to the GPU fill when the renderer has one.
     renderer.attach_text(&mut rt.text.atlas);
 }

@@ -27,6 +27,7 @@ const _: () = {
 
 #[derive(Clone)]
 pub(super) struct Pipeline {
+    format: wgpu::TextureFormat,
     pipelines: [wgpu::RenderPipeline; 5],
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -133,7 +134,7 @@ pub(crate) const MODES: [(f64, f64); 5] = [
 ];
 
 impl Pipeline {
-    /// The pipelines for layers of `format` (`layers::FORMAT`), reusing the per-device cache
+    /// The pipelines for layers of `format` (`Renderer::layer_format`), reusing the per-device cache
     /// when available.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let precompiled = super::pipelines::cache::pass_precompiled();
@@ -191,17 +192,17 @@ impl Pipeline {
             label: Some("gaussian linear taps"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { pipelines, layout, sampler }
+        Self { format, pipelines, layout, sampler }
     }
 
-    fn make_texture(device: &wgpu::Device, label: &'static str, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+    fn make_texture(&self, device: &wgpu::Device, label: &'static str, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: super::layers::FORMAT,
+            format: self.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -224,7 +225,7 @@ impl Pipeline {
     pub fn scratch(&self, device: &wgpu::Device, source: &wgpu::Texture, size: [f32; 2], sigma: f32) -> Scratch {
         let source_size = [source.width(), source.height()];
         let initial = work_target_size(None, reduced_extent(size, sigma), source_size);
-        let (texture, view) = Self::make_texture(device, "layer gaussian scratch", initial);
+        let (texture, view) = self.make_texture(device, "layer gaussian scratch", initial);
         let input = source.create_view(&Default::default());
         let uniforms = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gaussian taps"), size: std::mem::size_of::<Uniforms>() as u64,
@@ -277,8 +278,10 @@ impl Pipeline {
 
 impl Scratch {
     pub fn bytes(&self) -> u64 {
-        u64::from(self.texture.width()) * u64::from(self.texture.height()) * 8
-            + self.work.as_ref().map_or(0, |(t, _, _)| u64::from(t.width()) * u64::from(t.height()) * 8)
+        let tex_bytes = |t: &wgpu::Texture| {
+            u64::from(t.width()) * u64::from(t.height()) * u64::from(t.format().block_copy_size(None).unwrap())
+        };
+        tex_bytes(&self.texture) + self.work.as_ref().map_or(0, |(t, _, _)| tex_bytes(t))
     }
     pub fn passes(&self) -> usize { self.mode.passes() }
 
@@ -298,7 +301,7 @@ impl Scratch {
         let primary_have = [self.texture.width(), self.texture.height()];
         let primary_want = work_target_size(Some(primary_have), reduced, self.source_size);
         if primary_want != primary_have {
-            let (texture, view) = Pipeline::make_texture(device, "layer gaussian scratch", primary_want);
+            let (texture, view) = pipeline.make_texture(device, "layer gaussian scratch", primary_want);
             self.bindings[1] = pipeline.bind_input(device, "gaussian input", &view, &self.uniforms[1]);
             self.bindings[2] = pipeline.bind_input(device, "gaussian input", &view, &self.uniforms[3]);
             self.texture = texture;
@@ -310,7 +313,7 @@ impl Scratch {
                 let work_have = self.work.as_ref().map(|(t, _, _)| [t.width(), t.height()]);
                 let work_want = work_target_size(work_have, reduced, self.source_size);
                 if work_have != Some(work_want) {
-                    let (texture, view) = Pipeline::make_texture(device, "gaussian reduced work", work_want);
+                    let (texture, view) = pipeline.make_texture(device, "gaussian reduced work", work_want);
                     let bind = pipeline.bind_input(device, "gaussian reduced input", &view, &self.uniforms[2]);
                     self.work = Some((texture, view, bind));
                     allocations += 1;

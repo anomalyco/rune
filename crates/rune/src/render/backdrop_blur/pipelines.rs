@@ -41,6 +41,7 @@ fn composite_from_wgsl(device: &wgpu::Device, wgsl: &str) -> crate::render::dxbc
 /// frame.
 pub(in crate::render) struct WarmedBackdropBlur {
     uber_key: crate::render::pipelines::cache::UberKey,
+    pub(super) format: wgpu::TextureFormat,
     pub(super) down: wgpu::RenderPipeline,
     pub(super) up: wgpu::RenderPipeline,
     pub(super) level_layout: wgpu::BindGroupLayout,
@@ -59,13 +60,14 @@ impl WarmedBackdropBlur {
         device: &wgpu::Device,
         uber: &wgpu::BindGroupLayout,
         uber_key: crate::render::pipelines::cache::UberKey,
+        format: wgpu::TextureFormat,
     ) -> Self {
         use crate::render::pipelines::cache;
         let device_cache = cache::for_device(device);
         let precompiled_flag = cache::pass_precompiled();
         let base = device_cache
             .as_ref()
-            .and_then(|c| c.get_backdrop_blur_base(precompiled_flag))
+            .and_then(|c| c.get_backdrop_blur_base(format, precompiled_flag))
             .unwrap_or_else(|| {
                 let texture = |binding| wgpu::BindGroupLayoutEntry {
                     binding,
@@ -110,7 +112,7 @@ impl WarmedBackdropBlur {
                     crate::render::pipelines::fullscreen::fullscreen_pipeline(
                         device,
                         crate::render::pipelines::fullscreen::FullscreenPipeline::new(
-                            "backdrop blur", &layout, vertex, fragment, layers::FORMAT,
+                            "backdrop blur", &layout, vertex, fragment, format,
                         ).fragment_entry(entry),
                     )
                 };
@@ -136,7 +138,7 @@ impl WarmedBackdropBlur {
                 });
                 let base = cache::BackdropBlurBase { down, up, level_layout, result_layout, sampler };
                 if let Some(c) = &device_cache {
-                    c.put_backdrop_blur_base(precompiled_flag, base.clone());
+                    c.put_backdrop_blur_base(format, precompiled_flag, base.clone());
                 }
                 base
             });
@@ -169,6 +171,7 @@ impl WarmedBackdropBlur {
             });
         Self {
             uber_key,
+            format,
             down: base.down,
             up: base.up,
             level_layout: base.level_layout,

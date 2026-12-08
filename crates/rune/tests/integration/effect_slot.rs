@@ -232,10 +232,10 @@ fn effect_in_a_faded_layer_is_faded_and_under_later_content() {
         near(px(&rgba, w, 68, 68), over(BLUE, 0.5, srgb), "later content covers the effect inside the layer");
         near(px(&rgba, w, 8, 8), over([32.0 / 255.0; 3], 1.0, srgb), "outside the card");
         near(px(&rgba, w, 88, 88), over(RED, 1.0, srgb), "a slot outside any layer");
-        // One compositor drew into the layer's float target and the frame target.
+        // On SDR offscreen targets, isolated layers use Rgba8Unorm (srgb_blend) or Rgba8UnormSrgb (linear).
+        let expected_layer = if srgb { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb };
         let formats = formats.lock().unwrap();
-        assert_eq!(formats.len(), 2, "{formats:?}");
-        assert!(formats.contains(&wgpu::TextureFormat::Rgba16Float));
+        assert!(formats.contains(&expected_layer), "srgb={srgb}: {formats:?}");
     }
 }
 

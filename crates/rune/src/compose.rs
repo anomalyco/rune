@@ -698,7 +698,7 @@ impl<S: 'static> Frame<'_, S> {
 /// targets (for example an MSAA + depth 3D scene) from [`Self::rect`] and [`Self::scale`] in the
 /// same frame the slot is laid out. When drawing the slot inside Rune's pass via
 /// `Renderer::draw_with`, [`EffectSite`](crate::render::EffectSite) supplies the pass's target
-/// `format` (`Frame::format` on the frame target, `Rgba16Float` inside an isolated layer),
+/// `format` (`Frame::format` on the frame target, `Renderer::layer_format` inside an isolated layer),
 /// `origin`, `size`, `in_layer` and `backdrop`.
 ///
 /// ```no_run

@@ -341,7 +341,10 @@ fn reduced_gaussian_accuracy_and_resolution_boundary_continuity() {
         assert!(worst <= 3, "sigma={sigma} error={worst}");
         if sigma == 3.001 {
             let before = previous.as_ref().unwrap();
-            assert!(out.iter().zip(before).all(|(a,b)| a.abs_diff(*b) <= 1), "resolution boundary must be continuous");
+            // Both 2-pass Direct (2.999) and 4-pass Reduced (3.001) stay within 1/255 of the
+            // exact Gaussian on 8-bit SDR Rgba8Unorm intermediates; opposite-direction rounding
+            // can differ by up to 2/255 across the boundary.
+            assert!(out.iter().zip(before).all(|(a,b)| a.abs_diff(*b) <= 2), "resolution boundary must be continuous");
         }
         previous = Some(out);
     }
@@ -481,10 +484,12 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
     // primary bucket 1216x704; reduced 146x82 -> bucket 192x128): both scratch textures use 192x128
     // instead of two extra 1216x704 full-layer textures.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 24.0), viewport);
+    let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
+    assert_eq!(bpp, 4, "SDR OFFSCREEN_FORMAT uses 4 B/px layers");
     let t0 = renderer.layers.targets[0].as_ref().unwrap();
-    let reduced_primary = u64::from(t0.texture.width()) * u64::from(t0.texture.height()) * 8;
+    let reduced_primary = u64::from(t0.texture.width()) * u64::from(t0.texture.height()) * bpp;
     let reduced_total = renderer.layer_stats().bytes;
-    let expected_scratch = 2 * (192u64 * 128 * 8);
+    let expected_scratch = 2 * (192u64 * 128 * bpp);
     assert_eq!(
         reduced_total,
         reduced_primary + expected_scratch,
@@ -494,14 +499,14 @@ fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct()
     // Returning to Direct mode (sigma = 2.0) drops `work` and keeps only one primary-sized scratch.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 2.0), viewport);
     let t1 = renderer.layers.targets[0].as_ref().unwrap();
-    let direct_primary = u64::from(t1.texture.width()) * u64::from(t1.texture.height()) * 8;
+    let direct_primary = u64::from(t1.texture.width()) * u64::from(t1.texture.height()) * bpp;
     let direct_rect = renderer.layers.planner.dispositions[0].rect();
     let direct_scratch_w = (direct_rect[2].ceil() as u32).next_multiple_of(64);
     let direct_scratch_h = (direct_rect[3].ceil() as u32).next_multiple_of(64);
     let direct_total = renderer.layer_stats().bytes;
     assert_eq!(
         direct_total,
-        direct_primary + u64::from(direct_scratch_w) * u64::from(direct_scratch_h) * 8,
+        direct_primary + u64::from(direct_scratch_w) * u64::from(direct_scratch_h) * bpp,
         "direct blur drops reduced work texture",
     );
 }

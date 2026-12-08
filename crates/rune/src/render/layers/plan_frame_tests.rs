@@ -50,7 +50,8 @@ fn one_layer_left_of_a_burst_reads_no_spare() {
     let burst = burst();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &burst, (256, 256));
     let visits = renderer.layers.planner.parked.visits;
-    let spare_cap = (SPARE_BYTES / (64 * 64 * 8)) as usize;
+    let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
+    let spare_cap = ((SPARE_BYTES / (64 * 64 * bpp)) as usize).min(MAX_SPARE_TARGETS);
     for frame in 0..4 {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &burst[..3], (256, 256));
         assert_eq!(renderer.layers.spare.len(), spare_cap, "the burst's other targets park up to SPARE_BYTES");
@@ -129,7 +130,8 @@ fn a_menu_after_a_burst_opens_and_closes_without_allocating() {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, instances, (256, 256));
     }
     let (warm, allocations) = (renderer.layers.planner.capacities(), renderer.layer_stats().allocations);
-    let spare_cap = (SPARE_BYTES / (64 * 64 * 8)) as usize;
+    let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
+    let spare_cap = ((SPARE_BYTES / (64 * 64 * bpp)) as usize).min(MAX_SPARE_TARGETS);
     for toggle in 0..4 {
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (256, 256));
         assert_eq!(renderer.layers.spare.len(), spare_cap, "the burst's targets park up to SPARE_BYTES");
@@ -164,15 +166,17 @@ fn a_frame_never_holds_more_layer_textures_than_dev() {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let (one, two) = ([4.0, 4.0, 2000.0, 2000.0], [8.0, 8.0, 2000.0, 2000.0]);
+    let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
+    let two_targets = 2 * 2048 * 2048 * bpp;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &group(one, 1.0), (2048, 2048));
-    assert_eq!(renderer.layers.peak_bytes(), 64 << 20, "the layer's texture and its blur scratch");
+    assert_eq!(renderer.layers.peak_bytes(), two_targets, "the layer's texture and its blur scratch");
 
     // It stops blurring while a sibling appears: its scratch is released before the sibling's
     // texture is made, as dev released it in the same layer's own step.
     let mut instances = group(one, 0.0);
     instances.extend(group(two, 0.0));
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (2048, 2048));
-    assert_eq!(renderer.layers.peak_bytes(), 64 << 20, "two textures, with the scratch already gone");
+    assert_eq!(renderer.layers.peak_bytes(), two_targets, "two textures, with the scratch already gone");
 }
 
 /// A growing isolated layer drops every intermediate target it outgrows instead of parking them as
@@ -185,7 +189,7 @@ fn a_growing_layer_parks_no_outgrown_targets() {
     let mut atlas = crate::text::TextSystem::default().atlas;
     let width = 400.0;
     let bucket_w = 448u64;
-    let bpp = u64::from(FORMAT.block_copy_size(None).unwrap());
+    let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
     for height in (60..=700).step_by(64) {
         let bucket_h = ((height + 1) as u32).div_ceil(64) * 64;
         let instances = group([0.0, 0.0, width, height as f32], 0.0);
@@ -372,8 +376,15 @@ fn spec_isolates_cached_hit_shader_search_and_dependent_formats_stay_in_lockstep
     assert!(renderer.layers.plan[0].cached_hit);
     assert_eq!(renderer.layers.plan[1].planned, Planned::Covered);
 
+    // Switching to another sRGB-blended SDR format preserves cached layer targets and adds the composite pipeline.
+    renderer.try_set_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm).expect("set same-layer-format");
+    assert!(renderer.layers.has_targets());
+    assert!(renderer.layers.pipelines.iter().any(|(f, _)| *f == wgpu::TextureFormat::Bgra8Unorm));
+
+    // Switching to linear-light SDR changes layer_format (Rgba8Unorm -> Rgba8UnormSrgb) and invalidates old targets.
     renderer.try_set_format(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb).expect("set format");
-    assert!(renderer.layers.pipelines.iter().any(|(f, _)| *f == wgpu::TextureFormat::Rgba8UnormSrgb));
+    assert_eq!(renderer.layer_format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert!(!renderer.layers.has_targets(), "stale Rgba8Unorm layer targets must drop on layer_format switch");
 
     // Unsorted `set_element_shaders` sorts once and resolves `layer_instance` via binary search.
     let wgsl = "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv); }";
@@ -480,5 +491,208 @@ fn high_layer_count_burst_fits_within_16384_descriptor_limit_with_headroom() {
     assert!(errors.memory.is_none(), "unexpected OOM error: {:?}", errors.memory);
     assert!(errors.internal.is_none(), "unexpected internal error: {:?}", errors.internal);
     assert!(!gpu.is_lost(), "high-layer-count burst must not trigger D3D12 device loss");
+}
+
+#[test]
+fn layer_format_matrix_and_viewport_bucket_budget() {
+    use wgpu::TextureFormat as F;
+    // HDR, wide-color, and 10-bit (non-8-bit) surfaces keep Rgba16Float (8 B/px) regardless of srgb_blend.
+    for hdr in [F::Rgba16Float, F::Rgba32Float, F::Rgb10a2Unorm, F::Rg11b10Ufloat] {
+        assert_eq!(super::format_for(hdr, false), F::Rgba16Float);
+        assert_eq!(super::format_for(hdr, true), F::Rgba16Float);
+    }
+    // SDR surfaces with srgb_blend == true use Rgba8Unorm (4 B/px, no double-gamma encoding).
+    for sdr in [F::Bgra8Unorm, F::Rgba8Unorm, F::Bgra8UnormSrgb, F::Rgba8UnormSrgb] {
+        assert_eq!(super::format_for(sdr, true), F::Rgba8Unorm);
+        assert_eq!(super::format_for(sdr, false), F::Rgba8UnormSrgb);
+    }
+    // Full-viewport 2780x1439 rounds to 2816x1472 bucket: 15.8125 MiB @ 4 B/px fits within 16 MiB.
+    let (w, h) = (2780u32.next_multiple_of(64), 1439u32.next_multiple_of(64));
+    assert_eq!((w, h), (2816, 1472));
+    let sdr_bytes = u64::from(w) * u64::from(h) * 4;
+    let hdr_bytes = u64::from(w) * u64::from(h) * 8;
+    assert_eq!(sdr_bytes, 16_580_608);
+    assert_eq!(hdr_bytes - sdr_bytes, 16_580_608);
+    assert!(sdr_bytes <= 16 * 1024 * 1024, "SDR full-viewport layer fits inside 16 MiB block cap");
+}
+
+#[test]
+fn sdr_layer_opacity_gamma_and_sdr_hdr_format_switch() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let (w, h) = (32u32, 16u32);
+
+    // 1. srgb_blend = true (Bgra8Unorm surface -> Rgba8Unorm layer): shader writes sRGB-encoded
+    //    grey (~0.5), composited at opacity 0.5 over black -> ~0.25 (64/255), NOT double-gamma.
+    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    assert!(renderer.srgb_blend());
+    assert_eq!(renderer.layer_format(), wgpu::TextureFormat::Rgba8Unorm);
+    let bgra_target = crate::render::Offscreen::with_format(&gpu.device, w, h, wgpu::TextureFormat::Bgra8Unorm);
+    let srgb_scene = vec![
+        rect([0.0, 0.0, 32.0, 16.0], [0.0, 0.0, 0.0, 1.0]),
+        Instance::begin_layer([4.0, 4.0, 24.0, 8.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        rect([4.0, 4.0, 24.0, 8.0], [0.5, 0.5, 0.5, 1.0]),
+        Instance::end_layer(),
+    ];
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &srgb_scene, (w, h));
+    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 4);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &bgra_target.view, [0.0, 0.0, 0.0, 1.0]);
+    bgra_target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    let px = bgra_target.read(&gpu.device);
+    let mid = ((8 * w + 16) * 4) as usize;
+    assert!(
+        px[mid].abs_diff(64) <= 1 && px[mid + 1].abs_diff(64) <= 1 && px[mid + 2].abs_diff(64) <= 1,
+        "srgb_blend Rgba8Unorm layer must not double-gamma-encode: got {:?}",
+        &px[mid..mid + 4],
+    );
+
+    // 2. Switch live renderer Bgra8Unorm -> Rgba8UnormSrgb (linear SDR) -> Rgba16Float (HDR)
+    //    with isolated blur + backdrop blur active; zero validation errors on every transition.
+    let blur_scene = vec![
+        rect([0.0, 0.0, 32.0, 16.0], [0.2, 0.4, 0.6, 1.0]),
+        Instance::begin_layer([4.0, 4.0, 24.0, 8.0], NO_CLIP, LayerSpec { opacity: 0.5, blur: 2.0, ..Default::default() }),
+        rect([6.0, 6.0, 20.0, 4.0], [1.0, 1.0, 1.0, 1.0]),
+        Instance::end_layer(),
+        Instance {
+            rect: [0.0, 0.0, 32.0, 16.0],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            clip: NO_CLIP,
+            params: [4.0, crate::render::KIND_BACKDROP_BLUR, 0.0, 1.0],
+            ..Instance::zeroed()
+        },
+    ];
+    for (surface_fmt, want_layer_fmt, want_bpp) in [
+        (wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba8UnormSrgb, 4u64),
+        (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float, 8u64),
+        (wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm, 4u64),
+    ] {
+        let (_, errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
+            renderer.set_format(&gpu.device, surface_fmt);
+            assert_eq!(renderer.layer_format(), want_layer_fmt);
+            assert!(!renderer.layers.has_targets(), "old-format targets invalidated on switch to {surface_fmt:?}");
+            renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &blur_scene, (w, h));
+            let t = renderer.layers.targets[0].as_ref().unwrap();
+            assert_eq!(t.texture.format(), want_layer_fmt);
+            assert_eq!(renderer.layer_stats().bytes, 2 * 64 * 64 * want_bpp);
+            let out = crate::render::Offscreen::with_format(&gpu.device, w, h, surface_fmt);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &out.view, [0.0; 4]);
+            renderer.submit(&gpu.queue, enc);
+        });
+        assert!(errors.validation.is_none(), "validation error after switch to {surface_fmt:?}: {:?}", errors.validation);
+    }
+
+    // 3. Toggling set_srgb_blend on an SDR surface also flips and invalidates layer_format.
+    renderer.set_srgb_blend(false);
+    assert_eq!(renderer.layer_format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+    assert!(!renderer.layers.has_targets());
+    renderer.set_srgb_blend(true);
+    assert_eq!(renderer.layer_format(), wgpu::TextureFormat::Rgba8Unorm);
+
+    // 4. Registering a secondary non-8-bit (HDR / 10-bit) target via add_format promotes
+    //    layer_format() to Rgba16Float and invalidates prior SDR layer targets.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &srgb_scene, (w, h));
+    assert!(renderer.layers.has_targets());
+    renderer.add_format(&gpu.device, wgpu::TextureFormat::Rgb10a2Unorm);
+    assert_eq!(renderer.layer_format(), wgpu::TextureFormat::Rgba16Float);
+    assert!(!renderer.layers.has_targets(), "HDR/10-bit secondary add_format must invalidate SDR targets");
+}
+
+#[test]
+fn cached_target_count_cap_prevents_descriptor_exhaustion() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let target = crate::render::Offscreen::new(&gpu.device, 256, 256);
+
+    // 2,048 distinct 32x32 El::cache scopes (64x64 bucket = 16 KiB @ 4 B/px = 32 MiB raw total).
+    // Without MAX_RETAINED_TARGETS = 1,024 this would allocate 2,048 targets and blow past
+    // D3D12's MAX_VIEWS = 16,384 descriptor heap limit.
+    let count = 2048u64;
+    let scene: Vec<Instance> = (0..count)
+        .flat_map(|id| {
+            let x = (id % 64) as f32 * 4.0;
+            let y = (id / 64) as f32 * 4.0;
+            let bounds = [x, y, 32.0, 32.0];
+            let mut scope = Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default());
+            scope.params[3] = 1.0;
+            scope.radii = pack_u64_f32(id + 1);
+            scope.uv = pack_u64_f32(1);
+            [scope, rect(bounds, [0.2, 0.6, 0.9, 1.0]), Instance::end_layer()]
+        })
+        .collect();
+
+    let (poll_res, errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, (256, 256));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0; 4]);
+        renderer.submit(&gpu.queue, enc);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())
+    });
+    assert!(poll_res.is_ok(), "device poll failed under 2,048 cached scopes: {poll_res:?}");
+    assert!(
+        renderer.layer_stats().targets <= MAX_RETAINED_TARGETS,
+        "cached targets must stay capped at {MAX_RETAINED_TARGETS}, got {}",
+        renderer.layer_stats().targets,
+    );
+    assert!(errors.validation.is_none(), "validation error: {:?}", errors.validation);
+    assert!(errors.memory.is_none(), "OOM error: {:?}", errors.memory);
+    assert!(errors.internal.is_none(), "internal error: {:?}", errors.internal);
+    assert!(!gpu.is_lost(), "2,048 small El::cache scopes must not cause D3D12 device loss");
+}
+
+#[test]
+fn linear_sdr_hdr_format_switch_recovers_cached_subtree_without_blanking() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    fn view(_: &(), _: &mut crate::Cx<()>) -> crate::El {
+        crate::el().size(32.0, 32.0).child(
+            crate::el().size(32.0, 32.0).cache().fill(crate::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }),
+        )
+    }
+    let (w, h) = (32u32, 32u32);
+    let mut rt = crate::Runtime::new((), view, (32.0, 32.0), crate::Env::new(true, 1.0));
+    rt.set_srgb_blend(false);
+    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    let hdr_out = crate::render::Offscreen::with_format(&gpu.device, w, h, wgpu::TextureFormat::Rgba16Float);
+    let sdr_out = crate::render::Offscreen::with_format(&gpu.device, w, h, wgpu::TextureFormat::Rgba8UnormSrgb);
+
+    // Frame 1 on HDR Rgba16Float populates the GPU cache and `rt.text.atlas.resident_caches`.
+    rt.frame(0.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &hdr_out, &mut rt);
+    assert!(!rt.text.atlas.resident_caches.is_empty(), "cache should be resident on HDR");
+
+    // 1. Standalone set_format(Rgba8UnormSrgb) without clearing resident_caches: an elided
+    //    empty marker-only cache scope must NOT be cached as a transparent hit; next frame recovers.
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    renderer.set_format(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &sdr_out, &mut rt);
+    assert!(
+        rt.text.atlas.resident_caches.is_empty(),
+        "empty elided miss scope must not re-publish into resident_caches",
+    );
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &sdr_out, &mut rt);
+    let px = sdr_out.read(&gpu.device);
+    let mid = ((16 * w + 16) * 4) as usize;
+    assert_eq!(&px[mid..mid + 4], &[255, 0, 0, 255], "recovered cached subtree must be red, not blank");
+
+    // 2. rebuild_renderer_core (window path) switches Rgba8UnormSrgb -> Rgba16Float -> Rgba8UnormSrgb
+    //    and clears resident_caches + invalidates runtime for zero blank frames.
+    crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, wgpu::TextureFormat::Rgba16Float, rt.core_mut());
+    assert!(rt.text.atlas.resident_caches.is_empty());
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &hdr_out, &mut rt);
+    assert!(!rt.text.atlas.resident_caches.is_empty());
+
+    crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, wgpu::TextureFormat::Rgba8UnormSrgb, rt.core_mut());
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &sdr_out, &mut rt);
+    let px2 = sdr_out.read(&gpu.device);
+    assert_eq!(&px2[mid..mid + 4], &[255, 0, 0, 255], "rebuild_renderer_core must have zero blank frames");
 }
 

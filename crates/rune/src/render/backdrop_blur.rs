@@ -141,7 +141,7 @@ impl BackdropBlur {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: layers::FORMAT,
+            format: warmed.format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }).create_view(&Default::default());
@@ -184,12 +184,8 @@ impl BackdropBlur {
         }
     }
 
-    pub(super) fn new(
-        device: &wgpu::Device,
-        uber: &wgpu::BindGroupLayout,
-        uber_key: super::pipelines::cache::UberKey,
-    ) -> Self {
-        Self::from_warmed(device, WarmedBackdropBlur::new(device, uber, uber_key))
+    pub(super) fn new(device: &wgpu::Device, uber: &wgpu::BindGroupLayout, uber_key: super::pipelines::cache::UberKey, format: wgpu::TextureFormat) -> Self {
+        Self::from_warmed(device, WarmedBackdropBlur::new(device, uber, uber_key, format))
     }
 
     fn levels_binding(&self) -> wgpu::BindingResource<'_> {
@@ -317,7 +313,7 @@ impl BackdropBlur {
                 mip_level_count: mips,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: layers::FORMAT,
+                format: self.warmed.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
@@ -519,10 +515,11 @@ impl Renderer {
             surface_positions.extend((0..s.len()).map(|i| s.before_instance(i)));
         }
         let staging = self.uploads.staging(device, queue);
+        let layer_fmt = self.layer_format();
         if self.backdrop_blur.is_none() {
             let mut blur = match self.harvest_warmed_backdrop_blur() {
-                Some(warmed) => BackdropBlur::from_warmed(device, warmed),
-                None => BackdropBlur::new(device, &self.bind_layout, self.uber_key),
+                Some(warmed) if warmed.format == layer_fmt => BackdropBlur::from_warmed(device, warmed),
+                _ => BackdropBlur::new(device, &self.bind_layout, self.uber_key, layer_fmt),
             };
             for bd in &self.backdrops { blur.bind_backdrop(device, bd.format, &bd.view); }
             self.backdrop_blur = Some(blur);
@@ -547,7 +544,7 @@ impl Renderer {
         }
         blur.ensure_composite(device, self.format);
         for (format, _) in &self.extra { blur.ensure_composite(device, *format); }
-        if layers.targets.iter().any(Option::is_some) { blur.ensure_composite(device, layers::FORMAT); }
+        if layers.targets.iter().any(Option::is_some) { blur.ensure_composite(device, layer_fmt); }
         let slots = blur.ensure_capacity(device, inputs.len(), &self.backdrops);
         inputs.truncate(slots);
         if inputs.is_empty() {

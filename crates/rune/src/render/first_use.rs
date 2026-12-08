@@ -9,7 +9,7 @@ impl Renderer {
     /// Makes and drops a backdrop blur with its composite for this renderer's format, for regen_dxbc.
     #[doc(hidden)]
     pub fn make_backdrop_blur(&self, device: &wgpu::Device) {
-        BackdropBlur::new(device, &self.bind_layout, self.uber_key).ensure_composite(device, self.format);
+        BackdropBlur::new(device, &self.bind_layout, self.uber_key, self.layer_format()).ensure_composite(device, self.format);
     }
 
     /// Makes, times and drops what a first backdrop blur, layer blur, video frame, transparent
@@ -24,8 +24,8 @@ impl Renderer {
         use crate::gpu::springs::{Node, Track};
         let node = Node { x: Track::constant(0.0), y: Track::constant(0.0), opacity: Track::constant(1.0) };
         vec![
-            ("backdrop_blur", ms(|| BackdropBlur::new(device, &self.bind_layout, self.uber_key).ensure_composite(device, self.format))),
-            ("layer_blur", ms(|| drop(layer_blur::Pipeline::new(device, super::layers::FORMAT)))),
+            ("backdrop_blur", ms(|| BackdropBlur::new(device, &self.bind_layout, self.uber_key, self.layer_format()).ensure_composite(device, self.format))),
+            ("layer_blur", ms(|| drop(layer_blur::Pipeline::new(device, self.layer_format())))),
             ("video", ms(|| drop(crate::native_surface::SurfaceRenderer::new(device, self.format)))),
             ("alpha", ms(|| drop(AlphaSurface::new(device, self.format, (16, 16))))),
             ("springs", ms(|| drop(Renderer::with_springs(device, self.format, &[node], &[0])))),
@@ -43,7 +43,7 @@ pub fn make_straight_alpha(device: &wgpu::Device, format: wgpu::TextureFormat) {
 /// Makes and drops the layer blur's pipelines from their WGSL, for regen_dxbc.
 #[doc(hidden)]
 pub fn make_layer_blur(device: &wgpu::Device) {
-    drop(layer_blur::Pipeline::new(device, super::layers::FORMAT));
+    drop(layer_blur::Pipeline::new(device, wgpu::TextureFormat::Rgba8Unorm));
 }
 
 /// First 32 hex chars of the BLAKE3 of `wgsl` with `\r\n` normalised to `\n`, matching
