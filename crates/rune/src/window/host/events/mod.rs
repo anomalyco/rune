@@ -21,7 +21,7 @@ use crate::window::state::{Cover, RestEvent, ResumeAction, resume_action};
 #[cfg(not(target_os = "macos"))]
 use crate::window::surface::RedrawEvent;
 use crate::window::surface::Win;
-use crate::window::{WakeEvent, gesture_phase, pointer_button};
+use crate::window::{WakeEvent, gesture_step, pointer_button};
 
 
 mod a11y;

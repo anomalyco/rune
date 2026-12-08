@@ -487,21 +487,21 @@ impl RuntimeCore {
                     self.secondary_down_touch(x, y);
                     self.secondary_up(app, x, y);
                 }
-                TouchEffect::EmitTouchWheel { dx, dy, mid, hit, phase } => {
+                TouchEffect::EmitTouchWheel { dx, dy, mid, hit, phase, cancelled } => {
                     self.touch_wheel_event_at(
-                        crate::WheelEvent::new(dx, dy).at(mid.0, mid.1).phase(phase).precise(true).touch(true),
+                        crate::WheelEvent::new(dx, dy).at(mid.0, mid.1).phase(phase).cancelled(cancelled).precise(true).touch(true),
                         hit,
                     );
                 }
-                TouchEffect::EmitMagnify { delta, mid, hit, phase } => {
+                TouchEffect::EmitMagnify { delta, mid, hit, phase, cancelled } => {
                     self.magnify_event_at(
-                        crate::MagnifyEvent::new(delta).at(mid.0, mid.1).phase(phase),
+                        crate::MagnifyEvent::new(delta).at(mid.0, mid.1).phase(phase).cancelled(cancelled),
                         hit,
                     );
                 }
-                TouchEffect::EmitRotate { degrees, mid, hit, phase } => {
+                TouchEffect::EmitRotate { degrees, mid, hit, phase, cancelled } => {
                     self.rotate_event_at(
-                        crate::RotateEvent::new(degrees).at(mid.0, mid.1).phase(phase),
+                        crate::RotateEvent::new(degrees).at(mid.0, mid.1).phase(phase).cancelled(cancelled),
                         hit,
                     );
                 }

@@ -240,6 +240,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         page: false,
         mods,
         phase,
+        cancelled: false,
         precise,
         notch,
         pinch: true,

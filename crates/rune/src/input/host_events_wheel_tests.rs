@@ -56,6 +56,7 @@ fn send_wheel_for_platform(
             page: false,
             mods: crate::Mods::default(),
             phase,
+            cancelled: false,
             precise,
             notch,
             pinch: true,
@@ -261,7 +262,7 @@ fn web_firefox_line_delta_notches_ease_on_wheel_curve_and_pixel_deltas_stay_dire
         let notch = line_delta_is_notch(delta, is_mac, !is_mac);
         let input = WheelInput {
             dx, dy, ticks: None, unrouted_dy: None, page: false, mods: crate::Mods::default(),
-            phase: GesturePhase::Moved, precise, notch, pinch: false,
+            phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: false,
         };
         web_wheel(rt, input, false, false)
     };

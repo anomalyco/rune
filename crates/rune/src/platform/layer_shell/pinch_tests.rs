@@ -264,11 +264,11 @@ fn zwp_pointer_gesture_pinch_begin_update_end_reaches_on_magnify() -> std::io::R
     for ev in batch {
         match ev {
             Input::Move(x, y) => rt.pointer_move(x, y),
-            Input::Pinch { delta, phase } => {
-                assert!(host_events::magnify(rt.core_mut(), delta, phase));
+            Input::Pinch { delta, phase, cancelled } => {
+                assert!(host_events::magnify(rt.core_mut(), delta, phase, cancelled));
             }
-            Input::Rotate { degrees, phase } => {
-                assert!(host_events::rotate(rt.core_mut(), degrees, phase));
+            Input::Rotate { degrees, phase, cancelled } => {
+                assert!(host_events::rotate(rt.core_mut(), degrees, phase, cancelled));
             }
             _ => {}
         }
@@ -285,6 +285,7 @@ fn zwp_pointer_gesture_pinch_begin_update_end_reaches_on_magnify() -> std::io::R
         rt.state.magnifies.iter().map(|m| m.phase).collect::<Vec<_>>(),
         vec![GesturePhase::Began, GesturePhase::Moved, GesturePhase::Moved, GesturePhase::Ended]
     );
+    assert!(rt.state.magnifies.iter().all(|m| !m.cancelled));
     assert!((rt.state.magnifies[0].delta - 0.0).abs() < 1e-5);
     assert!((rt.state.magnifies[1].delta - 0.5).abs() < 1e-5);
     assert!((rt.state.magnifies[2].delta - (2.0 / 1.5 - 1.0)).abs() < 1e-5);

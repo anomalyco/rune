@@ -33,11 +33,11 @@ fn wayland_pinch_rotation_negates_cw_to_ccw_and_starts_lazily() {
     // A pure pinch with zero rotation never emits Rotate effects.
     let mut state = State::Idle;
     let b: Vec<_> = step(&mut state, Event::Begin).into_iter().collect();
-    assert_eq!(b, vec![Effect::Pinch { delta: 0.0, phase: GesturePhase::Began }]);
+    assert_eq!(b, vec![Effect::Pinch { delta: 0.0, phase: GesturePhase::Began, cancelled: false }]);
     let u: Vec<_> = step(&mut state, Event::Update { scale: 1.25, rotation_cw_deg: 0.0 }).into_iter().collect();
-    assert_eq!(u, vec![Effect::Pinch { delta: 0.25, phase: GesturePhase::Moved }]);
+    assert_eq!(u, vec![Effect::Pinch { delta: 0.25, phase: GesturePhase::Moved, cancelled: false }]);
     let e: Vec<_> = step(&mut state, Event::End { cancelled: false }).into_iter().collect();
-    assert_eq!(e, vec![Effect::Pinch { delta: 0.0, phase: GesturePhase::Ended }]);
+    assert_eq!(e, vec![Effect::Pinch { delta: 0.0, phase: GesturePhase::Ended, cancelled: false }]);
 
     // Once rotation arrives, Rotate begins lazily, continues as Moved, and ends on End/Reset.
     let _ = step(&mut state, Event::Begin);
@@ -45,24 +45,24 @@ fn wayland_pinch_rotation_negates_cw_to_ccw_and_starts_lazily() {
     assert_eq!(
         u1,
         vec![
-            Effect::Pinch { delta: 0.25, phase: GesturePhase::Moved },
-            Effect::Rotate { degrees: -10.0, phase: GesturePhase::Began },
+            Effect::Pinch { delta: 0.25, phase: GesturePhase::Moved, cancelled: false },
+            Effect::Rotate { degrees: -10.0, phase: GesturePhase::Began, cancelled: false },
         ]
     );
     let u2: Vec<_> = step(&mut state, Event::Update { scale: 1.25, rotation_cw_deg: -4.0 }).into_iter().collect();
     assert_eq!(
         u2,
         vec![
-            Effect::Pinch { delta: 0.0, phase: GesturePhase::Moved },
-            Effect::Rotate { degrees: 4.0, phase: GesturePhase::Moved },
+            Effect::Pinch { delta: 0.0, phase: GesturePhase::Moved, cancelled: false },
+            Effect::Rotate { degrees: 4.0, phase: GesturePhase::Moved, cancelled: false },
         ]
     );
     let end: Vec<_> = step(&mut state, Event::End { cancelled: true }).into_iter().collect();
     assert_eq!(
         end,
         vec![
-            Effect::Pinch { delta: 0.0, phase: GesturePhase::Ended },
-            Effect::Rotate { degrees: 0.0, phase: GesturePhase::Ended },
+            Effect::Pinch { delta: 0.0, phase: GesturePhase::Ended, cancelled: true },
+            Effect::Rotate { degrees: 0.0, phase: GesturePhase::Ended, cancelled: true },
         ]
     );
     assert_eq!(state, State::Idle);
@@ -81,20 +81,20 @@ fn wayland_pinch_idle_updates_reset_and_overlap_behave_cleanly() {
     assert_eq!(
         reset,
         vec![
-            Effect::Pinch { delta: 0.0, phase: GesturePhase::Ended },
-            Effect::Rotate { degrees: 0.0, phase: GesturePhase::Ended },
+            Effect::Pinch { delta: 0.0, phase: GesturePhase::Ended, cancelled: true },
+            Effect::Rotate { degrees: 0.0, phase: GesturePhase::Ended, cancelled: true },
         ]
     );
     assert_eq!(state, State::Idle);
 
-    // A second Begin without an intervening End closes the previous gesture first.
+    // A second Begin without an intervening End cancels the previous gesture first.
     let _ = step(&mut state, Event::Begin);
     let overlap: Vec<_> = step(&mut state, Event::Begin).into_iter().collect();
     assert_eq!(
         overlap,
         vec![
-            Effect::Pinch { delta: 0.0, phase: GesturePhase::Ended },
-            Effect::Pinch { delta: 0.0, phase: GesturePhase::Began },
+            Effect::Pinch { delta: 0.0, phase: GesturePhase::Ended, cancelled: true },
+            Effect::Pinch { delta: 0.0, phase: GesturePhase::Began, cancelled: false },
         ]
     );
 }
@@ -141,11 +141,11 @@ fn wayland_pinch_state_machine_reaches_on_magnify_and_on_rotate() {
     for ev in events {
         for effect in step(&mut state, ev) {
             match effect {
-                Effect::Pinch { delta, phase } => {
-                    assert!(host_events::magnify(rt.core_mut(), delta, phase));
+                Effect::Pinch { delta, phase, cancelled } => {
+                    assert!(host_events::magnify(rt.core_mut(), delta, phase, cancelled));
                 }
-                Effect::Rotate { degrees, phase } => {
-                    assert!(host_events::rotate(rt.core_mut(), degrees, phase));
+                Effect::Rotate { degrees, phase, cancelled } => {
+                    assert!(host_events::rotate(rt.core_mut(), degrees, phase, cancelled));
                 }
             }
         }

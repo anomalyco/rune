@@ -175,7 +175,7 @@ impl RuntimeCore {
             }
             WheelOutcome::Taken | WheelOutcome::Drop => {
                 if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() {
-                    self.trackpad_ended(self.now_clock());
+                    if ev.cancelled { self.trackpad_lost(); } else { self.trackpad_ended(self.now_clock()); }
                 }
             }
         }

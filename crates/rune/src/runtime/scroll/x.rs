@@ -189,7 +189,7 @@ enum WheelPhase {
     /// The platform ended it at `at`. `from` is the phase it had then: a gesture that started
     /// unphased still picks its axis afresh, and one that ended as momentum never begins its
     /// own momentum.
-    Ended { at: f64, from: GestureKind },
+    Ended { at: f64, from: GestureKind, cancelled: bool },
 }
 
 /// The phase a gesture had when the platform ended it.
@@ -224,12 +224,9 @@ impl WheelPhase {
     }
 
     /// When the platform ended it, while that is what happened last.
-    fn ended(self) -> Option<f64> {
-        match self {
-            WheelPhase::Ended { at, .. } => Some(at),
-            _ => None,
-        }
-    }
+    fn ended(self) -> Option<f64> { match self { WheelPhase::Ended { at, .. } => Some(at), _ => None } }
+    /// When the platform ended it normally (not cancelled), so OS momentum may follow.
+    fn ended_for_momentum(self) -> Option<f64> { match self { WheelPhase::Ended { at, cancelled: false, .. } => Some(at), _ => None } }
 
     /// The same live phase, with its last delta at `now`.
     fn moving(self, now: f64) -> Self {
@@ -373,21 +370,21 @@ impl WheelLock {
     /// is the momentum of one that just ended (`os_momentum`: macOS sends its own momentum phase;
     /// hosts with synthesized momentum start a fresh gesture on every `Began`).
     fn began(&mut self, now: f64, active: bool, queued: bool, pending: Option<Attempt>, os_momentum: bool) {
-        let momentum = os_momentum && !self.phase.momentum() && (active || queued) && self.phase.ended().is_some_and(|e| now - e <= MOMENTUM_GAP);
+        let momentum = os_momentum && !self.phase.momentum() && (active || queued) && self.phase.ended_for_momentum().is_some_and(|e| now - e <= MOMENTUM_GAP);
         // A new touch is a new run; its momentum keeps the one it has.
         if !momentum { self.restart(pending); self.vertical = None; }
         self.phase = if momentum { WheelPhase::Momentum { at: now } } else { WheelPhase::Phased { at: now } };
     }
 
-    /// The platform ended the gesture at `now`, keeping the phase it had.
-    fn ended_at(&mut self, now: f64) {
+    /// The platform ended (or cancelled) the gesture at `now`, keeping the phase it had.
+    fn ended_at(&mut self, now: f64, cancelled: bool) {
         let from = match self.phase {
             WheelPhase::Unphased { .. } => GestureKind::Unphased,
             WheelPhase::Phased { .. } => GestureKind::Phased,
             WheelPhase::Momentum { .. } => GestureKind::Momentum,
             WheelPhase::Ended { from, .. } => from,
         };
-        self.phase = WheelPhase::Ended { at: now, from };
+        self.phase = WheelPhase::Ended { at: now, from, cancelled };
     }
 
     /// The window lost the pointer or focus: a gesture in progress won't report its end here.
@@ -504,8 +501,8 @@ impl requests::ScrollTables {
     }
 
     #[inline]
-    pub(super) fn wheel_ended_at(&mut self, now: f64) {
-        self.wheel_lock.ended_at(now);
+    pub(super) fn wheel_ended_at(&mut self, now: f64, cancelled: bool) {
+        self.wheel_lock.ended_at(now, cancelled);
     }
 
     #[inline]
@@ -587,9 +584,7 @@ impl RuntimeCore {
                     }
                 }
             }
-            if ev.phase == crate::GesturePhase::Ended {
-                self.trackpad_ended(self.now_clock());
-            }
+            if ev.phase == crate::GesturePhase::Ended { if ev.cancelled { self.trackpad_lost(); } else { self.trackpad_ended(self.now_clock()); } }
             return;
         }
         if dx == 0.0 && dy == 0.0 { return; }
@@ -662,12 +657,15 @@ impl RuntimeCore {
         }
     }
 
-    /// The platform ended a trackpad gesture (`TouchPhase::Ended` or `Cancelled`).
-    pub fn wheel_ended(&mut self) {
+    /// The platform ended a trackpad gesture normally (`TouchPhase::Ended`).
+    pub fn wheel_ended(&mut self) { self.finish_wheel(false); }
+    /// The platform cancelled a trackpad gesture (`TouchPhase::Cancelled`): ends without momentum.
+    pub(crate) fn wheel_cancelled(&mut self) { self.finish_wheel(true); }
+    fn finish_wheel(&mut self, cancelled: bool) {
         let now = self.now_clock();
-        self.scroll.wheel_ended_at(now);
+        self.scroll.wheel_ended_at(now, cancelled);
         if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
-            self.trackpad_ended(now);
+            if cancelled { self.trackpad_lost(); } else { self.trackpad_ended(now); }
         }
     }
 

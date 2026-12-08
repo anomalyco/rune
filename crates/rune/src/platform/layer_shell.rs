@@ -63,8 +63,8 @@ use keymap::{feed_compose, modifier_keysym, named_keysym};
 pub(crate) enum Input {
     Move(f32, f32), Leave, Cancel, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),
     Wheel(crate::input::host_events::WheelInput),
-    Pinch { delta: f64, phase: crate::GesturePhase },
-    Rotate { degrees: f32, phase: crate::GesturePhase },
+    Pinch { delta: f64, phase: crate::GesturePhase, cancelled: bool },
+    Rotate { degrees: f32, phase: crate::GesturePhase, cancelled: bool },
     Focus(bool), Key(crate::KeyEvent), KeyRepeat(crate::KeyEvent), KeyUp(crate::KeyEvent),
     Physical(crate::PhysicalInput, Option<crate::KeyEvent>, Option<crate::Modifier>),
     KeyModifierState(crate::KeyModifierState),
@@ -301,8 +301,8 @@ impl State {
     fn step_pinch(&mut self, event: pinch::Event) {
         for effect in pinch::step(&mut self.pinch, event) {
             match effect {
-                pinch::Effect::Pinch { delta, phase } => self.input.push(Input::Pinch { delta, phase }),
-                pinch::Effect::Rotate { degrees, phase } => self.input.push(Input::Rotate { degrees, phase }),
+                pinch::Effect::Pinch { delta, phase, cancelled } => self.input.push(Input::Pinch { delta, phase, cancelled }),
+                pinch::Effect::Rotate { degrees, phase, cancelled } => self.input.push(Input::Rotate { degrees, phase, cancelled }),
             }
         }
     }
