@@ -775,7 +775,7 @@ fn vendored_winit_macos_view_uses_macos_ime_and_clears_marked_text_on_commit() {
     .expect("read vendor/winit macOS view.rs");
 
     assert!(
-        view_rs.contains("use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme};"),
+        view_rs.contains("use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme, MouseDownAction};"),
         "WinitView must import MacosIme state machine",
     );
     let insert_body = view_rs
