@@ -570,7 +570,9 @@ impl<'a> Sheet<'a> {
         let close_handler = cfg.dismissible.then(|| self.make_close_handler(None)).flatten();
         let mut panel = col().child(crate::headless::Dialog::focus_shield());
 
-        if self.title.is_some() || self.description.is_some() || (show_close && close_handler.is_some()) {
+        let has_header =
+            self.title.is_some() || self.description.is_some() || (show_close && close_handler.is_some());
+        if has_header {
             let font = dm.title.unwrap_or_else(|| {
                 if self.description.is_some() {
                     TextStyle { size: k.text_size(15.0), tracking: k.text_size(-0.13), ..k.ty.ui_medium }.lh(k.text_size(20.0))
@@ -605,7 +607,17 @@ impl<'a> Sheet<'a> {
             panel = panel.child(header);
         }
 
-        panel = panel.child(col().key("body").w_full().shrink().min_h(0.0).children(self.body));
+        let mut body = col()
+            .key("body")
+            .w_full()
+            .shrink()
+            .min_h(0.0)
+            .px(self.padding)
+            .pb(self.padding);
+        if !has_header {
+            body = body.pt(self.padding);
+        }
+        panel = panel.child(body.children(self.body));
         if let Some(footer) = self.footer {
             panel = panel.child(
                 row().key("footer")

@@ -2,7 +2,8 @@ use std::cell::Cell;
 
 use rune::accesskit::{Action as Ak, ActionData};
 use rune::{
-    Cx, El, Env, Haptic, ImpactStrength, Key, KeyEvent, Mods, Runtime, TouchPhase, col, row, text,
+    Cx, El, Env, Haptic, ImpactStrength, Key, KeyEvent, Mods, Runtime, TouchPhase, col, el, row,
+    text,
 };
 
 use super::{
@@ -299,4 +300,158 @@ fn explicit_desktop_popover_and_sheet_presentations_work() {
     settle(&mut rt2);
     let tree2 = rt2.accessibility_json();
     assert!(find_a11y(&tree2, &sheet_key("details")).is_some());
+}
+
+fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element key {key:?}"))
+}
+
+fn assert_near(actual: f32, expected: f32, msg: &str) {
+    assert!((actual - expected).abs() < 0.5, "{msg}: expected {expected}, got {actual}");
+}
+
+#[test]
+fn desktop_dialog_presentation_pads_body_matching_sheet_and_respects_custom_padding() {
+    struct PadApp {
+        sheet: SheetState,
+        with_header: bool,
+        with_footer: bool,
+        padding: Option<f32>,
+    }
+
+    fn pad_view(s: &PadApp, cx: &mut Cx<PadApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut builder = Sheet::new("pad", &s.sheet)
+            .reduced_motion(true)
+            .child(el().key("pad-content").w_full().h(40.0))
+            .bind(|s: &mut PadApp| &mut s.sheet);
+        if s.with_header {
+            builder = builder.title("Details").description("Summary text");
+        } else {
+            builder = builder.close_button(false);
+        }
+        if s.with_footer {
+            builder = builder.footer(
+                row().child(Button::new("OK").on_press(|_: &mut PadApp| {}).build(&k).key("pad-ok")),
+            );
+        }
+        if let Some(p) = s.padding {
+            builder = builder.padding(p);
+        }
+        builder.build(&k, cx, &mut layer);
+        root(col().w_full().h_full(), layer)
+    }
+
+    let mount = |with_header: bool, with_footer: bool, padding: Option<f32>, size: (f32, f32)| {
+        let mut sheet = SheetState::new();
+        drop(sheet.open_at(SheetDetent::Medium));
+        let mut rt = Runtime::new(
+            PadApp { sheet, with_header, with_footer, padding },
+            pad_view,
+            size,
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt
+    };
+
+    // Default padding (16 pt) at >= 640 pt (including iPhone landscape 844x390) with header and
+    // no footer matches narrow Sheet horizontal and bottom padding without doubling the gap under
+    // the header.
+    let rt_narrow = mount(true, false, None, (390.0, 844.0));
+    let narrow_body = elem(&rt_narrow, "body");
+    assert_eq!(narrow_body.inset[0], 16.0);
+    assert_eq!(narrow_body.inset[2], 16.0);
+    assert_eq!(narrow_body.inset[3], 16.0);
+
+    for size in [(640.0, 480.0), (844.0, 390.0)] {
+        let rt = mount(true, false, None, size);
+        let panel = elem(&rt, "pad-dialog");
+        let header = elem(&rt, "header");
+        let body = elem(&rt, "body");
+        let content = elem(&rt, "pad-content");
+        assert_eq!(
+            body.inset,
+            [16.0, 0.0, 16.0, 16.0],
+            "size={size:?} header omits top pad [l, t, r, b]"
+        );
+        assert_eq!(body.inset[0], narrow_body.inset[0], "left padding matches sheet");
+        assert_eq!(body.inset[2], narrow_body.inset[2], "right padding matches sheet");
+        assert_eq!(body.inset[3], narrow_body.inset[3], "bottom padding matches sheet");
+        assert_near(content.rect[0], panel.rect[0] + 16.0, "left edge padded by 16 pt");
+        assert_near(content.rect[2], panel.rect[2] - 32.0, "right edge padded by 16 pt");
+        assert_near(content.rect[1], header.rect[1] + header.rect[3], "no doubled gap under header");
+        assert_near(
+            panel.rect[1] + panel.rect[3] - (content.rect[1] + content.rect[3]),
+            16.0,
+            "bottom edge padded by 16 pt",
+        );
+    }
+
+    // Header + footer: bottom padding separates body content from the footer divider.
+    let rt_footer = mount(true, true, None, (844.0, 390.0));
+    let f_body = elem(&rt_footer, "body");
+    let f_content = elem(&rt_footer, "pad-content");
+    let footer = elem(&rt_footer, "footer");
+    assert_eq!(f_body.inset, [16.0, 0.0, 16.0, 16.0]);
+    assert_near(
+        footer.rect[1] - (f_content.rect[1] + f_content.rect[3]),
+        16.0,
+        "bottom pad above footer",
+    );
+
+    // Header omitted (no title, description, or close button): pads all four sides.
+    let rt_no_hdr = mount(false, false, None, (844.0, 390.0));
+    assert!(rt_no_hdr.elements().iter().all(|e| e.key.as_deref() != Some("header")));
+    let nh_panel = elem(&rt_no_hdr, "pad-dialog");
+    let nh_body = elem(&rt_no_hdr, "body");
+    let nh_content = elem(&rt_no_hdr, "pad-content");
+    assert_eq!(nh_body.inset, [16.0; 4], "headerless dialog pads all four sides");
+    assert_near(nh_content.rect[1], nh_panel.rect[1] + 16.0, "top padded when header omitted");
+    assert_near(nh_panel.rect[3], 40.0 + 32.0, "panel height includes top and bottom padding");
+
+    // Custom padding (24 pt) with and without header.
+    let rt_custom = mount(true, false, Some(24.0), (844.0, 390.0));
+    let c_panel = elem(&rt_custom, "pad-dialog");
+    let c_body = elem(&rt_custom, "body");
+    let c_content = elem(&rt_custom, "pad-content");
+    assert_eq!(c_body.inset, [24.0, 0.0, 24.0, 24.0]);
+    assert_near(c_content.rect[0], c_panel.rect[0] + 24.0, "custom left pad");
+    assert_near(c_content.rect[2], c_panel.rect[2] - 48.0, "custom right pad");
+    assert_near(
+        c_panel.rect[1] + c_panel.rect[3] - (c_content.rect[1] + c_content.rect[3]),
+        24.0,
+        "custom bottom pad",
+    );
+
+    let rt_custom_no_hdr = mount(false, false, Some(24.0), (844.0, 390.0));
+    assert_eq!(elem(&rt_custom_no_hdr, "body").inset, [24.0; 4]);
+
+    // Zero padding opts out cleanly to edge-to-edge body layout (with and without header).
+    let rt_zero = mount(true, false, Some(0.0), (844.0, 390.0));
+    let z_panel = elem(&rt_zero, "pad-dialog");
+    let z_body = elem(&rt_zero, "body");
+    let z_content = elem(&rt_zero, "pad-content");
+    assert_eq!(z_body.inset, [0.0; 4]);
+    assert_near(z_content.rect[0], z_panel.rect[0], "zero padding starts at panel left edge");
+    assert_near(z_content.rect[2], z_panel.rect[2], "zero padding spans full panel width");
+    assert_near(
+        z_panel.rect[1] + z_panel.rect[3] - (z_content.rect[1] + z_content.rect[3]),
+        0.0,
+        "zero padding sits on panel bottom edge",
+    );
+
+    let rt_zero_no_hdr = mount(false, false, Some(0.0), (844.0, 390.0));
+    assert_eq!(elem(&rt_zero_no_hdr, "body").inset, [0.0; 4]);
+    assert_near(
+        elem(&rt_zero_no_hdr, "pad-dialog").rect[3],
+        40.0,
+        "zero padding headerless height",
+    );
 }
