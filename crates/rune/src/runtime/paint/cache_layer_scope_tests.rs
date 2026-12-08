@@ -4,7 +4,7 @@
 //! with exact CPU-rendered pixel parity against an uncached reference runtime.
 
 use super::*;
-use crate::render::cpu_boot::{self, Scene as CpuScene, Target};
+use crate::render::cpu_boot::{self, CpuPainter, Scene as CpuScene, Target};
 use crate::runtime::selectable::phase::{Event as SelEvent, Selection};
 use crate::{
     Anim, Key, KeyEvent, Live, Mods, ScrollSpec, SelectionStyle, SystemMaterial, TextEdit,
@@ -845,4 +845,123 @@ fn global_live_layout_gen_theme_and_scale_still_invalidate_cached_subtree() {
     rt.env.scale = 2.0;
     frame_painted(&mut rt, 1.0 / 60.0, "scale change");
     assert_repainted(&rt, card_id, "scale change invalidates cache");
+}
+
+#[test]
+fn tall_cached_text_root_elides_on_ancestor_scroll_without_blank_newly_exposed_lines() {
+    fn view(cached: &bool, _: &mut Cx<bool>) -> El {
+        let lines = (1..=16).map(|n| format!("Line {n:02} content")).collect::<Vec<_>>().join("\n");
+        let mut t = text(lines)
+            .key("tall-text")
+            .size(160.0, 320.0)
+            .fill(PANEL)
+            .font(TextStyle::new(14.0, 400.0).lh(20.0))
+            .color(WHITE);
+        if *cached {
+            t = t.cache();
+        }
+        col()
+            .key("scroller")
+            .size(160.0, 100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(col().size(160.0, 320.0).child(t))
+    }
+
+    let mut rt_c = Runtime::new(true, view, (160.0, 100.0), Env::new(true, 1.0));
+    let mut rt_u = Runtime::new(false, view, (160.0, 100.0), Env::new(true, 1.0));
+    rt_c.set_wheel_glide(false);
+    rt_u.set_wheel_glide(false);
+    rt_c.frame(0.0);
+    rt_u.frame(0.0);
+
+    let text_id = node_id(&rt_c, "tall-text");
+    let scroller_id = node_id(&rt_c, "scroller");
+    let mut painter = CpuPainter::new(1);
+    let mut buf_c = vec![0u8; 160 * 100 * 4];
+    let scene0 = CpuScene::new(&rt_c.instances, &rt_c.text.atlas, &rt_c.images, (160, 100), [0.0, 0.0, 0.0, 1.0])
+        .srgb_blend(true);
+    painter.paint(&scene0, &mut Target::new(&mut buf_c, 160, 100)).expect("frame 0 paint");
+    painter.sync_resident_caches(&mut rt_c.text.atlas.resident_caches);
+    assert_eq!(painter.layer_cache_stats().misses, 1);
+
+    let base_hash = arm_elide(&mut rt_c, text_id);
+    let commits0 = rt_c.stats.commits;
+
+    rt_c.wheel(80.0, 50.0, -180.0);
+    rt_u.wheel(80.0, 50.0, -180.0);
+    frame_painted(&mut rt_c, 1.0 / 60.0, "tall text ancestor scroll");
+    rt_u.frame(1.0 / 60.0);
+    assert_eq!(rt_c.stats.commits, commits0);
+    assert!(rt_c.scroll.scrolls[&scroller_id].offset >= 179.0, "scroller moved past initial viewport");
+    assert_elided(&rt_c, text_id, base_hash, "tall text().cache() elides on ancestor scroll");
+
+    buf_c.fill(0);
+    let scene1 = CpuScene::new(&rt_c.instances, &rt_c.text.atlas, &rt_c.images, (160, 100), [0.0, 0.0, 0.0, 1.0])
+        .srgb_blend(true);
+    painter.paint(&scene1, &mut Target::new(&mut buf_c, 160, 100)).expect("scrolled paint");
+    let stats = painter.layer_cache_stats();
+    assert_eq!((stats.misses, stats.hits), (1, 1), "elided scroll must reuse frame-0 raster");
+
+    let want = render_cpu(&rt_u, 160, 100);
+    let bright_px = want.chunks_exact(4).filter(|px| px[0] > 200 && px[1] > 200 && px[2] > 200).count();
+    assert!(bright_px > 50, "expected visible newly exposed glyphs after scroll, found {bright_px}");
+    let max_diff = buf_c.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(max_diff <= 1, "scrolled tall text().cache() pixels differ from uncached (max_diff={max_diff})");
+}
+
+#[test]
+fn cached_card_with_offscreen_backdrop_blur_or_clip_in_scroll_descendant_renders_live_on_scroll() {
+    fn view(cached: &bool, _: &mut Cx<bool>) -> El {
+        let mut blur_card = el()
+            .key("blur-card")
+            .size(160.0, 260.0)
+            .fill(BG)
+            .child(el().absolute(10.0, 130.0).size(50.0, 100.0).fill(RED))
+            .child(el().absolute(60.0, 130.0).size(50.0, 100.0).fill(GOLD))
+            .child(
+                el().key("blur-child")
+                    .absolute(20.0, 150.0)
+                    .size(80.0, 60.0)
+                    .backdrop_blur(8.0)
+                    .fill(Color { r: 1.0, g: 1.0, b: 1.0, a: 0.15 }),
+            );
+        let mut clip_card = el()
+            .key("clip-card")
+            .size(40.0, 20.0)
+            .child(el().size(40.0, 20.0).clip_rounded(6.0).clip_in_scroll().fill(ACCENT));
+        if *cached {
+            blur_card = blur_card.cache();
+            clip_card = clip_card.cache();
+        }
+        col()
+            .key("scroller")
+            .size(160.0, 100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(col().size(160.0, 280.0).child(blur_card).child(clip_card))
+    }
+
+    let mut rt_c = Runtime::new(true, view, (160.0, 100.0), Env::new(true, 1.0));
+    let mut rt_u = Runtime::new(false, view, (160.0, 100.0), Env::new(true, 1.0));
+    rt_c.set_wheel_glide(false);
+    rt_u.set_wheel_glide(false);
+    rt_c.frame(0.0);
+    rt_u.frame(0.0);
+
+    assert!(rt_c.paint.cache_live_scratch[node_idx(&rt_c, "blur-card")], "backdrop_blur descendant stays live");
+    assert!(rt_c.paint.cache_live_scratch[node_idx(&rt_c, "clip-card")], "clip_in_scroll descendant stays live");
+    assert!(
+        !rt_c.instances.iter().any(|q| q.params[1] == crate::render::KIND_BACKDROP_BLUR),
+        "off-screen backdrop_blur starts culled"
+    );
+
+    rt_c.wheel(80.0, 50.0, -120.0);
+    rt_u.wheel(80.0, 50.0, -120.0);
+    frame_painted(&mut rt_c, 1.0 / 60.0, "scroll backdrop_blur into view");
+    rt_u.frame(1.0 / 60.0);
+
+    assert!(
+        rt_c.instances.iter().any(|q| q.params[1] == crate::render::KIND_BACKDROP_BLUR),
+        "backdrop_blur appears once scrolled into view"
+    );
+    assert_eq!(render_cpu(&rt_c, 160, 100), render_cpu(&rt_u, 160, 100), "scrolled backdrop_blur pixel parity");
 }

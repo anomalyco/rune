@@ -233,10 +233,18 @@ impl RuntimeCore {
                 if !self.paint.cache_inside_scratch[i] { continue; }
                 let n = &self.tree.nodes[i];
                 let live = store.is_node_animating(n.id)
-                    // Sticky and anchored descendants move within a raster without motion tracks.
+                    // Sticky, anchored, descendant `clip_in_scroll`, and `backdrop_blur` nodes
+                    // depend on live viewport/scroll bounds rather than subtree-local origin.
                     || self.sticky_of(i).is_some()
                     || n.above.is_some()
-                    || n.vis.cold.get().and_then(|vc| vc.shader.as_ref()).is_some_and(|s| s.uses_clock() || s.has_live())
+                    || n.vis.cold.get().is_some_and(|vc| {
+                        let desc = n.parent.is_some_and(|p| self.paint.cache_inside_scratch[p]);
+                        vc.shader.as_ref().is_some_and(|s| s.uses_clock() || s.has_live())
+                            || (desc && vc.clip_in_scroll)
+                            || (vc.backdrop_blur > 0.0
+                                && !self.host.system_reduced_transparency
+                                && (desc || !n.vis.shadows.is_empty()))
+                    })
                     || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
