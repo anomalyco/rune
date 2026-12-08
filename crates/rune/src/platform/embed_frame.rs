@@ -447,13 +447,16 @@ impl EmbedDamageTarget {
 pub(crate) struct EmbedDamage {
     damage: crate::window::damage::Damage,
     armed: bool,
+    pending: bool,
     #[cfg(test)]
     last_drawn: Option<Result<crate::render::KeptDraw, &'static str>>,
 }
 
 #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android"))]
 impl EmbedDamage {
-    /// Drops the tracked baseline so the next frame draws whole.
+    /// Drops the tracked baseline so the next frame draws whole. Leaves `pending` set if a prior
+    /// frame panicked before [`Self::finish`] so the next [`Self::prepare`] still drains
+    /// `renderer.damage_drawn()`.
     #[inline]
     pub(crate) fn reset(&mut self) {
         self.damage.reset();
@@ -475,6 +478,11 @@ impl EmbedDamage {
         rt: &mut RuntimeCore,
         target: EmbedDamageTarget,
     ) {
+        if std::mem::replace(&mut self.pending, false) {
+            renderer.damage_drawn().ok();
+            self.reset();
+        }
+        self.pending = true;
         let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
         host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
         renderer.next_instances(rt.paint_count(), None);
@@ -505,6 +513,7 @@ impl EmbedDamage {
     /// frames) so an unarmed or whole-drawn frame leaves the kept texture behind, and any hazard
     /// abort while armed resets `Damage`.
     pub(crate) fn finish(&mut self, renderer: &crate::render::Renderer) {
+        self.pending = false;
         let was_armed = std::mem::replace(&mut self.armed, false);
         let drawn = renderer.damage_drawn();
         if was_armed && drawn.is_err() {

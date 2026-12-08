@@ -31,10 +31,16 @@ fn mode_ok() -> FrameRenderMode {
 }
 
 fn sample_blur(bounds: [i32; 4], sigma: f32) -> BlurHazard {
-    let inst = blur_inst([bounds[0] as f32, bounds[1] as f32, 40.0, 40.0], sigma);
+    sample_blur_at(0, bounds, bounds, sigma)
+}
+
+fn sample_blur_at(at: u32, rect_bounds: [i32; 4], bounds: [i32; 4], sigma: f32) -> BlurHazard {
+    let inst = blur_inst([rect_bounds[0] as f32, rect_bounds[1] as f32, 40.0, 40.0], sigma);
     let mut words = [0u32; INSTANCE_WORDS];
     words.copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(&inst)));
     BlurHazard {
+        at,
+        rect_bounds,
         bounds,
         instance_words: words,
         region_bits: f32x4_bits([bounds[0] as f32, bounds[1] as f32, bounds[2] as f32, bounds[3] as f32]),
@@ -114,11 +120,12 @@ fn check_hazards_allows_strictly_disjoint_blur_and_turned_blurred_layers() {
         layers: layers.entries.clone(),
         srgb_blend: true,
         fade_stops: [0; 2],
+        prefix: Vec::new(),
     };
     // Exactly outside every padded bound (including in the gap between local and rotated bounds).
     let disjoint = [[127, 0, 160, 40], [80, 150, 160, 182], [221, 150, 260, 182]];
-    assert_eq!(check_hazards_for_rects(None, &blurs, &layers, &disjoint, mode_ok()), Ok(()));
-    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &layers, &disjoint, mode_ok()), Ok(()));
+    assert_eq!(check_hazards_for_rects(None, &blurs, &layers, &disjoint, mode_ok(), BlurPrefix::NONE), Ok(()));
+    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &layers, &disjoint, mode_ok(), BlurPrefix::NONE), Ok(()));
 }
 
 #[test]
@@ -130,20 +137,21 @@ fn check_hazards_rejects_touching_overlapping_shader_non_finite_and_viewport_mis
         layers: Vec::new(),
         srgb_blend: true,
         fade_stops: [0; 2],
+        prefix: Vec::new(),
     };
     // Touches raw plan_region edge x=126 (inside +1 px bilinear pad [13..127)).
     assert_eq!(
-        check_hazards_for_rects(Some(&prev_blur), &blurs, &empty_layers, &[[126, 20, 140, 40]], mode_ok()),
+        check_hazards_for_rects(Some(&prev_blur), &blurs, &empty_layers, &[[126, 20, 140, 40]], mode_ok(), BlurPrefix::NONE),
         Err("backdrop blur"),
     );
     // Viewport mismatch while a blur is active rejects conservatively.
     let bad_vp = FrameRenderMode { viewport_matches: false, ..mode_ok() };
     assert_eq!(
-        check_hazards_for_rects(None, &blurs, &empty_layers, &[[200, 20, 220, 40]], bad_vp),
+        check_hazards_for_rects(None, &blurs, &empty_layers, &[[200, 20, 220, 40]], bad_vp, BlurPrefix::NONE),
         Err("backdrop blur"),
     );
     // Empty hazards do not reject viewport mismatch (preserves pre-prepare arm_cycle calls).
-    assert_eq!(check_hazards_for_rects(None, &[], &empty_layers, &[[0, 0, 10, 10]], bad_vp), Ok(()));
+    assert_eq!(check_hazards_for_rects(None, &[], &empty_layers, &[[0, 0, 10, 10]], bad_vp, BlurPrefix::NONE), Ok(()));
 
     // Turned layer with disjoint local and rotated screen bounds rejects hit on EITHER box.
     let turned = LayerHazards {
@@ -156,15 +164,15 @@ fn check_hazards_rejects_touching_overlapping_shader_non_finite_and_viewport_mis
         scopes: vec![(0, 2)],
         ..Default::default()
     };
-    assert_eq!(check_hazards_for_rects(None, &[], &turned, &[[50, 70, 70, 80]], mode_ok()), Err("layer"));
-    assert_eq!(check_hazards_for_rects(None, &[], &turned, &[[180, 75, 190, 85]], mode_ok()), Err("layer"));
-    assert_eq!(check_hazards_for_rects(None, &[], &turned, &[[100, 70, 140, 90]], bad_vp), Err("layer"));
+    assert_eq!(check_hazards_for_rects(None, &[], &turned, &[[50, 70, 70, 80]], mode_ok(), BlurPrefix::NONE), Err("layer"));
+    assert_eq!(check_hazards_for_rects(None, &[], &turned, &[[180, 75, 190, 85]], mode_ok(), BlurPrefix::NONE), Err("layer"));
+    assert_eq!(check_hazards_for_rects(None, &[], &turned, &[[100, 70, 140, 90]], bad_vp, BlurPrefix::NONE), Err("layer"));
 
     // Active El::shader and non-finite layers always abort even with strictly disjoint rects.
     let shader = LayerHazards { has_shader: true, ..Default::default() };
-    assert_eq!(check_hazards_for_rects(None, &[], &shader, &[[300, 300, 310, 310]], mode_ok()), Err("layer"));
+    assert_eq!(check_hazards_for_rects(None, &[], &shader, &[[300, 300, 310, 310]], mode_ok(), BlurPrefix::NONE), Err("layer"));
     let bad_float = LayerHazards { non_finite: true, ..Default::default() };
-    assert_eq!(check_hazards_for_rects(None, &[], &bad_float, &[[300, 300, 310, 310]], mode_ok()), Err("layer"));
+    assert_eq!(check_hazards_for_rects(None, &[], &bad_float, &[[300, 300, 310, 310]], mode_ok(), BlurPrefix::NONE), Err("layer"));
 }
 
 #[test]
@@ -172,49 +180,49 @@ fn check_hazards_rejects_added_removed_moved_or_modified_blur_and_layer() {
     let disjoint = [[260, 100, 290, 120]];
     let blur_a = sample_blur([10, 10, 80, 60], 8.0);
     let empty_prev = RetainedHazards { srgb_blend: true, ..Default::default() };
-    let blur_prev = RetainedHazards { blurs: vec![blur_a.clone()], layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2] };
+    let blur_prev = RetainedHazards { blurs: vec![blur_a.clone()], layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() };
     let empty_layers = LayerHazards::default();
 
     // Blur added / removed / moved / sigma changed / prepared flipped / enclosing changed.
-    assert_eq!(check_hazards_for_rects(Some(&empty_prev), &[blur_a.clone()], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
-    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
-    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[sample_blur([14, 10, 84, 60], 8.0)], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
-    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[sample_blur([10, 10, 80, 60], 12.0)], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&empty_prev), &[blur_a.clone()], &empty_layers, &disjoint, mode_ok(), BlurPrefix::NONE), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[], &empty_layers, &disjoint, mode_ok(), BlurPrefix::NONE), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[sample_blur([14, 10, 84, 60], 8.0)], &empty_layers, &disjoint, mode_ok(), BlurPrefix::NONE), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[sample_blur([10, 10, 80, 60], 12.0)], &empty_layers, &disjoint, mode_ok(), BlurPrefix::NONE), Err("backdrop blur"));
     let mut unprepared = blur_a.clone();
     unprepared.prepared = false;
-    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[unprepared], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[unprepared], &empty_layers, &disjoint, mode_ok(), BlurPrefix::NONE), Err("backdrop blur"));
     let mut wrapped = blur_a.clone();
     wrapped.enclosing = Some(EnclosingLayerSig { depth: 1, hash: (7, 9) });
-    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[wrapped], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[wrapped], &empty_layers, &disjoint, mode_ok(), BlurPrefix::NONE), Err("backdrop blur"));
 
     // Blend mode flip invalidates active blur; fade_stops flip invalidates faded blur only.
     let linear_mode = FrameRenderMode { srgb_blend: false, ..mode_ok() };
-    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[blur_a.clone()], &empty_layers, &disjoint, linear_mode), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[blur_a.clone()], &empty_layers, &disjoint, linear_mode, BlurPrefix::NONE), Err("backdrop blur"));
     let fade_mode = FrameRenderMode { fade_stops: [1, 2], ..mode_ok() };
-    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[blur_a.clone()], &empty_layers, &disjoint, fade_mode), Ok(()));
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[blur_a.clone()], &empty_layers, &disjoint, fade_mode, BlurPrefix::NONE), Ok(()));
     let mut faded = blur_a;
     faded.has_fade = true;
-    let faded_prev = RetainedHazards { blurs: vec![faded.clone()], layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2] };
-    assert_eq!(check_hazards_for_rects(Some(&faded_prev), &[faded], &empty_layers, &disjoint, fade_mode), Err("backdrop blur"));
+    let faded_prev = RetainedHazards { blurs: vec![faded.clone()], layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() };
+    assert_eq!(check_hazards_for_rects(Some(&faded_prev), &[faded], &empty_layers, &disjoint, fade_mode, BlurPrefix::NONE), Err("backdrop blur"));
 
     // Layer added / removed / rotated / content hash changed / cached texture swapped.
     let layer_a = sample_layer([10, 10, 50, 50], [10, 10, 50, 50], 4.0, None);
     let layer_haz = |l: LayerHazard| LayerHazards { entries: vec![l], scopes: vec![(0, 2)], ..Default::default() };
-    let layer_prev = RetainedHazards { blurs: Vec::new(), layers: vec![layer_a.clone()], srgb_blend: true, fade_stops: [0; 2] };
-    assert_eq!(check_hazards_for_rects(Some(&empty_prev), &[], &layer_haz(layer_a.clone()), &disjoint, mode_ok()), Err("layer"));
-    assert_eq!(check_hazards_for_rects(Some(&layer_prev), &[], &empty_layers, &disjoint, mode_ok()), Err("layer"));
+    let layer_prev = RetainedHazards { blurs: Vec::new(), layers: vec![layer_a.clone()], srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() };
+    assert_eq!(check_hazards_for_rects(Some(&empty_prev), &[], &layer_haz(layer_a.clone()), &disjoint, mode_ok(), BlurPrefix::NONE), Err("layer"));
+    assert_eq!(check_hazards_for_rects(Some(&layer_prev), &[], &empty_layers, &disjoint, mode_ok(), BlurPrefix::NONE), Err("layer"));
     let mut edited_child = layer_a.clone();
     edited_child.content = LayerContentSig::Rendered { len: 3, hash: (0x1111, 0x9999) };
-    assert_eq!(check_hazards_for_rects(Some(&layer_prev), &[], &layer_haz(edited_child), &disjoint, mode_ok()), Err("layer"));
+    assert_eq!(check_hazards_for_rects(Some(&layer_prev), &[], &layer_haz(edited_child), &disjoint, mode_ok(), BlurPrefix::NONE), Err("layer"));
     let mut cached_a = layer_a.clone();
     cached_a.content = LayerContentSig::Cached { target_identity: 1, cache: Some((10, 20)), content_size: [40, 40] };
     let mut cached_b = cached_a.clone();
     cached_b.content = LayerContentSig::Cached { target_identity: 2, cache: Some((10, 20)), content_size: [40, 40] };
-    let cached_prev = RetainedHazards { blurs: Vec::new(), layers: vec![cached_a], srgb_blend: true, fade_stops: [0; 2] };
-    assert_eq!(check_hazards_for_rects(Some(&cached_prev), &[], &layer_haz(cached_b), &disjoint, mode_ok()), Err("layer"));
+    let cached_prev = RetainedHazards { blurs: Vec::new(), layers: vec![cached_a], srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() };
+    assert_eq!(check_hazards_for_rects(Some(&cached_prev), &[], &layer_haz(cached_b), &disjoint, mode_ok(), BlurPrefix::NONE), Err("layer"));
     // Unrelated shift in `scopes` (instance index moved) does NOT invalidate an unchanged layer.
     let shifted_scope = LayerHazards { entries: vec![layer_a], scopes: vec![(10, 12)], ..Default::default() };
-    assert_eq!(check_hazards_for_rects(Some(&layer_prev), &[], &shifted_scope, &disjoint, mode_ok()), Ok(()));
+    assert_eq!(check_hazards_for_rects(Some(&layer_prev), &[], &shifted_scope, &disjoint, mode_ok(), BlurPrefix::NONE), Ok(()));
 }
 
 #[test]
@@ -222,18 +230,18 @@ fn check_hazards_rejects_cascading_overlapping_blurs_when_either_intersects_dirt
     let blur_a = sample_blur([13, 5, 117, 99], 8.0);
     let blur_b = sample_blur([73, 5, 177, 99], 8.0);
     let blurs = vec![blur_a.clone(), blur_b.clone()];
-    let prev = RetainedHazards { blurs: blurs.clone(), layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2] };
+    let prev = RetainedHazards { blurs: blurs.clone(), layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() };
     let empty_layers = LayerHazards::default();
 
     // Dirty rect strictly outside both A and B stays partial.
-    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &empty_layers, &[[177, 20, 210, 60]], mode_ok()), Ok(()));
+    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &empty_layers, &[[177, 20, 210, 60]], mode_ok(), BlurPrefix::NONE), Ok(()));
     // Dirty overlaps only A (which overlaps B) -> full redraw abort.
-    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &empty_layers, &[[10, 20, 30, 60]], mode_ok()), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &empty_layers, &[[10, 20, 30, 60]], mode_ok(), BlurPrefix::NONE), Err("backdrop blur"));
     // Dirty overlaps only B (which overlaps A) -> full redraw abort.
-    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &empty_layers, &[[170, 20, 190, 60]], mode_ok()), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &empty_layers, &[[170, 20, 190, 60]], mode_ok(), BlurPrefix::NONE), Err("backdrop blur"));
     // Moving A while keeping B stationary aborts even with a distant dirty rect.
     let moved = vec![sample_blur([20, 5, 124, 99], 8.0), blur_b];
-    assert_eq!(check_hazards_for_rects(Some(&prev), &moved, &empty_layers, &[[240, 20, 260, 60]], mode_ok()), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&prev), &moved, &empty_layers, &[[240, 20, 260, 60]], mode_ok(), BlurPrefix::NONE), Err("backdrop blur"));
 }
 
 #[test]
@@ -637,14 +645,14 @@ fn check_hazards_rejects_root_blur_without_dst_copy_src() {
 
     let root_blur = sample_blur([13, 0, 127, 91], 8.0);
     assert_eq!(
-        check_hazards_for_rects(None, &[root_blur.clone()], &empty_layers, &disjoint, no_copy_src),
+        check_hazards_for_rects(None, &[root_blur.clone()], &empty_layers, &disjoint, no_copy_src, BlurPrefix::NONE),
         Err("backdrop blur"),
     );
     // An isolated layer's own target always has COPY_SRC, so a nested blur still stays partial.
     let mut nested_blur = root_blur;
     nested_blur.is_root = false;
-    assert_eq!(check_hazards_for_rects(None, &[nested_blur], &empty_layers, &disjoint, no_copy_src), Ok(()));
-    assert_eq!(check_hazards_for_rects(None, &[], &empty_layers, &disjoint, no_copy_src), Ok(()));
+    assert_eq!(check_hazards_for_rects(None, &[nested_blur], &empty_layers, &disjoint, no_copy_src, BlurPrefix::NONE), Ok(()));
+    assert_eq!(check_hazards_for_rects(None, &[], &empty_layers, &disjoint, no_copy_src, BlurPrefix::NONE), Ok(()));
 }
 
 #[test]
@@ -811,4 +819,136 @@ fn gpu_rejected_arm_loop_fallback_replans_layers_and_clears_loop_units() {
     let (px, drawn) = render_armed_scene(&gpu, &mut renderer, atlas, &insts, None, clear, size);
     assert_eq!(drawn, Err("layer"));
     assert_eq!(px, render_fresh(&gpu, atlas, &insts, clear, size));
+}
+
+#[test]
+fn check_hazards_prefix_allows_halo_only_when_after_blur_and_outside_rect() {
+    let b0 = sample_blur_at(3, [39, 19, 121, 57], [7, 0, 153, 89], 10.0);
+    let b1 = sample_blur_at(8, [39, 139, 121, 177], [7, 107, 153, 200], 10.0);
+    let empty_layers = LayerHazards::default();
+    let prev_one = RetainedHazards { blurs: vec![b0.clone()], srgb_blend: true, ..Default::default() };
+    let halo = [[58, 60, 64, 80]];
+    let rect_hit = [[58, 40, 64, 52]];
+    let border_hit = [[58, 56, 64, 70]];
+    let after_b0 = BlurPrefix { first_changed: Some(4), allow_seed_halo: false };
+    let at_b0 = BlurPrefix { first_changed: Some(3), allow_seed_halo: false };
+    let before_b0 = BlurPrefix { first_changed: Some(2), allow_seed_halo: false };
+
+    // Case B: halo-only dirty rect with first_changed > blur.at is safe.
+    assert_eq!(check_hazards_for_rects(Some(&prev_one), &[b0.clone()], &empty_layers, &halo, mode_ok(), after_b0), Ok(()));
+    // Case A: overlapping blur.rect (or its +1 px AA pad at y=56) always aborts even when after blur.at.
+    assert_eq!(check_hazards_for_rects(Some(&prev_one), &[b0.clone()], &empty_layers, &rect_hit, mode_ok(), after_b0), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&prev_one), &[b0.clone()], &empty_layers, &border_hit, mode_ok(), after_b0), Err("backdrop blur"));
+    // Case C: unknown prefix or change at/before blur.at aborts on halo.
+    assert_eq!(check_hazards_for_rects(Some(&prev_one), &[b0.clone()], &empty_layers, &halo, mode_ok(), BlurPrefix::NONE), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&prev_one), &[b0.clone()], &empty_layers, &halo, mode_ok(), at_b0), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&prev_one), &[b0.clone()], &empty_layers, &halo, mode_ok(), before_b0), Err("backdrop blur"));
+    // Changed fade_stops or shifted blur index also blocks the halo exemption.
+    let fade_mode = FrameRenderMode { fade_stops: [1, 2], ..mode_ok() };
+    assert_eq!(check_hazards_for_rects(Some(&prev_one), &[b0.clone()], &empty_layers, &halo, fade_mode, after_b0), Err("backdrop blur"));
+    let shifted = sample_blur_at(4, [39, 19, 121, 57], [7, 0, 153, 89], 10.0);
+    let after_shifted = BlurPrefix { first_changed: Some(5), allow_seed_halo: false };
+    assert_eq!(check_hazards_for_rects(Some(&prev_one), &[shifted], &empty_layers, &halo, mode_ok(), after_shifted), Err("backdrop blur"));
+    // Two blurs: change between b0 (at=3) and b1 (at=8) allows b0's halo when disjoint from b1, aborts b1's halo.
+    let both = vec![b0.clone(), b1];
+    let prev_both = RetainedHazards { blurs: both.clone(), srgb_blend: true, ..Default::default() };
+    let mid = BlurPrefix { first_changed: Some(5), allow_seed_halo: false };
+    assert_eq!(check_hazards_for_rects(Some(&prev_both), &both, &empty_layers, &halo, mode_ok(), mid), Ok(()));
+    assert_eq!(check_hazards_for_rects(Some(&prev_both), &both, &empty_layers, &[[58, 112, 64, 130]], mode_ok(), mid), Err("backdrop blur"));
+    // Seed frames (prev = None) allow halo only when allow_seed_halo is set, still rejecting rect_hit and !dst_copy_src.
+    let seed = BlurPrefix { first_changed: None, allow_seed_halo: true };
+    assert_eq!(check_hazards_for_rects(None, &[b0.clone()], &empty_layers, &halo, mode_ok(), seed), Ok(()));
+    assert_eq!(check_hazards_for_rects(None, &[b0.clone()], &empty_layers, &rect_hit, mode_ok(), seed), Err("backdrop blur"));
+    let no_copy = FrameRenderMode { dst_copy_src: false, ..mode_ok() };
+    assert_eq!(check_hazards_for_rects(None, &[b0], &empty_layers, &halo, no_copy, seed), Err("backdrop blur"));
+}
+
+#[test]
+fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (220, 200);
+    let clear = [0.05, 0.05, 0.08, 1.0];
+    let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
+    rt.frame(0.0);
+    let atlas = &mut rt.core_mut().text.atlas;
+    // Toolbar blur [40, 20, 80, 36] sigma=10 -> reach=32 -> bounds [7, 0, 153, 89), rect_bounds [39, 19, 121, 57).
+    let top_blur = blur_inst([40.0, 20.0, 80.0, 36.0], 10.0);
+    let glass_tint = rect_inst([40.0, 20.0, 80.0, 36.0], [0.15, 0.15, 0.2, 0.4]);
+    let bot_blur = blur_inst([40.0, 140.0, 80.0, 36.0], 10.0);
+    let caret_rect = [60.0, 62.0, 2.0, 16.0];
+    let caret_dirty = [[58u32, 60, 6, 20]];
+    let white = [1.0, 1.0, 1.0, 1.0];
+    let dim = [0.08, 0.1, 0.14, 1.0];
+
+    // 1. Caret painted AFTER toolbar blur inside its 3σ halo (outside blur.rect): seeds Whole, then draws Partial.
+    let scene_after = |col: [f32; 4], with_bot: bool| {
+        let mut v = striped_bg(size);
+        v.push(top_blur);
+        v.push(glass_tint);
+        v.push(rect_inst(caret_rect, col));
+        if with_bot { v.push(bot_blur); }
+        v
+    };
+    for with_bot in [false, true] {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let f1 = scene_after(white, with_bot);
+        let (p1, d1) = render_armed_scene(&gpu, &mut renderer, atlas, &f1, Some(&caret_dirty), clear, size);
+        assert_eq!(d1, Ok(KeptDraw::Whole), "seed with_bot={with_bot}");
+        assert_eq!(p1, render_fresh(&gpu, atlas, &f1, clear, size));
+        for col in [dim, white] {
+            let next = scene_after(col, with_bot);
+            let (px, drawn) = render_armed_scene(&gpu, &mut renderer, atlas, &next, Some(&caret_dirty), clear, size);
+            assert_eq!(drawn, Ok(KeptDraw::Partial), "partial caret with_bot={with_bot}");
+            assert_eq!(px, render_fresh(&gpu, atlas, &next, clear, size));
+        }
+    }
+
+    // 2. Caret painted BEFORE toolbar blur inside its 3σ halo aborts to whole redraw.
+    let scene_before = |col: [f32; 4]| {
+        let mut v = striped_bg(size);
+        v.push(rect_inst(caret_rect, col));
+        v.push(top_blur);
+        v.push(glass_tint);
+        v
+    };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let b1 = scene_before(white);
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b1, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    let b2 = scene_before(dim);
+    let (pb2, db2) = render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&caret_dirty), clear, size);
+    assert_eq!(db2, Err("backdrop blur"));
+    assert_eq!(pb2, render_fresh(&gpu, atlas, &b2, clear, size));
+
+    // 3. Caret painted AFTER blur directly overlapping blur.rect (or its +1 px AA border) aborts.
+    for (overlap_rect, overlap_dirty) in [
+        ([60.0, 30.0, 2.0, 16.0], [[58u32, 28, 6, 20]]),
+        ([60.0, 56.0, 2.0, 12.0], [[58u32, 56, 6, 14]]),
+    ] {
+        let mut s = scene_after(white, false);
+        let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        assert_eq!(render_armed_scene(&gpu, &mut r, atlas, &s, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
+        s[5] = rect_inst(overlap_rect, dim);
+        let (po, do_res) = render_armed_scene(&gpu, &mut r, atlas, &s, Some(&overlap_dirty), clear, size);
+        assert_eq!(do_res, Err("backdrop blur"));
+        assert_eq!(po, render_fresh(&gpu, atlas, &s, clear, size));
+    }
+
+    // 4. arm_loop parity: caret after blur in 3σ halo stays Partial; overlapping blur.rect aborts.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut insts = scene_after(white, false);
+        let caret_idx = 5u32;
+        r.next_instances(1, None);
+        assert_eq!(render_armed_scene(&gpu, &mut r, atlas, &insts, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
+        insts[caret_idx as usize].fill = dim;
+        assert!(r.arm_loop(&gpu.device, &gpu.queue, 1, &insts, &[caret_idx], clear, size, OFFSCREEN_FORMAT, true).is_ok());
+        r.next_instances(1, Some(vec![caret_idx]));
+        let (pl, dl) = render_armed_scene(&gpu, &mut r, atlas, &insts, None, clear, size);
+        assert_eq!(dl, Ok(KeptDraw::Partial));
+        assert_eq!(pl, render_fresh(&gpu, atlas, &insts, clear, size));
+        let mut on_glass = insts.clone();
+        on_glass[caret_idx as usize].rect = [60.0, 30.0, 2.0, 16.0];
+        assert_eq!(r.arm_loop(&gpu.device, &gpu.queue, 1, &on_glass, &[caret_idx], clear, size, OFFSCREEN_FORMAT, true), Err("backdrop blur"));
+    }
 }
