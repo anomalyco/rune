@@ -52,3 +52,34 @@ fn first_window_creation_failure_finishes_a_normal_host_only() {
     assert!(!reopened.fail_create(false, true), "a window that already showed stays alive when reopening fails");
     assert_eq!(reopened, Life::Hidden { at: 1 });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn show_preserving_system_cover_keeps_confirmed_system_cover_and_resets_otherwise() {
+    // Confirmed Cover::System on an already-shown window survives reveal/activation.
+    let mut suspended = Life::Shown { sight: Sight::Seen.step(Cover::System, true) };
+    assert!(suspended.show_preserving_system_cover());
+    assert!(suspended.covered_by(Cover::System));
+    assert!(suspended.covered());
+
+    // Speculative Cover::Surface alongside Cover::System is dropped while Cover::System stays.
+    suspended.cover(Cover::Surface, true);
+    assert!(suspended.show_preserving_system_cover());
+    assert!(suspended.covered_by(Cover::System));
+    assert!(!suspended.covered_by(Cover::Surface));
+
+    // Speculative Cover::Surface alone clears normally.
+    let mut surface_only = Life::Shown { sight: Sight::Seen.step(Cover::Surface, true) };
+    assert!(surface_only.show_preserving_system_cover());
+    assert!(surface_only.uncovered());
+
+    // Unopened or hidden windows reset fresh to Sight::Seen.
+    let mut hidden = Life::Hidden { at: 3 };
+    assert!(hidden.show_preserving_system_cover() && hidden.uncovered());
+    let mut unopened = Life::Unopened;
+    assert!(unopened.show_preserving_system_cover() && unopened.uncovered());
+
+    // Finished windows never show again.
+    let mut finished = Life::Finished;
+    assert!(!finished.show_preserving_system_cover() && finished.finished());
+}

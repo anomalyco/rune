@@ -52,6 +52,22 @@ impl Life {
         true
     }
 
+    /// Comes on screen, keeping confirmed `Cover::System` on an already-shown window (Wayland
+    /// `xdg_toplevel` v6 `SUSPENDED` across reveal/activation until the compositor clears it).
+    /// Clears any speculative `Cover::Surface` and resets visibility fresh from `Unopened` or
+    /// `Hidden`. False for a window closed for good.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn show_preserving_system_cover(&mut self) -> bool {
+        if self.finished() { return false; }
+        let sight = if self.covered_by(Cover::System) {
+            Sight::Seen.step(Cover::System, true)
+        } else {
+            Sight::Seen
+        };
+        *self = Life::Shown { sight };
+        true
+    }
+
     /// Leaves the screen; a window that wasn't shown keeps its state and stamp.
     pub(crate) fn hide(&mut self, stamp: impl FnOnce() -> u64) {
         if self.shown() { *self = Life::Hidden { at: stamp() }; }

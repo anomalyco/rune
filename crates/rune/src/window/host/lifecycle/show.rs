@@ -70,11 +70,7 @@ impl Host {
     /// The window as a reveal finds it.
     fn found(&self) -> Found {
         let Some(w) = &self.win else { return Found::Missing };
-        let minimized = w.is_minimized_native();
-        match self.life {
-            Life::Shown { sight } => Found::Shown { covered: sight.covered(), minimized },
-            _ => Found::Hidden { minimized },
-        }
+        found_for_window(self.life, w.is_minimized_native(), self.wayland)
     }
 
     /// Brings the window on screen (`Reveal`); a window closed for good stays closed.
@@ -139,6 +135,13 @@ impl Host {
                     }
                     self.sync_recover_wake();
                     self.app.set_live_visible(live);
+                    self.placement_watch.mark_dirty();
+                    self.sync_keep_awake();
+                }
+                RevealEffect::KeepSystemCover => {
+                    self.life.show_preserving_system_cover();
+                    self.sync_recover_wake();
+                    self.app.set_live_visible(false);
                     self.placement_watch.mark_dirty();
                     self.sync_keep_awake();
                 }
