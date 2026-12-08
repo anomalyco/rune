@@ -93,7 +93,7 @@ mod provider_class {
     }
 }
 
-pub(super) use provider_class::ServicesProvider;
+use provider_class::ServicesProvider;
 
 /// Returns the immortal production singleton pointer (`RuneServicesProvider` with `sink: None`).
 fn singleton_ptr() -> *mut AnyObject {

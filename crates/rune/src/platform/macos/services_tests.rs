@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
-use objc2::{AnyThread, msg_send};
+use objc2::msg_send;
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
     NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardTypeURL,

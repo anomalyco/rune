@@ -181,7 +181,7 @@ fn multi_window_disjoint_messages_and_failover_on_drop() {
     assert!(inbox.try_receive(sample_req("msgB", "for-second-window")));
     assert!(inbox.try_receive(sample_req("msgA", "for-first-window")));
 
-    let make = |msg: &str| {
+    let make = |msg: &'static str| {
         let spec = AppSpec::new(msg, (100.0, 80.0), Vec::<String>::new, |_, _| el());
         App::new(spec).on_service(msg, |log, input, _| {
             log.push(input.text.clone().unwrap_or_default());
