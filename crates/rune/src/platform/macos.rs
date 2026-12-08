@@ -27,6 +27,7 @@ pub(crate) mod presence;
 mod presentation;
 pub(crate) mod restorable_state;
 mod surface;
+pub(crate) mod tabbing;
 pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
 
@@ -274,6 +275,7 @@ fn configure_native(window: &NSWindow, options: &crate::MacWindowOptions, wide_c
     if options.document_edited {
         document::apply_document_edited(window, true);
     }
+    tabbing::apply_options(window, options);
 }
 
 /// `sharingType` none keeps the window out of captures; read-only lets recorders see it.
