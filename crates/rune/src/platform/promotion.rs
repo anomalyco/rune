@@ -279,7 +279,13 @@ mod native {
                 return;
             };
             let ptr = Retained::as_ptr(&view) as usize;
-            if ptr != self.view_ptr {
+            let same_live = ptr == self.view_ptr
+                && self
+                    .view
+                    .as_ref()
+                    .and_then(Weak::load)
+                    .is_some_and(|prev| Retained::as_ptr(&prev) as usize == ptr);
+            if !same_live {
                 self.invalidate();
                 self.view = Some(Weak::from_retained(&view));
                 self.view_ptr = ptr;
@@ -401,6 +407,7 @@ mod native {
     impl Drop for PromotionHint {
         fn drop(&mut self) {
             self.invalidate();
+            self.detach_link();
         }
     }
 

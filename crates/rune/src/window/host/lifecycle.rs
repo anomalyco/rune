@@ -723,11 +723,10 @@ impl Host {
         self.app.set_live_visible(live);
         let Some(l) = self.win.as_mut() else { return };
         sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
-        // A window opened while the displays slept has no display link yet.
+        // Rebuild on uncover even when CGDirectDisplayID/NSView* are unchanged; create if missing.
         #[cfg(target_os = "macos")]
-        if l.native.pacing.is_none() && !l.native.mode.cpu_draws() {
-            l.native.pacing = crate::platform::display_link::DisplayLink::new(&l.window, self.frame_wake.clone())
-                .map(|p| self.pacing_config.apply(p));
+        if !l.native.mode.cpu_draws() {
+            crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut l.native.pacing, &l.window, &self.frame_wake, |p| self.pacing_config.apply(p));
         }
         if was {
             self.app.rt_mut().settle_reveal();

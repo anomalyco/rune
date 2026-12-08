@@ -241,7 +241,12 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     // `window/host/draw.rs` so a Wait never discards a frame `quiet_step` already stepped.
     #[cfg(target_os = "macos")]
     {
-        let opportunity = if overlay.prewarm { None } else { live.pacing.as_mut().map(|p| p.next_frame()) };
+        let opportunity = if !overlay.prewarm && live.pacing.is_some() {
+            let Backing::Window(window) = &live.backing;
+            Some(crate::platform::display_link::DisplayLink::next_frame_slot(&mut live.pacing, window, |_| {}))
+        } else {
+            None
+        };
         let Some(target) = frame::claim(opportunity, || live.settle()) else { return Gate::Skip };
         overlay.target = target;
         overlay.paced = live.pacing.as_ref().is_some_and(|p| p.paced());
@@ -326,7 +331,10 @@ fn on_quiet_will_draw(overlay: &mut OverlayFrame<'_>) {
     if let Some(live) = overlay.core.surface.live_mut() {
         #[cfg(target_os = "macos")]
         {
-            if let Some(pacing) = live.pacing.as_mut() { let _ = pacing.next_frame(); }
+            if live.pacing.is_some() {
+                let Backing::Window(window) = &live.backing;
+                crate::platform::display_link::DisplayLink::start_deferred_slot(&mut live.pacing, window);
+            }
             live.settle();
             overlay.paced = live.pacing.as_ref().is_some_and(|p| p.paced());
         }

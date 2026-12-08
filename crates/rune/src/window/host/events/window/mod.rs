@@ -71,9 +71,10 @@ impl Host {
             }
         }
         #[cfg(target_os = "macos")]
-        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(_))
-            && let Some(w) = &mut self.win && let Some(pacing) = &mut w.native.pacing {
-            pacing.update_display(&w.window);
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(true))
+            && let Some(w) = &mut self.win
+        {
+            crate::platform::display_link::DisplayLink::update_slot(&mut w.native.pacing, &w.window);
         }
         if matches!(&event, WindowEvent::ScaleFactorChanged { .. }) { self.apply_placement(event_loop); }
         match event {
@@ -109,7 +110,19 @@ impl Host {
             if !occluded && let Some(w) = self.win.as_mut() { w.damage.reset(); }
             // Alpha-zero launcher panels remain renderable on explicit invalidation.
             // Their native occlusion transitions must not settle or redraw a reveal.
-            if !(self.macos_window.launcher && cfg!(target_os = "macos")) { self.set_cover(Cover::System, occluded); }
+            if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
+                self.set_cover(Cover::System, occluded);
+            } else {
+                #[cfg(target_os = "macos")]
+                if !occluded && let Some(w) = self.win.as_mut() && !w.native.mode.cpu_draws() {
+                    crate::platform::display_link::DisplayLink::rebuild_or_create_slot(
+                        &mut w.native.pacing,
+                        &w.window,
+                        &self.frame_wake,
+                        |p| self.pacing_config.apply(p),
+                    );
+                }
+            }
             #[cfg(target_os = "macos")]
             if !occluded && !self.macos_window.launcher {
                 self.on_macos_window_uncovered(event_loop);
