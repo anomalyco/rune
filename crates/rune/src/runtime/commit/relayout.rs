@@ -177,11 +177,13 @@ impl RuntimeCore {
             let reads = self.commit.layout_seen.reads.clone();
             let caret_read = self.edit.caret_watch;
             let window_size_read = self.commit.reuse.window_size_read;
+            let edr_headroom_read = self.host.edr_headroom_read;
             let selection = self.selection_by_path();
             let (mut m, text) = self.measurement(app, true);
             m.layout_reads = reads;
             m.caret_read = caret_read;
             m.window_size_read = window_size_read;
+            m.edr_headroom_read = edr_headroom_read;
             return match m.remount_virtuals(text) {
                 commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
                 commit::remount::RemountOutcome::Retry => {
@@ -299,6 +301,7 @@ impl Measurement<'_> {
             window_size_read: None,
             wm_state_read: None,
             primary_pointer_read: None,
+            edr_headroom_read: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: None,

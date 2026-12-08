@@ -454,6 +454,7 @@ impl Host {
             materials: crate::system_material::macos::Materials::new(),
             help: Default::default(),
             full_screen,
+            edr_observer: None,
             fn_key,
             media_keys,
             prime,

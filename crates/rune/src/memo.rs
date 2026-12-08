@@ -88,7 +88,13 @@ pub(crate) use reads::read_caret;
 pub(crate) use reads::read_field_selection;
 pub(crate) use reads::read_layout;
 pub(crate) use reads::read_layout_with;
-pub(crate) use reads::read_popup_open;
+pub(crate) use reads::{read_edr_headroom, read_popup_open};
+
+#[cfg(test)]
+/// Whether the innermost active memo scope is running a debug stale-`region` verification pass.
+pub(crate) fn is_verifying() -> bool {
+    SCOPES.with_borrow(|scopes| scopes.last().is_some_and(|s| s.verifying))
+}
 pub(crate) use reads::read_selection;
 pub(crate) use reads::read_keyboard_resizes_viewport;
 pub(crate) use reads::read_unoccluded_viewport_size;
@@ -593,6 +599,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::UnoccludedViewportSize(_) => "unoccluded_viewport_size".into(),
             Read::KeyboardResizesViewport(_) => "keyboard_resizes_viewport".into(),
             Read::PopupOpen(..) => "popup_menu_fallback_open".into(),
+            Read::EdrHeadroom(..) => "edr_headroom".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }

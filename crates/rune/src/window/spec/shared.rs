@@ -41,6 +41,8 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) options: WindowOptions,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) placement: crate::window::placement::AppPlacement<S>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) on_edr_headroom: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) open_as: OpenAs,
     pub(crate) macos_window: MacWindowOptions,
@@ -117,6 +119,8 @@ impl<S: 'static> SharedWindowSpec<S> {
             on_close: None,
             options: WindowOptions::default(),
             placement: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            on_edr_headroom: None,
             open_as: OpenAs::Normal,
             macos_window: MacWindowOptions::default(),
             windows_window: WindowsWindowOptions::default(),
@@ -238,6 +242,20 @@ impl<S: 'static> SharedWindowSpec<S> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.placement.on_placement = Some(f);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = f;
+        self
+    }
+
+    /// Hears when this shared window's display Extended Dynamic Range (EDR) headroom changes,
+    /// at most once per drawn frame while ramping, like
+    /// [`App::on_edr_headroom`](crate::App::on_edr_headroom).
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn on_edr_headroom(mut self, f: fn(&mut S, crate::EdrHeadroom, &mut Tx) -> bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.on_edr_headroom = Some(f);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = f;

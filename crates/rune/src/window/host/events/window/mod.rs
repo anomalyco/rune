@@ -282,6 +282,7 @@ impl Host {
                 }
                 self.sync_window_backdrop(true);
                 self.sync_subpixel_order();
+                self.note_edr_screen_change();
             }
         }
     }

@@ -169,6 +169,10 @@ impl Host {
             WakeEvent::ResizeSync(_) => self.handle_resize_sync_wake(),
             #[cfg(not(target_os = "windows"))]
             WakeEvent::ResizeSync(_) => {}
+            #[cfg(target_os = "macos")]
+            WakeEvent::EdrChanged(_) => self.handle_edr_changed_wake(),
+            #[cfg(not(target_os = "macos"))]
+            WakeEvent::EdrChanged(_) => {}
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             WakeEvent::MaterialPolicyChanged => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]

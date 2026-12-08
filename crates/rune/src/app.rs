@@ -159,6 +159,8 @@ pub struct App<S: 'static> {
     pub(crate) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) on_window_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) on_edr_headroom: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
     pub(crate) placement: crate::window::placement::AppPlacement<S>,
     pub(crate) on_display_close: Option<OnDisplayClose>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -295,6 +297,8 @@ impl<S: 'static> App<S> {
             on_window_event: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_geometry: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            on_edr_headroom: None,
             placement: Default::default(),
             on_display_close: None,
             on_displays: None,

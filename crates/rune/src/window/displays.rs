@@ -13,6 +13,8 @@ use winit::window::Window;
 
 use crate::windows::Display;
 
+#[path = "displays/edr.rs"]
+pub(crate) mod edr;
 #[path = "displays/watch.rs"]
 mod watch;
 pub use watch::DisplayEvent;

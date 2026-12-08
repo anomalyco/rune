@@ -236,6 +236,7 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
         on_window_event: None,
         on_geometry: None,
         on_placement: None,
+        on_edr: None,
         turn_scope: None,
         turn_scope_key: None,
         keep_layout: None,

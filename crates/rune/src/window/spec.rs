@@ -479,6 +479,10 @@ impl<S: 'static> WindowSpec<S> {
         /// maximized/full-screen state, like
         /// [`App::on_window_geometry`](crate::App::on_window_geometry).
         on_window_geometry(f: fn(&mut S, crate::WindowGeometry, &mut crate::Tx) -> bool);
+        /// Hears when this window's display Extended Dynamic Range (EDR) headroom changes,
+        /// at most once per frame while ramping, like
+        /// [`App::on_edr_headroom`](crate::App::on_edr_headroom).
+        on_edr_headroom(f: fn(&mut S, crate::EdrHeadroom, &mut crate::Tx) -> bool);
         /// Runs once on the UI thread immediately before the event loop drops windows and closes
         /// the native display connection, like [`App::on_display_close`].
         ///

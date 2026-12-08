@@ -41,6 +41,7 @@ fn minimal_app(now: crate::time::Instant) -> TypedWindowApp<()> {
         on_window_event: None,
         on_geometry: None,
         on_placement: None,
+        on_edr: None,
         turn_scope: None,
         turn_scope_key: None,
         keep_layout: None,

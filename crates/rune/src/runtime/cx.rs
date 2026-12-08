@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) mod display_features;
+pub(super) mod edr_headroom;
 mod keymap;
 pub(super) mod provided;
 pub(crate) mod viewport;
@@ -144,6 +145,8 @@ pub(crate) struct CxCore {
     pub(super) keyboard_inset: f32,
     pub(super) popup_fallback_open: Rc<std::cell::Cell<bool>>,
     pub(super) keymap: Rc<input::keymap::KeymapCxCell>,
+    pub(super) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
+    pub(super) edr_headroom_read: std::cell::Cell<bool>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
@@ -170,6 +173,7 @@ impl CxCore {
         self.caret_read.set(self.caret_read.get() || other.caret_read.get());
         self.wm_state_read.set(self.wm_state_read.get() || other.wm_state_read.get());
         self.primary_pointer_read.set(self.primary_pointer_read.get() || other.primary_pointer_read.get());
+        self.edr_headroom_read.set(self.edr_headroom_read.get() || other.edr_headroom_read.get());
         self.app_drag_read.set(self.app_drag_read.get() | other.app_drag_read.get());
         let mut reads = self.layout_reads.borrow_mut();
         for read in other.layout_reads.into_inner() {

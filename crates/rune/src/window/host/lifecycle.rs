@@ -711,6 +711,7 @@ impl Host {
             self.idle = true;
             self.app.set_live_visible(live);
             self.app.rt_mut().cancel_timer_frame();
+            self.edr_watch.reset_armed();
             self.rest_step(RestEvent::Unseen);
             if !self.launcher() {
                 self.app.rt_mut().drop_images();
@@ -737,6 +738,7 @@ impl Host {
             self.reset_frame_hold();
         } else {
             self.release_frame_hold();
+            self.note_edr_screen_change();
         }
     }
 
