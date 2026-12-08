@@ -11,6 +11,7 @@ use rune_core::sync::lock_unpoisoned;
 use rune_core::time::{self, Instant};
 
 use super::Motion;
+use super::clock::{ClockStamp, MAX_GAP};
 use crate::Mip;
 use crate::pixels::{FrameData, FrameInner};
 
@@ -31,15 +32,30 @@ enum Position {
     PendingStep { base_secs: Option<f64>, base_frame: usize, delta: i128 },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct LastPaint {
     clock: f64,
     media_time: f64,
     frame: usize,
     instant: Instant,
+    /// Remaining wall-clock extrapolation budget (seconds, capped at `MAX_GAP`) since the last
+    /// real timed paint so repeated transport folds without a paint never exceed `MAX_GAP`.
+    extrap_budget: f64,
+    /// Originating atlas `AnimClock` epoch stamp; freezes extrapolation while paused/resuming.
+    stamp: Option<ClockStamp>,
 }
 
-#[derive(Clone, Copy, Debug)]
+impl LastPaint {
+    #[inline]
+    fn wall_dt(&self, wall_now: Instant) -> f64 {
+        if self.extrap_budget <= 0.0 || !self.stamp.as_ref().is_none_or(ClockStamp::is_running) {
+            return 0.0;
+        }
+        wall_now.saturating_duration_since(self.instant).as_secs_f64().min(self.extrap_budget)
+    }
+}
+
+#[derive(Clone, Debug)]
 enum Mode {
     Playing {
         anchor_pos: Position,
@@ -59,19 +75,8 @@ impl Mode {
         Self::Playing { anchor_pos: pos, anchor_clock: None, last_paint: None }
     }
 
-    fn playing_anchored(
-        anchor_pos: Position,
-        clock0: f64,
-        clock: f64,
-        media_time: f64,
-        frame: usize,
-        instant: Instant,
-    ) -> Self {
-        Self::Playing {
-            anchor_pos,
-            anchor_clock: Some(clock0),
-            last_paint: Some(LastPaint { clock, media_time, frame, instant }),
-        }
+    fn playing_anchored(anchor_pos: Position, clock0: f64, last_paint: LastPaint) -> Self {
+        Self::Playing { anchor_pos, anchor_clock: Some(clock0), last_paint: Some(last_paint) }
     }
 }
 
@@ -185,12 +190,17 @@ fn sample_pending(pos: Position) -> (usize, f64) {
 }
 
 /// Returns `(frame_index, time_secs, ended)` at `wall_now`.
-fn sample_state(st: &ControlState, meta: DecodedMeta<'_>, wall_now: Instant) -> (usize, f64, bool) {
+fn sample_state(
+    st: &ControlState,
+    meta: DecodedMeta<'_>,
+    wall_now: Instant,
+    frozen: bool,
+) -> (usize, f64, bool) {
     match meta {
         DecodedMeta::Still => (0, 0.0, matches!(st.mode, Mode::Ended)),
-        DecodedMeta::Pending => match st.mode {
+        DecodedMeta::Pending => match &st.mode {
             Mode::Playing { anchor_pos: pos, .. } | Mode::Paused { pos } => {
-                let (f, t) = sample_pending(pos);
+                let (f, t) = sample_pending(*pos);
                 (f, t, false)
             }
             Mode::Ended => (0, 0.0, true),
@@ -201,15 +211,14 @@ fn sample_state(st: &ControlState, meta: DecodedMeta<'_>, wall_now: Instant) -> 
             if period <= 0.0 || !period.is_finite() {
                 return (0, 0.0, matches!(st.mode, Mode::Ended));
             }
-            match st.mode {
+            match &st.mode {
                 Mode::Ended => (last, period, true),
                 Mode::Paused { pos } => {
-                    let (f, t) = resolve_position(pos, ends, st.looping);
+                    let (f, t) = resolve_position(*pos, ends, st.looping);
                     (f, t, false)
                 }
                 Mode::Playing { last_paint: Some(lp), .. } => {
-                    let dt = wall_now.saturating_duration_since(lp.instant).as_secs_f64()
-                        * f64::from(st.rate);
+                    let dt = if frozen { 0.0 } else { lp.wall_dt(wall_now) * f64::from(st.rate) };
                     if dt == 0.0 {
                         let ended = !st.looping && lp.media_time >= period;
                         return (lp.frame.min(last), lp.media_time.min(period), ended);
@@ -225,7 +234,7 @@ fn sample_state(st: &ControlState, meta: DecodedMeta<'_>, wall_now: Instant) -> 
                     }
                 }
                 Mode::Playing { anchor_pos, last_paint: None, .. } => {
-                    let (frame, t) = resolve_position(anchor_pos, ends, st.looping);
+                    let (frame, t) = resolve_position(*anchor_pos, ends, st.looping);
                     if matches!(anchor_pos, Position::Time(_)) && t >= period {
                         if st.looping { (0, 0.0, false) } else { (last, period, true) }
                     } else {
@@ -237,38 +246,39 @@ fn sample_state(st: &ControlState, meta: DecodedMeta<'_>, wall_now: Instant) -> 
     }
 }
 
-/// Folds elapsed time from `lp` into a fresh anchor using `old_rate` and `old_looping`, checking
-/// for end-of-play against `new_looping`.
+/// Folds bounded, pause-aware elapsed time from `lp` into a fresh anchor using `old_rate` and
+/// `old_looping`, checking for end-of-play against `new_looping`.
 fn fold_playing(
-    lp: LastPaint,
+    lp: &LastPaint,
     old_rate: f32,
     old_looping: bool,
     new_looping: bool,
     meta: DecodedMeta<'_>,
     wall_now: Instant,
 ) -> Mode {
-    let wall_dt = wall_now.saturating_duration_since(lp.instant).as_secs_f64();
-    let new_clock = lp.clock + wall_dt;
+    let wall_dt = lp.wall_dt(wall_now);
+    let extrap_budget = (lp.extrap_budget - wall_dt).max(0.0);
+    let instant = lp.instant.max(wall_now);
+    let stamp = lp.stamp.clone();
+    let clock = lp.clock + wall_dt;
     let raw = lp.media_time + wall_dt * f64::from(old_rate);
-    match meta {
+    let (media_time, frame) = match meta {
         DecodedMeta::Animated(ends) => {
             let period = ends[ends.len() - 1];
             let t = if old_looping { wrap_time(raw, period) } else { clamp_time(raw, period) };
             if !new_looping && t >= period {
-                Mode::Ended
-            } else {
-                let frame = frame_at_time(ends, t);
-                Mode::playing_anchored(Position::Time(t), new_clock, new_clock, t, frame, wall_now)
+                return Mode::Ended;
             }
+            (t, frame_at_time(ends, t))
         }
-        DecodedMeta::Still => {
-            Mode::playing_anchored(Position::Time(0.0), new_clock, new_clock, 0.0, 0, wall_now)
-        }
-        DecodedMeta::Pending => {
-            let t = raw.max(0.0);
-            Mode::playing_anchored(Position::Time(t), new_clock, new_clock, t, lp.frame, wall_now)
-        }
-    }
+        DecodedMeta::Still => (0.0, 0),
+        DecodedMeta::Pending => (raw.max(0.0), lp.frame),
+    };
+    Mode::playing_anchored(
+        Position::Time(media_time),
+        clock,
+        LastPaint { clock, media_time, frame, instant, extrap_budget, stamp },
+    )
 }
 
 fn collect_live(sources: &mut Vec<Weak<rune_core::live::Source>>) -> Vec<Arc<rune_core::live::Source>> {
@@ -356,7 +366,7 @@ impl std::fmt::Debug for AnimationControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let decoded = self.snapshot_decoded();
         let st = lock_unpoisoned(&self.inner.state);
-        let (frame, time, ended) = sample_state(&st, decoded_meta(decoded.as_deref()), time::now());
+        let (frame, time, ended) = sample_state(&st, decoded_meta(decoded.as_deref()), time::now(), false);
         f.debug_struct("AnimationControl")
             .field("playing", &(matches!(st.mode, Mode::Playing { .. }) && !ended))
             .field("rate", &st.rate)
@@ -418,15 +428,17 @@ impl AnimationControl {
 
     /// Starts or resumes playback. Restarts from frame `0` when non-looping playback has ended
     /// (matching `rune_media::Player::play`). No-op if already playing before the end.
-    pub fn play(&self) {
+    pub fn play(&self) { self.play_at(time::now()); }
+
+    pub(crate) fn play_at(&self, wall_now: Instant) {
         let decoded = self.snapshot_decoded();
         let meta = decoded_meta(decoded.as_deref());
-        let wall_now = time::now();
         let to_notify = {
             let mut st = lock_unpoisoned(&self.inner.state);
-            let next_mode = match st.mode {
+            let next_mode = match &st.mode {
                 Mode::Ended => Some(Mode::playing_from(Position::Time(0.0))),
                 Mode::Paused { pos } => {
+                    let pos = *pos;
                     let at_end = !st.looping
                         && matches!(
                             (pos, meta),
@@ -436,7 +448,7 @@ impl AnimationControl {
                         );
                     Some(Mode::playing_from(if at_end { Position::Time(0.0) } else { pos }))
                 }
-                Mode::Playing { .. } => sample_state(&st, meta, wall_now)
+                Mode::Playing { .. } => sample_state(&st, meta, wall_now, false)
                     .2
                     .then(|| Mode::playing_from(Position::Time(0.0))),
             };
@@ -452,17 +464,18 @@ impl AnimationControl {
 
     /// Pauses playback at the current position and wakes linked views so scheduled animation
     /// deadlines clear to zero idle wakeups. No-op when already paused or ended.
-    pub fn pause(&self) {
+    pub fn pause(&self) { self.pause_at(time::now()); }
+
+    pub(crate) fn pause_at(&self, wall_now: Instant) {
         let decoded = self.snapshot_decoded();
         let meta = decoded_meta(decoded.as_deref());
-        let wall_now = time::now();
         let to_notify = {
             let mut st = lock_unpoisoned(&self.inner.state);
-            let Mode::Playing { anchor_pos, last_paint, .. } = st.mode else {
+            let Mode::Playing { anchor_pos, last_paint, .. } = &st.mode else {
                 return;
             };
             let pos = if let Some(lp) = last_paint {
-                let wall_dt = wall_now.saturating_duration_since(lp.instant).as_secs_f64();
+                let wall_dt = lp.wall_dt(wall_now);
                 let raw = lp.media_time + wall_dt * f64::from(st.rate);
                 match meta {
                     DecodedMeta::Animated(ends) => {
@@ -483,7 +496,7 @@ impl AnimationControl {
                     DecodedMeta::Pending => Position::Time(raw.max(0.0)),
                 }
             } else {
-                anchor_pos
+                *anchor_pos
             };
             st.mode = Mode::Paused { pos };
             collect_live(&mut st.sources)
@@ -493,25 +506,28 @@ impl AnimationControl {
 
     /// Whether playback is currently running (`false` when paused or after a non-looping play
     /// reaches the end).
-    pub fn is_playing(&self) -> bool {
+    pub fn is_playing(&self) -> bool { self.is_playing_at(time::now()) }
+
+    pub(crate) fn is_playing_at(&self, wall_now: Instant) -> bool {
         let decoded = self.snapshot_decoded();
         let st = lock_unpoisoned(&self.inner.state);
         matches!(st.mode, Mode::Playing { .. })
-            && !sample_state(&st, decoded_meta(decoded.as_deref()), time::now()).2
+            && !sample_state(&st, decoded_meta(decoded.as_deref()), wall_now, false).2
     }
 
     /// Sets the positive finite playback speed (`1.0` is normal, clamped to `0.01..=64.0`, matching
     /// `rune_media::Player::set_rate`). Zero, negative, and non-finite rates are ignored.
-    pub fn set_rate(&self, rate: f32) {
+    pub fn set_rate(&self, rate: f32) { self.set_rate_at(rate, time::now()); }
+
+    pub(crate) fn set_rate_at(&self, rate: f32, wall_now: Instant) {
         if !rate.is_finite() || rate <= 0.0 { return; }
         let clamped = rate.clamp(MIN_RATE, MAX_RATE);
         let decoded = self.snapshot_decoded();
         let meta = decoded_meta(decoded.as_deref());
-        let wall_now = time::now();
         let to_notify = {
             let mut st = lock_unpoisoned(&self.inner.state);
             if st.rate == clamped { return; }
-            if let Mode::Playing { last_paint: Some(lp), .. } = st.mode {
+            if let Mode::Playing { last_paint: Some(lp), .. } = &st.mode {
                 st.mode = fold_playing(lp, st.rate, st.looping, st.looping, meta, wall_now);
             }
             st.rate = clamped;
@@ -528,14 +544,15 @@ impl AnimationControl {
     /// Controls whether playback wraps back to frame `0` after the final frame (default `true`).
     /// When `false`, playback holds cleanly on the final frame with zero idle wakeups once
     /// reached; toggling back to `true` after ending keeps it parked until [`Self::play`].
-    pub fn set_looping(&self, looping: bool) {
+    pub fn set_looping(&self, looping: bool) { self.set_looping_at(looping, time::now()); }
+
+    pub(crate) fn set_looping_at(&self, looping: bool, wall_now: Instant) {
         let decoded = self.snapshot_decoded();
         let meta = decoded_meta(decoded.as_deref());
-        let wall_now = time::now();
         let to_notify = {
             let mut st = lock_unpoisoned(&self.inner.state);
             if st.looping == looping { return; }
-            if let Mode::Playing { last_paint: Some(lp), .. } = st.mode
+            if let Mode::Playing { last_paint: Some(lp), .. } = &st.mode
                 && matches!(meta, DecodedMeta::Animated(_))
             {
                 st.mode = fold_playing(lp, st.rate, st.looping, looping, meta, wall_now);
@@ -585,10 +602,11 @@ impl AnimationControl {
     /// Pauses if playing and steps by `delta` exact frames (`±1` or any arbitrary delta). Wraps
     /// modulo `frame_count` when [`Self::looping`] is `true`, clamps to `0..frame_count - 1` when
     /// `false`. Relative offsets issued before decode finishes apply once timing is known.
-    pub fn step(&self, delta: isize) {
+    pub fn step(&self, delta: isize) { self.step_at(delta, time::now()); }
+
+    pub(crate) fn step_at(&self, delta: isize, wall_now: Instant) {
         let decoded = self.snapshot_decoded();
         let meta = decoded_meta(decoded.as_deref());
-        let wall_now = time::now();
         let to_notify = {
             let mut st = lock_unpoisoned(&self.inner.state);
             let was_paused_frame = match st.mode {
@@ -597,7 +615,7 @@ impl AnimationControl {
             };
             let next_pos = match meta {
                 DecodedMeta::Animated(ends) => {
-                    let (cur, _, _) = sample_state(&st, meta, wall_now);
+                    let (cur, _, _) = sample_state(&st, meta, wall_now, false);
                     Position::Frame(step_frame_index(cur, delta as i128, ends.len(), st.looping))
                 }
                 DecodedMeta::Still => Position::Frame(0),
@@ -625,21 +643,40 @@ impl AnimationControl {
     }
 
     /// Current logical playback position in seconds, aligned with `ImageAtlas` frame selection.
-    pub fn time(&self) -> f64 {
+    pub fn time(&self) -> f64 { self.time_at(time::now()) }
+
+    pub(crate) fn time_at(&self, wall_now: Instant) -> f64 {
         let decoded = self.snapshot_decoded();
         let st = lock_unpoisoned(&self.inner.state);
-        sample_state(&st, decoded_meta(decoded.as_deref()), time::now()).1
+        sample_state(&st, decoded_meta(decoded.as_deref()), wall_now, false).1
     }
 
     /// Current zero-based frame index, matching the frame `ImageAtlas` selects for this control.
-    pub fn current_frame(&self) -> usize {
+    pub fn current_frame(&self) -> usize { self.current_frame_at(time::now()) }
+
+    pub(crate) fn current_frame_at(&self, wall_now: Instant) -> usize {
         let decoded = self.snapshot_decoded();
         let st = lock_unpoisoned(&self.inner.state);
-        sample_state(&st, decoded_meta(decoded.as_deref()), time::now()).0
+        sample_state(&st, decoded_meta(decoded.as_deref()), wall_now, false).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_paint_instant(&self) -> Option<Instant> {
+        match &lock_unpoisoned(&self.inner.state).mode {
+            Mode::Playing { last_paint: Some(lp), .. } => Some(lp.instant),
+            _ => None,
+        }
     }
 
     /// Evaluates the target frame, next transition deadline on `now`, and optional stream prefetch.
-    pub(crate) fn evaluate_at(&self, now: Option<f64>, ends: &[f64]) -> EvalResult {
+    pub(crate) fn evaluate_at(
+        &self,
+        now: Option<f64>,
+        ends: &[f64],
+        paused: bool,
+        stamp: Option<ClockStamp>,
+        wall_now: Instant,
+    ) -> EvalResult {
         if ends.len() <= 1 {
             return EvalResult { frame: 0, next: None, prefetch: None };
         }
@@ -648,10 +685,9 @@ impl AnimationControl {
         if period <= 0.0 || !period.is_finite() {
             return EvalResult { frame: 0, next: None, prefetch: None };
         }
-        let wall_now = time::now();
         let mut st = lock_unpoisoned(&self.inner.state);
         let Some(now) = now else {
-            let (frame, _, _) = sample_state(&st, DecodedMeta::Animated(ends), wall_now);
+            let (frame, _, _) = sample_state(&st, DecodedMeta::Animated(ends), wall_now, paused);
             return EvalResult { frame, next: None, prefetch: None };
         };
         match st.mode {
@@ -701,7 +737,12 @@ impl AnimationControl {
                 } else {
                     (None, None)
                 };
-                st.mode = Mode::playing_anchored(anchor_pos, clock0, now, media_time, frame, wall_now);
+                let extrap_budget = if paused { 0.0 } else { MAX_GAP };
+                st.mode = Mode::playing_anchored(
+                    anchor_pos,
+                    clock0,
+                    LastPaint { clock: now, media_time, frame, instant: wall_now, extrap_budget, stamp },
+                );
                 EvalResult { frame, next, prefetch }
             }
         }
@@ -719,8 +760,9 @@ impl AnimationControl {
         existing_frame: Option<usize>,
         wake_source: &Arc<rune_core::live::Source>,
         paused: bool,
+        stamp: Option<ClockStamp>,
     ) -> (usize, Option<f64>, Option<Arc<Vec<Mip>>>) {
-        let eval = self.evaluate_at(now, motion.effective_ends());
+        let eval = self.evaluate_at(now, motion.effective_ends(), paused, stamp, time::now());
         let next = (!paused).then_some(eval.next).flatten();
         let prefetch = (!paused).then_some(eval.prefetch).flatten();
         if existing_frame == Some(eval.frame) {

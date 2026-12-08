@@ -341,3 +341,266 @@ fn streamed_animation_holds_frame_with_no_deadline_or_prefetch_when_paused() {
     assert_eq!(pixel_at(&atlas, p_res), RED);
     assert!((n_res.unwrap() - 10.1).abs() < 1e-6);
 }
+#[test]
+fn control_queries_and_transport_clamp_large_wall_gaps_to_max_gap() {
+    use std::time::Duration;
+    use super::clock::MAX_GAP;
+
+    let img = eager_image(60, &[RED, GREEN, BLUE], vec![0.5, 1.0, 1.5]);
+    let ends = [0.5, 1.0, 1.5];
+    let long_sleep = Duration::from_secs(60);
+
+    // Non-looping clip at t = 0.1 must stay on frame 0 and NOT jump to Mode::Ended after sleep.
+    let ctrl = AnimationControl::new();
+    ctrl.set_looping(false);
+    let view = img.controlled(&ctrl);
+    let mut atlas = ImageAtlas::default();
+    assert!(atlas.place_at(&view, [4.0, 4.0], Some(0.0)).is_some());
+    assert!(atlas.place_at(&view, [4.0, 4.0], Some(0.1)).is_some());
+    let t0 = ctrl.last_paint_instant().expect("painted playing control records instant");
+
+    // Sub-MAX_GAP delta advances accurately.
+    assert!((ctrl.time_at(t0 + Duration::from_millis(100)) - 0.2).abs() < 1e-9);
+    assert_eq!(ctrl.current_frame_at(t0 + Duration::from_millis(100)), 0);
+
+    // Large sleep gap clamps to MAX_GAP across all read-only queries and evaluate_at(None).
+    let after_sleep = t0 + long_sleep;
+    assert!((ctrl.time_at(after_sleep) - (0.1 + MAX_GAP)).abs() < 1e-9);
+    assert_eq!(ctrl.current_frame_at(after_sleep), 0);
+    assert!(ctrl.is_playing_at(after_sleep), "must not jump straight to Mode::Ended");
+    assert_eq!(ctrl.evaluate_at(None, &ends, false, None, after_sleep).frame, 0);
+
+    // `play()` after sleep sees `ended == false` and does NOT restart to 0.0.
+    ctrl.play_at(after_sleep);
+    assert!((ctrl.time_at(after_sleep) - (0.1 + MAX_GAP)).abs() < 1e-9);
+
+    // `pause()` folds only the clamped MAX_GAP delta.
+    let ctrl_pause = AnimationControl::new();
+    ctrl_pause.set_looping(false);
+    let view_pause = img.controlled(&ctrl_pause);
+    assert!(atlas.place_at(&view_pause, [4.0, 4.0], Some(0.0)).is_some());
+    assert!(atlas.place_at(&view_pause, [4.0, 4.0], Some(0.1)).is_some());
+    let tp = ctrl_pause.last_paint_instant().unwrap();
+    ctrl_pause.pause_at(tp + long_sleep);
+    assert!(!ctrl_pause.is_playing_at(tp + long_sleep * 2));
+    assert!((ctrl_pause.time_at(tp + long_sleep * 2) - (0.1 + MAX_GAP)).abs() < 1e-9);
+    assert_eq!(ctrl_pause.current_frame_at(tp + long_sleep * 2), 0);
+
+    // `step()` uses the clamped frame (0 -> 1), not the unbounded end frame (2).
+    let ctrl_step = AnimationControl::new();
+    ctrl_step.set_looping(false);
+    let view_step = img.controlled(&ctrl_step);
+    assert!(atlas.place_at(&view_step, [4.0, 4.0], Some(0.0)).is_some());
+    assert!(atlas.place_at(&view_step, [4.0, 4.0], Some(0.1)).is_some());
+    let ts = ctrl_step.last_paint_instant().unwrap();
+    ctrl_step.step_at(1, ts + long_sleep);
+    assert_eq!(ctrl_step.current_frame_at(ts + long_sleep), 1);
+
+    // Rate scales the clamped wall delta (2.0x * MAX_GAP = 0.5s, NOT 2.0x * 60s).
+    let ctrl_rate = AnimationControl::new();
+    ctrl_rate.set_looping(false);
+    ctrl_rate.set_rate(2.0);
+    let view_rate = img.controlled(&ctrl_rate);
+    assert!(atlas.place_at(&view_rate, [4.0, 4.0], Some(0.0)).is_some());
+    let tr = ctrl_rate.last_paint_instant().unwrap();
+    assert!((ctrl_rate.time_at(tr + long_sleep) - (2.0 * MAX_GAP)).abs() < 1e-9);
+    assert_eq!(ctrl_rate.current_frame_at(tr + long_sleep), 1);
+    assert!(ctrl_rate.is_playing_at(tr + long_sleep));
+}
+
+#[test]
+fn repeated_transport_folds_without_paint_share_single_max_gap_budget() {
+    use std::time::Duration;
+    use super::clock::MAX_GAP;
+
+    let img = eager_image(61, &[RED, GREEN, BLUE, YELLOW], vec![1.0, 2.0, 3.0, 4.0]);
+    let ctrl = AnimationControl::new();
+    ctrl.set_looping(true);
+    let view = img.controlled(&ctrl);
+    let mut atlas = ImageAtlas::default();
+
+    assert!(atlas.place_at(&view, [4.0, 4.0], Some(1.0)).is_some());
+    let t0 = ctrl.last_paint_instant().unwrap();
+
+    // First fold consumes 0.10s of the 0.25s budget at 1.0x -> media_time = 0.10.
+    ctrl.set_rate_at(2.0, t0 + Duration::from_millis(100));
+    assert!((ctrl.time_at(t0 + Duration::from_millis(100)) - 0.10).abs() < 1e-9);
+
+    // Second fold after a 60s sleep consumes only the remaining 0.15s at 2.0x -> media_time = 0.40.
+    let expected = 0.10 + (MAX_GAP - 0.10) * 2.0;
+    ctrl.set_rate_at(4.0, t0 + Duration::from_secs(60));
+    assert!((ctrl.time_at(t0 + Duration::from_secs(60)) - expected).abs() < 1e-9);
+
+    // Further folds and queries without a real paint advance by 0.0 (budget exhausted).
+    ctrl.set_looping_at(false, t0 + Duration::from_secs(120));
+    ctrl.set_rate_at(1.0, t0 + Duration::from_secs(180));
+    assert!((ctrl.time_at(t0 + Duration::from_secs(240)) - expected).abs() < 1e-9);
+    assert!(ctrl.is_playing_at(t0 + Duration::from_secs(240)));
+
+    // Next real frame stepping by MAX_GAP lines up cleanly (no 59.75s stall) and refills budget.
+    let (p_wake, _) = atlas.place_at(&view, [4.0, 4.0], Some(1.0 + MAX_GAP)).unwrap();
+    assert_eq!(pixel_at(&atlas, p_wake), RED);
+    let t_wake = ctrl.last_paint_instant().unwrap();
+    assert!((ctrl.time_at(t_wake + Duration::from_millis(100)) - (expected + 0.10)).abs() < 1e-9);
+    // Advancing past wake moves playback forward immediately instead of stalling.
+    let (p_next, _) = atlas.place_at(&view, [4.0, 4.0], Some(1.0 + MAX_GAP + 0.7)).unwrap();
+    assert_eq!(pixel_at(&atlas, p_next), GREEN);
+}
+
+#[test]
+fn atlas_pause_freezes_control_queries_and_transport_immediately_without_repaint() {
+    use std::time::Duration;
+
+    // 100ms frames so even a clamped MAX_GAP (0.25s) would advance 2 frames / end if pause were ignored.
+    let img = eager_image(62, &[RED, GREEN, BLUE], vec![0.1, 0.2, 0.3]);
+    let ends = [0.1, 0.2, 0.3];
+    let long_sleep = Duration::from_secs(60);
+    let mut atlas = ImageAtlas::default();
+
+    let ctrl_query = AnimationControl::new();
+    ctrl_query.set_looping(false);
+    let view_query = img.controlled(&ctrl_query);
+
+    let ctrl_pause = AnimationControl::new();
+    ctrl_pause.set_looping(false);
+    let view_pause = img.controlled(&ctrl_pause);
+
+    let ctrl_frame_anchor = AnimationControl::new();
+    ctrl_frame_anchor.seek_frame(1);
+    let view_frame_anchor = img.controlled(&ctrl_frame_anchor);
+
+    let ctrl_step = AnimationControl::new();
+    let view_step = img.controlled(&ctrl_step);
+
+    let ctrl_loop = AnimationControl::new();
+    let view_loop = img.controlled(&ctrl_loop);
+
+    assert!(atlas.place_at(&view_query, [4.0, 4.0], Some(0.0)).is_some());
+    assert!(atlas.place_at(&view_pause, [4.0, 4.0], Some(0.0)).is_some());
+    assert!(atlas.place_at(&view_step, [4.0, 4.0], Some(0.0)).is_some());
+    assert!(atlas.place_at(&view_loop, [4.0, 4.0], Some(0.0)).is_some());
+
+    assert!(atlas.place_at(&view_query, [4.0, 4.0], Some(0.05)).is_some());
+    assert!(atlas.place_at(&view_pause, [4.0, 4.0], Some(0.05)).is_some());
+    assert!(atlas.place_at(&view_frame_anchor, [4.0, 4.0], Some(0.05)).is_some());
+    assert!(atlas.place_at(&view_step, [4.0, 4.0], Some(0.05)).is_some());
+    assert!(atlas.place_at(&view_loop, [4.0, 4.0], Some(0.05)).is_some());
+
+    let t0 = ctrl_query.last_paint_instant().unwrap();
+    let later = t0 + long_sleep;
+
+    // Pause the atlas with NO subsequent repaint.
+    assert!(atlas.set_animated_images_paused(true));
+
+    // Read-only queries, play(), and untimed evaluate_at(None) must not advance at all.
+    assert_eq!(ctrl_query.time_at(later), 0.05);
+    assert_eq!(ctrl_query.current_frame_at(later), 0);
+    assert!(ctrl_query.is_playing_at(later), "atlas pause must keep per-view playing state and not end clip");
+    assert_eq!(ctrl_query.evaluate_at(None, &ends, false, None, later).frame, 0);
+    ctrl_query.play_at(later);
+    assert_eq!(ctrl_query.time_at(later), 0.05, "play() must not reset non-ended clip while paused");
+
+    // `set_rate()` while paused folds zero wall delta and keeps the clip un-ended.
+    ctrl_query.set_rate_at(2.0, later);
+    assert_eq!(ctrl_query.time_at(later + long_sleep), 0.05);
+    assert!(ctrl_query.is_playing_at(later + long_sleep));
+
+    // `set_looping(false)` while paused folds zero wall delta.
+    ctrl_loop.set_looping_at(false, later);
+    assert_eq!(ctrl_loop.time_at(later + long_sleep), 0.05);
+    assert!(ctrl_loop.is_playing_at(later + long_sleep));
+
+    // `pause()` while atlas-paused captures exact frozen media time (and exact frame anchor).
+    ctrl_pause.pause_at(later);
+    assert_eq!(ctrl_pause.time_at(later + long_sleep), 0.05);
+    assert_eq!(ctrl_pause.current_frame_at(later + long_sleep), 0);
+    ctrl_frame_anchor.pause_at(later);
+    assert_eq!(ctrl_frame_anchor.current_frame_at(later + long_sleep), 1);
+    assert_eq!(ctrl_frame_anchor.time_at(later + long_sleep), 0.1);
+
+    // `step(1)` while atlas-paused steps from frozen frame 0 -> 1 (not 2 -> 0).
+    ctrl_step.step_at(1, later);
+    assert_eq!(ctrl_step.current_frame_at(later), 1);
+
+    // Repainting while paused also keeps queries frozen at 0.05.
+    let (p_hold, n_hold) = atlas.place_at(&view_query, [4.0, 4.0], Some(50.0)).unwrap();
+    assert_eq!(pixel_at(&atlas, p_hold), RED);
+    assert_eq!(n_hold, None);
+    let t_hold = ctrl_query.last_paint_instant().unwrap();
+    assert_eq!(ctrl_query.time_at(t_hold + long_sleep), 0.05);
+
+    // Resuming enters `Resuming` (no paint yet): queries stay frozen until a draw re-anchors.
+    assert!(atlas.set_animated_images_paused(false));
+    assert_eq!(ctrl_query.time_at(t_hold + long_sleep), 0.05);
+    assert_eq!(ctrl_loop.time_at(later + long_sleep), 0.05);
+
+    // Painting `view_query` transitions the atlas to `Running`, keeping unpainted `ctrl_loop` frozen!
+    let (p_res, n_res) = atlas.place_at(&view_query, [4.0, 4.0], Some(100.0)).unwrap();
+    assert_eq!(pixel_at(&atlas, p_res), RED);
+    // Remaining frame-0 time is (0.1 - 0.05) / 2.0 = 0.025s after the 2.0x rate change.
+    assert!((n_res.unwrap() - 100.025).abs() < 1e-9);
+    let t_res = ctrl_query.last_paint_instant().unwrap();
+    assert!((ctrl_query.time_at(t_res + Duration::from_millis(10)) - 0.07).abs() < 1e-9);
+    assert_eq!(ctrl_loop.time_at(t_res + long_sleep), 0.05, "unpainted control stays frozen until drawn");
+
+    // Once `view_loop` draws after resume, it advances on the resumed effective clock and extrapolates again.
+    let (pl_res, _) = atlas.place_at(&view_loop, [4.0, 4.0], Some(100.02)).unwrap();
+    assert_eq!(pixel_at(&atlas, pl_res), RED);
+    let tl_res = ctrl_loop.last_paint_instant().unwrap();
+    assert!((ctrl_loop.time_at(tl_res + Duration::from_millis(10)) - 0.08).abs() < 1e-9);
+}
+
+#[test]
+fn per_view_pause_multi_atlas_isolation_and_dropped_atlas_freeze_extrapolation() {
+    use std::time::Duration;
+    use super::clock::MAX_GAP;
+
+    let img = eager_image(63, &[RED, GREEN, BLUE], vec![0.5, 1.0, 1.5]);
+    let ends = [0.5, 1.0, 1.5];
+    let long_sleep = Duration::from_secs(60);
+
+    // Per-view paused control never advances across queries or transport while atlas runs.
+    let ctrl_self_paused = AnimationControl::new();
+    let view_self_paused = img.controlled(&ctrl_self_paused);
+    let mut live_atlas = ImageAtlas::default();
+    assert!(live_atlas.place_at(&view_self_paused, [4.0, 4.0], Some(0.0)).is_some());
+    assert!(live_atlas.place_at(&view_self_paused, [4.0, 4.0], Some(0.2)).is_some());
+    let t_sp = ctrl_self_paused.last_paint_instant().unwrap();
+    ctrl_self_paused.pause_at(t_sp);
+    assert_eq!(ctrl_self_paused.time_at(t_sp + long_sleep), 0.2);
+    assert_eq!(ctrl_self_paused.current_frame_at(t_sp + long_sleep), 0);
+    assert!(!ctrl_self_paused.is_playing_at(t_sp + long_sleep));
+    ctrl_self_paused.set_rate_at(4.0, t_sp + long_sleep);
+    ctrl_self_paused.set_looping_at(false, t_sp + long_sleep);
+    assert_eq!(ctrl_self_paused.time_at(t_sp + long_sleep * 2), 0.2);
+    assert_eq!(ctrl_self_paused.evaluate_at(None, &ends, false, None, t_sp + long_sleep * 2).frame, 0);
+    ctrl_self_paused.step_at(1, t_sp + long_sleep * 2);
+    assert_eq!(ctrl_self_paused.current_frame_at(t_sp + long_sleep * 3), 1);
+
+    // Multi-atlas isolation: pausing `paused_atlas` freezes `ctrl_a` without freezing `ctrl_b`.
+    let ctrl_a = AnimationControl::new();
+    let ctrl_b = AnimationControl::new();
+    let view_a = img.controlled(&ctrl_a);
+    let view_b = img.controlled(&ctrl_b);
+    let mut paused_atlas = ImageAtlas::default();
+    assert!(paused_atlas.place_at(&view_a, [4.0, 4.0], Some(0.0)).is_some());
+    assert!(live_atlas.place_at(&view_b, [4.0, 4.0], Some(0.0)).is_some());
+    let ta = ctrl_a.last_paint_instant().unwrap();
+    let tb = ctrl_b.last_paint_instant().unwrap();
+
+    assert!(paused_atlas.set_animated_images_paused(true));
+    assert_eq!(ctrl_a.time_at(ta + long_sleep), 0.0);
+    assert!((ctrl_b.time_at(tb + long_sleep) - MAX_GAP).abs() < 1e-9);
+
+    // Untimed evaluate_at(None) with `paused = true` freezes even a control from a live atlas.
+    let img_short = eager_image(64, &[RED, GREEN, BLUE], vec![0.1, 0.2, 0.3]);
+    let ctrl_cross = AnimationControl::new();
+    let view_cross = img_short.controlled(&ctrl_cross);
+    assert!(live_atlas.place_at(&view_cross, [4.0, 4.0], Some(0.0)).is_some());
+    let tc = ctrl_cross.last_paint_instant().unwrap();
+    assert_eq!(ctrl_cross.evaluate_at(None, &[0.1, 0.2, 0.3], true, None, tc + long_sleep).frame, 0);
+
+    // Dropping the originating atlas stops wall-clock extrapolation cleanly.
+    drop(live_atlas);
+    assert_eq!(ctrl_b.time_at(tb + long_sleep), 0.0);
+}

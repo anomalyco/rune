@@ -18,6 +18,7 @@ use std::sync::Weak;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 use image::{AnimationDecoder, ImageDecoder};
 
+pub(crate) mod clock;
 pub(crate) mod control;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod control_tests;
