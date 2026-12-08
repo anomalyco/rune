@@ -187,6 +187,10 @@ pub use markdown::Highlight;
 #[cfg(feature = "markdown")]
 pub use markdown::ImageFrame;
 #[cfg(feature = "markdown")]
+pub use markdown::InputEdit;
+#[cfg(feature = "markdown")]
+pub use markdown::InputTransform;
+#[cfg(feature = "markdown")]
 pub use markdown::Markdown;
 #[cfg(feature = "markdown")]
 pub use markdown::MarkdownStyle;
