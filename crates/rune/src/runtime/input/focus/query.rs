@@ -310,6 +310,14 @@ impl RuntimeCore {
             }
         }
         if !self.kbd.focus.keyboard() { return false; }
+        self.focus_ring_owner_focused(i)
+    }
+
+    /// Whether node `i` or its owning focusable ancestor currently holds focus, independent of
+    /// input modality. Stops at the nearest `takes_focus` node so a nested control never inherits
+    /// an enclosing control's focus.
+    #[inline]
+    pub(in crate::runtime) fn focus_ring_owner_focused(&self, mut i: usize) -> bool {
         loop {
             if self.kbd.focus.is(&self.tree.nodes[i].path) { return true; }
             // A nested focusable owns its ring, never inherit another control's focus.
@@ -317,6 +325,66 @@ impl RuntimeCore {
             let Some(p) = self.tree.nodes[i].parent else { return false };
             i = p;
         }
+    }
+
+    /// Whether node `i`'s `El::focus_within_ring` / `El::focus_visible_within_ring` is active,
+    /// accounting for `El::focus_ring_always` and descendant keys listed via
+    /// `El::focus_within_ring_except`.
+    #[inline]
+    pub(in crate::runtime) fn within_ring_active(
+        &self,
+        i: usize,
+        fc: &crate::el::FocusSpec,
+        entered_by_keys: bool,
+    ) -> bool {
+        if fc.within_keyboard && !fc.ring_always && !entered_by_keys {
+            return false;
+        }
+        let Some(focused) = self.kbd.focus.path() else {
+            return false;
+        };
+        let path = self.tree.nodes[i].path.as_str();
+        let Some(rest) = focused.strip_prefix(path) else {
+            return false;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(desc) = rest.strip_prefix('/') else {
+            return false;
+        };
+        !fc.ring_except.iter().any(|key| {
+            desc.split('/').any(|seg| crate::runtime::element_path::segment_matches_key(seg, key))
+        })
+    }
+
+    /// Active focus ring outline painted on node `i`, if any.
+    #[inline]
+    pub(in crate::runtime) fn node_focus_ring(
+        &self,
+        i: usize,
+        default_ring: Option<usize>,
+    ) -> Option<crate::el::Outline> {
+        if default_ring == Some(i) || self.forced_default_ring(i) {
+            return Some(self.default_focus_ring());
+        }
+        let fc = self.tree.nodes[i].focus.get()?;
+        let ring = fc.ring?;
+        let active = if let Some(key) = fc.ring_for.as_deref() {
+            (fc.ring_always || self.kbd.focus.keyboard())
+                && self.kbd.focus.path().is_some_and(|p| {
+                    p.rsplit('/')
+                        .next()
+                        .is_some_and(|seg| crate::runtime::element_path::segment_matches_key(seg, key))
+                })
+        } else if fc.within {
+            self.within_ring_active(i, fc, self.kbd.focus.entered_by_keys())
+        } else if self.commit.defaults.force_focus_rings {
+            self.focus_ring_visible(i)
+        } else {
+            (fc.ring_always || self.kbd.focus.keyboard()) && self.focus_ring_owner_focused(i)
+        };
+        active.then_some(ring)
     }
 
     /// The focused element that draws the default ring, if any (see `El::no_focus_ring`).

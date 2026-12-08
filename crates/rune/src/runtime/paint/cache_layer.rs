@@ -225,7 +225,7 @@ impl RuntimeCore {
                     entered_by_keys: self.kbd.focus.entered_by_keys(),
                     force_rings: self.commit.defaults.force_focus_rings,
                     path,
-                    last_seg: keyboard.then(|| path.rsplit('/').next()).flatten(),
+                    last_seg: path.rsplit('/').next(),
                 }
             });
             let store = self.scene.store();
@@ -427,15 +427,20 @@ impl RuntimeCore {
         if let Some(fc) = n.focus.get() {
             if fc.ring.is_some() {
                 if let Some(key) = fc.ring_for.as_deref() {
-                    if f.last_seg.is_some_and(|seg| element_path::segment_matches_key(seg, key)) {
+                    if (fc.ring_always || f.keyboard)
+                        && f.last_seg.is_some_and(|seg| element_path::segment_matches_key(seg, key))
+                    {
                         mask |= 1 << 1;
                     }
                 } else if fc.within {
-                    if self.focus_within(i) && (!fc.within_keyboard || f.entered_by_keys) {
+                    if self.within_ring_active(i, fc, f.entered_by_keys) {
                         mask |= 1 << 2;
                     }
-                } else if !f.force_rings && f.keyboard && self.focus_ring_visible(i) {
-                    mask |= 1 << 4;
+                } else if !f.force_rings
+                    && (fc.ring_always || f.keyboard)
+                    && self.focus_ring_owner_focused(i)
+                {
+                    mask |= if fc.ring_always { 1 << 7 } else { 1 << 4 };
                 }
             }
             if fc.flat_within && self.focus_within(i) {

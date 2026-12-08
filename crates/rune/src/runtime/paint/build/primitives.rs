@@ -546,12 +546,7 @@ impl RuntimeCore {
                 self.paint.has_compositor_markers = true;
             }
         }
-        let focus_ring = if default_ring == Some(i) || self.forced_default_ring(i) { Some(self.default_focus_ring()) }
-            else if let Some(key) = n.focus.ring_for.as_deref() {
-                n.focus.ring.filter(|_| self.kbd.focus.keyboard() && self.kbd.focus.path().is_some_and(|p| p.rsplit('/').next().is_some_and(|seg| element_path::segment_matches_key(seg, key))))
-            }
-            else if n.focus.within { n.focus.ring.filter(|_| self.focus_within(i) && (!n.focus.within_keyboard || self.kbd.focus.entered_by_keys())) }
-            else { self.focus_ring_visible(i).then_some(n.focus.ring).flatten() };
+        let focus_ring = self.node_focus_ring(i, default_ring);
         if let Some(ol) = focus_ring.or(n.vis.outline) {
             let c = if focus_ring.is_some() { ol.color } else { self.color(n.id, P_OUTLINE, ol.color) };
             let ow = pixel_snap::line_width(ol.width * s) * sc;
