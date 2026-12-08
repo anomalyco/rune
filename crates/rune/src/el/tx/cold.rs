@@ -213,6 +213,8 @@ tx_cold_fields! {
             user_close_request: bool,
             /// `Tx::toggle_maximized`.
             toggle_maximized: bool,
+            /// `Tx::drag_window`: start an interactive OS/compositor window move.
+            drag_window: bool,
             /// `Tx::add_font`: new font bytes were registered during this handler.
             fonts_added: bool,
             /// `Tx::cancel_pointer`.
@@ -271,6 +273,8 @@ tx_cold_fields! {
             menu_return_focus: Option<MenuReturnFocusOp>,
             /// `Tx::focus_window`: monotonic request order and key of the open window to activate.
             focus_window: Option<(std::num::NonZeroU64, String)>,
+            /// `Tx::set_cursor`: `Some(Some(c))` overrides the window cursor, `Some(None)` clears.
+            cursor_override: Option<Option<crate::Cursor>>,
         }
 
         custom {

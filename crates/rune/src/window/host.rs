@@ -42,7 +42,10 @@ mod frame_move_tests;
 #[path = "host/park_gpu_tests.rs"]
 mod park_gpu_tests;
 
-pub(in crate::window) use app::{CompositorFrame, WindowApp};
+pub(in crate::window) use app::CompositorFrame;
+pub(crate) use app::WindowApp;
+#[cfg(test)]
+pub(crate) use app::TypedWindowApp;
 use init::{HostInit, HostWaker};
 
 /// The only parts of `AppSpec<S>` the window host reads after construction.

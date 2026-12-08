@@ -218,8 +218,47 @@ impl RuntimeCore {
             || self.scroll.drag_edge.running()
     }
 
+    /// Returns the active programmatic per-window cursor override (`Tx::set_cursor`).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn cursor_override(&self) -> Option<crate::Cursor> {
+        self.pointer.cursor_override
+    }
+
+    /// Clears any programmatic per-window cursor override (called on pointer leave).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn clear_cursor_override(&mut self) {
+        self.pointer.cursor_override = None;
+    }
+
+    /// Tracks the last logical window pointer coordinates observed before `App::on_window_event`
+    /// so consumed `PointerMoved` events still supply `PointerButton::position` and keep
+    /// `OsCursor` active for `Tx::set_cursor`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn set_hook_pointer(&mut self, pos: Option<(f32, f32)>) {
+        self.pointer.hook_pointer = pos;
+    }
+
+    /// Last logical window pointer position recorded for `App::on_window_event`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn hook_pointer(&self) -> Option<(f32, f32)> {
+        self.pointer.hook_pointer
+    }
+
+    /// Whether the pointer is known to be inside the window via `App::on_window_event`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn pointer_hook_inside(&self) -> bool {
+        self.pointer.hook_pointer.is_some()
+    }
+
     pub fn pointer_leave(&mut self) {
         if self.pointer_position_locked() { return; }
+        self.pointer.cursor_override = None;
+        self.pointer.hook_pointer = None;
         self.pointer.long_press.disarm_mouse();
         self.stop_drag_edge_scroll();
         self.wheel_lost();
@@ -270,16 +309,27 @@ impl RuntimeCore {
     /// The path of the element [`Self::cursor`] reads the shape from, for the tree dump. `None`
     /// while the pointer is outside the window, over no element, or panning an autoscroll.
     pub(crate) fn cursor_path(&self) -> Option<&str> {
+        if self.pointer.cursor_override.is_some() { return None; }
         let (x, y) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y))?;
         if self.autoscroll_cursor().is_some() { return None; }
         self.cursor_origin(x, y).map(|i| self.tree.nodes[i].path.as_str())
     }
 
-    /// The pointer shape the shell should show: the pressed element's while a gesture holds
-    /// the pointer, else the one under it in the current frame (the held hover while moving
-    /// layout holds it), from the nearest ancestor that sets one. The arrow while the pointer is outside the window.
+    /// The pointer shape the shell should show: an active programmatic override
+    /// ([`Tx::set_cursor`](crate::Tx::set_cursor)) while the pointer is inside the window, else
+    /// the pressed element's while a gesture holds the pointer, else the one under it in the
+    /// current frame (the held hover while moving layout holds it), from the nearest ancestor that
+    /// sets one. The arrow while the pointer is outside the window.
     pub fn cursor(&self) -> crate::el::Cursor {
-        let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y)) else { return crate::el::Cursor::Default };
+        let in_view = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y));
+        if let Some(override_cursor) = self.pointer.cursor_override {
+            return if in_view.is_some() || self.pointer.hook_pointer.is_some() {
+                override_cursor
+            } else {
+                crate::el::Cursor::Default
+            };
+        }
+        let Some((x, y)) = in_view else { return crate::el::Cursor::Default };
         if let Some(pan) = self.autoscroll_cursor() { return pan; }
         // An element on its way out has no cursor: `Cursor::Hidden` ends when it's removed.
         // Selectable text and hoverable hit targets keep their own cursor inside a pressable or

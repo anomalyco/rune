@@ -479,6 +479,30 @@ impl Tx {
     /// })
     /// # ;
     /// ```
+    /// Start an interactive OS/compositor-driven window move (winit's `Window::drag_window`,
+    /// or `NSPanel::drag_window` on adopted macOS panels).
+    ///
+    /// Inside [`App::on_window_event`](crate::App::on_window_event) (and pointer handlers
+    /// running under [`PointerDispatch::Immediate`](crate::PointerDispatch::Immediate)), the
+    /// drag begins synchronously during the triggering press event so Wayland press serials
+    /// and AppKit `mouseDown:` drags remain valid. For static drag regions without custom
+    /// hit-testing, prefer [`El::window_drag`](crate::El::window_drag). Ignored on the web
+    /// and in headless runs.
+    pub fn drag_window(&mut self) {
+        self.cold_mut().drag_window = true;
+    }
+
+    /// Overrides this window's OS cursor shape programmatically (`Some(cursor)`), or clears
+    /// the override (`None`) to resume normal [`El::cursor`](crate::El::cursor) resolution.
+    ///
+    /// Routed through Rune's per-window cursor tracker so subsequent frames keep the
+    /// requested cursor (including macOS custom image cursors and Windows custom bitmaps)
+    /// until cleared with `set_cursor(None)` or until the pointer leaves the window. When
+    /// called multiple times in one turn, the last call wins.
+    pub fn set_cursor(&mut self, cursor: Option<crate::Cursor>) {
+        self.cold_mut().cursor_override = Some(cursor);
+    }
+
     pub fn drag_resize_window(&mut self, edge: crate::ResizeEdge) {
         self.frame_request(crate::window::frame::FrameRequest { resize_drag: Some(edge), ..Default::default() });
     }
