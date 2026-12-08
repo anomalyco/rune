@@ -189,6 +189,8 @@ fn flags_and_parser_stay_synchronized() {
             "--stage" => (vec!["--playground"], Some("840x900")),
             "--scale" => (vec![], Some("2")),
             "--theme" => (vec![], Some("dark")),
+            "--prefer" => (vec![], Some("reduce-motion")),
+            "--text-scale" => (vec![], Some("1.3")),
             "--scroll-bars" => (vec![], Some("always")),
             "--font-smoothing" => (vec![], Some("off")),
             "--script" => (vec![], Some("script.json")),
@@ -462,4 +464,60 @@ fn stage_flag_parsing_validation_and_gating() {
             "{bad:?}",
         );
     }
+}
+
+#[test]
+fn prefer_and_text_scale_flags_parse_sanitize_and_reject_invalid() {
+    use super::args::{PreferPrefs, parse_prefer, parse_text_scale};
+
+    assert!(HELP.contains("--prefer"));
+    assert!(HELP.contains("--text-scale"));
+
+    let empty = Args::defaults();
+    assert_eq!(empty.prefer, PreferPrefs::default());
+    assert_eq!(empty.text_scale, None);
+    assert!(!empty.headless());
+
+    let (parsed, extra) = Args::try_parse_from(vec_s(&[
+        "--prefer", "reduce-motion, increase-contrast",
+        "--text-scale", "1.3",
+    ])).unwrap();
+    assert!(extra.is_empty());
+    assert!(!parsed.headless());
+    assert_eq!(
+        parsed.prefer,
+        PreferPrefs { reduce_motion: Some(true), reduce_transparency: None, increase_contrast: Some(true) }
+    );
+    assert_eq!(parsed.text_scale, Some(1.3));
+
+    assert_eq!(
+        parse_prefer("reduce-motion,reduce-transparency,increase-contrast,reduce-motion").unwrap(),
+        PreferPrefs { reduce_motion: Some(true), reduce_transparency: Some(true), increase_contrast: Some(true) }
+    );
+    for bad in ["", "   ", ",", "reduce-motion,", ",reduce-motion", "reduce-motion,,increase-contrast", "unknown", "reduce_motion"] {
+        assert!(parse_prefer(bad).is_err(), "expected --prefer {bad:?} to fail");
+    }
+    assert!(Args::try_parse_from(vec_s(&["--prefer"])).unwrap_err().message().contains("needs a value"));
+    assert!(Args::try_parse_from(vec_s(&["--text-scale"])).unwrap_err().message().contains("needs a value"));
+
+    // Positive finite out-of-range scales clamp identically to platform::text_scale::sanitize.
+    assert_eq!(parse_text_scale("0.1"), Ok(0.25));
+    assert_eq!(parse_text_scale("1.3"), Ok(1.3));
+    assert_eq!(parse_text_scale("10.0"), Ok(5.0));
+    for bad in ["", "abc", "0", "-0.0", "-1.5", "NaN", "inf", "-inf", "1e40"] {
+        assert!(parse_text_scale(bad).is_err(), "expected --text-scale {bad:?} to fail");
+    }
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            Args { text_scale: Some(bad), ..Args::defaults() }.validate(),
+            Err("--text-scale must be finite and above zero"),
+            "{bad:?}",
+        );
+    }
+
+    let raw = vec_s(&["--prefer", "reduce-motion", "--text-scale", "1.5", "--snap", "out.png"]);
+    let (off, extra_off) = Args::parse_process_argv(raw.clone(), false);
+    assert_eq!(off.prefer, PreferPrefs::default());
+    assert_eq!(off.text_scale, None);
+    assert_eq!(extra_off, raw);
 }

@@ -16,6 +16,11 @@ pub struct Args {
     pub(crate) stage: Option<(f32, f32)>,
     pub scale: Option<f32>,
     pub theme: Option<String>,
+    /// `--prefer LIST`: comma-separated accessibility preferences (`reduce-motion`,
+    /// `reduce-transparency`, `increase-contrast`).
+    pub(crate) prefer: PreferPrefs,
+    /// `--text-scale N`: system text-size scale factor override (sanitised to `0.25..=5.0`).
+    pub(crate) text_scale: Option<f32>,
     pub scroll_bars: Option<crate::ScrollBars>,
     pub font_smoothing: Option<crate::FontSmoothing>,
     pub script: Option<PathBuf>,
@@ -104,6 +109,66 @@ pub struct Args {
     /// `--cpu-boot-threads N` threads (6 by default).
     pub(crate) cpu_boot: Option<PathBuf>,
     pub(crate) cpu_boot_threads: usize,
+}
+
+/// Accessibility preference overrides supplied via `--prefer` or a `{"prefer": {...}}` script
+/// event. `None` leaves the runtime's current value (default `false`, or an active `RUNE_*`
+/// capture preset) untouched.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct PreferPrefs {
+    pub(crate) reduce_motion: Option<bool>,
+    pub(crate) reduce_transparency: Option<bool>,
+    pub(crate) increase_contrast: Option<bool>,
+}
+
+impl PreferPrefs {
+    /// Returns `self` with any unset fields filled from `fallback`.
+    pub(crate) fn merge(self, fallback: Self) -> Self {
+        Self {
+            reduce_motion: self.reduce_motion.or(fallback.reduce_motion),
+            reduce_transparency: self.reduce_transparency.or(fallback.reduce_transparency),
+            increase_contrast: self.increase_contrast.or(fallback.increase_contrast),
+        }
+    }
+
+    /// Applies each `Some` preference onto `rt` through its normal host setters.
+    pub(crate) fn apply_to(self, rt: &mut RuntimeCore) {
+        if let Some(v) = self.reduce_motion { rt.set_system_reduced_motion(v); }
+        if let Some(v) = self.reduce_transparency { rt.set_system_reduced_transparency(v); }
+        if let Some(v) = self.increase_contrast { rt.set_system_increased_contrast(v); }
+    }
+}
+
+/// Live host accessibility overrides changed mid-run by script events so windows opened later in
+/// the same headless run inherit them.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct LivePrefs {
+    pub(crate) prefer: PreferPrefs,
+    pub(crate) text_scale: Option<f32>,
+}
+
+impl LivePrefs {
+    pub(crate) fn from_prefer(prefer: PreferPrefs) -> Self {
+        Self { prefer, text_scale: None }
+    }
+
+    pub(crate) fn from_text_scale(scale: f32) -> Self {
+        Self { prefer: PreferPrefs::default(), text_scale: Some(scale) }
+    }
+
+    pub(crate) fn merge_from(&mut self, patch: Self) {
+        self.prefer = patch.prefer.merge(self.prefer);
+        if patch.text_scale.is_some() {
+            self.text_scale = patch.text_scale;
+        }
+    }
+
+    pub(crate) fn apply_to(self, rt: &mut RuntimeCore) {
+        self.prefer.apply_to(rt);
+        if let Some(scale) = self.text_scale {
+            rt.set_system_text_scale(scale);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -254,6 +319,8 @@ impl Args {
                 Some(FlagId::Stage) => a.stage = Some(parse_stage(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Theme) => a.theme = Some(val(&mut i)?),
+                Some(FlagId::Prefer) => a.prefer = parse_prefer(&val(&mut i)?).map_err(StartError::Headless)?,
+                Some(FlagId::TextScale) => a.text_scale = Some(parse_text_scale(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Script) => a.script = Some(val(&mut i)?.into()),
@@ -350,6 +417,9 @@ impl Args {
         if self.stage.is_some_and(|(w, h)| !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0) {
             return Err("--stage must be finite and above zero");
         }
+        if self.text_scale.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            return Err("--text-scale must be finite and above zero");
+        }
         let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some();
         let frame_range = self.frames.is_some() || self.duration.is_some() || self.until_idle.is_some() || self.max_duration.is_some();
         let crop_target = pixels || frame_range;
@@ -372,6 +442,20 @@ impl Args {
         if self.inspect_socket.as_ref().is_some_and(|p| p.as_os_str().is_empty()) { return Err("--inspect-socket needs a non-empty socket path"); }
         if self.inspect_socket.is_some() && self.headless() { return Err("--inspect-socket inspects a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
         Ok(())
+    }
+
+    pub(crate) fn apply_accessibility_preferences(&self, rt: &mut RuntimeCore) {
+        self.prefer.apply_to(rt);
+        if let Some(scale) = self.text_scale {
+            rt.set_system_text_scale(scale);
+        }
+    }
+
+    pub(crate) fn apply_accessibility_preferences_with(&self, fallback: &Args, rt: &mut RuntimeCore) {
+        self.prefer.merge(fallback.prefer).apply_to(rt);
+        if let Some(scale) = self.text_scale.or(fallback.text_scale) {
+            rt.set_system_text_scale(scale);
+        }
     }
 
     pub(crate) fn video_rate(&self) -> f64 { self.video_fps.unwrap_or(self.fps) }
@@ -506,6 +590,34 @@ pub(crate) fn parse_stage(v: &str) -> Result<(f32, f32), String> {
 
 pub(crate) fn parse_scale(v: &str) -> Result<f32, String> {
     positive(v).ok_or_else(|| format!("--scale is a number above 0: {v}"))
+}
+
+/// `--prefer reduce-motion,reduce-transparency,increase-contrast` (any non-empty comma-separated subset).
+pub(crate) fn parse_prefer(v: &str) -> Result<PreferPrefs, String> {
+    let mut out = PreferPrefs::default();
+    for raw in v.split(',') {
+        match raw.trim() {
+            "reduce-motion" => out.reduce_motion = Some(true),
+            "reduce-transparency" => out.reduce_transparency = Some(true),
+            "increase-contrast" => out.increase_contrast = Some(true),
+            "" => return Err(format!(
+                "--prefer needs comma-separated preferences (reduce-motion, reduce-transparency, increase-contrast): {v:?}"
+            )),
+            other => return Err(format!(
+                "unknown --prefer value {other:?}; expected reduce-motion, reduce-transparency, or increase-contrast"
+            )),
+        }
+    }
+    Ok(out)
+}
+
+/// `--text-scale N`: finite positive factor, clamped to the host `0.25..=5.0` range.
+pub(crate) fn parse_text_scale(v: &str) -> Result<f32, String> {
+    v.trim()
+        .parse::<f32>()
+        .ok()
+        .and_then(crate::platform::text_scale::sanitize)
+        .ok_or_else(|| format!("--text-scale must be a finite number above 0: {v}"))
 }
 
 pub(crate) fn parse_scroll_bars(v: &str) -> Result<crate::ScrollBars, String> {

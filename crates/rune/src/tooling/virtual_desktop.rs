@@ -42,6 +42,7 @@ struct Desk {
     /// Output origin in global points, and points to pixels.
     origin: (f32, f32),
     scale: f32,
+    script_prefs: crate::tooling::LivePrefs,
 }
 
 /// Which window has the keyboard. Only the key window of a frontmost app has focus, and the
@@ -193,6 +194,7 @@ impl Desk {
                 }
                 let is_target = args.window.as_deref() == Some(spec.key());
                 let mut member = spec.desktop(args, false, self.scale)?;
+                member.apply_prefs(self.script_prefs);
                 if is_target && args.tree.is_some() { member.enable_key_warnings(); }
                 member.start(desktop);
                 let idx = self.members.len();
@@ -411,7 +413,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let n = members.len();
     let mut desk = Desk {
         members, opened_on_frame: vec![None; n], z: (0..n).collect(), focus: Focus::of(None, true),
-        pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale,
+        pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale, script_prefs: Default::default(),
     };
     let members = &desk.members;
     desk.z.sort_by_key(|&i| members[i].on_top());
@@ -578,6 +580,8 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 Kind::Power(event) => {
                     for member in &mut desk.members { member.power_hook(*event); }
                 }
+                Kind::Prefer(p) => { let patch = crate::tooling::LivePrefs::from_prefer(*p); desk.script_prefs.merge_from(patch); for m in &mut desk.members { m.apply_prefs(patch); } }
+                Kind::TextScale(s) => { let patch = crate::tooling::LivePrefs::from_text_scale(*s); desk.script_prefs.merge_from(patch); for m in &mut desk.members { m.apply_prefs(patch); } }
                 Kind::CloseRequest => {
                     let i = desk.focus.key().or(selected).unwrap_or(0);
                     desk.members[i].close_requested();

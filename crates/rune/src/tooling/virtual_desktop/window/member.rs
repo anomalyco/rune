@@ -233,6 +233,11 @@ impl Member for Window {
         self.app.run_on_power(event);
     }
 
+    fn apply_prefs(&mut self, prefs: crate::tooling::LivePrefs) {
+        if self.life.finished() { return; }
+        prefs.apply_to(self.app.rt_mut());
+    }
+
     fn reopen(&mut self) -> Changes {
         let mut changes = Changes::default();
         self.request(WindowRequest::Open(None), &mut changes);

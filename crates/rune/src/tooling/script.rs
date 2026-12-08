@@ -140,6 +140,22 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
             out.push(Ev { t, kind: Kind::Service { message, input }, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if e.get("prefer").is_some() || e.get("text_scale").is_some() {
+            if let Some(obj) = e.as_object() {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "t" | "window" | "prefer" | "text_scale") {
+                        return Err(format!("unknown key {key:?} in preference script event"));
+                    }
+                }
+            }
+            if let Some(pref) = e.get("prefer") {
+                out.push(Ev { t, kind: Kind::Prefer(parse_prefer_event(pref)?), pos: Pos::Rel(0.0, 0.0) });
+            }
+            if let Some(scale) = e.get("text_scale") {
+                out.push(Ev { t, kind: Kind::TextScale(parse_text_scale_event(scale)?), pos: Pos::Rel(0.0, 0.0) });
+            }
+            continue;
+        }
         if let Some(chord) = e["physical"].as_str() {
             let chord: crate::Shortcut = chord.parse().map_err(|e: crate::ShortcutError| e.to_string())?;
             let repeat = e["repeat"].as_bool().unwrap_or(false);
@@ -549,6 +565,34 @@ fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput), String> 
         user_data: opt_str("user_data")?,
     };
     Ok((message, input))
+}
+
+fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {
+    let obj = spec.as_object().ok_or_else(|| {
+        "prefer must be a JSON object with boolean keys reduce_motion, reduce_transparency, or increase_contrast".to_owned()
+    })?;
+    let mut prefs = PreferPrefs::default();
+    for (key, value) in obj {
+        let slot = match key.as_str() {
+            "reduce_motion" => &mut prefs.reduce_motion,
+            "reduce_transparency" => &mut prefs.reduce_transparency,
+            "increase_contrast" => &mut prefs.increase_contrast,
+            other => return Err(format!(
+                "unknown prefer key {other:?}; expected reduce_motion, reduce_transparency, or increase_contrast"
+            )),
+        };
+        *slot = Some(value.as_bool().ok_or_else(|| format!("prefer.{key} must be a boolean"))?);
+    }
+    Ok(prefs)
+}
+
+fn parse_text_scale_event(spec: &Value) -> Result<f32, String> {
+    let raw = spec.as_f64().ok_or_else(|| "text_scale must be a finite number above 0".to_owned())?;
+    if !raw.is_finite() || raw <= 0.0 {
+        return Err(format!("text_scale must be a finite number above 0: {raw}"));
+    }
+    crate::platform::text_scale::sanitize(raw as f32)
+        .ok_or_else(|| format!("text_scale must be a finite number above 0: {raw}"))
 }
 
 fn parse_wait_s(v: Option<&Value>) -> Result<Option<f64>, String> {

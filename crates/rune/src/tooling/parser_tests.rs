@@ -375,3 +375,65 @@ fn a_script_wait_is_held_to_a_deadline_the_clock_can_reach() {
     assert!(script::wait_until(now, f64::INFINITY).is_err(), "an infinite wait reports");
     assert!(script::wait_until(now, -5.0).is_ok(), "a negative wait becomes no wait");
 }
+
+#[test]
+fn script_prefer_and_text_scale_events_parse_sanitize_and_reject_invalid() {
+    let script = parse_script(json!([
+        { "t": 1.2, "prefer": { "reduce_motion": true, "increase_contrast": false } },
+        { "t": 2.0, "text_scale": 1.3 },
+        { "t": 2.5, "prefer": { "reduce_transparency": true }, "text_scale": 10.0 },
+        { "t": 3.0, "text_scale": 0.1 },
+        { "t": 3.5, "prefer": {} }
+    ]));
+    assert_eq!(script.len(), 6);
+    assert_eq!(script[0].t, 1.2);
+    assert!(matches!(
+        script[0].public().event,
+        ScriptEvent::Prefer { reduce_motion: Some(true), reduce_transparency: None, increase_contrast: Some(false) }
+    ));
+    assert_eq!(script[1].t, 2.0);
+    assert!(matches!(script[1].public().event, ScriptEvent::TextScale(s) if (s - 1.3).abs() < 1e-6));
+    assert!(matches!(
+        script[2].public().event,
+        ScriptEvent::Prefer { reduce_motion: None, reduce_transparency: Some(true), increase_contrast: None }
+    ));
+    assert!(matches!(script[3].public().event, ScriptEvent::TextScale(s) if s == 5.0));
+    assert!(matches!(script[4].public().event, ScriptEvent::TextScale(s) if s == 0.25));
+    assert!(matches!(
+        script[5].public().event,
+        ScriptEvent::Prefer { reduce_motion: None, reduce_transparency: None, increase_contrast: None }
+    ));
+
+    for bad in [
+        json!([{ "t": 0.1, "prefer": null }]),
+        json!([{ "t": 0.1, "prefer": true }]),
+        json!([{ "t": 0.1, "prefer": "reduce-motion" }]),
+        json!([{ "t": 0.1, "prefer": [] }]),
+        json!([{ "t": 0.1, "prefer": { "foo": true } }]),
+        json!([{ "t": 0.1, "prefer": { "reduce-motion": true } }]),
+        json!([{ "t": 0.1, "prefer": { "reduce_motion": "yes" } }]),
+        json!([{ "t": 0.1, "prefer": { "reduce_motion": 1 } }]),
+        json!([{ "t": 0.1, "prefer": { "reduce_motion": null } }]),
+        json!([{ "t": 0.1, "prefer": { "reduce_motion": true }, "extra": 1 }]),
+        json!([{ "t": 0.1, "text_scale": 0 }]),
+        json!([{ "t": 0.1, "text_scale": -1.5 }]),
+        json!([{ "t": 0.1, "text_scale": "1.3" }]),
+        json!([{ "t": 0.1, "text_scale": null }]),
+        json!([{ "t": 0.1, "text_scale": true }]),
+        json!([{ "t": 0.1, "text_scale": 1e40 }]),
+        json!([{ "t": 0.1, "text_scale": 1.2, "extra": true }]),
+    ] {
+        assert!(try_parse_script(bad.clone()).is_err(), "expected script {bad} to fail");
+    }
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
+    {
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &script[0].kind, (0.0, 0.0)));
+        assert!(script_input(core, &mut app, &script[1].kind, (0.0, 0.0)));
+    }
+    assert!(rt.system_reduced_motion());
+    assert!(!rt.system_reduced_transparency());
+    assert!(!rt.system_increased_contrast());
+    assert_eq!(rt.system_text_scale(), 1.3);
+}
