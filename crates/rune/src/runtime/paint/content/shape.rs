@@ -199,6 +199,7 @@ impl RuntimeCore {
                 rigid,
                 snaps,
                 sc,
+                non_scaling_strokes: b.non_scaling_strokes,
                 o,
                 draw,
                 clip,

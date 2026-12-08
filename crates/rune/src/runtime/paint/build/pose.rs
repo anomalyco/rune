@@ -697,3 +697,25 @@ pub(super) fn own_scale_lands_at_one(
     (rest_k - 1.0).abs() <= 1e-5
 }
 
+/// When `screen_units.screen_text` applies to a text element under a positive non-flight scale,
+/// replaces `own_sc` with `1.0 / pinh_scale` so the element's own painted box, fill, border,
+/// insets, glyphs, truncation, culling, and hit rect stay at 1x around its scaled `origin`
+/// (`centre_to`), using `ScaleMotion::Still` so text never steps through live buckets or pops on
+/// settle.
+#[inline]
+pub(super) fn resolve_screen_text_scale(
+    n: &Node,
+    screen_units: crate::el::ScreenScale,
+    is_flight: bool,
+    pinh_scale: f32,
+    own_sc: f32,
+    scale_motion: ScaleMotion,
+) -> (bool, f32, f32, ScaleMotion) {
+    let sc = pinh_scale * own_sc;
+    if screen_units.screen_text && n.text.is_some() && !is_flight && sc > 1e-6 && pinh_scale > 1e-6 {
+        (true, 1.0 / pinh_scale, 1.0, ScaleMotion::Still)
+    } else {
+        (false, own_sc, sc, scale_motion)
+    }
+}
+

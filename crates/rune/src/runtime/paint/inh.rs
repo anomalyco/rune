@@ -227,6 +227,9 @@ pub(in crate::runtime) struct InhCold {
     /// Presented bottom edge (device px) of an enclosing streaming growth row, so bordered cards
     /// marked with `El::growth_card` keep their rounded bottom border intact while growing.
     pub(in crate::runtime) growth_bottom: Option<f32>,
+    /// Inherited screen-unit scaling flags (`El::scale_mode`, `El::live_scale_screen`,
+    /// `El::non_scaling_strokes`, `El::screen_text`).
+    pub(in crate::runtime) screen_units: crate::el::ScreenScale,
 }
 
 impl InhCold {
@@ -268,6 +271,7 @@ impl InhCold {
         snap_layer: 0,
         snap_parent: None,
         growth_bottom: None,
+        screen_units: crate::el::ScreenScale::NONE,
     };
 
     /// `El::paint_contained` at `o` (points): children snap against it, rounded on its own.
@@ -379,7 +383,9 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
             u8::from(c.group_hidden)
                 | (u8::from(c.scale_lands_at_one) << 1)
                 | (u8::from(c.in_scroll) << 2)
-                | (u8::from(c.has_exact_anchor) << 3),
+                | (u8::from(c.has_exact_anchor) << 3)
+                | (u8::from(c.screen_units.non_scaling_strokes) << 4)
+                | (u8::from(c.screen_units.screen_text) << 5),
         );
         hash_f32s(&mut h, &c.anchor);
         hash_f32s(&mut h, &c.anchor_to);
@@ -429,3 +435,7 @@ pub(in crate::runtime) fn inh_key(p: &Inh, cold_table: &[InhCold]) -> u64 {
         None => inh_keys(p, &InhCold::DEFAULT, true).0,
     }
 }
+
+#[cfg(test)]
+#[path = "screen_scale_tests.rs"]
+mod screen_scale_tests;

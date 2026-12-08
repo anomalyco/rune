@@ -106,6 +106,7 @@ pub(in crate::runtime) struct NodeCache {
     pub(in crate::runtime) rel_bounds: [f32; 4],
     pub(in crate::runtime) glyphs: usize,
     pub(in crate::runtime) commit_gen: u64,
+    pub(in crate::runtime) has_screen_units: bool,
     /// `El::system_material` draws recorded while painting this cached layer; empty (zero heap
     /// allocation) for cached subtrees with no material elements.
     pub(in crate::runtime) materials: Vec<CachedMaterial>,
@@ -133,6 +134,7 @@ pub(in crate::runtime) struct ActiveCache {
     /// hover group and the window-wide state in `build`'s paint hash.
     pub(in crate::runtime) paint_hash: u64,
     pub(in crate::runtime) pass: RasterPass,
+    pub(in crate::runtime) has_screen_units: bool,
 }
 
 impl NodeCache {
@@ -149,14 +151,14 @@ impl NodeCache {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn open(&self, eff_scale: f32, s: f32, settled: bool, now: f64, commit_gen: u64,
-        is_resident: bool, scale_motion: ScaleMotion, paint_hash: u64, check: impl FnOnce() -> bool,
+        is_resident: bool, scale_motion: ScaleMotion, allow_scale_elide: bool, paint_hash: u64, check: impl FnOnce() -> bool,
         glyph_start: usize) -> (ScaleSettle, RasterPass, Option<AnotherFrame>) {
         let env_same = (s - self.env_scale).abs() <= 1e-4 && !settled;
         let mut scale = self.scale;
         let scale_diff = (eff_scale - self.raster_scale).abs() > 1e-4;
         let same_commit = commit_gen == self.commit_gen;
-        let eligible = same_commit && scale_diff && env_same && is_resident && matches!(self.phase, RasterPhase::Raster { .. });
-        let pending = scale.step(eff_scale, now, !env_same, 1e-4, eligible);
+        let eligible = allow_scale_elide && same_commit && scale_diff && env_same && is_resident && matches!(self.phase, RasterPhase::Raster { .. });
+        let pending = scale.step(eff_scale, now, !env_same || !allow_scale_elide, 1e-4, eligible);
         let scale_settling = eligible && (matches!(pending, Effects::One(_)) || scale_motion == ScaleMotion::Moving);
         // A commit can change any paint property. Never use a partial
         // model hash to skip checking the actual emitted draw output.
@@ -659,6 +661,7 @@ impl state::PaintState {
             rel_bounds,
             glyphs,
             commit_gen,
+            has_screen_units: ac.has_screen_units,
             materials: cached_materials,
         });
         if is_resident && surfaces.len() == surface_start {

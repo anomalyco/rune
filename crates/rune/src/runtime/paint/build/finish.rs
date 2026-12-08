@@ -411,6 +411,7 @@ impl RuntimeCore {
             next_cold.snap_offset = if cover.is_some() { [0.0; 2] } else { off_d_rest };
             next_cold.snap_layer = if cover.is_some() { 0 } else { snap_layer };
             next_cold.growth_bottom = growth_bottom;
+            next_cold.screen_units = n.vis.resolve_screen_units(pcold.screen_units);
             next_cold.snap_parent = snap_rest.filter(|_| {
                 cover.is_none()
                     && next_rigid == pinh.rigid

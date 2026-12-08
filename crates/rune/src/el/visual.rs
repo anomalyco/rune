@@ -216,6 +216,9 @@ pub struct VisualCold {
     pub(crate) mirror_rtl: bool,
     /// `El::paint_order`: where it paints among its siblings; 0 is tree order.
     pub(crate) paint_order: i16,
+    /// Per-element tri-state overrides for screen-unit scaling (`El::scale_mode`,
+    /// `El::live_scale_screen`, `El::non_scaling_strokes`, `El::screen_text`).
+    pub(crate) screen_units: crate::el::ScreenUnitOverride,
 }
 
 impl Empty for VisualCold {
@@ -310,6 +313,7 @@ impl Empty for VisualCold {
         mark: 0,
         mirror_rtl: false,
         paint_order: 0,
+        screen_units: crate::el::ScreenUnitOverride::INHERIT,
     };
 }
 
@@ -425,6 +429,16 @@ impl Visual {
             let b = self.box_paint_mut();
             b.border_width = width;
             b.border = c;
+        }
+    }
+
+    /// Resolves inherited [`ScreenScale`](crate::el::ScreenScale) flags against this element's
+    /// optional per-element overrides without allocating `VisualCold`.
+    #[inline]
+    pub(crate) fn resolve_screen_units(&self, inherited: crate::el::ScreenScale) -> crate::el::ScreenScale {
+        match self.cold.get() {
+            Some(c) => c.screen_units.resolve(inherited),
+            None => inherited,
         }
     }
 
