@@ -34,7 +34,7 @@ static LEAVE_TO_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// On Linux without `dbus`, Rune spawns no preference-reader threads and never loads
 /// `libgio-2.0.so.0` (GSettings); `dark()` stays unknown (`None`), `Cx::system_reduced_motion()`
 /// and `Cx::system_increased_contrast()` stay `false`, `Cx::system_text_scale()` stays `1.0`,
-/// the double-click interval stays `0.5` s, and caret blink stays `0.5` s on / `0.5` s off.
+/// the double-click interval stays `0.5` s, caret blink stays `0.5` s on / `0.5` s off, and `system_scroll_bars()` stays `ScrollBars::WhenScrolling`.
 ///
 /// On Linux with `dbus`, this also skips starting the XDG Settings portal worker at launch (no
 /// D-Bus session connection and no GSettings fallback); the worker starts lazily only if the app
@@ -116,6 +116,7 @@ pub(crate) fn follow_fallback(window: &std::sync::Arc<winit::window::Window>) {
         || CACHED_DARK.late_changed()
         || crate::platform::text_scale::linux_fallback_late_changed()
         || crate::platform::caret_blink::linux_fallback_late_changed()
+        || crate::platform::scroll_bars::linux_fallback_late_changed()
         || crate::titlebar::linux::fallback_late_changed()
         || transparency::linux_fallback_late_changed()
     {

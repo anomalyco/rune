@@ -1,8 +1,8 @@
 //! The desktop's light/dark, contrast, reduced-motion and double-click preferences on Linux, from
 //! the XDG desktop portal (`org.freedesktop.portal.Settings`: `org.freedesktop.appearance`
 //! `color-scheme`, `contrast` and `reduced-motion`, `org.gnome.desktop.interface`
-//! `enable-animations` for portals such as `xdg-desktop-portal-gtk` and older GNOME that expose
-//! animations there, and `org.gnome.desktop.peripherals.mouse` `double-click` in milliseconds).
+//! `enable-animations` / `overlay-scrolling` (for portals such as `xdg-desktop-portal-gtk`
+//! and GNOME), and `org.gnome.desktop.peripherals.mouse` `double-click` in milliseconds).
 //! winit reports no theme on Wayland unless the app set one, so hosts ask here before falling back
 //! to dark. One worker thread, started when the event loop is made (`begin`), so that a portal
 //! that is up has answered before the first window asks, reads the settings once and follows
@@ -299,13 +299,14 @@ const ENABLE_ANIMATIONS_KEY: &str = "enable-animations";
 const TEXT_SCALING_FACTOR_KEY: &str = "text-scaling-factor";
 const CURSOR_BLINK_KEY: &str = "cursor-blink";
 const CURSOR_BLINK_TIME_KEY: &str = "cursor-blink-time";
+const OVERLAY_SCROLLING_KEY: &str = "overlay-scrolling";
 const MOUSE_NAMESPACE: &str = "org.gnome.desktop.peripherals.mouse";
 const DOUBLE_CLICK_KEY: &str = "double-click";
 const WM_NAMESPACE: &str = "org.gnome.desktop.wm.preferences";
 const BUTTON_LAYOUT_KEY: &str = "button-layout";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PortalKey { ColorScheme, AccentColor, Contrast, ReducedMotion, ReducedTransparency, ButtonPlacement, EnableAnimations, TextScalingFactor, CursorBlink, CursorBlinkTime, DoubleClick, ButtonLayout }
+enum PortalKey { ColorScheme, AccentColor, Contrast, ReducedMotion, ReducedTransparency, ButtonPlacement, EnableAnimations, TextScalingFactor, CursorBlink, CursorBlinkTime, OverlayScrolling, DoubleClick, ButtonLayout }
 
 /// Maps a Settings portal `(namespace, key)` to the internal Rune preference it drives, returning
 /// `None` when `left_to_app` is enabled or for keys Rune does not track internally.
@@ -322,6 +323,7 @@ fn rune_key(namespace: &str, key: &str, left_to_app: bool) -> Option<PortalKey> 
         (GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY) => Some(PortalKey::TextScalingFactor),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY) => Some(PortalKey::CursorBlink),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY) => Some(PortalKey::CursorBlinkTime),
+        (GNOME_INTERFACE_NAMESPACE, OVERLAY_SCROLLING_KEY) => Some(PortalKey::OverlayScrolling),
         (MOUSE_NAMESPACE, DOUBLE_CLICK_KEY) => Some(PortalKey::DoubleClick),
         (WM_NAMESPACE, BUTTON_LAYOUT_KEY) => Some(PortalKey::ButtonLayout),
         _ => None,
@@ -348,7 +350,7 @@ mod dbus {
         ACCENT_COLOR_KEY, APPEARANCE_NAMESPACE, BUTTON_LAYOUT_KEY, BUTTON_PLACEMENT_KEY,
         COLOR_SCHEME_KEY, CONTRAST_KEY, CURSOR_BLINK_KEY, CURSOR_BLINK_TIME_KEY,
         DEFAULT_TEXT_SCALE, DOUBLE_CLICK_KEY, DOUBLE_CLICK_UNKNOWN, ENABLE_ANIMATIONS_KEY,
-        GNOME_INTERFACE_NAMESPACE, MOUSE_NAMESPACE, PortalKey, REDUCED_MOTION_KEY,
+        GNOME_INTERFACE_NAMESPACE, MOUSE_NAMESPACE, OVERLAY_SCROLLING_KEY, PortalKey, REDUCED_MOTION_KEY,
         REDUCED_TRANSPARENCY_KEY, TEXT_SCALE_UNKNOWN, TEXT_SCALING_FACTOR_KEY, UNKNOWN,
         WM_NAMESPACE, effective_text_scale, has_portal_contrast, has_portal_double_click,
         has_portal_motion, has_portal_reduced_transparency, has_portal_scheme,
@@ -362,6 +364,7 @@ mod dbus {
     use crate::platform::accent::{PortalAccent, parse_portal_accent};
     use crate::platform::caret_blink::{CaretBlinkTiming, PortalCaretBlink};
     use crate::platform::preferences::{Appearance, left_to_app};
+    use crate::platform::scroll_bars::{PortalOverlayScrolling, ScrollBars};
     use crate::platform::portal::{self, DEST, PATH};
 
     const INTERFACE: &str = "org.freedesktop.portal.Settings";
@@ -380,6 +383,7 @@ mod dbus {
     static DOUBLE_CLICK: AtomicU32 = AtomicU32::new(DOUBLE_CLICK_UNKNOWN);
     static TEXT_SCALE: AtomicU64 = AtomicU64::new(TEXT_SCALE_UNKNOWN);
     static CURSOR_BLINK: PortalCaretBlink = PortalCaretBlink::new();
+    static OVERLAY_SCROLLING: PortalOverlayScrolling = PortalOverlayScrolling::new();
     static WATCH: OnceLock<()> = OnceLock::new();
     /// The worker's first answer on its way, and when the worker started: the first ask takes
     /// it and waits for what is left of `FIRST_ANSWER`; an ask meanwhile waits behind it.
@@ -503,6 +507,13 @@ mod dbus {
         CURSOR_BLINK.resolved()
     }
 
+    /// GNOME's `org.gnome.desktop.interface` `overlay-scrolling` setting mapped to [`ScrollBars`].
+    pub(crate) fn scroll_bars() -> ScrollBars {
+        if left_to_app() { return ScrollBars::WhenScrolling; }
+        first_answer();
+        OVERLAY_SCROLLING.bars()
+    }
+
     /// Redraws `window` whenever a watched portal preference changes; its redraw rereads
     /// [`dark`], [`increased_contrast`], [`reduced_motion`] and [`double_click_interval`].
     pub(crate) fn follow(window: &Arc<Window>) {
@@ -555,6 +566,7 @@ mod dbus {
     fn store_reduced_motion(value: &Value<'_>) { if let Some(v) = scheme(value) && record_reduced_motion(&MOTION, v) { redraw_windows(); } }
     fn store_reduced_transparency(value: &Value<'_>) { if let Some(v) = scheme(value) && record_reduced_transparency(&REDUCED_TRANSPARENCY, v) { redraw_windows(); } }
     fn store_enable_animations(value: &Value<'_>) { if let Some(v) = bool_value(value) && record_enable_animations(&MOTION, v) { redraw_windows(); } }
+    fn store_overlay_scrolling(value: &Value<'_>) { if let Some(v) = bool_value(value) && OVERLAY_SCROLLING.record_portal(v) { redraw_windows(); } }
     fn store_double_click(value: &Value<'_>) { if let Some(v) = millis_value(value) && record_double_click(&DOUBLE_CLICK, v) { redraw_windows(); } }
 
     /// Unwraps a floating-point portal value (`org.gnome.desktop.interface`
@@ -662,6 +674,8 @@ mod dbus {
                 if let Ok(v) = &blink_res { store_cursor_blink(v); }
                 let blink_time_res = read_setting(&portal, GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY).await;
                 if let Ok(v) = &blink_time_res { store_cursor_blink_time(v); }
+                let overlay_scroll_res = read_setting(&portal, GNOME_INTERFACE_NAMESPACE, OVERLAY_SCROLLING_KEY).await;
+                if let Ok(v) = &overlay_scroll_res { store_overlay_scrolling(v); }
                 // Prefer standard XDG `button-placement` (`(asas)`); fall back to GNOME `button-layout`.
                 let placement_res = read_setting(&portal, APPEARANCE_NAMESPACE, BUTTON_PLACEMENT_KEY).await;
                 let layout_res = if placement_res.as_ref().is_ok_and(|v| store_button_placement(v)) {
@@ -671,7 +685,7 @@ mod dbus {
                     if let Ok(v) = &res { store_button_layout(v); }
                     res
                 };
-                let results = [&scheme_res, &accent_res, &contrast_res, &reduced_res, &transparency_res, &anim_res, &dbl_res, &text_scale_res, &blink_res, &blink_time_res, &placement_res, &layout_res];
+                let results = [&scheme_res, &accent_res, &contrast_res, &reduced_res, &transparency_res, &anim_res, &dbl_res, &text_scale_res, &blink_res, &blink_time_res, &overlay_scroll_res, &placement_res, &layout_res];
                 (results.iter().any(|r| r.is_ok()), results.iter().all(|r| matches!(r, Err(true))))
             };
             if !portal::should_watch_settings(read_ok, unavailable) {
@@ -709,6 +723,10 @@ mod dbus {
                 if let Some(ms) = fb.cycle_ms { changed |= CURSOR_BLINK.record_fallback_time(ms); }
                 if changed { redraw_windows(); }
             }
+            if !OVERLAY_SCROLLING.has_portal()
+                && let Some(overlay) = crate::platform::scroll_bars::read_linux_fallback()
+                && OVERLAY_SCROLLING.record_fallback(overlay)
+            { redraw_windows(); }
             if !crate::titlebar::linux::has_portal_desktop_layout()
                 && let Some(layout) = crate::titlebar::linux::read_button_layout_fallback()
                 && crate::titlebar::linux::set_desktop_layout_fallback(layout)
@@ -754,6 +772,7 @@ mod dbus {
                     PortalKey::TextScalingFactor => store_text_scale(&value),
                     PortalKey::CursorBlink => store_cursor_blink(&value),
                     PortalKey::CursorBlinkTime => store_cursor_blink_time(&value),
+                    PortalKey::OverlayScrolling => store_overlay_scrolling(&value),
                     PortalKey::DoubleClick => store_double_click(&value),
                     PortalKey::ButtonLayout => store_button_layout(&value),
                 }
@@ -771,7 +790,7 @@ mod dbus {
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-pub(crate) use dbus::{accent, begin, begin_for_desktop_setting, caret_blink, dark, double_click_interval, follow, increased_contrast, last, reduced_motion, reduced_transparency, text_scale};
+pub(crate) use dbus::{accent, begin, begin_for_desktop_setting, caret_blink, dark, double_click_interval, follow, increased_contrast, last, reduced_motion, reduced_transparency, scroll_bars, text_scale};
 
 #[cfg(test)]
 #[path = "portal_appearance_tests.rs"]

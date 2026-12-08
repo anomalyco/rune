@@ -8,11 +8,15 @@
 //! `Windows.UI.ViewManagement.UISettings::AutoHideScrollBars` and follows
 //! `UISettings::AutoHideScrollBarsChanged` on Windows 10 1809 and later (with
 //! `HKCU\Control Panel\Accessibility\DynamicScrollbars` as cold-launch and pre-1809 fallback,
-//! refreshed on `WM_SETTINGCHANGE`, window focus and reveal); iOS always uses overlay scroll bars;
-//! other platforms and headless runs default to [`ScrollBars::WhenScrolling`].
+//! refreshed on `WM_SETTINGCHANGE`, window focus and reveal); Linux reads GNOME's
+//! `org.gnome.desktop.interface` `overlay-scrolling` via the shared XDG Settings portal watcher
+//! (`org.freedesktop.portal.Settings` `ReadOne`/`Read` and live `SettingChanged`, with a one-shot
+//! off-UI-thread `libgio` GSettings fallback); iOS always uses overlay scroll bars; other
+//! platforms and headless runs default to [`ScrollBars::WhenScrolling`].
 
 /// The system's "Show scroll bars" preference (System Settings › Appearance on macOS;
-/// Settings › Accessibility › Visual effects › "Always show scrollbars" on Windows).
+/// Settings › Accessibility › Visual effects › "Always show scrollbars" on Windows; GNOME
+/// `org.gnome.desktop.interface` `overlay-scrolling` on Linux).
 ///
 /// Read it with [`system_scroll_bars`], or in a view with [`Cx::scroll_bars`](crate::Cx::scroll_bars)
 /// and [`Cx::overlay_scroll_bars`](crate::Cx::overlay_scroll_bars), which re-run the view and its
@@ -116,6 +120,85 @@ pub(crate) const fn resolve_windows_scroll_bars(
         None => from_windows_dynamic_scrollbars(dynamic_scrollbars),
     };
     SystemScrollBars { bars, ..SystemScrollBars::DEFAULT }
+}
+
+/// Maps GNOME's `org.gnome.desktop.interface` `overlay-scrolling` boolean (`Some(false)` = always
+/// show scroll bars; `Some(true)` or absent = overlay while scrolling) to [`ScrollBars`].
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const fn from_linux_overlay_scrolling(overlay_scrolling: Option<bool>) -> ScrollBars {
+    match overlay_scrolling {
+        Some(false) => ScrollBars::Always,
+        Some(true) | None => SystemScrollBars::DEFAULT.bars,
+    }
+}
+
+/// Lock-free portal + fallback cache for Linux `org.gnome.desktop.interface` `overlay-scrolling`
+/// (shared by `portal_appearance`). Authoritative XDG Settings portal answers override the
+/// one-shot GSettings fallback so a late fallback cannot clobber a portal read or live signal.
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+pub(crate) struct PortalOverlayScrolling(std::sync::atomic::AtomicU8);
+
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+impl PortalOverlayScrolling {
+    const PORTAL_KNOWN: u8 = 1 << 0;
+    const PORTAL_ALWAYS: u8 = 1 << 1;
+    const FALLBACK_ALWAYS: u8 = 1 << 2;
+
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(0))
+    }
+
+    pub(crate) fn has_portal(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) & Self::PORTAL_KNOWN != 0
+    }
+
+    const fn resolve_bars(bits: u8) -> ScrollBars {
+        let overlay = if bits & Self::PORTAL_KNOWN != 0 {
+            Some(bits & Self::PORTAL_ALWAYS == 0)
+        } else if bits & Self::FALLBACK_ALWAYS != 0 {
+            Some(false)
+        } else {
+            None
+        };
+        from_linux_overlay_scrolling(overlay)
+    }
+
+    pub(crate) fn bars(&self) -> ScrollBars {
+        Self::resolve_bars(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn update(&self, f: impl Fn(u8) -> u8) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut prev = self.0.load(Relaxed);
+        loop {
+            let next = f(prev);
+            match self.0.compare_exchange_weak(prev, next, Relaxed, Relaxed) {
+                Ok(_) => return Self::resolve_bars(prev) != Self::resolve_bars(next),
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    /// Records an authoritative XDG Settings portal `overlay-scrolling` value. Returns `true`
+    /// when the effective [`ScrollBars`] preference changed.
+    pub(crate) fn record_portal(&self, overlay_scrolling: bool) -> bool {
+        self.update(|b| {
+            let b = (b | Self::PORTAL_KNOWN) & !Self::PORTAL_ALWAYS;
+            if overlay_scrolling { b } else { b | Self::PORTAL_ALWAYS }
+        })
+    }
+
+    /// Records a one-shot off-UI-thread fallback `overlay-scrolling` value. Never overwrites an
+    /// authoritative portal answer. Returns `true` when the effective [`ScrollBars`] changed.
+    pub(crate) fn record_fallback(&self, overlay_scrolling: bool) -> bool {
+        self.update(|b| {
+            if b & Self::PORTAL_KNOWN != 0 {
+                return b;
+            }
+            let b = b & !Self::FALLBACK_ALWAYS;
+            if overlay_scrolling { b } else { b | Self::FALLBACK_ALWAYS }
+        })
+    }
 }
 
 /// Lock-free process cache for Windows' scroll-bar preference with a change generation counter.
@@ -230,7 +313,8 @@ pub fn current_runtime_id() -> u64 {
 
 /// The user's "Show scroll bars" preference: the building window's setting inside a view, or the
 /// host setting outside one (`AppleShowScrollBars` on macOS, `UISettings.AutoHideScrollBars` /
-/// `HKCU\Control Panel\Accessibility\DynamicScrollbars` on Windows, [`ScrollBars::WhenScrolling`]
+/// `HKCU\Control Panel\Accessibility\DynamicScrollbars` on Windows,
+/// `org.gnome.desktop.interface` `overlay-scrolling` on Linux, [`ScrollBars::WhenScrolling`]
 /// elsewhere and headless).
 pub fn system_scroll_bars() -> ScrollBars {
     scoped().unwrap_or_else(current).bars
@@ -258,7 +342,9 @@ pub(crate) fn current() -> SystemScrollBars {
     return mac::current();
     #[cfg(target_os = "windows")]
     return win::current();
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    return linux::current();
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     SystemScrollBars::DEFAULT
 }
 
@@ -269,20 +355,24 @@ pub(crate) fn reread() -> SystemScrollBars {
     return mac::reread();
     #[cfg(target_os = "windows")]
     return win::reread();
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    return linux::reread();
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     SystemScrollBars::DEFAULT
 }
 
 /// Starts following OS scroll-bar preference changes (`NSPreferredScrollerStyleDidChangeNotification`
-/// on macOS; `UISettings::AutoHideScrollBarsChanged` off the UI thread on Windows), once per
-/// process: each change rereads the preference and asks every window to redraw, which hands it to
-/// its runtime. Main thread.
+/// on macOS; `UISettings::AutoHideScrollBarsChanged` off the UI thread on Windows; the shared
+/// XDG Settings portal watcher on Linux), once per process: each change updates the cached
+/// preference and asks every window to redraw, which hands it to its runtime. Main thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn watch() {
     #[cfg(target_os = "macos")]
     mac::watch();
     #[cfg(target_os = "windows")]
     win::watch();
+    #[cfg(target_os = "linux")]
+    linux::watch();
 }
 
 /// Registers `window` to redraw whenever the OS notifies a live scroll-bar preference change.
@@ -500,6 +590,86 @@ mod win {
     }
 }
 
+/// Off-UI-thread fallback read for GNOME's `org.gnome.desktop.interface` `overlay-scrolling`
+/// boolean via `libgio-2.0.so.0` when the XDG Settings portal does not answer the key, or when
+/// Rune is built without the `dbus` feature. Never spawns a subprocess.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_linux_fallback() -> Option<bool> {
+    if crate::platform::preferences::left_to_app() {
+        return None;
+    }
+    gnome_overlay_scrolling()
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn gnome_overlay_scrolling() -> Option<bool> {
+    use std::ffi::{c_char, c_void};
+    // SAFETY: `g_settings_get_boolean` matches GIO's C ABI; `with_gsettings` verifies schema and
+    // key existence before instantiation, checks every pointer for null, and unrefs GLib objects.
+    unsafe {
+        crate::platform::preferences::with_gsettings(
+            c"org.gnome.desktop.interface",
+            c"overlay-scrolling",
+            |gio, settings, key| {
+                let get = gio
+                    .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(
+                        b"g_settings_get_boolean\0",
+                    )
+                    .ok()?;
+                Some(get(settings, key) != 0)
+            },
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::SystemScrollBars;
+
+    #[cfg(feature = "dbus")]
+    pub(super) fn current() -> SystemScrollBars {
+        SystemScrollBars {
+            bars: crate::platform::portal_appearance::scroll_bars(),
+            ..SystemScrollBars::DEFAULT
+        }
+    }
+
+    #[cfg(not(feature = "dbus"))]
+    static CACHED: crate::platform::preferences::CachedPref<super::ScrollBars> =
+        crate::platform::preferences::CachedPref::new(SystemScrollBars::DEFAULT.bars);
+
+    #[cfg(not(feature = "dbus"))]
+    pub(super) fn current() -> SystemScrollBars {
+        let bars = CACHED.get_or_init_with(
+            "rune-scroll-bars",
+            crate::platform::preferences::CachedPref::<super::ScrollBars>::FIRST_ANSWER,
+            || super::from_linux_overlay_scrolling(super::read_linux_fallback()),
+            crate::platform::preferences::redraw_fallback_windows,
+        );
+        SystemScrollBars { bars, ..SystemScrollBars::DEFAULT }
+    }
+
+    #[cfg(not(feature = "dbus"))]
+    pub(super) fn late_changed() -> bool {
+        CACHED.late_changed()
+    }
+
+    pub(super) fn reread() -> SystemScrollBars {
+        current()
+    }
+
+    pub(super) fn watch() {
+        #[cfg(feature = "dbus")]
+        crate::platform::portal_appearance::begin();
+    }
+}
+
+#[cfg(all(target_os = "linux", not(feature = "dbus")))]
+pub(crate) fn linux_fallback_late_changed() -> bool {
+    linux::late_changed()
+}
+
 #[cfg(test)]
 pub(crate) mod test_overrides {
     use std::cell::Cell;
@@ -532,200 +702,5 @@ pub(crate) mod test_overrides {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    use super::*;
-    use crate::{Cx, El, Env, Runtime, el, memo, text};
-
-    #[test]
-    fn defaults_and_resolution_match_system_modes() {
-        assert_eq!(ScrollBars::default(), ScrollBars::WhenScrolling);
-        assert!(SystemScrollBars::DEFAULT.is_overlay());
-        assert!(ScrollBars::WhenScrolling.is_overlay(false));
-        assert!(ScrollBars::WhenScrolling.is_overlay(true));
-        #[cfg(not(target_os = "ios"))]
-        {
-            assert!(!ScrollBars::Always.is_overlay(true));
-            assert!(!ScrollBars::Always.is_overlay(false));
-            assert!(ScrollBars::Automatic.is_overlay(true));
-            assert!(!ScrollBars::Automatic.is_overlay(false));
-        }
-    }
-
-    #[test]
-    fn parses_macos_show_scroll_bars_values() {
-        assert_eq!(parse_show_scroll_bars(None), ScrollBars::Automatic);
-        assert_eq!(parse_show_scroll_bars(Some("Automatic")), ScrollBars::Automatic);
-        assert_eq!(parse_show_scroll_bars(Some("WhenScrolling")), ScrollBars::WhenScrolling);
-        assert_eq!(parse_show_scroll_bars(Some("Always")), ScrollBars::Always);
-        assert_eq!(parse_show_scroll_bars(Some("Unexpected")), ScrollBars::Automatic);
-    }
-
-    #[test]
-    fn maps_windows_auto_hide_and_dynamic_scrollbars_with_winrt_precedence() {
-        assert_eq!(from_windows_auto_hide(false), ScrollBars::Always);
-        assert_eq!(from_windows_auto_hide(true), ScrollBars::WhenScrolling);
-
-        assert_eq!(from_windows_dynamic_scrollbars(Some(0)), ScrollBars::Always);
-        assert_eq!(from_windows_dynamic_scrollbars(Some(1)), ScrollBars::WhenScrolling);
-        assert_eq!(from_windows_dynamic_scrollbars(Some(2)), ScrollBars::WhenScrolling);
-        assert_eq!(from_windows_dynamic_scrollbars(Some(u32::MAX)), ScrollBars::WhenScrolling);
-        assert_eq!(from_windows_dynamic_scrollbars(None), ScrollBars::WhenScrolling);
-
-        // WinRT AutoHideScrollBars takes precedence over registry DynamicScrollbars.
-        let winrt_always = resolve_windows_scroll_bars(Some(false), Some(1));
-        assert_eq!(winrt_always.bars, ScrollBars::Always);
-        assert!(!winrt_always.jump_to_click);
-        #[cfg(not(target_os = "ios"))]
-        assert!(!winrt_always.is_overlay());
-
-        assert_eq!(resolve_windows_scroll_bars(Some(false), None).bars, ScrollBars::Always);
-
-        let winrt_auto_hide = resolve_windows_scroll_bars(Some(true), Some(0));
-        assert_eq!(winrt_auto_hide.bars, ScrollBars::WhenScrolling);
-        assert!(winrt_auto_hide.is_overlay());
-
-        // When WinRT is unavailable (pre-1809 or before background init), fall back to registry.
-        assert_eq!(resolve_windows_scroll_bars(None, Some(0)).bars, ScrollBars::Always);
-        assert_eq!(resolve_windows_scroll_bars(None, Some(1)).bars, ScrollBars::WhenScrolling);
-        assert_eq!(resolve_windows_scroll_bars(None, None), SystemScrollBars::DEFAULT);
-    }
-
-    #[test]
-    fn windows_cache_refreshes_and_bumps_generation_only_on_change() {
-        let cache = WindowsCache::new();
-        assert_eq!(cache.generation(), 0);
-
-        // Cold-start population does not bump generation.
-        let calls = Cell::new(0usize);
-        let initial = cache.get_or_init(|| {
-            calls.set(calls.get() + 1);
-            ScrollBars::WhenScrolling
-        });
-        assert_eq!(initial, SystemScrollBars::DEFAULT);
-        assert_eq!(calls.get(), 1);
-        assert_eq!(cache.generation(), 0);
-
-        // Subsequent cached reads do not invoke the reader again.
-        let again = cache.get_or_init(|| {
-            calls.set(calls.get() + 1);
-            ScrollBars::Always
-        });
-        assert_eq!(again.bars, ScrollBars::WhenScrolling);
-        assert_eq!(calls.get(), 1);
-
-        // Unchanged refresh is a no-op (no duplicate redraw).
-        let (same, changed) = cache.refresh(ScrollBars::WhenScrolling);
-        assert_eq!(same.bars, ScrollBars::WhenScrolling);
-        assert!(!changed);
-        assert_eq!(cache.generation(), 0);
-
-        // Turning "Always show scrollbars" on updates state and bumps generation.
-        let (always, changed) = cache.refresh(ScrollBars::Always);
-        assert_eq!(always.bars, ScrollBars::Always);
-        assert!(changed);
-        assert_eq!(cache.generation(), 1);
-        assert_eq!(cache.get_or_init(|| ScrollBars::WhenScrolling).bars, ScrollBars::Always);
-
-        // Back-to-back WM_SETTINGCHANGE after AutoHideScrollBarsChanged deduplicates.
-        let (_, changed) = cache.refresh(ScrollBars::Always);
-        assert!(!changed);
-        assert_eq!(cache.generation(), 1);
-
-        // Turning "Always show scrollbars" back off returns to WhenScrolling and bumps again.
-        let (off, changed) = cache.refresh(ScrollBars::WhenScrolling);
-        assert_eq!(off.bars, ScrollBars::WhenScrolling);
-        assert!(changed);
-        assert_eq!(cache.generation(), 2);
-
-        // Background worker publishing before the first `current()` does not spuriously bump.
-        let early = WindowsCache::new();
-        let (seeded, changed) = early.refresh(ScrollBars::Always);
-        assert_eq!(seeded.bars, ScrollBars::Always);
-        assert!(!changed);
-        assert_eq!(early.generation(), 0);
-        assert_eq!(early.get_or_init(|| ScrollBars::WhenScrolling).bars, ScrollBars::Always);
-    }
-
-    #[test]
-    fn headless_runtime_stays_default_even_when_host_prefers_always_and_rebuilds_on_change() {
-        let always = SystemScrollBars { bars: ScrollBars::Always, ..SystemScrollBars::DEFAULT };
-        let _host = test_overrides::set(always);
-        // Outside a view, system_scroll_bars() reflects the host setting.
-        assert_eq!(system_scroll_bars(), ScrollBars::Always);
-
-        struct State {
-            views: Rc<Cell<usize>>,
-            memos: Rc<Cell<usize>>,
-            seen_cx: Rc<Cell<ScrollBars>>,
-            seen_fn: Rc<Cell<ScrollBars>>,
-        }
-
-        let views = Rc::new(Cell::new(0usize));
-        let memos = Rc::new(Cell::new(0usize));
-        let seen_cx = Rc::new(Cell::new(ScrollBars::Automatic));
-        let seen_fn = Rc::new(Cell::new(ScrollBars::Automatic));
-
-        let state = State {
-            views: views.clone(),
-            memos: memos.clone(),
-            seen_cx: seen_cx.clone(),
-            seen_fn: seen_fn.clone(),
-        };
-        let mut rt = Runtime::new(
-            state,
-            |s: &State, cx: &mut Cx<State>| -> El {
-                s.views.set(s.views.get() + 1);
-                let bars = cx.scroll_bars();
-                s.seen_cx.set(bars);
-                s.seen_fn.set(system_scroll_bars());
-                let mc = s.memos.clone();
-                el().size(160.0, 40.0).child(memo("sb-label", 0u8, move || {
-                    mc.set(mc.get() + 1);
-                    text(format!("{bars:?}"))
-                }))
-            },
-            (160.0, 40.0),
-            Env::new(true, 1.0),
-        );
-
-        // Headless runtime remains deterministically at SystemScrollBars::DEFAULT.
-        assert_eq!(rt.system_scroll_bars(), ScrollBars::WhenScrolling);
-        rt.frame(0.0);
-        assert_eq!(seen_cx.get(), ScrollBars::WhenScrolling);
-        assert_eq!(seen_fn.get(), ScrollBars::WhenScrolling);
-        assert_eq!(views.get(), 1);
-        assert_eq!(memos.get(), 1);
-
-        // Focus refresh pulls reread() from the host (Always) and rebuilds view + memos.
-        crate::input::host_events::refresh_focus_preferences(rt.core_mut(), None);
-        assert_eq!(rt.system_scroll_bars(), ScrollBars::Always);
-        rt.frame(0.0);
-        assert_eq!(seen_cx.get(), ScrollBars::Always);
-        assert_eq!(seen_fn.get(), ScrollBars::Always);
-        assert_eq!(views.get(), 2);
-        assert_eq!(memos.get(), 2);
-
-        // Explicit CLI/window override wins over host preference.
-        crate::input::host_events::refresh_focus_preferences(
-            rt.core_mut(),
-            Some(ScrollBars::WhenScrolling),
-        );
-        assert_eq!(rt.system_scroll_bars(), ScrollBars::WhenScrolling);
-        rt.frame(0.0);
-        assert_eq!(views.get(), 3);
-        assert_eq!(memos.get(), 3);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_ui_settings_reads_auto_hide_on_calling_and_worker_thread() {
-        let direct = win::read_ui_settings();
-        let worker = std::thread::spawn(win::read_ui_settings)
-            .join()
-            .expect("worker thread panicked");
-        assert_eq!(direct, worker);
-    }
-}
+#[path = "scroll_bars_tests.rs"]
+mod tests;
