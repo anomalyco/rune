@@ -179,7 +179,8 @@ fn markdown_slots_dispatches_pluggable_slots_and_interactive_tasks() {
     rt_int.frame(0.032);
     assert_eq!(rt_int.state.task_state, MarkdownTaskState::Done);
     assert_eq!(rt_int.state.toggles, vec![(114, MarkdownTaskState::Done)]);
-    let task_after = find_a11y(&rt_int.accessibility_json(), "doc-task-114").expect("task done");
+    let a11y_after = rt_int.accessibility_json();
+    let task_after = find_a11y(&a11y_after, "doc-task-114").expect("task done");
     assert!(has_state(task_after, "checked"));
     assert!(!has_state(task_after, "disabled"));
 }

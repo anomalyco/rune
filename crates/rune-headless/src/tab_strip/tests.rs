@@ -159,7 +159,8 @@ fn tab_strip_erased_mounts_without_generic_state_type() {
     rta.frame(0.0);
     rtb.frame(0.0);
 
-    let close_x = find_a11y(&rta.accessibility_json(), "erased-close-0").expect("close x");
+    let a11y_a = rta.accessibility_json();
+    let close_x = find_a11y(&a11y_a, "erased-close-0").expect("close x");
     let has_focus = close_x["actions"]
         .as_array()
         .is_some_and(|a| a.iter().any(|x| x == "focus"));
