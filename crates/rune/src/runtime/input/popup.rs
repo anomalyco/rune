@@ -125,7 +125,7 @@ impl RuntimeCore {
             self.cancel_popups(app);
             return;
         }
-        self.host.popup_fallback = popup_fallback::PopupFallbackState::Idle;
+        self.clear_popup_fallback();
         for _ in 0..64 {
             if self.front_is_text_menu() || self.host.popups.is_empty() {
                 return;
@@ -156,6 +156,7 @@ impl RuntimeCore {
             if !item.enabled { return Err(PopupMenuError::Disabled(id.into())); }
         }
         let Some(request) = self.host.popups.answer_first() else { return Err(PopupMenuError::NotOpen) };
+        self.clear_popup_fallback();
         match picked {
             Some(id) => self.trace_event(format_args!("popup-menu:pick:{id}")),
             None => self.trace_event("popup-menu:cancel"),
@@ -247,7 +248,7 @@ impl RuntimeCore {
     /// Answers every waiting menu with `None`, as its window goes away. A callback that asks
     /// for another menu is answered too, up to a bound against one that always asks again.
     pub(crate) fn cancel_popups(&mut self, app: &mut dyn AppDriver) {
-        self.host.popup_fallback = popup_fallback::PopupFallbackState::Idle;
+        self.clear_popup_fallback();
         for _ in 0..64 {
             if self.host.popups.front_is_offscreen() {
                 if !self.refuse_one_offscreen_popup(app) { return; }

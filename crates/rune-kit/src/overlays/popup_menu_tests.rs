@@ -320,3 +320,69 @@ fn from_popup_menu_formats_keycaps_and_positions_from_start_edge_in_rtl() {
     assert_eq!(shortcut_el.text.as_deref(), Some(expected.as_str()));
     assert_ne!(shortcut_el.text.as_deref(), Some("ctrl+alt+0"));
 }
+#[test]
+fn from_popup_menu_auto_unmounts_on_blur_and_deferred_pick_without_clearing_state() {
+    #[derive(Default)]
+    struct KeepState {
+        popup: Option<PopupMenuRequest>,
+        picks: Vec<Option<String>>,
+    }
+
+    fn keep_view(s: &KeepState, cx: &mut Cx<KeepState>) -> El {
+        let k = Kit::neutral(cx.system_dark());
+        let mut layer = Vec::new();
+        if let Some(req) = &s.popup {
+            // Deliberately keep `s.popup = Some(..)` to verify `Menu::from_popup_menu` tracks `req.is_open()`.
+            Menu::from_popup_menu("pm", req, |_: &mut KeepState, picked, tx: &mut Tx| {
+                tx.resolve_popup_menu(picked);
+            })
+            .build_overlay(&k, &mut layer);
+        }
+        root(col().key("body").w_full().h_full(), layer)
+    }
+
+    let has_item = |rt: &rune::Runtime<KeepState>, key: &str| {
+        rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some(key))
+    };
+
+    let mut rt = App::new(AppSpec::new("kit-popup-auto-close", (420.0, 320.0), KeepState::default, keep_view))
+        .in_window_popup_menus(true)
+        .on_popup_menu(|s: &mut KeepState, req: PopupMenuRequest, _| s.popup = Some(req))
+        .headless_runtime((420.0, 320.0), Env::new(true, 1.0));
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    // 1. Window blur auto-unmounts the fallback menu even though `s.popup` stays `Some`.
+    rt.update(|_, tx| {
+        tx.popup_menu(PopupMenu::new().item(PopupItem::new("copy", "Copy")), (60.0, 60.0), |s: &mut KeepState, p, _| {
+            s.picks.push(p.map(str::to_owned));
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.state.popup.as_ref().is_some_and(PopupMenuRequest::is_open));
+    assert!(has_item(&rt, "pm-item-copy"), "menu item mounts while request is open");
+
+    rt.window_focus(false);
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_some(), "stored request was not cleared manually");
+    assert!(!rt.state.popup.as_ref().unwrap().is_open());
+    assert!(!has_item(&rt, "pm-item-copy"), "stale Menu::from_popup_menu unmounts on window blur");
+    assert_eq!(rt.state.picks, [None]);
+
+    // 2. Picking an item without clearing `s.popup` still unmounts the modal during DeferredPick and resolves.
+    rt.window_focus(true);
+    rt.update(|_, tx| {
+        tx.popup_menu(PopupMenu::new().item(PopupItem::new("copy", "Copy")), (60.0, 60.0), |s: &mut KeepState, p, _| {
+            s.picks.push(p.map(str::to_owned));
+        });
+    });
+    rt.frame(0.0);
+    let (ix, iy) = rt.find("pm-item-copy").expect("reopened menu item mounted");
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_some());
+    assert!(!rt.state.popup.as_ref().unwrap().is_open());
+    assert!(!has_item(&rt, "pm-item-copy"), "modal Menu::from_popup_menu unmounts on deferred pick");
+    assert_eq!(rt.state.picks, [None, Some("copy".into())]);
+}

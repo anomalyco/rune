@@ -140,6 +140,7 @@ pub(crate) struct CxCore {
     pub(super) app_drag_read: std::cell::Cell<u8>,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
+    pub(super) popup_fallback_open: Rc<std::cell::Cell<bool>>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,

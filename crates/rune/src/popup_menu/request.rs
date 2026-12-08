@@ -1,7 +1,7 @@
 //! In-window fallback pop-up menu request ([`PopupMenuRequest`]) and resolution
 //! ([`Tx::resolve_popup_menu`]) for platforms without native pop-up menus (such as Linux).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::{PopupAnchor, PopupMenu, Show};
@@ -42,6 +42,9 @@ pub struct PopupMenuRequest {
     /// `rune_kit::Menu::from_popup_menu` can open and close nested submenus without requiring
     /// extra fields in app state.
     open_submenu: Rc<RefCell<Vec<usize>>>,
+    /// Live open state shared across clones of this delivered request: `true` while Rune still
+    /// waits for `Tx::resolve_popup_menu`, cleared to `false` once answered or dismissed.
+    open: Rc<Cell<bool>>,
 }
 
 impl PartialEq for PopupMenuRequest {
@@ -84,6 +87,7 @@ impl PopupMenuRequest {
             min_width,
             positioned: show.positioned.clone(),
             open_submenu: Rc::new(RefCell::new(Vec::new())),
+            open: Rc::new(Cell::new(true)),
         }
     }
 
@@ -153,6 +157,33 @@ impl PopupMenuRequest {
     /// fn selected_item(req: &PopupMenuRequest) -> Option<&str> { req.positioned() }
     /// ```
     pub fn positioned(&self) -> Option<&str> { self.positioned.as_deref() }
+
+    /// Whether this delivered request is still open and waiting for
+    /// [`Tx::resolve_popup_menu`](crate::Tx::resolve_popup_menu).
+    ///
+    /// Returns `false` once answered (including immediately while a closing modal waits for commit
+    /// before executing a pick) or dismissed by Rune (on window blur, anchor element removal, a
+    /// superseding menu request, or window cancellation). Clones of the same request share this
+    /// state, and `memo` / `memo::region` scopes that read it rebuild automatically when it flips
+    /// to `false`. To query whether *any* fallback menu is open without holding the request, see
+    /// [`Cx::popup_menu_fallback_open`](crate::Cx::popup_menu_fallback_open).
+    ///
+    /// ```
+    /// # use rune::PopupMenuRequest;
+    /// fn should_draw(req: &PopupMenuRequest) -> bool { req.is_open() }
+    /// ```
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        let open = self.open.get();
+        crate::memo::read_popup_open(&self.open, open);
+        open
+    }
+
+    /// Shared open-state cell cleared by the runtime when this request leaves `Open`.
+    #[inline]
+    pub(crate) fn open_flag(&self) -> Rc<Cell<bool>> {
+        Rc::clone(&self.open)
+    }
 
     /// Shared open-submenu index path for `rune-kit`'s `Menu::from_popup_menu` helper.
     #[doc(hidden)]
