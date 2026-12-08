@@ -335,6 +335,7 @@ impl paint_state::PaintState {
         if c.open_cycle.is_some() { return Err("a slide inside a cycle"); }
         if c.opened != (i, instances_len) { return Err("a slide that draws itself"); }
         let n = &nodes[i];
+        if n.vis.cold.get().is_some_and(|vc| vc.clip_fade_while_moving) { return Err("a slide with motion-gated fade"); }
         let (counter, end) = (i + 1, subtree_end(nodes, i));
         let Some(f) = n.vis.clip else { return Err("a slide that doesn't clip") };
         if counter >= end || subtree_end(nodes, counter) != end || !slides(nodes[counter].looping.as_deref())

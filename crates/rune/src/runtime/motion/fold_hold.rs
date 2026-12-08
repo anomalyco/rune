@@ -19,15 +19,25 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
     (viewport_h * 0.55).min(320.0)
 }
 
-/// Row `j`'s leading in-flow `StickyEdge::Top` header `(node_index, sticky_inset)`, if no nested
-/// scroll/growth container or preceding non-ancestor block sits between row `j` and the header.
+/// Row `j`'s leading in-flow `StickyEdge::Top` header `(node_index, effective_top_inset)`, if no
+/// nested scroll/growth/clipping/partial-height container or preceding non-ancestor block sits
+/// between row `j` and the header.
 fn fold_leading_top_header(nodes: &[Node], j: usize, end: usize) -> Option<(usize, f32)> {
     let h = (j + 1..end).find(|&i| {
-        nodes[i].in_flow && nodes[i].sticky.as_ref().is_some_and(|st| st.edge == Some(crate::el::StickyEdge::Top))
+        nodes[i].in_flow() && nodes[i].sticky.as_ref().is_some_and(|st| st.is_top())
     })?;
+    let row_content_bottom = nodes[j].target[3] - nodes[j].inset[3] - 0.5;
     let valid_chain = std::iter::successors(nodes[h].parent, |&p| nodes[p].parent)
         .take_while(|&p| p > j)
-        .all(|p| nodes[p].in_flow && nodes[p].scroll.is_none() && nodes[p].growth.is_none());
+        .all(|p| {
+            nodes[p].in_flow()
+                && nodes[p].scroll.is_none()
+                && nodes[p].growth.is_none()
+                && nodes[p].vis.clip.is_none()
+                && nodes[p].vis.clip_radius.is_none()
+                && nodes[p].vis.clip_corners.is_none()
+                && nodes[p].target[3] >= row_content_bottom
+        });
     if !valid_chain {
         return None;
     }
@@ -37,9 +47,12 @@ fn fold_leading_top_header(nodes: &[Node], j: usize, end: usize) -> Option<(usiz
             .any(|p| p == k)
     };
     let leading = (j + 1..h).all(|k| {
-        !nodes[k].in_flow || nodes[k].target[3] - nodes[k].target[1] <= 0.5 || is_ancestor(k)
+        !nodes[k].in_flow() || nodes[k].target[3] - nodes[k].target[1] <= 0.5 || is_ancestor(k)
     });
-    leading.then(|| (h, nodes[h].sticky.as_ref().map_or(0.0, |st| st.inset)))
+    let inset = nodes[h].sticky.as_ref().and_then(|st| st.vertical()).map_or(0.0, |(_, inset, tail)| {
+        if tail { inset - (nodes[h].target[3] - nodes[h].target[1]) } else { inset }
+    });
+    leading.then_some((h, inset))
 }
 
 impl RuntimeCore {
@@ -259,3 +272,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fold_hold_tests.rs"]
+mod tests;

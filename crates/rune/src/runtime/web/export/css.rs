@@ -241,7 +241,7 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
     if wrapped_bg && v.cold.image_filter == crate::ImageFilter::Nearest {
         d.push(("image-rendering", "pixelated".into()));
     }
-    if let Some(clip) = v.cold.clip { mask(clip, d); }
+    if let Some(clip) = v.cold.clip && !v.cold.clip_fade_while_moving { mask(clip, d); }
     let r = v.radii();
     if r.iter().any(|&c| c > 0.0) {
         let value = if r.iter().all(|&c| c == r[0]) { px(r[0]) } else { r.map(px).join(" ") };

@@ -447,35 +447,10 @@ fn resting_wheels_omit_vertical_fade_mask_while_rolling_and_entering_wheels_keep
             .collect()
     };
 
-    for (size, lh) in [(11.0_f32, 14.0_f32), (13.0, 16.0)] {
-        let mut rt = Runtime::new(("15".to_owned(), size, lh), line_view, (200.0, 60.0), Env::new(true, 2.0));
-        rt.frame(0.0);
-        let initial = glyph_vertical_fades(&rt);
-        assert!(!initial.is_empty());
-        assert!(
-            initial.iter().all(|&(top, bot)| top == 0.0 && bot == 0.0),
-            "{size}/{lh}: resting wheels must carry zero vertical fade mask, got {initial:?}"
-        );
-
-        // Roll ones digit "15" -> "16": unchanged tens digit stays unmasked (0.0), rolling ones wheel masks (> 0.0).
-        rt.update(|s, _| s.0 = "16".to_owned());
-        rt.frame(1.0 / 120.0);
-        let rolling = glyph_vertical_fades(&rt);
-        assert!(rolling.iter().any(|&(top, bot)| top == 0.0 && bot == 0.0), "{size}/{lh}: stationary tens digit stays unmasked: {rolling:?}");
-        assert!(rolling.iter().any(|&(top, bot)| top > 1.0 && bot > 1.0), "{size}/{lh}: rolling ones wheel carries vertical fade: {rolling:?}");
-
-        // Enter a new hundreds digit "16" -> "116": entering wheel also carries linear vertical fade.
-        for _ in 0..60 {
-            rt.frame(1.0 / 120.0);
-        }
-        rt.update(|s, _| s.0 = "116".to_owned());
-        for _ in 0..24 {
-            rt.frame(1.0 / 120.0);
-        }
-        let cols = columns(&rt, "odo");
-        assert_eq!(cols.len(), 3);
-        let [cx, _, cw, _] = cols[0].rect;
-        let entering_fades: Vec<_> = rt.instances
+    let column_fades = |rt: &Runtime<(String, f32, f32)>, col_idx: usize| -> Vec<[f32; 4]> {
+        let cols: Vec<_> = columns(rt, "odo").into_iter().filter(|c| !c.exiting).collect();
+        let [cx, _, cw, _] = cols[col_idx].rect;
+        rt.instances
             .iter()
             .filter(|i| i.params[1] == rune::render::KIND_GLYPH && i.fill[3] > 0.0)
             .filter(|i| {
@@ -483,11 +458,131 @@ fn resting_wheels_omit_vertical_fade_mask_while_rolling_and_entering_wheels_keep
                 gx >= cx && gx <= cx + cw
             })
             .map(|i| rune::render::unpack_fade(i.fade).0)
-            .collect();
-        assert!(!entering_fades.is_empty(), "{size}/{lh}: entering wheel painted glyphs");
+            .collect()
+    };
+
+    let assert_all_unmasked = |rt: &Runtime<(String, f32, f32)>, ctx: &str| {
+        let fades = glyph_vertical_fades(rt);
+        assert!(!fades.is_empty(), "{ctx}: expected visible glyphs");
+        assert!(
+            fades.iter().all(|&(top, bot)| top == 0.0 && bot == 0.0),
+            "{ctx}: settled digits must carry (0.0, 0.0) vertical fade, got {fades:?}"
+        );
+    };
+
+    for (size, lh) in [(11.0_f32, 14.0_f32), (13.0, 16.0)] {
+        let tag = format!("{size}/{lh}");
+        let mut rt = Runtime::new(("15".to_owned(), size, lh), line_view, (200.0, 60.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert_all_unmasked(&rt, &format!("{tag} initial '15'"));
+
+        // 1. Roll ones digit "15" -> "16": stationary tens stays unmasked, rolling ones wheel masks,
+        // and settling returns every digit to (0.0, 0.0) without any commit rebuild.
+        rt.update(|s, _| s.0 = "16".to_owned());
+        rt.frame(1.0 / 120.0);
+        let rolling = glyph_vertical_fades(&rt);
+        assert!(rolling.iter().any(|&(top, bot)| top == 0.0 && bot == 0.0), "{tag}: stationary tens digit stays unmasked: {rolling:?}");
+        assert!(rolling.iter().any(|&(top, bot)| top > 1.0 && bot > 1.0), "{tag}: rolling ones wheel carries vertical fade: {rolling:?}");
+        settle(&mut rt);
+        assert!(!rt.animating);
+        assert_all_unmasked(&rt, &format!("{tag} settled '16'"));
+        // A later commit rebuild with `w.moved != 0` in memory keeps settled digits unmasked.
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 120.0);
+        assert_all_unmasked(&rt, &format!("{tag} rebuilt settled '16'"));
+
+        // 2. Enter a new hundreds digit "16" -> "116": entering wheel carries linear vertical fade
+        // while rising, then returns to (0.0, 0.0) once settled.
+        rt.update(|s, _| s.0 = "116".to_owned());
+        for _ in 0..24 {
+            rt.frame(1.0 / 120.0);
+        }
+        let entering_fades = column_fades(&rt, 0);
+        assert!(!entering_fades.is_empty(), "{tag}: entering wheel painted glyphs");
         assert!(
             entering_fades.iter().all(|w| w[1] < -1.0 && w[3] < -1.0),
-            "{size}/{lh}: entering wheel uses linear top/bottom fade: {entering_fades:?}"
+            "{tag}: entering wheel uses linear top/bottom fade: {entering_fades:?}"
         );
+        for idx in [1, 2] {
+            let stationary = column_fades(&rt, idx);
+            assert!(
+                stationary.iter().all(|w| w[1] == 0.0 && w[3] == 0.0),
+                "{tag}: settled column {idx} sliding horizontally stays unmasked: {stationary:?}"
+            );
+        }
+        settle(&mut rt);
+        assert!(!rt.animating);
+        assert_all_unmasked(&rt, &format!("{tag} settled '116'"));
+
+        // 3. Mid-entrance rebuilds ("116" -> "1116" rebuilt in place, then "1116" -> "1117" mid-rise)
+        // must keep the entering leading wheel's linear vertical fade active until it settles.
+        rt.update(|s, _| s.0 = "1116".to_owned());
+        for _ in 0..14 {
+            rt.frame(1.0 / 120.0);
+        }
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 120.0);
+        let after_same_rebuild = column_fades(&rt, 0);
+        assert!(
+            !after_same_rebuild.is_empty() && after_same_rebuild.iter().all(|w| w[1] < -1.0 && w[3] < -1.0),
+            "{tag}: same-text mid-entrance rebuild must keep entering wheel masked: {after_same_rebuild:?}"
+        );
+        rt.update(|s, _| s.0 = "1117".to_owned());
+        rt.frame(1.0 / 120.0);
+        let after_roll_rebuild = column_fades(&rt, 0);
+        let rolling_ones = column_fades(&rt, 3);
+        let still_hundreds = column_fades(&rt, 1);
+        assert!(
+            !after_roll_rebuild.is_empty() && after_roll_rebuild.iter().all(|w| w[1] < -1.0 && w[3] < -1.0),
+            "{tag}: mid-entrance '1116' -> '1117' rebuild must keep entering thousands wheel masked: {after_roll_rebuild:?}"
+        );
+        assert!(
+            !rolling_ones.is_empty() && rolling_ones.iter().all(|w| w[1] < -1.0 && w[3] < -1.0),
+            "{tag}: rolling ones wheel carries linear fade: {rolling_ones:?}"
+        );
+        assert!(
+            !still_hundreds.is_empty() && still_hundreds.iter().all(|w| w[1] == 0.0 && w[3] == 0.0),
+            "{tag}: stationary inner digit stays unmasked: {still_hundreds:?}"
+        );
+        settle(&mut rt);
+        assert!(!rt.animating);
+        assert_all_unmasked(&rt, &format!("{tag} settled '1117'"));
+
+        // 4. `Tx::settle()` and `Tx::settle_keep_scroll()` land both mid-flight and new updates at (0.0, 0.0).
+        rt.update(|s, _| s.0 = "2228".to_owned());
+        for _ in 0..8 {
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(glyph_vertical_fades(&rt).iter().any(|&(top, bot)| top > 1.0 && bot > 1.0));
+        rt.update(|_, tx| tx.settle());
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.animating);
+        assert_all_unmasked(&rt, &format!("{tag} mid-flight tx.settle()"));
+
+        rt.update(|s, _| s.0 = "13339".to_owned());
+        for _ in 0..14 {
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(glyph_vertical_fades(&rt).iter().any(|&(top, bot)| top > 1.0 && bot > 1.0));
+        rt.update(|_, tx| tx.settle_keep_scroll());
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.animating);
+        assert_all_unmasked(&rt, &format!("{tag} mid-flight tx.settle_keep_scroll()"));
+
+        rt.update(|s, tx| {
+            s.0 = "24450".to_owned();
+            tx.settle();
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.animating);
+        assert_all_unmasked(&rt, &format!("{tag} direct tx.settle()"));
+
+        rt.update(|s, tx| {
+            s.0 = "135561".to_owned();
+            tx.settle_keep_scroll();
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.animating);
+        assert_all_unmasked(&rt, &format!("{tag} direct tx.settle_keep_scroll()"));
     }
 }

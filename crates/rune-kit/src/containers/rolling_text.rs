@@ -286,12 +286,13 @@ impl Look {
                 .transition(Transition::asymmetric(Transition::offset(0.0, self.rise * self.h), Transition::identity()))
                 .transition_motion(Curve::tween(self.d, Easing::Piecewise(wheel::ENTRANCE.as_slice())), Anim::INSTANT)
                 .enter_delay(c.delay);
+        } else {
+            rise = rise.transition(Transition::identity());
         }
         let enter = if c.enters { self.slide(c).combined(Transition::opacity()) } else { Transition::identity() };
         // Rune lets a child under an entering parent ride its entrance, so the rise sits under a
         // spacer that is simply there.
         let spacer = el().key(format!("{key}.s")).h(self.h).transition(Transition::identity()).child(rise);
-        let mask = !self.reduced && (w.moved != 0 || c.enters) && fade > 0.0;
         let slot = el().key(key.to_owned())
             .h(self.h)
             .a11y_hidden()
@@ -300,8 +301,8 @@ impl Look {
             .mr(-side)
             .transition(Transition::asymmetric(enter, Transition::opacity()).springs(SpringPair::new(self.spring, wheel::spring(self.d * 0.65))))
             .child(spacer);
-        let slot = if mask {
-            slot.clip_fade_linear(0.0, fade, 0.0, fade)
+        let slot = if !self.reduced && fade > 0.0 {
+            slot.clip_fade_linear(0.0, fade, 0.0, fade).clip_fade_while_moving()
         } else {
             slot.clip_soft(0.0)
         };
