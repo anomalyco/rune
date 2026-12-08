@@ -162,14 +162,12 @@ pub fn spawn(name: impl Into<String>, work: impl FnOnce() + Send + 'static) -> s
     }
 }
 
-/// [`spawn`] after `delay`: a task thread that sleeps first, or a timer on the web.
+/// [`spawn`] after `delay`: scheduled on one shared lazy timer thread natively (so pending
+/// timers do not park pool worker threads), or a timer on the web.
 pub fn spawn_after(name: impl Into<String>, delay: Duration, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        spawn(name, move || {
-            std::thread::sleep(delay);
-            work();
-        })
+        pool::run_after(name.into(), delay, Box::new(work))
     }
     #[cfg(target_arch = "wasm32")]
     {

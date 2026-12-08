@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Keys;
 use std::iter::Peekable;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::{ErrorKind, ScriptError};
 
@@ -323,7 +323,7 @@ impl Sources {
             let psbc = self.psbc.get(path);
             if let Some(same) = previous
                 .and_then(|p| p.bundle.modules.get(path))
-                .filter(|m| m.matches_inputs(source, psbc) && m.is_compiled())
+                .filter(|m| m.matches_inputs(source, psbc) && m.is_cached())
             {
                 // Propagate cached syntax error if any, otherwise reuse compiled slot directly.
                 same.get_or_compile()?;
@@ -676,11 +676,23 @@ struct Bundle {
 }
 
 #[derive(Debug)]
+enum SlotState {
+    /// Not yet compiled or decoded.
+    Uncompiled,
+    /// Decoded/compiled `CompiledModule` (or syntax error) currently retained in memory.
+    Cached(Result<psychoscript::CompiledModule, ScriptError>),
+    /// Decoded successfully from `.psbc` earlier, then dropped after VM loading; re-decoded from
+    /// `psbc` on demand if another VM or dynamic `require()` needs it.
+    #[cfg(any(feature = "runtime", test))]
+    Released,
+}
+
+#[derive(Debug)]
 pub(crate) struct ModuleSlot {
     pub(crate) path: String,
     pub(crate) source: Option<Arc<str>>,
     psbc: Option<PsbcBytes>,
-    compiled: OnceLock<Result<psychoscript::CompiledModule, ScriptError>>,
+    state: Mutex<SlotState>,
 }
 
 impl ModuleSlot {
@@ -689,7 +701,7 @@ impl ModuleSlot {
             path,
             source,
             psbc,
-            compiled: OnceLock::new(),
+            state: Mutex::new(SlotState::Uncompiled),
         }
     }
 
@@ -703,28 +715,77 @@ impl ModuleSlot {
             path,
             source,
             psbc,
-            compiled: OnceLock::from(Ok(compiled)),
+            state: Mutex::new(SlotState::Cached(Ok(compiled))),
         }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn matches_inputs(&self, source: Option<&Arc<str>>, psbc: Option<&PsbcBytes>) -> bool {
         self.source.as_ref() == source && self.psbc.as_ref() == psbc
     }
 
+    #[cfg(any(feature = "runtime", test))]
+    fn can_release(&self) -> bool {
+        // Restrict release to `.psbc`-backed slots: re-decoding `.psbc` is fast and read-only bytes
+        // stay mapped, whereas source-only dev/watch bundles keep their compiled bytecode cached
+        // for zero-UI-compile dynamic `require()` and incremental `compile_from` reuse.
+        self.psbc.is_some()
+    }
+
     pub(crate) fn is_compiled(&self) -> bool {
-        self.compiled.get().is_some()
+        match *self.lock_state() {
+            SlotState::Cached(_) => true,
+            #[cfg(any(feature = "runtime", test))]
+            SlotState::Released => true,
+            SlotState::Uncompiled => false,
+        }
+    }
+
+    fn is_cached(&self) -> bool {
+        matches!(*self.lock_state(), SlotState::Cached(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_module(&self) -> bool {
+        matches!(*self.lock_state(), SlotState::Cached(Ok(_)))
     }
 
     pub(crate) fn get_or_compile(&self) -> Result<psychoscript::CompiledModule, ScriptError> {
-        self.compiled
-            .get_or_init(|| {
-                decode_or_compile(
-                    &self.path,
-                    self.source.as_deref(),
-                    self.psbc.as_ref().map(PsbcBytes::as_slice),
-                )
-            })
-            .clone()
+        if let SlotState::Cached(ref cached) = *self.lock_state() {
+            return cached.clone();
+        }
+        let res = decode_or_compile(
+            &self.path,
+            self.source.as_deref(),
+            self.psbc.as_ref().map(PsbcBytes::as_slice),
+        );
+        let mut guard = self.lock_state();
+        if let SlotState::Cached(ref cached) = *guard {
+            return cached.clone();
+        }
+        *guard = SlotState::Cached(res.clone());
+        res
+    }
+
+    /// Drops the retained `CompiledModule` once loaded into a VM for `.psbc`-backed slots, keeping
+    /// `Err` diagnostics and source-only/owned-only slots cached.
+    #[cfg(any(feature = "runtime", test))]
+    pub(crate) fn release_compiled(&self) -> bool {
+        if !self.can_release() {
+            return false;
+        }
+        let dropped = {
+            let mut guard = self.lock_state();
+            if matches!(*guard, SlotState::Cached(Ok(_))) {
+                Some(std::mem::replace(&mut *guard, SlotState::Released))
+            } else {
+                None
+            }
+        };
+        dropped.is_some()
     }
 }
 
@@ -783,6 +844,23 @@ impl Compiled {
             .get(&key)
             .and_then(|m| m.source.as_deref())
             .or_else(|| self.bundle.json_files.get(&key).map(|s| &**s))
+    }
+
+    /// Releases decoded `CompiledModule` caches for every `.psbc`-backed slot.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn release_compiled(&self) {
+        for slot in self.bundle.modules.values() {
+            slot.release_compiled();
+        }
+    }
+
+    #[cfg(all(test, feature = "runtime"))]
+    pub(crate) fn cached_module_count(&self) -> usize {
+        self.bundle
+            .modules
+            .values()
+            .filter(|m| m.has_cached_module())
+            .count()
     }
 
     #[cfg(feature = "runtime")]

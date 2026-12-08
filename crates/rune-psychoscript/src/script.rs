@@ -830,6 +830,11 @@ impl Inner {
         if !keep_spare {
             self.drop_spare();
         }
+        if let Ok(compiled) = self.compiled.try_borrow()
+            && let Some(compiled) = compiled.as_ref()
+        {
+            compiled.release_compiled();
+        }
         if let Ok(mut s) = self.scroll.try_borrow_mut() {
             s.trim();
         }

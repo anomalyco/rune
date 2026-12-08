@@ -320,3 +320,199 @@ fn tidy_state_machine_transitions() {
     assert!(tidy.take_on_exit(true));
     assert!(!tidy.take_on_exit(true));
 }
+
+#[test]
+fn spawn_after_uses_single_lazy_timer_thread_without_parking_workers() {
+    let pool = test_pool(
+        0,
+        Duration::from_millis(50),
+        super::super::IDLE,
+        super::super::IDLE_MIN_GAP,
+        None,
+    );
+
+    // Zero-delay skips the timer thread entirely.
+    let (z_tx, z_rx) = mpsc::channel();
+    pool.run_after("zero".into(), Duration::ZERO, Box::new(move || {
+        z_tx.send(()).unwrap();
+    }))
+    .unwrap();
+    z_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!pool.timer_running());
+    assert!(wait_until(Duration::from_secs(2), || pool.threads() == 0));
+
+    // Queue 16 pending delayed jobs: no pool worker thread should be started while waiting.
+    let fired = Arc::new(AtomicUsize::new(0));
+    for i in 0..16 {
+        let fired = Arc::clone(&fired);
+        pool.run_after(format!("later-{i}"), Duration::from_millis(120), Box::new(move || {
+            fired.fetch_add(1, Ordering::SeqCst);
+        }))
+        .unwrap();
+    }
+    assert!(pool.timer_running());
+    assert_eq!(pool.pending_timers(), 16);
+    assert_eq!(
+        pool.threads(),
+        0,
+        "pending timers must not park pool worker threads",
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(3), || fired.load(Ordering::SeqCst) == 16),
+        "expected all 16 delayed jobs to fire, got {}",
+        fired.load(Ordering::SeqCst),
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || !pool.timer_running() && pool.threads() == 0),
+        "expected both timer thread and zero-keep workers to retire after linger",
+    );
+    assert_eq!(pool.lock_timer().pending.capacity(), 0);
+}
+
+#[test]
+fn spawn_after_wakes_early_when_sooner_timer_inserted() {
+    let pool = test_pool(
+        0,
+        Duration::from_millis(40),
+        super::super::IDLE,
+        super::super::IDLE_MIN_GAP,
+        None,
+    );
+
+    let (tx, rx) = mpsc::channel();
+    let tx_late = tx.clone();
+    let started = crate::time::now();
+    pool.run_after("late".into(), Duration::from_millis(600), Box::new(move || {
+        tx_late.send(("late", started.elapsed())).unwrap();
+    }))
+    .unwrap();
+
+    // Give the timer thread a moment to enter wait_timeout on the 600ms entry.
+    std::thread::sleep(Duration::from_millis(20));
+
+    let early_start = crate::time::now();
+    pool.run_after("early".into(), Duration::from_millis(30), Box::new(move || {
+        tx.send(("early", early_start.elapsed())).unwrap();
+    }))
+    .unwrap();
+
+    let (first, first_elapsed) = rx
+        .recv_timeout(Duration::from_millis(400))
+        .expect("early timer must wake timer thread before 600ms");
+    assert_eq!(first, "early");
+    assert!(
+        first_elapsed < Duration::from_millis(350),
+        "expected early timer to fire promptly, took {first_elapsed:?}",
+    );
+
+    let (second, _) = rx.recv_timeout(Duration::from_secs(2)).expect("late timer should still fire");
+    assert_eq!(second, "late");
+    assert!(wait_until(Duration::from_secs(2), || !pool.timer_running() && pool.threads() == 0));
+}
+
+#[test]
+fn spawn_after_overflowing_delay_returns_invalid_input() {
+    let pool = test_pool(
+        0,
+        Duration::from_millis(40),
+        super::super::IDLE,
+        super::super::IDLE_MIN_GAP,
+        None,
+    );
+    let err = pool
+        .run_after("overflow".into(), Duration::MAX, Box::new(|| {}))
+        .expect_err("Duration::MAX should overflow Instant and return InvalidInput");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!pool.timer_running());
+    assert_eq!(pool.pending_timers(), 0);
+    assert_eq!(pool.threads(), 0);
+}
+
+#[test]
+fn delayed_job_orders_by_due_then_fifo_seq() {
+    let t0 = crate::time::now();
+    let t1 = t0 + Duration::from_millis(10);
+    let mut heap = BinaryHeap::new();
+    for (due, seq, label) in [
+        (t1, 0, "t1-0"),
+        (t0, 2, "t0-2"),
+        (t0, 0, "t0-0"),
+        (t1, 1, "t1-1"),
+        (t0, 1, "t0-1"),
+    ] {
+        heap.push(DelayedJob {
+            due,
+            seq,
+            job: (label.to_owned(), Box::new(|| {})),
+        });
+    }
+    let popped: Vec<String> = std::iter::from_fn(|| heap.pop().map(|d| d.job.0)).collect();
+    assert_eq!(popped, vec!["t0-0", "t0-1", "t0-2", "t1-0", "t1-1"]);
+}
+
+#[test]
+fn worker_guard_decrements_threads_when_tidy_panics() {
+    let panicked = Arc::new(AtomicUsize::new(0));
+    let hook: Arc<dyn Fn() + Send + Sync> = {
+        let panicked = Arc::clone(&panicked);
+        Arc::new(move || {
+            if panicked.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("simulated tidy panic");
+            }
+        })
+    };
+    let pool = test_pool(
+        1,
+        Duration::from_millis(80),
+        Duration::from_millis(15),
+        Duration::from_secs(60),
+        Some(hook),
+    );
+    let (tx, rx) = mpsc::channel();
+    pool.run("before-tidy-panic".into(), Box::new(move || tx.send(()).unwrap()))
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // After the kept worker's periodic tidy panics, WorkerGuard decrements `threads` back to 0.
+    assert!(
+        wait_until(Duration::from_secs(2), || panicked.load(Ordering::SeqCst) == 1 && pool.threads() == 0),
+        "expected WorkerGuard to reset thread count after tidy panic, got {}",
+        pool.threads(),
+    );
+
+    // Subsequent work still spawns a healthy worker cleanly.
+    pool.set_keep(0);
+    let (tx2, rx2) = mpsc::channel();
+    pool.run("after-tidy-panic".into(), Box::new(move || tx2.send(7usize).unwrap()))
+        .unwrap();
+    assert_eq!(rx2.recv_timeout(Duration::from_secs(2)).unwrap(), 7);
+    assert!(wait_until(Duration::from_secs(2), || pool.threads() == 0));
+}
+
+#[test]
+fn timer_action_state_machine_transitions() {
+    let t0 = crate::time::now();
+    let linger = Some(t0 + Duration::from_secs(10));
+
+    // No pending timers: wait until linger, then stop.
+    assert_eq!(next_timer_action(None, t0, linger), TimerAction::Wait(Duration::from_secs(10)));
+    assert_eq!(next_timer_action(None, t0 + Duration::from_secs(10), linger), TimerAction::Stop);
+    // Overflowed linger deadline waits `LINGER` rather than stopping early or panicking.
+    assert_eq!(next_timer_action(None, t0, None), TimerAction::Wait(LINGER));
+
+    // Pending timer in the future overrides linger even if linger already elapsed.
+    let at_linger = t0 + Duration::from_secs(10);
+    let due = at_linger + Duration::from_secs(5);
+    assert_eq!(
+        next_timer_action(Some(due), at_linger, linger),
+        TimerAction::Wait(Duration::from_secs(5)),
+    );
+
+    // Due or overdue pending timer dispatches immediately.
+    assert_eq!(next_timer_action(Some(due), due, linger), TimerAction::Dispatch);
+    assert_eq!(
+        next_timer_action(Some(due), due + Duration::from_millis(1), linger),
+        TimerAction::Dispatch,
+    );
+}

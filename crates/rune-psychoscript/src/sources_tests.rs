@@ -491,3 +491,174 @@ export function get(): number { return answer(); }
         err.message
     );
 }
+
+#[test]
+#[cfg(feature = "runtime")]
+fn compiled_modules_release_after_load_and_redecode_on_demand() {
+    let init_js = r#"
+const eager = require("./eager");
+function boom() {
+    throw new Error("boom-from-init");
+}
+module.exports = {
+    value() { return eager.val; },
+    loadLazy() { return require("./lazy").tag; },
+    fail() { boom(); },
+    stack() {
+        try { boom(); } catch (e) { return String(e.stack || e.message); }
+    },
+};
+"#;
+    let eager_js = r#"module.exports = { val: 19 };"#;
+    let lazy_js = r#"module.exports = { tag: "redecoded" };"#;
+    let unused_js = r#"module.exports = { neverUsed: true };"#;
+
+    // 1. `.psbc`-only bundle (zero source text retained): eager compile caches all 4 modules,
+    //    then `Script::with_compiled` (`load_entry`) releases all 4 while keeping `compiled_module_count`.
+    let psbc_sources = Sources::new()
+        .with_psbc("init.js", precompile_module("init.js", init_js).expect("init psbc"))
+        .with_psbc("eager.js", precompile_module("eager.js", eager_js).expect("eager psbc"))
+        .with_psbc("lazy.js", precompile_module("lazy.js", lazy_js).expect("lazy psbc"))
+        .with_psbc("unused.js", precompile_module("unused.js", unused_js).expect("unused psbc"));
+
+    let psbc_compiled = psbc_sources.compile().expect("compile psbc");
+    assert_eq!(psbc_compiled.compiled_module_count(), 4);
+    assert_eq!(psbc_compiled.cached_module_count(), 4);
+
+    let script = Script::with_compiled(
+        "release_psbc",
+        psbc_sources.clone(),
+        psbc_compiled.clone(),
+        ScriptOptions::new().with_ui(false),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(psbc_compiled.compiled_module_count(), 4);
+    assert_eq!(
+        psbc_compiled.cached_module_count(),
+        0,
+        "all decoded CompiledModules must be dropped after load_entry()"
+    );
+    assert_eq!(script.query("value", []).expect("value"), Data::from(19));
+
+    // Error messages and `Error.stack` stay intact after `CompiledModule` is released.
+    let stack = script.query("stack", []).expect("stack");
+    let stack_str = stack.as_str().expect("stack string");
+    assert!(
+        stack_str.contains("init.js") && stack_str.contains("boom"),
+        "expected module path and frame in stack after release, got: {stack_str}"
+    );
+    let err = script.query("fail", []).expect_err("fail must throw");
+    assert!(
+        err.message.contains("boom-from-init"),
+        "expected error message after release, got: {}",
+        err.message
+    );
+
+    // Dynamic `require("./lazy")` after release re-decodes from `.psbc` and releases again immediately.
+    assert_eq!(
+        script.query("loadLazy", []).expect("loadLazy"),
+        Data::from("redecoded")
+    );
+    assert_eq!(
+        psbc_compiled.cached_module_count(),
+        0,
+        "dynamically required module must be released right after eval_compiled"
+    );
+
+    // A second VM sharing the same `Compiled` (e.g. second window) re-decodes cleanly and drops again.
+    let second_entry = psbc_compiled.with_entry("init.js").expect("with_entry");
+    assert_eq!(psbc_compiled.cached_module_count(), 1);
+    let second_vm = Script::with_compiled(
+        "release_psbc_win2",
+        psbc_sources.clone(),
+        second_entry,
+        ScriptOptions::new().with_ui(false),
+    );
+    assert_eq!(second_vm.query("value", []).expect("win2 value"), Data::from(19));
+    assert_eq!(psbc_compiled.cached_module_count(), 0);
+
+    // Warming a slot via `with_entry` without loading is also reclaimed by `collect_garbage()`.
+    let _warmed = psbc_compiled.with_entry("unused.js").expect("warm unused");
+    assert_eq!(psbc_compiled.cached_module_count(), 1);
+    script.collect_garbage();
+    assert_eq!(psbc_compiled.cached_module_count(), 0);
+
+    // 2. `.psbc` + accompanying source text also releases to 0 (embedded release plugins may carry both).
+    let hybrid_sources = Sources::new()
+        .with("init.js", init_js)
+        .with("eager.js", eager_js)
+        .with_psbc("init.js", precompile_module("init.js", init_js).expect("hybrid init"))
+        .with_psbc("eager.js", precompile_module("eager.js", eager_js).expect("hybrid eager"));
+    let hybrid_compiled = hybrid_sources.compile().expect("compile hybrid");
+    assert_eq!(hybrid_compiled.cached_module_count(), 2);
+    let hybrid_script = Script::with_compiled(
+        "release_hybrid",
+        hybrid_sources,
+        hybrid_compiled.clone(),
+        ScriptOptions::new().with_ui(false),
+    );
+    assert_eq!(hybrid_script.query("value", []).expect("hybrid value"), Data::from(19));
+    assert_eq!(hybrid_compiled.cached_module_count(), 0);
+
+    // 3. Source-only bundle (no `.psbc`) stays cached for incremental `compile_from` reuse.
+    let src_sources = Sources::new()
+        .with("init.js", init_js)
+        .with("eager.js", eager_js)
+        .with("lazy.js", lazy_js);
+    let src_compiled = src_sources.compile().expect("compile source");
+    assert_eq!(src_compiled.cached_module_count(), 3);
+    let src_script = Script::with_compiled(
+        "keep_src",
+        src_sources.clone(),
+        src_compiled.clone(),
+        ScriptOptions::new().with_ui(false),
+    );
+    assert_eq!(
+        src_compiled.cached_module_count(),
+        3,
+        "source-only slots without .psbc must stay cached for incremental reuse"
+    );
+    assert_eq!(
+        src_script.query("loadLazy", []).expect("src loadLazy"),
+        Data::from("redecoded")
+    );
+    src_script.collect_garbage();
+    assert_eq!(src_compiled.cached_module_count(), 3);
+
+    let updated = src_sources.with("eager.js", "module.exports = { val: 99 };");
+    let recompiled = updated.compile_from(&src_compiled).expect("compile_from");
+    assert_eq!(recompiled.cached_module_count(), 3);
+    src_script.reload(updated).expect("reload");
+    assert_eq!(src_script.query("value", []).expect("reloaded value"), Data::from(99));
+}
+
+#[test]
+fn non_psbc_and_failed_slots_survive_release_compiled() {
+    // Owned-only slot (no `.psbc`, no source).
+    let compiled =
+        super::compile_one("owned.js", "module.exports = { ok: true };").expect("compile");
+    let owned = super::ModuleSlot::precompiled("owned.js".to_owned(), None, None, compiled);
+    assert!(owned.has_cached_module());
+    assert!(!owned.release_compiled());
+    assert!(owned.has_cached_module());
+    assert!(owned.get_or_compile().is_ok());
+
+    // Source-only slot (no `.psbc`).
+    let src: std::sync::Arc<str> = std::sync::Arc::from("module.exports = { ok: true };");
+    let src_compiled = super::compile_one("src.js", &src).expect("compile src");
+    let src_slot =
+        super::ModuleSlot::precompiled("src.js".to_owned(), Some(src), None, src_compiled);
+    assert!(!src_slot.release_compiled());
+    assert!(src_slot.has_cached_module());
+
+    // Cached `Err` diagnostic on a `.psbc` slot stays cached across `release_compiled()`.
+    let bad_psbc = super::PsbcBytes::from(std::borrow::Cow::Borrowed(b"corrupt".as_slice()));
+    let err_slot = super::ModuleSlot::lazy("bad.js".to_owned(), None, Some(bad_psbc));
+    let first_err = err_slot.get_or_compile().expect_err("corrupt psbc fails");
+    assert!(err_slot.is_cached());
+    assert!(!err_slot.has_cached_module());
+    assert!(!err_slot.release_compiled());
+    assert!(err_slot.is_cached());
+    let second_err = err_slot.get_or_compile().expect_err("error stays cached");
+    assert_eq!(first_err.message, second_err.message);
+}
