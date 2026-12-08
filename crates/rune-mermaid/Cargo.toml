@@ -6,6 +6,7 @@ license.workspace = true
 description = "Native Mermaid diagrams for Rune (17 diagram types), drawn with Rune shapes and text."
 
 [dependencies]
+procwatch = { workspace = true }
 rune = { workspace = true }
 
 [dev-dependencies]

@@ -3,6 +3,11 @@
 use crate::*;
 
 impl TextSystem {
+    #[inline]
+    pub(crate) fn sync_color_gauge(&mut self) {
+        self.color_gauge.set(self.color_bytes);
+    }
+
     /// Begins a new batch of glyph placements, reclaiming unused atlas storage.
     /// Previously emitted quads must no longer be sampled after this call. Runtime
     /// calls this automatically; direct text/renderer users call it before shaping.
@@ -32,6 +37,7 @@ impl TextSystem {
         self.color_used = Vec::new();
         self.color_epoch = self.color_epoch.wrapping_add(1);
         self.color_bytes = 0;
+        self.sync_color_gauge();
         self.color_icons.release_images();
         self.animated_icons.release_slots();
     }
@@ -71,6 +77,7 @@ impl TextSystem {
                 self.color_used.clear();
                 self.color_used.resize(self.color_pixels.len(), false);
                 self.color_epoch = self.color_epoch.wrapping_add(1);
+                self.sync_color_gauge();
             }
         }
         for c in self.color_glyphs.values_mut() { c.used = false; }

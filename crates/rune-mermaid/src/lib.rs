@@ -127,6 +127,12 @@ pub use canvas::drawing::try_prepare_drawing;
 pub use canvas::hover::Hover;
 pub use error::MermaidError;
 
+/// Drops stale cached Mermaid scenes on the current thread (keeping those used in the last
+/// commit) and shrinks spare capacity. Safe to call during active continuous drawing.
+pub fn trim_stale_thread_caches() {
+    canvas::scenes::trim_stale();
+}
+
 /// Colours and type a diagram draws with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiagramStyle {

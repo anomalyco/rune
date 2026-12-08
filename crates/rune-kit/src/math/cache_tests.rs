@@ -264,3 +264,31 @@ fn collect_pops_frame_when_closure_unwinds() {
     cache().lock().unwrap().finished.record(Arc::from(SRC_OUTER_OK));
     assert_eq!(version("outer-4029"), 1);
 }
+
+#[test]
+fn trim_stale_drops_only_old_ready_bitmaps_and_updates_gauge() {
+    let mk_ready = |id: u64, byte_len: usize| {
+        CacheEntry::Ready(RenderedMath {
+            id,
+            pixels: Pixels::new(),
+            width_pt: 10.0,
+            height_pt: 10.0,
+            baseline_pt: 8.0,
+            margin_pt: 1.0,
+            byte_len,
+        })
+    };
+    let mut c = MathCache::default();
+    c.commit = 1;
+    c.insert(key("old_ready"), mk_ready(1, 4_096));
+    c.insert(key("old_pending"), CacheEntry::Pending);
+    c.commit = 25;
+    c.insert(key("fresh_ready"), mk_ready(2, 2_048));
+    assert_eq!(c.gauge_bytes(), 6_144);
+
+    c.trim_stale();
+    assert!(!c.entries.contains_key(&key("old_ready")), "stale ready bitmap dropped");
+    assert!(c.entries.contains_key(&key("old_pending")), "pending render preserved");
+    assert!(c.entries.contains_key(&key("fresh_ready")), "recent ready bitmap preserved");
+    assert_eq!(c.gauge_bytes(), 2_048);
+}

@@ -10,6 +10,8 @@ use rune::Color;
 
 use super::{MathKey, RenderedMath};
 
+static MATH_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.kit.math");
+
 /// Cached entries (ready + failed) kept for rows that aren't showing them; what the last two commits
 /// drew and what is still rendering are never evicted, so a screen of math may go over it.
 const MAX_CACHE_ENTRIES: usize = 256;
@@ -98,7 +100,6 @@ impl<K> Default for Lru<K> {
     }
 }
 
-#[derive(Default)]
 pub(super) struct MathCache {
     pub(super) entries: HashMap<MathKey, Cached>,
     /// Every entry by the tick it was last touched at, least recently used first.
@@ -111,6 +112,22 @@ pub(super) struct MathCache {
     /// builds again once it moves, and only then.
     pub(super) finished: Finished,
     pub(super) waiting: VecDeque<Waiting>,
+    gauge: procwatch::Lease,
+}
+
+impl Default for MathCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: Lru::default(),
+            rendered_srcs: HashMap::new(),
+            total_bytes: 0,
+            commit: 0,
+            finished: Finished::default(),
+            waiting: VecDeque::new(),
+            gauge: procwatch::Lease::empty(&MATH_GAUGE),
+        }
+    }
 }
 
 impl MathCache {
@@ -125,6 +142,7 @@ impl MathCache {
         let _ = self.order.remove(c.tick);
         if let CacheEntry::Ready(r) = c.entry {
             self.total_bytes = self.total_bytes.saturating_sub(r.byte_len);
+            self.gauge.set(self.total_bytes);
             if let Some(count) = self.rendered_srcs.get_mut(&key.src) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
@@ -155,6 +173,29 @@ impl MathCache {
             let Some(oldest) = self.order.iter().find(|k| **k != key && self.evictable(k)).cloned() else { break };
             self.remove_entry(&oldest);
         }
+        self.gauge.set(self.total_bytes);
+    }
+
+    /// Drops completed math bitmaps unused for more than `KEEP_COMMITS` commits and shrinks sparse
+    /// tables without disturbing pending renders or recently drawn equations.
+    pub(super) fn trim_stale(&mut self) {
+        let stale: Vec<MathKey> = self
+            .entries
+            .iter()
+            .filter(|(k, v)| matches!(v.entry, CacheEntry::Ready(_)) && self.evictable(k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &stale {
+            self.remove_entry(k);
+        }
+        let cap = (self.entries.len().saturating_mul(2)).max(8);
+        if self.entries.capacity() > cap {
+            self.entries.shrink_to(cap);
+        }
+        let src_cap = (self.rendered_srcs.len().saturating_mul(2)).max(8);
+        if self.rendered_srcs.capacity() > src_cap {
+            self.rendered_srcs.shrink_to(src_cap);
+        }
     }
 
     pub(super) fn clear_bitmaps(&mut self) {
@@ -175,6 +216,11 @@ impl MathCache {
         if self.rendered_srcs.capacity() > src_cap {
             self.rendered_srcs.shrink_to(src_cap);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
     }
 
     #[cfg(test)]

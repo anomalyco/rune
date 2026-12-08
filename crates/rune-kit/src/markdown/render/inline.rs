@@ -29,7 +29,7 @@ fn rest_pad_styles() {
 
 thread_local! {
     static PAD_STYLES: RefCell<std::collections::HashMap<u64, PadStyle>> = {
-        rune::register_thread_rest_hook(rest_pad_styles);
+        crate::budget::register_rest_hook(rest_pad_styles);
         RefCell::new(std::collections::HashMap::new())
     };
 }

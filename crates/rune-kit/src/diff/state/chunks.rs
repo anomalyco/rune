@@ -9,8 +9,10 @@ use crate::diff::model::Side;
 /// File, side and chunk index.
 pub(super) type ChunkKey = (u32, Side, u32);
 
+static DIFF_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.kit.diff");
+
 const MAX_ENTRIES: usize = 512;
-const MAX_BYTES: usize = 8 << 20;
+const MAX_BYTES: usize = 4 << 20;
 
 pub(super) struct ChunkCache {
     map: HashMap<ChunkKey, Rc<Chunk>>,
@@ -19,6 +21,7 @@ pub(super) struct ChunkCache {
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    gauge: procwatch::Lease,
 }
 
 impl Default for ChunkCache {
@@ -29,7 +32,14 @@ impl Default for ChunkCache {
 
 impl ChunkCache {
     pub(super) fn with_limits(max_entries: usize, max_bytes: usize) -> ChunkCache {
-        ChunkCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0, max_entries: max_entries.max(1), max_bytes }
+        ChunkCache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes,
+            gauge: procwatch::Lease::empty(&DIFF_GAUGE),
+        }
     }
 
     pub(super) fn get(&self, key: &ChunkKey) -> Option<Rc<Chunk>> {
@@ -52,12 +62,24 @@ impl ChunkCache {
                 self.bytes -= old.bytes();
             }
         }
+        self.gauge.set(self.bytes);
     }
 
     pub(super) fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
         self.bytes = 0;
+        self.gauge.set(0);
+    }
+
+    pub(super) fn trim(&mut self) {
+        self.clear();
+        if self.map.capacity() > 16 {
+            self.map.shrink_to(0);
+        }
+        if self.order.capacity() > 16 {
+            self.order.shrink_to(0);
+        }
     }
 
     #[cfg(test)]

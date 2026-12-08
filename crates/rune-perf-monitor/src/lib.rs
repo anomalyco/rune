@@ -26,6 +26,7 @@ pub use config::MonitorConfig;
 pub use export::CaptureExport;
 pub use export::EXPORT_SCHEMA_VERSION;
 pub use export::ExportMeta;
+pub use export::gauge_breakdown;
 pub use export_ring::EXPORT_FLAG_BREACH;
 pub use export_ring::EXPORT_FLAG_HAS_ALLOC;
 pub use export_ring::EXPORT_FLAG_HOST_VALID;

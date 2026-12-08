@@ -42,8 +42,8 @@ struct SpanEntry {
 
 thread_local! {
     static SPAN_CACHE: RefCell<Budget<u64, SpanEntry>> = {
-        rune::register_thread_rest_hook(rest_span_cache);
-        RefCell::new(Budget::new(SPAN_CACHE_BYTES))
+        crate::budget::register_rest_hook(rest_span_cache);
+        RefCell::new(Budget::with_gauge(SPAN_CACHE_BYTES, &crate::syntax::SYNTAX_GAUGE))
     };
 }
 

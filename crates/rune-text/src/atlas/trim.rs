@@ -2,6 +2,16 @@
 
 use super::{ATLAS_CPU_START_ROWS, ATLAS_SIZE, Atlas, union_rows};
 
+pub(crate) static ATLAS_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.text.atlas");
+
+pub(super) fn ensure_rows(data: &mut Vec<u8>, need_rows: u32) {
+    let rows = need_rows.clamp(ATLAS_CPU_START_ROWS, ATLAS_SIZE).next_power_of_two().min(ATLAS_SIZE);
+    let bytes = rows as usize * ATLAS_SIZE as usize;
+    if data.len() < bytes {
+        data.resize(bytes, 0);
+    }
+}
+
 fn shrink_page_data(
     data: &mut Vec<u8>,
     used: Option<(u32, u32)>,
@@ -44,6 +54,12 @@ fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
 }
 
 impl Atlas {
+    #[inline]
+    pub(super) fn sync_gauge(&mut self) {
+        let bytes = self.pages.iter().fold(self.data.capacity(), |acc, p| acc.saturating_add(p.data.capacity()));
+        self.gauge.set(bytes);
+    }
+
     /// Shrinks post-eviction glyph atlas CPU shadow buffers, lookup tables, fill queues, and the
     /// GPU outline texel store using 2× hysteresis without evicting any live glyph, disturbing
     /// externally written pages, or forcing a GPU re-upload.
@@ -79,6 +95,7 @@ impl Atlas {
         if self.fills.capacity() > fills_cap {
             self.fills.shrink_to(fills_cap);
         }
+        self.sync_gauge();
         self.outlines.trim_unused();
     }
 }

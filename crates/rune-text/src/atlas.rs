@@ -18,14 +18,7 @@ pub const ATLAS_SIZE: u32 = 2048;
 /// Initial CPU backing rows allocated on a glyph atlas page's first mask (2048 × 128 = 256 KiB);
 /// grows in power-of-two row steps up to [`ATLAS_SIZE`] (4 MiB) as shelves fill.
 pub(crate) const ATLAS_CPU_START_ROWS: u32 = 128;
-
-fn ensure_rows(data: &mut Vec<u8>, need_rows: u32) {
-    let rows = need_rows.clamp(ATLAS_CPU_START_ROWS, ATLAS_SIZE).next_power_of_two().min(ATLAS_SIZE);
-    let bytes = rows as usize * ATLAS_SIZE as usize;
-    if data.len() < bytes {
-        data.resize(bytes, 0);
-    }
-}
+pub(crate) use trim::ATLAS_GAUGE;
 
 /// Looked up for every glyph of every frame, so hashed with Fx rather than SipHash.
 pub(super) type GlyphMap<V> = HashMap<GlyphKey, V, std::hash::BuildHasherDefault<rune_motion::Fx>>;
@@ -292,6 +285,7 @@ pub struct Atlas {
     /// Glyph outlines drawn straight on the GPU, uploaded with the pages.
     #[doc(hidden)]
     pub outlines: super::outline::OutlineStore,
+    pub(super) gauge: procwatch::Lease,
 }
 
 impl Atlas {
@@ -452,6 +446,7 @@ impl Atlas {
             fills: Vec::new(),
             icons: HashMap::new(),
             outlines: super::outline::OutlineStore::empty(),
+            gauge: procwatch::Lease::empty(&ATLAS_GAUGE),
         }
     }
 
@@ -539,6 +534,7 @@ impl Atlas {
         self.outline_fills = false;
         self.fills = Vec::new();
         self.icons = HashMap::new();
+        self.sync_gauge();
         self.outlines.release();
     }
 
@@ -581,6 +577,7 @@ impl Atlas {
                 }
                 self.pages.pop();
             }
+            self.sync_gauge();
         }
         for p in 0..self.page_count() {
             self.shelf_mut(p).end_frame();
@@ -598,7 +595,8 @@ impl Atlas {
         let (page, ax, ay) = self.place(w, h)?;
         let need_rows = (ay + h + 1).min(ATLAS_SIZE);
         let data = if page == 0 { &mut self.data } else { &mut self.pages[page - 1].data };
-        ensure_rows(data, need_rows);
+        trim::ensure_rows(data, need_rows);
+        self.sync_gauge();
         Some((page, ax, ay))
     }
 

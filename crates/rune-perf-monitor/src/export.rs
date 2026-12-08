@@ -155,8 +155,35 @@ pub struct CaptureExport {
     pub(crate) memory_primary: &'static str,
     pub(crate) slope_rss_bytes_per_sec: Option<f64>,
     pub(crate) last_rest_reclaim: Option<RestReclaimExport>,
+    pub(crate) memory_breakdown: Vec<(&'static str, u64)>,
     pub(crate) memory_rows: Vec<MemoryRow>,
     pub(crate) frames: Vec<ExportFrame>,
+}
+
+/// Snapshots every registered [`procwatch::Gauge`] with a positive byte count, ordered largest
+/// first (ties broken ascending by key). Keys are compile-time `&'static str` identifiers.
+pub fn gauge_breakdown() -> Vec<(&'static str, u64)> {
+    let mut rows: Vec<(&'static str, u64)> = procwatch::gauges()
+        .into_iter()
+        .filter_map(|(name, bytes)| (bytes > 0).then_some((name, bytes as u64)))
+        .collect();
+    sort_breakdown(&mut rows);
+    rows
+}
+
+fn sort_breakdown(rows: &mut [(&'static str, u64)]) {
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+}
+
+fn merge_breakdown(target: &mut Vec<(&'static str, u64)>, entries: impl IntoIterator<Item = (&'static str, u64)>) {
+    for (name, bytes) in entries {
+        if let Some(existing) = target.iter_mut().find(|(k, _)| *k == name) {
+            existing.1 = bytes;
+        } else {
+            target.push((name, bytes));
+        }
+    }
+    sort_breakdown(target);
 }
 
 impl CaptureExport {
@@ -168,6 +195,34 @@ impl CaptureExport {
     pub fn spike_count(&self) -> usize { self.spikes.len() }
     /// Number of process memory rows included in this export.
     pub fn memory_sample_count(&self) -> usize { self.memory_rows.len() }
+    /// Optional per-subsystem byte counts exported under `memory.breakdown` (omitted from JSON
+    /// when empty). Keys are compile-time `&'static str` identifiers.
+    pub fn memory_breakdown(&self) -> &[(&'static str, u64)] { &self.memory_breakdown }
+
+    /// Merges caller-supplied per-subsystem byte counts into `memory.breakdown` (updating in place
+    /// on duplicate keys and sorting largest first).
+    ///
+    /// Keys must be compile-time constant identifiers — never leaked runtime strings, file paths,
+    /// URLs, session IDs, or user text.
+    pub fn with_memory_breakdown(mut self, entries: impl IntoIterator<Item = (&'static str, u64)>) -> Self {
+        merge_breakdown(&mut self.memory_breakdown, entries);
+        self
+    }
+
+    /// Replaces `memory.breakdown` with `entries` (last value wins on duplicate keys, sorted
+    /// largest first). Passing an empty iterator clears the breakdown so JSON omits it.
+    ///
+    /// Keys must be compile-time constant identifiers — never leaked runtime strings, file paths,
+    /// URLs, session IDs, or user text.
+    pub fn set_memory_breakdown(&mut self, entries: impl IntoIterator<Item = (&'static str, u64)>) {
+        self.memory_breakdown.clear();
+        merge_breakdown(&mut self.memory_breakdown, entries);
+    }
+
+    /// Merges the current positive [`procwatch::gauges`] snapshot into `memory.breakdown`.
+    pub fn with_procwatch_gauges(self) -> Self {
+        self.with_memory_breakdown(gauge_breakdown())
+    }
 
     /// Serializes this capture snapshot as strictly valid RFC 8259 JSON into `out`.
     pub fn write_json(&self, out: &mut impl Write) -> io::Result<()> {
@@ -274,6 +329,7 @@ pub(crate) fn build_export(
         memory_primary,
         slope_rss_bytes_per_sec,
         last_rest_reclaim,
+        memory_breakdown: gauge_breakdown(),
         memory_rows,
         frames,
     }

@@ -179,3 +179,18 @@ fn trim_unused_shrinks_post_overflow_outline_texels_and_tables() {
         assert!(bytes.len() <= 16 * WIDTH as usize * 16);
     }
 }
+
+#[test]
+fn outline_gauge_tracks_texel_capacity_across_grow_and_release() {
+    let mut store = OutlineStore::default();
+    assert_eq!(store.gauge.bytes(), 0);
+    let built = Built { texels: vec![[1, 0, 0, 0]; 16], bbox: [0.0; 4], upem: 1000.0 };
+    assert!(matches!(store.glyph(key(900), || Some(built)), Found::Outline(_)));
+    let expected = store.texels.capacity() * std::mem::size_of::<[u32; 4]>();
+    assert!(expected > 0);
+    assert_eq!(store.gauge.bytes(), expected);
+    assert!(OUTLINE_GAUGE.get() >= expected as i64);
+
+    store.release();
+    assert_eq!(store.gauge.bytes(), 0);
+}

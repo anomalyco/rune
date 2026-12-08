@@ -400,7 +400,7 @@ impl CachedStream {
 #[cfg(feature = "syntax")]
 thread_local! {
     static LEXERS: RefCell<Lexers> = {
-        rune::register_thread_rest_hook(rest_syntax_cache);
+        crate::budget::register_rest_hook(rest_syntax_cache);
         RefCell::new(Lexers::default())
     };
 }
@@ -408,13 +408,25 @@ thread_local! {
 /// The thread's lexers: one for whole sources, and a small LRU of [`CachedStream`]s for sources
 /// growing at their end (code blocks streaming in), which then lex and map only their new lines.
 #[cfg(feature = "syntax")]
-#[derive(Default)]
 struct Lexers {
     whole: rune_highlights::Highlighter,
     /// Active streaming sources (MRU at the back), bounded by `MAX_STREAMS` and `STREAM_CACHE_BYTES`.
     streams: Vec<CachedStream>,
     /// Recent whole sources (MRU at the back), to spot ones that grow into streams.
     last: Vec<(Lang, String)>,
+    gauge: procwatch::Lease,
+}
+
+#[cfg(feature = "syntax")]
+impl Default for Lexers {
+    fn default() -> Self {
+        Self {
+            whole: rune_highlights::Highlighter::default(),
+            streams: Vec::new(),
+            last: Vec::new(),
+            gauge: procwatch::Lease::empty(&SYNTAX_GAUGE),
+        }
+    }
 }
 
 #[cfg(feature = "syntax")]
@@ -504,6 +516,7 @@ impl Lexers {
         {
             self.streams.remove(0);
         }
+        self.gauge.set(self.stream_bytes());
     }
 
     fn highlights_vec(&mut self, lang: Lang, code: &str) -> Vec<Highlight> {
@@ -540,6 +553,7 @@ impl Lexers {
         self.streams.shrink_to_fit();
         self.last.clear();
         self.last.shrink_to_fit();
+        self.gauge.set(self.stream_bytes());
     }
 }
 
@@ -654,6 +668,8 @@ fn tidy(mut v: Vec<Highlight>, src: &str) -> Vec<Highlight> {
     v
 }
 
+pub(crate) static SYNTAX_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.kit.syntax");
+
 /// Estimated bytes of highlights kept beyond those on screen (see [`Budget`]).
 const CACHE_BYTES: usize = 2 << 20;
 
@@ -676,8 +692,8 @@ fn rest_syntax_cache() {
 
 thread_local! {
     static CACHE: RefCell<Budget<u64, Entry>> = {
-        rune::register_thread_rest_hook(rest_syntax_cache);
-        RefCell::new(Budget::new(CACHE_BYTES))
+        crate::budget::register_rest_hook(rest_syntax_cache);
+        RefCell::new(Budget::with_gauge(CACHE_BYTES, &SYNTAX_GAUGE))
     };
 }
 

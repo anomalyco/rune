@@ -10,6 +10,8 @@ use super::build::Built;
 #[path = "store_tests.rs"]
 mod store_tests;
 
+static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.text.outline");
+
 /// Texels per row of the store's texture.
 #[doc(hidden)]
 pub const WIDTH: u32 = 1024;
@@ -82,6 +84,7 @@ pub struct OutlineStore {
     support: Support,
     /// Rows the device's texture can hold: `MAX_ROWS` or its largest texture side, if smaller.
     max_rows: u32,
+    gauge: procwatch::Lease,
 }
 
 impl Default for OutlineStore {
@@ -104,7 +107,13 @@ impl OutlineStore {
             full: false,
             support: Support::Untried,
             max_rows: MAX_ROWS,
+            gauge: procwatch::Lease::empty(&OUTLINE_GAUGE),
         }
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.gauge.set(self.texels.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>()));
     }
 
     fn prune_empty_glyphs(&mut self) {
@@ -164,6 +173,7 @@ impl OutlineStore {
         }
         if end > self.texels.len() {
             self.texels.resize(end.next_multiple_of(WIDTH as usize), [0; 4]);
+            self.sync_gauge();
         }
         self.texels[at..end].copy_from_slice(texels);
         if relative {
@@ -230,6 +240,7 @@ impl OutlineStore {
         if self.hints.capacity() > hints_cap {
             self.hints.shrink_to(hints_cap);
         }
+        self.sync_gauge();
     }
 
     /// Releases every outline record and frees its backing storage, keeping the renderer's
@@ -242,6 +253,7 @@ impl OutlineStore {
         self.hints = Default::default();
         self.dirty = None;
         self.full = false;
+        self.sync_gauge();
     }
 
     /// The texels records fill so far (texel 0 included), as a recording keeps them.
@@ -251,7 +263,9 @@ impl OutlineStore {
     /// A store holding `texels` (a recording's `used_texels`) and nothing else.
     #[doc(hidden)]
     pub fn from_texels(texels: Vec<[u32; 4]>) -> OutlineStore {
-        OutlineStore { used: texels.len(), texels, ..OutlineStore::default() }
+        let mut store = OutlineStore { used: texels.len(), texels, ..OutlineStore::default() };
+        store.sync_gauge();
+        store
     }
 
     /// Texel `i`, zero past the end.

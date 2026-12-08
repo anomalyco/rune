@@ -142,7 +142,7 @@ const MAX_STRIDE_PROBES: usize = 64;
 
 thread_local! {
     static PLOT_WIDTHS: RefCell<HashMap<u64, HashMap<String, f32>>> = {
-        rune::register_thread_rest_hook(rest_plot_widths);
+        crate::budget::register_rest_hook(rest_plot_widths);
         RefCell::new(HashMap::new())
     };
 }

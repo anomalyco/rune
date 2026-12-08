@@ -198,6 +198,7 @@ impl TextSystem {
             color_used: Vec::new(),
             color_epoch: 0,
             color_bytes: 0,
+            color_gauge: procwatch::Lease::empty(&atlas::ATLAS_GAUGE),
             color_placed: 0,
             #[cfg(test)]
             color_lookups: 0,

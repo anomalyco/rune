@@ -489,3 +489,74 @@ fn json_export_escaping_f32_year_9999_nullability_and_dictionaries() {
         assert_eq!(j.get("meta").get("displayHz"), &Json::Null);
     }
 }
+
+#[test]
+fn memory_breakdown_omitted_when_empty_and_deduped_sorted_escaped_when_set() {
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let now = rune::time::now();
+    let mut empty = mon.capture_export_at(now, ExportMeta::default(), None, "off");
+    empty.set_memory_breakdown(std::iter::empty());
+    assert!(empty.memory_breakdown().is_empty());
+    let empty_json = JsonParser::parse(&empty.to_json_string()).unwrap();
+    assert!(
+        !empty_json.get("memory").as_obj().contains_key("breakdown"),
+        "empty breakdown must be omitted for backwards compatibility"
+    );
+
+    let populated = empty.with_memory_breakdown([
+        ("pages", 2_048),
+        ("transcripts", 1_024),
+        ("alpha", 2_048),
+        ("pages", 4_096),
+        ("esc\"key\\line\n", 512),
+    ]);
+    assert_eq!(
+        populated.memory_breakdown(),
+        &[
+            ("pages", 4_096),
+            ("alpha", 2_048),
+            ("transcripts", 1_024),
+            ("esc\"key\\line\n", 512),
+        ]
+    );
+    let raw = populated.to_json_string();
+    let p_pages = raw.find("\"pages\": 4096").unwrap();
+    let p_alpha = raw.find("\"alpha\": 2048").unwrap();
+    let p_tx = raw.find("\"transcripts\": 1024").unwrap();
+    assert!(p_pages < p_alpha && p_alpha < p_tx, "serialized largest first");
+
+    let parsed = JsonParser::parse(&raw).expect("valid RFC 8259 JSON without duplicate keys");
+    let bd = parsed.get("memory").get("breakdown");
+    assert_eq!(bd.get("pages").as_f64(), 4_096.0);
+    assert_eq!(bd.get("alpha").as_f64(), 2_048.0);
+    assert_eq!(bd.get("transcripts").as_f64(), 1_024.0);
+    assert_eq!(bd.get("esc\"key\\line\n").as_f64(), 512.0);
+}
+
+#[test]
+fn memory_breakdown_captures_positive_procwatch_gauges_and_merges_app_rows() {
+    static TEST_GAUGE: procwatch::Gauge = procwatch::Gauge::new("test.perf_monitor.cache");
+    static ZERO_GAUGE: procwatch::Gauge = procwatch::Gauge::new("test.perf_monitor.zero");
+
+    ZERO_GAUGE.set(0);
+    let mut lease = procwatch::Lease::empty(&TEST_GAUGE);
+    lease.set(16_384);
+
+    let snap = gauge_breakdown();
+    assert!(snap.contains(&("test.perf_monitor.cache", 16_384)));
+    assert!(!snap.iter().any(|(k, _)| *k == "test.perf_monitor.zero"));
+
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let exp = mon
+        .capture_export_at(rune::time::now(), ExportMeta::default(), None, "active")
+        .with_memory_breakdown([("transcripts", 32_768)])
+        .with_procwatch_gauges();
+    let parsed = JsonParser::parse(&exp.to_json_string()).unwrap();
+    let bd = parsed.get("memory").get("breakdown");
+    assert_eq!(bd.get("transcripts").as_f64(), 32_768.0);
+    assert_eq!(bd.get("test.perf_monitor.cache").as_f64(), 16_384.0);
+    assert!(!bd.as_obj().contains_key("test.perf_monitor.zero"));
+
+    drop(lease);
+    assert!(!gauge_breakdown().iter().any(|(k, _)| *k == "test.perf_monitor.cache"));
+}

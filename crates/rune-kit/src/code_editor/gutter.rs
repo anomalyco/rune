@@ -35,11 +35,11 @@ struct WrapRowsEntry {
 
 thread_local! {
     static WRAP_WIDTHS: RefCell<HashMap<(u64, u64), f32>> = {
-        rune::register_thread_rest_hook(rest_gutter_caches);
+        crate::budget::register_rest_hook(rest_gutter_caches);
         RefCell::new(HashMap::new())
     };
     static WRAP_ROWS: RefCell<Budget<u64, WrapRowsEntry>> = {
-        rune::register_thread_rest_hook(rest_gutter_caches);
+        crate::budget::register_rest_hook(rest_gutter_caches);
         RefCell::new(Budget::new(WRAP_ROWS_BUDGET))
     };
 }

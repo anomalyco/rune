@@ -4,8 +4,42 @@
 #![cfg_attr(not(feature = "markdown"), allow(dead_code))]
 
 use std::borrow::Borrow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
+
+thread_local! {
+    static KIT_REST_HOOKS: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Registers a thread-local cache rest hook with both Rune's idle rest runner and `rune-kit`'s
+/// own active-sweep list ([`crate::trim_stale_thread_caches`]). Deduplicated by function pointer.
+pub(crate) fn register_rest_hook(hook: fn()) {
+    rune::register_thread_rest_hook(hook);
+    KIT_REST_HOOKS
+        .try_with(|hooks| {
+            if let Ok(mut list) = hooks.try_borrow_mut()
+                && !list.iter().any(|&f| std::ptr::fn_addr_eq(f, hook))
+            {
+                list.push(hook);
+            }
+        })
+        .ok();
+}
+
+/// Runs every `rune-kit` thread-local rest hook initialized on the calling thread.
+pub(crate) fn run_rest_hooks() {
+    let mut i = 0;
+    loop {
+        let hook = KIT_REST_HOOKS
+            .try_with(|hooks| hooks.try_borrow().ok().and_then(|list| list.get(i).copied()))
+            .ok()
+            .flatten();
+        let Some(f) = hook else { break };
+        f();
+        i += 1;
+    }
+}
 
 struct Slot<V> {
     value: V,
@@ -30,11 +64,30 @@ pub(crate) struct Budget<K, V> {
     limit: usize,
     clock: u64,
     last_sweep: u64,
+    gauge: Option<procwatch::Lease>,
 }
 
 impl<K: Hash + Eq, V> Budget<K, V> {
     pub(crate) fn new(limit: usize) -> Self {
-        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0 }
+        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0, gauge: None }
+    }
+
+    pub(crate) fn with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
+        Budget {
+            map: HashMap::new(),
+            bytes: 0,
+            limit,
+            clock: 0,
+            last_sweep: 0,
+            gauge: Some(procwatch::Lease::empty(gauge)),
+        }
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if let Some(g) = &mut self.gauge {
+            g.set(self.bytes);
+        }
     }
 
     pub(crate) fn get<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
@@ -63,6 +116,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     {
         let Some(slot) = self.map.remove(key) else { return false };
         self.bytes -= slot.bytes;
+        self.sync_gauge();
         true
     }
 
@@ -96,6 +150,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         if self.map.capacity() > cap {
             self.map.shrink_to(cap);
         }
+        self.sync_gauge();
     }
 
     /// Inserts `key`, returning `true` if active TTL sweeping or budget eviction removed at least
@@ -115,6 +170,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         if self.bytes > self.limit {
             evicted |= self.evict(now);
         }
+        self.sync_gauge();
         evicted
     }
 
@@ -242,5 +298,28 @@ mod tests {
         assert!(b.peek("bump").is_some());
         assert!(b.peek("fresh").is_some());
         assert_eq!(b.bytes(), 340);
+    }
+
+    #[test]
+    fn budget_with_gauge_tracks_insert_remove_rest_and_drop() {
+        static TEST_G: procwatch::Gauge = procwatch::Gauge::new("test.kit.budget");
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        rt.invalidate();
+        rt.frame(0.01);
+        {
+            let mut b = Budget::with_gauge(512, &TEST_G);
+            b.insert("a", (), 120);
+            b.insert("b", (), 80);
+            assert_eq!(TEST_G.get(), 200);
+            assert!(b.remove("a"));
+            assert_eq!(TEST_G.get(), 80);
+            rt.invalidate();
+            rt.frame(0.01);
+            b.rest();
+            assert_eq!(TEST_G.get(), 0);
+            b.insert("c", (), 50);
+            assert_eq!(TEST_G.get(), 50);
+        }
+        assert_eq!(TEST_G.get(), 0);
     }
 }

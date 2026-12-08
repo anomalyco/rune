@@ -100,14 +100,34 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// Creates a zero-byte lease against `gauge` without registering it until a non-zero count is
+    /// stored via [`Self::set`].
+    pub const fn empty(gauge: &'static Gauge) -> Lease {
+        Lease { gauge, bytes: 0 }
+    }
+
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Updates the leased byte count to `bytes`, emitting a relaxed atomic delta only when the
+    /// value changes.
+    #[inline]
+    pub fn set(&mut self, bytes: usize) {
+        if bytes > self.bytes {
+            self.gauge.add(bytes - self.bytes);
+        } else if bytes < self.bytes {
+            self.gauge.sub(self.bytes - bytes);
+        }
+        self.bytes = bytes;
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.gauge.sub(self.bytes);
+        if self.bytes > 0 {
+            self.gauge.sub(self.bytes);
+        }
     }
 }
 
@@ -153,5 +173,32 @@ mod tests {
         A.add(1);
         A.sub(1);
         assert_eq!(gauges().iter().filter(|(n, _)| *n == "test.a").count(), 1);
+    }
+
+    #[test]
+    fn empty_lease_tracks_deltas_and_clears_on_drop() {
+        static C: Gauge = Gauge::new("test.c");
+        if !ON {
+            let mut l = Lease::empty(&C);
+            l.set(512);
+            assert_eq!(C.get(), 0);
+            return;
+        }
+        let mut l1 = Lease::empty(&C);
+        let mut l2 = Lease::empty(&C);
+        assert_eq!(C.get(), 0);
+        l1.set(0);
+        assert_eq!(C.get(), 0);
+        l1.set(400);
+        l2.set(600);
+        assert_eq!(C.get(), 1000);
+        l1.set(400);
+        assert_eq!(C.get(), 1000);
+        l1.set(150);
+        assert_eq!(C.get(), 750);
+        drop(l2);
+        assert_eq!(C.get(), 150);
+        drop(l1);
+        assert_eq!(C.get(), 0);
     }
 }

@@ -403,6 +403,7 @@ impl TextSystem {
     fn add_color_glyph(&mut self, key: GlyphKey, face: &Face, pixels: rune_image::pixels::Pixels, at: zeno::Placement) -> ColorGlyph {
         self.note_mask_font(face);
         self.color_bytes = self.color_bytes.saturating_add((at.width as usize) * (at.height as usize) * 4);
+        self.sync_color_gauge();
         self.color_pixels.push(pixels);
         self.color_used.push(true);
         self.color_placed += 1;
@@ -443,6 +444,7 @@ impl TextSystem {
         };
         if image.color {
             self.color_bytes = self.color_bytes.saturating_add(image.data.len());
+            self.sync_color_gauge();
             let pixels = rune_image::pixels::Pixels::new();
             pixels.set(image.w, image.h, image.data);
             self.color_pixels.push(pixels);

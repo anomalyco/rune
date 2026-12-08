@@ -7,7 +7,7 @@
 //! long a line runs it never pushes out the line before it, which each of its strings holds to.
 //! At thread rest it keeps only what the last commit used.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -17,6 +17,8 @@ use super::{Op, Scene};
 use crate::error::MermaidError;
 use crate::layout::steady;
 use crate::{DiagramStyle, Hover, try_scene};
+
+static SCENES_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.mermaid.scenes");
 
 /// Scenes kept at most.
 pub(crate) const CACHE_LEN: usize = 24;
@@ -113,17 +115,34 @@ impl Entry {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Cache {
     entries: Vec<Entry>,
     bytes: usize,
     clock: u64,
+    gauge: procwatch::Lease,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+            clock: 0,
+            gauge: procwatch::Lease::empty(&SCENES_GAUGE),
+        }
+    }
 }
 
 impl Cache {
     fn new() -> Self {
+        SCENES_INIT.set(true);
         rune::register_thread_rest_hook(rest_scenes);
         Cache::default()
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.gauge.set(self.bytes);
     }
 
     /// The scene kept for `k`, marked as just used.
@@ -170,6 +189,7 @@ impl Cache {
             used: self.clock,
             commit: now,
         });
+        self.sync_gauge();
     }
 
     #[cfg(test)]
@@ -198,6 +218,7 @@ impl Cache {
 
     fn recount(&mut self) {
         self.bytes = self.entries.iter().map(|e| e.bytes).sum();
+        self.sync_gauge();
     }
 }
 
@@ -209,6 +230,14 @@ fn rest_scenes() {
             }
         })
         .ok();
+}
+
+/// Drops cached Mermaid scenes not used in the last commit on the current thread without
+/// initializing the cache if this thread has not rendered a diagram.
+pub(crate) fn trim_stale() {
+    if SCENES_INIT.try_with(Cell::get).unwrap_or(false) {
+        rest_scenes();
+    }
 }
 
 fn points(op: &Op) -> &[[f32; 2]] {
@@ -233,6 +262,7 @@ fn built_bytes(src: &str, built: &Built) -> usize {
 }
 
 thread_local! {
+    static SCENES_INIT: Cell<bool> = const { Cell::new(false) };
     pub(crate) static SCENES: RefCell<Cache> = RefCell::new(Cache::new());
 }
 
