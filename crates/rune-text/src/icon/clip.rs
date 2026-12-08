@@ -20,6 +20,7 @@ use zeno::{Fill, Point, Transform};
 
 use super::area;
 use super::convex::{self, El, V};
+use super::view_box;
 use super::{NON_RENDERING, attr, ctm_is_safe, element_path, element_shape, num, paint_shape, then, transform, union};
 
 /// Maximum distinct `<clipPath>` definitions collected from one icon body.
@@ -114,23 +115,117 @@ pub(super) struct ClipDefs<'a> {
     defs: HashMap<&'a str, ClipPathDef<'a>>,
 }
 
-/// Yields the next `>`-delimited segment of an SVG fragment while advancing `rest` to the suffix
-/// immediately after `>`.
+/// Yields the next XML element start, self-closing, or end tag from `rest` (starting with `<`
+/// and excluding the closing `>`), advancing `rest` to immediately after `>`.
+///
+/// Skips character data (including raw `>`), XML comments (`<!--...-->`), processing instructions
+/// (`<?...?>`), CDATA sections (`<![CDATA[...]]>`), `<!DOCTYPE ...>` declarations (including
+/// `[...]` internal subsets), and other `<!...>` markup declarations, while respecting single-
+/// and double-quoted attribute values. Truncated or unclosed markup drains `rest` and returns
+/// `None` without panicking or looping.
 pub(super) fn next_tag<'a>(rest: &mut &'a str) -> Option<&'a str> {
-    if rest.is_empty() {
+    let src = *rest;
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let Some(rel) = src[pos..].find('<') else {
+            *rest = "";
+            return None;
+        };
+        pos += rel;
+        let rem = &src[pos..];
+
+        if let Some(after) = rem.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                *rest = "";
+                return None;
+            };
+            pos += 4 + end + 3;
+            continue;
+        }
+        if let Some(after) = rem.strip_prefix("<![CDATA[") {
+            let Some(end) = after.find("]]>") else {
+                *rest = "";
+                return None;
+            };
+            pos += 9 + end + 3;
+            continue;
+        }
+        if let Some(after) = rem.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                *rest = "";
+                return None;
+            };
+            pos += 2 + end + 2;
+            continue;
+        }
+        if rem.starts_with("<!DOCTYPE") {
+            let Some(end) = view_box::skip_doctype(src, pos) else {
+                *rest = "";
+                return None;
+            };
+            pos = end;
+            continue;
+        }
+        if rem.starts_with("<!") {
+            let Some(end) = view_box::skip_markup_decl(bytes, pos + 2) else {
+                *rest = "";
+                return None;
+            };
+            pos = end;
+            continue;
+        }
+        if let Some(after) = rem.strip_prefix("</") {
+            let Some(end) = after.find('>') else {
+                *rest = "";
+                return None;
+            };
+            let close_end = pos + 2 + end;
+            let tag_slice = &src[pos..close_end];
+            pos = close_end + 1;
+            if tag_slice[2..].trim().is_empty() {
+                continue;
+            }
+            *rest = &src[pos..];
+            return Some(tag_slice);
+        }
+
+        // Ignore a stray `<` not immediately followed by a tag name character so malformed text
+        // such as `<title>a < b</title>` does not swallow `</title>`.
+        let Some(&first) = bytes.get(pos + 1) else {
+            *rest = "";
+            return None;
+        };
+        if first.is_ascii_whitespace() || matches!(first, b'<' | b'>' | b'/' | b'=' | b'"' | b'\'') {
+            pos += 1;
+            continue;
+        }
+
+        let mut i = pos + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' | b'\'' => {
+                    let Some(after_q) = view_box::skip_quoted(bytes, i) else {
+                        *rest = "";
+                        return None;
+                    };
+                    i = after_q;
+                }
+                b'>' => {
+                    let tag_slice = &src[pos..i];
+                    *rest = &src[i + 1..];
+                    return Some(tag_slice);
+                }
+                _ => i += 1,
+            }
+        }
+        *rest = "";
         return None;
     }
-    match rest.split_once('>') {
-        Some((head, tail)) => {
-            *rest = tail;
-            Some(head)
-        }
-        None => {
-            let head = *rest;
-            *rest = "";
-            Some(head)
-        }
-    }
+
+    *rest = "";
+    None
 }
 
 /// Reads a single CSS declaration property from an element's `style="..."` attribute.
@@ -219,12 +314,7 @@ impl<'a> ClipDefs<'a> {
         let mut elements = 0usize;
         let mut rest = body;
 
-        while let Some(raw) = next_tag(&mut rest) {
-            let el = raw.trim();
-            let el = el.find('<').map_or(el, |i| &el[i..]);
-            if el.is_empty() || el.starts_with("<!") || el.starts_with("<?") {
-                continue;
-            }
+        while let Some(el) = next_tag(&mut rest) {
             if el.starts_with("</") {
                 let close_tag = el.trim_start_matches("</").split_whitespace().next().unwrap_or("");
                 rule_stack.pop();
@@ -590,12 +680,7 @@ fn group_bbox(after_group: &str) -> Option<BBox> {
     let mut elements = 0usize;
     let mut rest = after_group;
 
-    while let Some(raw) = next_tag(&mut rest) {
-        let el = raw.trim();
-        let el = el.find('<').map_or(el, |i| &el[i..]);
-        if el.is_empty() || el.starts_with("<!") || el.starts_with("<?") {
-            continue;
-        }
+    while let Some(el) = next_tag(&mut rest) {
         if el.starts_with("</") {
             scopes.pop();
             if scopes.is_empty() {
