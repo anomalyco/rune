@@ -3,8 +3,11 @@
 
 use crate::render::Instance;
 use crate::runtime::RuntimeCore;
-use crate::runtime::paint::inh::{Inh, InhCold};
+use crate::runtime::paint::inh::InhCold;
 use crate::runtime::rect::intersect;
+
+/// Clip edge magnitude at or past which an edge represents open `NO_CLIP` and never shifts.
+pub(super) const OPEN_EDGE: f32 = 1e6;
 
 /// Bitmask of axes whose outer logical or paint clip edge changed: bit 0 = X, bit 1 = Y.
 #[inline(always)]
@@ -68,7 +71,7 @@ pub(super) fn patch_instance_clip(
     for e in 0..4 {
         if q.clip[e].to_bits() == old_pc[e].to_bits() {
             q.clip[e] = new_pc[e];
-        } else if has_inner {
+        } else if has_inner && q.clip[e].abs() < OPEN_EDGE {
             q.clip[e] += if e % 2 == 0 { shift_x } else { shift_y };
         }
     }
@@ -92,37 +95,15 @@ pub(super) fn patch_inh_clips(
         let delta = if e % 2 == 0 { shift_x } else { shift_y };
         if clip[e].to_bits() == old_c[e].to_bits() {
             clip[e] = new_c[e];
-        } else if has_inner {
+        } else if has_inner && clip[e].abs() < OPEN_EDGE {
             clip[e] += delta;
         }
         if paint_clip[e].to_bits() == old_pc[e].to_bits() {
             paint_clip[e] = new_pc[e];
-        } else if has_inner {
+        } else if has_inner && paint_clip[e].abs() < OPEN_EDGE {
             paint_clip[e] += delta;
         }
     }
-}
-
-/// Debug check: verifies that a visible outer-clip-patched subtree's freshly painted `inh_scratch`
-/// `clip` and `paint_clip` match what `patch_inh_clips` would produce.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn visible_inh_clips_differ(
-    now_inh: &[Inh],
-    prev_inh: &[Inh],
-    old_c: [f32; 4],
-    new_c: [f32; 4],
-    old_pc: [f32; 4],
-    new_pc: [f32; 4],
-    has_inner: bool,
-    shift_x: f32,
-    shift_y: f32,
-) -> bool {
-    now_inh.iter().zip(prev_inh).any(|(cur, was)| {
-        let (mut c, mut pc) = (was.clip, was.paint_clip);
-        patch_inh_clips(&mut c, &mut pc, old_c, new_c, old_pc, new_pc, has_inner, shift_x, shift_y);
-        c.map(f32::to_bits) != cur.clip.map(f32::to_bits)
-            || pc.map(f32::to_bits) != cur.paint_clip.map(f32::to_bits)
-    })
 }
 
 /// Fractional-scale rounding tolerance for `check_shifted`: preserves the `1e-4` pt floor near

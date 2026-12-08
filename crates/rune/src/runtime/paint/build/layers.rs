@@ -557,6 +557,7 @@ impl RuntimeCore {
                 rect: marker_rect,
                 base_own,
                 base_opacity,
+                pinh_opacity: pinh.opacity,
                 pinh_paint_opacity: pinh.paint_opacity,
                 loop_value,
                 visible,

@@ -762,7 +762,7 @@ impl RuntimeCore {
             mark_ranges,
             glyph_count,
         );
-        if !recorded_plain_rect && matches!(self.tree.nodes[i].looping.as_ref().map(|l| l.kind), Some(rune_motion::LoopKind::OpacityCycle(_))) {
+        if !recorded_plain_rect && self.wants_leaf_opacity_slot(i) {
             self.maybe_record_leaf_cycle(paint_keep::cycle::LeafCycleInfo {
                 node: i,
                 primitive_start,
@@ -775,7 +775,7 @@ impl RuntimeCore {
                 hairline_alpha,
                 loop_value,
                 has_area,
-                fill_base_a: base[3],
+                fill_base: base,
                 border_base_a: raw_border_a,
                 eligible: leaf_cycle_eligible,
             });

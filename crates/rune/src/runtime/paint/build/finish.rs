@@ -481,6 +481,7 @@ impl RuntimeCore {
         }
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
+        self.record_scroll_slots([0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale]);
         self.prune_versioned_shape_slots();
         self.finish_versioned_shape_frame();
         if self.paint.tracks_native_materials()
