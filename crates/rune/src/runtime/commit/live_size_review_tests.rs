@@ -418,7 +418,7 @@ fn layout_size_reader_updates_after_live_width_and_smoothed_virtual_rows_remount
 
 /// Blockers 6 & 7: `PaintKeep` outer-clip reuse must refuse cleanly (exact pixel/instance parity,
 /// zero debug `check_shifted` mismatches) under ancestor `scroll_fade`, tight rounded clip, nested
-/// `.scroll()` without `.clip()`, and active `sticky_top` headers.
+/// `.scroll()` without `.clip_soft(0.0)`, and active `sticky_top` headers.
 #[test]
 fn paint_keep_reclip_refuses_fade_rounded_nested_scroll_and_sticky_with_exact_parity() {
     struct S {
@@ -443,7 +443,7 @@ fn paint_keep_reclip_refuses_fade_rounded_nested_scroll_and_sticky_with_exact_pa
                 .padding(4.0)
                 .child(el().size(12.0, 12.0).fill(ACCENT));
             if s.mode == 2 && i == 1 {
-                // Nested `.scroll()` without explicit `.clip()`.
+                // Nested `.scroll()` without explicit `.clip_soft(0.0)`.
                 item = col()
                     .key(format!("it_{i}"))
                     .w(100.0)
@@ -501,6 +501,256 @@ fn paint_keep_reclip_refuses_fade_rounded_nested_scroll_and_sticky_with_exact_pa
                 assert_eq!(got_inst, instance_bytes(&rt.instances), "mode={mode}: instance parity vs fresh paint");
                 assert_eq!(got_px, render_cpu(&rt, 320, 120), "mode={mode}: pixel parity vs fresh paint");
             }
+        }
+    }
+}
+
+/// Blocker follow-up: jumping to the bottom of a scroller whose `on_scroll_offset` collapses a
+/// `live_height` header inside the same content must schedule a follow-up frame so `step_scroll`
+/// clamps the offset to the new smaller `max_offset`, then return cleanly to idle (zero spin).
+#[test]
+fn scroll_jump_collapsing_live_height_header_clamps_offset_and_idles() {
+    struct S {
+        header_h: Live<f32>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let hh = s.header_h.clone();
+        let mut content = col()
+            .w_full()
+            .child(el().key("hdr").w_full().h(60.0).live_height(&s.header_h).fill(RED));
+        for i in 0..10 {
+            content = content.child(el().key(format!("row_{i}")).w_full().h(30.0).fill(PANEL));
+        }
+        col()
+            .key("scroller")
+            .w(240.0)
+            .h(120.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_scroll_offset(move |pos| {
+                // Collapse header by 60 pt once scrolled past 40 pt.
+                hh.set(if pos.offset[1] > 40.0 { 0.0 } else { 60.0 });
+            })
+            .child(content)
+    }
+
+    let mut rt = Runtime::new(S { header_h: Live::new(60.0) }, view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    rt.frame(0.0);
+
+    let scroll_sample = |rt: &Runtime<S>| {
+        rt.core()
+            .scroll_samples()
+            .into_iter()
+            .find(|p| p.path.ends_with("scroller"))
+            .expect("scroller")
+    };
+    let s0 = scroll_sample(&rt);
+    // 60 + 10*30 = 360 total height -> max_y = 240.
+    assert!((s0.max_y - 240.0).abs() < 1e-2, "initial max_y=240: {s0:?}");
+
+    // Jump straight to old bottom (240.0): `on_scroll_offset` collapses header from 60 -> 0 in the
+    // same frame, shrinking content to 300 (new max_y = 180). Must request a follow-up frame!
+    rt.update(|_, tx| tx.scroll_to_y("scroller", 240.0));
+    let wants_next = rt.frame(0.0);
+    assert!(wants_next, "collapsing live_height from on_scroll_offset must schedule a follow-up clamp frame");
+    assert!((rect_of(&rt, "hdr")[3]).abs() < 1e-3, "header collapsed to 0 in the scrolled frame");
+
+    // Follow-up frame clamps offset from 240 -> 180; subsequent frame must return to idle (no spin).
+    rt.frame(1.0 / 60.0);
+    let s1 = scroll_sample(&rt);
+    assert!((s1.max_y - 180.0).abs() < 1e-2, "collapsed max_y=180: {s1:?}");
+    assert!(
+        (s1.offset_y - 180.0).abs() < 1e-2,
+        "scroll offset must clamp to new max_y=180 without blank strip below: {s1:?}"
+    );
+    let settled = !rt.frame(1.0 / 60.0);
+    assert!(settled && !rt.animating, "runtime must return to idle after clamping (no spin)");
+}
+
+/// Per-edge fade check & nested rounded-ancestor clip check:
+/// 1. Horizontal width drag under a **vertical-only** `scroll_fade` (`timeline-fade`) MUST hit
+///    `PaintKeep` outer-clip reuse (`last_kept > 0`) with exact pixel/instance parity.
+/// 2. Vertical height shrink over a bottom `scroll_fade` ramp MUST refuse visible reuse (exact parity).
+/// 3. Rounded clip on an **ancestor** above a resizing rectangular `.clip_soft(0.0)` child (`< 2 * radius`)
+///    MUST refuse visible reuse (exact parity).
+#[test]
+fn paint_keep_reclip_allows_orthogonal_fade_and_refuses_moving_fade_or_ancestor_rounded() {
+    // 1 & 2: Vertical-only `scroll_fade` viewport with both `live_width` and `live_height`.
+    struct FadeS {
+        w: Live<f32>,
+        h: Live<f32>,
+    }
+    fn fade_view(s: &FadeS, _: &mut Cx<FadeS>) -> El {
+        let mut inner = col().w_full().padding(8.0).gap(6.0);
+        for i in 0..16 {
+            inner = inner.child(
+                row()
+                    .key(format!("card_{i}"))
+                    .w(120.0)
+                    .h(22.0)
+                    .fill(PANEL)
+                    .padding(3.0)
+                    .child(el().size(12.0, 12.0).fill(ACCENT))
+                    .child(text(format!("Msg {i}")).font(TextStyle::new(11.0, 400.0)).color(WHITE)),
+            );
+        }
+        row().w_full().h_full().child(
+            col()
+                .key("vp")
+                .w(320.0)
+                .h(200.0)
+                .live_width(&s.w)
+                .live_height(&s.h)
+                .fill(BG)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_fade(ScrollFade::feather(20.0))
+                .child(inner),
+        )
+    }
+
+    for force_copy in [false, true] {
+        let mut rt = Runtime::new(
+            FadeS { w: Live::new(320.0), h: Live::new(200.0) },
+            fade_view,
+            (360.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.check_live_only(false);
+        rt.core_mut().paint.keep_mut().force_copy = force_copy;
+        rt.frame(0.0);
+        // Scroll so BOTH top and bottom vertical fades are actively populated in `paint_fade`.
+        rt.update(|_, tx| tx.scroll_to_y("vp", 40.0));
+        rt.frame(0.0);
+
+        // (1) Horizontal width drag: orthogonal to vertical fade -> MUST hit PaintKeep reuse!
+        let mut horiz_kept = 0usize;
+        for w in [319.0_f32, 318.0, 310.0, 290.0] {
+            rt.state.w.set(w);
+            rt.frame(1.0 / 165.0);
+            horiz_kept += rt.core().paint.keep_last_kept();
+            assert_eq!(rt.core().paint.keep_check_mismatches(), 0, "horiz force_copy={force_copy} w={w}");
+        }
+        assert!(
+            horiz_kept > 40,
+            "force_copy={force_copy}: vertical-only scroll_fade must allow horizontal PaintKeep outer-clip reuse, got {horiz_kept}"
+        );
+        if force_copy {
+            let got_inst = instance_bytes(&rt.instances).to_vec();
+            let got_px = render_cpu(&rt, 360, 240);
+            rt.core_mut().paint.keep_mut().off_once = true;
+            rt.frame(0.0);
+            assert_eq!(got_inst, instance_bytes(&rt.instances), "horiz fade reuse instance parity");
+            assert_eq!(got_px, render_cpu(&rt, 360, 240), "horiz fade reuse pixel parity");
+        }
+
+        // (2) Vertical height shrink moves the faded bottom edge (edge 3) -> MUST refuse visible reuse
+        //     for interior cards whose `fade[2]` byte depends on `clip[3]`, with exact parity!
+        for h in [199.0_f32, 195.0, 185.0] {
+            rt.state.h.set(h);
+            rt.frame(1.0 / 165.0);
+            assert_eq!(rt.core().paint.keep_check_mismatches(), 0, "vert force_copy={force_copy} h={h}");
+        }
+        if force_copy {
+            let got_inst = instance_bytes(&rt.instances).to_vec();
+            let got_px = render_cpu(&rt, 360, 240);
+            rt.core_mut().paint.keep_mut().off_once = true;
+            rt.frame(0.0);
+            assert_eq!(got_inst, instance_bytes(&rt.instances), "vert fade shrink instance parity");
+            assert_eq!(got_px, render_cpu(&rt, 360, 240), "vert fade shrink pixel parity");
+        }
+    }
+
+    // 2b. Outer fade viewport with a resizing rectangular `.clip_soft(0.0)` child shrinking height over a
+    //     single strictly visible inner card (no offscreen rows): `keep_last_kept()` MUST be 0!
+    struct InnerFadeS {
+        h: Live<f32>,
+    }
+    fn inner_fade_view(s: &InnerFadeS, _: &mut Cx<InnerFadeS>) -> El {
+        col()
+            .key("outer_fade")
+            .w(200.0)
+            .h(160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_fade(ScrollFade::feather(24.0))
+            .child(
+                col().w_full().h(320.0).child(
+                    col()
+                        .key("inner_rect_clip")
+                        .w(180.0)
+                        .h(155.0)
+                        .live_height(&s.h)
+                        .clip_soft(0.0)
+                        .padding(30.0)
+                        .child(el().key("vis_card").size(60.0, 24.0).fill(ACCENT)),
+                ),
+            )
+    }
+    for force_copy in [false, true] {
+        let mut rt = Runtime::new(InnerFadeS { h: Live::new(155.0) }, inner_fade_view, (220.0, 180.0), Env::new(true, 1.0));
+        rt.check_live_only(false);
+        rt.core_mut().paint.keep_mut().force_copy = force_copy;
+        rt.frame(0.0);
+        for h in [150.0_f32, 142.0, 130.0] {
+            rt.state.h.set(h);
+            rt.frame(1.0 / 165.0);
+            assert_eq!(rt.core().paint.keep_last_kept(), 0, "moving bottom clip edge under active bottom fade must refuse visible reuse (h={h})");
+            assert_eq!(rt.core().paint.keep_check_mismatches(), 0, "moving bottom fade mismatch (h={h})");
+        }
+        if force_copy {
+            let got_inst = instance_bytes(&rt.instances).to_vec();
+            let got_px = render_cpu(&rt, 220, 180);
+            rt.core_mut().paint.keep_mut().off_once = true;
+            rt.frame(0.0);
+            assert_eq!(got_inst, instance_bytes(&rt.instances), "inner fade shrink instance parity");
+            assert_eq!(got_px, render_cpu(&rt, 220, 180), "inner fade shrink pixel parity");
+        }
+    }
+
+    // 3. Rounded clip on an **ancestor** above a resizing rectangular `.clip_soft(0.0)` child (`< 2 * max_radius`).
+    struct RoundS {
+        inner_w: Live<f32>,
+    }
+    fn round_view(s: &RoundS, _: &mut Cx<RoundS>) -> El {
+        el().key("outer_round")
+            .size(220.0, 140.0)
+            .clip_rounded(80.0) // 2 * radius = 160 > inner_w (140 -> 110)!
+            .fill(BG)
+            .child(
+                col()
+                    .key("inner_clip")
+                    .w(150.0)
+                    .h(140.0)
+                    .live_width(&s.inner_w)
+                    .clip_soft(0.0)
+                    .padding(10.0)
+                    .child(el().key("badge").size(40.0, 40.0).fill(ACCENT)),
+            )
+    }
+
+    for force_copy in [false, true] {
+        let mut rt = Runtime::new(
+            RoundS { inner_w: Live::new(150.0) },
+            round_view,
+            (240.0, 160.0),
+            Env::new(true, 1.0),
+        );
+        rt.check_live_only(false);
+        rt.core_mut().paint.keep_mut().force_copy = force_copy;
+        rt.frame(0.0);
+        for w in [140.0_f32, 125.0, 110.0] {
+            rt.state.inner_w.set(w);
+            rt.frame(1.0 / 165.0);
+            assert_eq!(rt.core().paint.keep_last_kept(), 0, "ancestor rounded clip must refuse reuse on w={w}");
+            assert_eq!(rt.core().paint.keep_check_mismatches(), 0, "ancestor rounded clip mismatch w={w}");
+        }
+        if force_copy {
+            let got_inst = instance_bytes(&rt.instances).to_vec();
+            let got_px = render_cpu(&rt, 240, 160);
+            rt.core_mut().paint.keep_mut().off_once = true;
+            rt.frame(0.0);
+            assert_eq!(got_inst, instance_bytes(&rt.instances), "ancestor rounded instance parity");
+            assert_eq!(got_px, render_cpu(&rt, 240, 160), "ancestor rounded pixel parity");
         }
     }
 }

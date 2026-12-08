@@ -169,18 +169,25 @@ impl RuntimeCore {
 
         let has_virtual_lists = !self.commit.virtuals.is_empty();
         let has_virtual_items = !self.commit.virtual_items.is_empty();
-        // Record previous `v.before` per growth-row virtual list so only lists whose spacer
-        // actually moved re-land their direct children's scene frames.
-        let prev_before: Vec<(String, f32)> = if has_virtual_lists {
-            self.commit
-                .virtuals
-                .iter()
-                .filter(|(_, v)| v.uses_growth_rows())
-                .map(|(p, v)| (p.clone(), v.before))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Record previous `v.before` per growth-row virtual list by `NodeId` (inline up to 8 lists:
+        // zero `String` clones and zero heap allocations on steady live-resize frames).
+        let mut prev_before_inline = [(NodeId(0), 0.0f32); 8];
+        let mut prev_before_len = 0usize;
+        let mut prev_before_extra: Vec<(NodeId, f32)> = Vec::new();
+        if has_virtual_lists {
+            for (p, v) in &self.commit.virtuals {
+                if !v.uses_growth_rows() {
+                    continue;
+                }
+                let Some(&lid) = self.tree.path_ids.get(p) else { continue };
+                if prev_before_len < prev_before_inline.len() {
+                    prev_before_inline[prev_before_len] = (lid, v.before);
+                    prev_before_len += 1;
+                } else {
+                    prev_before_extra.push((lid, v.before));
+                }
+            }
+        }
         // Reuse `Measurement::anchor_virtuals` before swapping `self.tree.nodes` out.
         if has_virtual_lists {
             self.light_measurement(app, content_sizing, content_limits).anchor_virtuals();
@@ -531,10 +538,13 @@ impl RuntimeCore {
                 && v.uses_growth_rows()
             {
                 scene_rect.y -= v.before;
-                before_changed = prev_before
+                let pid = all_nodes[p].id;
+                let prev_b = prev_before_inline[..prev_before_len]
                     .iter()
-                    .find(|(path, _)| path == &all_nodes[p].path)
-                    .is_none_or(|&(_, old_b)| old_b.to_bits() != v.before.to_bits());
+                    .chain(&prev_before_extra)
+                    .find(|&&(id, _)| id == pid)
+                    .map(|&(_, b)| b);
+                before_changed = prev_b.is_none_or(|old_b| old_b.to_bits() != v.before.to_bits());
             }
             if n.local != prev[i].0 || before_changed {
                 self.scene.land_frame(n.id, scene_rect);

@@ -159,7 +159,7 @@ impl RuntimeCore {
             if scroll_size.needs_virtual_commit {
                 self.commit_virtual_scroll(app, &Tx::default());
             }
-            if scroll_size.layout_reads_moved {
+            if scroll_size.relaid_out || scroll_size.layout_reads_moved {
                 sources |= AnimSource::LIVE;
             }
             let running = self.scene.store().running();

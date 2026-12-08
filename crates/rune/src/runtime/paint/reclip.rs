@@ -29,11 +29,23 @@ pub(super) fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
             || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent))
 }
 
-/// True when visible outer-clip reuse is unsafe because `pack_fade` (`fade[2]`) or
-/// `round_clip_corners` (`fade[3]`) couples emitted instance metadata to the exact clip rect.
+/// True when visible outer-clip reuse is unsafe because `round_clip_corners` (`fade[3]`) or a
+/// moving faded edge in `pack_fade` (`fade[2]`) couples emitted instance metadata to the clip rect.
+/// `pack_fade` computes each edge independently from `clip[e]`, `width[e]`, and `origin[e]`, so an
+/// orthogonal fade (for example a vertical `scroll_fade` during a horizontal pane drag) stays reusable.
 #[inline(always)]
-pub(super) fn blocked_by_mask_or_fade(pcold: &InhCold) -> bool {
-    pcold.rounded.is_some() || pcold.paint_fade != [0.0; 4] || pcold.fade != [0.0; 4]
+pub(super) fn blocked_by_mask_or_fade(
+    pcold: &InhCold,
+    old_c: [f32; 4],
+    new_c: [f32; 4],
+    old_pc: [f32; 4],
+    new_pc: [f32; 4],
+) -> bool {
+    pcold.rounded.is_some()
+        || (0..4).any(|e| {
+            (old_pc[e].to_bits() != new_pc[e].to_bits() || old_c[e].to_bits() != new_c[e].to_bits())
+                && (pcold.fade[e] != 0.0 || pcold.paint_fade[e] != 0.0)
+        })
 }
 
 /// Shrinks `safe` to also stay inside the previous outer clips when any outer clip edge moved.

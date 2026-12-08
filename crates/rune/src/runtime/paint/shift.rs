@@ -337,7 +337,7 @@ pub(super) fn plan(
         }
         ShiftMode::Offscreen
     } else {
-        if (sr.flags & SHIFT_VIS) == 0 || (clip_changed && super::reclip::blocked_by_mask_or_fade(pcold)) {
+        if (sr.flags & SHIFT_VIS) == 0 || (clip_changed && super::reclip::blocked_by_mask_or_fade(pcold, old_outer_clip, pinh.clip, old_outer_paint_clip, vis_clip)) {
             return None;
         }
         if (sr.flags & INNER_CLIP) != 0 {
