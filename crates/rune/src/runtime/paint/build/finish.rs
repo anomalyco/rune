@@ -332,13 +332,11 @@ impl RuntimeCore {
                 let pinned = st.pinned();
                 let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
                 let commit_gen = self.commit.commit_gen();
-                let sample = st.snap_phase.needs_sample(commit_gen, pinned, s).then(|| self.scroll_snap_sample(i));
+                let sample = st.snap_phase.needs_sample(commit_gen, pinned, s).then(|| self.scroll_snap_sample(i, pinned));
                 let phase_pair = if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
                     (st.held, st.drawn) = (held, hold);
                     match sample {
-                        Some((tail, tail_settled, virtual_before)) => st.snap_phase.step_pair(SnapEvent::Paint {
-                            commit_gen, drawn, exact: exact_f64, pinned, tail, tail_settled, virtual_before, scale: s,
-                        }),
+                        Some(sample) => st.snap_phase.step_sample(commit_gen, drawn, exact_f64, pinned, sample, s),
                         None => st.snap_phase.step_pair(SnapEvent::Still { drawn, exact: exact_f64 }),
                     }
                 } else {

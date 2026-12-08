@@ -76,7 +76,7 @@ impl PixelHold {
 /// than mutating `pinh.rigid[1]`, so `pinh.rigid[1]` keeps exact `f32` scroll deltas for
 /// `PaintKeep` scroll-shift copies and stuck vertical headers drop it to stay flush with the
 /// viewport edge.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum SnapPhase {
     #[default]
     Unseen,
@@ -108,15 +108,30 @@ pub(crate) struct TailEdges {
 }
 
 /// Snapshot of a scroll viewport's last paint used to detect synchronous commit reflow.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SnapAnchor {
     commit_gen: u64,
     drawn: f64,
     exact: f64,
     pinned: bool,
     tail: Option<TailEdges>,
+    /// Settled direct child rows from the last pinned commit (top-to-bottom), used to match the
+    /// last surviving un-inverted row when the tail row is replaced, appended, removed, or
+    /// reshaped without anchoring an edge to scroll.
+    rows: Vec<TailEdges>,
+    /// Cumulative `AnchorShift` delta (points) applied lazily to `rows` on lookup.
+    rows_shift: f64,
     settled: bool,
     virtual_before: f32,
+}
+
+/// Subtree sample captured on a commit frame by [`RuntimeCore::scroll_snap_sample`].
+#[derive(Clone, Debug)]
+pub(in crate::runtime) struct SnapSample {
+    tail: Option<TailEdges>,
+    tail_settled: bool,
+    virtual_before: f32,
+    rows: Vec<(TailEdges, bool)>,
 }
 
 /// Events driving [`SnapPhase`].
@@ -155,6 +170,126 @@ enum PinnedReflow {
     MixedRigid { exact: f64 },
 }
 
+#[inline]
+fn row_edges_tol(
+    prev_tail: TailEdges,
+    cur_tail: TailEdges,
+    prev_exact: f64,
+    exact: f64,
+    scale: f64,
+) -> f64 {
+    let mag = prev_exact
+        .abs()
+        .max(exact.abs())
+        .max(prev_tail.top.abs())
+        .max(cur_tail.top.abs())
+        .max(prev_tail.bottom.abs())
+        .max(cur_tail.bottom.abs())
+        .max(1.0);
+    (8.0 * mag * f64::from(f32::EPSILON) * scale).max(1.0 / 64.0)
+}
+
+/// True when `prev_tail -> cur_tail` either translated rigidly or kept one edge anchored to `de`.
+/// All three differences (`d_top - d_bottom`, `d_top - de`, `d_bottom - de`) are invariant under
+/// any shared reflow strictly above the row, so a reflowed viewport and its control agree on
+/// whether to stop at this row or scan earlier surviving rows.
+#[inline]
+fn row_decisive(
+    prev_tail: TailEdges,
+    cur_tail: TailEdges,
+    prev_exact: f64,
+    exact: f64,
+    scale: f64,
+) -> bool {
+    let d_top = cur_tail.top - prev_tail.top;
+    let d_bottom = cur_tail.bottom - prev_tail.bottom;
+    let de = exact - prev_exact;
+    let tol = row_edges_tol(prev_tail, cur_tail, prev_exact, exact, scale);
+    (d_top - d_bottom).abs() * scale <= tol
+        || (d_top - de).abs() * scale <= tol
+        || (d_bottom - de).abs() * scale <= tol
+}
+
+#[derive(Clone, Copy)]
+struct ReflowContext {
+    prev_drawn: f64,
+    drawn: f64,
+    prev_exact: f64,
+    exact: f64,
+    scale: f64,
+}
+
+fn match_pinned_reflow(
+    prev_tail: Option<TailEdges>,
+    prev_rows: &[TailEdges],
+    prev_shift: f64,
+    cur_tail: Option<TailEdges>,
+    cur_rows: &[(TailEdges, bool)],
+    ctx: ReflowContext,
+) -> PinnedReflow {
+    let eval = |prev_e: TailEdges, cur_e: TailEdges| {
+        let r = pinned_reflow_absorbed(
+            prev_e, cur_e, ctx.prev_drawn, ctx.drawn, ctx.prev_exact, ctx.exact, ctx.scale,
+        );
+        if !matches!(r, PinnedReflow::None)
+            || row_decisive(prev_e, cur_e, ctx.prev_exact, ctx.exact, ctx.scale)
+        {
+            Some(r)
+        } else {
+            None
+        }
+    };
+    let fast_same_tail = match (prev_tail, cur_tail) {
+        (Some(pt), Some(ct)) if pt.id == ct.id => {
+            if let Some(r) = eval(pt, ct) {
+                return r;
+            }
+            true
+        }
+        _ => false,
+    };
+    let (prev_slice, shift) =
+        if !prev_rows.is_empty() { (prev_rows, prev_shift) } else { (prev_tail.as_slice(), 0.0) };
+    if prev_slice.is_empty() || cur_rows.is_empty() {
+        return PinnedReflow::None;
+    }
+    let prev_map: Option<HashMap<NodeId, usize>> = (prev_slice.len() > 32)
+        .then(|| prev_slice.iter().enumerate().map(|(idx, r)| (r.id, idx)).collect());
+    let find_prev = |id: NodeId| -> Option<usize> {
+        match &prev_map {
+            Some(m) => m.get(&id).copied(),
+            None => prev_slice.iter().position(|r| r.id == id),
+        }
+    };
+    let mut matched: Vec<Option<(usize, bool)>> = Vec::with_capacity(cur_rows.len());
+    let mut max_prev: Option<usize> = None;
+    for &(row, _) in cur_rows {
+        let entry = find_prev(row.id).map(|pi| {
+            let prefix_ok = max_prev.is_none_or(|m| pi > m);
+            max_prev = Some(max_prev.map_or(pi, |m| m.max(pi)));
+            (pi, prefix_ok)
+        });
+        matched.push(entry);
+    }
+    let last_ci = cur_rows.len() - 1;
+    let mut suffix_min = usize::MAX;
+    for ci in (0..cur_rows.len()).rev() {
+        let Some((pi, prefix_ok)) = matched[ci] else { continue };
+        let uninverted = prefix_ok && pi < suffix_min;
+        suffix_min = suffix_min.min(pi);
+        if !uninverted || !cur_rows[ci].1 || (fast_same_tail && ci == last_ci) {
+            continue;
+        }
+        let mut prev_e = prev_slice[pi];
+        prev_e.top += shift;
+        prev_e.bottom += shift;
+        if let Some(r) = eval(prev_e, cur_rows[ci].0) {
+            return r;
+        }
+    }
+    PinnedReflow::None
+}
+
 /// Classifies the vertical translation (points) cancelled by a bottom-pinned scroll correction on
 /// a settled tail row. Compares both target edges against the unquantized paint offset so internal
 /// growth inside the last row (fixed top, moving bottom) is absorbed alongside reflow above it,
@@ -173,15 +308,7 @@ fn pinned_reflow_absorbed(
     let d_bottom = cur_tail.bottom - prev_tail.bottom;
     let dd = drawn - prev_drawn;
     let de = exact - prev_exact;
-    let mag = prev_exact
-        .abs()
-        .max(exact.abs())
-        .max(prev_tail.top.abs())
-        .max(cur_tail.top.abs())
-        .max(prev_tail.bottom.abs())
-        .max(cur_tail.bottom.abs())
-        .max(1.0);
-    let edge_tol_px = (8.0 * mag * f64::from(f32::EPSILON) * scale).max(1.0 / 64.0);
+    let edge_tol_px = row_edges_tol(prev_tail, cur_tail, prev_exact, exact, scale);
     let cancels = |edge_d: f64| edge_d * de > 0.0 && (edge_d - de).abs() * scale <= edge_tol_px;
     let drawn_tracks_exact = (dd - de).abs() * scale <= 1.0 / 32.0 + 1e-3;
     if cancels(d_top) && drawn_tracks_exact {
@@ -261,19 +388,54 @@ impl SnapPhase {
     /// Whether this paint frame needs a subtree sample (`scroll_snap_sample`). Pure scroll and
     /// animation frames with unchanged `commit_gen`, `pinned`, and `scale` skip the walk.
     pub(in crate::runtime) fn needs_sample(&self, commit_gen: u64, pinned: bool, scale: f32) -> bool {
-        match *self {
+        match self {
             SnapPhase::Unseen => true,
             SnapPhase::Active { scale: s, pending_shift, anchor, .. } => {
-                s != scale
-                    || pending_shift != 0.0
-                    || anchor.is_none_or(|a| a.commit_gen != commit_gen || a.pinned != pinned || !a.settled)
+                *s != scale
+                    || *pending_shift != 0.0
+                    || anchor.as_ref().is_none_or(|a| {
+                        a.commit_gen != commit_gen || a.pinned != pinned || !a.settled
+                    })
             }
+        }
+    }
+
+    /// Returns the current quantized vertical rigid-scroll phase without mutating or cloning.
+    pub(in crate::runtime) fn current_phase(&self) -> f32 {
+        match self {
+            SnapPhase::Active { phase_px, quant_px, .. } => pair_phase_px(*phase_px, *quant_px).0,
+            SnapPhase::Unseen => 0.0,
+        }
+    }
+
+    /// Records a pure scroll frame's drawn and exact offsets without recomputing layout phase.
+    pub(in crate::runtime) fn note_still(&mut self, drawn: f32, exact: f64) {
+        if let SnapPhase::Active { anchor: Some(a), .. } = self {
+            let drawn64 = f64::from(drawn);
+            a.drawn = drawn64;
+            a.exact = if exact.is_finite() { exact } else { drawn64 };
         }
     }
 
     /// Advances the state machine and returns the current quantized vertical rigid-scroll phase.
     pub(in crate::runtime) fn step(&mut self, event: SnapEvent) -> f32 {
         self.step_pair(event).0
+    }
+
+    /// Advances the state machine from a full subtree [`SnapSample`] captured on paint.
+    pub(in crate::runtime) fn step_sample(
+        &mut self,
+        commit_gen: u64,
+        drawn: f32,
+        exact: f64,
+        pinned: bool,
+        sample: SnapSample,
+        scale: f32,
+    ) -> (f32, f64) {
+        self.step_paint(
+            commit_gen, drawn, exact, pinned, sample.tail, sample.tail_settled,
+            sample.virtual_before, &sample.rows, scale,
+        )
     }
 
     /// Advances the state machine and returns `(rigid_phase_px, exact_phase_px)` paired on the
@@ -297,6 +459,9 @@ impl SnapPhase {
                                 t.top += delta;
                                 t.bottom += delta;
                             }
+                            if !a.rows.is_empty() {
+                                a.rows_shift += delta;
+                            }
                         }
                     }
                     pair_phase_px(*phase_px, *quant_px)
@@ -304,154 +469,166 @@ impl SnapPhase {
                     (0.0, 0.0)
                 }
             }
-            SnapEvent::Still { drawn, exact } => match self {
-                SnapPhase::Active { phase_px, quant_px, anchor, .. } => {
-                    if let Some(a) = anchor {
-                        let drawn64 = f64::from(drawn);
-                        a.drawn = drawn64;
-                        a.exact = if exact.is_finite() { exact } else { drawn64 };
-                    }
-                    pair_phase_px(*phase_px, *quant_px)
+            SnapEvent::Still { drawn, exact } => {
+                self.note_still(drawn, exact);
+                match self {
+                    SnapPhase::Active { phase_px, quant_px, .. } => pair_phase_px(*phase_px, *quant_px),
+                    SnapPhase::Unseen => (0.0, 0.0),
                 }
-                SnapPhase::Unseen => (0.0, 0.0),
-            },
+            }
             SnapEvent::Paint { commit_gen, drawn, exact, pinned, tail, tail_settled, virtual_before, scale } => {
-                if !scale.is_finite() || scale <= 0.0 {
-                    *self = SnapPhase::Unseen;
-                    return (0.0, 0.0);
+                self.step_paint(commit_gen, drawn, exact, pinned, tail, tail_settled, virtual_before, &[], scale)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_paint(
+        &mut self,
+        commit_gen: u64,
+        drawn: f32,
+        exact: f64,
+        pinned: bool,
+        tail: Option<TailEdges>,
+        tail_settled: bool,
+        virtual_before: f32,
+        cur_rows: &[(TailEdges, bool)],
+        scale: f32,
+    ) -> (f32, f64) {
+        if !scale.is_finite() || scale <= 0.0 {
+            *self = SnapPhase::Unseen;
+            return (0.0, 0.0);
+        }
+        let drawn64 = f64::from(drawn);
+        let exact64 = if exact.is_finite() { exact } else { drawn64 };
+        let build_anchor = |mut reuse: Vec<TailEdges>, prev_settled_tail: Option<TailEdges>| {
+            reuse.clear();
+            if tail_settled {
+                if pinned && cur_rows.len() > 1 {
+                    reuse.extend(cur_rows.iter().filter(|&&(_, ok)| ok).map(|&(r, _)| r));
+                } else if !pinned {
+                    reuse = Vec::new();
                 }
-                let drawn64 = f64::from(drawn);
-                let exact64 = if exact.is_finite() { exact } else { drawn64 };
-                let next_anchor_from = |prev: Option<SnapAnchor>| {
-                    if tail_settled {
-                        Some(SnapAnchor { commit_gen, drawn: drawn64, exact: exact64, pinned, tail, settled: true, virtual_before })
-                    } else {
-                        // Mark unsettled so once the animation finishes we re-capture a fresh
-                        // (drawn, exact, tail) snapshot rather than diffing against stale edges.
-                        Some(SnapAnchor {
-                            commit_gen,
-                            drawn: drawn64,
-                            exact: exact64,
-                            pinned,
-                            tail: prev.and_then(|a| a.settled.then_some(a.tail).flatten()),
-                            settled: false,
-                            virtual_before,
-                        })
-                    }
+                Some(SnapAnchor {
+                    commit_gen, drawn: drawn64, exact: exact64, pinned, tail,
+                    rows: reuse, rows_shift: 0.0, settled: true, virtual_before,
+                })
+            } else {
+                // Mark unsettled so once the animation finishes we re-capture a fresh
+                // (drawn, exact, tail, rows) snapshot rather than diffing against stale edges.
+                Some(SnapAnchor {
+                    commit_gen, drawn: drawn64, exact: exact64, pinned, tail: prev_settled_tail,
+                    rows: if pinned { reuse } else { Vec::new() },
+                    rows_shift: 0.0, settled: false, virtual_before,
+                })
+            }
+        };
+        let prev_state = std::mem::take(self);
+        match prev_state {
+            SnapPhase::Unseen => {
+                *self = SnapPhase::Active {
+                    scale, phase_px: 0.0, quant_px: 0.0, pending_shift: 0.0,
+                    anchor: build_anchor(Vec::new(), None),
                 };
-                match *self {
-                    SnapPhase::Unseen => {
-                        *self = SnapPhase::Active {
-                            scale,
-                            phase_px: 0.0,
-                            quant_px: 0.0,
-                            pending_shift: 0.0,
-                            anchor: next_anchor_from(None),
-                        };
-                        (0.0, 0.0)
+                (0.0, 0.0)
+            }
+            SnapPhase::Active { scale: old_scale, anchor, .. } if old_scale != scale => {
+                // DPI or `Cx::zoom` change re-rasterizes the whole viewport; drop old phase.
+                let reuse = anchor.map(|a| a.rows).unwrap_or_default();
+                *self = SnapPhase::Active {
+                    scale, phase_px: 0.0, quant_px: 0.0, pending_shift: 0.0,
+                    anchor: build_anchor(reuse, None),
+                };
+                (0.0, 0.0)
+            }
+            SnapPhase::Active { scale: _, mut phase_px, mut quant_px, pending_shift, anchor } => {
+                let s64 = f64::from(scale);
+                let mut delta_px = pending_shift * s64;
+                let mut mixed_rigid = false;
+                if let Some(prev) = anchor.as_ref() {
+                    let mut prev_drawn = prev.drawn;
+                    if pending_shift != 0.0 {
+                        let residual = drawn64 - prev_drawn;
+                        let ulp = prev.exact.abs().max(exact64.abs()).max(1.0) * f64::from(f32::EPSILON);
+                        let exact_tol_px = (8.0 * ulp * s64).max(1e-3);
+                        // `grid(off + delta, s) - (grid(off, s) + delta)` is bounded by
+                        // 1/64 px; keep that quantization residual in `quant_px` so pure
+                        // anchor shifts telescope to `(drawn_k - drawn_0) * s`.
+                        if (exact64 - prev.exact).abs() * s64 <= exact_tol_px
+                            && residual.abs() * s64 <= 1.0 / 64.0 + 1e-3
+                        {
+                            quant_px += residual * s64;
+                            prev_drawn = drawn64;
+                        }
                     }
-                    SnapPhase::Active { scale: old_scale, .. } if old_scale != scale => {
-                        // DPI or `Cx::zoom` change re-rasterizes the whole viewport; drop old phase.
-                        *self = SnapPhase::Active {
-                            scale,
-                            phase_px: 0.0,
-                            quant_px: 0.0,
-                            pending_shift: 0.0,
-                            anchor: next_anchor_from(None),
-                        };
-                        (0.0, 0.0)
-                    }
-                    SnapPhase::Active { scale: _, mut phase_px, mut quant_px, pending_shift, anchor } => {
-                        let s64 = f64::from(scale);
-                        let mut delta_px = pending_shift * s64;
-                        let mut mixed_rigid = false;
-                        if let Some(prev) = anchor {
-                            let mut prev_drawn = prev.drawn;
-                            if pending_shift != 0.0 {
-                                let residual = drawn64 - prev_drawn;
-                                let ulp = prev.exact.abs().max(exact64.abs()).max(1.0) * f64::from(f32::EPSILON);
-                                let exact_tol_px = (8.0 * ulp * s64).max(1e-3);
-                                // `grid(off + delta, s) - (grid(off, s) + delta)` is bounded by
-                                // 1/64 px; keep that quantization residual in `quant_px` so pure
-                                // anchor shifts telescope to `(drawn_k - drawn_0) * s`.
-                                if (exact64 - prev.exact).abs() * s64 <= exact_tol_px
-                                    && residual.abs() * s64 <= 1.0 / 64.0 + 1e-3
-                                {
-                                    quant_px += residual * s64;
-                                    prev_drawn = drawn64;
+                    if prev.commit_gen != commit_gen {
+                        let dbefore = f64::from(virtual_before) - f64::from(prev.virtual_before);
+                        if dbefore != 0.0 {
+                            // `row_dy[ci]` adds `+dbefore` into `pinh.rigid[1]`; cancel
+                            // its fractional pixel phase so sliding the virtual window
+                            // never hops.
+                            delta_px -= dbefore * s64;
+                        }
+                        if prev.settled && prev.pinned && pinned && tail_settled {
+                            let ctx = ReflowContext {
+                                prev_drawn, drawn: drawn64, prev_exact: prev.exact, exact: exact64, scale: s64,
+                            };
+                            match match_pinned_reflow(
+                                prev.tail, &prev.rows, prev.rows_shift, tail, cur_rows, ctx,
+                            ) {
+                                PinnedReflow::None => {}
+                                PinnedReflow::Pure { exact, quant } => {
+                                    delta_px += exact * s64;
+                                    quant_px += quant * s64;
                                 }
-                            }
-                            if prev.commit_gen != commit_gen {
-                                let dbefore = f64::from(virtual_before) - f64::from(prev.virtual_before);
-                                if dbefore != 0.0 {
-                                    // `row_dy[ci]` adds `+dbefore` into `pinh.rigid[1]`; cancel
-                                    // its fractional pixel phase so sliding the virtual window
-                                    // never hops.
-                                    delta_px -= dbefore * s64;
-                                }
-                                if prev.settled
-                                    && prev.pinned
-                                    && pinned
-                                    && tail_settled
-                                    && let (Some(prev_tail), Some(cur_tail)) = (prev.tail, tail)
-                                    && prev_tail.id == cur_tail.id
-                                {
-                                    match pinned_reflow_absorbed(
-                                        prev_tail, cur_tail, prev_drawn, drawn64, prev.exact, exact64, s64,
-                                    ) {
-                                        PinnedReflow::None => {}
-                                        PinnedReflow::Pure { exact, quant } => {
-                                            delta_px += exact * s64;
-                                            quant_px += quant * s64;
-                                        }
-                                        PinnedReflow::MixedRigid { exact } => {
-                                            delta_px += exact * s64;
-                                            mixed_rigid = true;
-                                        }
-                                    }
+                                PinnedReflow::MixedRigid { exact } => {
+                                    delta_px += exact * s64;
+                                    mixed_rigid = true;
                                 }
                             }
                         }
-                        if delta_px != 0.0 {
-                            phase_px = (phase_px + delta_px).rem_euclid(1.0);
-                            if center_phase_px(phase_px) == 0.0 {
-                                phase_px = 0.0;
-                            }
-                        }
-                        if mixed_rigid {
-                            let centered = center_phase_px(phase_px);
-                            if centered == 0.0 {
-                                quant_px = 0.0;
-                            } else {
-                                // Match the 1/64 px rounding of an unreflowed control at
-                                // `exact - absorbed` so mixed tail updates never flip `round(rigid)`
-                                // across a half-pixel boundary.
-                                let drawn_px = (drawn64 * s64 * 64.0).round() / 64.0;
-                                let ctrl_px = ((exact64 * s64 - centered) * 64.0).round() / 64.0;
-                                let q = (drawn_px - ctrl_px) - centered;
-                                quant_px = if q.abs() <= 1.0 / 32.0 + 1e-3 { q } else { 0.0 };
-                            }
-                        }
-                        *self = SnapPhase::Active {
-                            scale,
-                            phase_px,
-                            quant_px,
-                            pending_shift: 0.0,
-                            anchor: next_anchor_from(anchor),
-                        };
-                        pair_phase_px(phase_px, quant_px)
                     }
                 }
+                if delta_px != 0.0 {
+                    phase_px = (phase_px + delta_px).rem_euclid(1.0);
+                    if center_phase_px(phase_px) == 0.0 {
+                        phase_px = 0.0;
+                    }
+                }
+                if mixed_rigid {
+                    let centered = center_phase_px(phase_px);
+                    if centered == 0.0 {
+                        quant_px = 0.0;
+                    } else {
+                        // Match the 1/64 px rounding of an unreflowed control at
+                        // `exact - absorbed` so mixed tail updates never flip `round(rigid)`
+                        // across a half-pixel boundary.
+                        let drawn_px = (drawn64 * s64 * 64.0).round() / 64.0;
+                        let ctrl_px = ((exact64 * s64 - centered) * 64.0).round() / 64.0;
+                        let q = (drawn_px - ctrl_px) - centered;
+                        quant_px = if q.abs() <= 1.0 / 32.0 + 1e-3 { q } else { 0.0 };
+                    }
+                }
+                let (reuse, prev_settled_tail) = match anchor {
+                    Some(a) => (a.rows, a.settled.then_some(a.tail).flatten()),
+                    None => (Vec::new(), None),
+                };
+                *self = SnapPhase::Active {
+                    scale, phase_px, quant_px, pending_shift: 0.0,
+                    anchor: build_anchor(reuse, prev_settled_tail),
+                };
+                pair_phase_px(phase_px, quant_px)
             }
         }
     }
 }
 
 impl RuntimeCore {
-    /// Samples `(tail, tail_settled, virtual_before)` for scroll viewport `i` on a commit frame.
-    /// Descends through single-child wrapper containers (such as `scroll -> col().px(16) -> rows`)
-    /// so non-growth wrapping layouts still anchor to their deepest stable tail row.
-    pub(in crate::runtime) fn scroll_snap_sample(&self, i: usize) -> (Option<TailEdges>, bool, f32) {
+    /// Samples tail geometry and settled direct child rows for scroll viewport `i` on a commit
+    /// frame. Descends through single-child wrapper containers (such as
+    /// `scroll -> col().px(16) -> rows`) so non-growth wrapping layouts still anchor to their
+    /// deepest stable row stack.
+    pub(in crate::runtime) fn scroll_snap_sample(&self, i: usize, pinned: bool) -> SnapSample {
         let top = self.tree.nodes[i].target[1];
         let mut container = self.scroll_stack(i).unwrap_or(i);
         if self.tree.nodes[container].growth.is_none() {
@@ -484,28 +661,36 @@ impl RuntimeCore {
             .get(&self.tree.nodes[container].path)
             .filter(|v| v.uses_growth_rows())
             .map_or(0.0, |v| grid(v.before, self.env.scale));
-        let last = (container + 1..self.tree.nodes.len())
+        let top64 = f64::from(top);
+        let row_entry = |j: usize| -> (TailEdges, bool) {
+            let n = &self.tree.nodes[j];
+            let row_h = self.paint.row_h[j];
+            let h_settled = row_h < 0.0 || (row_h - (n.target[3] - n.target[1])).abs() <= 1e-4;
+            let settled = self.paint.row_dy[j].abs() <= 1e-4 && h_settled;
+            let edges = TailEdges {
+                id: n.id,
+                top: f64::from(n.target[1]) - top64,
+                bottom: f64::from(n.target[3]) - top64,
+            };
+            (edges, settled)
+        };
+        let kids = (container + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent >= Some(container))
             .filter(|&j| {
                 self.tree.nodes[j].parent == Some(container)
                     && !self.is_exiting(self.tree.nodes[j].id)
                     && self.scene.contains(self.tree.nodes[j].id)
-            })
-            .last();
-        let Some(last) = last else {
-            return (None, true, virtual_before);
-        };
-        let n = &self.tree.nodes[last];
-        let row_h = self.paint.row_h[last];
-        let h_settled = row_h < 0.0 || (row_h - (n.target[3] - n.target[1])).abs() <= 1e-4;
-        let settled = self.paint.row_dy[last].abs() <= 1e-4 && h_settled;
-        let top64 = f64::from(top);
-        let tail = TailEdges {
-            id: n.id,
-            top: f64::from(n.target[1]) - top64,
-            bottom: f64::from(n.target[3]) - top64,
-        };
-        (Some(tail), settled, virtual_before)
+            });
+        if pinned {
+            let rows: Vec<(TailEdges, bool)> = kids.map(row_entry).collect();
+            let (tail, tail_settled) =
+                rows.last().copied().map_or((None, true), |(edges, ok)| (Some(edges), ok));
+            SnapSample { tail, tail_settled, virtual_before, rows }
+        } else {
+            let (tail, tail_settled) =
+                kids.last().map(row_entry).map_or((None, true), |(edges, ok)| (Some(edges), ok));
+            SnapSample { tail, tail_settled, virtual_before, rows: Vec::new() }
+        }
     }
 }
 

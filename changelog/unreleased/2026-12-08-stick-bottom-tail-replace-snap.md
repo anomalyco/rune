@@ -1,0 +1,1 @@
+- Fixed a 1-device-pixel vertical jump on unchanged glyphs inside bottom-pinned (`stick_bottom()`) scroll viewports when reflow above coincides with replacing, appending, removing, or reshaping the tail row at fractional scale (e.g. `1.8×`), by falling back to the last surviving un-inverted settled sibling row when tracking `SnapPhase` (#4516, thanks @wanwanhhh).
