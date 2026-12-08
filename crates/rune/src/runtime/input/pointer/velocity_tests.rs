@@ -356,3 +356,118 @@ fn drag_repeat_decays_touch_velocity_across_epoch_offset_and_preserves_sizes() {
         rt.state.repeats,
     );
 }
+
+#[test]
+fn drag_velocity_matches_ols_ring_parity_micro_jitter_and_large_epoch() {
+    use crate::runtime::scroll_trackpad::VelocityTrack;
+
+    // 1. Direct bit-for-bit parity with independent (VelocityTrack, VelocityTrack) across
+    //    ring wrap-around (> 16 samples), large epoch (t = 1e6), duplicate timestamps,
+    //    non-finite samples, 1 px lift jitter, gradual reversal, and stationary pause decay.
+    let epoch = 1_000_000.0_f64;
+    let mut dv = DragVelocity::new(epoch, 0.0, true);
+    let mut vx = VelocityTrack::new(epoch, 0.0);
+    let mut vy = VelocityTrack::new(epoch, 0.0);
+    let mut last = (0.0_f32, 0.0_f32);
+
+    let feed = |dv: &mut DragVelocity,
+                vx: &mut VelocityTrack,
+                vy: &mut VelocityTrack,
+                last: &mut (f32, f32),
+                t: f64,
+                dx: f32,
+                dy: f32| {
+        dv.record(Some(t), 0.0, dx, dy);
+        if t.is_finite() && dx.is_finite() && dy.is_finite() && (dx, dy) != *last {
+            vx.record(t, dx - last.0, dx);
+            vy.record(t, dy - last.1, dy);
+            *last = (dx, dy);
+        }
+        assert_eq!(
+            dv.velocity(Some(t), 0.0),
+            [vx.release_velocity(t), vy.release_velocity(t)],
+            "DragVelocity parity mismatch at t={t}, pos=({dx}, {dy})",
+        );
+    };
+
+    // 24 steady 120 Hz steps (+8 pt X, -4 pt Y per 8 ms => +1000, -500 pt/s).
+    for i in 1..=24 {
+        let t = epoch + i as f64 * 0.008;
+        feed(&mut dv, &mut vx, &mut vy, &mut last, t, 8.0 * i as f32, -4.0 * i as f32);
+    }
+    let t_steady = epoch + 24.0 * 0.008;
+    assert_vel_near(dv.velocity(Some(t_steady), 0.0), [1000.0, -500.0], 1.0, "epoch 1e6 steady");
+
+    // Non-finite positions and repeated identical positions leave velocity intact and in parity.
+    let (steady_x, steady_y) = last;
+    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady + 0.001, f32::NAN, 0.0);
+    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady + 0.001, f32::INFINITY, f32::NEG_INFINITY);
+    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady, steady_x, steady_y);
+    assert_vel_near(dv.velocity(Some(t_steady), 0.0), [1000.0, -500.0], 1.0, "post bad inputs");
+
+    // 1 px opposite-sign lift jitter on both axes does not wipe drag momentum.
+    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady + 0.004, steady_x - 1.0, steady_y + 1.0);
+    let after_jitter = dv.velocity(Some(t_steady + 0.006), 0.0);
+    assert!(
+        after_jitter[0] > 800.0 && after_jitter[1] < -350.0,
+        "1 px jitter should preserve diagonal DragVelocity momentum, got {after_jitter:?}",
+    );
+
+    // Genuine multi-step reversal on X crosses reversal hysteresis cleanly while Y stays flat
+    // and decays to 0.0 once prior vertical motion ages out of the 60 ms window.
+    let base_x = steady_x; // restore to peak 192.0 before stepping back -3 pt per 8 ms
+    let hold_y = last.1;
+    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady + 0.008, base_x, hold_y);
+    for step in 1..=3 {
+        feed(
+            &mut dv,
+            &mut vx,
+            &mut vy,
+            &mut last,
+            t_steady + 0.008 * (step + 1) as f64,
+            base_x - 3.0 * step as f32,
+            hold_y,
+        );
+    }
+    let after_rev = dv.velocity(Some(t_steady + 0.032), 0.0);
+    assert!(
+        (after_rev[0] + 375.0).abs() <= 2.0,
+        "expected X reversal near -375 pt/s, got {after_rev:?}",
+    );
+    assert!(
+        after_rev[1] < 0.0 && after_rev[1] > -300.0,
+        "expected partial Y decay while older moves remain in window, got {after_rev:?}",
+    );
+    for step in 4..=8 {
+        feed(
+            &mut dv,
+            &mut vx,
+            &mut vy,
+            &mut last,
+            t_steady + 0.008 * (step + 1) as f64,
+            base_x - 3.0 * step as f32,
+            hold_y,
+        );
+    }
+    assert_vel_near(dv.velocity(Some(t_steady + 0.072), 0.0), [-375.0, 0.0], 2.0, "X rev + Y settled");
+
+    // Stationary pause >= 100 ms decays both axes to [0.0, 0.0].
+    assert_eq!(dv.velocity(Some(t_steady + 0.200), 0.0), [0.0, 0.0]);
+
+    // 2. End-to-end mouse drag with 1 px rollback right before pointer_up keeps forward velocity.
+    let mut rt = Runtime::new(Log::default(), drag_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_down(20.0, 120.0);
+    for step in 1..=5 {
+        rt.frame(0.008);
+        rt.pointer_move(20.0 + 10.0 * step as f32, 120.0);
+    }
+    rt.frame(0.004);
+    rt.pointer_move(69.0, 120.0); // 1 px opposite-sign lift jitter
+    rt.pointer_up(69.0, 120.0);
+    rt.frame(0.0);
+    let up = *rt.state.events.last().unwrap();
+    assert_eq!(up.0, Phase::Up);
+    assert!(up.1[0] > 950.0, "1 px release jitter wiped mouse Drag::velocity(): {:?}", up.1);
+    assert_eq!(up.1[1], 0.0);
+}
