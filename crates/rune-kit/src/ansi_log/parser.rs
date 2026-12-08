@@ -463,12 +463,12 @@ impl StreamParser {
                     apply_sgr(&mut self.active_style, params);
                 }
             }
-            b'K' if self.overwrite_cr => {
+            b'K' if self.overwrite_cr
+                && (params == b"2" || (self.pending_cr && (params.is_empty() || params == b"0"))) =>
+            {
                 // EL (Erase in Line): 2K clears the open line; K / 0K after \r is at column 0.
-                if params == b"2" || (self.pending_cr && (params.is_empty() || params == b"0")) {
-                    buf.clear_open_line();
-                    self.pending_cr = false;
-                }
+                buf.clear_open_line();
+                self.pending_cr = false;
             }
             _ => {}
         }

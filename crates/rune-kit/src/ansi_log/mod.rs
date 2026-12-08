@@ -242,7 +242,7 @@ impl LogBuffer {
         if self.line_open {
             self.line_open = false;
         } else {
-            drop(self.push_new_line());
+            self.push_new_line();
         }
         self.trailing_newline = true;
         self.bump_content();

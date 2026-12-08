@@ -23,7 +23,7 @@ fn plain_lines_keep_empty_runs() {
     for line in log.lines() {
         assert!(line.is_plain());
         assert!(line.runs().is_empty());
-        assert_eq!(line.runs().capacity(), 0, "plain lines must not allocate runs");
+        assert_eq!(line.runs.capacity(), 0, "plain lines must not allocate runs");
     }
 }
 
