@@ -309,22 +309,27 @@ impl timer_wake::FrameState {
                     let seen = &mut cold.live_text_seen;
                     if let Some(live_text) = live.read(seen) && spec.source_text() != &*live_text {
                         if cold.live_placeholder.is_none() {
-                            let single_line_size = (!spec.wrap && cold.elided.is_none())
+                            let (single_line_size, single_line_baseline) = (!spec.wrap && cold.elided.is_none())
                                 .then(|| {
                                     let TextLayout::Single(l) = node.text_layout.as_ref()? else { return None };
                                     Some((
-                                        scale.to_bits(),
-                                        node.text_epoch,
-                                        super::super::commit::text_layout::text_width(l.full_width()) / scale,
-                                        super::super::commit::text_layout::clamped_height(l, spec, scale) / scale,
+                                        Some((
+                                            scale.to_bits(),
+                                            node.text_epoch,
+                                            super::super::commit::text_layout::text_width(l.full_width()) / scale,
+                                            super::super::commit::text_layout::clamped_height(l, spec, scale) / scale,
+                                        )),
+                                        l.get(0).map(|line| line.metrics().baseline / scale).filter(|b| b.is_finite()),
                                     ))
                                 })
-                                .flatten();
+                                .flatten()
+                                .unwrap_or((None, None));
                             cold.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
                                 content: spec.content.clone(),
                                 shape: spec.shape(),
                                 inline_boxes: spec.cold.inline_boxes.clone(),
                                 single_line_size,
+                                single_line_baseline,
                             }));
                         }
                         spec.replace_content(live_text.to_string());

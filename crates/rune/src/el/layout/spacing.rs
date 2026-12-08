@@ -230,6 +230,23 @@ impl El {
         self.style.set_align_items(AlignItems::STRETCH);
         self
     }
+    /// Align children on their first baselines along the cross axis (CSS `align-items: baseline`).
+    ///
+    /// On a horizontal row, text, rich text, and text input leaves align by their first line's
+    /// alphabetic baseline, containers synthesize their first baseline from their startmost
+    /// baseline-aligned (or first in-flow) child per CSS Flexbox, and elements without text fall
+    /// back to their bottom edge.
+    #[inline]
+    pub fn items_baseline(mut self) -> Self {
+        self.set_items_baseline();
+        self
+    }
+    /// [`El::items_baseline`] in place.
+    #[inline]
+    pub fn set_items_baseline(&mut self) -> &mut Self {
+        self.style.set_align_items(AlignItems::BASELINE);
+        self
+    }
     /// This element's own cross-axis alignment (CSS `align-self`).
     #[inline]
     pub fn self_start(mut self) -> Self {
@@ -273,6 +290,18 @@ impl El {
     #[inline]
     pub fn set_self_stretch(&mut self) -> &mut Self {
         self.style.set_align_self(Some(AlignSelf::STRETCH));
+        self
+    }
+    /// This element's own cross-axis alignment on its first baseline (CSS `align-self: baseline`).
+    #[inline]
+    pub fn self_baseline(mut self) -> Self {
+        self.set_self_baseline();
+        self
+    }
+    /// [`El::self_baseline`] in place.
+    #[inline]
+    pub fn set_self_baseline(&mut self) -> &mut Self {
+        self.style.set_align_self(Some(AlignSelf::BASELINE));
         self
     }
     /// Reset this element's cross-axis alignment to defer to the parent's `align-items`

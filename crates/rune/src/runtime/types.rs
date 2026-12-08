@@ -31,6 +31,9 @@ pub(in crate::runtime) struct LivePlaceholder {
     pub(in crate::runtime) inline_boxes: Vec<crate::text::InlineBoxRun>,
     /// Cached unwrapped `(scale_bits, text_epoch, width, height)` in logical points for `!spec.wrap`.
     pub(in crate::runtime) single_line_size: Option<(u32, u64, f32, f32)>,
+    /// Cached first-line baseline offset from the layout top edge in logical points matching
+    /// `single_line_size`.
+    pub(in crate::runtime) single_line_baseline: Option<f32>,
 }
 
 /// Rarely set per-node metadata, motion overrides, accessibility, live bindings and container
