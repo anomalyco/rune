@@ -6,8 +6,9 @@ use std::time::{Duration, UNIX_EPOCH};
 use super::{
     ANDROID_CACHE_SUBDIR, CacheKeyInput, CacheRejectReason, HEADER_LEN, LINUX_CACHE_APP_DIR,
     LINUX_CACHE_SUBDIR, LINUX_MAX_CACHE_FILES, MAGIC, MAX_CACHE_BYTES, PrunePolicy,
-    SaveCoordinator, TMP_ORPHAN_AGE, cache_file_path_in_dir, cache_filename, compute_cache_key,
-    decode_cache, encode_cache, is_expired_orphan_tmp, read_cache_file, resolve_linux_cache_dir,
+    SaveCoordinator, TMP_ORPHAN_AGE, app_identity_from_exe_path, cache_file_path_in_dir,
+    cache_filename, compute_cache_key, decode_cache, encode_cache, env_allows_cache,
+    is_expired_orphan_tmp, read_cache_file, resolve_linux_cache_dir, sync_cache_payload,
     validate_cache_dir, write_cache_file_atomic_in_dir,
 };
 
@@ -48,6 +49,7 @@ fn sample_key_input() -> CacheKeyInput<'static> {
         pipeline_cache_uuid: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         ptr_width: 8,
         shader_fingerprint: "deadbeef01234567",
+        app_id: None,
     }
 }
 
@@ -405,4 +407,65 @@ fn validate_cache_dir_rejects_empty_relative_and_embedded_nul() {
     let abs = std::env::temp_dir();
     let abs_str = abs.to_str().expect("utf8 temp dir");
     assert_eq!(validate_cache_dir(abs_str), Some(abs));
+}
+
+#[test]
+fn env_allows_cache_honors_kill_switch_values() {
+    assert!(env_allows_cache(None));
+    assert!(env_allows_cache(Some("")));
+    assert!(env_allows_cache(Some("   ")));
+    assert!(env_allows_cache(Some("1")));
+    assert!(env_allows_cache(Some("true")));
+    assert!(!env_allows_cache(Some("0")));
+    assert!(!env_allows_cache(Some(" 0 ")));
+    assert!(!env_allows_cache(Some("false")));
+    assert!(!env_allows_cache(Some("FALSE")));
+    assert!(!env_allows_cache(Some("off")));
+    assert!(!env_allows_cache(Some("no")));
+}
+
+#[test]
+fn linux_app_identity_separates_distinct_executables_without_altering_android_none_key() {
+    assert_eq!(app_identity_from_exe_path(std::path::Path::new("")), None);
+    let id_a = app_identity_from_exe_path(std::path::Path::new("/usr/bin/rune-app-a"))
+        .expect("non-empty exe path hashes");
+    let id_b = app_identity_from_exe_path(std::path::Path::new("/usr/bin/rune-app-b"))
+        .expect("non-empty exe path hashes");
+    assert_eq!(id_a.len(), 64, "BLAKE3 hex identity");
+    assert_ne!(id_a, id_b);
+
+    let base = sample_key_input();
+    let android_key = compute_cache_key(&base);
+    let linux_a = compute_cache_key(&CacheKeyInput { app_id: Some(&id_a), ..base });
+    let linux_b = compute_cache_key(&CacheKeyInput { app_id: Some(&id_b), ..base });
+    assert_ne!(android_key, linux_a);
+    assert_ne!(linux_a, linux_b);
+    assert_ne!(cache_filename(&linux_a), cache_filename(&linux_b));
+}
+
+#[test]
+fn sync_cache_payload_removes_stale_file_when_blob_exceeds_max_cache_bytes() {
+    let tmp = TempDir::new("oversize-reset");
+    let cache_dir = tmp.path().join(LINUX_CACHE_APP_DIR).join(LINUX_CACHE_SUBDIR);
+    let key = compute_cache_key(&sample_key_input());
+    let policy = PrunePolicy::Shared { max_bins: LINUX_MAX_CACHE_FILES };
+    let coord = SaveCoordinator::new(None);
+
+    let initial = b"small-initial-vk-cache-blob";
+    let h1 = sync_cache_payload(&cache_dir, &key, initial, policy, &coord)
+        .expect("initial payload persisted");
+    let path = cache_file_path_in_dir(&cache_dir, &key);
+    assert!(path.exists(), "initial cache file written");
+    let g1 = {
+        coord.mark_dirty();
+        coord.try_begin_flush().expect("begin")
+    };
+    assert!(coord.finish_step(g1, Some(h1)).is_none());
+    assert!(!coord.should_write(&h1), "hash recorded after save");
+
+    // Once serialized cache exceeds MAX_CACHE_BYTES, stale file is deleted and last_hash cleared.
+    let oversized = vec![0xabu8; MAX_CACHE_BYTES + 1];
+    assert_eq!(sync_cache_payload(&cache_dir, &key, &oversized, policy, &coord), None);
+    assert!(!path.exists(), "stale cache file must be removed when payload exceeds MAX_CACHE_BYTES");
+    assert!(coord.should_write(&h1), "cleared last_hash allows fresh write after oversize reset");
 }

@@ -477,6 +477,10 @@ impl<S: 'static> Frame<'_, S> {
     pub fn restore_device_callbacks(&self) {
         self.ui.restore_device_callbacks(self.device);
     }
+    /// Active per-device Vulkan `wgpu::PipelineCache` (call [`Self::note_pipeline_compiled`] after builds).
+    pub fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> { crate::render::wgpu_pipeline_cache(self.device) }
+    /// Marks `self.device`'s persistent `wgpu::PipelineCache` dirty for async save after present.
+    pub fn note_pipeline_compiled(&self) { crate::render::note_pipeline_compiled(self.device); }
 
     /// True when the frame is sRGB-blended (`App::srgb_blend`): `target` is a non-sRGB view and
     /// premultiplied colours, in `ui` passes and in layers, are sRGB-encoded. False: linear

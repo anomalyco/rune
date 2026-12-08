@@ -386,8 +386,9 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
-    /// Controls whether Rune calls glibc's `malloc_trim(0)` once off the UI thread after a
-    /// window or overlay finishes resting on Linux (`target_env = "gnu"`).
+    /// Controls whether Rune calls glibc's `malloc_trim(0)` off the UI thread on Linux
+    /// (`target_env = "gnu"`) — both once after initial startup GPU pipeline compilation and once
+    /// after a window or overlay finishes resting.
     ///
     /// Enabled by default (`true`). At rest, Rune releases unused text layouts, glyph runs,
     /// images, dormant scene slots, and GPU caches; on Linux with glibc, fragmented free arena
@@ -420,9 +421,9 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
-    /// Opts in to trimming glibc's C-library arenas at rest on Linux (`target_env = "gnu"`)
-    /// even when the binary uses a custom Rust `#[global_allocator]` (such as mimalloc or
-    /// jemalloc).
+    /// Opts in to trimming glibc's C-library arenas on Linux (`target_env = "gnu"`) — both
+    /// after initial startup GPU pipeline compilation and at rest — even when the binary uses a
+    /// custom Rust `#[global_allocator]` (such as mimalloc or jemalloc).
     ///
     /// By default (`false`), Rune's rest trim skips when its allocator probe detects a custom
     /// global allocator. Apps that link heavy glibc-allocating C libraries (Mesa/Vulkan,

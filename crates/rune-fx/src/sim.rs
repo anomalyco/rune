@@ -132,8 +132,10 @@ struct Plan {
     u: SimUniform,
 }
 
+pub(crate) const PIPELINE_COUNT: usize = 6;
+
 pub(crate) struct Sims {
-    pipes: [wgpu::ComputePipeline; 6],
+    pipes: [wgpu::ComputePipeline; PIPELINE_COUNT],
     bgl: wgpu::BindGroupLayout,
     grids: Vec<Grid>,
     frame: u64,

@@ -621,20 +621,21 @@ mod glibc {
 
     pub(super) fn maybe_trim_heap_post_compile() {
         if !trim_enabled()
-            || *POST_COMPILE.lock().unwrap_or_else(PoisonError::into_inner) != PostCompileTrim::Pending
+            || !POST_COMPILE.lock().unwrap_or_else(PoisonError::into_inner).try_start()
         {
             return;
         }
-        let Some(trim_fn) = active_trim_fn() else { return };
-        if !POST_COMPILE.lock().unwrap_or_else(PoisonError::into_inner).try_start() {
-            return;
-        }
-        let spawned = rune_core::task::spawn("malloc-trim-startup", move || {
-            // SAFETY: `trim_fn` is glibc's `malloc_trim(size_t)` resolved via `dlsym(RTLD_DEFAULT)`
-            // after `active_trim_fn` confirmed either a glibc-backed global allocator or explicit
-            // `App::trim_c_heap_at_rest(true)` opt-in; `malloc_trim(0)` takes no pointers and
-            // releases free arena pages to the OS without invalidating live allocations.
-            let _ = unsafe { trim_fn(0) };
+        let spawned = rune_core::task::spawn("malloc-trim-startup", || {
+            if trim_enabled()
+                && let Some(trim_fn) = active_trim_fn()
+            {
+                // SAFETY: `trim_fn` is glibc's `malloc_trim(size_t)` resolved via
+                // `dlsym(RTLD_DEFAULT)` after `active_trim_fn` confirmed either a glibc-backed
+                // global allocator or explicit `App::trim_c_heap_at_rest(true)` opt-in;
+                // `malloc_trim(0)` takes no pointers and releases free arena pages to the OS
+                // without invalidating live allocations.
+                let _ = unsafe { trim_fn(0) };
+            }
             POST_COMPILE.lock().unwrap_or_else(PoisonError::into_inner).finish(true);
         });
         if spawned.is_err() {

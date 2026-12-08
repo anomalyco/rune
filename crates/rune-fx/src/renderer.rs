@@ -221,6 +221,7 @@ pub struct FxRenderer {
     opts: FxOptions,
     pipeline_cache: Option<wgpu::PipelineCache>,
     sims: Option<crate::sim::Sims>,
+    sims_compiled: usize,
     /// Upload staging, made by the first `prepare`, and the globals it last wrote.
     staging: Option<(rune_staging::Staging, Globals)>,
     /// Packed explicit scroll-fade stops (`rune::Runtime::fade_stops`) uploaded into `backdrop_encoding.zw`.
@@ -264,6 +265,10 @@ impl FxRenderer {
     ///
     /// Passing `None` behaves identically to [`Self::new`]. Pass `None` when `device` was created
     /// without `wgpu::Features::PIPELINE_CACHE`.
+    ///
+    /// When sharing a host-managed persistent cache (such as `rune::compose::Frame::pipeline_cache`
+    /// or `rune::render::Gpu::pipeline_cache`), compare [`Self::compiled_pipeline_count`] across
+    /// frames and notify/flush the host cache whenever the count grows.
     pub fn with_pipeline_cache(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -427,6 +432,7 @@ impl FxRenderer {
             opts,
             pipeline_cache,
             sims: None,
+            sims_compiled: 0,
             staging: None,
             fade_stops: [0.0; 2],
             uploaded_fade_stops: [0.0; 2],
@@ -436,6 +442,15 @@ impl FxRenderer {
     /// The optional `wgpu::PipelineCache` passed to [`Self::with_pipeline_cache`], if any.
     pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
         self.pipeline_cache.as_ref()
+    }
+
+    /// Monotonic count of pipelines built by this renderer across effect families, mask-pyramid
+    /// passes, backdrop-blur passes, and fire-simulation compute shaders.
+    ///
+    /// Compare across frames to detect lazy pipeline compilation and mark or flush a shared
+    /// `wgpu::PipelineCache`.
+    pub fn compiled_pipeline_count(&self) -> usize {
+        self.pipes.built() + self.mip.built() + self.blur_passes.built() + self.sims_compiled
     }
 
     /// Lets this renderer draw into targets of another format too, so one renderer serves a
@@ -498,7 +513,10 @@ impl FxRenderer {
     /// Off by default; when on, call `simulate` every frame after `prepare` and before drawing.
     pub fn set_fire_sim(&mut self, device: &wgpu::Device, on: bool) {
         match (on, self.sims.is_some()) {
-            (true, false) => self.sims = Some(crate::sim::Sims::new(device, self.pipeline_cache.as_ref())),
+            (true, false) => {
+                self.sims = Some(crate::sim::Sims::new(device, self.pipeline_cache.as_ref()));
+                self.sims_compiled += crate::sim::PIPELINE_COUNT;
+            }
             (false, true) => self.sims = None,
             _ => {}
         }

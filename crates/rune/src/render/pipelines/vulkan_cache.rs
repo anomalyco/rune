@@ -104,6 +104,8 @@ pub(crate) struct CacheKeyInput<'a> {
     pub pipeline_cache_uuid: [u8; 16],
     pub ptr_width: u8,
     pub shader_fingerprint: &'a str,
+    /// Optional per-executable identity (Linux shared cache dir); `None` on Android's private dir.
+    pub app_id: Option<&'a str>,
 }
 
 fn hash_str_field(hasher: &mut blake3::Hasher, value: &str) {
@@ -128,6 +130,9 @@ pub(crate) fn compute_cache_key(input: &CacheKeyInput<'_>) -> [u8; 32] {
     hasher.update(&input.pipeline_cache_uuid);
     hasher.update(&[input.ptr_width]);
     hash_str_field(&mut hasher, input.shader_fingerprint);
+    if let Some(app_id) = input.app_id {
+        hash_str_field(&mut hasher, app_id);
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -179,6 +184,23 @@ pub(crate) fn resolve_linux_cache_dir(
     }
     home.and_then(validate_cache_dir)
         .map(|h| h.join(".cache").join(LINUX_CACHE_APP_DIR).join(LINUX_CACHE_SUBDIR))
+}
+
+/// Parses `RUNE_PIPELINE_CACHE`: `"0"`, `"false"`, `"off"`, or `"no"` (case-insensitive)
+/// disables disk pipeline caching; unset, empty, or other values leave it enabled.
+pub(crate) fn env_allows_cache(value: Option<&str>) -> bool {
+    let Some(raw) = value else { return true };
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+}
+
+/// Hashes an executable path's raw OS bytes into a fixed-length hex app identity for Linux's
+/// shared cache directory so distinct Rune apps do not overwrite each other's cache files.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn app_identity_from_exe_path(path: &Path) -> Option<String> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    (!bytes.is_empty()).then(|| blake3::hash(bytes).to_hex().to_string())
 }
 
 /// Reason a persisted cache blob was rejected before reaching `create_pipeline_cache`.
@@ -482,6 +504,11 @@ impl SaveCoordinator {
         s.last_hash != Some(*payload_hash)
     }
 
+    /// Clears the recorded on-disk hash (e.g. after deleting an oversized cache file).
+    pub(crate) fn clear_last_hash(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).last_hash = None;
+    }
+
     /// Records completion of `attempted_gen` and returns a newer generation if another compile
     /// arrived while saving, keeping `in_flight` held; otherwise releases `in_flight`.
     pub(crate) fn finish_step(
@@ -509,15 +536,57 @@ impl SaveCoordinator {
     }
 }
 
+/// Persists `bytes` into `dir` when within [`MAX_CACHE_BYTES`] and changed; deletes any stale
+/// on-disk cache file when `bytes.len() > MAX_CACHE_BYTES` so the next launch starts fresh.
+pub(crate) fn sync_cache_payload(
+    dir: &Path,
+    key: &[u8; 32],
+    bytes: &[u8],
+    policy: PrunePolicy,
+    coordinator: &SaveCoordinator,
+) -> Option<[u8; 32]> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() > MAX_CACHE_BYTES {
+        remove_file_quiet(&cache_file_path_in_dir(dir, key));
+        coordinator.clear_last_hash();
+        return None;
+    }
+    let hash = *blake3::hash(bytes).as_bytes();
+    (!coordinator.should_write(&hash)
+        || write_cache_file_atomic_in_dir(dir, key, bytes, policy).is_ok())
+    .then_some(hash)
+}
+
 #[cfg(any(target_os = "android", target_os = "linux"))]
 mod runtime {
     use std::path::PathBuf;
     use std::sync::{Arc, OnceLock};
 
     use super::{
-        CacheKeyInput, MAX_CACHE_BYTES, PrunePolicy, SaveCoordinator, cache_file_path_in_dir,
-        compute_cache_key, read_cache_file, write_cache_file_atomic_in_dir,
+        CacheKeyInput, PrunePolicy, SaveCoordinator, cache_file_path_in_dir, compute_cache_key,
+        env_allows_cache, read_cache_file, sync_cache_payload,
     };
+
+    fn disk_cache_enabled() -> bool {
+        env_allows_cache(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref())
+    }
+
+    #[cfg(target_os = "android")]
+    fn current_app_identity() -> Option<&'static str> { None }
+
+    #[cfg(target_os = "linux")]
+    fn current_app_identity() -> Option<&'static str> {
+        static APP_ID: OnceLock<Option<String>> = OnceLock::new();
+        APP_ID
+            .get_or_init(|| {
+                let exe = std::env::current_exe().ok()?;
+                let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+                super::app_identity_from_exe_path(&resolved)
+            })
+            .as_deref()
+    }
 
     #[cfg(target_os = "android")]
     fn platform_cache_dir() -> Option<PathBuf> {
@@ -594,6 +663,9 @@ mod runtime {
         /// Returns `None` on non-Vulkan backends (e.g. GLES, noop) or when
         /// `Features::PIPELINE_CACHE` is not enabled on `device`.
         pub(crate) fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<Self> {
+            if !disk_cache_enabled() {
+                return None;
+            }
             let info = adapter.get_info();
             if info.backend != wgpu::Backend::Vulkan
                 || !device.features().contains(wgpu::Features::PIPELINE_CACHE)
@@ -612,6 +684,7 @@ mod runtime {
                 pipeline_cache_uuid,
                 ptr_width: std::mem::size_of::<usize>() as u8,
                 shader_fingerprint: current_shader_fingerprint(),
+                app_id: current_app_identity(),
             });
             let loaded = platform_cache_dir()
                 .and_then(|dir| read_cache_file(&cache_file_path_in_dir(&dir, &key), &key));
@@ -667,7 +740,7 @@ mod runtime {
             coordinator: Arc<SaveCoordinator>,
             snapshot: impl Fn() -> Option<Vec<u8>> + Send + 'static,
         ) {
-            if !coordinator.has_pending() {
+            if !coordinator.has_pending() || !disk_cache_enabled() {
                 return;
             }
             let Some(dir) = platform_cache_dir() else {
@@ -695,16 +768,7 @@ mod runtime {
                             current = coordinator.finish_step(gen_id, None);
                             continue;
                         };
-                        let mut persisted = None;
-                        if !bytes.is_empty() && bytes.len() <= MAX_CACHE_BYTES {
-                            let hash = *blake3::hash(&bytes).as_bytes();
-                            if !coordinator.should_write(&hash)
-                                || write_cache_file_atomic_in_dir(&dir, &key, &bytes, policy)
-                                    .is_ok()
-                            {
-                                persisted = Some(hash);
-                            }
-                        }
+                        let persisted = sync_cache_payload(&dir, &key, &bytes, policy, &coordinator);
                         current = coordinator.finish_step(gen_id, persisted);
                     }
                     guard.armed = false;

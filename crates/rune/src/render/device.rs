@@ -395,16 +395,23 @@ impl Gpu {
 
     /// Returns a clone of Rune's persistent per-device Vulkan `wgpu::PipelineCache` when
     /// available (Android and Linux desktop Vulkan devices with `wgpu::Features::PIPELINE_CACHE`),
-    /// so companion renderers such as `rune-fx` can share it.
+    /// so companion renderers such as `rune-fx` can share it. Call [`Self::note_pipeline_compiled`]
+    /// or [`Self::flush_pipeline_cache`] after companion pipelines compile into it.
     pub fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> {
         super::pipelines::cache::wgpu_pipeline_cache(&self.device)
+    }
+
+    /// Marks this device's persistent `wgpu::PipelineCache` dirty so the next post-present flush
+    /// (or [`Self::flush_pipeline_cache`]) persists newly compiled companion pipelines.
+    pub fn note_pipeline_compiled(&self) {
+        super::pipelines::cache::note_pipeline_compiled(&self.device);
     }
 
     /// Marks this device's persistent `wgpu::PipelineCache` dirty and schedules an asynchronous
     /// single-flight save (skipped automatically when the serialized payload's BLAKE3 hash matches
     /// the last loaded or saved cache). No-op when pipeline caching is inactive.
     pub fn flush_pipeline_cache(&self) {
-        super::pipelines::cache::note_pipeline_compiled(&self.device);
+        self.note_pipeline_compiled();
         super::pipelines::cache::flush_pipeline_cache_async(&self.device);
     }
 

@@ -175,6 +175,10 @@ impl<const N: usize> Passes<N> {
         Passes { device: device.clone(), layout, cache, label, source, entries, format, built: OnceLock::new() }
     }
 
+    pub(crate) fn built(&self) -> usize {
+        if self.built.get().is_some() { N } else { 0 }
+    }
+
     pub(crate) fn get(&self) -> &[wgpu::RenderPipeline; N] {
         self.built.get_or_init(|| {
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(self.label), source: wgpu::ShaderSource::Wgsl(self.source.into()) });

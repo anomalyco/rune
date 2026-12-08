@@ -103,6 +103,7 @@ pub(crate) use damaged::supports_clear;
 pub(crate) use pipelines::cache::without_cache as without_pipeline_cache;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use pipelines::cache::flush_pipeline_cache_async;
+pub(crate) use pipelines::cache::{note_pipeline_compiled, wgpu_pipeline_cache};
 #[cfg(target_os = "android")]
 pub(crate) use pipelines::vulkan_cache::validate_cache_dir as validate_vulkan_cache_dir;
 #[cfg(any(target_os = "android", target_os = "linux"))]
