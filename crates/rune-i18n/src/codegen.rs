@@ -88,7 +88,7 @@ fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
         // A right-to-left locale's missing message is the source's left-to-right one, isolated, so an
         // untranslated English sentence keeps its words and its full stop in order in an Arabic row.
         let isolate = (locale.rtl && !locales[0].rtl).then_some(source);
-        let (text, spans) = blob(&keys, map, isolate);
+        let (text, spans) = blob(&keys, &plurals, map, isolate);
         fs::write(blobs.join(format!("{}.txt", locale.id)), text)?;
         fs::write(blobs.join(format!("{}.spans", locale.id)), spans)?;
     }
@@ -120,9 +120,19 @@ fn locales(manifest: &Value) -> io::Result<Vec<Locale>> {
         .collect()
 }
 
-fn blob<'a>(keys: &[&str], map: &BTreeMap<String, String>, isolate: Option<&'a BTreeMap<String, String>>) -> (String, Vec<u8>) {
+fn blob<'a>(
+    keys: &[&str],
+    plurals: &[&str],
+    map: &BTreeMap<String, String>,
+    isolate: Option<&'a BTreeMap<String, String>>,
+) -> (String, Vec<u8>) {
     let source = |key: &str| isolate.and_then(|source| source.get(key)).map(String::as_str);
-    crate::catalog::blob(keys, |key| map.get(key).map(String::as_str), isolate.map(|_| &source as &crate::catalog::Isolate<'_, 'a>))
+    crate::catalog::blob(
+        keys,
+        plurals,
+        |key| map.get(key).map(String::as_str),
+        isolate.map(|_| &source as &crate::catalog::Isolate<'_, 'a>),
+    )
 }
 
 macro_rules! ln {
