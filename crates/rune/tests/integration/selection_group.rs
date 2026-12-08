@@ -7,7 +7,7 @@
 //! change to a text between the ends drops the selection. Elided texts select through their
 //! ellipsis, and a virtual row scrolling out drops the selection it holds.
 
-use rune::{Cursor, Cx, Drag, El, Env, GrowthSpec, Link, Mods, PhysicalInput, Runtime, ScrollSpec, TextStyle, col, rich, row, text};
+use rune::{Cursor, Cx, Drag, El, Env, GrowthSpec, Link, Mods, PhysicalInput, Runtime, ScrollSpec, TextStyle, TouchPhase, col, el, rich, row, text};
 use crate::support::{click, command, drag, find, glyphs, glyphs_at, tick, wait};
 
 const A: &str = "first paragraph here";
@@ -401,6 +401,83 @@ fn a_selection_in_a_virtual_row_scrolled_out_drops_without_panicking() {
     wait(&mut rt);
     assert!(rt.elements().iter().any(|e| e.path == "#0/scroll/rows/r0/a"));
     assert_eq!(rt.selected_text().as_deref(), Some("row 0 title\nrow 0 body"));
+}
+
+#[test]
+fn touch_tap_and_click_on_subpixel_overlapping_group_texts_leave_caret() {
+    fn view(&(y0, h0, y1, h1): &(f32, f32, f32, f32), _: &mut Cx<(f32, f32, f32, f32)>) -> El {
+        const P: &str = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt.";
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        el().w_full().h_full().selection_group(true)
+            .child(text(P).font(style).wrap().selectable(true).key("a").absolute(0.0, y0).size(390.0, h0))
+            .child(text(P).font(style).wrap().selectable(true).key("b").absolute(0.0, y1).size(390.0, h1))
+    }
+
+    // Exact #4595 rounding-overlap repro at 3x: a's bottom (288.32294) overlaps b's top (288.3229).
+    let (y0, h0, h1) = (97.921875_f32, 190.40105_f32, 67.197914_f32);
+    let mut rt = Runtime::new((y0, h0, y0 + h0, h1), view, (390.0, 500.0), Env::new(true, 3.0));
+    rt.frame(0.0);
+    let (a, b) = (find(&rt, "a"), find(&rt, "b"));
+    let tap_y = b.rect[1] + 10.0;
+
+    // Stationary touch tap leaves an empty caret in #0/b (no selection from #0/a).
+    rt.touch(1, TouchPhase::Started, 100.0, tap_y, 0.0);
+    rt.touch(1, TouchPhase::Ended, 100.0, tap_y, 0.05);
+    tick(&mut rt);
+    let (path, range) = rt.text_selection().expect("caret placed in #0/b");
+    assert_eq!(path, "#0/b");
+    assert!(range.is_empty() && range.start > 0, "expected caret past byte 0, got {range:?}");
+    assert_eq!(rt.selected_text(), None);
+
+    // Touch tap with slight jitter inside touch slop also leaves a caret in #0/b.
+    wait(&mut rt);
+    rt.touch(2, TouchPhase::Started, 100.0, tap_y, 1.0);
+    rt.touch(2, TouchPhase::Moved, 102.0, tap_y, 1.02);
+    rt.touch(2, TouchPhase::Ended, 102.0, tap_y, 1.05);
+    tick(&mut rt);
+    let (path, range) = rt.text_selection().expect("caret placed in #0/b after jittered tap");
+    assert_eq!(path, "#0/b");
+    assert!(range.is_empty(), "expected caret after jittered tap, got {range:?}");
+    assert_eq!(rt.selected_text(), None);
+
+    // Mouse click and double-click stay inside #0/b without pulling #0/a into the selection.
+    wait(&mut rt);
+    click(&mut rt, (100.0, tap_y));
+    let (path, range) = rt.text_selection().expect("caret placed in #0/b after click");
+    assert_eq!(path, "#0/b");
+    assert!(range.is_empty(), "expected caret after click, got {range:?}");
+    assert_eq!(rt.selected_text(), None);
+    click(&mut rt, (100.0, tap_y));
+    assert_eq!(find(&rt, "a").selected, None, "double-click on b must not select a");
+    assert!(find(&rt, "b").selected.as_deref().is_some_and(|s| !s.is_empty()));
+
+    // Intra-node drag inside #0/b selects only #0/b.
+    wait(&mut rt);
+    drag(&mut rt, (10.0, tap_y), (140.0, tap_y));
+    assert_eq!(find(&rt, "a").selected, None);
+    assert!(find(&rt, "b").selected.as_deref().is_some_and(|s| !s.is_empty()));
+
+    // Real drags across #0/a and #0/b still select cleanly in both directions.
+    wait(&mut rt);
+    drag(&mut rt, (10.0, a.rect[1] + 10.0), (120.0, tap_y));
+    assert!(find(&rt, "a").selected.is_some() && find(&rt, "b").selected.is_some());
+    assert!(rt.selected_text().is_some_and(|s| s.contains('\n')));
+
+    wait(&mut rt);
+    drag(&mut rt, (120.0, tap_y), (10.0, a.rect[1] + 10.0));
+    assert!(find(&rt, "a").selected.is_some() && find(&rt, "b").selected.is_some());
+    assert!(rt.selected_text().is_some_and(|s| s.contains('\n')));
+
+    // Larger intentional overlap (4 pt, shared band) still leaves a caret when tapping #0/b.
+    let mut overlap = Runtime::new((100.0, 60.0, 156.0, 60.0), view, (390.0, 300.0), Env::new(true, 2.0));
+    overlap.frame(0.0);
+    overlap.touch(1, TouchPhase::Started, 100.0, 176.0, 0.0);
+    overlap.touch(1, TouchPhase::Ended, 100.0, 176.0, 0.05);
+    tick(&mut overlap);
+    let (path, range) = overlap.text_selection().expect("caret placed in overlapping #0/b");
+    assert_eq!(path, "#0/b");
+    assert!(range.is_empty(), "expected caret in intentionally overlapping b, got {range:?}");
+    assert_eq!(overlap.selected_text(), None);
 }
 
 /// A double-click's word as selected: on Windows with the space after it (`selectable::with_trailing_space`).
