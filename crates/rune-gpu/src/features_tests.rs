@@ -1,6 +1,8 @@
 use super::{
-    COMPRESSED_TEXTURE_USAGES, METAL_FEATURES, MetalCapabilities, SHADER_F16_MIN_MSL, SampleCounts,
-    clamp_copy_size_to_mip_virtual, metal_features, pack_block_rows, supports_float32_filterable,
+    COMPRESSED_TEXTURE_USAGES, METAL_FEATURES, MetalCapabilities, SAMPLE_AND_COPY_USAGES,
+    SHADER_F16_MIN_MSL, SampleCounts, clamp_copy_size_to_mip_virtual, is_mapped_texture_format,
+    is_supported_texture_format, is_supported_vertex_format, max_color_attachment_bytes_per_sample,
+    max_color_attachments, metal_features, pack_block_rows, supports_float32_filterable,
     supports_rg11b10ufloat_renderable, supports_shader_f16, supports_texture_compression_astc,
     supports_texture_compression_astc_hdr, supports_texture_compression_astc_sliced_3d,
     supports_texture_compression_bc, supports_texture_compression_etc2, texture_format_features,
@@ -648,4 +650,210 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     )
     .validate(&module);
     assert!(without_f16.is_err(), "f16 WGSL must fail validation without SHADER_FLOAT16");
+}
+
+const CORE_TEXTURE_FORMATS: [wgpu::TextureFormat; 42] = [
+    wgpu::TextureFormat::R8Unorm,
+    wgpu::TextureFormat::R8Snorm,
+    wgpu::TextureFormat::R8Uint,
+    wgpu::TextureFormat::R8Sint,
+    wgpu::TextureFormat::R16Uint,
+    wgpu::TextureFormat::R16Sint,
+    wgpu::TextureFormat::R16Float,
+    wgpu::TextureFormat::Rg8Unorm,
+    wgpu::TextureFormat::Rg8Snorm,
+    wgpu::TextureFormat::Rg8Uint,
+    wgpu::TextureFormat::Rg8Sint,
+    wgpu::TextureFormat::R32Uint,
+    wgpu::TextureFormat::R32Sint,
+    wgpu::TextureFormat::R32Float,
+    wgpu::TextureFormat::Rg16Uint,
+    wgpu::TextureFormat::Rg16Sint,
+    wgpu::TextureFormat::Rg16Float,
+    wgpu::TextureFormat::Rgba8Unorm,
+    wgpu::TextureFormat::Rgba8UnormSrgb,
+    wgpu::TextureFormat::Rgba8Snorm,
+    wgpu::TextureFormat::Rgba8Uint,
+    wgpu::TextureFormat::Rgba8Sint,
+    wgpu::TextureFormat::Bgra8Unorm,
+    wgpu::TextureFormat::Bgra8UnormSrgb,
+    wgpu::TextureFormat::Rgb9e5Ufloat,
+    wgpu::TextureFormat::Rgb10a2Uint,
+    wgpu::TextureFormat::Rgb10a2Unorm,
+    wgpu::TextureFormat::Rg11b10Ufloat,
+    wgpu::TextureFormat::Rg32Uint,
+    wgpu::TextureFormat::Rg32Sint,
+    wgpu::TextureFormat::Rg32Float,
+    wgpu::TextureFormat::Rgba16Uint,
+    wgpu::TextureFormat::Rgba16Sint,
+    wgpu::TextureFormat::Rgba16Float,
+    wgpu::TextureFormat::Rgba32Uint,
+    wgpu::TextureFormat::Rgba32Sint,
+    wgpu::TextureFormat::Rgba32Float,
+    wgpu::TextureFormat::Stencil8,
+    wgpu::TextureFormat::Depth16Unorm,
+    wgpu::TextureFormat::Depth24Plus,
+    wgpu::TextureFormat::Depth24PlusStencil8,
+    wgpu::TextureFormat::Depth32Float,
+];
+
+#[test]
+fn all_42_core_texture_formats_are_mapped_and_expose_accurate_features() {
+    use wgpu::{Features as F, TextureFormat as Tf, TextureFormatFeatureFlags as FF, TextureUsages as U};
+
+    let msaa4 = SampleCounts { x2: true, x4: true, x8: false };
+    for fmt in CORE_TEXTURE_FORMATS {
+        assert!(fmt.required_features().is_empty(), "{fmt:?} must need no wgpu feature");
+        assert!(is_mapped_texture_format(fmt), "{fmt:?} must be mapped");
+        assert!(is_supported_texture_format(fmt, F::empty()), "{fmt:?} must be supported with empty features");
+
+        let ff = texture_format_features(fmt, F::empty(), msaa4);
+        assert!(ff.allowed_usages.contains(SAMPLE_AND_COPY_USAGES), "{fmt:?} must allow sample/copy");
+        assert!(!ff.allowed_usages.contains(U::STORAGE_ATOMIC), "{fmt:?} must not advertise STORAGE_ATOMIC");
+        assert!(!ff.flags.contains(FF::STORAGE_ATOMIC), "{fmt:?} must not advertise STORAGE_ATOMIC flag");
+
+        let guaranteed = fmt.guaranteed_format_features(F::empty());
+        assert!(
+            ff.allowed_usages.contains(guaranteed.allowed_usages),
+            "{fmt:?}: allowed_usages {:?} missing guaranteed {:?}",
+            ff.allowed_usages,
+            guaranteed.allowed_usages,
+        );
+        // Check guaranteed flags (wgpu-types sets BLENDABLE on non-renderable Rgb9e5Ufloat and
+        // MULTISAMPLE_X4/BLENDABLE on non-renderable Rg11b10Ufloat without the renderable feature).
+        let mut expected_flags = guaranteed.flags;
+        if matches!(fmt, Tf::Rgb9e5Ufloat | Tf::Rg11b10Ufloat) {
+            expected_flags.remove(FF::BLENDABLE | FF::MULTISAMPLE_X4);
+        }
+        assert!(
+            ff.flags.contains(expected_flags),
+            "{fmt:?}: flags {:?} missing guaranteed {:?}",
+            ff.flags,
+            expected_flags,
+        );
+    }
+
+    // Rgb9e5Ufloat is strictly sample/filter/copy-only across all Metal tiers (safe on Intel Mac2).
+    let rgb9e5 = texture_format_features(Tf::Rgb9e5Ufloat, METAL_FEATURES, ALL_SAMPLES);
+    assert_eq!(rgb9e5.allowed_usages, SAMPLE_AND_COPY_USAGES);
+    assert_eq!(rgb9e5.flags, FF::FILTERABLE);
+
+    // Depth/stencil formats never expose STORAGE_BINDING, FILTERABLE, BLENDABLE, or RESOLVE.
+    for fmt in [
+        Tf::Stencil8,
+        Tf::Depth16Unorm,
+        Tf::Depth24Plus,
+        Tf::Depth24PlusStencil8,
+        Tf::Depth32Float,
+        Tf::Depth32FloatStencil8,
+    ] {
+        let ff = texture_format_features(fmt, METAL_FEATURES, msaa4);
+        assert!(ff.allowed_usages.contains(U::RENDER_ATTACHMENT | U::TRANSIENT_ATTACHMENT), "{fmt:?}");
+        assert!(!ff.allowed_usages.contains(U::STORAGE_BINDING), "{fmt:?}");
+        assert_eq!(ff.flags, FF::MULTISAMPLE_X2 | FF::MULTISAMPLE_X4, "{fmt:?}");
+    }
+
+    // sRGB and packed 10-10-10-2 formats do not advertise STORAGE_BINDING.
+    for fmt in [Tf::Rgba8UnormSrgb, Tf::Bgra8UnormSrgb, Tf::Rgb10a2Unorm, Tf::Rgb10a2Uint] {
+        let ff = texture_format_features(fmt, METAL_FEATURES, ALL_SAMPLES);
+        assert!(!ff.allowed_usages.contains(U::STORAGE_BINDING), "{fmt:?}");
+    }
+
+    // Newly added Sint and Rgb10a2Uint formats are integer (non-filterable, non-blendable, non-resolve).
+    for fmt in [
+        Tf::Rg8Sint,
+        Tf::Rg16Sint,
+        Tf::Rgba8Sint,
+        Tf::Rgb10a2Uint,
+        Tf::Rg32Sint,
+        Tf::Rgba16Sint,
+        Tf::Rgba32Sint,
+    ] {
+        let ff = texture_format_features(fmt, METAL_FEATURES, msaa4);
+        assert!(!ff.flags.intersects(FF::FILTERABLE | FF::BLENDABLE | FF::MULTISAMPLE_RESOLVE), "{fmt:?}");
+        assert!(ff.flags.contains(FF::MULTISAMPLE_X4), "{fmt:?}");
+    }
+}
+
+#[test]
+fn unmapped_and_missing_feature_texture_formats_report_empty_features() {
+    use wgpu::{Features as F, TextureFormat as Tf, TextureFormatFeatureFlags as FF, TextureUsages as U};
+
+    for fmt in [
+        Tf::NV12,
+        Tf::P010,
+        Tf::R64Uint,
+        Tf::R16Snorm,
+        Tf::Rg16Snorm,
+        Tf::Rgba16Snorm,
+        Tf::R16Unorm,
+        Tf::Rg16Unorm,
+        Tf::Rgba16Unorm,
+    ] {
+        // Even with Features::all(), formats not offered in METAL_FEATURES must report empty.
+        assert!(!is_supported_texture_format(fmt, F::all()), "{fmt:?}");
+        let ff = texture_format_features(fmt, F::all(), ALL_SAMPLES);
+        assert_eq!(ff.allowed_usages, U::empty(), "{fmt:?}");
+        assert_eq!(ff.flags, FF::empty(), "{fmt:?}");
+    }
+
+    // Depth32FloatStencil8 is gated on DEPTH32FLOAT_STENCIL8.
+    let no_ds = texture_format_features(Tf::Depth32FloatStencil8, F::empty(), ALL_SAMPLES);
+    assert_eq!(no_ds.allowed_usages, U::empty());
+    assert_eq!(no_ds.flags, FF::empty());
+    let with_ds = texture_format_features(Tf::Depth32FloatStencil8, F::DEPTH32FLOAT_STENCIL8, ALL_SAMPLES);
+    assert!(with_ds.allowed_usages.contains(U::RENDER_ATTACHMENT));
+}
+
+#[test]
+fn all_45_vertex_formats_classified_with_only_float64_unsupported() {
+    use wgpu::VertexFormat as V;
+    let supported = [
+        V::Unorm8, V::Snorm8, V::Uint8, V::Sint8,
+        V::Unorm8x2, V::Snorm8x2, V::Uint8x2, V::Sint8x2,
+        V::Unorm8x4, V::Snorm8x4, V::Uint8x4, V::Sint8x4,
+        V::Unorm16, V::Snorm16, V::Uint16, V::Sint16, V::Float16,
+        V::Unorm16x2, V::Snorm16x2, V::Uint16x2, V::Sint16x2, V::Float16x2,
+        V::Unorm16x4, V::Snorm16x4, V::Uint16x4, V::Sint16x4, V::Float16x4,
+        V::Uint32, V::Sint32, V::Float32,
+        V::Uint32x2, V::Sint32x2, V::Float32x2,
+        V::Uint32x3, V::Sint32x3, V::Float32x3,
+        V::Uint32x4, V::Sint32x4, V::Float32x4,
+        V::Unorm10_10_10_2, V::Unorm8x4Bgra,
+    ];
+    assert_eq!(supported.len(), 41);
+    for fmt in supported {
+        assert!(is_supported_vertex_format(fmt), "{fmt:?} must be supported");
+    }
+    for fmt in [V::Float64, V::Float64x2, V::Float64x3, V::Float64x4] {
+        assert!(!is_supported_vertex_format(fmt), "{fmt:?} must be unsupported on Metal");
+    }
+}
+
+#[test]
+fn max_color_attachments_and_bytes_per_sample_match_metal_gpu_families() {
+    let empty = MetalCapabilities::default();
+    assert_eq!(max_color_attachments(empty), 4);
+    assert_eq!(max_color_attachment_bytes_per_sample(false, empty), 16);
+
+    let apple1 = MetalCapabilities { apple1: true, ..empty };
+    assert_eq!(max_color_attachments(apple1), 4);
+    assert_eq!(max_color_attachment_bytes_per_sample(false, apple1), 16);
+
+    let apple2 = MetalCapabilities { apple1: true, apple2: true, ..empty };
+    assert_eq!(max_color_attachments(apple2), 8);
+    assert_eq!(max_color_attachment_bytes_per_sample(false, apple2), 32);
+
+    let apple_silicon = MetalCapabilities {
+        apple1: true, apple2: true, apple3: true, apple6: true, mac2: true, metal3: true, ..empty
+    };
+    assert_eq!(max_color_attachments(apple_silicon), 8);
+    assert_eq!(max_color_attachment_bytes_per_sample(true, apple_silicon), 64);
+
+    let intel_mac2 = MetalCapabilities { mac2: true, ..empty };
+    assert_eq!(max_color_attachments(intel_mac2), 8);
+    assert_eq!(max_color_attachment_bytes_per_sample(false, intel_mac2), 128);
+
+    let metal3_only = MetalCapabilities { metal3: true, ..empty };
+    assert_eq!(max_color_attachments(metal3_only), 8);
 }

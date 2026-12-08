@@ -224,14 +224,18 @@ impl MetalPass {
     }
 
     pub(super) fn begin(rec: Arc<Mutex<Rec>>, desc: &wgpu::RenderPassDescriptor<'_>) -> Self {
-        if desc.color_attachments.len() > 4 { super::unsupported!("more than four color attachments") }
+        let shared = rec.lock().shared_arc();
+        let max_color_attachments = shared.max_color_attachments;
+        if desc.color_attachments.len() > max_color_attachments {
+            super::unsupported_call!(shared, "more than {max_color_attachments} color attachments");
+            return Self::invalid(rec);
+        }
         let valid_ts = desc.timestamp_writes.as_ref().is_none_or(|ts| ts.query_set.as_custom::<QuerySet>().expect("a Metal query set").raw.0.is_some());
         let valid_colors = desc.color_attachments.iter().flatten().all(|a| {
             view(a.view).raw.raw.is_some() && a.resolve_target.is_none_or(|r| view(r).raw.raw.is_some())
         });
         let valid_ds = desc.depth_stencil_attachment.as_ref().is_none_or(|ds| view(ds.view).raw.raw.is_some());
         if !(valid_ts && valid_colors && valid_ds) { return Self::invalid(rec) }
-        let shared = rec.lock().shared_arc();
         let d = MTLRenderPassDescriptor::new();
         let mut keep = shared.keep_list();
         let mut drawable = false;
@@ -252,7 +256,7 @@ impl MetalPass {
             let Some(attachment) = attachment else { continue };
             let target = view(attachment.view).raw.clone();
             let resolve = attachment.resolve_target.map(|r| view(r).raw.clone());
-            // SAFETY: at most four attachments, checked above.
+            // SAFETY: `i < desc.color_attachments.len() <= shared.max_color_attachments <= 8`, checked above.
             let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
             color.setTexture(target.raw.as_deref());
             if let Some(slice) = attachment.depth_slice { color.setDepthPlane(slice as usize); }
