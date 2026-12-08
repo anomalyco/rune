@@ -65,6 +65,18 @@ impl ChunkCache {
         self.gauge.set(self.bytes);
     }
 
+    pub(super) fn remove_file_side(&mut self, file: u32, side: Side) {
+        self.map.retain(|k, chunk| {
+            let keep = !(k.0 == file && k.1 == side);
+            if !keep {
+                self.bytes -= chunk.bytes();
+            }
+            keep
+        });
+        self.order.retain(|k| !(k.0 == file && k.1 == side));
+        self.gauge.set(self.bytes);
+    }
+
     pub(super) fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
