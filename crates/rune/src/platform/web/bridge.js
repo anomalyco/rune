@@ -2,6 +2,19 @@
 const coarse = () => matchMedia('(pointer: coarse)').matches;
 export function isMac() { return /Mac|iP/.test(globalThis.navigator?.platform ?? ''); }
 
+// Encodes `navigator.userAgentData.platform`, `navigator.platform`, `navigator.userAgent`, and
+// `navigator.userAgentData.mobile` separated by ASCII Unit Separator (`\x1f`) so Rust's
+// `web_math::web_autoscroll_enabled_from_hint` is the single classifier across JS and Rust.
+export function navigatorPlatformHint(nav = globalThis.navigator) {
+    if (!nav) return '\x1f\x1f\x1f0';
+    const clean = v => (typeof v === 'string' ? v.replace(/\x1f/g, ' ') : '');
+    const uad = clean(nav.userAgentData?.platform);
+    const plat = clean(nav.platform);
+    const ua = clean(nav.userAgent);
+    const mobile = nav.userAgentData?.mobile === true ? '1' : '0';
+    return `${uad}\x1f${plat}\x1f${ua}\x1f${mobile}`;
+}
+
 // Detects platforms whose browser dispatches touch `contextmenu` while the finger is still down
 // (Android, ChromeOS, Linux). Excludes Windows (Chrome defers touch contextmenu until finger lift
 // via context_menu_on_mouse_up), iOS/iPadOS (WebKit never fires touch contextmenu, including
@@ -387,6 +400,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
         visualViewport: null, keyboardShiftY: 0, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gestureUsed: false, gestureActive: false,
+        autoscroll: false, middleDownInAutoscroll: false, suppressMiddlePaste: false, middlePasteTimer: 0, autoscrollSwallowPointerId: null,
         fileDragActive: false, dropEffect: '', dropClaimed: false,
         pointerLocked: false, pointerLockPending: false, pointerLockSeq: 0, pointerLockHasPromise: false, pointerLockCalling: false, pointerLockSyncError: false, pointerLockUnadjustedFailed: false };
     // `after` runs once the event has reached Rust (or was dropped), even when it is deferred.
@@ -461,6 +475,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (ownsTarget(event.target) && typeof event.pointerId === 'number') {
             clearPointerEndTimer(event.pointerId);
             h.pressedPointers.set(event.pointerId, ++h.pointerGen);
+        }
+        if (ownsTarget(event.target) && event.button === 1 && h.autoscroll) {
+            h.middleDownInAutoscroll = true;
         }
         if (event.target === canvas && event.pointerType === 'touch' && h.activeTouchId === null) {
             h.activeTouchId = event.pointerId;
@@ -587,6 +604,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     };
     const capturePointerEnd = event => {
         const pid = event.pointerId;
+        if (!h.forwarding && event.button === 1 && (h.autoscroll || h.middleDownInAutoscroll)) {
+            h.middleDownInAutoscroll = false;
+            armMiddlePasteSuppression(h);
+        }
+        if (!h.forwarding && h.autoscrollSwallowPointerId !== null && (pid ?? 1) === h.autoscrollSwallowPointerId) {
+            h.autoscrollSwallowPointerId = null;
+            if (event.target !== canvas) forwardPointerToCanvas(h, event.type, event);
+        }
         if (event.pointerType === 'touch' && pid === h.activeTouchId) {
             h.activeTouchId = null;
         }
@@ -623,11 +648,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(window, 'keyup', event => {
         if (event.target === canvas && MOD_KEYS.includes(event.key)) syncMods(event);
     }, { passive: true });
-    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.gestureUsed = false; h.gestureActive = false; clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); });
+    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.gestureUsed = false; h.gestureActive = false; resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); });
     listen(window, 'focus', () => { if (h.key && h.domFocused && !isFieldFocused(h)) scheduleReconcile(false); });
     listen(document, 'visibilitychange', () => {
         if (document.hidden) {
-            h.modBits = 0; h.activeTouchId = null; h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.gestureUsed = false; h.gestureActive = false; clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h);
+            h.modBits = 0; h.activeTouchId = null; h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.gestureUsed = false; h.gestureActive = false; resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h);
         } else if (h.key && h.domFocused && !isFieldFocused(h)) {
             scheduleReconcile(false);
         }
@@ -856,7 +881,21 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     });
     for (const field of [textarea, input, password]) {
         const isSecure = field === password;
+        for (const ev of ['pointerdown', 'mousedown', 'auxclick']) {
+            listen(field, ev, event => {
+                if (event.button === 1) {
+                    event.preventDefault();
+                    if (h.autoscroll) armMiddlePasteSuppression(h);
+                }
+            }, { capture: true });
+        }
         listen(field, 'paste', event => {
+            // Suppress Linux middle-click primary-selection paste into the hidden IME field while
+            // middle-click autoscroll is active or unwinding from its triggering/cancelling click.
+            if (h.autoscroll || h.suppressMiddlePaste) {
+                event.preventDefault();
+                return;
+            }
             // Only a paste into a Rune field or active app-IME proxy is Rune's; the browser keeps the rest.
             if ((!h.key && !isAppImeField(field)) || field !== h.field) return;
             event.preventDefault();
@@ -872,6 +911,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
         });
         listen(field, 'beforeinput', event => {
+            if ((h.autoscroll || h.suppressMiddlePaste)
+                && (event.inputType === 'insertFromPaste' || event.inputType === 'insertFromPasteAsQuotation')) {
+                event.preventDefault();
+                return;
+            }
             if (h.key && field !== h.field) return;
             const appImeField = isAppImeField(field);
             const after = !h.key && !appImeField ? () => releaseProxyFocus(field) : undefined;
@@ -913,6 +957,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (event.isComposing || h.composing || event.keyCode === 229) return;
             const inField = !!h.key;
             const appImeField = isAppImeField(field);
+            if (h.autoscroll) {
+                if (MOD_KEYS.includes(event.key)) return;
+                event.preventDefault();
+                h.keyUsed = false;
+                key(event.key, event, !inField && !appImeField ? () => releaseProxyFocus(field) : undefined);
+                h.keyUsed = false;
+                return;
+            }
             // On Windows European layouts AltGr sets both ctrlKey and altKey; let those characters type.
             const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
             const editing = ['Enter', 'Tab', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
@@ -939,6 +991,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             // keys (matching canvas focus) rather than text input for the hidden proxy.
             const printableKey = !inField && !chord && typeof event.key === 'string'
                 && Array.from(event.key).length === 1 && !/[\u0000-\u001f\u007f-\u009f]/.test(event.key);
+            if ((inField || appImeField) && ((chord && event.key.toLowerCase() === 'v') || (event.shiftKey && event.key === 'Insert'))) {
+                clearMiddlePasteSuppression(h);
+            }
             if (!chord && !functionKey && !mediaKey && !browserNavKey && !printableKey && !editing.includes(event.key)) return;
             if ((inField || appImeField) && chord && event.key.toLowerCase() === 'v') return;
             // Browser-reserved chords stay un-prevented unless a Rune handler consumes them
@@ -1144,6 +1199,28 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // prevented pointerdown; preventing it keeps the canvas's tabindex from taking focus
     // back from the hidden field that activate() just focused on pointerup.
     listen(canvas, 'mousedown', event => event.preventDefault(), { capture: true });
+    // Suppress Linux middle-click auxclick default (primary-selection paste / navigation) on canvas.
+    // Mirrored `a[href]` links sit above `canvas` in `a11y`, so middle-clicking links keeps working.
+    listen(canvas, 'auxclick', event => { if (event.button === 1) event.preventDefault(); }, { capture: true });
+    // While middle-click autoscroll is active, clicks landing on mirrored DOM elements dismiss
+    // autoscroll instead of activating links, pasting primary selection, or starting native scroll.
+    listen(a11y, 'pointerdown', event => {
+        if (h.forwarding || !h.autoscroll || event.pointerType === 'touch') return;
+        event.preventDefault();
+        if (event.button === 1) {
+            h.middleDownInAutoscroll = true;
+            armMiddlePasteSuppression(h);
+        }
+        h.autoscrollSwallowPointerId = event.pointerId ?? 1;
+        h.suppressLinkClickUntil = performance.now() + 500;
+        forwardPointerToCanvas(h, 'pointerdown', event);
+    }, { capture: true });
+    listen(a11y, 'mousedown', event => {
+        if (h.autoscroll || (event.button === 1 && h.suppressMiddlePaste)) event.preventDefault();
+    }, { capture: true });
+    listen(a11y, 'auxclick', event => {
+        if (h.autoscroll || (event.button === 1 && h.suppressMiddlePaste)) event.preventDefault();
+    }, { capture: true });
     // winit's web backend ignores pointercancel for mouse/pen and does not listen to
     // lostpointercapture; forward non-touch cancellations so held presses and drags never stick.
     listen(canvas, 'pointercancel', event => {
@@ -1190,6 +1267,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         listen(window, 'touchstart', () => { h.touchDown = true; deferStatic(h); }, { passive: true });
         listen(window, 'touchend', () => { h.touchDown = false; deferStatic(h); }, { passive: true });
         listen(window, 'touchcancel', () => { h.touchDown = false; deferStatic(h); }, { passive: true });
+        listen(a11y, 'click', event => { consumeSuppressedClick(h, event); }, { capture: true });
         // Mirrored text and links take the pointer from the canvas; hover still reaches Rune.
         listen(a11y, 'pointermove', event => {
             if (event.pointerType !== 'touch') send({ kind: 'hover', x: event.clientX, y: event.clientY });
@@ -1280,7 +1358,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (event.pointerType === 'touch') return;
             h.hoverClientX = event.clientX;
             h.hoverClientY = event.clientY;
-            if (event.buttons) return;
+            if (event.buttons || h.autoscroll) return;
             const a = linkAt(h, event.clientX, event.clientY);
             if (a && a !== h.hoverLink) armLink(h, a);
         }, { passive: true });
@@ -1364,7 +1442,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         // mouse press stays with the anchor for clicks (<= 4 px) and promotes to canvas on drag
         // (> 4 px) so text selection can start on a link without breaking browser link clicks.
         listen(a11y, 'pointerdown', event => {
-            if (h.forwarding) return;
+            if (h.forwarding || (h.autoscrollSwallowPointerId !== null && h.autoscrollSwallowPointerId === (event.pointerId ?? 1))) return;
             if (event.pointerType === 'touch') {
                 disarmLink(h);
                 h.a11yTouchId = event.pointerId;
@@ -1745,6 +1823,46 @@ export function syncSecondary(h, claim) {
 // Whether the app opted into hardware media transport keys (`App::media_keys`).
 export function syncMediaKeys(h, enabled) {
     h.mediaKeys = !!enabled;
+}
+
+function clearMiddlePasteSuppression(h) {
+    if (h.middlePasteTimer) {
+        clearTimeout(h.middlePasteTimer);
+        h.middlePasteTimer = 0;
+    }
+    h.suppressMiddlePaste = false;
+}
+
+function armMiddlePasteSuppression(h) {
+    h.suppressMiddlePaste = true;
+    if (h.middlePasteTimer) clearTimeout(h.middlePasteTimer);
+    h.middlePasteTimer = setTimeout(() => {
+        h.middlePasteTimer = 0;
+        h.suppressMiddlePaste = false;
+    }, 0);
+}
+
+function resetAutoscrollState(h) {
+    h.autoscroll = false;
+    h.middleDownInAutoscroll = false;
+    h.autoscrollSwallowPointerId = null;
+    clearMiddlePasteSuppression(h);
+}
+
+// Tracks whether Rune's middle-click autoscroll is currently active (held or latched) so the
+// bridge suppresses Linux primary-selection paste into the hidden IME field, keeps mirror links
+// disarmed while panning, and forwards clicks/keys that dismiss autoscroll cleanly.
+export function syncAutoscroll(h, active) {
+    const next = !!active;
+    if (h.autoscroll === next) return;
+    h.autoscroll = next;
+    if (next) {
+        clearMiddlePasteSuppression(h);
+        disarmLink(h);
+        disarmMenu(h);
+    } else {
+        armMiddlePasteSuppression(h);
+    }
 }
 
 function releaseWakeLockSentinel(sentinel) {
@@ -4184,6 +4302,7 @@ export function destroy(h) {
     h.dropEffect = '';
     h.dropClaimed = false;
     clearTimeout(h.staticTimer);
+    resetAutoscrollState(h);
     h.clearAllPointerEndTimers?.();
     h.pressedPointers?.clear();
     h.cancelReconcile?.();

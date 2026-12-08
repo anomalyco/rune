@@ -341,3 +341,188 @@ fn autoscroll_resumes_horizontal_ltr_and_rtl() {
         assert_eq!(rt.wake_deadline(), None, "dir={dir:?}: idle again at new x end");
     }
 }
+
+#[test]
+fn runtime_autoscroll_override_enables_disables_and_cancels_across_platforms() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().w_full().h(1000.0))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.core().autoscroll_enabled(), ENABLED);
+
+    // Explicitly disabled (e.g. macOS/iOS/Android web): middle press never starts autoscroll.
+    rt.core_mut().set_autoscroll_enabled(false);
+    assert!(!rt.core().autoscroll_enabled());
+    rt.button_down(100.0, 50.0, PointerButton::Middle);
+    assert!(!rt.core().autoscroll_active());
+    assert!(rt.core().autoscroll_cursor().is_none());
+    rt.button_up(100.0, 50.0, PointerButton::Middle);
+
+    // Explicitly enabled (e.g. Windows/Linux/ChromeOS web): starts and scrolls on every target OS.
+    rt.core_mut().set_autoscroll_enabled(true);
+    assert!(rt.core().autoscroll_enabled());
+    rt.button_down(100.0, 50.0, PointerButton::Middle);
+    assert!(rt.core().autoscroll_active());
+    assert!(rt.core().autoscroll_held());
+    assert!(rt.core().autoscroll_cursor().is_some());
+    rt.button_up(100.0, 50.0, PointerButton::Middle);
+    assert!(rt.core().autoscroll_active(), "released inside deadzone stays latched");
+    assert!(!rt.core().autoscroll_held());
+
+    rt.pointer_move(100.0, 170.0);
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(scroll_y(&rt, "vp").0 > 10.0, "runtime-enabled autoscroll scrolls downward");
+
+    // Disabling while active cancels immediately.
+    rt.core_mut().set_autoscroll_enabled(false);
+    assert!(!rt.core().autoscroll_active());
+    assert!(rt.core().autoscroll_cursor().is_none());
+}
+
+#[test]
+fn web_autoscroll_platform_classification() {
+    use crate::platform::web_math::{web_autoscroll_enabled, web_autoscroll_enabled_from_hint};
+
+    let cases = [
+        // Chromium desktop with structured userAgentData.platform.
+        ("Windows", "Win32", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", false, true),
+        ("Linux", "Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64)", false, true),
+        ("Chrome OS", "Linux x86_64", "Mozilla/5.0 (X11; CrOS x86_64)", false, true),
+        ("ChromeOS", "Linux x86_64", "", false, true),
+        ("Chromium OS", "Linux x86_64", "", false, true),
+        ("macOS", "MacIntel", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", false, false),
+        ("macOS", "Win32", "", false, false),
+        ("Android", "Linux armv8l", "Mozilla/5.0 (Linux; Android 15)", true, false),
+        ("Android", "Linux armv8l", "Mozilla/5.0 (Linux; Android 15)", false, false),
+        ("iOS", "iPhone", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", true, false),
+        ("Linux", "Linux aarch64", "", true, false),
+        // Authoritative userAgentData beats spoofed legacy platform/UA.
+        ("Windows", "Linux armv8l", "Mozilla/5.0 (Linux; Android 14)", false, true),
+        // Unknown userAgentData falls back to navigator.platform / userAgent.
+        ("Unknown", "Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64)", false, true),
+        ("Unknown", "MacIntel", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", false, false),
+        // Fallback when userAgentData is absent (Firefox, Safari, older browsers).
+        ("", "Win32", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0)", false, true),
+        ("", "Win64", "", false, true),
+        ("", "Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64; rv:130.0)", false, true),
+        ("", "Linux aarch64", "Mozilla/5.0 (X11; Linux aarch64; rv:130.0)", false, true),
+        ("", "CrOS x86_64", "", false, true),
+        // Android Firefox reports navigator.platform = "Linux armv8l" without userAgentData.
+        ("", "Linux armv8l", "Mozilla/5.0 (Android 14; Mobile; rv:130.0) Gecko/130.0 Firefox/130.0", false, false),
+        ("", "Linux aarch64", "Mozilla/5.0 (Android 14; Tablet; rv:130.0)", false, false),
+        // Safari macOS, iOS, and iPadOS desktop mode.
+        ("", "MacIntel", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", false, false),
+        ("", "iPhone", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", false, false),
+        ("", "iPad", "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)", false, false),
+        // Substring traps: "Darwin" contains "win"; Windows Phone / WinCE are mobile.
+        ("Darwin", "Darwin", "", false, false),
+        ("", "Darwin", "", false, false),
+        ("Windows Phone", "Win32", "", false, false),
+        ("", "WinCE", "", false, false),
+        // Empty platform falls back to userAgent; unrecognized/missing stays disabled.
+        ("", "", "Mozilla/5.0 (X11; Linux x86_64)", false, true),
+        ("", "", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", false, true),
+        ("", "", "Mozilla/5.0 (X11; CrOS x86_64)", false, true),
+        ("", "", "Mozilla/5.0 (Linux; Android 15)", false, false),
+        ("", "FreeBSD amd64", "", false, false),
+        ("", "", "", false, false),
+    ];
+    for (uad, plat, ua, mobile, want) in cases {
+        assert_eq!(
+            web_autoscroll_enabled(uad, plat, ua, mobile),
+            want,
+            "uad={uad:?} plat={plat:?} ua={ua:?} mobile={mobile}"
+        );
+        let hint = format!("{uad}\x1f{plat}\x1f{ua}\x1f{}", if mobile { "1" } else { "0" });
+        assert_eq!(web_autoscroll_enabled_from_hint(&hint), want, "hint={hint:?}");
+    }
+    assert!(!web_autoscroll_enabled_from_hint(""));
+    assert!(!web_autoscroll_enabled_from_hint("\x1f\x1f\x1f0"));
+}
+
+#[test]
+fn pointer_cancel_lost_capture_cancels_held_autoscroll_but_preserves_latched() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().w_full().h(1000.0))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().set_autoscroll_enabled(true);
+    rt.frame(0.0);
+
+    let mut control_click = false;
+    // Abnormal lostpointercapture while middle button is still held cancels autoscroll.
+    rt.button_down(100.0, 50.0, PointerButton::Middle);
+    assert!(rt.core().autoscroll_held());
+    assert!(crate::input::host_events::pointer_cancel(rt.core_mut(), &mut control_click, true));
+    assert!(!rt.core().autoscroll_active());
+
+    // Normal pointerup inside deadzone latches autoscroll; trailing lostpointercapture keeps it.
+    rt.button_down(100.0, 50.0, PointerButton::Middle);
+    rt.button_up(100.0, 50.0, PointerButton::Middle);
+    assert!(rt.core().autoscroll_active() && !rt.core().autoscroll_held());
+    assert!(!crate::input::host_events::pointer_cancel(rt.core_mut(), &mut control_click, true));
+    assert!(rt.core().autoscroll_active(), "normal post-pointerup lostpointercapture preserves latch");
+
+    // Full pointercancel (only_if_captured = false) still cancels latched autoscroll.
+    assert!(crate::input::host_events::pointer_cancel(rt.core_mut(), &mut control_click, false));
+    assert!(!rt.core().autoscroll_active());
+}
+
+#[test]
+fn web_key_printable_cancels_active_autoscroll_while_text_field_focused() {
+    struct Form {
+        text: crate::TextEdit,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                crate::text_input(&s.text, crate::tok::type_::BODY)
+                    .single_line()
+                    .key("msg")
+                    .w(160.0)
+                    .h(30.0)
+                    .on_edit(|s: &mut Form| &mut s.text),
+            )
+            .child(el().w_full().h(800.0))
+    }
+
+    let mut rt = Runtime::new(Form { text: crate::TextEdit::new("hello") }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().set_autoscroll_enabled(true);
+    rt.frame(0.0);
+    let path = rt.tree.nodes.iter().find(|n| n.named("msg")).unwrap().path.clone();
+    rt.set_focus(Some(path), true);
+    rt.frame(0.0);
+
+    // With autoscroll idle, printable keys in a focused field stay with the DOM text proxy.
+    assert!(!rt.web_key(&serde_json::json!({ "kind": "key", "key": "a", "code": "KeyA" })));
+    assert_eq!(rt.state.text.text, "hello");
+
+    // Latch autoscroll over the scrollable area below the field.
+    rt.button_down(100.0, 120.0, PointerButton::Middle);
+    rt.button_up(100.0, 120.0, PointerButton::Middle);
+    assert!(rt.core().autoscroll_active());
+
+    // Pressing a printable key cancels autoscroll without modifying the focused field.
+    rt.core_mut().take_key_consumed();
+    rt.web_key(&serde_json::json!({ "kind": "key", "key": "a", "code": "KeyA" }));
+    assert!(!rt.core().autoscroll_active(), "printable web_key cancels active autoscroll");
+    assert!(rt.core_mut().take_key_consumed(), "cancelling key is marked consumed");
+    rt.frame(0.0);
+    assert_eq!(rt.state.text.text, "hello");
+}

@@ -7152,3 +7152,173 @@ test('appIme Ctrl+C stays prevented when consumed without copyText and un-preven
     }
 });
 
+test('navigatorPlatformHint encodes userAgentData, platform, userAgent, mobile flag and strips unit separators', () => {
+    assert.equal(bridge.navigatorPlatformHint(null), '\x1f\x1f\x1f0');
+    assert.equal(
+        bridge.navigatorPlatformHint({
+            userAgentData: { platform: 'Linux', mobile: false },
+            platform: 'Linux x86_64',
+            userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+        }),
+        'Linux\x1fLinux x86_64\x1fMozilla/5.0 (X11; Linux x86_64)\x1f0',
+    );
+    assert.equal(
+        bridge.navigatorPlatformHint({
+            userAgentData: { platform: 'Android', mobile: true },
+            platform: 'Linux armv8l',
+            userAgent: 'Mozilla/5.0 (Linux; Android 15)',
+        }),
+        'Android\x1fLinux armv8l\x1fMozilla/5.0 (Linux; Android 15)\x1f1',
+    );
+    assert.equal(
+        bridge.navigatorPlatformHint({
+            platform: 'Win\x1f32',
+            userAgent: 'UA\x1fX',
+        }),
+        '\x1fWin 32\x1fUA X\x1f0',
+    );
+});
+
+test('middle-click autoscroll suppresses Linux primary-selection paste, prevents canvas auxclick, preserves idle link middle-click, and forwards cancelling events', async () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 });
+    body.append(canvas);
+    const events = [];
+    const canvasPtrEvents = [];
+    canvas.addEventListener('pointerdown', ev => canvasPtrEvents.push(['down', ev.button, ev.pointerId]));
+    canvas.addEventListener('pointerup', ev => canvasPtrEvents.push(['up', ev.button, ev.pointerId]));
+
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), false, false, false);
+    const makePaste = text => {
+        let prevented = false;
+        const ev = {
+            type: 'paste',
+            clipboardData: { getData: mime => (mime === 'text/plain' ? text : ''), items: [], files: [] },
+            preventDefault() { prevented = true; },
+        };
+        return { ev, get prevented() { return prevented; } };
+    };
+    const makeBeforeInput = inputType => {
+        let prevented = false;
+        const ev = { type: 'beforeinput', inputType, isComposing: false, preventDefault() { prevented = true; } };
+        return { ev, get prevented() { return prevented; } };
+    };
+    const makeMouse = (type, button, extra = {}) => {
+        let prevented = false;
+        const ev = { type, button, pointerType: 'mouse', pointerId: 1, clientX: 50, clientY: 50, preventDefault() { prevented = true; }, ...extra };
+        return { ev, get prevented() { return prevented; } };
+    };
+    try {
+        // Focus a Rune text field so the hidden textarea is active.
+        bridge.sync(h, 'msg', 'hi', 0, 2, 2, false, false, 'text', '', '', false, '', '', '', false);
+        bridge.activate(h);
+        events.length = 0;
+
+        // 1. Canvas auxclick with button === 1 is prevented; non-middle auxclick is left alone.
+        const midAux = makeMouse('auxclick', 1, { target: canvas });
+        canvas.dispatchEvent(midAux.ev);
+        assert.equal(midAux.prevented, true, 'canvas middle auxclick prevented');
+        const rightAux = makeMouse('auxclick', 2, { target: canvas });
+        canvas.dispatchEvent(rightAux.ev);
+        assert.equal(rightAux.prevented, false, 'canvas non-middle auxclick untouched');
+
+        // 2. Hidden IME field blocks middle pointerdown/mousedown/auxclick directly.
+        for (const type of ['pointerdown', 'mousedown', 'auxclick']) {
+            const m = makeMouse(type, 1, { target: h.textarea });
+            h.textarea.dispatchEvent(m.ev);
+            assert.equal(m.prevented, true, `field middle ${type} prevented`);
+        }
+
+        // 3. Idle paste into focused field works normally.
+        const pIdle = makePaste('normal');
+        h.textarea.dispatchEvent(pIdle.ev);
+        assert.equal(pIdle.prevented, true);
+        assert.deepEqual(events.filter(e => e.kind === 'paste').map(e => e.text), ['normal']);
+        events.length = 0;
+
+        // 4. Mirror link can be hovered and middle-clicked normally when autoscroll is inactive.
+        bridge.syncA11y(h, JSON.stringify([{
+            k: 'text', p: '#0/docs', r: [20, 20, 120, 30], t: 'Docs',
+            u: [{ t: 'Docs', h: 'https://example.com', p: '#0/docs', i: 0 }],
+        }]));
+        const link = h.a11y.querySelectorAll('a[href]')[0];
+        link.getClientRects = () => [{ left: 20, top: 20, width: 120, height: 30, right: 140, bottom: 50 }];
+        canvas.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', buttons: 0, clientX: 40, clientY: 30 });
+        assert.equal(h.hoverLink, link, 'link armed on hover when idle');
+        const idleLinkDown = makeMouse('pointerdown', 1, { target: link, clientX: 40, clientY: 30 });
+        h.a11y.dispatchEvent(idleLinkDown.ev);
+        assert.equal(idleLinkDown.prevented, false, 'idle middle-click on link stays with browser');
+        const idleLinkAux = makeMouse('auxclick', 1, { target: link, clientX: 40, clientY: 30 });
+        h.a11y.dispatchEvent(idleLinkAux.ev);
+        assert.equal(idleLinkAux.prevented, false, 'idle middle auxclick on link stays with browser');
+
+        // 5. Starting autoscroll disarms the hover link and blocks arming links while latched (buttons === 0).
+        bridge.syncAutoscroll(h, true);
+        assert.equal(h.hoverLink, null, 'syncAutoscroll(true) disarms active hover link');
+        canvas.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', buttons: 0, clientX: 45, clientY: 30 });
+        assert.equal(h.hoverLink, null, 'latched autoscroll does not arm links on hover');
+
+        // 6. While autoscroll is active, Linux primary-selection paste & beforeinput insertFromPaste are suppressed.
+        const biActive = makeBeforeInput('insertFromPaste');
+        h.textarea.dispatchEvent(biActive.ev);
+        assert.equal(biActive.prevented, true, 'insertFromPaste prevented while autoscroll active');
+        const pActive = makePaste('primary-sel');
+        h.textarea.dispatchEvent(pActive.ev);
+        assert.equal(pActive.prevented, true);
+        assert.deepEqual(events.filter(e => e.kind === 'paste'), [], 'paste not forwarded during autoscroll');
+
+        // 7. While autoscroll is active, field keydown forwards printable keys and Ctrl+V with preventDefault to cancel.
+        assert.equal(dispatchKeydown(h.textarea, { key: 'Shift', code: 'ShiftLeft' }), false, 'bare modifier ignored');
+        assert.equal(dispatchKeydown(h.textarea, { key: 'a', code: 'KeyA' }), true, 'printable key prevented and forwarded');
+        assert.equal(dispatchKeydown(h.textarea, { key: 'v', code: 'KeyV', ctrlKey: true }), true, 'Ctrl+V prevented and forwarded while active');
+        assert.deepEqual(events.filter(e => e.kind === 'key').map(e => e.key), ['a', 'v']);
+        events.length = 0;
+
+        // 8. Ending autoscroll via a second middle-click held past a macrotask still suppresses paste on release.
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, button: 1, pointerType: 'mouse', pointerId: 7 });
+        bridge.syncAutoscroll(h, false);
+        // Trailing synchronous paste right after release is suppressed.
+        const pSync = makePaste('primary-sync');
+        h.textarea.dispatchEvent(pSync.ev);
+        assert.equal(pSync.prevented, true);
+        assert.deepEqual(events.filter(e => e.kind === 'paste'), [], 'sync paste suppressed right after autoscroll ends');
+        // Wait for macrotask while second middle button is still held.
+        await new Promise(r => setTimeout(r, 0));
+        // Releasing that middle button re-arms suppression for its trailing auxclick/paste.
+        win.dispatchEvent({ type: 'pointerup', target: canvas, button: 1, pointerType: 'mouse', pointerId: 7 });
+        const pUp = makePaste('primary-after-hold');
+        h.textarea.dispatchEvent(pUp.ev);
+        assert.equal(pUp.prevented, true);
+        assert.deepEqual(events.filter(e => e.kind === 'paste'), [], 'paste after held-cancel middle release suppressed');
+
+        // 9. Immediate Ctrl+V clears suppression right away without waiting for setTimeout(0).
+        assert.equal(dispatchKeydown(h.textarea, { key: 'v', code: 'KeyV', ctrlKey: true }), false);
+        const pCtrlV = makePaste('clipboard-paste');
+        h.textarea.dispatchEvent(pCtrlV.ev);
+        assert.deepEqual(events.filter(e => e.kind === 'paste').map(e => e.text), ['clipboard-paste']);
+        events.length = 0;
+
+        // 10. Clicking a mirrored link while autoscroll is active prevents default, forwards down+up, and suppresses click.
+        canvasPtrEvents.length = 0;
+        bridge.syncAutoscroll(h, true);
+        const activeLinkDown = makeMouse('pointerdown', 0, { target: link, pointerId: 9, clientX: 40, clientY: 30 });
+        h.a11y.dispatchEvent(activeLinkDown.ev);
+        assert.equal(activeLinkDown.prevented, true, 'mirror pointerdown prevented during autoscroll');
+        win.dispatchEvent({ type: 'pointerup', target: link, button: 0, pointerType: 'mouse', pointerId: 9, clientX: 40, clientY: 30 });
+        assert.deepEqual(canvasPtrEvents, [['down', 0, 9], ['up', 0, 9]], 'forwarded cancelling press + release to canvas');
+        let clickPrevented = false;
+        h.a11y.dispatchEvent({ type: 'click', target: link, preventDefault() { clickPrevented = true; } });
+        assert.equal(clickPrevented, true, 'link click suppressed when dismissing autoscroll');
+
+        // 11. Window blur clears autoscroll and paste suppression cleanly.
+        win.dispatchEvent({ type: 'blur' });
+        assert.equal(h.autoscroll, false);
+        assert.equal(h.suppressMiddlePaste, false);
+        assert.equal(h.middleDownInAutoscroll, false);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+

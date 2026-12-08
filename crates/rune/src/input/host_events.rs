@@ -513,7 +513,7 @@ pub(crate) fn pointer_cancel(
     control_click: &mut bool,
     only_if_captured: bool,
 ) -> bool {
-    if only_if_captured && !rt.pointer_captured() && !*control_click {
+    if only_if_captured && !rt.pointer_captured() && !rt.autoscroll_held() && !*control_click {
         return false;
     }
     *control_click = false;

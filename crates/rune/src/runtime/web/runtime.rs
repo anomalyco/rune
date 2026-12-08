@@ -479,7 +479,7 @@ impl RuntimeCore {
                     _ => return false,
                 }
             }
-            None if !self.web_has_editable_focus() => {
+            None if !self.web_has_editable_focus() || self.autoscroll_active() => {
                 let mut chars = name.chars();
                 match (chars.next(), chars.next()) {
                     (Some(c), None) if !c.is_control() => crate::Key::Text(name.into()),
