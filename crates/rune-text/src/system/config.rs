@@ -215,7 +215,7 @@ impl TextSystem {
             let mut added = match font {
                 FontData::Static(bytes) => face_weights::register(&mut collection, &mut family_aliases, bytes),
                 FontData::Owned(arc) => {
-                    let blob = Blob::new(Arc::clone(arc));
+                    let blob = Blob::new(Arc::new(Arc::clone(arc)));
                     face_weights::register_blob(&mut collection, &mut family_aliases, blob, arc.as_ref())
                 }
             };
@@ -266,7 +266,7 @@ impl TextSystem {
         if arc.is_empty() {
             return Vec::new();
         }
-        let blob = Blob::new(Arc::clone(&arc));
+        let blob = Blob::new(Arc::new(Arc::clone(&arc)));
         let ids = face_weights::register_blob(
             &mut self.font_cx.collection,
             &mut self.family_aliases,

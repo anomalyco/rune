@@ -514,7 +514,7 @@ fn caret_x_on_line(line: &MeasuredLine, at: usize, side: Affinity) -> f32 {
         if at < first.bytes.start {
             return finite_or_zero(first.x.start);
         }
-        return finite_or_zero(line.clusters.last().unwrap().x.end);
+        return line.clusters.last().map_or(0.0, |c| finite_or_zero(c.x.end));
     }
     if at <= line.bytes.start { 0.0 } else { non_neg_finite(line.advance) }
 }
@@ -578,11 +578,12 @@ fn hit_line(line: &MeasuredLine, x_pt: f32) -> Hit {
                 return Hit { index: cl.bytes.end, side, before };
             }
         }
-        let last = line.clusters.last().unwrap();
-        let is_soft_end = line.end == LineEnd::SoftWrap && last.bytes.end == line.bytes.end;
-        let side = if is_soft_end { Affinity::Upstream } else { Affinity::Downstream };
-        let before = cluster_at.or_else(|| is_soft_end.then_some(last.bytes.start));
-        return Hit { index: last.bytes.end, side, before };
+        if let Some(last) = line.clusters.last() {
+            let is_soft_end = line.end == LineEnd::SoftWrap && last.bytes.end == line.bytes.end;
+            let side = if is_soft_end { Affinity::Upstream } else { Affinity::Downstream };
+            let before = cluster_at.or_else(|| is_soft_end.then_some(last.bytes.start));
+            return Hit { index: last.bytes.end, side, before };
+        }
     }
 
     Hit { index: line.bytes.start, side: Affinity::Downstream, before: None }
