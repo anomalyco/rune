@@ -100,6 +100,58 @@ impl Kind {
     pub(crate) fn at_pointer(&self) -> bool {
         matches!(self, Kind::Wheel(..) | Kind::Fling(..) | Kind::WheelEvent(_) | Kind::Magnify(_) | Kind::Rotate(_) | Kind::SmartMagnify)
     }
+
+    /// Whether replaying this step in a live `--window-script` opens an arrival-time scope
+    /// (`Tx::input_time()` and `RuntimeCore::input_clock()`), matching native host input events
+    /// classified by `input::time::Kind::of`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn stamps_input_time(&self) -> bool {
+        match self {
+            Kind::Move
+            | Kind::PointerMotion(..)
+            | Kind::Down
+            | Kind::Up
+            | Kind::SecondaryDown
+            | Kind::SecondaryUp
+            | Kind::Key(..)
+            | Kind::PhysicalKey(..)
+            | Kind::KeyUp(_)
+            | Kind::Paste(_)
+            | Kind::Ime(_)
+            | Kind::Wheel(..)
+            | Kind::Fling(..)
+            | Kind::Files(_)
+            | Kind::WheelEvent(_)
+            | Kind::Magnify(_)
+            | Kind::Rotate(_)
+            | Kind::SmartMagnify
+            | Kind::ButtonDown(_)
+            | Kind::ButtonUp(_) => true,
+            Kind::Physical(ev) => !matches!(ev, crate::PhysicalInput::FocusLost),
+            Kind::Mark(_)
+            | Kind::SelectWindow(_)
+            | Kind::AwaitKey { .. }
+            | Kind::Focus(_)
+            | Kind::FocusKey { .. }
+            | Kind::Reopen
+            | Kind::Power(_)
+            | Kind::ClipboardChange
+            | Kind::CloseRequest
+            | Kind::QuitRequest(_)
+            | Kind::OpenUrl(_)
+            | Kind::OpenFiles(_)
+            | Kind::Service { .. }
+            | Kind::Prefer(_)
+            | Kind::TextScale(_)
+            | Kind::Menu(_)
+            | Kind::PopupMenu(_)
+            | Kind::FileDialog(_)
+            | Kind::FileDialogFiles(_)
+            | Kind::UserPresence(_)
+            | Kind::Shortcut(_)
+            | Kind::Resize(..) => false,
+        }
+    }
 }
 
 /// Shared script input translation for both headless (`headless.rs`) and virtual-desktop
@@ -111,8 +163,24 @@ pub(crate) fn script_input(
     core: &mut crate::runtime::RuntimeCore,
     app: &mut dyn crate::runtime::AppDriver,
     kind: &Kind,
-    (x, y): (f32, f32),
+    at: (f32, f32),
 ) -> bool {
+    script_input_at(core, app, kind, at, None)
+}
+
+/// Like [`script_input`], seeding `WheelEvent::time` from `t` (in script seconds) on headless
+/// runtimes (`core.wall_start.is_none()`) when the step carries no explicit `"time"` override.
+/// Live windows (`core.wall_start.is_some()`, including `--window-script`) stamp from
+/// `RuntimeCore::input_clock()` inside their `input::time::scope` so `WheelEvent::time` stays on
+/// `Tx::clock()`'s epoch without startup-offset skew.
+pub(crate) fn script_input_at(
+    core: &mut crate::runtime::RuntimeCore,
+    app: &mut dyn crate::runtime::AppDriver,
+    kind: &Kind,
+    (x, y): (f32, f32),
+    t: Option<f64>,
+) -> bool {
+    let seed_time = if core.wall_start.is_none() { t.filter(|s| s.is_finite()) } else { None };
     match kind {
         Kind::Focus(focused) => { core.window_focus(app, *focused); }
         Kind::FocusKey { key, ring } => core.script_focus_key(key.clone(), *ring),
@@ -127,7 +195,7 @@ pub(crate) fn script_input(
         Kind::Physical(event) => core.physical_input(event.clone()),
         Kind::Paste(content) => core.paste_content(content.clone()),
         Kind::Ime(ime) => core.ime(ime.clone()),
-        Kind::Wheel(dx, dy) => { let z = core.zoom(); wheel(core, (x, y), *dx / z, *dy / z); }
+        Kind::Wheel(dx, dy) => { let z = core.zoom(); wheel(core, (x, y), *dx / z, *dy / z, seed_time); }
         Kind::Fling(vx, vy) => { let z = core.zoom(); fling(core, (x, y), *vx / z, *vy / z); }
         Kind::Files(step) => file_input(core, step, (x, y)),
         Kind::WheelEvent(ev) => {
@@ -136,6 +204,7 @@ pub(crate) fn script_input(
             ev.dx /= z;
             ev.dy /= z;
             ev.unrouted_dy = ev.unrouted_dy.map(|dy| dy / z);
+            ev.time = ev.time.or(seed_time);
             core.wheel_event(ev);
         }
         Kind::Magnify(ev) => core.magnify_event(ev.at(x, y)),
@@ -226,8 +295,16 @@ pub(crate) enum FileStep {
 
 /// A scripted wheel delta: vertical-only ones take the plain vertical path, unless an
 /// `on_wheel` handler may take them.
-pub(crate) fn wheel(rt: &mut RuntimeCore, (x, y): (f32, f32), dx: f32, dy: f32) {
-    if dx == 0.0 && !rt.hears_wheel() { rt.wheel(x, y, dy) } else { rt.wheel_xy(x, y, dx, dy) }
+pub(crate) fn wheel(rt: &mut RuntimeCore, (x, y): (f32, f32), dx: f32, dy: f32, time: Option<f64>) {
+    if dx == 0.0 && !rt.hears_wheel() {
+        rt.wheel(x, y, dy);
+    } else if let Some(t) = time {
+        if dx != 0.0 || dy != 0.0 {
+            rt.wheel_event(crate::WheelEvent::new(dx, dy).at(x, y).time(Some(t)));
+        }
+    } else {
+        rt.wheel_xy(x, y, dx, dy);
+    }
 }
 
 pub(super) fn script_phase(e: &Value) -> Result<crate::GesturePhase, String> {

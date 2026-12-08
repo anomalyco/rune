@@ -368,9 +368,27 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
             "wheel" => {
                 // One delta, unlike "scroll"'s eased swipe, with modifiers and a phase.
                 let d = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
+                let momentum = match e.get("momentum") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().ok_or_else(|| "wheel \"momentum\" must be a boolean".to_owned())?,
+                };
+                let time = match e.get("time") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_f64()
+                            .filter(|s| s.is_finite() && *s >= 0.0)
+                            .ok_or_else(|| "wheel \"time\" must be a finite non-negative number of seconds".to_owned())?,
+                    ),
+                };
+                let phase = script_phase(&e)?;
                 gesture_at(&mut out, &pos);
-                let ev = crate::WheelEvent::new(d("dx"), d("dy")).mods(script_mods(&e)).phase(script_phase(&e)?)
-                    .precise(e["precise"].as_bool().unwrap_or(true)).notch(e["notch"].as_bool().unwrap_or(false));
+                let ev = crate::WheelEvent::new(d("dx"), d("dy"))
+                    .mods(script_mods(&e))
+                    .phase(phase)
+                    .momentum(momentum)
+                    .precise(e["precise"].as_bool().unwrap_or(true))
+                    .notch(e["notch"].as_bool().unwrap_or(false))
+                    .time(time);
                 out.push(Ev { t, kind: Kind::WheelEvent(ev), pos });
             }
             "magnify" => {

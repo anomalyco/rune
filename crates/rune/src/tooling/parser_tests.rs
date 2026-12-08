@@ -315,6 +315,8 @@ fn scripts_drive_wheels_pinches_other_buttons_and_key_releases() {
     assert!(matches!(script[0].kind, Kind::Move), "a wheel at a point moves the pointer there: {kinds:?}");
     let Kind::WheelEvent(w) = script[1].kind else { panic!("{kinds:?}") };
     assert_eq!((w.dx, w.dy, w.mods.cmd, w.phase, w.precise), (-4.0, 6.0, true, GesturePhase::Began, true));
+    assert!(!w.momentum, "wheel momentum defaults to false when omitted");
+    assert_eq!(w.time, None, "wheel time defaults to None when omitted");
     assert!(matches!(script[2].kind, Kind::Magnify(m) if m.delta == 0.2) && matches!(script[2].pos, Pos::Rel(..)));
     assert!(matches!(script[4].kind, Kind::ButtonDown(PointerButton::Middle)), "{kinds:?}");
     assert!(script.iter().any(|e| matches!(e.kind, Kind::ButtonUp(PointerButton::Middle))));
@@ -436,4 +438,121 @@ fn script_prefer_and_text_scale_events_parse_sanitize_and_reject_invalid() {
     assert!(!rt.system_reduced_transparency());
     assert!(!rt.system_increased_contrast());
     assert_eq!(rt.system_text_scale(), 1.3);
+}
+
+#[test]
+fn wheel_step_parses_optional_momentum_and_time_and_rejects_invalid_values() {
+    use crate::GesturePhase;
+
+    let script = parse_script(json!([
+        {"t": 0.1, "type": "wheel", "x": 10, "y": 20, "dy": -12, "phase": "began"},
+        {"t": 0.12, "type": "wheel", "dy": -8, "phase": "moved", "momentum": null, "time": null},
+        {"t": 0.14, "type": "wheel", "dy": 0, "phase": "ended", "momentum": false, "time": 0},
+        {"t": 0.16, "type": "wheel", "dy": -6, "phase": "began", "momentum": true},
+        {"t": 0.18, "type": "wheel", "dy": -3, "phase": "moved", "momentum": true, "time": 123_456.789},
+        {"t": 0.20, "type": "wheel", "dy": 0, "phase": "ended", "momentum": true},
+    ]));
+    let wheels: Vec<_> = script.iter().filter_map(|e| match e.kind {
+        Kind::WheelEvent(w) => Some((e.t, w)),
+        _ => None,
+    }).collect();
+    assert_eq!(wheels.len(), 6);
+    assert_eq!((wheels[0].1.phase, wheels[0].1.momentum, wheels[0].1.time), (GesturePhase::Began, false, None));
+    assert_eq!((wheels[1].1.phase, wheels[1].1.momentum, wheels[1].1.time), (GesturePhase::Moved, false, None));
+    assert_eq!((wheels[2].1.phase, wheels[2].1.momentum, wheels[2].1.time), (GesturePhase::Ended, false, Some(0.0)));
+    assert_eq!((wheels[3].1.phase, wheels[3].1.momentum, wheels[3].1.time), (GesturePhase::Began, true, None));
+    assert_eq!((wheels[4].1.phase, wheels[4].1.momentum, wheels[4].1.time), (GesturePhase::Moved, true, Some(123_456.789)));
+    assert_eq!((wheels[5].1.phase, wheels[5].1.momentum, wheels[5].1.time), (GesturePhase::Ended, true, None));
+
+    for bad in [
+        json!([{"type": "wheel", "dy": -4, "momentum": "true"}]),
+        json!([{"type": "wheel", "dy": -4, "momentum": 1}]),
+        json!([{"type": "wheel", "dy": -4, "momentum": []}]),
+        json!([{"type": "wheel", "dy": -4, "momentum": {}}]),
+        json!([{"type": "wheel", "dy": -4, "time": -0.01}]),
+        json!([{"type": "wheel", "dy": -4, "time": "0.1"}]),
+        json!([{"type": "wheel", "dy": -4, "time": true}]),
+        json!([{"type": "wheel", "dy": -4, "time": []}]),
+        json!([{"type": "wheel", "dy": -4, "time": {}}]),
+    ] {
+        assert!(try_parse_script(bad.clone()).is_err(), "expected invalid wheel step {bad} to fail");
+    }
+}
+
+#[test]
+fn script_input_at_delivers_wheel_momentum_and_seeds_headless_timestamps() {
+    use crate::{Cx, El, GesturePhase, WheelEvent, el};
+
+    #[derive(Default)]
+    struct Seen {
+        wheels: Vec<(WheelEvent, Option<crate::time::Instant>)>,
+    }
+
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El {
+        el().key("reader").size(200.0, 200.0).on_wheel(|s: &mut Seen, ev: WheelEvent, tx| {
+            s.wheels.push((ev, tx.input_time()));
+            true
+        })
+    }
+
+    let mut rt = Runtime::new(Seen::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(1.0); // Virtual clock == 1.0 so seeded script times stand out clearly.
+
+    // Direct `script_input` (without `t`) keeps falling back to the runtime virtual clock (1.0),
+    // and eased `Kind::Wheel` receives its seeded script time when an `on_wheel` handler listens.
+    // Send these before the phased trackpad sequence so `wheel_lock` stays `Unphased`.
+    {
+        let fallback = Kind::WheelEvent(WheelEvent::new(0.0, -10.0));
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input(core, &mut app, &fallback, (50.0, 50.0)));
+    }
+    {
+        let eased = Kind::Wheel(0.0, -15.0);
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input_at(core, &mut app, &eased, (50.0, 50.0), Some(0.512)));
+    }
+
+    // Coalesce a mouse-wheel burst, an explicit `"time"` override, and a trackpad coast into one
+    // headless frame: each keeps its own timestamp while `input_time` stays `None`.
+    let script = parse_script(json!([
+        {"t": 0.100, "type": "wheel", "x": 50, "y": 50, "dy": -40, "precise": false},
+        {"t": 0.150, "type": "wheel", "dy": -40, "precise": false},
+        {"t": 0.400, "type": "wheel", "dy": -40, "precise": false},
+        {"t": 0.420, "type": "wheel", "dy": -12, "phase": "began", "momentum": true},
+        {"t": 0.436, "type": "wheel", "dy": -6, "phase": "moved", "momentum": true, "time": 9.25},
+        {"t": 0.452, "type": "wheel", "dy": 0, "phase": "ended", "momentum": true},
+    ]));
+    let mut drag_target = None;
+    for ev in &script {
+        let pt = script_point(rt.core(), ev, (0.0, 0.0), &mut drag_target).expect("point");
+        let (core, mut app) = rt.split_mut();
+        assert!(script_input_at(core, &mut app, &ev.kind, pt, Some(ev.t)));
+    }
+    rt.frame(1.0 / 60.0);
+
+    let seen = &rt.state.wheels;
+    assert_eq!(seen.len(), 8);
+    assert!(seen.iter().all(|(_, it)| it.is_none()), "headless scripts keep Tx::input_time() == None");
+    let expected = [
+        (GesturePhase::Moved, false, 1.0),
+        (GesturePhase::Moved, false, 0.512),
+        (GesturePhase::Moved, false, 0.100),
+        (GesturePhase::Moved, false, 0.150),
+        (GesturePhase::Moved, false, 0.400),
+        (GesturePhase::Began, true, 0.420),
+        (GesturePhase::Moved, true, 9.25),
+        (GesturePhase::Ended, true, 0.452),
+    ];
+    for (idx, (phase, momentum, time_s)) in expected.into_iter().enumerate() {
+        let ev = seen[idx].0;
+        assert_eq!(ev.phase, phase, "wheel {idx} phase");
+        assert_eq!(ev.momentum, momentum, "wheel {idx} momentum");
+        let got = ev.time.expect("dispatched wheel must carry time");
+        assert!((got - time_s).abs() <= 1e-9, "wheel {idx}: expected {time_s}, got {got}");
+    }
+    // Verify 160 ms burst debounce math against seeded timestamps inside a single slow frame.
+    let gap_within = seen[3].0.time.unwrap() - seen[2].0.time.unwrap();
+    let gap_across = seen[4].0.time.unwrap() - seen[3].0.time.unwrap();
+    assert!(gap_within < 0.160 && (gap_within - 0.050).abs() <= 1e-9, "gap_within={gap_within}");
+    assert!(gap_across > 0.160 && (gap_across - 0.250).abs() <= 1e-9, "gap_across={gap_across}");
 }
