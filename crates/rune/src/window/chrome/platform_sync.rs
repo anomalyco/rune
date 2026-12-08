@@ -10,6 +10,13 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
     let focused = l.window.has_focus();
     secure_input.set(rt.has_secure_focus() && focused);
     l.apply_pointer_lock_core(rt, focused);
+    #[cfg(target_os = "macos")]
+    let in_live_resize = crate::platform::macos::in_live_resize(&l.window);
+    #[cfg(target_os = "macos")]
+    if !should_skip_macos_cursor_sync(in_live_resize) {
+        l.apply_cursor_core(rt, focused);
+    }
+    #[cfg(not(target_os = "macos"))]
     l.apply_cursor_core(rt, focused);
     #[cfg(target_os = "macos")]
     {
@@ -20,6 +27,7 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
             rt.is_app_dragging(),
             rt.has_active_drag_out(),
             rt.pointer_mode().grab != crate::PointerGrab::None,
+            in_live_resize,
         );
         if !skip_help {
             l.native.help.sync(&l.window, rt.help_regions(), rt.zoom());
@@ -73,20 +81,36 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
     if !ime_waits { host_events::sync_ime(&l.window, rt, ime, focused); }
 }
 
+/// Whether macOS AppKit cursor syncing should be skipped for this frame.
+///
+/// During an active AppKit live window resize (`-[NSWindow inLiveResize]`), synchronous resize
+/// frames must not call `invalidateCursorRectsForView:` mid-drag or they can clobber AppKit's
+/// active outer-edge resize cursor. Skipping leaves `OsCursor`'s last-applied state untouched so
+/// the next regular frame or pointer event after `windowDidEndLiveResize:` applies any pending
+/// cursor change cleanly.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) const fn should_skip_macos_cursor_sync(in_live_resize: bool) -> bool {
+    in_live_resize
+}
+
 /// Whether macOS AppKit tooltip rect syncing should be skipped for this frame.
 ///
-/// Tooltips never pop up during active scroll motion or pointer drags. Scroll skipping requires
-/// `animating` so the settling frame (where `animating` returns to `false`) is guaranteed to
-/// re-sync the final tooltip positions; drags always produce a follow-up frame on release.
+/// Tooltips never pop up during active scroll motion, pointer drags, or AppKit live window resize.
+/// Skipping during live resize avoids `removeToolTip:` / `addToolTipRect:` churn against AppKit's
+/// tracking-rect table on every resize pixel. Scroll skipping requires `animating` so the settling
+/// frame (where `animating` returns to `false`) is guaranteed to re-sync the final tooltip
+/// positions; drags produce a follow-up frame on release, and `NativeHelp` keeps the last synced
+/// regions unchanged while skipped so the next regular frame after live resize re-syncs cleanly.
 #[cfg(any(test, target_os = "macos"))]
-pub(super) fn should_skip_macos_help_sync(
+pub(super) const fn should_skip_macos_help_sync(
     animating: bool,
     scrolling: bool,
     app_dragging: bool,
     drag_out: bool,
     pointer_grabbed: bool,
+    in_live_resize: bool,
 ) -> bool {
-    (animating && scrolling) || app_dragging || drag_out || pointer_grabbed
+    (animating && scrolling) || app_dragging || drag_out || pointer_grabbed || in_live_resize
 }
 
 impl Win {
@@ -101,18 +125,160 @@ impl Win {
 
 #[cfg(test)]
 mod tests {
-    use super::should_skip_macos_help_sync;
+    use super::{should_skip_macos_cursor_sync, should_skip_macos_help_sync};
 
     #[test]
     fn macos_help_sync_skips_active_scroll_and_drags_but_runs_on_settle() {
-        assert!(!should_skip_macos_help_sync(false, false, false, false, false));
-        assert!(should_skip_macos_help_sync(true, true, false, false, false));
+        assert!(!should_skip_macos_help_sync(false, false, false, false, false, false));
+        assert!(should_skip_macos_help_sync(true, true, false, false, false, false));
         // Settled frame with latched hand.scrolling still syncs so tooltips never stay stale.
-        assert!(!should_skip_macos_help_sync(false, true, false, false, false));
+        assert!(!should_skip_macos_help_sync(false, true, false, false, false, false));
         // Non-scroll animation keeps syncing.
-        assert!(!should_skip_macos_help_sync(true, false, false, false, false));
-        assert!(should_skip_macos_help_sync(false, false, true, false, false));
-        assert!(should_skip_macos_help_sync(false, false, false, true, false));
-        assert!(should_skip_macos_help_sync(false, false, false, false, true));
+        assert!(!should_skip_macos_help_sync(true, false, false, false, false, false));
+        assert!(should_skip_macos_help_sync(false, false, true, false, false, false));
+        assert!(should_skip_macos_help_sync(false, false, false, true, false, false));
+        assert!(should_skip_macos_help_sync(false, false, false, false, true, false));
+        // Live window resize skips tooltip rect churn even when idle otherwise, and resumes once ended.
+        assert!(should_skip_macos_help_sync(false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn macos_cursor_and_help_sync_skip_live_resize_without_poisoning_post_resize_sync() {
+        struct SyncSim {
+            cursor: crate::el::Cursor,
+            help: Vec<([f32; 4], &'static str)>,
+            cursor_calls: usize,
+            help_calls: usize,
+        }
+
+        impl SyncSim {
+            fn step(
+                &mut self,
+                in_live_resize: bool,
+                want_cursor: crate::el::Cursor,
+                want_help: &[([f32; 4], &'static str)],
+            ) {
+                if !should_skip_macos_cursor_sync(in_live_resize) && self.cursor != want_cursor {
+                    self.cursor = want_cursor;
+                    self.cursor_calls += 1;
+                }
+                if !should_skip_macos_help_sync(false, false, false, false, false, in_live_resize)
+                    && self.help.as_slice() != want_help
+                {
+                    self.help = want_help.to_vec();
+                    self.help_calls += 1;
+                }
+            }
+        }
+
+        assert!(!should_skip_macos_cursor_sync(false));
+        assert!(should_skip_macos_cursor_sync(true));
+
+        let initial_help = [([0.0f32, 0.0, 80.0, 24.0], "Old")];
+        let resized_help = [([12.0f32, 0.0, 92.0, 24.0], "New")];
+        let mut sim = SyncSim {
+            cursor: crate::el::Cursor::Default,
+            help: initial_help.to_vec(),
+            cursor_calls: 0,
+            help_calls: 0,
+        };
+
+        // Mid-resize synchronous frames must neither invoke AppKit nor advance cached snapshots.
+        sim.step(true, crate::el::Cursor::Text, &resized_help);
+        sim.step(true, crate::el::Cursor::Pointer, &resized_help);
+        assert_eq!(sim.cursor_calls, 0);
+        assert_eq!(sim.help_calls, 0);
+        assert_eq!(sim.cursor, crate::el::Cursor::Default);
+        assert_eq!(sim.help.as_slice(), initial_help.as_slice());
+
+        // First regular frame after `windowDidEndLiveResize:` sees the unchanged pre-resize cache
+        // and syncs both cursor and tooltips cleanly.
+        sim.step(false, crate::el::Cursor::Pointer, &resized_help);
+        assert_eq!(sim.cursor_calls, 1);
+        assert_eq!(sim.help_calls, 1);
+        assert_eq!(sim.cursor, crate::el::Cursor::Pointer);
+        assert_eq!(sim.help.as_slice(), resized_help.as_slice());
+
+        // Steady-state frame does not re-sync unchanged values.
+        sim.step(false, crate::el::Cursor::Pointer, &resized_help);
+        assert_eq!(sim.cursor_calls, 1);
+        assert_eq!(sim.help_calls, 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vendored_winit_macos_reset_cursor_rects_preserves_edge_resize_and_patch_matches() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let view = std::fs::read_to_string(
+            manifest.join("../../vendor/winit/src/platform_impl/macos/view.rs"),
+        )
+        .expect("read vendor/winit macOS view.rs")
+        .replace("\r\n", "\n");
+        let delegate = std::fs::read_to_string(
+            manifest.join("../../vendor/winit/src/platform_impl/macos/window_delegate.rs"),
+        )
+        .expect("read vendor/winit macOS window_delegate.rs")
+        .replace("\r\n", "\n");
+        let patch = std::fs::read_to_string(manifest.join("../../vendor/winit.patch"))
+            .expect("read vendor/winit.patch")
+            .replace("\r\n", "\n");
+
+        let start = view
+            .find("fn reset_cursor_rects(&self)")
+            .expect("find WinitView::reset_cursor_rects");
+        let end = view[start..]
+            .find("unsafe impl NSTextInputClient for WinitView")
+            .map_or(view.len(), |offset| start + offset);
+        let body = &view[start..end];
+        assert!(
+            body.contains("let is_default_arrow = cursor_state.visible && cursor_state.cursor == default_cursor();"),
+            "reset_cursor_rects must detect default visible arrowCursor so NSThemeFrame owns edge-resize cursors",
+        );
+        assert!(
+            body.contains("cursor_rect_inset_flags(window.styleMask())"),
+            "reset_cursor_rects must derive edge insets from the hosting window's NSWindowStyleMask",
+        );
+        assert!(
+            body.contains("None => {},")
+                && body.contains("Some((CursorRectKind::Invisible, rect)) => {")
+                && body.contains("self.addCursorRect_cursor(rect, &invisible_cursor());")
+                && body.contains("Some((CursorRectKind::Custom, rect)) => {")
+                && body.contains("self.addCursorRect_cursor(rect, &cursor_state.cursor);"),
+            "reset_cursor_rects must skip default visible arrowCursor while preserving hidden and custom cursor rects",
+        );
+
+        let set_cursor_start = delegate
+            .find("pub fn set_cursor(&self, cursor: Cursor)")
+            .expect("find WindowDelegate::set_cursor");
+        let set_cursor_end = delegate[set_cursor_start..]
+            .find("pub fn set_cursor_grab")
+            .map_or(delegate.len(), |offset| set_cursor_start + offset);
+        let set_cursor_body = &delegate[set_cursor_start..set_cursor_end];
+        assert!(
+            set_cursor_body.contains("if view.cursor_icon() == cursor {")
+                && set_cursor_body.contains("view.set_cursor_icon(cursor);")
+                && set_cursor_body.contains("self.window().invalidateCursorRectsForView(&view);"),
+            "WindowDelegate::set_cursor must invalidate cursor rects on non-arrow -> arrow transitions",
+        );
+
+        for needle in [
+            "+    NSWindowStyleMask,",
+            "+            let is_default_arrow = cursor_state.visible && cursor_state.cursor == default_cursor();",
+            "+                    cursor_rect_inset_flags(window.styleMask())",
+            "+            match cursor_rect_action(",
+            "+                None => {},",
+            "+                Some((CursorRectKind::Invisible, rect)) => {",
+            "+                    self.addCursorRect_cursor(rect, &invisible_cursor());",
+            "+                Some((CursorRectKind::Custom, rect)) => {",
+            "+                    self.addCursorRect_cursor(rect, &cursor_state.cursor);",
+            "+const MACOS_RESIZE_EDGE_INSET: f64 = 4.0;",
+            "+fn cursor_rect_inset_flags(mask: NSWindowStyleMask) -> (bool, bool) {",
+            "+fn cursor_rect_action(",
+        ] {
+            assert!(
+                patch.contains(needle),
+                "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves the fix",
+            );
+        }
     }
 }

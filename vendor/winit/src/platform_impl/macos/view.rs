@@ -9,6 +9,7 @@ use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClas
 use objc2_app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventPhase, NSEventType, NSResponder, NSTextInputClient,
     NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
@@ -232,11 +233,32 @@ declare_class!(
             trace_scope!("resetCursorRects");
             let bounds = self.bounds();
             let cursor_state = self.ivars().cursor_state.borrow();
-            // We correctly invoke `addCursorRect` only from inside `resetCursorRects`
-            if cursor_state.visible {
-                self.addCursorRect_cursor(bounds, &cursor_state.cursor);
+            let is_default_arrow = cursor_state.visible && cursor_state.cursor == default_cursor();
+            let (inset_edges, inset_top) = if cursor_state.visible && !is_default_arrow {
+                NSView::window(self).map_or((false, false), |window| {
+                    cursor_rect_inset_flags(window.styleMask())
+                })
             } else {
-                self.addCursorRect_cursor(bounds, &invisible_cursor());
+                (false, false)
+            };
+            // Rune: omit `addCursorRect` for the default visible `arrowCursor` and inset custom
+            // visible cursor rects inside titled resizable windows so `WinitView` does not
+            // override `NSThemeFrame`'s inner edge-resize hit zone when the window is key.
+            // We correctly invoke `addCursorRect` only from inside `resetCursorRects`.
+            match cursor_rect_action(
+                cursor_state.visible,
+                is_default_arrow,
+                bounds,
+                inset_edges,
+                inset_top,
+            ) {
+                None => {},
+                Some((CursorRectKind::Invisible, rect)) => {
+                    self.addCursorRect_cursor(rect, &invisible_cursor());
+                },
+                Some((CursorRectKind::Custom, rect)) => {
+                    self.addCursorRect_cursor(rect, &cursor_state.cursor);
+                },
             }
         }
     }
@@ -1380,4 +1402,155 @@ fn marked_clauses(string: &NSAttributedString) -> Vec<(std::ops::Range<usize>, b
         at = end;
     }
     out
+}
+
+/// Width (in points) of AppKit's inner `NSThemeFrame` edge-resize hit zone on titled, resizable
+/// macOS windows. Non-default visible cursor rects are inset by this margin so a flush-edge
+/// cursor (`IBeam`, `Pointer`, divider, etc.) does not mask `NSThemeFrame`'s resize cursor.
+const MACOS_RESIZE_EDGE_INSET: f64 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorRectKind {
+    Invisible,
+    Custom,
+}
+
+/// Returns `(inset_edges, inset_top)` for a hosting `NSWindow`'s style mask.
+///
+/// Only titled, resizable windows outside native full screen have `NSThemeFrame` inner
+/// edge-resize cursor rects, and the content view meets the outer top edge only when
+/// `FullSizeContentView` is set.
+fn cursor_rect_inset_flags(mask: NSWindowStyleMask) -> (bool, bool) {
+    let resizable_frame = mask.contains(NSWindowStyleMask::Titled)
+        && mask.contains(NSWindowStyleMask::Resizable)
+        && !mask.contains(NSWindowStyleMask::FullScreen);
+    (resizable_frame, resizable_frame && mask.contains(NSWindowStyleMask::FullSizeContentView))
+}
+
+/// Computes the cursor rect (if any) `WinitView::reset_cursor_rects` should register.
+///
+/// `WinitView::isFlipped` returns `true`, so `bounds.origin.y` is the top edge and
+/// `bounds.origin.y + bounds.size.height` is the bottom edge.
+fn cursor_rect_action(
+    visible: bool,
+    is_default_arrow: bool,
+    bounds: NSRect,
+    inset_edges: bool,
+    inset_top: bool,
+) -> Option<(CursorRectKind, NSRect)> {
+    if !visible {
+        return Some((CursorRectKind::Invisible, bounds));
+    }
+    if is_default_arrow {
+        return None;
+    }
+    let rect = if inset_edges {
+        let inset = MACOS_RESIZE_EDGE_INSET;
+        let top = if inset_top { inset } else { 0.0 };
+        let width = bounds.size.width - inset * 2.0;
+        let height = bounds.size.height - top - inset;
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        NSRect::new(
+            NSPoint::new(bounds.origin.x + inset, bounds.origin.y + top),
+            NSSize::new(width, height),
+        )
+    } else {
+        bounds
+    };
+    Some((CursorRectKind::Custom, rect))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    #[test]
+    fn default_visible_arrow_omits_cursor_rect() {
+        let bounds = rect(0.0, 0.0, 800.0, 600.0);
+        assert_eq!(cursor_rect_action(true, true, bounds, false, false), None);
+        assert_eq!(cursor_rect_action(true, true, bounds, true, false), None);
+        assert_eq!(cursor_rect_action(true, true, bounds, true, true), None);
+    }
+
+    #[test]
+    fn hidden_cursor_keeps_full_bounds_even_for_arrow_or_resizable_frame() {
+        let bounds = rect(0.0, 0.0, 800.0, 600.0);
+        assert_eq!(
+            cursor_rect_action(false, true, bounds, true, true),
+            Some((CursorRectKind::Invisible, bounds)),
+        );
+        assert_eq!(
+            cursor_rect_action(false, false, bounds, true, true),
+            Some((CursorRectKind::Invisible, bounds)),
+        );
+    }
+
+    #[test]
+    fn custom_visible_cursor_respects_resize_edge_insets() {
+        let bounds = rect(0.0, 0.0, 800.0, 600.0);
+        assert_eq!(
+            cursor_rect_action(true, false, bounds, false, false),
+            Some((CursorRectKind::Custom, bounds)),
+        );
+        // Standard titled resizable window (content below titlebar): inset left/right/bottom.
+        assert_eq!(
+            cursor_rect_action(true, false, bounds, true, false),
+            Some((CursorRectKind::Custom, rect(4.0, 0.0, 792.0, 596.0))),
+        );
+        // FullSizeContentView titled resizable window (flipped y=0 at top): inset all four sides.
+        assert_eq!(
+            cursor_rect_action(true, false, bounds, true, true),
+            Some((CursorRectKind::Custom, rect(4.0, 4.0, 792.0, 592.0))),
+        );
+        assert_eq!(
+            cursor_rect_action(true, false, rect(10.0, 20.0, 200.0, 100.0), true, true),
+            Some((CursorRectKind::Custom, rect(14.0, 24.0, 192.0, 92.0))),
+        );
+        // Too-small or non-finite bounds omit the cursor rect rather than registering a negative one.
+        assert_eq!(cursor_rect_action(true, false, rect(0.0, 0.0, 8.0, 100.0), true, true), None);
+        assert_eq!(cursor_rect_action(true, false, rect(0.0, 0.0, 100.0, 8.0), true, true), None);
+        assert_eq!(cursor_rect_action(true, false, rect(0.0, 0.0, 100.0, 4.0), true, false), None);
+        assert_eq!(
+            cursor_rect_action(true, false, rect(0.0, 0.0, f64::NAN, 100.0), true, true),
+            None,
+        );
+        assert_eq!(
+            cursor_rect_action(true, false, rect(0.0, 0.0, f64::INFINITY, 100.0), true, true),
+            None,
+        );
+    }
+
+    #[test]
+    fn inset_flags_match_ns_window_style_mask() {
+        let titled_resizable = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
+        assert_eq!(cursor_rect_inset_flags(titled_resizable), (true, false));
+        assert_eq!(
+            cursor_rect_inset_flags(titled_resizable | NSWindowStyleMask::FullSizeContentView),
+            (true, true),
+        );
+        assert_eq!(
+            cursor_rect_inset_flags(
+                titled_resizable
+                    | NSWindowStyleMask::FullSizeContentView
+                    | NSWindowStyleMask::FullScreen
+            ),
+            (false, false),
+        );
+        assert_eq!(
+            cursor_rect_inset_flags(
+                NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView
+            ),
+            (false, false),
+        );
+        assert_eq!(
+            cursor_rect_inset_flags(NSWindowStyleMask::Borderless | NSWindowStyleMask::Resizable),
+            (false, false),
+        );
+    }
 }
