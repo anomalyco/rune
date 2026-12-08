@@ -343,14 +343,12 @@ fn plain_selectable_text_without_uncopied_stays_unmodified_and_toggling_uncopied
 }
 fn assert_tree_free_of(tree: &accesskit::TreeUpdate, forbidden: &str) {
     for (id, node) in &tree.nodes {
-        for field in [node.label(), node.value(), node.description()] {
-            if let Some(s) = field {
-                assert!(
-                    !s.contains(forbidden),
-                    "leaked {forbidden:?} in AccessKit node {id:?} ({:?}): {s:?}",
-                    node.role(),
-                );
-            }
+        for s in [node.label(), node.value(), node.description()].into_iter().flatten() {
+            assert!(
+                !s.contains(forbidden),
+                "leaked {forbidden:?} in AccessKit node {id:?} ({:?}): {s:?}",
+                node.role(),
+            );
         }
     }
 }
@@ -425,7 +423,8 @@ fn a11y_replace_and_exclude_hide_inline_spoiler_without_reflow_or_copy_change() 
     // Excluded mode: spoiler omitted cleanly from both node value and TextRun.
     rt.update(|m, _| *m = Mode::Excluded);
     rt.frame(1.0 / 60.0);
-    let _ = rt.a11y_update().expect("switching to a11y_exclude must emit update");
+    let ex_diff = rt.a11y_update().expect("switching to a11y_exclude must emit update");
+    assert_tree_free_of(&ex_diff, "secret");
     assert_run_invariants(&rt, "msg", "See  now");
     assert_tree_free_of(&rt.accessibility_tree(), "secret");
     assert_eq!(rt.core().drawn_box(idx(&rt)), plain_rect);
@@ -433,7 +432,8 @@ fn a11y_replace_and_exclude_hide_inline_spoiler_without_reflow_or_copy_change() 
     // Excluded with explicit .label() / .a11y_value() (issue #4352 repro shape).
     rt.update(|m, _| *m = Mode::ExcludedWithOverrides);
     rt.frame(1.0 / 60.0);
-    let _ = rt.a11y_update();
+    let ov_diff = rt.a11y_update().expect("adding label/value overrides must emit update");
+    assert_tree_free_of(&ov_diff, "secret");
     let tree_ov = rt.accessibility_tree();
     assert_tree_free_of(&tree_ov, "secret");
     let (node_ov, runs_ov) = text_runs_for(&tree_ov, "msg");
@@ -641,7 +641,7 @@ fn a11y_replace_handles_positioned_text_projections_and_noop_cold_allocation() {
     let mut cased = spec_of(
         text("hello secret!")
             .text_case(crate::TextCase::Uppercase)
-            .conceal([6..12])
+            .conceal(std::iter::once(6..12))
             .a11y_replace(6..12, "Hidden"),
     );
     cased.apply_case();
@@ -658,7 +658,7 @@ fn a11y_replace_handles_positioned_text_projections_and_noop_cold_allocation() {
     // Invalid/empty/out-of-bounds/secure calls do not allocate TextCold.
     let plain = text("abc")
         .a11y_exclude(2..2)
-        .a11y_exclude(3..1)
+        .a11y_exclude(std::ops::Range { start: 3, end: 1 })
         .a11y_replace(99..120, "x");
     assert!(plain.text.as_ref().unwrap().cold.get().is_none(), "no-op must not allocate TextCold");
     let edit = crate::TextEdit::new("secret");
