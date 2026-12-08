@@ -1,0 +1,488 @@
+use std::hash::{BuildHasher, RandomState};
+
+use rune::color::hex;
+use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
+
+use super::*;
+use crate::Kit;
+
+#[test]
+fn ansi_log_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<AnsiLog>();
+    assert_send_sync::<AnsiLine>();
+    assert_send_sync::<AnsiPalette>();
+}
+
+#[test]
+fn plain_lines_keep_empty_runs() {
+    let log = AnsiLog::parse("alpha\nbeta\ngamma\n");
+    assert_eq!(log.line_count(), 3);
+    assert!(log.has_trailing_newline());
+    assert_eq!(log.plain_text(), "alpha\nbeta\ngamma\n");
+    for line in log.lines() {
+        assert!(line.is_plain());
+        assert!(line.runs().is_empty());
+        assert_eq!(line.runs().capacity(), 0, "plain lines must not allocate runs");
+    }
+}
+
+#[test]
+fn chunk_splits_at_every_single_byte_match_single_shot() {
+    let sample = concat!(
+        "\x1b[1;32mPASS\x1b[0m café ",
+        "\x1b[38;5;196m256-red\x1b[39m ",
+        "\x1b[38;2;12;180;255;48;2;10;20;30mrgb\x1b[0m\r\n",
+        "\x1b[3;4;9;53mdecor\x1b[23;24;29;55m plain\n",
+        "\x1b[4:2;58:2::255:128:0mdbl\x1b[0m ",
+        "\x1b]8;;https://example.com/path?a=1&b=2\x07click\x1b]8;;\x07 ",
+        "\x1b]8;;https://example.org\x1b\\st-link\x1b]8;;\x1b\\\n",
+        "progress 10%\rprogress 50%\r\x1b[36mdone!\x1b[0m\r\n",
+        "\x1b[31mcross-line\nstill-red\x1b[0m tail 😀\n",
+        "trailing \x1b[33myellow \x1b[38;5;"
+    );
+
+    let expected = AnsiLog::parse(sample);
+    let expected_lines: Vec<(&str, &[AnsiRun])> =
+        expected.lines().map(|l| (l.text(), l.runs())).collect();
+
+    // Every single UTF-8 char-boundary 2-way split with `push(&str)`.
+    for (idx, _) in sample.char_indices() {
+        let mut inc = AnsiLog::new();
+        inc.push(&sample[..idx]);
+        inc.push(&sample[idx..]);
+        inc.finish();
+        assert_eq!(inc.plain_text(), expected.plain_text(), "str split at {idx}");
+        let got: Vec<(&str, &[AnsiRun])> = inc.lines().map(|l| (l.text(), l.runs())).collect();
+        assert_eq!(got, expected_lines, "runs differ at str split {idx}");
+        assert_eq!(inc.has_trailing_newline(), expected.has_trailing_newline());
+    }
+
+    // 1-byte-at-a-time streaming (including mid-UTF-8 and mid-CSI/OSC/CRLF) via `push_bytes`.
+    let mut byte_by_byte = AnsiLog::new();
+    for b in sample.as_bytes() {
+        byte_by_byte.push_bytes(&[*b]);
+    }
+    byte_by_byte.finish();
+    assert_eq!(byte_by_byte.plain_text(), expected.plain_text());
+    let got_bytes: Vec<(&str, &[AnsiRun])> =
+        byte_by_byte.lines().map(|l| (l.text(), l.runs())).collect();
+    assert_eq!(got_bytes, expected_lines);
+}
+
+#[test]
+fn push_bytes_replaces_invalid_utf8_consistently() {
+    let raw: &[u8] = b"ok \xE2\x82a \xFF \xF0\x9F\x98\x80 end \xE2\x82";
+    let single = AnsiLog::parse_bytes(raw);
+
+    let mut streamed = AnsiLog::new();
+    for &b in raw {
+        streamed.push_bytes(&[b]);
+    }
+    streamed.finish();
+
+    assert_eq!(streamed.plain_text(), single.plain_text());
+    assert_eq!(single.plain_text(), "ok \u{FFFD}a \u{FFFD} 😀 end \u{FFFD}");
+}
+
+#[test]
+fn sgr_colors_16_256_truecolor_and_attributes() {
+    let input = concat!(
+        "\x1b[31mred\x1b[91mbred\x1b[42mbg\x1b[104mbbg\x1b[0m",
+        "\x1b[38;5;16mblk\x1b[38;5;208morg\x1b[38;5;244mgry\x1b[0m",
+        "\x1b[38;2;255;128;0;48;2;16;32;64mtrue\x1b[0m",
+        "\x1b[1;2;3;4;7;9;53mall\x1b[22;23;24;27;29;55mnone",
+        "\x1b[21mdbl\x1b[58;5;201mpinkul\x1b[59;24m",
+        "\x1b[38:2::10:20:30;48:5:232mcolon\x1b[0m",
+        "\x1b[38:2:40:50:60mshort\x1b[0m",
+        "\x1b[;1memptyreset\x1b[mplain"
+    );
+    let log = AnsiLog::parse(input);
+    let line = log.line(0).expect("line 0");
+    assert_eq!(
+        line.text(),
+        "redbredbgbbgblkorggrytrueallnonedblpinkulcolonshortemptyresetplain"
+    );
+
+    let runs = line.runs();
+    assert_eq!(runs[0].style.fg, Some(AnsiColor::Indexed(1)));
+    assert_eq!(runs[1].style.fg, Some(AnsiColor::Indexed(9)));
+    assert_eq!(runs[2].style.bg, Some(AnsiColor::Indexed(2)));
+    assert_eq!(runs[3].style.bg, Some(AnsiColor::Indexed(12)));
+    assert_eq!(runs[4].style.fg, Some(AnsiColor::Indexed(16)));
+    assert_eq!(runs[5].style.fg, Some(AnsiColor::Indexed(208)));
+    assert_eq!(runs[6].style.fg, Some(AnsiColor::Indexed(244)));
+    assert_eq!(runs[7].style.fg, Some(AnsiColor::Rgb(255, 128, 0)));
+    assert_eq!(runs[7].style.bg, Some(AnsiColor::Rgb(16, 32, 64)));
+
+    let all = runs[8].style;
+    assert!(all.bold && all.dim && all.italic && all.inverse && all.strikethrough && all.overline);
+    assert_eq!(all.underline, AnsiUnderline::Single);
+
+    let dbl = runs[9].style;
+    assert_eq!(dbl.underline, AnsiUnderline::Double);
+    let pink = runs[10].style;
+    assert_eq!(pink.underline, AnsiUnderline::Double);
+    assert_eq!(pink.underline_color, Some(AnsiColor::Indexed(201)));
+
+    assert_eq!(runs[11].style.fg, Some(AnsiColor::Rgb(10, 20, 30)));
+    assert_eq!(runs[11].style.bg, Some(AnsiColor::Indexed(232)));
+    assert_eq!(runs[12].style.fg, Some(AnsiColor::Rgb(40, 50, 60)));
+    assert!(runs[13].style.bold && runs[13].style.fg.is_none());
+
+    // Verify xterm cube/grayscale and sRGB->linear decoding.
+    assert_eq!(AnsiPalette::xterm_rgb(0), None);
+    assert_eq!(AnsiPalette::xterm_rgb(15), None);
+    assert_eq!(AnsiPalette::xterm_rgb(16), Some((0, 0, 0)));
+    assert_eq!(AnsiPalette::xterm_rgb(196), Some((255, 0, 0)));
+    assert_eq!(AnsiPalette::xterm_rgb(208), Some((255, 135, 0)));
+    assert_eq!(AnsiPalette::xterm_rgb(231), Some((255, 255, 255)));
+    assert_eq!(AnsiPalette::xterm_rgb(232), Some((8, 8, 8)));
+    assert_eq!(AnsiPalette::xterm_rgb(255), Some((238, 238, 238)));
+
+    let pal = AnsiPalette::neutral(true);
+    let decoded = pal.resolve(AnsiColor::Rgb(0x38, 0xbd, 0xf8));
+    let expected = hex("#38bdf8").expect("valid hex");
+    assert!((decoded.r - expected.r).abs() < 1e-6);
+    assert!((decoded.g - expected.g).abs() < 1e-6);
+    assert!((decoded.b - expected.b).abs() < 1e-6);
+}
+
+#[test]
+fn resolve_inverse_dim_hidden_and_decorations() {
+    let pal = AnsiPalette::neutral(true)
+        .with_default_fg(Color::WHITE)
+        .with_default_bg(Color::BLACK)
+        .with_dim_alpha(0.5);
+    let log = AnsiLog::parse("\x1b[7minv\x1b[0m\x1b[2mdim\x1b[0m\x1b[8mhid\x1b[0m\x1b[9;53;21mdec\x1b[0m");
+    let resolved = log.line(0).expect("line 0").resolve(&pal);
+
+    // inv: fg becomes default_bg, bg becomes default_fg.
+    assert_eq!(resolved.spans[0].start, 0);
+    assert_eq!(resolved.spans[0].end, 3);
+    assert_eq!(resolved.spans[0].color, Some(Color::BLACK));
+    assert_eq!(resolved.spans[0].bg, Some(Color::WHITE));
+
+    // dim: default_fg alpha scaled by dim_alpha.
+    assert_eq!(resolved.spans[1].start, 3);
+    assert_eq!(resolved.spans[1].end, 6);
+    assert_eq!(resolved.spans[1].color, Some(Color::WHITE.alpha(0.5)));
+
+    // hidden: transparent ink while plain text stays copyable.
+    assert_eq!(resolved.spans[2].color, Some(Color::TRANSPARENT));
+
+    // strike + overline + double underline emitted into separate decoration vectors.
+    assert_eq!(resolved.strikes, vec![(9, 12, None)]);
+    assert_eq!(resolved.overlines, vec![(9, 12, None)]);
+    assert_eq!(resolved.double_underlines, vec![(9, 12, None)]);
+    assert_eq!(log.plain_text(), "invdimhiddec");
+}
+
+#[test]
+fn active_style_persists_across_lines_and_chunks() {
+    let mut log = AnsiLog::new();
+    log.push("\x1b[1;34mline ");
+    log.push("one\nline two\n");
+    log.push("\x1b[0mplain");
+    log.finish();
+
+    assert_eq!(log.line_count(), 3);
+    let l0 = log.line(0).unwrap();
+    let l1 = log.line(1).unwrap();
+    let l2 = log.line(2).unwrap();
+    assert_eq!(l0.text(), "line one");
+    assert_eq!(l0.runs().len(), 1, "adjacent identical chunks coalesce into one run");
+    assert_eq!(l0.runs()[0].start, 0);
+    assert_eq!(l0.runs()[0].end, 8);
+    assert!(l0.runs()[0].style.bold);
+    assert_eq!(l1.text(), "line two");
+    assert_eq!(l1.runs().len(), 1);
+    assert_eq!(l1.runs()[0].style, l0.runs()[0].style);
+    assert_eq!(l2.text(), "plain");
+    assert!(l2.is_plain());
+}
+
+#[test]
+fn non_sgr_csi_osc_dcs_and_2byte_escapes_are_stripped() {
+    let input = concat!(
+        "\x1b]0;Window Title\x07",
+        "\x1b]8;id=1;https://example.com\x07link-bel\x1b]8;;\x07 ",
+        "\x1b]8;;https://example.com\x1b\\link-st\x1b]8;;\x1b\\ ",
+        "\x1b[2J\x1b[H\x1b[?25l\x1b[1A\x1b[3B\x1b(B",
+        "\x1bP1$r0m\x1b\\",
+        "\x1b_Gi=1;AAAA\x1b\\",
+        "\x1b7saved\x1b8",
+        "\x1b[?4m\x1b[>4;2mclean"
+    );
+    let log = AnsiLog::parse(input);
+    assert_eq!(log.plain_text(), "link-bel link-st savedclean");
+    assert!(!log.plain_text().contains('\x1b'));
+}
+
+#[test]
+fn malformed_and_unterminated_escapes_stay_bounded_without_panicking() {
+    // Huge unterminated CSI stays strictly bounded by max_escape_bytes.
+    let mut log = AnsiLog::new().max_escape_bytes(16);
+    log.push("\x1b[");
+    assert!(log.has_pending_escape());
+    for _ in 0..500 {
+        log.push("1;");
+        assert!(log.pending_escape_bytes() <= 16, "pending buffer must stay capped");
+    }
+    log.finish();
+    assert!(!log.has_pending_escape());
+    assert!(!log.plain_text().contains('\x1b'));
+
+    // Huge unterminated OSC stays bounded and recovers.
+    let mut osc = AnsiLog::new().max_escape_bytes(32);
+    osc.push("\x1b]8;;");
+    let big = "a".repeat(2048);
+    osc.push(&big);
+    assert!(osc.pending_escape_bytes() <= 32);
+    osc.finish();
+    assert!(!osc.plain_text().contains('\x1b'));
+
+    // Newline inside unterminated OSC recovers immediately without swallowing subsequent lines.
+    let osc_nl = AnsiLog::parse("before\x1b]0;broken\nafter\n");
+    assert_eq!(osc_nl.line_count(), 2);
+    assert_eq!(osc_nl.line(1).unwrap().text(), "after");
+    assert!(!osc_nl.plain_text().contains('\x1b'));
+
+    // Out-of-range RGB values must NOT leak trailing numbers into subsequent SGR codes.
+    let bad_rgb = AnsiLog::parse("\x1b[38;2;300;1;2mnormal\x1b[38;5;999mstill\x1b[38;2;1mtrunc\x1b[999999999999999999mhi");
+    assert_eq!(bad_rgb.plain_text(), "normalstilltrunchi");
+    assert!(bad_rgb.line(0).unwrap().is_plain());
+
+    // ESC cancelling an incomplete CSI applies the new valid SGR.
+    let cancel = AnsiLog::parse("\x1b[31\x1b[32mok");
+    assert_eq!(cancel.plain_text(), "ok");
+    assert_eq!(cancel.line(0).unwrap().runs()[0].style.fg, Some(AnsiColor::Indexed(2)));
+
+    // CAN (0x18) cancels active escape cleanly.
+    let can = AnsiLog::parse("a\x1b[31\x18b");
+    assert_eq!(can.plain_text(), "ab");
+    assert!(can.line(0).unwrap().is_plain());
+
+    // Unterminated trailing CSI flushed on finish without raw ESC.
+    let mut tail = AnsiLog::new();
+    tail.push("hi \x1b[31");
+    assert_eq!(tail.plain_text(), "hi ");
+    assert!(tail.has_pending_escape());
+    tail.finish();
+    assert!(!tail.has_pending_escape());
+    assert_eq!(tail.plain_text(), "hi [31");
+    assert!(!tail.plain_text().contains('\x1b'));
+}
+
+#[test]
+fn carriage_return_overwrite_and_crlf_handling() {
+    // Progress bar overwrite across chunks.
+    let mut log = AnsiLog::new();
+    log.push("Downloading 10% [==        ]\r");
+    // Trailing CR alone does not erase visible progress before replacement arrives.
+    assert_eq!(log.line(0).unwrap().text(), "Downloading 10% [==        ]");
+    log.push("Downloading 50% [=====     ]\r");
+    log.push("\x1b[32mDone\x1b[0m\r");
+    log.push("\nNext line\r\x1b[0m\n");
+    log.push("Erase me\x1b[2KFresh\n");
+    log.push("Clear after cr\r\x1b[K");
+    log.finish();
+
+    assert_eq!(log.line_count(), 4);
+    assert_eq!(log.line(0).unwrap().text(), "Done");
+    assert_eq!(log.line(0).unwrap().runs()[0].style.fg, Some(AnsiColor::Indexed(2)));
+    assert_eq!(log.line(1).unwrap().text(), "Next line");
+    assert_eq!(log.line(2).unwrap().text(), "Fresh");
+    assert_eq!(log.line(3).unwrap().text(), "");
+
+    // Trailing CR followed by finish keeps the line intact.
+    let trail = AnsiLog::parse("keep me\r");
+    assert_eq!(trail.plain_text(), "keep me");
+
+    // Disabled overwrite_cr strips bare CR without erasing earlier text.
+    let mut no_ow = AnsiLog::new().overwrite_cr(false);
+    no_ow.push("foo\rbar\r\nbaz");
+    no_ow.finish();
+    assert_eq!(no_ow.line_count(), 2);
+    assert_eq!(no_ow.line(0).unwrap().text(), "foobar");
+    assert_eq!(no_ow.line(1).unwrap().text(), "baz");
+}
+
+#[test]
+fn max_lines_ring_buffer_evicts_oldest_and_preserves_line_numbers() {
+    let mut log = AnsiLog::with_max_lines(3);
+    let v0 = log.structure_version();
+    log.push("line 1\nline 2\nline 3\n");
+    assert_eq!(log.structure_version(), v0, "pure appends must not bump structure_version");
+    assert_eq!(log.line_count(), 3);
+    assert_eq!(log.evicted_lines(), 0);
+
+    // Overwriting current open line must not evict older lines.
+    log.push("temp 4\rfinal 4\n");
+    assert_eq!(log.line_count(), 3);
+    assert_eq!(log.evicted_lines(), 1);
+    assert!(log.structure_version() > v0, "eviction must bump structure_version");
+    assert_eq!(log.line(0).unwrap().line_number(), 2);
+    assert_eq!(log.line(0).unwrap().text(), "line 2");
+    assert_eq!(log.line(2).unwrap().line_number(), 4);
+    assert_eq!(log.line(2).unwrap().text(), "final 4");
+    assert_eq!(log.row_key(0).as_deref(), Some("l-1"));
+
+    // Shrinking cap dynamically evicts excess lines immediately.
+    let v1 = log.structure_version();
+    log.set_max_lines(Some(1));
+    assert_eq!(log.line_count(), 1);
+    assert_eq!(log.evicted_lines(), 3);
+    assert!(log.structure_version() > v1);
+    assert_eq!(log.line(0).unwrap().text(), "final 4");
+    assert_eq!(log.line(0).unwrap().line_number(), 4);
+
+    // Zero cap drops everything safely.
+    let mut zero = AnsiLog::with_max_lines(0);
+    zero.push("ignored\nlines\n");
+    assert!(zero.is_empty());
+    assert_eq!(zero.evicted_lines(), 2);
+}
+
+#[test]
+fn palette_adapts_to_light_and_dark_kits_and_hashes_consistently() {
+    let dark = AnsiPalette::from_kit(&Kit::neutral(true));
+    let light = AnsiPalette::from_kit(&Kit::neutral(false));
+    assert_ne!(dark.colors, light.colors);
+    assert_ne!(dark.default_fg, light.default_fg);
+    assert_ne!(dark.default_bg, light.default_bg);
+
+    let custom = dark.with_color(1, Color::WHITE).with_dim_alpha(0.4);
+    assert_eq!(custom.colors[1], Color::WHITE);
+    assert!((custom.dim_alpha - 0.4).abs() < 1e-6);
+
+    let rs = RandomState::new();
+    assert_eq!(rs.hash_one(dark.with_dim_alpha(0.0)), rs.hash_one(dark.with_dim_alpha(-0.0)));
+    assert_ne!(rs.hash_one(dark), rs.hash_one(light));
+}
+
+#[test]
+fn slice_lines_copy_virtual_range_and_find_matches() {
+    let log = AnsiLog::parse("\x1b[32mHello café\x1b[0m\nMiddle LINE\n\x1b[31mEnd line\x1b[0m\n");
+    assert_eq!(log.slice_lines(0, 6, 0, 11).as_deref(), Some("café"));
+    assert_eq!(log.slice_lines(0, 6, 2, 3).as_deref(), Some("café\nMiddle LINE\nEnd"));
+    assert_eq!(log.slice_lines(3, 0, 3, 0), None);
+
+    // Clamping mid-UTF-8 byte offsets safely rounds down to char boundaries.
+    assert_eq!(log.slice_lines(0, 10, 0, 11).as_deref(), Some("é"));
+
+    let folded = log.find_matches("line", false);
+    assert_eq!(folded.len(), 2);
+    assert_eq!(folded[0], AnsiMatch { line: 1, range: 7..11 });
+    assert_eq!(folded[1], AnsiMatch { line: 2, range: 4..8 });
+
+    let exact = log.find_matches("LINE", true);
+    assert_eq!(exact, vec![AnsiMatch { line: 1, range: 7..11 }]);
+
+    // Accent-folded Unicode match via rune-kit's Fold.
+    let accent = log.find_matches("cafe", false);
+    assert_eq!(accent.len(), 1);
+    assert_eq!(accent[0].line, 0);
+}
+
+#[test]
+fn ansi_log_view_headless_select_and_copy_strips_escapes_and_gutter() {
+    struct App {
+        log: AnsiLog,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col().w_full().h_full().child(
+            AnsiLogView::new(&s.log)
+                .line_numbers(true)
+                .search_query("warn")
+                .active_match(Some(0))
+                .height(200.0)
+                .label("Build output")
+                .build(&k)
+                .key("ansi"),
+        )
+    }
+
+    let log = AnsiLog::parse("\x1b[32mOK\x1b[0m build\n\x1b[33mWARN\x1b[0m unused var\n");
+    let mut rt = Runtime::new(App { log }, view, (480.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+
+    rt.update(|_, tx| tx.select_all_text("ansi/scroll/body/scroll-x/pane/content"));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+
+    let copied = clipboard.text().map(|t| t.to_string()).unwrap_or_default();
+    assert_eq!(copied, "OK build\nWARN unused var\n");
+    assert!(!copied.contains('\x1b'));
+}
+
+#[test]
+fn virtual_log_view_mounts_window_follows_tail_and_copies_clean_text() {
+    struct App {
+        log: AnsiLog,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col().w_full().h_full().child(
+            LogView::new(|st: &App| &st.log)
+                .stick_bottom(true)
+                .line_numbers(true)
+                .wrap(true)
+                .search_query("row")
+                .active_match_at(Some((0, 0)))
+                .height(120.0)
+                .label("Stream log")
+                .build(s, &k)
+                .key("vlog"),
+        )
+    }
+
+    // Small log: verify multi-line cross-row copy strips ANSI escapes AND excludes line numbers.
+    let small = AnsiLog::parse("\x1b[31mrow one\x1b[0m\n\x1b[1;34mrow two\x1b[0m\nplain three\n");
+    let mut rt_small = Runtime::new(App { log: small }, view, (420.0, 180.0), Env::new(true, 1.0));
+    rt_small.frame(0.0);
+    let clipboard = rune::clipboard::memory();
+    rt_small.use_clipboard(&clipboard);
+
+    rt_small.update(|_, tx| tx.select_all_text("vlog/scroll/rows"));
+    rt_small.frame(1.0 / 60.0);
+    rt_small.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+    rt_small.frame(1.0 / 60.0);
+
+    let copied = clipboard.text().map(|t| t.to_string()).unwrap_or_default();
+    assert_eq!(copied, "row one\nrow two\nplain three");
+    assert!(!copied.contains('\x1b'));
+
+    let vrange = rt_small.virtual_document_selection().expect("virtual selection range");
+    assert_eq!(rt_small.state.log.copy_virtual_range(&vrange).as_deref(), Some("row one\nrow two\nplain three"));
+
+    // Large log (500 lines): verify virtualization mounts only a window of rows, not all 500.
+    let mut large = AnsiLog::with_max_lines(500);
+    for i in 0..600 {
+        large.push(&format!("\x1b[90m[{i:04}]\x1b[0m \x1b[32mINFO\x1b[0m row {i}\n"));
+    }
+    large.finish();
+    assert_eq!(large.line_count(), 500);
+    assert_eq!(large.evicted_lines(), 100);
+
+    let mut rt_large = Runtime::new(App { log: large }, view, (420.0, 180.0), Env::new(true, 1.0));
+    rt_large.frame(0.0);
+    let mounted_texts = rt_large
+        .elements()
+        .iter()
+        .filter(|e| e.path.ends_with("/cell/text"))
+        .count();
+    assert!(mounted_texts > 0 && mounted_texts < 120, "expected virtualized window, got {mounted_texts} mounted rows");
+
+    // Incremental append while pinned at bottom updates cleanly without panics.
+    rt_large.update(|s, _| {
+        s.log.push("\x1b[33mWARN\x1b[0m appended tail line\n");
+    });
+    rt_large.frame(1.0 / 60.0);
+    assert_eq!(rt_large.state.log.line_count(), 500);
+    assert_eq!(rt_large.state.log.evicted_lines(), 101);
+}
