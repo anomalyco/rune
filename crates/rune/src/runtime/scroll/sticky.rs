@@ -1,4 +1,4 @@
-//! `El::sticky_top`, `El::sticky_bottom` and `El::sticky_left`: elements held to an edge of
+//! `El::sticky_top`, `El::sticky_bottom`, `El::sticky_left` and `El::sticky_right`: elements held to an edge of
 //! their scroll viewport while their parent is in view (CSS `position: sticky`), and
 //! `Tx::keep_on_screen`, which holds an element where it shows across a commit.
 //!
@@ -79,17 +79,50 @@ fn vertical_viewport(nodes: &[Node], i: usize) -> Option<usize> {
         .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
 }
 
+/// Legacy scalar `ElementInfo::stuck` from `[dx, dy]`: vertical shift when non-zero,
+/// otherwise horizontal shift.
+#[inline]
+pub(in crate::runtime) fn scalar_stuck([dx, dy]: [f32; 2]) -> f32 {
+    if dy != 0.0 { dy } else { dx }
+}
+
+/// Peak magnitude of sticky shift across both axes, for `El::stuck_shadow` and
+/// `El::stuck_reveal`.
+#[inline]
+pub(in crate::runtime) fn max_stuck([dx, dy]: [f32; 2]) -> f32 {
+    dx.abs().max(dy.abs())
+}
+
+/// Resolve an authored horizontal sticky edge to its physical edge: mirrors `Left` <-> `Right`
+/// when node `i` sits inside a `Flow::Rtl` parent unless `El::unmirrored` keeps it physical,
+/// matching Rune's `El::pin` / child-placement mirroring rule.
+#[inline]
+pub(in crate::runtime) fn resolve_horizontal_edge(nodes: &[Node], i: usize, edge: StickyEdge) -> StickyEdge {
+    let mirror = nodes[i].parent.is_some_and(|p| {
+        nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing
+    });
+    if !mirror {
+        return edge;
+    }
+    match edge {
+        StickyEdge::Left => StickyEdge::Right,
+        StickyEdge::Right => StickyEdge::Left,
+        other => other,
+    }
+}
+
 /// How far a sticky box with edges `top`, `bottom`, `left` and `right` moves from where
 /// scrolling put it, along the edge's axis. `frame` holds its viewport's top and bottom, then
 /// its parent's content box top and bottom, then the same four for the horizontal axis.
 pub(in crate::runtime) fn shift(edge: StickyEdge, inset: f32, [top, bottom, left, right]: [f32; 4], frame: [f32; 8]) -> f32 {
-    let [band_top, band_bottom, box_top, box_bottom, band_left, _, _, box_right] = frame;
+    let [band_top, band_bottom, box_top, box_bottom, band_left, band_right, box_left, box_right] = frame;
     let d = match edge {
         StickyEdge::Left => (band_left + inset - left).min(box_right - right).max(0.0),
+        StickyEdge::Right => (band_right - inset - right).max(box_left - left).min(0.0),
         StickyEdge::Top => (band_top + inset - top).min(box_bottom - bottom).max(0.0),
         StickyEdge::Bottom => (band_bottom - inset - bottom).max(box_top - top).min(0.0),
     };
-    if d.is_finite() { d } else { 0.0 }
+    if !d.is_finite() || d == 0.0 { 0.0 } else { d }
 }
 
 /// Target rect of node `j` after its scroll viewports' offsets and any sticky shift on `j` or
@@ -150,11 +183,13 @@ fn target_shift(
 ) -> [f32; 2] {
     let mut total = [0.0; 2];
     for a in std::iter::successors(Some(j), |&p| nodes[p].parent.filter(|_| nodes[p].above.is_none())) {
-        let Some((edge, inset, tail)) = nodes[a].sticky.as_ref().and_then(|s| Some((s.edge?, s.inset, s.tail))) else { continue };
+        let Some(st_spec) = nodes[a].sticky.as_ref() else { continue };
         let Some(p) = nodes[a].parent else { continue };
-        if edge == StickyEdge::Left {
-            let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent)
-                .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.x()) else { continue };
+        if let Some((raw_edge, inset)) = st_spec.horizontal()
+            && let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent)
+                .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.x())
+        {
+            let edge = resolve_horizontal_edge(nodes, a, raw_edge);
             let ox: f32 = std::iter::successors(Some(p), |&u| nodes[u].parent)
                 .take_while(|&u| u != s)
                 .chain(std::iter::once(s))
@@ -171,9 +206,11 @@ fn target_shift(
             let right = nodes[a].target[2] - st_x - ox;
             let frame = [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, 0.0, band_w, box_left, box_right];
             total[0] += shift(edge, inset, [0.0, 0.0, left, right], frame);
-        } else {
-            let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent)
-                .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.y()) else { continue };
+        }
+        if let Some((edge, inset, tail)) = st_spec.vertical()
+            && let Some(s) = std::iter::successors(Some(p), |&u| nodes[u].parent)
+                .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.y())
+        {
             let oy: f32 = std::iter::successors(Some(p), |&u| nodes[u].parent)
                 .take_while(|&u| u != s)
                 .chain(std::iter::once(s))
@@ -210,7 +247,7 @@ impl requests::ScrollTables {
     pub(in crate::runtime) fn capture_fold_sections(&mut self, nodes: &[Node], row: usize, prev_remaining: f32, scene: &Scene) {
         let mut captured = HashSet::default();
         for i in (row + 1..nodes.len()).take_while(|&i| nodes[i].parent.is_some_and(|p| p >= row)) {
-            if nodes[i].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Top)) { continue; }
+            if nodes[i].sticky.as_ref().is_none_or(|s| !s.is_top()) { continue; }
             let Some(p) = nodes[i].parent else { continue };
             if !captured.insert(nodes[p].id) { continue; }
             let key = (nodes[row].id, nodes[p].id);
@@ -237,15 +274,29 @@ impl requests::ScrollTables {
         if !has_sticky || self.stuck.len() != nodes.len() { return None; }
         std::iter::successors(Some(i), |&p| nodes[p].parent)
             .take_while(|&p| p != s)
-            .find(|&h| self.stuck[h] > 0.0 && self.sticky_of(nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top))
+            .find(|&h| self.stuck[h][1] > 0.0 && self.sticky_y_of(nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top))
     }
 
-    /// Node `i`'s sticky edge, inset and whether the inset counts from its bottom: a `Hold`'s,
-    /// else its own.
+    /// Node `i`'s vertical sticky constraint `(edge, inset, tail)`: a `Hold`'s, else its own.
+    #[inline]
+    pub(in crate::runtime) fn sticky_y_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32, bool)> {
+        if let Some(h) = self.hold_of(&nodes[i].path) { return Some((StickyEdge::Top, h.inset, false)); }
+        nodes[i].sticky.as_ref().and_then(crate::el::Sticky::vertical)
+    }
+
+    /// Node `i`'s resolved physical horizontal sticky constraint `(edge, inset)`, with
+    /// `Direction::Rtl` mirroring applied unless `El::unmirrored` opts out.
+    #[inline]
+    pub(in crate::runtime) fn sticky_x_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32)> {
+        let (edge, inset) = nodes[i].sticky.as_ref().and_then(crate::el::Sticky::horizontal)?;
+        Some((resolve_horizontal_edge(nodes, i, edge), inset))
+    }
+
+    /// Node `i`'s primary sticky constraint (vertical if present, else horizontal), for callers
+    /// checking whether a node is sticky on any axis.
     #[inline]
     pub(in crate::runtime) fn sticky_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32, bool)> {
-        if let Some(h) = self.hold_of(&nodes[i].path) { return Some((StickyEdge::Top, h.inset, false)); }
-        nodes[i].sticky.as_ref().and_then(|s| Some((s.edge?, s.inset, s.tail)))
+        self.sticky_y_of(nodes, i).or_else(|| self.sticky_x_of(nodes, i).map(|(e, inset)| (e, inset, false)))
     }
 }
 
@@ -348,8 +399,19 @@ impl RuntimeCore {
         self.scroll.holding()
     }
 
-    /// Node `i`'s sticky edge, inset and whether the inset counts from its bottom: a `Hold`'s,
-    /// else its own.
+    /// Node `i`'s vertical sticky constraint: a `Hold`'s, else its own.
+    #[inline]
+    pub(in crate::runtime) fn sticky_y_of(&self, i: usize) -> Option<(StickyEdge, f32, bool)> {
+        self.scroll.sticky_y_of(&self.tree.nodes, i)
+    }
+
+    /// Node `i`'s resolved physical horizontal sticky constraint.
+    #[inline]
+    pub(in crate::runtime) fn sticky_x_of(&self, i: usize) -> Option<(StickyEdge, f32)> {
+        self.scroll.sticky_x_of(&self.tree.nodes, i)
+    }
+
+    /// Node `i`'s primary sticky constraint (vertical if present, else horizontal).
     #[inline]
     pub(crate) fn sticky_of(&self, i: usize) -> Option<(StickyEdge, f32, bool)> {
         self.scroll.sticky_of(&self.tree.nodes, i)
@@ -363,7 +425,7 @@ impl RuntimeCore {
         let Some([lead, span]) = n.sticky.as_ref().and_then(|s| s.fade) else { return 1.0 };
         let next = (i + 1..self.tree.nodes.len())
             .filter(|&j| self.tree.nodes[j].parent == n.parent)
-            .find(|&j| self.tree.nodes[j].sticky.as_ref().is_some_and(|s| s.edge == Some(StickyEdge::Top)));
+            .find(|&j| self.tree.nodes[j].sticky.as_ref().is_some_and(crate::el::Sticky::is_top));
         let Some(p) = next.and_then(|j| self.scene.presented(self.tree.nodes[j].id).map(|p| (j, p))) else { return 1.0 };
         let (j, p) = p;
         let own = self.scene.get(self.tree.nodes[j].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
@@ -376,7 +438,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn sticky_frame_of(&self, i: usize, edge: StickyEdge) -> ([f32; 8], Option<usize>) {
         let n = &self.tree.nodes[i];
         let mut frame = n.parent.map_or(UNBOUNDED, |pr| self.scroll.sticky_frame[pr]);
-        let horizontal = edge == StickyEdge::Left;
+        let horizontal = edge.is_horizontal();
         // A sticky section header in a virtual list sticks across its section (up to the next
         // header or the list's end) rather than the list's currently mounted window box.
         if edge == StickyEdge::Top
@@ -693,13 +755,13 @@ impl RuntimeCore {
         let Some(s) = self.tree.find_path(path, |_| true) else { return Some(0.0) };
         let view = self.paint.drawn[s];
         let row = self.resolve_reveal_target(scope, key, highlight).map(|(i, _, _)| i).filter(|&r| self.viewport_of(r) == Some(s));
-        let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.tree.nodes[p].parent).take_while(|&p| p != s).find(|&p| self.scroll.stuck[p] != 0.0 && self.tree.nodes[p].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Left))));
+        let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.tree.nodes[p].parent).take_while(|&p| p != s).find(|&p| self.scroll.stuck[p][1] != 0.0));
         if let (Some(r), Some(_)) = (row, holder) {
             let d = self.paint.drawn[r];
             if d[1] >= view[1] - 0.5 && d[1] + d[3] <= view[1] + view[3] + 0.5 { return None; }
         }
         let cover = (0..self.tree.nodes.len())
-            .filter(|&j| self.scroll.stuck[j] > 0.0 && self.tree.nodes[j].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Left)) && Some(j) != holder && self.viewport_of(j) == Some(s))
+            .filter(|&j| self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s))
             .map(|j| self.paint.drawn[j][1] + self.paint.drawn[j][3] - view[1])
             .fold(0.0f32, f32::max);
         Some(f64::from(cover))

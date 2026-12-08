@@ -92,7 +92,7 @@ impl RuntimeCore {
             if let Some(span) = n.sticky.as_ref().and_then(|s| s.reveal)
                 && let Some(pr) = n.parent
             {
-                let held = if self.tree.has_sticky { self.scroll.stuck.get(pr).map_or(0.0, |s| s.abs()) } else { 0.0 };
+                let held = if self.tree.has_sticky { self.scroll.stuck.get(pr).map_or(0.0, |&s| sticky::max_stuck(s)) } else { 0.0 };
                 let shown = (held / span).clamp(0.0, 1.0);
                 pinh.opacity *= shown;
                 pinh.paint_opacity *= shown;

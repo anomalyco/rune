@@ -35,7 +35,7 @@ impl RuntimeCore {
         let header_id = nodes[header].id;
         let was = self.tree.nodes.iter().position(|n| n.id == header_id)
             .or_else(|| (self.tree.built_ids.len() == self.scroll.stuck.len()).then(|| self.tree.built_ids.iter().position(|&id| id == header_id)).flatten())?;
-        Some((self.scroll.stuck[was], hold.path.clone())).filter(|&(s, _)| s > 0.5)
+        Some((self.scroll.stuck[was][1], hold.path.clone())).filter(|&(s, _)| s > 0.5)
     }
 
     /// The scroll viewport around growth stack `c` of the commit's `nodes` steps `cut` points

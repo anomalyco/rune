@@ -226,7 +226,7 @@ impl RuntimeCore {
                 let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
                 let words = spec.inner_source_slice(h.start, h.end).map(str::to_owned);
                 elements.push(ElementInfo {
-                    backdrop_blur: 0.0, stuck: 0.0,
+                    backdrop_blur: 0.0, stuck: 0.0, stuck_xy: [0.0; 2],
                     material_fallback: false,
                     border_color: None,
                     description: None,

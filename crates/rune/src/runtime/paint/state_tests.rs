@@ -67,7 +67,7 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
     let check_case = |rt: &mut Runtime<()>, label: &str| {
         let core = rt.core_mut();
         let tree = &core.tree;
-        let sticky_of = |i: usize| tree.nodes[i].sticky.as_ref().and_then(|s| s.edge).is_some();
+        let sticky_of = |i: usize| tree.nodes[i].sticky.as_ref().is_some_and(crate::el::Sticky::has_edge);
         let (exp_first, exp_next) = reference_order(tree, sticky_of);
         core.paint.update_layer_paint_order(tree, None, &[], |_| false, sticky_of, |_| false);
         assert_eq!(core.paint.order_first, exp_first, "{label}: order_first mismatch");

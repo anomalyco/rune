@@ -257,7 +257,7 @@ impl RuntimeCore {
                 && let Some(pr) = n.parent
             {
                 let held = if self.tree.has_sticky {
-                    self.scroll.stuck.get(pr).map_or(0.0, |s| s.abs())
+                    self.scroll.stuck.get(pr).map_or(0.0, |&s| sticky::max_stuck(s))
                 } else {
                     0.0
                 };

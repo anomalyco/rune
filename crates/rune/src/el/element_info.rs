@@ -63,6 +63,7 @@ impl Default for ElementInfo {
             item_selected: false,
             busy: false,
             stuck: 0.0,
+            stuck_xy: [0.0; 2],
             material_fallback: false,
         }
     }

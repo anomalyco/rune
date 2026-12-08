@@ -43,7 +43,7 @@ impl RuntimeCore {
             cache |= n.vis_flags.cache();
             if let Some(c) = n.cold.get() {
                 pix |= c.pixel_aspect.is_some();
-                sticky |= c.sticky.as_ref().is_some_and(|s| s.edge.is_some());
+                sticky |= c.sticky.as_ref().is_some_and(crate::el::Sticky::has_edge);
                 if let Some(a) = c.above.as_ref() {
                     above = true;
                     if !a.backdrop {

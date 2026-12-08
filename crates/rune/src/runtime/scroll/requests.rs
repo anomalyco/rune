@@ -17,8 +17,8 @@ use crate::machine::{Attempt, Effects};
 /// Ordered hot-first under `#[repr(C)]` so per-node sticky vectors and `scrolls` stay contiguous.
 #[repr(C)]
 pub(crate) struct ScrollTables {
-    /// Each node's sticky shift this frame (points), while `has_sticky`.
-    pub(in crate::runtime) stuck: Vec<f32>,
+    /// Each node's sticky shift `[dx, dy]` this frame (points), while `has_sticky`.
+    pub(in crate::runtime) stuck: Vec<[f32; 2]>,
     /// Per node, what its children stick within: the nearest vertical viewport's top and
     /// bottom, then the node's own content box top and bottom (unscaled points), while
     /// `has_sticky`.
