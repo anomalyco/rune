@@ -281,14 +281,14 @@ impl requests::ScrollTables {
     #[inline]
     pub(in crate::runtime) fn sticky_y_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32, bool)> {
         if let Some(h) = self.hold_of(&nodes[i].path) { return Some((StickyEdge::Top, h.inset, false)); }
-        nodes[i].sticky.as_ref().and_then(crate::el::Sticky::vertical)
+        nodes[i].sticky.as_deref().and_then(crate::el::Sticky::vertical)
     }
 
     /// Node `i`'s resolved physical horizontal sticky constraint `(edge, inset)`, with
     /// `Direction::Rtl` mirroring applied unless `El::unmirrored` opts out.
     #[inline]
     pub(in crate::runtime) fn sticky_x_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32)> {
-        let (edge, inset) = nodes[i].sticky.as_ref().and_then(crate::el::Sticky::horizontal)?;
+        let (edge, inset) = nodes[i].sticky.as_deref().and_then(crate::el::Sticky::horizontal)?;
         Some((resolve_horizontal_edge(nodes, i, edge), inset))
     }
 
@@ -425,7 +425,7 @@ impl RuntimeCore {
         let Some([lead, span]) = n.sticky.as_ref().and_then(|s| s.fade) else { return 1.0 };
         let next = (i + 1..self.tree.nodes.len())
             .filter(|&j| self.tree.nodes[j].parent == n.parent)
-            .find(|&j| self.tree.nodes[j].sticky.as_ref().is_some_and(crate::el::Sticky::is_top));
+            .find(|&j| self.tree.nodes[j].sticky.as_deref().is_some_and(crate::el::Sticky::is_top));
         let Some(p) = next.and_then(|j| self.scene.presented(self.tree.nodes[j].id).map(|p| (j, p))) else { return 1.0 };
         let (j, p) = p;
         let own = self.scene.get(self.tree.nodes[j].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
