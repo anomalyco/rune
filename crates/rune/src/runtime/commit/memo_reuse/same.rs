@@ -23,7 +23,7 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
         clip, clip_radius, clip_corners, clip_in_scroll, cutouts, icon, icon_inked, icon_one_color, icon_stroke_scale, icon_anim_rate, icon_playback, gradient, radial, outline, shape, shape_builder,
         grid, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, hover_motion, hover_motion_default, hover_within, press_motion,
         group_opacity, group_color, group_fill, group_border, hover_alone, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
-        origin, rotate_motion, child_exit, child_exit_motion, enter_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
+        origin, rotate_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, motion_intent, instant_motion, clip_to_content, flight_crop, flight_in_place,
         hold_landing, row_face, press_color, hover_fill, press_fill, hover_border, press_border, brightness, hover_brightness, press_brightness, brightness_motion, paint_contain, motion_snaps, hairline, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, slant, mark, mirror_rtl, paint_order,
     } = b;
     (match (&a.surface, surface) {
@@ -85,7 +85,7 @@ fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> boo
         && a.icon_turn == *icon_turn && a.cache_key == *cache_key
         && opt_box_eq(&a.offset_motion, offset_motion) && opt_box_eq(&a.scale_motion, scale_motion)
         && a.origin == *origin && opt_box_eq(&a.rotate_motion, rotate_motion)
-        && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && a.enter_delay == *enter_delay
+        && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && a.enter_delay == *enter_delay
         && a.motion_intent == *motion_intent && a.instant_motion == *instant_motion
         && a.clip_to_content == *clip_to_content
         && a.flight_crop == *flight_crop
@@ -110,7 +110,7 @@ pub(in crate::runtime) fn same_visual(a: &Visual, b: &Visual) -> bool {
 fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_root: bool) -> bool {
     let crate::el::ElCold {
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, span_y_of, motion, frame_motion, opacity_motion, lead,
-        animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
+        animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
         virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, wheel_scrolls, stick_bottom_stop, on_path, data,
         expanded_memo: _,
         virtual_flat: _,
@@ -147,6 +147,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && a.window_resize == *window_resize
         && opt_box_eq(&a.transition, transition)
         && opt_box_eq(&a.transition_motion, transition_motion)
+        && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
         && a.matched == *matched
         && opt_box_eq(&a.matched_motion, matched_motion)

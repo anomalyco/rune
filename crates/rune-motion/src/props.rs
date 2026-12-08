@@ -164,6 +164,13 @@ pub mod prop {
     /// long flight a few points short and snap.
     pub const TRAVEL: Prop<Vec2> = Prop::builtin(11, PropClass::Scale);
 
-    /// Number of built-in property ids (the scene caches these per node).
+    /// Separate presence progress (0 absent, 1 present) driving non-spatial transition effects
+    /// (`opacity`, including `opacity_window`, and `blur`) when
+    /// [`Scene::set_transition_opacity_motion`](crate::Scene::set_transition_opacity_motion) is
+    /// installed. Stored in a sparse side map on `Scene` rather than `Node::tracks` so nodes
+    /// without an effects curve override pay zero extra bytes.
+    pub const PRESENCE_OPACITY: Prop<f32> = Prop::builtin(12, PropClass::Presence);
+
+    /// Number of inline built-in property slots cached on every scene node (`0..BUILTIN_COUNT`).
     pub const BUILTIN_COUNT: usize = 12;
 }

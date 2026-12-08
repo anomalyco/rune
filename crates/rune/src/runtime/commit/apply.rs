@@ -336,10 +336,7 @@ impl RuntimeCore {
                     && !was_exiting
                     && !self.reduced_motion;
                 let mount = if enters_at_once || nodes[i].instant_entrances() || nodes[i].virtual_mount() || quiet_row || self.enters_unseen(&nodes, &unseen, i) { Mount::Initial } else { Mount::Animated };
-                match nodes[i].transition_motion.as_deref() {
-                    Some(&(enter, exit)) => self.scene.set_transition_motion(id, enter, exit),
-                    None => self.scene.clear_transition_motion(id),
-                }
+                exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
             } else if tx.commit.lands() { self.scene.enter_now(id); }
             self.scene.set_ride_trailing(id, nodes[i].vis_flags.ride_trailing());
@@ -371,10 +368,7 @@ impl RuntimeCore {
                 // As in SwiftUI, a node leaves with the transition of its last render.
                 if !was_exiting {
                     self.scene.set_transition(id, nodes[i].transition.as_deref().copied().unwrap_or_else(Transition::opacity));
-                    match nodes[i].transition_motion.as_deref() {
-                        Some(&(enter, exit)) => self.scene.set_transition_motion(id, enter, exit),
-                        None => self.scene.clear_transition_motion(id),
-                    }
+                    exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 }
                 let stack_row = (nodes[i].parent.is_some_and(|p| nodes[p].growth.is_some()) && parent_uses_growth)
                     || (is_virtual && self.commit.virtuals.get(&nodes[i].path).is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows))

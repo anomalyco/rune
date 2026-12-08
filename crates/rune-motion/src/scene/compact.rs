@@ -34,7 +34,9 @@ impl Scene {
             || self.travelling.capacity() > 64
             || self.intents.capacity() > 64
             || self.handovers.capacity() > 64
-            || self.transition_motion.capacity() > (self.transition_motion.len().saturating_mul(2)).max(64);
+            || self.transition_motion.capacity() > (self.transition_motion.len().saturating_mul(2)).max(64)
+            || self.transition_opacity_motion.capacity() > (self.transition_opacity_motion.len().saturating_mul(2)).max(64)
+            || self.presence_opacity_tracks.capacity() > (self.presence_opacity_tracks.len().saturating_mul(2)).max(64);
 
         if scene_sparse {
             let old_len = self.nodes.len();
@@ -92,6 +94,14 @@ impl Scene {
             if self.transition_motion.capacity() > tm_cap {
                 self.transition_motion.shrink_to(tm_cap);
             }
+            let tom_cap = (self.transition_opacity_motion.len().saturating_mul(2)).max(16);
+            if self.transition_opacity_motion.capacity() > tom_cap {
+                self.transition_opacity_motion.shrink_to(tom_cap);
+            }
+            let pot_cap = (self.presence_opacity_tracks.len().saturating_mul(2)).max(16);
+            if self.presence_opacity_tracks.capacity() > pot_cap {
+                self.presence_opacity_tracks.shrink_to(pot_cap);
+            }
         }
 
         if let Some(track_remap) = self.store.compact_with_remap() {
@@ -105,6 +115,16 @@ impl Scene {
                         }
                     }
                 }
+            }
+            if !self.presence_opacity_tracks.is_empty() {
+                self.presence_opacity_tracks.retain(|_, id| {
+                    if let Some(&new_idx) = track_remap.get(id.index_usize()) && new_idx != NONE {
+                        id.set_index(new_idx);
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
         }
     }

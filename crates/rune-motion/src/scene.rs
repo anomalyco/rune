@@ -21,7 +21,7 @@ mod trailing;
 mod travel;
 
 use layout::D;
-use phase::{Act, Event as PhaseEvent, Presence, sample_fx};
+use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
 
 const NONE: u32 = u32::MAX;
 const B: usize = prop::BUILTIN_COUNT;
@@ -381,6 +381,11 @@ pub struct Scene {
     handovers: Vec<Handover>,
     /// Per-node enter/exit curves overriding `Transition::springs` (`set_transition_motion`).
     transition_motion: FxMap<u64, (Anim, Anim)>,
+    /// Per-node enter/exit curves for non-spatial transition effects (`opacity` and `blur`),
+    /// overriding `Transition::springs` / `transition_motion` (`set_transition_opacity_motion`).
+    transition_opacity_motion: FxMap<u64, (Anim, Anim)>,
+    /// Sparse track cache for `prop::PRESENCE_OPACITY` so `Node::tracks` keeps `BUILTIN_COUNT`.
+    presence_opacity_tracks: FxMap<u64, TrackId>,
     /// `keep_flights`: landings leave motion already on its way to the same value.
     keep: bool,
 }
@@ -419,6 +424,8 @@ impl Scene {
             intents: Vec::new(),
             handovers: Vec::new(),
             transition_motion: FxMap::default(),
+            transition_opacity_motion: FxMap::default(),
+            presence_opacity_tracks: FxMap::default(),
             keep: false,
         }
     }
@@ -665,6 +672,12 @@ impl Scene {
         self.store.remove_node(id);
         if !self.transition_motion.is_empty() {
             self.transition_motion.remove(&id.0);
+        }
+        if !self.transition_opacity_motion.is_empty() {
+            self.transition_opacity_motion.remove(&id.0);
+        }
+        if !self.presence_opacity_tracks.is_empty() {
+            self.presence_opacity_tracks.remove(&id.0);
         }
         self.index.remove(&id.0);
         let n = &mut self.nodes[i];

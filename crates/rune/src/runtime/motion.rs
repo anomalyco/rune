@@ -25,3 +25,5 @@ pub(super) mod unseen_presence;
 mod rest_within_tests;
 #[cfg(test)]
 mod tabular_live_text_tests;
+#[cfg(test)]
+mod transition_opacity_motion_tests;

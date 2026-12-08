@@ -362,6 +362,7 @@ pub(in crate::runtime) fn unchanged_node_resting(
                 && c.live.is_empty()
                 && c.transition.is_none()
                 && c.transition_motion.is_none()
+                && c.transition_opacity_motion.is_none()
                 && c.frame_motion.is_none()
                 && c.opacity_motion.is_none()
         })

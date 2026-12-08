@@ -11,3 +11,4 @@ mod scene;
 mod siblings;
 mod spring;
 mod store;
+mod transition_opacity_motion;

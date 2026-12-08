@@ -82,7 +82,7 @@ pub(super) fn opacity_slot_source(scene: &rune_motion::Scene, n: &Node) -> Optio
     let store = scene.store();
     let has_active = store.active_len() > 0;
     if !has_active && n.live.is_empty() { return None; }
-    if has_active && store.is_animating(n.id, rune_motion::prop::PRESENCE) { return None; }
+    if has_active && (store.is_animating(n.id, rune_motion::prop::PRESENCE) || store.is_animating(n.id, rune_motion::prop::PRESENCE_OPACITY)) { return None; }
     let track_active = has_active && store.is_animating(n.id, rune_motion::prop::OPACITY);
     if !track_active {
         let mut tween_count = 0u8;

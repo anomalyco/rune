@@ -20,11 +20,11 @@ fn roll_exit_mid_entrance_keeps_opacity_continuous() {
     let t = roll();
     let mut state = Presence::LANDED;
     let mut generation = 0;
-    step(&mut state, &mut generation, Event::Mount { ins: t.insertion, animate: true, entrance: Anim::INSTANT });
+    step(&mut state, &mut generation, Event::Mount { ins: t.insertion, animate: true, entrance: Anim::INSTANT, fx_entrance: None });
     for p in [0.2, 0.5, 0.7, 0.95] {
         let mut s = state;
         let before = opacity(&s, p);
-        step(&mut s, &mut generation, Event::Exit { p, rem: t.removal, exit: Anim::INSTANT });
+        step(&mut s, &mut generation, Event::Exit { p, p_fx: p, rem: t.removal, exit: Anim::INSTANT, fx_exit: None });
         assert!(s.exiting());
         let after = opacity(&s, p);
         assert!((after - before).abs() < 1e-4, "p {p}: {before} -> {after}");
@@ -36,12 +36,12 @@ fn roll_revive_mid_exit_keeps_opacity_continuous() {
     let t = roll();
     let mut state = Presence::LANDED;
     let mut generation = 0;
-    step(&mut state, &mut generation, Event::Mount { ins: t.insertion, animate: false, entrance: Anim::INSTANT });
-    step(&mut state, &mut generation, Event::Exit { p: 1.0, rem: t.removal, exit: Anim::INSTANT });
+    step(&mut state, &mut generation, Event::Mount { ins: t.insertion, animate: false, entrance: Anim::INSTANT, fx_entrance: None });
+    step(&mut state, &mut generation, Event::Exit { p: 1.0, p_fx: 1.0, rem: t.removal, exit: Anim::INSTANT, fx_exit: None });
     for p in [0.35, 0.6, 0.9] {
         let mut s = state;
         let before = opacity(&s, p);
-        step(&mut s, &mut generation, Event::Revive { p, ins: t.insertion, entrance: Anim::INSTANT });
+        step(&mut s, &mut generation, Event::Revive { p, p_fx: p, ins: t.insertion, entrance: Anim::INSTANT, fx_entrance: None });
         assert!(s.entering());
         let after = opacity(&s, p);
         assert!((after - before).abs() < 1e-4, "p {p}: {before} -> {after}");
@@ -53,8 +53,8 @@ fn faded_retires_a_roll_exit_once_its_window_has_closed() {
     let t = roll();
     let mut state = Presence::LANDED;
     let mut generation = 0;
-    step(&mut state, &mut generation, Event::Mount { ins: t.insertion, animate: false, entrance: Anim::INSTANT });
-    step(&mut state, &mut generation, Event::Exit { p: 1.0, rem: t.removal, exit: Anim::INSTANT });
+    step(&mut state, &mut generation, Event::Mount { ins: t.insertion, animate: false, entrance: Anim::INSTANT, fx_entrance: None });
+    step(&mut state, &mut generation, Event::Exit { p: 1.0, p_fx: 1.0, rem: t.removal, exit: Anim::INSTANT, fx_exit: None });
     assert!(retires(step(&mut state, &mut generation, Event::Faded { p: 0.29 })));
     assert!(!retires(step(&mut state, &mut generation, Event::Faded { p: 0.6 })));
 }
@@ -95,8 +95,8 @@ fn move_edge_fade_last_stays_opaque_across_travel_and_fades_at_end() {
 
     let mut state = Presence::LANDED;
     let mut generation = 0;
-    step(&mut state, &mut generation, Event::Mount { ins, animate: false, entrance: Anim::INSTANT });
-    step(&mut state, &mut generation, Event::Exit { p: 1.0, rem, exit: Anim::INSTANT });
+    step(&mut state, &mut generation, Event::Mount { ins, animate: false, entrance: Anim::INSTANT, fx_entrance: None });
+    step(&mut state, &mut generation, Event::Exit { p: 1.0, p_fx: 1.0, rem, exit: Anim::INSTANT, fx_exit: None });
 
     for p in [1.0, 0.9, 0.5, 0.1, 0.02, 0.01] {
         assert_eq!(opacity(&state, p), 1.0, "expected full opacity across travel at p={p}");
@@ -166,4 +166,53 @@ fn scene_move_edge_fade_last_keeps_exit_opaque_until_leaving_footprint() {
 
     let out = scene.frame_at(0.201);
     assert_eq!(out.exited, &[pane]);
+}
+
+#[test]
+fn split_presence_exit_and_revive_keep_spatial_and_effects_continuous() {
+    let t = Transition::blur_replace();
+    let ins = t.insertion.kit_rules(false);
+    let rem = t.removal.kit_rules(true);
+    let mut state = Presence::LANDED;
+    let mut generation = 0;
+    step(
+        &mut state,
+        &mut generation,
+        Event::Mount { ins, animate: true, entrance: Anim::INSTANT, fx_entrance: Some(Anim::INSTANT) },
+    );
+    for (p, p_fx) in [(0.25, 0.9), (0.8, 0.3), (0.5, 1.0), (1.0, 0.4)] {
+        let mut s = state;
+        let (a, b) = s.pair();
+        let before = lerp_fx_split(a, b, p, p_fx);
+        step(
+            &mut s,
+            &mut generation,
+            Event::Exit { p, p_fx, rem, exit: Anim::INSTANT, fx_exit: Some(Anim::INSTANT) },
+        );
+        assert!(s.exiting());
+        let (a2, b2) = s.pair();
+        let after = lerp_fx_split(a2, b2, p, p_fx);
+        for k in [0, 1, 6] {
+            assert!((after[k] - before[k]).abs() < 1e-4, "exit ({p},{p_fx}) lane {k}: {} -> {}", before[k], after[k]);
+        }
+        // Revive mid-exit at divergent progress values.
+        let (rp, rp_fx) = (0.7, 0.25);
+        let before_rev = lerp_fx_split(a2, b2, rp, rp_fx);
+        step(
+            &mut s,
+            &mut generation,
+            Event::Revive { p: rp, p_fx: rp_fx, ins, entrance: Anim::INSTANT, fx_entrance: Some(Anim::INSTANT) },
+        );
+        assert!(s.entering());
+        let (a3, b3) = s.pair();
+        let after_rev = lerp_fx_split(a3, b3, rp, rp_fx);
+        for k in [0, 1, 6] {
+            assert!(
+                (after_rev[k] - before_rev[k]).abs() < 1e-4,
+                "revive ({rp},{rp_fx}) lane {k}: {} -> {}",
+                before_rev[k],
+                after_rev[k]
+            );
+        }
+    }
 }
