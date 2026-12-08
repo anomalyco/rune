@@ -90,7 +90,7 @@ fn hover_scale_grows_on_input_frame_zero_commits_and_springs_back() {
     assert_eq!(info(&rt, "dot").opacity, 1.0, "group_opacity activates on the same frame N");
     assert_eq!(info(&rt, "neighbour").rect, rest_nb.rect, "neighbour does not move");
     assert!(
-        rt.touched_tracks().iter().any(|(p, name, active)| p.ends_with("tile") && *name == "hover-scale" && *active),
+        rt.core().touched_tracks().iter().any(|(p, name, active)| p.ends_with("tile") && *name == "hover-scale" && *active),
         "trace touched_tracks attributes active hover-scale track to tile"
     );
 
@@ -278,7 +278,7 @@ fn group_scale_follows_hover_group_focus_shared_alone_and_group_motion() {
     assert!((info(&rt, "slow-badge").scale - 1.1).abs() < 0.015, "slow-badge uses its own group_motion");
     assert_eq!(rt.stats.commits, commits0, "group_scale needs zero commits");
     assert!(
-        rt.touched_tracks().iter().any(|(p, name, _)| p.ends_with("slow-badge") && *name == "group-scale"),
+        rt.core().touched_tracks().iter().any(|(p, name, _)| p.ends_with("slow-badge") && *name == "group-scale"),
         "trace records group-scale track"
     );
 
@@ -616,7 +616,7 @@ fn cache_invalidation_paint_keep_observe_pointer_memo_and_size_invariants() {
     // .cache() invalidates on instant hover_scale and PaintKeep matches fresh paint bit-exactly.
     copy.pointer_move(40.0, 40.0);
     fresh.pointer_move(40.0, 40.0);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep_mut().off_once = true;
     copy.frame(0.0);
     fresh.frame(0.0);
     let sig_lit = cache_sig(&copy);
@@ -625,7 +625,7 @@ fn cache_invalidation_paint_keep_observe_pointer_memo_and_size_invariants() {
 
     copy.pointer_move(310.0, 110.0);
     fresh.pointer_move(310.0, 110.0);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep_mut().off_once = true;
     copy.frame(0.0);
     fresh.frame(0.0);
     assert_ne!(cache_sig(&copy), sig_lit, ".cache() updates signature when instant hover_scale leaves");
