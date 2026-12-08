@@ -599,3 +599,26 @@ fn runtime_text_input_handles_ios_mapped_arrows_backspace_repeat_and_cmd_a() {
     rt.frame(0.0);
     assert_eq!(rt.state.edit.selected(), "helo");
 }
+
+#[test]
+fn uipress_type_fallback_maps_directional_select_menu_and_skips_media() {
+    let cases = [
+        (UI_PRESS_TYPE_UP_ARROW, Key::Up),
+        (UI_PRESS_TYPE_DOWN_ARROW, Key::Down),
+        (UI_PRESS_TYPE_LEFT_ARROW, Key::Left),
+        (UI_PRESS_TYPE_RIGHT_ARROW, Key::Right),
+        (UI_PRESS_TYPE_SELECT, Key::Enter),
+        (UI_PRESS_TYPE_MENU, Key::Escape),
+        (UI_PRESS_TYPE_PAGE_UP, Key::PageUp),
+        (UI_PRESS_TYPE_PAGE_DOWN, Key::PageDown),
+    ];
+    for (press_type, expected) in cases {
+        let raw = raw_ui_key_from_press_type(press_type)
+            .unwrap_or_else(|| panic!("press_type {press_type} should map"));
+        let mapped = map_ui_key(&raw, true).expect("synthetic RawUiKey should map");
+        assert_eq!(mapped.logical.expect("logical key").key, expected, "press_type {press_type}");
+        assert_eq!(mapped.mods, Mods::default());
+    }
+    assert_eq!(raw_ui_key_from_press_type(UI_PRESS_TYPE_PLAY_PAUSE), None);
+    assert_eq!(raw_ui_key_from_press_type(999), None);
+}

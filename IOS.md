@@ -192,3 +192,4 @@ let controller = RuneViewController(factory: { my_app_create_view() })
 - Rendered magnifying loupe view during selection-handle drags (`FieldTouchState` tracks the focal point; `SelectionHandlesOverlay` currently renders start/end handles only).
 - Apple Intelligence Writing Tools / `UITextInteraction`.
 - Split-process iPhone dev mode (Mac hot-patching driving an iOS `LayerHost` player over USB).
+- Dedicated `target_os = "tvos"` (Apple TV, Rust Tier-3 target) backend; UIKit `UIPress.type` fallback mapping for directional arrows, Select, Menu, and PageUp/PageDown (when `UIPress.key` is `nil`) is already wired in `crates/rune/src/platform/ios/{keys.rs,presses.rs}`.

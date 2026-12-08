@@ -198,6 +198,14 @@ impl PageStack {
         }
     }
 
+    pub(crate) fn set_touch_controls(&mut self, touch: bool) {
+        self.env.touch_controls = touch;
+        let env = self.env.clone();
+        if let Some(top) = self.top_page_mut() {
+            top.sync_env(env);
+        }
+    }
+
     pub(crate) fn set_touch_long_press(&mut self, secs: Option<f64>) {
         self.env.touch_long_press = secs;
         let env = self.env.clone();

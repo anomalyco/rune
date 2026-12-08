@@ -467,3 +467,181 @@ fn scrolled_directional_container_navigates_to_offscreen_row() {
     press(&mut rt, Key::Down);
     assert_eq!(focused_key(&rt).as_deref(), Some("row-5"));
 }
+
+#[test]
+fn unfocused_arrow_enters_directional_scope_and_respects_modifiers_and_autofocus() {
+    struct State {
+        use_autofocus: bool,
+        app_intercepted: usize,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mid = if s.use_autofocus {
+            btn::<State>("hero").autofocus()
+        } else {
+            btn::<State>("hero")
+        };
+        col().size(360.0, 220.0).gap(12.0).directional_focus()
+            .child(btn::<State>("disabled-first").disabled(true))
+            .child(btn::<State>("hidden-first").opacity(0.0))
+            .child(col().inert().child(btn::<State>("inert-first")))
+            .child(row().gap(12.0).child(btn::<State>("first")).child(mid).child(btn::<State>("last")))
+    }
+
+    let mut rt = Runtime::new(
+        State { use_autofocus: false, app_intercepted: 0 },
+        view,
+        (400.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt), None);
+
+    // Modified arrows do not enter directional focus from unfocused state.
+    rt.key(KeyEvent { key: Key::Down, mods: Mods { shift: true, ..Default::default() } });
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt), None);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods { ctrl: true, ..Default::default() } });
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt), None);
+
+    // Down / Right enter the first reachable focusable descendant with focus ring visible.
+    press(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("first"));
+    assert!(focused_visible(&rt), "cold-launch arrow entry shows keyboard focus ring");
+
+    // Up / Left from unfocused enter the last reachable focusable descendant.
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt), None);
+    press(&mut rt, Key::Up);
+    assert_eq!(focused_key(&rt).as_deref(), Some("last"));
+    assert!(focused_visible(&rt));
+
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.016);
+    press(&mut rt, Key::Left);
+    assert_eq!(focused_key(&rt).as_deref(), Some("last"));
+
+    // El::autofocus descendant wins initial entry regardless of arrow direction.
+    rt.update(|s, tx| {
+        s.use_autofocus = true;
+        tx.blur();
+    });
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt), None);
+    press(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("hero"));
+
+    // App-level on_key still gets first refusal when nothing is focused.
+    rt.on_key = Some(|s, ev, _| {
+        if ev.key == Key::Down {
+            s.app_intercepted += 1;
+            true
+        } else {
+            false
+        }
+    });
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.016);
+    press(&mut rt, Key::Down);
+    assert_eq!(rt.state.app_intercepted, 1);
+    assert_eq!(focused_key(&rt), None, "consumed app on_key prevents unfocused directional entry");
+    press(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("hero"), "unconsumed arrow falls through to directional entry");
+}
+
+#[test]
+fn unfocused_arrow_without_directional_focus_stays_unfocused() {
+    struct State;
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().gap(12.0)
+            .child(btn::<State>("a"))
+            .child(btn::<State>("b"))
+    }
+    let mut rt = Runtime::new(State, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+    for key in [Key::Up, Key::Down, Key::Left, Key::Right] {
+        press(&mut rt, key);
+        assert_eq!(focused_key(&rt), None);
+    }
+}
+
+#[test]
+fn unfocused_arrow_respects_active_modal_trap() {
+    struct State { modal_directional: bool }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut modal = col().key("modal").absolute(0.0, 80.0).size(260.0, 120.0).gap(8.0)
+            .modal(true, |_: &mut State| {})
+            .child(btn::<State>("m-first"))
+            .child(btn::<State>("m-last"));
+        if s.modal_directional {
+            modal = modal.directional_focus();
+        }
+        col().size(320.0, 240.0).gap(12.0).directional_focus()
+            .child(btn::<State>("bg-btn"))
+            .child(modal)
+    }
+
+    // Non-directional modal blurred: arrows must NOT escape into background directional_focus.
+    let mut rt = Runtime::new(State { modal_directional: false }, view, (360.0, 280.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt), None);
+    press(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt), None, "must not enter background directional_focus while modal is open");
+
+    // Directional modal blurred: arrows enter inside the modal only.
+    rt.update(|s, tx| {
+        s.modal_directional = true;
+        tx.blur();
+    });
+    rt.frame(0.016);
+    press(&mut rt, Key::Up);
+    assert_eq!(focused_key(&rt).as_deref(), Some("m-last"));
+}
+
+#[test]
+fn horizontal_scroll_shelf_navigates_and_reveals_offscreen_cards() {
+    struct State { activated: Vec<String> }
+    fn view(_: &State, cx: &mut Cx<State>) -> El {
+        cx.press_on_return();
+        row().key("shelf").size(240.0, 60.0).gap(12.0)
+            .scroll_x()
+            .directional_focus()
+            .children((0..5).map(|i| {
+                let name = format!("card-{i}");
+                let hit = name.clone();
+                el().key(name).size(100.0, 40.0).role("button").focusable(true)
+                    .on_press(move |s: &mut State| s.activated.push(hit.clone()))
+            }))
+    }
+
+    let mut rt = Runtime::new(State { activated: Vec::new() }, view, (300.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+
+    // Cold-launch Right enters card-0 and steps across off-screen cards, scrolling the shelf.
+    press(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("card-0"));
+    for i in 1..5 {
+        press(&mut rt, Key::Right);
+        assert_eq!(focused_key(&rt).as_deref(), Some(format!("card-{i}").as_str()));
+    }
+    let shelf_idx = rt.tree.nodes.iter().position(|n| n.named("shelf")).expect("shelf node");
+    let scroll_x = rt.scroll.scrolls.get(&rt.tree.nodes[shelf_idx].id).expect("shelf scroll").x.offset;
+    assert!(scroll_x > 100.0, "expected horizontal scroll-into-view, got {scroll_x}");
+
+    // Enter activates focused card via Cx::press_on_return().
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.activated, ["card-4"]);
+}
+
+#[test]
+fn tie_breaks_favor_better_centered_neighbor_at_equal_main_distance() {
+    let origin = [100.0, 0.0, 200.0, 40.0];
+    let centered = [100.0, 60.0, 200.0, 100.0];
+    let shifted = [130.0, 60.0, 230.0, 100.0];
+    let s_center = candidate_score(origin, centered, FocusDir::Down).expect("centered score");
+    let s_shift = candidate_score(origin, shifted, FocusDir::Down).expect("shifted score");
+    assert!(s_center.0 < s_shift.0, "centered {s_center:?} should beat shifted {s_shift:?}");
+}

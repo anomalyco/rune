@@ -95,6 +95,45 @@ pub(crate) const HID_KEYBOARD_RIGHT_SHIFT: isize = 0xE5;
 pub(crate) const HID_KEYBOARD_RIGHT_ALT: isize = 0xE6;
 pub(crate) const HID_KEYBOARD_RIGHT_GUI: isize = 0xE7;
 
+// ── UIKit `UIPressType` (`NSInteger`, iOS 9.0+ / tvOS 9.0+) ───────────────────────────────────
+
+pub(crate) const UI_PRESS_TYPE_UP_ARROW: isize = 0;
+pub(crate) const UI_PRESS_TYPE_DOWN_ARROW: isize = 1;
+pub(crate) const UI_PRESS_TYPE_LEFT_ARROW: isize = 2;
+pub(crate) const UI_PRESS_TYPE_RIGHT_ARROW: isize = 3;
+pub(crate) const UI_PRESS_TYPE_SELECT: isize = 4;
+pub(crate) const UI_PRESS_TYPE_MENU: isize = 5;
+#[cfg(test)]
+pub(crate) const UI_PRESS_TYPE_PLAY_PAUSE: isize = 6;
+pub(crate) const UI_PRESS_TYPE_PAGE_UP: isize = 30;
+pub(crate) const UI_PRESS_TYPE_PAGE_DOWN: isize = 31;
+
+/// Maps a UIKit `UIPress.type` (`UIPressType`) into a synthetic [`RawUiKey`] when
+/// `UIPress.key` is `nil` (for example remote controls, Siri Remote directional/select/menu
+/// presses, or game-controller D-pads).
+///
+/// Leaves `PlayPause` and unrecognized/system press types as `None` so UIKit retains default
+/// media and hardware-button routing.
+pub(crate) fn raw_ui_key_from_press_type(press_type: isize) -> Option<RawUiKey> {
+    let hid_usage = match press_type {
+        UI_PRESS_TYPE_UP_ARROW => HID_KEYBOARD_UP_ARROW,
+        UI_PRESS_TYPE_DOWN_ARROW => HID_KEYBOARD_DOWN_ARROW,
+        UI_PRESS_TYPE_LEFT_ARROW => HID_KEYBOARD_LEFT_ARROW,
+        UI_PRESS_TYPE_RIGHT_ARROW => HID_KEYBOARD_RIGHT_ARROW,
+        UI_PRESS_TYPE_SELECT => HID_KEYBOARD_RETURN_OR_ENTER,
+        UI_PRESS_TYPE_MENU => HID_KEYBOARD_ESCAPE,
+        UI_PRESS_TYPE_PAGE_UP => HID_KEYBOARD_PAGE_UP,
+        UI_PRESS_TYPE_PAGE_DOWN => HID_KEYBOARD_PAGE_DOWN,
+        _ => return None,
+    };
+    Some(RawUiKey {
+        hid_usage,
+        modifier_flags: 0,
+        characters: String::new(),
+        characters_ignoring_modifiers: String::new(),
+    })
+}
+
 /// Standard iPadOS/macOS initial delay before a held hardware key begins repeating (400 ms).
 pub(crate) const KEY_REPEAT_DELAY_SECS: f64 = 0.4;
 /// Standard iPadOS/macOS repeat interval while a hardware key remains held (50 ms, 20 keys/s).
