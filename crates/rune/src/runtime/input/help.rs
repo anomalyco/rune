@@ -336,12 +336,12 @@ impl RuntimeCore {
     /// The topmost help element under (x, y), and whether the pointer reaches it: not behind a
     /// modal, and nothing interactive drawn over it (not inside it) is there too.
     fn help_under(&self, x: f32, y: f32) -> Option<(usize, Option<usize>, bool)> {
-        let (id, seq, link) = self.hit.top_help(|id, r, link| {
+        let (id, seq, link) = self.top_help_at(x, y, |id, r, link| {
             self.hit_contains(id, r, x, y)
                 && self.tree.node_index.get(&id).is_some_and(|&h| !self.subtree_exiting(h) && (link.is_some() || self.node_help_text(h).is_some()))
         })?;
         let h = *self.tree.node_index.get(&id)?;
-        let over = self.hit.top_hit_index(|id, r| self.hit_contains(id, r, x, y));
+        let over = self.top_hit_index_at(x, y);
         let covered = over.is_some_and(|(k, top)| {
             k >= seq && self.tree.node_index.get(&top).is_some_and(|&t| !std::iter::successors(Some(t), |&p| self.tree.nodes[p].parent).any(|p| p == h))
         });

@@ -89,7 +89,7 @@ impl RuntimeCore {
     /// presses (its own `on_secondary_press`, or its editable `field_menu`).
     fn textbox_secondary_input(&self, i: usize) -> Option<usize> {
         if self.tree.nodes[i].role != "textbox" { return None; }
-        let mut inputs = (0..self.tree.nodes.len()).filter(|&j| {
+        let matches = |j: usize| {
             let n = &self.tree.nodes[j];
             n.input.is_some()
                 && (n.handlers.on_secondary_press.is_some()
@@ -97,7 +97,14 @@ impl RuntimeCore {
                 && self.reachable(j)
                 && !self.node_disabled(j)
                 && std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent).any(|p| p == i)
-        });
+        };
+        if let Some(indices) = self.tree.fresh_input_indices() {
+            let start = if indices.preorder { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
+            let mut inputs = indices.inputs[start..].iter().copied().filter(|&j| matches(j));
+            let first = inputs.next()?;
+            return inputs.next().is_none().then_some(first);
+        }
+        let mut inputs = (0..self.tree.nodes.len()).filter(|&j| matches(j));
         let first = inputs.next()?;
         inputs.next().is_none().then_some(first)
     }
@@ -106,7 +113,7 @@ impl RuntimeCore {
     /// (x, y), else the selectable text there (its Copy menu): an app's context menu on a row
     /// wins over its text's.
     pub(in crate::runtime) fn secondary_target(&self, x: f32, y: f32) -> Option<&str> {
-        let id = self.hit.top_hit(|id, r| self.hit_contains(id, r, x, y))?;
+        let id = self.top_hit_id_at(x, y)?;
         let mut index = *self.tree.node_index.get(&id)?;
         let mut text = None;
         let mut first = true;
@@ -252,7 +259,7 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks();
             return false;
         }
-        let hit = self.hit.top_hit(|id, r| self.hit_contains(id, r, x, y))
+        let hit = self.top_hit_id_at(x, y)
             .and_then(|id| self.tree.node_index.get(&id).copied());
         let Some(di) = std::iter::successors(hit, |&i| self.tree.nodes[i].parent)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))

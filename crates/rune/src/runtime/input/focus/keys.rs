@@ -7,14 +7,16 @@ impl RuntimeCore {
     /// order with `El::key_layer` or `El::key_layer_up`. Layers inside an `El::inert` subtree or
     /// behind an active modal are inactive.
     pub(in crate::runtime) fn active_key_layer(&self) -> Option<usize> {
+        let ok = |i: usize| self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i);
+        if let Some(indices) = self.tree.fresh_input_indices() {
+            return indices.key_layers.iter().rev().copied().find(|&i| ok(i));
+        }
         (0..self.tree.nodes.len()).rev().find(|&i| {
             self.tree.nodes[i]
                 .handlers
                 .get()
                 .is_some_and(|h| h.key_layer.is_some() || h.key_layer_up.is_some())
-                && self.allowed(i)
-                && !self.subtree_exiting(i)
-                && !self.subtree_unmounted(i)
+                && ok(i)
         })
     }
 
@@ -141,12 +143,16 @@ impl RuntimeCore {
     /// Presses the default button, if one is in reach (and inside `layer_scope`, when set); a
     /// held Return presses it once.
     pub(in crate::runtime) fn press_default_button_in(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let Some(i) = (0..self.tree.nodes.len()).rev().find(|&i| {
-            self.tree.nodes[i].focus.default
-                && self.tree.nodes[i].handlers.on_press.is_some()
-                && self.reachable(i)
-                && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
-        }) else { return false };
+        let ok = |i: usize| self.reachable(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
+        let found = match self.tree.fresh_input_indices() {
+            Some(indices) => indices.default_buttons.iter().rev().copied().find(|&i| ok(i)),
+            None => (0..self.tree.nodes.len()).rev().find(|&i| {
+                self.tree.nodes[i].focus.default
+                    && self.tree.nodes[i].handlers.on_press.is_some()
+                    && ok(i)
+            }),
+        };
+        let Some(i) = found else { return false };
         if tx.key_repeat { tx.local_only = true; return true; }
         let f = self.tree.nodes[i].handlers.on_press.clone().unwrap();
         log_event!(self, "default {}", self.tree.nodes[i].path);
@@ -160,14 +166,21 @@ impl RuntimeCore {
     /// leaving, however far its entrance has come. True when one took it (a held Escape's
     /// repeats included, which do nothing more).
     pub(in crate::runtime) fn escape_surface(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let Some((i, f)) = (0..self.tree.nodes.len()).rev().find_map(|i| {
-            let f = self.tree.nodes[i].handlers.get()?.on_escape.clone()?;
-            (self.allowed(i)
+        let ok = |i: usize| {
+            self.allowed(i)
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
-                && layer_scope.is_none_or(|l| self.node_inside_layer(i, l)))
-            .then_some((i, f))
-        }) else { return false };
+                && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
+        };
+        let pick = |i: usize| {
+            if !ok(i) { return None; }
+            Some((i, self.tree.nodes[i].handlers.get()?.on_escape.clone()?))
+        };
+        let found = match self.tree.fresh_input_indices() {
+            Some(indices) => indices.escape_nodes.iter().rev().copied().find_map(pick),
+            None => (0..self.tree.nodes.len()).rev().find_map(pick),
+        };
+        let Some((i, f)) = found else { return false };
         if tx.key_repeat { tx.local_only = true; return true; }
         log_event!(self, "escape {}", self.tree.nodes[i].path);
         f(app.states(), tx);

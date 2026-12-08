@@ -65,6 +65,7 @@ pub(in crate::runtime) fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::Buil
 impl types::TreeState {
     pub(super) fn rest(&mut self) {
         let live = self.nodes.len();
+        let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
         // Keep spare_nodes large enough to ping-pong the current tree without reallocating on
         // the next commit, while releasing excess capacity from an earlier large view.
@@ -79,6 +80,11 @@ impl types::TreeState {
         shrink_vec(&mut self.aspect_snap, 16);
         self.exit_mask.rest(live);
         shrink_vec(&mut self.versioned_shape_nodes, 16);
+        self.input_indices.rest();
+        if input_fresh {
+            let nodes_gen = self.nodes_gen();
+            self.input_indices.mark_fresh(nodes_gen, &self.nodes);
+        }
         self.key_index.rest();
         self.lists.rest();
     }
@@ -93,6 +99,7 @@ impl hit::HitState {
         shrink_vec(&mut self.help_hits, 32);
         shrink_vec(&mut self.drop_hits, 32);
         self.clear_disabled_cursor_cache();
+        self.clear_grids();
     }
 }
 
@@ -202,6 +209,9 @@ impl RuntimeCore {
         shrink_vec(&mut self.marks, live_inst.max(128));
         shrink_vec(&mut self.surfaces, 16);
         self.hit.rest(live_nodes);
+        if let Some(scope) = self.kbd.modal_scope.as_mut() {
+            scope.rest();
+        }
         self.scroll.rest();
         self.paint.rest(live_nodes, live_inst, &self.tree);
         self.pointer.rest();

@@ -384,7 +384,16 @@ impl RuntimeCore {
         // the modal, not only a handler on the root.
         let at_rest = chain.is_empty() || (focused.is_some_and(|f| self.is_active_modal(f)) && pressed.is_none_or(|p| Some(p) == focused));
         if at_rest {
-            let rest: Vec<usize> = (0..self.tree.nodes.len()).rev().filter(|&i| !chain.contains(&i) && self.allowed(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l)) && self.tree.nodes[i].focus.key_up.is_some()).collect();
+            let keep = |i: usize| {
+                !chain.contains(&i)
+                    && self.allowed(i)
+                    && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
+                    && self.tree.nodes[i].focus.key_up.is_some()
+            };
+            let rest: Vec<usize> = match self.tree.fresh_input_indices() {
+                Some(indices) => indices.key_up_nodes.iter().rev().copied().filter(|&i| keep(i)).collect(),
+                None => (0..self.tree.nodes.len()).rev().filter(|&i| keep(i)).collect(),
+            };
             chain.extend(rest);
         } else if pressed.is_some() && focused.is_some() && pressed != focused {
             // Keep shared ancestors (such as the root) after both focused elements.
@@ -402,16 +411,17 @@ impl RuntimeCore {
             && let Some(modals) = press_modals.as_deref()
             && self.kbd.modal_scope.is_some()
         {
-            let outer: Vec<usize> = (0..self.tree.nodes.len())
-                .rev()
-                .filter(|&i| {
-                    !chain.contains(&i)
-                        && !self.allowed(i)
-                        && self.allowed_at_press(i, modals)
-                        && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
-                        && self.tree.nodes[i].focus.key_up.is_some()
-                })
-                .collect();
+            let keep = |i: usize| {
+                !chain.contains(&i)
+                    && !self.allowed(i)
+                    && self.allowed_at_press(i, modals)
+                    && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
+                    && self.tree.nodes[i].focus.key_up.is_some()
+            };
+            let outer: Vec<usize> = match self.tree.fresh_input_indices() {
+                Some(indices) => indices.key_up_nodes.iter().rev().copied().filter(|&i| keep(i)).collect(),
+                None => (0..self.tree.nodes.len()).rev().filter(|&i| keep(i)).collect(),
+            };
             chain.extend(outer);
         }
         for i in chain {

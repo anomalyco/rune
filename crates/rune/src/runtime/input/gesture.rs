@@ -595,7 +595,7 @@ impl RuntimeCore {
 
     fn chain_start_where(&self, x: f32, y: f32, accept: impl Fn(usize) -> bool) -> Option<usize> {
         if self.modal_blocking_point(x, y).is_some() { return None; }
-        self.hit.find_wheel_hit(|id, r| {
+        self.find_wheel_hit_at(x, y, |id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
             (!self.subtree_exiting(i) && self.allowed(i) && accept(i)).then_some(i)
@@ -631,16 +631,19 @@ impl RuntimeCore {
         activation: Option<crate::PressActivation>,
     ) {
         if !self.tree.has_any_press { return; }
-        for i in (0..self.tree.nodes.len()).rev() {
-            if self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_any_press.is_some())
-                && self.allowed(i)
-                && !self.subtree_exiting(i)
-                && !self.subtree_unmounted(i)
-            {
-                let point = self.pointer_event(i, x, y).with_touch(touch);
-                let path = self.tree.nodes[i].path.clone();
-                self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
-            }
+        let matched: Vec<usize> = match self.tree.fresh_input_indices() {
+            Some(indices) => indices.any_press_nodes.iter().rev().copied().filter(|&i| {
+                self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
+            }).collect(),
+            None => (0..self.tree.nodes.len()).rev().filter(|&i| {
+                self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_any_press.is_some())
+                    && self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
+            }).collect(),
+        };
+        for i in matched {
+            let point = self.pointer_event(i, x, y).with_touch(touch);
+            let path = self.tree.nodes[i].path.clone();
+            self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
         }
     }
 
@@ -675,7 +678,7 @@ impl RuntimeCore {
         let _ = primary_paste;
         self.dismiss_help();
         if self.modal_blocking_point(x, y).is_some() { self.pointer.clear_press_clicks(); return; }
-        let hit = self.hit.top_hit(|id, r| self.hit_contains(id, r, x, y)).and_then(|id| self.tree.node_index.get(&id).copied());
+        let hit = self.top_hit_id_at(x, y).and_then(|id| self.tree.node_index.get(&id).copied());
         let middle = button == PointerButton::Middle;
         let target = std::iter::successors(hit, |&i| self.tree.nodes[i].parent)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))

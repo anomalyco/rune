@@ -555,6 +555,7 @@ impl RuntimeCore {
                     for (_, r, _, _) in &mut self.hit.help_hits[help] { *r = shift_rect(*r, step.ddx, step.ddy); }
                     for (_, r, _) in &mut self.hit.drop_hits[drop_r] { *r = shift_rect(*r, step.ddx, step.ddy); }
                 }
+                self.hit.invalidate_grids();
                 let mut layer_end = 0usize;
                 for (d, j) in (node + 1..end).enumerate() {
                     if has_layer && (self.paint.keep.shift[j].flags & SELF_LAYER) != 0 {
