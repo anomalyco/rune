@@ -1,62 +1,131 @@
 //! macOS idle-inhibit backend using IOKit's `IOPMAssertionCreateWithName` /
 //! `IOPMAssertionRelease`.
 //!
-//! Each shown window holding `keep_awake` owns its own `IOPMAssertionID` with type
-//! `kIOPMAssertionTypePreventUserIdleDisplaySleep`; macOS's `powerd` refcounts assertions
-//! across windows and releases them automatically if the process exits.
+//! Each active hold owns its own `IOPMAssertionID` typed by [`KeepAwakeScope`]:
+//! - [`KeepAwakeScope::System`]: `kIOPMAssertionTypePreventUserIdleSystemSleep`
+//!   (`"PreventUserIdleSystemSleep"`), allowing the display to dim, turn off, and lock normally.
+//! - [`KeepAwakeScope::Display`]: `kIOPMAssertionTypePreventUserIdleDisplaySleep`
+//!   (`"PreventUserIdleDisplaySleep"`), preventing both display and system idle sleep.
+//!
+//! macOS's `powerd` refcounts assertions independently by type across the process and releases
+//! them automatically if the process exits.
 
-#![allow(unsafe_code)]
+use super::KeepAwakeScope;
 
-use std::ffi::c_void;
+/// IOKit `kIOPMAssertionTypePreventUserIdleSystemSleep`.
+pub(crate) const K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_SYSTEM_SLEEP: &str =
+    "PreventUserIdleSystemSleep";
+/// IOKit `kIOPMAssertionTypePreventUserIdleDisplaySleep`.
+pub(crate) const K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_DISPLAY_SLEEP: &str =
+    "PreventUserIdleDisplaySleep";
 
-use objc2_core_foundation::CFString;
-
-const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
-const K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_DISPLAY_SLEEP: &str = "PreventUserIdleDisplaySleep";
-
-#[link(name = "IOKit", kind = "framework")]
-unsafe extern "C" {
-    fn IOPMAssertionCreateWithName(
-        assertion_type: *const c_void,
-        assertion_level: u32,
-        assertion_name: *const c_void,
-        assertion_id: *mut u32,
-    ) -> i32;
-    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
-}
-
-/// RAII wrapper around one macOS IOKit display-sleep assertion.
-pub(crate) struct MacGuard {
-    id: Option<u32>,
-}
-
-impl MacGuard {
-    pub(crate) fn acquire(reason: &str) -> Result<Self, String> {
-        let cf_type = CFString::from_str(K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_DISPLAY_SLEEP);
-        let cf_name = CFString::from_str(if reason.is_empty() { "Rune keep awake" } else { reason });
-        let type_ptr: *const c_void = (&*cf_type as *const CFString).cast();
-        let name_ptr: *const c_void = (&*cf_name as *const CFString).cast();
-        let mut id: u32 = 0;
-        // SAFETY: `type_ptr` and `name_ptr` are valid `CFStringRef` pointers live for the call,
-        // and `id` is a valid writable `IOPMAssertionID` out-pointer.
-        let kr = unsafe {
-            IOPMAssertionCreateWithName(type_ptr, K_IOPM_ASSERTION_LEVEL_ON, name_ptr, &mut id)
-        };
-        if kr == 0 {
-            Ok(Self { id: Some(id) })
-        } else {
-            Err(format!("IOPMAssertionCreateWithName failed (IOReturn {kr})"))
-        }
+/// Returns the IOKit assertion type string for `scope`.
+pub(crate) const fn assertion_type(scope: KeepAwakeScope) -> &'static str {
+    match scope {
+        KeepAwakeScope::System => K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_SYSTEM_SLEEP,
+        KeepAwakeScope::Display => K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_DISPLAY_SLEEP,
     }
 }
 
-impl Drop for MacGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            // SAFETY: `id` was returned by `IOPMAssertionCreateWithName` and is released once.
-            unsafe {
-                let _ = IOPMAssertionRelease(id);
+/// Returns the fallback assertion name passed to `IOPMAssertionCreateWithName` when the caller
+/// passes an empty reason string.
+pub(crate) const fn default_reason(scope: KeepAwakeScope) -> &'static str {
+    match scope {
+        KeepAwakeScope::System => "Rune keep system awake",
+        KeepAwakeScope::Display => "Rune keep awake",
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod imp {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use objc2_core_foundation::CFString;
+
+    use super::{KeepAwakeScope, assertion_type, default_reason};
+
+    const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+
+    static SYSTEM_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static DISPLAY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPMAssertionCreateWithName(
+            assertion_type: *const c_void,
+            assertion_level: u32,
+            assertion_name: *const c_void,
+            assertion_id: *mut u32,
+        ) -> i32;
+        fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+    }
+
+    fn counter(scope: KeepAwakeScope) -> &'static AtomicUsize {
+        match scope {
+            KeepAwakeScope::System => &SYSTEM_COUNT,
+            KeepAwakeScope::Display => &DISPLAY_COUNT,
+        }
+    }
+
+    /// RAII wrapper around one macOS IOKit power-management assertion.
+    pub(crate) struct MacGuard {
+        scope: KeepAwakeScope,
+        id: Option<u32>,
+    }
+
+    impl MacGuard {
+        /// Acquires a display-sleep assertion for window-scoped [`super::super::IdleInhibit`].
+        pub(crate) fn acquire(reason: &str) -> Result<Self, String> {
+            Self::acquire_scope(KeepAwakeScope::Display, reason)
+        }
+
+        /// Acquires an IOKit power assertion for `scope` (`System` or `Display`).
+        pub(crate) fn acquire_scope(scope: KeepAwakeScope, reason: &str) -> Result<Self, String> {
+            let cf_type = CFString::from_str(assertion_type(scope));
+            let trimmed = reason.trim();
+            let label = if trimmed.is_empty() { default_reason(scope) } else { trimmed };
+            let cf_name = CFString::from_str(label);
+            let type_ptr: *const c_void = (&*cf_type as *const CFString).cast();
+            let name_ptr: *const c_void = (&*cf_name as *const CFString).cast();
+            let mut id: u32 = 0;
+            // SAFETY: `type_ptr` and `name_ptr` are valid `CFStringRef` pointers live for the call,
+            // and `id` is a valid writable `IOPMAssertionID` out-pointer.
+            let kr = unsafe {
+                IOPMAssertionCreateWithName(type_ptr, K_IOPM_ASSERTION_LEVEL_ON, name_ptr, &mut id)
+            };
+            if kr == 0 {
+                counter(scope).fetch_add(1, Ordering::Relaxed);
+                Ok(Self { scope, id: Some(id) })
+            } else {
+                Err(format!("IOPMAssertionCreateWithName failed (IOReturn {kr})"))
+            }
+        }
+
+        /// Releases the held IOKit assertion immediately (idempotent).
+        pub(crate) fn release(&mut self) {
+            if let Some(id) = self.id.take() {
+                counter(self.scope).fetch_sub(1, Ordering::Relaxed);
+                // SAFETY: `id` was returned by `IOPMAssertionCreateWithName` and is released once.
+                let _kr = unsafe { IOPMAssertionRelease(id) };
             }
         }
     }
+
+    impl Drop for MacGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_counts() -> (usize, usize) {
+        (SYSTEM_COUNT.load(Ordering::Relaxed), DISPLAY_COUNT.load(Ordering::Relaxed))
+    }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use imp::MacGuard;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use imp::active_counts;
