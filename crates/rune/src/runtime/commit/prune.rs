@@ -28,7 +28,7 @@ impl RuntimeCore {
             (false, false, false, false, false, false, false, false, false, false, false, false);
         let (mut ordered, mut above, mut link_help, mut icon_help, mut text_help, mut hover_alone, mut hover_share, mut hover_change, mut group_motion, mut hover_or_press, mut live_pixels, mut disabled) =
             (false, false, false, false, false, false, false, false, false, false, false, false);
-        let mut explicit_cursor = false;
+        let (mut explicit_cursor, mut hover_scale, mut group_scale) = (false, false, false);
         let mut versioned_shape_nodes = std::mem::take(&mut self.tree.versioned_shape_nodes);
         versioned_shape_nodes.clear();
         let mut input_indices = std::mem::take(&mut self.tree.input_indices);
@@ -81,14 +81,16 @@ impl RuntimeCore {
                     explicit_cursor |= Self::is_handlerless_explicit_cursor(n);
                 }
             }
-            let mut vc_group_motion = false;
-            let mut vc_hover_paint = false;
-            let mut vc_press_paint = false;
+            let (mut vc_group_motion, mut vc_hover_paint, mut vc_press_paint, mut vc_scale) = (false, false, false, false);
             if let Some(vc) = n.vis.cold.get() {
                 hover_alone |= vc.hover_alone;
                 hover_share |= vc.hover_share.is_some();
                 vc_group_motion = vc.group_motion.is_some();
                 group_motion |= vc_group_motion;
+                let (hs, gs) = (vc.hover_scale.is_some(), vc.group_scale.is_some());
+                hover_scale |= hs;
+                group_scale |= gs;
+                vc_scale = hs || gs;
                 vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some() || vc.hover_brightness.is_some();
                 vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some() || vc.press_brightness.is_some();
                 live_pixels |= vc.pixels.is_some();
@@ -96,7 +98,7 @@ impl RuntimeCore {
                     versioned_shape_nodes.push(node_idx);
                 }
             }
-            hover_or_press |= n.vis.hover().a > 0.0 || vc_hover_paint || n.vis_flags.hover_group() || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion;
+            hover_or_press |= n.vis.hover().a > 0.0 || vc_hover_paint || n.vis_flags.hover_group() || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion || vc_scale;
             if let Some(tc) = n.text.as_deref().and_then(|t| t.cold.get()) {
                 link_hover |= tc.on_link_hover.is_some();
                 link_help |= tc.links.iter().any(|l| l.help.is_some());
@@ -139,6 +141,8 @@ impl RuntimeCore {
         self.tree.has_hover_share = hover_share;
         self.tree.has_hover_change = hover_change;
         self.tree.has_group_motion = group_motion;
+        self.tree.has_hover_scale = hover_scale;
+        self.tree.has_group_scale = group_scale;
         self.tree.has_hover_or_press_visuals = hover_or_press;
         self.tree.has_live_pixels = live_pixels;
         input_indices.mark_fresh(self.tree.nodes_gen(), &self.tree.nodes);

@@ -108,6 +108,29 @@ impl El {
         self
     }
 
+    /// Grow (or shrink) to `scale` about the centre (or [`Self::origin`]) while the pointer is
+    /// over this element or keyboard focus is visible on it, springing back when it leaves.
+    /// Curves follow [`Self::hover_motion`] (or [`Self::hover_motion_within`]); when unset,
+    /// enter uses `tok::motion::INSTANT` and exit uses `tok::motion::INSTANT_EXIT`.
+    ///
+    /// Composes multiplicatively with [`Self::scale`], [`Self::live_scale`],
+    /// [`Self::group_scale`], and [`Self::press_scale`]. Paint-only with zero view commits;
+    /// layout and hit testing keep the resting size, disabled/inert elements and Reduce Motion
+    /// keep it at rest (`1.0`). `1.0` (or anything not finite or not positive) removes it.
+    ///
+    /// ```
+    /// use rune::el;
+    /// let tile = el().size(120.0, 120.0).hover_scale(1.015);
+    /// # drop(tile);
+    /// ```
+    pub fn hover_scale(mut self, scale: f32) -> Self {
+        let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
+        if s.is_some() || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().hover_scale = s;
+        }
+        self
+    }
+
     /// Shrink to `scale` about the centre while a press on this element is held, as iOS tiles
     /// and buttons do (0.96 to 0.97), springing back on release or when the pointer leaves
     /// (override the down/up curves with [`Self::press_motion`]).
@@ -220,8 +243,32 @@ impl El {
         self
     }
 
-    /// This element's [`Self::group_opacity`], [`Self::group_color`], [`Self::group_fill`], and
-    /// [`Self::group_border`] also show while
+    /// Grow (or shrink) to `scale` about the centre (or [`Self::origin`]) while the nearest
+    /// ancestor [`Self::hover_group`] (or hover owner) is lit, or while keyboard focus is visible
+    /// on or inside this element or its [`Self::group_focus_within`] ancestor. Curves follow
+    /// [`Self::group_motion`], else the nearest hover group's [`Self::hover_motion`] (or
+    /// [`Self::hover_motion_within`]), else `tok::motion::INSTANT` / `INSTANT_EXIT`.
+    ///
+    /// Composes multiplicatively with [`Self::scale`], [`Self::live_scale`],
+    /// [`Self::hover_scale`], and [`Self::press_scale`]. Paint-only with zero view commits;
+    /// layout and hit testing keep the resting size, disabled/inert elements and Reduce Motion
+    /// keep it at rest (`1.0`). `1.0` (or anything not finite or not positive) removes it.
+    ///
+    /// ```
+    /// use rune::{el, row};
+    /// let card = row().hover_group().child(el().size(80.0, 80.0).group_scale(1.03));
+    /// # drop(card);
+    /// ```
+    pub fn group_scale(mut self, scale: f32) -> Self {
+        let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
+        if s.is_some() || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().group_scale = s;
+        }
+        self
+    }
+
+    /// This element's [`Self::group_opacity`], [`Self::group_color`], [`Self::group_fill`],
+    /// [`Self::group_border`], and [`Self::group_scale`] also show while
     /// keyboard focus is on or inside its ancestor keyed `key` (as given to [`Self::key`]), as
     /// CSS `group-focus-visible/<name>` does: a glyph inside a button that shows while the
     /// button has focus, whatever lights the hover group around them. The nearest ancestor

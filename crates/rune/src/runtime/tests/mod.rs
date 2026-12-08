@@ -21,6 +21,7 @@ mod glyph_replay;
 mod group_member;
 mod group_opacity;
 mod hold_layout;
+mod hover_scale;
 mod icon_anim_fps;
 mod icon_playback;
 mod icon_stroke_scale;

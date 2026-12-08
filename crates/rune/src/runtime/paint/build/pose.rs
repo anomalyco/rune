@@ -622,6 +622,50 @@ impl crate::runtime::tracks::MotionState {
     }
 }
 
+/// Product of node `n`'s active element-state scales (`El::press_scale`, `El::hover_scale`, and
+/// `El::group_scale`). Returns `1.0` with zero store lookups when none are set.
+#[inline]
+pub(in crate::runtime) fn interaction_scale(scene: &Scene, n: &Node) -> f32 {
+    let has_press = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
+    let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
+        (c.hover_scale.is_some(), c.group_scale.is_some())
+    });
+    if !has_press && !has_hover && !has_group {
+        return 1.0;
+    }
+    let pk = if has_press { scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
+    let hk = if has_hover { scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
+    let gk = if has_group { scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
+    pk * hk * gk
+}
+
+/// Returns `(current, target, animating)` for node `n`'s composed element-state scales
+/// (`press_scale` × `hover_scale` × `group_scale`), skipping all store lookups when none are set.
+#[inline]
+pub(super) fn interaction_scales(scene: &Scene, n: &Node) -> (f32, f32, bool) {
+    let has_press = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
+    let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
+        (c.hover_scale.is_some(), c.group_scale.is_some())
+    });
+    if !has_press && !has_hover && !has_group {
+        return (1.0, 1.0, false);
+    }
+    let store = scene.store();
+    let sample = |on: bool, prop: rune_motion::Prop<f32>| -> (f32, f32, bool) {
+        if !on {
+            return (1.0, 1.0, false);
+        }
+        let cur = scene.get(n.id, prop).unwrap_or(1.0);
+        let anim = store.is_animating(n.id, prop);
+        let end = if anim { store.target(n.id, prop).unwrap_or(cur) } else { cur };
+        (cur, end, anim)
+    };
+    let (pk, pe, pa) = sample(has_press, P_PRESS_SCALE);
+    let (hk, he, ha) = sample(has_hover, P_HOVER_SCALE);
+    let (gk, ge, ga) = sample(has_group, P_GROUP_SCALE);
+    (pk * hk * gk, pe * he * ge, pa || ha || ga)
+}
+
 /// Whether this node's composed resting scale lands at `1.0` (excluding looping/settling scales
 /// and exiting presence scales), so transient `ScaleMotion::Moving` animations settling to `1.0`
 /// can hold resting grid alignment without jumping on `|sc - 1| <= 1e-5` or `Moving -> Still`.
@@ -632,8 +676,7 @@ pub(super) fn own_scale_lands_at_one(
     phase: rune_motion::Phase,
     own_loop_scaling: bool,
     scale_settling: bool,
-    press_scale_anim: bool,
-    press_k: f32,
+    state_scale_end: f32,
     static_target: f32,
     loop_scale: Option<f32>,
     presence_scales: bool,
@@ -643,7 +686,6 @@ pub(super) fn own_scale_lands_at_one(
     if own_loop_scaling || scale_settling || (presence_scales && matches!(phase, rune_motion::Phase::Exiting { .. })) {
         return false;
     }
-    let press_end = if press_scale_anim { store.target(id, P_PRESS_SCALE).unwrap_or(press_k) } else { press_k };
     let prop_end = if prop_scale_anim {
         store.target(id, prop::SCALE).unwrap_or(presented_scale)
     } else if presence_scales {
@@ -651,7 +693,7 @@ pub(super) fn own_scale_lands_at_one(
     } else {
         presented_scale
     };
-    let rest_k = static_target * press_end * prop_end * loop_scale.unwrap_or(1.0);
+    let rest_k = static_target * state_scale_end * prop_end * loop_scale.unwrap_or(1.0);
     (rest_k - 1.0).abs() <= 1e-5
 }
 

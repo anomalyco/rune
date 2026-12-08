@@ -169,7 +169,7 @@ impl RuntimeCore {
         }
         let mut repaint = self.update_interaction(None);
         for n in &self.tree.nodes {
-            for prop in [P_HOVER, P_GROUP_LIT] {
+            for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE] {
                 if let Some(target) = self.scene.store().target(n.id, prop)
                     && (self.scene.get(n.id, prop) != Some(target)
                         || self.scene.store().is_animating(n.id, prop))

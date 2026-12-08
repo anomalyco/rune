@@ -288,7 +288,7 @@ impl paint_state::PaintState {
         }
         for (j, m) in nodes.iter().enumerate().take(end).skip(i) {
             if m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
-                || m.vis_flags.hover_group() || m.vis.tracks_hover_paint() || m.vis.tracks_press()
+                || m.vis_flags.hover_group() || m.vis.tracks_hover_paint() || m.vis.tracks_hover_scale() || m.vis.tracks_press()
                 || m.input.is_some() || m.sticky.is_some() || m.help.is_some()
                 || m.ime_cursor() || m.window_drag() != crate::el::WindowDrag::None
             {
