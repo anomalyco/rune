@@ -351,7 +351,7 @@ fn custom_measurer_clusters_unicode_tabs_trailing_spaces_and_soft_wrap() {
             h.index
         );
     }
-    let boxes = flow.range_boxes(3, 6);
+    let boxes = flow.range_boxes(3, 6, false);
     assert_eq!(boxes.len(), 1);
     assert_eq!((boxes[0].0.x0, boxes[0].0.x1), (20.0, 30.0));
 

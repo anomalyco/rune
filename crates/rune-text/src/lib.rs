@@ -303,6 +303,7 @@ pub use measure::primary_extents;
 pub use measure::with_families;
 pub use measure::with_fonts;
 pub use measurer::CaretSide;
+pub use measurer::CaretStop;
 #[doc(hidden)]
 pub use measurer::CustomTextLayout;
 pub use measurer::LineEnd;

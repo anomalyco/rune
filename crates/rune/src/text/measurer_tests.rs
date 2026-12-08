@@ -243,7 +243,7 @@ fn custom_measurer_text_edit_click_drag_keys_scroll_placeholder_and_preedit() {
             .child(
                 text_input(&s.empty, style)
                     .key("empty")
-                    .placeholder("type here")
+                    .placeholder("type here", crate::Color::WHITE)
                     .w(120.0)
                     .h(20.0)
                     .on_edit(|st: &mut State| &mut st.empty),

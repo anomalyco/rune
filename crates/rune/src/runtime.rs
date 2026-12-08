@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use parley::Layout;
+#[cfg(test)]
 use parley::editing::Cursor;
 use parley::layout::Affinity;
 use rune_motion::{
