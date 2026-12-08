@@ -580,6 +580,9 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::Selection(_) => "selection".into(),
             Read::FieldSelection(k, _) => format!("field_selection {k}"),
             Read::WindowSize(_) => "window_size".into(),
+            Read::VisibleViewport(_) => "visible_viewport".into(),
+            Read::UnoccludedViewportSize(_) => "unoccluded_viewport_size".into(),
+            Read::KeyboardResizesViewport(_) => "keyboard_resizes_viewport".into(),
             Read::PopupOpen(..) => "popup_menu_fallback_open".into(),
         };
         return eprintln!("rune-miss {key} {why}");
