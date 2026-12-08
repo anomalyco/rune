@@ -197,6 +197,13 @@ pub(in crate::runtime) struct InhCold {
     /// Vertical device-pixel phase in `[-0.5, 0.5)` (1/64 px grid) absorbed from reflow above
     /// stationary rows inside an ancestor scroll viewport (`scroll_drawn::SnapPhase`).
     pub(in crate::runtime) snap_phase: f32,
+    /// Exact unquantized vertical layout-reflow device-pixel phase paired with `snap_phase` on
+    /// the same integer wrap branch, cancelled before 1/64-px quantization in `paint_exact_rect`.
+    pub(in crate::runtime) snap_phase_exact: f64,
+    /// True inside an ancestor scroll viewport until reset by a stuck vertical header, anchored
+    /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
+    /// grid as reflowed subtrees.
+    pub(in crate::runtime) in_scroll: bool,
     /// Nearest scaled snap layer above or here, as an index plus one (0: none).
     pub(in crate::runtime) snap_layer: u32,
     /// The parent's edges, for centring.
@@ -233,6 +240,8 @@ impl InhCold {
         snap_contain: [0.0; 2],
         snap_offset: [0.0; 2],
         snap_phase: 0.0,
+        snap_phase_exact: 0.0,
+        in_scroll: false,
         snap_layer: 0,
         snap_parent: None,
         growth_bottom: None,
@@ -257,6 +266,8 @@ impl InhCold {
         self.snap_contain = o;
         self.snap_offset = [0.0; 2];
         self.snap_phase = 0.0;
+        self.snap_phase_exact = 0.0;
+        self.in_scroll = false;
         self.snap_parent = None;
     }
 }
@@ -328,7 +339,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         for a in [c.fade, c.fade_origin, c.paint_fade, c.paint_fade_origin] {
             hash_f32s(&mut h, &a);
         }
-        h.write_u8(u8::from(c.group_hidden) | (u8::from(c.scale_lands_at_one) << 1));
+        h.write_u8(u8::from(c.group_hidden) | (u8::from(c.scale_lands_at_one) << 1) | (u8::from(c.in_scroll) << 2));
         hash_f32s(&mut h, &c.anchor);
         hash_f32s(&mut h, &c.anchor_to);
         hash_f32s(&mut h, &c.cover);
@@ -337,6 +348,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         hash_f32s(&mut h, &c.snap_contain);
         hash_f32s(&mut h, &c.snap_offset);
         hash_f32s(&mut h, &[c.snap_phase]);
+        h.write_u64(if c.snap_phase_exact == 0.0 { 0 } else { c.snap_phase_exact.to_bits() });
         match c.rounded {
             Some((a, b)) => { h.write_u8(1); hash_f32s(&mut h, &a); hash_f32s(&mut h, &b); }
             None => h.write_u8(0),

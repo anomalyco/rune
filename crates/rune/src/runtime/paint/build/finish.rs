@@ -329,25 +329,26 @@ impl RuntimeCore {
                 let offset = self.stuck_offset(i, p.rect.edges()[3]).unwrap_or(st.offset);
                 let held = self.bottom_offset(i, p.rect.edges()[3]).is_some_and(|b| (offset - b).abs() < 0.5);
                 let exact_f64 = offset + f64::from(st.slack.height());
-                let exact = exact_f64 as f32;
                 let pinned = st.pinned();
-                let (drawn, hold) = st.drawn.draw(exact, st.offset as f32, pinned, s);
+                let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
                 let commit_gen = self.commit.commit_gen();
                 let sample = st.snap_phase.needs_sample(commit_gen, pinned, s).then(|| self.scroll_snap_sample(i));
-                let phase_px = if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
+                let phase_pair = if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
                     (st.held, st.drawn) = (held, hold);
                     match sample {
-                        Some((tail, tail_settled, virtual_before)) => st.snap_phase.step(SnapEvent::Paint {
+                        Some((tail, tail_settled, virtual_before)) => st.snap_phase.step_pair(SnapEvent::Paint {
                             commit_gen, drawn, exact: exact_f64, pinned, tail, tail_settled, virtual_before, scale: s,
                         }),
-                        None => st.snap_phase.step(SnapEvent::Still { drawn, exact: exact_f64 }),
+                        None => st.snap_phase.step_pair(SnapEvent::Still { drawn, exact: exact_f64 }),
                     }
                 } else {
-                    0.0
+                    (0.0, 0.0)
                 };
                 dy -= drawn;
                 next_rigid[1] -= drawn;
-                next_cold.snap_phase = scroll::drawn::wrap_phase_px(f64::from(next_cold.snap_phase) + f64::from(phase_px));
+                next_cold.in_scroll = true;
+                (next_cold.snap_phase, next_cold.snap_phase_exact) =
+                    scroll::drawn::combine_phase_px((next_cold.snap_phase, next_cold.snap_phase_exact), phase_pair);
             }
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);
             if n.scroll_axes.x() && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
@@ -411,6 +412,8 @@ impl RuntimeCore {
                 cover.is_none()
                     && next_rigid == pinh.rigid
                     && next_cold.snap_phase == pcold.snap_phase
+                    && next_cold.snap_phase_exact == pcold.snap_phase_exact
+                    && next_cold.in_scroll == pcold.in_scroll
                     && pixel_snap::frames(&n.vis)
                     && (self.tree.nodes.get(i + 1).is_some_and(|c| c.parent == Some(i))
                         || self.scene.exiting().iter().any(|&eid| {
