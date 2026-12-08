@@ -62,6 +62,8 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
     fn has_on_key_capture(&self) -> bool;
     fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
+    fn has_on_key_up_capture(&self) -> bool;
+    fn on_key_up_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
     fn has_on_focus(&self) -> bool;
     fn on_focus(&mut self, focused: bool, tx: &mut Tx);
     fn has_on_mods(&self) -> bool;
@@ -104,6 +106,7 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) map_pointer: Option<PointerMap<S>>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    pub(crate) on_key_up_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_file_drag: Option<OnFileDrag<S>>,
@@ -130,6 +133,7 @@ impl<S: 'static> RuntimeHooks<S> {
             map_pointer: None,
             on_focus: None,
             on_key_capture: None,
+            on_key_up_capture: None,
             on_mods: None,
             on_visibility: None,
             on_file_drag: None,
@@ -281,6 +285,19 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(f) = self.hooks.on_key_capture else { return false };
+        let state = match &mut self.hooks.playground {
+            Some(playground) => playground.key_state(self.state),
+            None => Some(&mut *self.state),
+        };
+        state.is_some_and(|state| app_call!(f, state, ev, tx))
+    }
+
+    fn has_on_key_up_capture(&self) -> bool {
+        self.hooks.on_key_up_capture.is_some()
+    }
+
+    fn on_key_up_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(f) = self.hooks.on_key_up_capture else { return false };
         let state = match &mut self.hooks.playground {
             Some(playground) => playground.key_state(self.state),
             None => Some(&mut *self.state),

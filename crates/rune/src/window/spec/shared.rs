@@ -27,6 +27,7 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    pub(crate) on_key_up_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
@@ -102,6 +103,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             poll: None,
             on_key: None,
             on_key_capture: None,
+            on_key_up_capture: None,
             on_focus: None,
             on_mods: None,
             on_visibility: None,
@@ -367,6 +369,13 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Intercepts keys before the focused control in this window.
     pub fn on_key_capture(mut self, f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
         self.on_key_capture = Some(f);
+        self
+    }
+
+    /// Observes or intercepts key releases in this window before element dispatch, regardless of
+    /// active modal scope.
+    pub fn on_key_up_capture(mut self, f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
+        self.on_key_up_capture = Some(f);
         self
     }
 

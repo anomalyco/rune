@@ -89,6 +89,15 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Window-wide key-release hook: hears every non-IME key coming up before elements do,
+    /// regardless of active modal scope, mirroring [`App::on_key_capture`]. Return `true` to
+    /// consume the release (use [`Tx::live_only`] when the view need not rebuild); return `false`
+    /// to observe and let normal element `El::on_key_up` dispatch continue.
+    pub fn on_key_up_capture(mut self, f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) -> Self {
+        self.runtime.on_key_up_capture = Some(f);
+        self
+    }
+
     /// Hears the modifier keys held down (Shift, Control, Alt or Option, the logo key) each time
     /// they change, wherever focus is and whether or not anything takes the key, as a web page's
     /// window-level `keydown`/`keyup` for `Alt` hear it; and none held once the window loses

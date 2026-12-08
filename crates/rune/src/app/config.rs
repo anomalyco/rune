@@ -44,6 +44,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) map_pointer: Option<crate::runtime::PointerMap<S>>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_key_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
+    pub(crate) on_key_up_capture: Option<fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_file_drag: Option<OnFileDrag<S>>,
@@ -96,6 +97,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             map_pointer: self.map_pointer.clone(),
             on_focus: self.on_focus,
             on_key_capture: self.on_key_capture,
+            on_key_up_capture: self.on_key_up_capture,
             on_mods: self.on_mods,
             on_visibility: self.on_visibility,
             on_file_drag: self.on_file_drag.clone(),
@@ -134,6 +136,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             map_pointer: None,
             on_focus: None,
             on_key_capture: None,
+            on_key_up_capture: None,
             on_mods: None,
             on_visibility: None,
             on_file_drag: None,
@@ -251,6 +254,7 @@ impl<S: 'static> Runtime<S> {
             map_pointer,
             on_focus,
             on_key_capture,
+            on_key_up_capture,
             on_mods,
             on_visibility,
             on_file_drag,
@@ -284,6 +288,9 @@ impl<S: 'static> Runtime<S> {
         self.hooks.map_pointer = map_pointer;
         self.hooks.on_focus = on_focus;
         self.hooks.on_key_capture = on_key_capture;
+        let has_on_key_up_capture = on_key_up_capture.is_some();
+        self.hooks.on_key_up_capture = on_key_up_capture;
+        self.core_mut().set_has_on_key_up_capture(has_on_key_up_capture);
         self.hooks.on_mods = on_mods;
         let has_on_file_drag = on_file_drag.is_some();
         self.hooks.on_visibility = on_visibility;

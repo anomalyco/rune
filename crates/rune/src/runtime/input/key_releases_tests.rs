@@ -336,3 +336,460 @@ fn physical_handler_consuming_release_clears_held_entry() {
     phys_key(&mut rt, Code::F9, Some(Key::Function(9)), false);
     assert!(rt.state.ups.is_empty());
 }
+
+use crate::el;
+
+fn key_ev(key: crate::Key) -> KeyEvent {
+    KeyEvent { key, mods: Mods::default() }
+}
+
+fn click_key<S: 'static>(rt: &mut Runtime<S>, key: &str) {
+    let (x, y) = rt.find(key).expect("element present");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+}
+
+#[derive(Default)]
+struct ModalPtt {
+    modal_open: bool,
+    second_modal: bool,
+    replace_modal: bool,
+    show_ptt: bool,
+    ptt_handles: bool,
+    modal_handles: bool,
+    root_handles: bool,
+    log: Vec<(&'static str, crate::Key)>,
+}
+
+fn modal_ptt_view(s: &ModalPtt, _: &mut crate::Cx<ModalPtt>) -> El {
+    let mut root = el().key("root").w_full().h_full();
+    if s.root_handles {
+        root = root.on_key_up(|s: &mut ModalPtt, ev, _| {
+            s.log.push(("root", ev.key.clone()));
+            true
+        });
+    }
+    if s.show_ptt {
+        let mut ptt = el().key("ptt").size(40.0, 40.0).focusable(true);
+        if s.ptt_handles {
+            ptt = ptt.on_key_up(|s: &mut ModalPtt, ev, _| {
+                s.log.push(("ptt", ev.key.clone()));
+                true
+            });
+        }
+        root = root.child(ptt);
+    }
+    if s.modal_open && !s.replace_modal {
+        let mut inner = el().key("modal_btn").size(20.0, 20.0).focusable(true);
+        if s.modal_handles {
+            inner = inner.on_key_up(|s: &mut ModalPtt, ev, _| {
+                s.log.push(("modal", ev.key.clone()));
+                true
+            });
+        }
+        root = root.child(
+            el().key("modal1")
+                .absolute(50.0, 50.0)
+                .size(40.0, 40.0)
+                .modal(true, |_: &mut ModalPtt| {})
+                .child(inner),
+        );
+    }
+    if s.second_modal || s.replace_modal {
+        root = root.child(
+            el().key("modal2")
+                .absolute(60.0, 60.0)
+                .size(30.0, 30.0)
+                .modal(true, |_: &mut ModalPtt| {})
+                .child(el().key("modal2_btn").size(15.0, 15.0).focusable(true)),
+        );
+    }
+    root
+}
+
+#[test]
+fn unfocused_key_pressed_before_modal_delivers_release_to_root() {
+    let mut rt = Runtime::new(
+        ModalPtt { root_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_none());
+    // Press F9 while no modal is open and nothing is focused (issue #4348 repro).
+    rt.key(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+    // Open a modal without its own on_key_up handler.
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_some(), "modal must be active");
+    assert!(rt.find("modal1").is_some());
+    // Release F9: window root must still observe it.
+    assert!(rt.key_up(key_ev(crate::Key::Function(9))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, vec![("root", crate::Key::Function(9))]);
+}
+
+#[test]
+fn focused_key_pressed_before_modal_delivers_release_to_press_target_first() {
+    let mut rt = Runtime::new(
+        ModalPtt { show_ptt: true, ptt_handles: true, modal_handles: true, root_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "ptt");
+    rt.key(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_some());
+    click_key(&mut rt, "modal_btn");
+
+    assert!(rt.key_up(key_ev(crate::Key::Function(9))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, vec![("ptt", crate::Key::Function(9))]);
+}
+
+#[test]
+fn key_pressed_after_modal_opens_does_not_leak_outside_modal_scope() {
+    let mut rt = Runtime::new(
+        ModalPtt { modal_open: true, show_ptt: true, ptt_handles: true, root_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_some());
+
+    // Press and release with focus resting on the modal itself.
+    rt.key(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+    rt.key_up(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+    assert!(rt.state.log.is_empty(), "modal-scoped release must not leak to root or ptt");
+
+    // Press and release with focus on a child inside the modal.
+    click_key(&mut rt, "modal_btn");
+    rt.key(key_ev(crate::Key::Text("x".into())));
+    rt.frame(0.0);
+    rt.key_up(key_ev(crate::Key::Text("x".into())));
+    rt.frame(0.0);
+    assert!(rt.state.log.is_empty(), "in-modal child release must not leak to root or ptt");
+}
+
+#[test]
+fn overlapping_in_modal_key_stays_confined_while_pre_modal_key_reaches_origin() {
+    let mut rt = Runtime::new(
+        ModalPtt { show_ptt: true, ptt_handles: true, root_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "ptt");
+    rt.key(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_some());
+    click_key(&mut rt, "modal_btn");
+
+    // New key pressed inside the modal must NOT leak out.
+    rt.key(key_ev(crate::Key::Text("x".into())));
+    rt.frame(0.0);
+    rt.key_up(key_ev(crate::Key::Text("x".into())));
+    rt.frame(0.0);
+    assert!(rt.state.log.is_empty(), "in-modal key must stay inside modal");
+
+    // Original pre-modal F9 release still reaches ptt.
+    rt.key_up(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, vec![("ptt", crate::Key::Function(9))]);
+}
+
+#[test]
+fn normal_modal_key_up_dispatch_inside_modal_scope_is_unchanged() {
+    let mut rt = Runtime::new(
+        ModalPtt { modal_open: true, modal_handles: true, root_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_some());
+    click_key(&mut rt, "modal_btn");
+    rt.key(key_ev(crate::Key::Enter));
+    rt.frame(0.0);
+    rt.key_up(key_ev(crate::Key::Enter));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, vec![("modal", crate::Key::Enter)]);
+}
+
+#[test]
+fn nested_and_replaced_modals_respect_press_time_confinement() {
+    // Nested: F9 pressed in modal1, modal2 opens on top -> release reaches modal1, not root.
+    let mut rt = Runtime::new(
+        ModalPtt { modal_open: true, modal_handles: true, root_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "modal_btn");
+    rt.key(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+
+    rt.update(|s, _| s.second_modal = true);
+    rt.frame(0.0);
+    assert!(rt.find("modal2").is_some());
+    rt.key_up(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, vec![("modal", crate::Key::Function(9))]);
+
+    // Replaced: modal1 closes while modal2 opens in its place -> release must NOT leak to root.
+    let mut rt = Runtime::new(
+        ModalPtt { modal_open: true, root_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "modal_btn");
+    rt.key(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+
+    rt.update(|s, _| s.replace_modal = true);
+    rt.frame(0.0);
+    assert!(rt.find("modal1").is_none() && rt.find("modal2").is_some());
+    rt.key_up(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+    assert!(rt.state.log.is_empty(), "replaced window modal must not leak release to root");
+}
+
+#[test]
+fn unmounted_press_target_before_release_does_not_panic() {
+    // Only the unmounted target had on_key_up: release is dropped cleanly without panic.
+    let mut rt = Runtime::new(
+        ModalPtt { show_ptt: true, ptt_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "ptt");
+    rt.key(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+
+    rt.update(|s, _| {
+        s.show_ptt = false;
+        s.modal_open = true;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("ptt").is_none() && rt.find("modal1").is_some());
+    assert!(!rt.route_key_up(&key_ev(crate::Key::Function(9)), &mut Tx::default()));
+    rt.frame(0.0);
+    assert!(rt.state.log.is_empty());
+
+    // Target unmounts while surviving root ancestor owns on_key_up: root still receives F9.
+    let mut rt = Runtime::new(
+        ModalPtt { show_ptt: true, root_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "ptt");
+    rt.key(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+
+    rt.update(|s, _| {
+        s.show_ptt = false;
+        s.modal_open = true;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("ptt").is_none() && rt.find("modal1").is_some());
+    assert!(rt.key_up(key_ev(crate::Key::Function(9))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, vec![("root", crate::Key::Function(9))]);
+}
+
+#[test]
+fn physical_focus_lost_clears_pre_modal_pressed_keys() {
+    let mut rt = Runtime::new(
+        ModalPtt { show_ptt: true, ptt_handles: true, root_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "ptt");
+    rt.key(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+
+    rt.physical_input(crate::PhysicalInput::FocusLost);
+    rt.frame(0.0);
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_some());
+    rt.key_up(key_ev(crate::Key::Function(9)));
+    rt.frame(0.0);
+    assert!(rt.state.log.is_empty(), "FocusLost clears held pre-modal press origins");
+}
+
+#[test]
+fn app_on_key_up_capture_observes_and_intercepts_across_modal_scope() {
+    #[derive(Default)]
+    struct Cap {
+        modal_open: bool,
+        consume: bool,
+        live_only: bool,
+        log: Vec<(&'static str, crate::Key, Option<String>)>,
+    }
+
+    fn cap_view(s: &Cap, _: &mut crate::Cx<Cap>) -> El {
+        let mut root = el().key("root").w_full().h_full();
+        if s.modal_open {
+            root = root.child(
+                el().key("sheet")
+                    .size(60.0, 60.0)
+                    .modal(true, |_: &mut Cap| {})
+                    .child(
+                        el().key("inside")
+                            .size(20.0, 20.0)
+                            .on_key_up(|s: &mut Cap, ev, tx| {
+                                s.log.push(("modal", ev.key.clone(), tx.window_key().map(str::to_owned)));
+                                true
+                            }),
+                    ),
+            );
+        }
+        root
+    }
+
+    let spec = crate::AppSpec::new("Cap", (120.0, 120.0), Cap::default, cap_view);
+    let mut rt = crate::App::new(spec)
+        .on_key_up_capture(|s, ev, tx| {
+            s.log.push(("capture", ev.key.clone(), tx.window_key().map(str::to_owned)));
+            if s.live_only { tx.live_only(); }
+            s.consume
+        })
+        .headless_runtime((120.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // Even with zero El::on_key_up nodes mounted, on_key_up_capture opts into wants_key_up.
+    assert!(rt.wants_key_up());
+
+    // Capture sees F9 while modal is open and passes through when returning false.
+    rt.update(|s, _| {
+        s.modal_open = true;
+        s.consume = false;
+    });
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_some());
+    assert!(rt.key_up(key_ev(crate::Key::Function(9))));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.log,
+        vec![
+            ("capture", crate::Key::Function(9), Some("main".to_owned())),
+            ("modal", crate::Key::Function(9), Some("main".to_owned())),
+        ]
+    );
+
+    // Returning true consumes the release before modal elements, and honors Tx::live_only().
+    rt.update(|s, _| {
+        s.log.clear();
+        s.consume = true;
+        s.live_only = true;
+    });
+    rt.frame(0.0);
+    let commits_before = rt.stats.commits;
+    assert!(rt.key_up(key_ev(crate::Key::Function(9))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, vec![("capture", crate::Key::Function(9), Some("main".to_owned()))]);
+    assert_eq!(rt.stats.commits, commits_before, "live_only skips view rebuild");
+}
+
+#[test]
+fn shared_window_on_key_up_capture_observes_release_under_modal() {
+    #[derive(Default)]
+    struct SharedCap {
+        log: Vec<(crate::Key, Option<String>)>,
+    }
+
+    fn secondary_view(_: &SharedCap, _: &mut crate::Cx<SharedCap>) -> El {
+        el().w_full().h_full().child(
+            el().key("sheet").size(40.0, 40.0).modal(true, |_: &mut SharedCap| {}),
+        )
+    }
+
+    let spec = crate::SharedWindowSpec::new("aux", "Aux", (100.0, 100.0), secondary_view)
+        .on_key_up_capture(|s, ev, tx| {
+            s.log.push((ev.key.clone(), tx.window_key().map(str::to_owned)));
+            true
+        });
+    let shared = std::rc::Rc::new(crate::runtime::shared_state::SharedState::new(SharedCap::default()));
+    let mut win = crate::runtime::shared_state::HostRuntime::Shared(
+        crate::runtime::shared_state::shared_runtime_for_spec(
+            &spec,
+            std::rc::Rc::clone(&shared),
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+            std::sync::Arc::new(|| {}),
+            None,
+            false,
+        ),
+    );
+    win.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+    assert!(win.core().wants_key_up(), "SharedWindowSpec::on_key_up_capture opts into wants_key_up");
+    assert!(win.core().active_modal().is_some());
+    let mut queued = false;
+    win.with_driver(&mut |core, app| { queued = core.key_up(app, key_ev(crate::Key::Function(9))); });
+    assert!(queued);
+    win.with_driver(&mut |core, app| { core.frame(app, 0.0); });
+    assert_eq!(shared.borrow().log, vec![(crate::Key::Function(9), Some("aux".to_owned()))]);
+}
+
+#[test]
+fn physical_key_release_pairs_even_when_shift_changes_logical_key() {
+    let mut rt = Runtime::new(
+        ModalPtt { show_ptt: true, ptt_handles: true, root_handles: true, ..Default::default() },
+        modal_ptt_view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "ptt");
+    let down = crate::PhysicalInput::Key {
+        key: crate::PhysicalKeyCode::KeyA,
+        mods: Mods::default(),
+        pressed: true,
+        repeat: false,
+        text: Some("a".into()),
+        consumed_mods: Mods::default(),
+    };
+    assert!(rt.physical_then(down, Some(key_ev(crate::Key::Text("a".into()))), None, None));
+    rt.frame(0.0);
+
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_some());
+
+    let shift = Mods { shift: true, ..Mods::default() };
+    let up = crate::PhysicalInput::Key {
+        key: crate::PhysicalKeyCode::KeyA,
+        mods: shift,
+        pressed: false,
+        repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
+    };
+    assert!(rt.physical_then(up, Some(KeyEvent { key: crate::Key::Text("A".into()), mods: shift }), None, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, vec![("ptt", crate::Key::Text("A".into()))]);
+}

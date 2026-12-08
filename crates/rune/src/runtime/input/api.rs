@@ -246,7 +246,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn hears_wheel(&self) -> bool { self.core().hears_wheel() }
     #[inline(always)]
-    pub(crate) fn wants_key_up(&self) -> bool { self.core().wants_key_up() }
+    pub(crate) fn wants_key_up(&self) -> bool { self.core().wants_key_up() || self.hooks.on_key_up_capture.is_some() }
 
     #[inline(always)]
     pub fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time: f64) {
