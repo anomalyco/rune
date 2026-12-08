@@ -1,0 +1,1 @@
+- `render(cpu)`: propagate partial-damage tile flags across overlapping `BackdropBlur` regions in a bounded fixed-point loop across `CpuPainter::paint`, `CpuPainter::recoloured`, and scroll-shifted frames (and include the 1 px bilinear edge border in `region_tiles`), eliminating cascading feedback smear when updating tiles under stacked frosted panels (reported by @Marat, #4370).

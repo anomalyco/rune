@@ -15,6 +15,10 @@ use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
 use super::pool::Pool;
 use super::{NeedsGpu, Report, Scene, Target, damage, raster, scroll};
 
+#[cfg(test)]
+#[path = "painter_tests.rs"]
+mod tests;
+
 /// Rectangles a frame's damage is merged into at most.
 const MAX_RECTS: usize = 8;
 /// Dirty tiles per extra thread: a handful of tiles paints faster on the calling thread than it
@@ -254,40 +258,45 @@ impl CpuPainter {
             (whole(tx, ty, old) && whole(tx, ty, scene.size)).then(|| self.hashes[(ty * ocols + tx) as usize])
         };
         let hash_changed = |t: usize| before(t) != Some(self.next[t]);
-        // A backdrop blur reads every pixel of its region: when any tile there changed, the
-        // whole region paints again (what's under the blur first, then the blur).
+        // A backdrop blur reads every pixel of its region: when any tile there is dirty, the whole
+        // region paints again (what's under the blur first, then the blur), propagated to a fixed
+        // point across overlapping blurs in both paint orders.
         let mut redo = std::mem::take(&mut self.redo);
         redo.clear();
-        redo.resize(self.next.len(), false);
-        for (_, rec) in &bins.blurs {
-            if all || super::bin::region_tiles(rec.region, bins.cols, bins.rows).any(hash_changed) {
-                for t in super::bin::region_tiles(rec.region, bins.cols, bins.rows) { redo[t] = true; }
-            }
+        redo.extend((0..self.next.len()).map(hash_changed));
+        if !all {
+            propagate_blur_damage(bins, &mut redo);
         }
-        let changed = |t: usize| redo[t] || hash_changed(t);
-        let by_hash = (0..self.next.len()).filter(|&t| changed(t)).count();
+        let by_hash = redo.iter().filter(|&&d| d).count();
         // Only a frame that changed many tiles can be a scroll; and a move is kept only when it
         // leaves fewer tiles to paint than the hashes alone do.
         let planning = crate::time::now();
-        let shift = if all || resized || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 })) };
+        let mut shift = if all || resized || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 })) };
         let touched = |s: &scroll::Shift, t: usize| {
             let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
             tx * super::bin::TILE_W < s.rect[2] && (tx + 1) * super::bin::TILE_W > s.rect[0] && ty * super::bin::TILE_H < s.rect[3] && (ty + 1) * super::bin::TILE_H > s.rect[1]
         };
-        // A tile the move touched holds the right pixels only if it moved whole.
-        let dirty = |s: Option<&scroll::Shift>, t: usize| match s {
-            Some(s) if touched(s, t) => bins.quiet[t] || !s.clean[t],
-            _ => changed(t),
-        };
-        let shift = shift.filter(|s| (0..self.next.len()).filter(|&t| dirty(Some(s), t)).count() < by_hash);
+        // A tile the move touched holds the right pixels only if it moved whole; any blur tile
+        // dirtied by the scroll rectangle also expands across overlapping blur regions.
+        let mut shift_dirty = std::mem::take(&mut self.marked);
+        if let Some(s) = &shift {
+            shift_dirty.clear();
+            shift_dirty.extend((0..self.next.len()).map(|t| if touched(s, t) { bins.quiet[t] || !s.clean[t] } else { redo[t] }));
+            propagate_blur_damage(bins, &mut shift_dirty);
+            if shift_dirty.iter().filter(|&&d| d).count() >= by_hash {
+                shift = None;
+            }
+        }
         let moving = crate::time::now();
         if let Some(s) = &shift {
             let movers = (s.clean.iter().filter(|&&c| c).count() / TILES_PER_THREAD).min(self.pool.threads() - 1);
             move_tiles(&Threads { pool: &self.pool, extra: movers }, target, scene.size, bins.cols, &s.clean, s.dy);
         }
         let moved = crate::time::now();
-        self.dirty.extend((0..self.next.len() as u32).filter(|&t| dirty(shift.as_ref(), t as usize)));
+        let dirty_mask = if shift.is_some() { &shift_dirty } else { &redo };
+        self.dirty.extend((0..self.next.len() as u32).filter(|&t| dirty_mask[t as usize]));
         self.redo = redo;
+        self.marked = shift_dirty;
         std::mem::swap(&mut self.hashes, &mut self.next);
         self.size = scene.size;
         self.stride = target.stride;
@@ -385,12 +394,9 @@ impl CpuPainter {
                 for tx in tx0..tx1 { self.marked[(ty * bins.cols + tx) as usize] = true; }
             }
         }
-        // A blur under a changed tile is taken again: its whole region paints.
-        for (_, rec) in &bins.blurs {
-            if super::bin::region_tiles(rec.region, bins.cols, bins.rows).any(|t| self.marked[t]) {
-                for t in super::bin::region_tiles(rec.region, bins.cols, bins.rows) { self.marked[t] = true; }
-            }
-        }
+        // A blur touching a dirty tile repaints its whole region, propagated to a fixed point
+        // across overlapping blurs in both paint orders.
+        propagate_blur_damage(bins, &mut self.marked);
         self.dirty.clear();
         self.dirty.extend((0..tiles as u32).filter(|&t| self.marked[t as usize]));
         for &n in &self.changed {
@@ -410,6 +416,31 @@ impl CpuPainter {
         let rects = damage::rects(&self.dirty, bins.cols, scene.size, MAX_RECTS);
         self.dirty_rects.clone_from(&rects);
         Some(Painted { dirty_tiles: self.dirty.len(), tiles, rects, scrolled: None, hash_ns: super::ns(hashed - start), plan_ns: 0, move_ns: 0, report })
+    }
+}
+
+/// Expands `dirty` to a fixed point across overlapping `BackdropBlur` regions.
+///
+/// Whenever any tile sampled by a blur is dirty (including transitively through another blur
+/// earlier or later in paint order), every tile in that blur's sampled region must repaint from
+/// below so `backdrop::blur` never samples previous-frame post-blur pixels.
+fn propagate_blur_damage(bins: &Bins, dirty: &mut [bool]) {
+    let max_passes = bins.blurs.len().min(dirty.len());
+    for _ in 0..max_passes {
+        let mut expanded = false;
+        for (_, rec) in &bins.blurs {
+            if super::bin::region_tiles(rec.region, bins.cols, bins.rows).any(|t| dirty[t]) {
+                for t in super::bin::region_tiles(rec.region, bins.cols, bins.rows) {
+                    if !dirty[t] {
+                        dirty[t] = true;
+                        expanded = true;
+                    }
+                }
+            }
+        }
+        if !expanded {
+            break;
+        }
     }
 }
 
