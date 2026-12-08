@@ -324,7 +324,7 @@ fn headless_unified_edit_typing_callbacks_cross_file_click_and_escape() {
     let mut rt = mount(app, (640.0, 400.0));
 
     // Enter edit mode on file 0, line 1 ("new").
-    rt.update(|s| {
+    rt.update(|s, _| {
         assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
     });
     settle(&mut rt);
@@ -383,7 +383,7 @@ fn headless_escape_without_handler_stops_edit_and_keeps_changes() {
     app.with_on_edit = false;
     let mut rt = mount(app, (640.0, 240.0));
 
-    rt.update(|s| {
+    rt.update(|s, _| {
         assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
     });
     settle(&mut rt);
@@ -406,7 +406,7 @@ fn headless_split_mode_edits_new_side_only_and_supports_added_single_column() {
     diff.set_mode(DiffMode::Split);
     let mut rt = mount(App::new(diff), (800.0, 360.0));
 
-    rt.update(|s| {
+    rt.update(|s, _| {
         assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
     });
     settle(&mut rt);
@@ -429,7 +429,7 @@ fn headless_split_mode_edits_new_side_only_and_supports_added_single_column() {
     assert_eq!(rt.state.diff.edit_line(), Some(LineRef::new(Side::New, 2)));
 
     // Single-column added file is also editable in split mode.
-    rt.update(|s| {
+    rt.update(|s, _| {
         assert_eq!(s.diff.single_column(1), Some(Side::New));
         assert!(s.diff.start_edit(1, 1, DiffOptions::new()));
     });
@@ -445,7 +445,7 @@ fn headless_on_edit_opt_drops_stale_events_after_exiting_edit_mode() {
     app.stop_on_change = true;
     let mut rt = mount(app, (640.0, 240.0));
 
-    rt.update(|s| {
+    rt.update(|s, _| {
         assert!(s.diff.start_edit(0, 1, DiffOptions::new()));
     });
     settle(&mut rt);
