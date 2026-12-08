@@ -33,6 +33,7 @@ pub mod math;
 pub mod mermaid;
 #[cfg(feature = "markdown")]
 pub mod notes;
+pub mod number_pad;
 mod overlays;
 mod scroll_bar;
 mod scroll_overflow;
@@ -218,6 +219,13 @@ pub use markdown::TaskActiveMark;
 pub use markdown::TextLink;
 #[cfg(feature = "markdown")]
 pub use notes::Note;
+pub use number_pad::{
+    BackspaceHold, DatePadBuffer, DateTimePadBuffer, NumberPad, NumberPadEffect, NumberPadEvent,
+    NumberPadHaptics, NumberPadHoldConfig, NumberPadPhase, NumberPadState, NumericEntryConfig,
+    PadActionPlacement, PadAppearance, PadEntryOutcome, PadKey, StringEditOutcome, TimePadBuffer,
+    apply_pad_key_to_string, date_disabled_digits, date_time_disabled_digits, key_event_to_pad_key,
+    pad_key_to_key_event, time_disabled_digits,
+};
 pub use overlays::combobox::Combobox;
 pub use overlays::combobox::ComboboxEffect;
 pub use overlays::combobox::ComboboxEvent;
