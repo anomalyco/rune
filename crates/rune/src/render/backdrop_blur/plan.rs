@@ -42,6 +42,13 @@ pub(in crate::render) fn pyramid_target_size(have: Option<[u32; 2]>, need: [u32;
     }
 }
 
+/// Returns the hysteresis dimension cap passed to `pyramid_target_size`: keeps pooled packed
+/// pyramids up to `max_dim` (subject to the 4× area shrink rule) so small batch-size oscillations
+/// such as 17 ↔ 16 visible pills do not reallocate both 7-mip chains every frame.
+pub(super) fn pyramid_cap(need: [u32; 2], max_dim: u32) -> [u32; 2] {
+    [max_dim.max(need[0]), max_dim.max(need[1])]
+}
+
 /// Computes the per-batch packed pyramid dimension cap (`STEP`-aligned) and level-0 texel area
 /// ceiling for a `(vw, vh)` viewport and adapter `max_texture_dimension_2d`.
 pub(super) fn pack_area_limit(vw: u32, vh: u32, max_texture_dim: u32) -> (u32, u64) {
@@ -80,7 +87,7 @@ pub(in crate::render) struct Plan {
 /// or returns `None` when its region is empty or non-finite.
 pub(in crate::render) fn plan_region(i: &Instance, viewport: (u32, u32)) -> Option<Plan> {
     let sigma = i.params[0];
-    if !sigma.is_finite() { return None; }
+    if !sigma.is_finite() || !i.rect.iter().all(|v| v.is_finite()) { return None; }
     let (n, share) = levels(sigma, MIPS as usize - 1);
     let reach = sigma.max(0.0).min(SIGMAS[n]) * 3.0 + 2.0;
     let v = [viewport.0 as f32, viewport.1 as f32];
@@ -133,12 +140,48 @@ pub(super) fn tile_level_scissor(
     (gx + lx, gy + ly, lr - lx, lb - ly)
 }
 
+/// Returns `true` when an isolated-layer `BackdropBlur` record's composite scissor stays within
+/// `[0, vw] × [0, vh]`. Inside isolated rotated, blurred, or cached layers (`target.is_some()`),
+/// fragments outside the viewport sample past `plan_region`'s viewport-clamped `align` guard
+/// because `backdrop_composite.wgsl` does not clamp to `u.region`; keeping such records in
+/// singleton batches (`tile_origin == [0, 0]`) avoids cross-tile bleed without modifying WGSL.
+pub(super) fn composite_within_viewport(
+    inst: &Instance,
+    layer_origin: [f32; 2],
+    layer_size: [u32; 2],
+    viewport: (u32, u32),
+) -> bool {
+    let (r, c) = (inst.rect, inst.clip);
+    if !r.iter().all(|v| v.is_finite())
+        || !c.iter().all(|v| v.is_finite())
+        || !layer_origin.iter().all(|v| v.is_finite())
+    {
+        return false;
+    }
+    let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
+    let (x0, y0) = (
+        edge(r[0].max(c[0]).floor(), layer_origin[0], layer_size[0]),
+        edge(r[1].max(c[1]).floor(), layer_origin[1], layer_size[1]),
+    );
+    let (x1, y1) = (
+        edge((r[0] + r[2]).min(c[2]).ceil(), layer_origin[0], layer_size[0]),
+        edge((r[1] + r[3]).min(c[3]).ceil(), layer_origin[1], layer_size[1]),
+    );
+    if x1 <= x0 || y1 <= y0 { return true; }
+    let (sx0, sy0) = (layer_origin[0] + x0 as f32, layer_origin[1] + y0 as f32);
+    let (sx1, sy1) = (layer_origin[0] + x1 as f32, layer_origin[1] + y1 as f32);
+    sx0 >= 0.0 && sy0 >= 0.0 && sx1 <= viewport.0 as f32 && sy1 <= viewport.1 as f32
+}
+
 /// One eligible `KIND_BACKDROP_BLUR` record entering batch planning.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PreparedInput {
     pub at: u32,
     /// `None` for the root frame pass, `Some(layer_idx)` for an isolated layer pass.
     pub target: Option<usize>,
+    /// `false` when the record must stay in its own singleton batch (e.g. an isolated-layer
+    /// composite extending outside the viewport).
+    pub batchable: bool,
     pub plan: Plan,
 }
 
@@ -204,7 +247,13 @@ fn padded_tile(plan: &Plan, pad_left: bool, pad_top: bool) -> ([f32; 2], [u32; 2
     (origin, size)
 }
 
-fn shelf_pack(plans: &[Plan], target_w: u32, max_dim: u32, max_area: u64) -> Option<PackedBatch> {
+fn shelf_pack(
+    plans: &[Plan],
+    target_w: u32,
+    frame_need: [u32; 2],
+    max_dim: u32,
+    max_area: u64,
+) -> Option<PackedBatch> {
     let mut tiles = Vec::with_capacity(plans.len());
     let (mut cx, mut sy, mut sh, mut used_w) = (0u32, 0u32, 0u32, 0u32);
     for plan in plans {
@@ -224,15 +273,24 @@ fn shelf_pack(plans: &[Plan], target_w: u32, max_dim: u32, max_area: u64) -> Opt
         sh = sh.max(size[1]);
     }
     let total_h = sy.checked_add(sh)?;
-    if total_h > max_dim || u64::from(used_w).saturating_mul(u64::from(total_h)) > max_area {
+    let combined_w = used_w.max(frame_need[0]);
+    let combined_h = total_h.max(frame_need[1]);
+    if total_h > max_dim || u64::from(combined_w).saturating_mul(u64::from(combined_h)) > max_area {
         return None;
     }
     Some(PackedBatch { tiles, total_size: [used_w, total_h] })
 }
 
-/// Packs `plans` into disjoint `STEP`-aligned level-0 pyramid tiles within `(max_dim, max_area)`.
-/// A singleton batch keeps its exact unpadded `Plan` geometry with zero guard expansion.
-pub(super) fn pack_batch(plans: &[Plan], max_dim: u32, max_area: u64) -> Option<PackedBatch> {
+/// Packs `plans` into disjoint `STEP`-aligned level-0 pyramid tiles within `(max_dim, max_area)`,
+/// accounting for the shared frame pyramid's existing `frame_need` per-axis envelope so mixed
+/// aspect-ratio batches do not balloon `max_w * max_h`. A singleton batch keeps its exact
+/// unpadded `Plan` geometry with zero guard expansion.
+pub(super) fn pack_batch(
+    plans: &[Plan],
+    frame_need: [u32; 2],
+    max_dim: u32,
+    max_area: u64,
+) -> Option<PackedBatch> {
     if plans.is_empty() { return None; }
     if plans.len() == 1 {
         let p = plans[0];
@@ -241,7 +299,8 @@ pub(super) fn pack_batch(plans: &[Plan], max_dim: u32, max_area: u64) -> Option<
             total_size: p.size,
         });
     }
-    if max_dim < STEP { return None; }
+    let aligned_max = (max_dim / STEP) * STEP;
+    if aligned_max < STEP { return None; }
     let mut max_w = STEP;
     let mut sum_w = 0u32;
     let mut sum_area = 0u64;
@@ -252,23 +311,41 @@ pub(super) fn pack_batch(plans: &[Plan], max_dim: u32, max_area: u64) -> Option<
         sum_w = sum_w.saturating_add(s_left[0]);
         sum_area = sum_area.saturating_add(u64::from(s_left[0]) * u64::from(s_left[1]));
     }
-    if max_w > max_dim { return None; }
-    let sqrt_w = (((sum_area as f64).sqrt().ceil() as u32).next_multiple_of(STEP))
-        .clamp(max_w, max_dim);
-    let candidates = [max_w, sum_w.min(max_dim), sqrt_w];
+    if max_w > aligned_max { return None; }
+    let raw_sqrt = ((sum_area as f64).sqrt().ceil() as u32).min(aligned_max);
+    let sqrt_w = raw_sqrt.next_multiple_of(STEP).clamp(max_w, aligned_max);
+    let frame_w = frame_need[0].clamp(max_w, aligned_max);
+    let candidates = [max_w, sum_w.min(aligned_max), sqrt_w, frame_w];
     let mut best: Option<PackedBatch> = None;
     for (ci, &tw) in candidates.iter().enumerate() {
         if candidates[..ci].contains(&tw) { continue; }
-        let Some(cand) = shelf_pack(plans, tw, max_dim, max_area) else { continue };
-        let key = |b: &PackedBatch| {
-            let [w, h] = b.total_size;
-            (u64::from(w) * u64::from(h), w.max(h))
-        };
-        if best.as_ref().is_none_or(|b| key(&cand) < key(b)) {
+        let Some(cand) = shelf_pack(plans, tw, frame_need, aligned_max, max_area) else { continue };
+        if best.as_ref().is_none_or(|b| is_better_pack(&cand, b, frame_need)) {
             best = Some(cand);
         }
     }
     best
+}
+
+fn is_better_pack(cand: &PackedBatch, best: &PackedBatch, frame_need: [u32; 2]) -> bool {
+    let metrics = |b: &PackedBatch| {
+        let [w, h] = b.total_size;
+        let cw = w.max(frame_need[0]);
+        let ch = h.max(frame_need[1]);
+        let combined = u64::from(cw).saturating_mul(u64::from(ch));
+        let area = u64::from(w).saturating_mul(u64::from(h));
+        let compact = cw <= ch.saturating_mul(4) && ch <= cw.saturating_mul(4);
+        (combined, area, w.max(h), compact)
+    };
+    let (cc, ca, cm, c_ok) = metrics(cand);
+    let (bc, ba, bm, b_ok) = metrics(best);
+    // Prefer a compact (<= 4:1) layout over an extreme 1D strip when within 25% combined area,
+    // avoiding prime-count orientation flips (e.g. 16 square <-> 17 vertical strip).
+    if c_ok != b_ok {
+        if c_ok && cc.saturating_mul(4) <= bc.saturating_mul(5) { return true; }
+        if b_ok && bc.saturating_mul(4) <= cc.saturating_mul(5) { return false; }
+    }
+    (cc, ca, cm) < (bc, ba, bm)
 }
 
 /// NaN-safe half-open axis-aligned rectangle overlap test: returns `true` when any coordinate is
@@ -447,6 +524,13 @@ pub(super) fn plan_batches(
             by_target.push((inp.target, vec![idx]));
         }
     }
+    // Seed the shared pyramid envelope with every record's unavoidable unpadded dimensions so
+    // an earlier narrow batch prefers filling width already required by a later wide record.
+    let mut frame_need = [STEP; 2];
+    for inp in inputs {
+        frame_need[0] = frame_need[0].max(inp.plan.size[0]);
+        frame_need[1] = frame_need[1].max(inp.plan.size[1]);
+    }
     let mut out = Vec::new();
     let mut cand_plans: Vec<Plan> = Vec::new();
     for (_, list) in by_target {
@@ -477,18 +561,22 @@ pub(super) fn plan_batches(
         for pos in 1..list.len() {
             let r = inputs[list[pos]].plan.region;
             let region_px = [r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()];
-            let independent = (pos - batch_start) < MAX_BATCH_MEMBERS
+            let independent = inputs[list[batch_start]].batchable
+                && inputs[list[pos]].batchable
+                && (pos - batch_start) < MAX_BATCH_MEMBERS
                 && (batch_start..pos).all(|g| !gap_touches_region(gaps[g], region_px, instances, &layer_at));
             let next_pack = if independent {
                 cand_plans.clear();
                 cand_plans.extend(list[batch_start..=pos].iter().map(|&i| inputs[i].plan));
-                pack_batch(&cand_plans, max_dim, max_area)
+                pack_batch(&cand_plans, frame_need, max_dim, max_area)
             } else {
                 None
             };
             if let Some(packed) = next_pack {
                 cur_pack = packed;
             } else {
+                frame_need[0] = frame_need[0].max(cur_pack.total_size[0]);
+                frame_need[1] = frame_need[1].max(cur_pack.total_size[1]);
                 out.push(BatchGroup {
                     members: list[batch_start..pos].to_vec(),
                     tiles: cur_pack.tiles,
@@ -502,6 +590,8 @@ pub(super) fn plan_batches(
                 };
             }
         }
+        frame_need[0] = frame_need[0].max(cur_pack.total_size[0]);
+        frame_need[1] = frame_need[1].max(cur_pack.total_size[1]);
         out.push(BatchGroup {
             members: list[batch_start..].to_vec(),
             tiles: cur_pack.tiles,

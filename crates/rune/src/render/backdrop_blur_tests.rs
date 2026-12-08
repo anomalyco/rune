@@ -1,8 +1,8 @@
 use bytemuck::Zeroable;
 
 use super::plan::{
-    LayerStep, MAX_BATCH_MEMBERS, PreparedInput, batch_pyramid_passes, pack_area_limit, pack_batch,
-    plan_batches, tile_level_scissor,
+    LayerStep, MAX_BATCH_MEMBERS, PreparedInput, batch_pyramid_passes, composite_within_viewport,
+    pack_area_limit, pack_batch, plan_batches, pyramid_cap, tile_level_scissor,
 };
 use super::{
     MAX_BACKDROP_BLURS, MIPS, SIGMAS, SLOT, SLOTS, STEP, levels, plan_region, pyramid_target_size,
@@ -43,7 +43,7 @@ fn collect_inputs(instances: &[Instance], viewport: (u32, u32)) -> Vec<PreparedI
         .enumerate()
         .filter_map(|(i, inst)| {
             if inst.params[1] != KIND_BACKDROP_BLUR { return None; }
-            Some(PreparedInput { at: i as u32, target: None, plan: plan_region(inst, viewport)? })
+            Some(PreparedInput { at: i as u32, target: None, batchable: true, plan: plan_region(inst, viewport)? })
         })
         .collect()
 }
@@ -108,6 +108,9 @@ fn plan_region_handles_zero_tiny_huge_negative_nan_and_edges() {
     assert!(plan_region(&blur_inst([2000.0, 2000.0, 20.0, 20.0], 4.0), vp).is_none());
     assert!(plan_region(&blur_inst([10.0, 10.0, 20.0, 20.0], f32::NAN), vp).is_none());
     assert!(plan_region(&blur_inst([f32::NAN, 10.0, 20.0, 20.0], 4.0), vp).is_none());
+    assert!(plan_region(&blur_inst([10.0, f32::NAN, 20.0, 20.0], 4.0), vp).is_none());
+    assert!(plan_region(&blur_inst([10.0, 10.0, f32::NAN, 20.0], 4.0), vp).is_none());
+    assert!(plan_region(&blur_inst([10.0, 10.0, 20.0, f32::INFINITY], 4.0), vp).is_none());
     assert!(plan_region(&blur_inst([10.0, 10.0, 20.0, 20.0], 4.0), (0, 0)).is_none());
 }
 
@@ -350,9 +353,9 @@ fn diagonal_fast_reject_fallback_and_isolated_layer_steps() {
         blur_inst([20.0, 700.0, 60.0, 40.0], 4.0),
     ];
     let inputs = vec![
-        PreparedInput { at: 0, target: None, plan: plan_region(&with_layer[0], vp).unwrap() },
-        PreparedInput { at: 3, target: Some(0), plan: plan_region(&with_layer[3], vp).unwrap() },
-        PreparedInput { at: 5, target: None, plan: plan_region(&with_layer[5], vp).unwrap() },
+        PreparedInput { at: 0, target: None, batchable: true, plan: plan_region(&with_layer[0], vp).unwrap() },
+        PreparedInput { at: 3, target: Some(0), batchable: true, plan: plan_region(&with_layer[3], vp).unwrap() },
+        PreparedInput { at: 5, target: None, batchable: true, plan: plan_region(&with_layer[5], vp).unwrap() },
     ];
     let disjoint_layer = plan_batches(&inputs, &with_layer, &[], true, max_dim, max_area, |b| {
         (b == 1).then_some(LayerStep::Composite { end: 4, bounds: [19.0, 19.0, 81.0, 61.0] })
@@ -386,7 +389,7 @@ fn packed_tiles_and_level_scissors_stay_disjoint_and_guard_bilinear_taps() {
         .iter()
         .map(|&(r, s)| plan_region(&blur_inst(r, s), vp).unwrap())
         .collect();
-    let packed = pack_batch(&plans, 4096, 4096 * 4096).expect("batch fits");
+    let packed = pack_batch(&plans, [STEP, STEP], 4096, 4096 * 4096).expect("batch fits");
     // Simulate a larger pooled pyramid from hysteresis slack.
     let pyramid_size = [packed.total_size[0] + STEP, packed.total_size[1] + STEP];
 
@@ -481,6 +484,135 @@ fn pack_limits_and_max_batch_members_split_gracefully() {
     assert_eq!(groups.len(), 2);
     assert_eq!(groups[0].members.len(), MAX_BATCH_MEMBERS);
     assert_eq!(groups[1].members.len(), 5);
+}
+
+#[test]
+fn isolated_layer_blur_extending_past_viewport_stays_singleton() {
+    let vp = (400, 300);
+    let layer_origin = [-100.0, 0.0];
+    let layer_size = [500, 300];
+    let (max_dim, max_area) = pack_area_limit(vp.0, vp.1, 4096);
+
+    // Tile A sits inside the viewport; Tile B starts at x = -40 inside a shifted isolated layer.
+    // Because backdrop_composite.wgsl does not clamp to u.region, B must stay singleton so
+    // fragments like screen.x = -39.5 cannot sample past the guard band into Tile A.
+    let blur_a = blur_inst([200.0, 40.0, 80.0, 60.0], 6.0);
+    let blur_b = blur_inst([-40.0, 40.0, 80.0, 60.0], 6.0);
+    assert!(composite_within_viewport(&blur_a, layer_origin, layer_size, vp));
+    assert!(!composite_within_viewport(&blur_b, layer_origin, layer_size, vp));
+
+    let insts = [blur_a, blur_b];
+    let inputs = vec![
+        PreparedInput {
+            at: 0,
+            target: Some(0),
+            batchable: composite_within_viewport(&blur_a, layer_origin, layer_size, vp),
+            plan: plan_region(&blur_a, vp).unwrap(),
+        },
+        PreparedInput {
+            at: 1,
+            target: Some(0),
+            batchable: composite_within_viewport(&blur_b, layer_origin, layer_size, vp),
+            plan: plan_region(&blur_b, vp).unwrap(),
+        },
+    ];
+    let groups = plan_batches(&inputs, &insts, &[], true, max_dim, max_area, |_| None);
+    assert_eq!(groups.len(), 2, "overhanging isolated-layer blur must stay unbatched");
+    assert_eq!(groups[0].tiles[0].tile_origin, [0, 0]);
+    assert_eq!(groups[1].tiles[0].tile_origin, [0, 0]);
+
+    // Right overhang and non-finite clip are also rejected; clipping back inside [0, vp] allows batching.
+    let right_over = blur_inst([360.0, 40.0, 80.0, 60.0], 6.0);
+    assert!(!composite_within_viewport(&right_over, [0.0, 0.0], [500, 300], vp));
+    let mut nan_clip = blur_a;
+    nan_clip.clip[0] = f32::NAN;
+    assert!(!composite_within_viewport(&nan_clip, layer_origin, layer_size, vp));
+    let mut clipped_in = blur_b;
+    clipped_in.clip = [0.0, 0.0, 400.0, 300.0];
+    assert!(composite_within_viewport(&clipped_in, layer_origin, layer_size, vp));
+
+    // Two disjoint blurs both inside [0, vp] in the same shifted layer still batch into one split.
+    let blur_in = blur_inst([10.0, 40.0, 60.0, 60.0], 6.0);
+    let in_insts = [blur_a, blur_in];
+    let in_inputs = vec![
+        PreparedInput { at: 0, target: Some(0), batchable: true, plan: plan_region(&blur_a, vp).unwrap() },
+        PreparedInput { at: 1, target: Some(0), batchable: true, plan: plan_region(&blur_in, vp).unwrap() },
+    ];
+    assert_eq!(plan_batches(&in_inputs, &in_insts, &[], true, max_dim, max_area, |_| None).len(), 1);
+}
+
+#[test]
+fn pyramid_hysteresis_keeps_17_to_16_pills_and_caps_mixed_aspect_area() {
+    // 1. Small viewport where 17 packed 64x64 pills exceed base_cap: toggling 17 <-> 16 must keep
+    //    the existing pooled pyramid instead of reallocating every frame.
+    let vp_small = (320, 320); // base_cap = [256, 256]
+    let (max_dim, max_area) = pack_area_limit(vp_small.0, vp_small.1, 4096);
+    let make_pills = |count: usize| -> [u32; 2] {
+        let plans: Vec<_> = (0..count)
+            .map(|i| {
+                let x = (i % 5) as f32 * 60.0;
+                let y = (i / 5) as f32 * 60.0;
+                plan_region(&blur_inst([x, y, 20.0, 20.0], 1.5), vp_small).unwrap()
+            })
+            .collect();
+        pack_batch(&plans, [STEP, STEP], max_dim, max_area).unwrap().total_size
+    };
+    let need_17 = make_pills(17);
+    let need_16 = make_pills(16);
+    assert_eq!(need_17, [320, 256], "17 pills exceed base_cap [256, 256] without flipping to a 17:1 strip");
+    assert_eq!(need_16, [256, 256]);
+    let alloc_17 = pyramid_target_size(None, need_17, pyramid_cap(need_17, max_dim));
+    let after_16 = pyramid_target_size(Some(alloc_17), need_16, pyramid_cap(need_16, max_dim));
+    assert_eq!(after_16, alloc_17, "17 -> 16 shrink within 4x area must not reallocate");
+    let after_17 = pyramid_target_size(Some(after_16), need_17, pyramid_cap(need_17, max_dim));
+    assert_eq!(after_17, alloc_17, "16 -> 17 growth back must keep same allocation");
+    // Dropping all the way to 1 pill (> 4x area hysteresis) still shrinks directly to STEP x STEP.
+    let after_1 = pyramid_target_size(Some(alloc_17), [STEP, STEP], pyramid_cap([STEP, STEP], max_dim));
+    assert_eq!(after_1, [STEP, STEP]);
+
+    // 2. Mixed-aspect frame (31 small pills + one wide blur separated by an effect barrier):
+    //    combined per-axis max_w * max_h must stay within max_area rather than allocating 960x1984.
+    let vp_big = (1920, 1152);
+    let (big_dim, big_area) = pack_area_limit(vp_big.0, vp_big.1, 4096);
+    let mut insts = Vec::new();
+    for i in 0..31 {
+        let x = (i % 8) as f32 * 220.0;
+        let y = (i / 8) as f32 * 220.0;
+        insts.push(blur_inst([x, y, 20.0, 20.0], 1.5));
+    }
+    insts.push(effect_inst([0.0, 0.0, 10.0, 10.0], false));
+    insts.push(blur_inst([0.0, 0.0, 1900.0, 1100.0], 8.0));
+    let inputs = collect_inputs(&insts, vp_big);
+    let groups = plan_batches(&inputs, &insts, &[], true, big_dim, big_area, |_| None);
+    let mut combined = [STEP; 2];
+    for g in &groups {
+        combined[0] = combined[0].max(g.total_size[0]);
+        combined[1] = combined[1].max(g.total_size[1]);
+    }
+    assert!(
+        u64::from(combined[0]) * u64::from(combined[1]) <= big_area,
+        "combined pyramid {combined:?} exceeded budget {big_area}",
+    );
+    assert_eq!(combined[1], inputs.last().unwrap().plan.size[1], "pills fill wide blur width instead of tall stack");
+
+    // Tight combined budget splits narrow batch instead of letting max_w * max_h explode.
+    let tight_insts = [
+        blur_inst([0.0, 0.0, 1000.0, 300.0], 4.0),
+        blur_inst([0.0, 700.0, 1000.0, 300.0], 4.0),
+        effect_inst([0.0, 0.0, 10.0, 10.0], false),
+        blur_inst([0.0, 0.0, 1900.0, 300.0], 4.0),
+    ];
+    let tight_inputs = collect_inputs(&tight_insts, vp_big);
+    let tight_budget = 960u64 * 192;
+    let tight_groups = plan_batches(&tight_inputs, &tight_insts, &[], true, big_dim, tight_budget, |_| None);
+    assert_eq!(tight_groups.len(), 3, "combined area budget prevents stacking past max_w * max_h");
+
+    // 3. Synthetic near-u32::MAX max_dim must not panic in next_multiple_of(STEP).
+    let two = [
+        plan_region(&blur_inst([0.0, 0.0, 20.0, 20.0], 1.5), vp_small).unwrap(),
+        plan_region(&blur_inst([200.0, 200.0, 20.0, 20.0], 1.5), vp_small).unwrap(),
+    ];
+    assert!(pack_batch(&two, [STEP, STEP], u32::MAX, u64::MAX).is_some());
 }
 
 #[test]

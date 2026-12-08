@@ -501,7 +501,14 @@ impl Renderer {
             if i.kind() != Some(Kind::BackdropBlur) { continue; }
             let Some((target, _)) = self.effect_target(*at) else { continue };
             let Some(plan) = plan_region(i, (vw, vh)) else { continue };
-            inputs.push(plan::PreparedInput { at: *at, target, plan });
+            let batchable = match target {
+                None => true,
+                Some(_) => {
+                    let (origin, size) = self.target_frame(target);
+                    plan::composite_within_viewport(i, origin, size, (vw, vh))
+                }
+            };
+            inputs.push(plan::PreparedInput { at: *at, target, batchable, plan });
         }
         let mut surface_positions = self
             .backdrop_blur
@@ -562,10 +569,7 @@ impl Renderer {
             need[0] = need[0].max(g.total_size[0]);
             need[1] = need[1].max(g.total_size[1]);
         }
-        // The window plus the most an aligned origin can sit before it, expanded if a small
-        // viewport's packed tiles round above the single-record cap.
-        let base_cap = [vw, vh].map(|v| (v.div_ceil(2) + STEP).next_multiple_of(STEP));
-        let cap = [base_cap[0].max(need[0]), base_cap[1].max(need[1])];
+        let cap = plan::pyramid_cap(need, max_dim);
         let _retention = blur.pyramid_retention.step(pass::BackdropRetentionEvent::Used);
         blur.ensure_pyramid(device, need, cap);
         let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else {
