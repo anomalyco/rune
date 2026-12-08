@@ -24,6 +24,10 @@ pub enum GesturePhase {
     #[default]
     Moved,
     /// The fingers lifted or the system cancelled the gesture. Its delta is often zero.
+    ///
+    /// When the system cancelled the gesture rather than the fingers lifting, `cancelled` is
+    /// `true` on [`WheelEvent::cancelled`], [`MagnifyEvent::cancelled`], or
+    /// [`RotateEvent::cancelled`].
     Ended,
 }
 
@@ -41,6 +45,9 @@ pub struct WheelEvent {
     pub y: f32,
     pub mods: Mods,
     pub phase: GesturePhase,
+    /// The system cancelled the gesture rather than the user lifting their fingers (paired with
+    /// [`GesturePhase::Ended`]). Defaults to `false`.
+    pub cancelled: bool,
     /// The content is coasting after the fingers lifted (macOS momentum).
     pub momentum: bool,
     /// Point-precise deltas (a trackpad or a free-spinning wheel), rather than the line steps of
@@ -86,6 +93,17 @@ impl WheelEvent {
     pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
     pub fn mods(mut self, mods: Mods) -> Self { self.mods = mods; self }
     pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
+    /// Marks this gesture's terminal event as system-cancelled (`WheelEvent::cancelled`) rather
+    /// than a normal user lift.
+    ///
+    /// ```
+    /// use rune::{GesturePhase, WheelEvent};
+    ///
+    /// let ev = WheelEvent::new(0.0, 0.0).phase(GesturePhase::Ended).cancelled(true);
+    /// assert!(ev.cancelled);
+    /// assert!(!WheelEvent::new(0.0, 0.0).phase(GesturePhase::Ended).cancelled);
+    /// ```
+    pub fn cancelled(mut self, cancelled: bool) -> Self { self.cancelled = cancelled; self }
     /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), such as macOS
     /// trackpad inertia.
     ///
@@ -168,6 +186,9 @@ pub struct MagnifyEvent {
     pub x: f32,
     pub y: f32,
     pub phase: GesturePhase,
+    /// The system cancelled the pinch rather than the user lifting their fingers (paired with
+    /// [`GesturePhase::Ended`]). Defaults to `false`.
+    pub cancelled: bool,
     /// It came from Ctrl + wheel (a mouse wheel, or a two-finger scroll with Ctrl held), not a
     /// pinch gesture. For line-delta wheel notches, `delta` is `1.2^ticks - 1` (+0.2 per forward
     /// notch, independent of OS scroll-lines settings, matching Chromium); for pixel-precise
@@ -181,6 +202,17 @@ impl MagnifyEvent {
     pub fn new(delta: f32) -> Self { Self { delta, ..Self::default() } }
     pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
     pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
+    /// Marks this pinch's terminal event as system-cancelled (`MagnifyEvent::cancelled`) rather
+    /// than a normal user lift.
+    ///
+    /// ```
+    /// use rune::{GesturePhase, MagnifyEvent};
+    ///
+    /// let ev = MagnifyEvent::new(0.0).phase(GesturePhase::Ended).cancelled(true);
+    /// assert!(ev.cancelled);
+    /// assert!(!MagnifyEvent::new(0.0).phase(GesturePhase::Ended).cancelled);
+    /// ```
+    pub fn cancelled(mut self, cancelled: bool) -> Self { self.cancelled = cancelled; self }
     /// Marks this event as coming from Ctrl + wheel (`MagnifyEvent::wheel`) rather than a
     /// trackpad or touchscreen pinch gesture.
     ///
@@ -203,12 +235,26 @@ pub struct RotateEvent {
     pub x: f32,
     pub y: f32,
     pub phase: GesturePhase,
+    /// The system cancelled the rotation rather than the user lifting their fingers (paired with
+    /// [`GesturePhase::Ended`]). Defaults to `false`.
+    pub cancelled: bool,
 }
 
 impl RotateEvent {
     pub fn new(degrees: f32) -> Self { Self { degrees, ..Self::default() } }
     pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
     pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
+    /// Marks this rotation's terminal event as system-cancelled (`RotateEvent::cancelled`) rather
+    /// than a normal user lift.
+    ///
+    /// ```
+    /// use rune::{GesturePhase, RotateEvent};
+    ///
+    /// let ev = RotateEvent::new(0.0).phase(GesturePhase::Ended).cancelled(true);
+    /// assert!(ev.cancelled);
+    /// assert!(!RotateEvent::new(0.0).phase(GesturePhase::Ended).cancelled);
+    /// ```
+    pub fn cancelled(mut self, cancelled: bool) -> Self { self.cancelled = cancelled; self }
 }
 
 /// A mouse button. Only `Primary` reaches `on_press` and `on_drag` unless an element opts in to

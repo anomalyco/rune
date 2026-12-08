@@ -74,12 +74,8 @@ pub(crate) fn pointer_button(button: MouseButton) -> crate::PointerButton {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn gesture_phase(phase: TouchPhase) -> crate::GesturePhase {
-    match phase {
-        TouchPhase::Started => crate::GesturePhase::Began,
-        TouchPhase::Moved => crate::GesturePhase::Moved,
-        TouchPhase::Ended | TouchPhase::Cancelled => crate::GesturePhase::Ended,
-    }
+pub(super) fn gesture_step(phase: TouchPhase) -> (crate::GesturePhase, bool) {
+    crate::input::host_events::gesture_step(phase)
 }
 
 /// Hands a winit touch (a finger, or a pen where the system reports it as one) to the runtime

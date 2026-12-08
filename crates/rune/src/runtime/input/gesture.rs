@@ -90,7 +90,7 @@ impl RuntimeCore {
                 self.wheel_scroll_for(gesture, ev, phased, start);
             }
         }
-        if ev.phase == GesturePhase::Ended { self.wheel_ended(); }
+        if ev.phase == GesturePhase::Ended { if ev.cancelled { self.wheel_cancelled(); } else { self.wheel_ended(); } }
     }
 
     /// Dismisses an active modal ([`crate::El::modal_wheel_outside`]) or non-modal scrim

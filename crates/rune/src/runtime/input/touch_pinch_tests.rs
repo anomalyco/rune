@@ -409,6 +409,7 @@ fn third_finger_during_pinch_is_ignored_without_flicker_or_jump() {
 
     let phases: Vec<_> = rt.state.magnifies.iter().map(|e| e.phase).collect();
     assert_eq!(phases, [GesturePhase::Began, GesturePhase::Moved, GesturePhase::Moved, GesturePhase::Ended]);
+    assert!(rt.state.magnifies.iter().all(|e| !e.cancelled), "normal lift after ignored extra finger cancel must not mark pinch cancelled");
     assert!(approx(rt.state.magnifies[2].delta, 150.0 / 100.0 - 1.0));
 }
 
@@ -427,6 +428,7 @@ fn cancelled_finger_during_pinch_emits_ended_once_and_cleanly_exits() {
     assert_eq!(rt.state.magnifies.len(), 3);
     let ended = rt.state.magnifies[2];
     assert_eq!(ended.phase, GesturePhase::Ended);
+    assert!(ended.cancelled, "cancelled finger must set MagnifyEvent::cancelled");
     assert_eq!(ended.delta, 0.0);
     assert!(approx(ended.x, 100.0) && approx(ended.y, 100.0), "cancel keeps last valid midpoint: {ended:?}");
     assert_eq!(rt.state.taps, 0);

@@ -130,17 +130,17 @@ impl OverlayCore {
             Input::Wheel(wheel) => {
                 if !self.native_surface_wheel(app, wheel) { return; }
             }
-            Input::Pinch { delta, phase } => {
+            Input::Pinch { delta, phase, cancelled } => {
                 if self.pointer_owner.is_injected() { return; }
-                if crate::input::host_events::magnify(app.rt_mut(), delta, phase) {
+                if crate::input::host_events::magnify(app.rt_mut(), delta, phase, cancelled) {
                     self.dirty = true;
                     self.release_frame_hold();
                 }
                 return;
             }
-            Input::Rotate { degrees, phase } => {
+            Input::Rotate { degrees, phase, cancelled } => {
                 if self.pointer_owner.is_injected() { return; }
-                if crate::input::host_events::rotate(app.rt_mut(), degrees, phase) {
+                if crate::input::host_events::rotate(app.rt_mut(), degrees, phase, cancelled) {
                     self.dirty = true;
                     self.release_frame_hold();
                 }

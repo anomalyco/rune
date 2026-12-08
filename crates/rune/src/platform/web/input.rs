@@ -722,10 +722,9 @@ impl Running {
                 // Browsers give WheelEvent no gesture phase (always Moved), matching unphased
                 // desktop mouse wheels so WheelLock uses its idle timeout.
                 let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
-                let input = crate::input::host_events::web_mouse_wheel_input(
-                    *delta,
-                    crate::input::host_events::gesture_phase(*phase),
-                    scale,
+                let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
+                let input = crate::input::host_events::web_mouse_wheel_input_with_cancel(
+                    *delta, phase, cancelled, scale,
                     crate::window::map_mods(self.input.mods),
                     self.input.is_mac,
                     points,
