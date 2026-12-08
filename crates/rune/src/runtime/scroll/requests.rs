@@ -46,6 +46,10 @@ pub(crate) struct ScrollTables {
     wheel_curve: crate::WheelCurve,
     /// Optional override for window points scrolled per mouse-wheel line/notch (`None` = platform default).
     wheel_line: Option<f32>,
+    /// Active `Tx::forward_wheel_to` target bound to its gesture `Attempt`, so follow-up deltas
+    /// (including after a zero-delta `Began`, diagonal slop, edge reversal, or mouse drift past
+    /// `RUN_SLOP`) keep resolving from the forwarded viewport instead of `(ev.x, ev.y)`.
+    wheel_forward: Option<(Attempt, NodeId)>,
     /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
     pub(in crate::runtime) snap_scratch: super::drawn::SnapScratch,
 }
@@ -69,6 +73,7 @@ impl ScrollTables {
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
+            wheel_forward: None,
             snap_scratch: Default::default(),
         }
     }
@@ -173,6 +178,26 @@ impl ScrollTables {
     #[inline]
     pub(in crate::runtime) fn set_wheel_owner(&mut self, gesture: Attempt, owner: scroll_x::WheelOwner) {
         self.wheel_lock.set_owner(gesture, owner);
+    }
+
+    /// Active `Tx::forward_wheel_to` target bound to `gesture`, if any.
+    #[inline]
+    pub(in crate::runtime) fn wheel_forward_of(&self, gesture: Attempt) -> Option<NodeId> {
+        self.wheel_forward.and_then(|(g, id)| (g == gesture).then_some(id))
+    }
+
+    /// Binds `gesture`'s scroll routing to viewport node `id` (`Tx::forward_wheel_to`).
+    #[inline]
+    pub(in crate::runtime) fn set_wheel_forward(&mut self, gesture: Attempt, id: NodeId) {
+        self.wheel_forward = Some((gesture, id));
+    }
+
+    /// Clears any `Tx::forward_wheel_to` target bound to `gesture`.
+    #[inline]
+    pub(in crate::runtime) fn clear_wheel_forward(&mut self, gesture: Attempt) {
+        if self.wheel_forward.is_some_and(|(g, _)| g == gesture) {
+            self.wheel_forward = None;
+        }
     }
 
     #[inline]

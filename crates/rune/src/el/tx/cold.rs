@@ -318,6 +318,9 @@ tx_cold_fields! {
             drop_desc_set: Option<Option<crate::el::DropDescription>>,
             /// `Tx::drag_repeat_after`.
             drag_repeat_after: Option<std::time::Duration>,
+            /// `Tx::forward_wheel_to` and `Tx::release_wheel_owner`: per-call routing override
+            /// consumed immediately after the `on_wheel` handler returns.
+            wheel_route: Option<crate::input::canvas_input::WheelRoute>,
             /// `Tx::link_rect`.
             link_rect: Option<[f32; 4]>,
             /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).

@@ -7,6 +7,8 @@ use crate::machine::Attempt;
 use crate::runtime::scroll_x::WheelOwner;
 use crate::{GesturePhase, MagnifyEvent, PointerButton, RotateEvent, WheelEvent};
 
+mod wheel;
+
 /// A trackpad gesture or extra mouse button press at a window point, queued for the handlers under it.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::runtime) enum Gesture {
@@ -96,7 +98,8 @@ impl RuntimeCore {
     /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
     pub(super) fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
         if ev.momentum { return false; }
-        let owner_allows = matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. })
+        let owner_allows = (matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. })
+            && !(phased && self.scroll.wheel_forward_of(gesture).is_some()))
             || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
         if !owner_allows { return false; }
         let target = if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
@@ -117,6 +120,7 @@ impl RuntimeCore {
             self.scroll.set_wheel_owner(gesture, WheelOwner::default());
             self.scroll.end_wheel_vertical();
         }
+        self.scroll.clear_wheel_forward(gesture);
         match &target {
             action::WheelRepostTarget::Modal { modal, .. } => {
                 if !self.frame.queue.iter().any(|a| matches!(a, Action::Dismiss(p) if p == modal)) {
@@ -151,86 +155,6 @@ impl RuntimeCore {
             self.end_exit_mask();
         }
         self.run_wheel(app, repost.gesture, None, repost.ev, repost.phased, one)
-    }
-
-    /// Queues `ev` for the `on_wheel` handlers it may go to (None), or leaves it to scrolling now,
-    /// with where its chain starts when that was already found on the way.
-    fn offer_wheel(&mut self, gesture: Attempt, ev: WheelEvent) -> Option<WheelStart> {
-        // A delta queued this frame may yet be taken: later ones wait their turn behind it.
-        let pending = self.wheel_queued(Some(gesture));
-        let (scrolls, handled) = match self.scroll.wheel_owner() {
-            WheelOwner::Vertical | WheelOwner::Horizontal(_) => (true, false),
-            WheelOwner::Handler(_) => (false, true),
-            WheelOwner::Unpicked { .. } => (false, false),
-        };
-        if scrolls && !pending { return Some(WheelStart::Unknown); }
-        let start = if handled { WheelStart::Unknown } else { WheelStart::At(self.chain_start(ev.x, ev.y)) };
-        let chain = match start { WheelStart::At(s) => Some(self.gesture_chain_from(s, |g| g.wheel.is_some())), WheelStart::Unknown => None };
-        if chain.as_ref().is_some_and(Vec::is_empty) && !handled && !pending { return Some(start); }
-        let phased = self.scroll.wheel_phased();
-        self.frame.queue.push(Action::Wheel { gesture, chain, ev, phased });
-        None
-    }
-
-    /// A queued wheel delta: the handler holding its gesture hears it, else each handler
-    /// under the pointer until one takes it, else it scrolls. If the owning handler declines
-    /// (returns false) or goes away, the delta bubbles to outer handlers and then scrolls as
-    /// usual. Each queued delta keeps its own gesture's turn and axis policy, so one queued
-    /// before a newer gesture began still reaches the owner its own gesture picked.
-    pub(in crate::runtime) fn run_wheel(&mut self, app: &mut dyn AppDriver, gesture: Attempt, chain: Option<Vec<String>>, ev: WheelEvent, phased: bool, tx: &mut Tx) -> bool {
-        self.scroll.sync_wheel_gesture(gesture);
-        let mut taken = false;
-        match self.scroll.wheel_owner_of(gesture).cloned() {
-            Some(WheelOwner::Handler(path)) => {
-                match self.call_wheel(app, &path, ev, tx) {
-                    Some(true) => taken = true,
-                    result => {
-                        self.scroll.set_wheel_owner(gesture, WheelOwner::default());
-                        let rest = if result.is_some() {
-                            let parent = self.live_index(&path).and_then(|i| self.tree.nodes[i].parent);
-                            self.gesture_chain_from(parent, |g| g.wheel.is_some())
-                        } else {
-                            self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some())
-                        };
-                        for next in rest {
-                            if self.call_wheel(app, &next, ev, tx) == Some(true) {
-                                self.scroll.set_wheel_owner(gesture, WheelOwner::Handler(next));
-                                taken = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            Some(WheelOwner::Unpicked { .. }) => {
-                let chain = chain.unwrap_or_else(|| self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some()));
-                for path in chain {
-                    if self.call_wheel(app, &path, ev, tx) == Some(true) {
-                        self.scroll.set_wheel_owner(gesture, WheelOwner::Handler(path));
-                        taken = true;
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-        if !taken {
-            if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
-            if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
-            if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) { self.set_trackpad_momentum(on); }
-            // Queued from an earlier frame: what lies under the pointer may have moved since.
-            self.wheel_scroll_for(gesture, ev, phased, WheelStart::Unknown);
-        } else if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() { self.trackpad_ended(self.now_clock()); }
-        taken
-    }
-
-    /// Element `path`'s `on_wheel` on `ev`, in its own points; None when it's gone.
-    fn call_wheel(&mut self, app: &mut dyn AppDriver, path: &str, ev: WheelEvent, tx: &mut Tx) -> Option<bool> {
-        let (i, f) = self.gesture_handler(path, |g| g.wheel.clone())?;
-        let [x, y] = self.to_local(i, ev.x, ev.y);
-        let took = Tx::took(f(app.states(), WheelEvent { x, y, ..ev }, tx), tx);
-        if took && self.is_node_local_only(i) { tx.local_only = true; }
-        Some(took)
     }
 
     /// Handler-only two-finger touchscreen pan (`WheelEvent::touch == true`): locked to its
@@ -485,7 +409,7 @@ impl RuntimeCore {
         match gesture {
             Gesture::TouchWheel(ev) => {
                 return self.run_phased_gesture(app, PhasedChannel::TouchWheel, ev.phase, &chain, tx, |rt, app, path, tx| {
-                    rt.call_wheel(app, path, ev, tx)
+                    rt.call_touch_wheel(app, path, ev, tx)
                 });
             }
             Gesture::Magnify(ev) if ev.wheel => {

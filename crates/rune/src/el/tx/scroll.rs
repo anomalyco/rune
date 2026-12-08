@@ -380,4 +380,53 @@ impl Tx {
     pub fn keep_on_screen(&mut self, key: impl Into<String>) {
         self.cold_mut().keep_on_screen.push(key.into());
     }
+    /// Routes the current [`El::on_wheel`] event to the scroll viewport keyed `key` (or the
+    /// nearest scrollable ancestor containing it) using Rune's native wheel smoothing, notch
+    /// gliding, clamping, and scroll chaining, and transfers wheel gesture ownership (including
+    /// follow-up `Moved` / `Ended` deltas and trackpad momentum continuation) to that viewport.
+    ///
+    /// `key` is resolved with the same nearest-scope lookup as [`El::wheel_scrolls`]: inside the
+    /// handling element first, then walking up its ancestors, so sibling panes that key their
+    /// viewports alike route to their own viewport. When the nearest-scope match is missing,
+    /// exiting, or blocked by a modal, the wheel event is dropped as a quiet no-op without
+    /// scrolling what sits under the pointer or bubbling to outer handlers.
+    ///
+    /// The handler's `bool` return value still controls whether its state mutations request a
+    /// view commit (`true` to commit, or `true` with [`Tx::live_only`] to skip rebuilding the
+    /// view; `false` when only forwarding the scroll). Calling this alongside
+    /// [`Tx::release_wheel_owner`] in the same handler keeps the last call. No-op outside
+    /// [`El::on_wheel`] and for handler-only touchscreen pans (`WheelEvent::touch == true`).
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// tx.forward_wheel_to("transcript");
+    /// ```
+    pub fn forward_wheel_to(&mut self, key: impl Into<String>) {
+        self.cold_mut().wheel_route =
+            Some(crate::input::canvas_input::WheelRoute::ForwardTo(key.into()));
+    }
+    /// Releases [`El::on_wheel`] gesture ownership for the current wheel event and re-dispatches
+    /// it against the live `on_wheel` and scroll hit chain currently under the pointer
+    /// (respecting raised overlays, active modals, and [`El::wheel_passes_below`]), skipping
+    /// handlers already visited for this event.
+    ///
+    /// Unlike plainly returning `false` from an owning handler—which bubbles only up the owning
+    /// element's ancestors—this lets an owning rail or side panel hand off mid-gesture (including
+    /// during phased trackpad `Moved` or momentum continuation) once the pointer drifts onto a
+    /// sibling scroll viewport or covering popover. Whichever handler or scroll viewport handles
+    /// the re-dispatched event owns the remainder of the gesture.
+    ///
+    /// The handler's `bool` return value still controls whether its own state mutations request a
+    /// view commit (`false` when only releasing ownership). Calling this alongside
+    /// [`Tx::forward_wheel_to`] in the same handler keeps the last call. For handler-only
+    /// touchscreen pans (`WheelEvent::touch == true`), drops the handler's lock without scrolling
+    /// viewports. No-op outside [`El::on_wheel`].
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// tx.release_wheel_owner();
+    /// ```
+    pub fn release_wheel_owner(&mut self) {
+        self.cold_mut().wheel_route = Some(crate::input::canvas_input::WheelRoute::Release);
+    }
 }

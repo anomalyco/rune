@@ -48,6 +48,7 @@ fn hot_requests_and_reads_box_nothing() {
     assert_eq!(tx.take_cold(|cold| &mut cold.title), None);
     assert!(tx.take_cold(|cold| &mut cold.scroll_to).is_empty());
     assert_eq!(tx.take_cold(|cold| &mut cold.drop_op_set), None);
+    assert_eq!(tx.take_cold(|cold| &mut cold.wheel_route), None);
     tx.clear_commit_asks();
     assert!(tx.cold.is_none(), "hot requests and reads must not box the cold requests");
 }
@@ -98,8 +99,10 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 17] = [
+    let others: [(&str, Ask); 19] = [
         ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
+        ("forward_wheel_to", |tx| tx.forward_wheel_to("list")),
+        ("release_wheel_owner", |tx| tx.release_wheel_owner()),
         ("drag_repeat_next_frame", |tx| tx.drag_repeat_next_frame()),
         ("recheck_held_drag", |tx| tx.recheck_held_drag("track")),
         ("grow_visible_tail", |tx| tx.grow_visible_tail("rows")),
