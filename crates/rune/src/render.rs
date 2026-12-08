@@ -200,6 +200,16 @@ pub use offscreen::OFFSCREEN_FORMAT;
 pub use offscreen::OFFSCREEN_FORMAT_LINEAR;
 pub use offscreen::Offscreen;
 pub use offscreen::write_png;
+
+/// Native Metal backend interop for wrapping caller-owned textures (such as Apple `IOSurface` /
+/// `CVPixelBuffer` textures from VideoToolbox) and encoding GPU event waits and signals without
+/// depending directly on `rune-gpu`.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub mod metal {
+    pub use crate::gpu::metal::{
+        Obj, Owner, raw_device, signal_event_on_finish, texture_from_raw, wait_for_event,
+    };
+}
 pub use rune_core::Blend;
 pub use warmup::shutdown_gpu;
 pub use warmup::warm_gpu;

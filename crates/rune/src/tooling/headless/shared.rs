@@ -140,6 +140,7 @@ impl HostedWindow {
             on_top,
             initial_gpu: None,
             frame_sink: None,
+            gpu_frame_sink: None,
             on_ready,
             on_frame_encoded,
             observability,

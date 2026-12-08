@@ -76,3 +76,191 @@ where
 {
     FnFrameSink(f)
 }
+
+/// Returns the [`ColorInfo`](crate::native_surface::ColorInfo) describing pixel values rendered by
+/// Rune into `format` under the given `srgb_blend` mode.
+///
+/// - `*Srgb` targets (`Rgba8UnormSrgb`, `Bgra8UnormSrgb`) always hold sRGB-encoded values because
+///   the GPU applies hardware sRGB encoding on write (`Transfer::Srgb`).
+/// - Non-sRGB integer targets (`Rgba8Unorm`, `Bgra8Unorm`, `Rgb10a2Unorm`) hold sRGB-encoded
+///   values when `srgb_blend` is `true` and linear sRGB values when `srgb_blend` is `false`.
+/// - Floating-point targets (`Rgba16Float`) hold extended-range linear sRGB (`1.0` = SDR white;
+///   wide-gamut Display P3 and HDR colors survive unclamped outside `[0.0, 1.0]`) with
+///   `Transfer::Linear`.
+#[inline]
+pub const fn capture_color_info(
+    format: wgpu::TextureFormat,
+    srgb_blend: bool,
+) -> crate::native_surface::ColorInfo {
+    let transfer = if matches!(
+        format,
+        wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+    ) || (srgb_blend
+        && matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm
+                | wgpu::TextureFormat::Bgra8Unorm
+                | wgpu::TextureFormat::Rgb10a2Unorm
+        ))
+    {
+        crate::native_surface::Transfer::Srgb
+    } else {
+        crate::native_surface::Transfer::Linear
+    };
+    crate::native_surface::ColorInfo {
+        matrix: crate::native_surface::Matrix::Bt709,
+        transfer,
+        gamut: crate::native_surface::ColorGamut::Srgb,
+    }
+}
+
+/// Metadata for a single frame requested from a [`GpuFrameSink`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuFrameRequest {
+    /// Width in physical (device) pixels.
+    pub width: u32,
+    /// Height in physical (device) pixels.
+    pub height: u32,
+    /// Device pixels per window point (`width as f32 / scale` is the logical width).
+    pub scale: f32,
+    /// Zero-based index of this frame within the capture range (from `--start`, matching
+    /// `frame_NNNN.png` numbering).
+    pub index: usize,
+    /// Virtual time in seconds when this frame was rendered.
+    pub time_s: f64,
+    /// Texture format Rune will render into for this frame.
+    pub format: wgpu::TextureFormat,
+    /// Color representation (`matrix`, `transfer`, `gamut`) of pixels written into the texture.
+    ///
+    /// For `Rgba16Float`, values are linear extended sRGB (`Transfer::Linear`, `ColorGamut::Srgb`)
+    /// with `1.0` equal to SDR white so wide-gamut Display P3 and HDR colors survive unclamped.
+    /// For `Rgb10a2Unorm`, Rune blends in linear light (`Transfer::Linear`).
+    pub color: crate::native_surface::ColorInfo,
+    /// Minimum [`wgpu::TextureUsages`] required on the [`wgpu::Texture`] returned by
+    /// [`GpuFrameSink::acquire`].
+    ///
+    /// Always includes [`wgpu::TextureUsages::RENDER_ATTACHMENT`]. Also includes
+    /// [`wgpu::TextureUsages::COPY_SRC`] when a companion readback output (`--out`, `--strip`,
+    /// `--snap`, `--video`, `--first-pixels`, or a CPU [`FrameSink`]) needs pixels from this frame.
+    pub required_usage: wgpu::TextureUsages,
+}
+
+impl GpuFrameRequest {
+    /// Physical pixel dimensions `(width, height)`.
+    #[inline]
+    pub const fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Returns `true` when the lent texture must include [`wgpu::TextureUsages::COPY_SRC`] for a
+    /// companion readback output on this frame.
+    #[inline]
+    pub const fn needs_copy_src(&self) -> bool {
+        self.required_usage.contains(wgpu::TextureUsages::COPY_SRC)
+    }
+}
+
+/// One GPU-resident frame delivered back to a [`GpuFrameSink`] after its GPU submission finishes.
+#[derive(Debug)]
+pub struct CapturedGpuFrame {
+    /// Width in physical (device) pixels.
+    pub width: u32,
+    /// Height in physical (device) pixels.
+    pub height: u32,
+    /// Device pixels per window point (`width as f32 / scale` is the logical width).
+    pub scale: f32,
+    /// Zero-based index of this frame within the capture range (from `--start`, matching
+    /// `frame_NNNN.png` numbering).
+    pub index: usize,
+    /// Virtual time in seconds when this frame was rendered.
+    pub time_s: f64,
+    /// Texture format that was rendered into.
+    pub format: wgpu::TextureFormat,
+    /// Color representation (`matrix`, `transfer`, `gamut`) of the rendered pixels.
+    pub color: crate::native_surface::ColorInfo,
+    /// The caller-supplied texture lent from [`GpuFrameSink::acquire`], whose GPU rendering has
+    /// now completed.
+    pub texture: wgpu::Texture,
+}
+
+impl CapturedGpuFrame {
+    /// Returns a reference to the rendered [`wgpu::Texture`].
+    #[inline]
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+
+    /// Consumes this frame and returns ownership of the rendered [`wgpu::Texture`].
+    #[inline]
+    pub fn into_texture(self) -> wgpu::Texture {
+        self.texture
+    }
+
+    /// Physical pixel dimensions `(width, height)`.
+    #[inline]
+    pub const fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+/// Stateful, fallible pull sink for zero-readback GPU-resident headless capture.
+///
+/// Register with [`App::gpu_frame_sink`](crate::App::gpu_frame_sink). Follows the same frame-range
+/// triggers as [`FrameSink`] (`--frames`, `--duration`, `--until-idle`, `--max-duration`,
+/// `--video`, `--out`, or `--strip`). Pure single-frame inspection runs (`--snap`, `--tree`,
+/// `--html`, `--list-*`, or `--frames 0`) leave the sink untouched.
+///
+/// When no companion CPU output (`--out`, `--strip`, `--snap`, `--video`, `--first-pixels`, or a
+/// CPU [`FrameSink`]) is active, Rune skips staging buffer allocation and CPU readback entirely:
+///
+/// 1. [`acquire`](Self::acquire) lends a 2D [`wgpu::Texture`] (for example an `IOSurface` /
+///    `CVPixelBuffer`-backed texture from `rune::render::metal::texture_from_raw`).
+/// 2. Rune renders directly into that texture (zero GPU copy for opaque windows).
+/// 3. [`before_submit`](Self::before_submit) runs right before `queue.submit` with
+///    `&mut wgpu::CommandEncoder` so callers can encode GPU-side synchronization such as
+///    `rune::render::metal::signal_event_on_finish`.
+/// 4. [`on_complete`](Self::on_complete) returns ownership of the texture in strict frame order
+///    once its GPU submission completes (up to `3` frames remain pipelined in flight).
+/// 5. [`finish`](Self::finish) flushes the sink once after all captured frames succeed.
+///
+/// Returning `Err` from [`acquire`](Self::acquire), [`before_submit`](Self::before_submit), or
+/// [`on_complete`](Self::on_complete) aborts the headless run without calling
+/// [`finish`](Self::finish).
+pub trait GpuFrameSink: Send + 'static {
+    /// Declares the desired capture [`wgpu::TextureFormat`], or `None` to follow the window's
+    /// default 8-bit headless format ([`OFFSCREEN_FORMAT`](crate::render::OFFSCREEN_FORMAT) or
+    /// [`OFFSCREEN_FORMAT_LINEAR`](crate::render::OFFSCREEN_FORMAT_LINEAR)).
+    ///
+    /// Supported explicit formats are `Rgba8Unorm`, `Rgba8UnormSrgb`, `Bgra8Unorm`,
+    /// `Bgra8UnormSrgb`, `Rgb10a2Unorm`, and `Rgba16Float`. Both `Rgb10a2Unorm` and `Rgba16Float`
+    /// blend in linear light (`Transfer::Linear`).
+    fn format(&self) -> Option<wgpu::TextureFormat> {
+        None
+    }
+
+    /// Lends a 2D [`wgpu::Texture`] matching `request` (`width`, `height`, `format`, and
+    /// `required_usage`) for Rune to render the next captured frame into.
+    fn acquire(
+        &mut self,
+        device: &wgpu::Device,
+        request: &GpuFrameRequest,
+    ) -> Result<wgpu::Texture, String>;
+
+    /// Invoked after rendering (and any companion readback copy) has been encoded into `encoder`,
+    /// right before `queue.submit`.
+    fn before_submit(
+        &mut self,
+        _encoder: &mut wgpu::CommandEncoder,
+        _request: &GpuFrameRequest,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Invoked in strict frame order once the GPU work writing `frame.texture` has completed.
+    fn on_complete(&mut self, frame: CapturedGpuFrame) -> Result<(), String>;
+
+    /// Flushes and finalizes the sink after all captured frames succeeded. Called at most once.
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}

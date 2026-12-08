@@ -1,6 +1,6 @@
 //! In-process headless capture sink hooks (`App::frame_sink`, `App::on_captured_frame`).
 
-use crate::tooling::{CapturedFrame, FrameSink, frame_sink_fn};
+use crate::tooling::{CapturedFrame, FrameSink, GpuFrameSink, frame_sink_fn};
 
 use super::App;
 
@@ -58,5 +58,20 @@ impl<S: 'static> App<S> {
         f: impl FnMut(CapturedFrame) -> Result<(), String> + Send + 'static,
     ) -> Self {
         self.frame_sink(frame_sink_fn(f))
+    }
+
+    /// Registers a pull-based [`GpuFrameSink`] for zero-readback GPU-resident headless capture
+    /// (for example into `IOSurface` / `CVPixelBuffer` textures for VideoToolbox encoding in
+    /// `Rgba8Unorm*`, `Bgra8Unorm*`, `Rgb10a2Unorm`, or `Rgba16Float`).
+    ///
+    /// Follows the same frame-range triggers as [`App::frame_sink`] (`--frames`, `--duration`,
+    /// `--until-idle`, `--max-duration`, `--video`, `--out`, or `--strip`) on single-window and
+    /// `--window KEY` headless runs. Skips CPU readback and staging buffer allocation unless
+    /// `--out`, `--strip`, `--snap`, `--video`, `--first-pixels`, or a companion CPU
+    /// [`FrameSink`] is also active. Ignored on `--desktop`, windowed, web, and mobile runs.
+    /// Calling this again replaces the previous GPU sink.
+    pub fn gpu_frame_sink(mut self, sink: impl GpuFrameSink) -> Self {
+        self.gpu_frame_sink = Some(Box::new(sink));
+        self
     }
 }

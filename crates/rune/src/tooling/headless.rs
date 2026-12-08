@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
+use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
 
 use super::*;
@@ -17,6 +17,7 @@ mod clip;
 mod chrome;
 #[path = "headless/frame.rs"]
 mod frame;
+#[path = "headless/gpu_sink.rs"] mod gpu_sink;
 #[path = "headless/plan.rs"] mod plan;
 #[path = "headless/shared.rs"]
 mod shared;
@@ -285,10 +286,15 @@ fn run_headless_pool(
     let Timeline { fps, dt, start_frame, frames, snap_frame, ref tree_frames, last_frame } = timeline;
     let t0 = crate::time::now();
     let features = pool.compositor_features();
+    let gpu_sink = pool.take_gpu_frame_sink()
+        .map(|s| gpu_sink::GpuSinkDriver::try_new(s, crate::tooling::record::DEPTH))
+        .transpose().map_err(StartError::Headless)?;
     let cap_win = pool.capture.map(|i| &pool.windows[i]);
-    let srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
     let transparent = cap_win.is_some_and(|w| w.transparent);
-    let target_format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
+    let (target_format, srgb_blend) = gpu_sink::resolve_capture_format(
+        gpu_sink.as_ref().and_then(gpu_sink::GpuSinkDriver::requested_format),
+        cap_win.is_none_or(|w| w.app.rt().srgb_blend()),
+    );
     let (gpu, mut renderer) = match pool.take_initial_gpu() {
         Some(gpu) => {
             if gpu.is_lost() {
@@ -308,10 +314,13 @@ fn run_headless_pool(
     renderer.attach_gpu(&gpu);
     renderer.set_srgb_blend(srgb_blend);
     if let Some(cap) = pool.capture {
-        renderer.attach_text(&mut pool.windows[cap].app.rt_mut().text.atlas);
+        let rt = pool.windows[cap].app.rt_mut();
+        rt.set_srgb_blend(srgb_blend);
+        renderer.attach_text(&mut rt.text.atlas);
     }
-    let target = Offscreen::with_format(&gpu.device, wp, hp, target_format);
-    let readback = crate::tooling::record::Readback::new(&gpu.device, &target, crate::tooling::record::DEPTH);
+    let wants_snap = args.snap.is_some();
+    let copy_dst = wants_snap && args.until_idle.is_some() && args.at.is_none() && args.at_mark.is_none();
+    let target = gpu_sink::make_headless_target(&gpu.device, wp, hp, target_format, copy_dst, wants_snap);
     let alpha = transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (wp, hp)));
     let overlay = if args.keys.is_some() || args.pointer {
         let mut ov = crate::input::keycaps::Overlay::try_new(size, scale, args.keys, args.keys_theme, args.pointer)
@@ -406,7 +415,9 @@ fn run_headless_pool(
         target_format,
         renderer,
         target,
-        readback,
+        readback: None,
+        gpu_sink,
+        gpu_only_frames: 0,
         in_flight: crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH),
         alpha,
         overlay,
@@ -685,11 +696,16 @@ fn run_headless_pool(
     }
 
     clip::finish_snapshot(&mut state, &mut pool, last_rendered).map_err(StartError::Headless)?;
-    for (shot, px) in state.readback.try_finish(&gpu.device).map_err(StartError::Headless)? {
-        sink.deliver(shot, px).map_err(StartError::Headless)?;
+    if let Some(rb) = state.readback.as_mut() {
+        for (shot, px) in rb.try_finish(&gpu.device).map_err(StartError::Headless)? {
+            sink.deliver(shot, px).map_err(StartError::Headless)?;
+        }
+    }
+    if let Some(driver) = state.gpu_sink.take() {
+        driver.finish_all(&gpu.device).map_err(StartError::Headless)?;
     }
     for w in &mut pool.windows { w.app.rt_mut().interaction_flush(); }
-    let written = sink.frames_written;
+    let written = sink.frames_written + state.gpu_only_frames;
     let video_started = sink.writer.has_video();
     if let Some(video) = sink.writer.finish().map_err(StartError::Headless)? {
         eprintln!("rune: wrote {} ({written} frames at {fps} fps)", video.display());
@@ -794,3 +810,6 @@ mod shared_window_local_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "headless/scene_window_tests.rs"]
 mod scene_window_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/gpu_sink_tests.rs"]
+mod gpu_sink_tests;

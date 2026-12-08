@@ -62,21 +62,96 @@ struct Slot {
     ready: Arc<AtomicBool>,
 }
 
+/// Converts raw tightly packed readback bytes from `format` into tightly packed sRGB RGBA8.
+///
+/// Leaves `Rgba8Unorm` and `Rgba8UnormSrgb` bytes unchanged for zero-overhead default readback.
+/// Swaps R/B for `Bgra8Unorm*`, and sRGB-encodes linear `Rgb10a2Unorm` and `Rgba16Float` pixels
+/// (un-premultiplying when `premultiplied` is `true`, i.e. when `AlphaSurface` did not already
+/// output straight alpha).
+pub(crate) fn decode_readback_to_srgb_rgba8(
+    mut raw: Vec<u8>,
+    format: wgpu::TextureFormat,
+    premultiplied: bool,
+) -> Vec<u8> {
+    match format {
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => raw,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => {
+            for px in raw.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            raw
+        }
+        wgpu::TextureFormat::Rgb10a2Unorm => {
+            for px in raw.as_chunks_mut::<4>().0 {
+                let v = u32::from_le_bytes(*px);
+                let r = (v & 0x3ff) as f32 / 1023.0;
+                let g = ((v >> 10) & 0x3ff) as f32 / 1023.0;
+                let b = ((v >> 20) & 0x3ff) as f32 / 1023.0;
+                let a = ((v >> 30) & 0x3) as f32 / 3.0;
+                if a <= 0.0 {
+                    *px = [0, 0, 0, 0];
+                } else {
+                    let to_u8 = |c: f32| {
+                        let lin = if premultiplied { c / a } else { c }.clamp(0.0, 1.0);
+                        (crate::color::srgb_encode(lin) * 255.0).round().clamp(0.0, 255.0) as u8
+                    };
+                    *px = [to_u8(r), to_u8(g), to_u8(b), (a * 255.0).round() as u8];
+                }
+            }
+            raw
+        }
+        wgpu::TextureFormat::Rgba16Float => {
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for px in raw.as_chunks::<8>().0 {
+                let r = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                let g = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                let b = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                let a = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[6], px[7]])).clamp(0.0, 1.0);
+                if a <= 0.0 || !a.is_finite() {
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let to_u8 = |c: f32| {
+                        let lin = if premultiplied { c / a } else { c }.clamp(0.0, 1.0);
+                        (crate::color::srgb_encode(lin) * 255.0).round().clamp(0.0, 255.0) as u8
+                    };
+                    out.extend_from_slice(&[to_u8(r), to_u8(g), to_u8(b), (a * 255.0).round() as u8]);
+                }
+            }
+            out
+        }
+        _ => raw,
+    }
+}
+
 /// Staging buffers for an offscreen target, used in order. `T` tags each frame.
 pub(crate) struct Readback<T> {
     slots: Vec<Slot>,
     next: usize,
+    format: wgpu::TextureFormat,
+    premultiplied: bool,
     /// Copied frames, oldest first: slot, tag, and whether `map_async` was called.
     pending: VecDeque<(usize, T, bool)>,
 }
 
 impl<T> Readback<T> {
     pub(crate) fn new(device: &wgpu::Device, target: &Offscreen, depth: usize) -> Self {
+        Self::with_format(device, target.width, target.height, target.format(), true, depth)
+    }
+
+    pub(crate) fn with_format(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        premultiplied: bool,
+        depth: usize,
+    ) -> Self {
+        let bpp = format.block_copy_size(None).unwrap_or(4);
         let slots = (0..depth.max(1)).map(|_| Slot {
-            readback: rune_staging::Readback::new(device, "readback ring", target.width, target.height, 4),
+            readback: rune_staging::Readback::new(device, "readback ring", width, height, bpp),
             ready: Arc::new(AtomicBool::new(false)),
         }).collect();
-        Readback { slots, next: 0, pending: VecDeque::new() }
+        Readback { slots, next: 0, format, premultiplied, pending: VecDeque::new() }
     }
 
     /// Frames that must finish before the next `copy` has a free buffer (waits for the oldest
@@ -99,10 +174,15 @@ impl<T> Readback<T> {
     /// Records a copy of `target` into the next free buffer. Call `submitted` after the encoder
     /// is submitted.
     pub(crate) fn copy(&mut self, encoder: &mut wgpu::CommandEncoder, target: &Offscreen, tag: T) {
+        self.copy_texture(encoder, target.texture(), tag);
+    }
+
+    /// Records a copy of `texture` into the next free buffer. Call `submitted` after submitting.
+    pub(crate) fn copy_texture(&mut self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture, tag: T) {
         assert!(self.pending.len() < self.slots.len(), "Readback::make_room first");
         let slot = self.next;
         self.next = (self.next + 1) % self.slots.len();
-        self.slots[slot].readback.copy_from(encoder, target.texture());
+        self.slots[slot].readback.copy_from(encoder, texture);
         self.pending.push_back((slot, tag, false));
     }
 
@@ -162,7 +242,8 @@ impl<T> Readback<T> {
             }
         }
         let (slot, tag, _) = self.pending.pop_front().unwrap();
-        let pixels = self.slots[slot].readback.take_mapped();
+        let raw = self.slots[slot].readback.take_mapped();
+        let pixels = decode_readback_to_srgb_rgba8(raw, self.format, self.premultiplied);
         Ok(Some((tag, pixels)))
     }
 }
