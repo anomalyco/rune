@@ -58,6 +58,7 @@ impl Host {
             #[cfg(target_os = "linux")]
             {
                 rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+                rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
                 let has_contrast = rt.system_contrast().is_some();
                 rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                 rt.double_click_interval = crate::platform::preferences::double_click_interval();

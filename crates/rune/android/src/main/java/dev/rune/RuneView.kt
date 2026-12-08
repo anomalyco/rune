@@ -25,6 +25,7 @@ import android.view.SurfaceView
 import android.view.ViewConfiguration
 import android.view.ViewStructure
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
@@ -34,6 +35,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import java.io.IOException
+import java.util.function.Consumer
 
 /**
  * Native Android [SurfaceView] hosting one Rune [LayerHost], driven on demand by [Choreographer].
@@ -69,6 +71,7 @@ open class RuneView(
     private val selectionOverlay: RuneSelectionOverlay
     private val accessibilityManager: AccessibilityManager? =
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+    private var crossWindowBlurListener: Consumer<Boolean>? = null
     private val tmpRect = Rect()
     private val tmpLocation = IntArray(2)
 
@@ -154,17 +157,26 @@ open class RuneView(
         }
         nativeInit()
         syncLongPressTimeout()
+        syncSystemAppearance()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        registerCrossWindowBlurListener()
+        syncSystemAppearance()
         requestApplyInsets()
     }
 
     override fun onDetachedFromWindow() {
+        unregisterCrossWindowBlurListener()
         exitAutofillSession()
         selectionOverlay.dismissAll()
         super.onDetachedFromWindow()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncSystemAppearance()
     }
 
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = a11yProvider
@@ -599,6 +611,65 @@ open class RuneView(
 
     private fun syncLongPressTimeout() {
         nativeLongPressTimeout(ViewConfiguration.getLongPressTimeout())
+    }
+
+    private fun resolveThemeColor(attr: Int): Int? {
+        val ta = context.obtainStyledAttributes(intArrayOf(attr))
+        return try {
+            if (ta.hasValue(0)) ta.getColor(0, 0) else null
+        } finally {
+            ta.recycle()
+        }
+    }
+
+    private fun readCrossWindowBlurEnabled(): Boolean? {
+        if (Build.VERSION.SDK_INT < 31) return null
+        val wm = context.getSystemService(WindowManager::class.java) ?: return null
+        return try {
+            wm.isCrossWindowBlurEnabled
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun syncSystemAppearance(blurEnabledOverride: Boolean? = null) {
+        val accent = resolveThemeColor(android.R.attr.colorAccent)
+        val selection = resolveThemeColor(android.R.attr.textColorHighlight)
+        val blur = blurEnabledOverride ?: readCrossWindowBlurEnabled()
+        nativeSystemAppearance(
+            accent != null,
+            accent ?: 0,
+            selection != null,
+            selection ?: 0,
+            blur != null,
+            blur ?: true,
+        )
+    }
+
+    private fun registerCrossWindowBlurListener() {
+        if (Build.VERSION.SDK_INT < 31 || crossWindowBlurListener != null) return
+        val wm = context.getSystemService(WindowManager::class.java) ?: return
+        val listener = Consumer<Boolean> { enabled ->
+            syncSystemAppearance(blurEnabledOverride = enabled)
+        }
+        try {
+            wm.addCrossWindowBlurEnabledListener(listener)
+            crossWindowBlurListener = listener
+        } catch (_: Throwable) {
+            // Ignore WindowManager environments that refuse blur listeners.
+        }
+    }
+
+    private fun unregisterCrossWindowBlurListener() {
+        val listener = crossWindowBlurListener ?: return
+        crossWindowBlurListener = null
+        if (Build.VERSION.SDK_INT < 31) return
+        val wm = context.getSystemService(WindowManager::class.java) ?: return
+        try {
+            wm.removeCrossWindowBlurEnabledListener(listener)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
+        }
     }
 
     private fun dispatchInsets(insets: WindowInsets): WindowInsets {
@@ -1074,6 +1145,7 @@ open class RuneView(
 
     fun onResume() {
         syncLongPressTimeout()
+        syncSystemAppearance()
         nativeResume()
     }
 
@@ -1089,6 +1161,7 @@ open class RuneView(
 
     fun onDarkModeChanged(dark: Boolean) {
         nativeDarkMode(dark)
+        syncSystemAppearance()
     }
 
     /**
@@ -1126,6 +1199,7 @@ open class RuneView(
     }
 
     fun onDestroy() {
+        unregisterCrossWindowBlurListener()
         selectionOverlay.dismissAll()
         cancelFrame()
         nativeDestroy()
@@ -1152,6 +1226,14 @@ open class RuneView(
     )
     private external fun nativeDisplayFeatures(packed: IntArray, density: Float)
     private external fun nativeDarkMode(dark: Boolean)
+    private external fun nativeSystemAppearance(
+        hasAccent: Boolean,
+        accentArgb: Int,
+        hasSelection: Boolean,
+        selectionArgb: Int,
+        hasBlurState: Boolean,
+        blurEnabled: Boolean,
+    )
     private external fun nativeStart()
     private external fun nativeResume()
     private external fun nativePause()

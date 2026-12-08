@@ -426,6 +426,8 @@ fn linux_preference_readers_return_defaults_without_io_when_left_to_app() {
     assert!(!read_reduced_motion_fallback());
     assert_eq!(read_double_click_fallback(), None);
     assert!(!read_increased_contrast_fallback());
+    assert!(!read_reduced_transparency_fallback());
+    assert!(!reduced_transparency());
     assert_eq!(crate::platform::linux_color_scheme::read_color_scheme_fallback(), None);
     assert_eq!(crate::titlebar::linux::read_button_layout_fallback(), None);
     assert_eq!(crate::platform::text_scale::read_linux_fallback(), None);
@@ -433,4 +435,29 @@ fn linux_preference_readers_return_defaults_without_io_when_left_to_app() {
         crate::platform::caret_blink::read_linux_fallback(),
         crate::platform::caret_blink::LinuxBlinkRaw::default(),
     );
+}
+
+#[test]
+fn kwinrc_reduced_transparency_maps_plugins_blur_enabled() {
+    assert_eq!(parse_kwinrc_reduced_transparency(""), None);
+    assert_eq!(parse_kwinrc_reduced_transparency("[General]\nblurEnabled=false\n"), None);
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\n# blurEnabled=false\n; blurEnabled=0\n"), None);
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=false\n"), Some(true));
+    assert_eq!(parse_kwinrc_reduced_transparency("\u{feff}[Plugins]\nblurEnabled = FALSE\n"), Some(true));
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=0\n"), Some(true));
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=true\n"), Some(false));
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled = True\n"), Some(false));
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=1\n"), Some(false));
+    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=maybe\n"), None);
+    assert_eq!(
+        parse_kwinrc_reduced_transparency("[Effect-blur]\nBlurStrength=5\n[Plugins]\nblurEnabled=false\n[Windows]\nblurEnabled=true\n"),
+        Some(true),
+    );
+}
+
+#[test]
+fn android_cross_window_blur_maps_to_reduced_transparency() {
+    assert!(android_cross_window_blur_is_reduced(Some(false)));
+    assert!(!android_cross_window_blur_is_reduced(Some(true)));
+    assert!(!android_cross_window_blur_is_reduced(None));
 }

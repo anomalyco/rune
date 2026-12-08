@@ -34,6 +34,8 @@ pub(crate) struct StackEnv {
     pub(crate) keyboard_inset: f32,
     pub(crate) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(crate) touch_long_press: Option<f64>,
+    pub(crate) accent: crate::SystemAccent,
+    pub(crate) reduced_transparency: bool,
 }
 
 impl Default for StackEnv {
@@ -46,6 +48,8 @@ impl Default for StackEnv {
             keyboard_inset: 0.0,
             display_features: None,
             touch_long_press: None,
+            accent: crate::SystemAccent::DEFAULT,
+            reduced_transparency: false,
         }
     }
 }
@@ -373,6 +377,8 @@ impl<S: 'static> TypedPage<S> {
         if let Some(secs) = env.touch_long_press {
             core.set_touch_long_press(secs);
         }
+        core.set_system_accent(env.accent);
+        core.set_system_reduced_transparency(env.reduced_transparency);
         if self.compositor.is_some() {
             core.track_marks = true;
         }
@@ -393,6 +399,8 @@ impl<S: 'static> TypedPage<S> {
             core.set_keyboard_inset(env.keyboard_inset);
             core.set_display_features(env.display_features.as_deref().unwrap_or(&[]).iter().copied());
             core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
+            core.set_system_accent(env.accent);
+            core.set_system_reduced_transparency(env.reduced_transparency);
         }
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
     }

@@ -847,3 +847,53 @@ fn split_screen_started_without_resumed_and_direct_stop_from_resumed() {
     );
     assert!(!s.started && !s.resumed);
 }
+
+#[test]
+fn accent_and_reduced_transparency_replay_dedup_and_schedule_frames() {
+    let mut s = State::default();
+    assert_eq!(s.accent, None);
+    assert!(!s.reduced_transparency);
+
+    let custom = crate::SystemAccent::new(
+        crate::Color { r: 0.1, g: 0.2, b: 0.8, a: 1.0 },
+        crate::Color { r: 0.1, g: 0.2, b: 0.8, a: 1.0 },
+    );
+    // Arrival before SurfaceCreated stores, emits Effect, and sets pending_wake without scheduling.
+    assert_eq!(run(&mut s, Event::AccentChanged(custom)), [Effect::SetAccent(custom)]);
+    assert!(run(&mut s, Event::AccentChanged(custom)).is_empty(), "duplicate accent is ignored");
+    assert_eq!(
+        run(&mut s, Event::ReducedTransparencyChanged(true)),
+        [Effect::SetReducedTransparency(true)],
+    );
+    assert!(
+        run(&mut s, Event::ReducedTransparencyChanged(true)).is_empty(),
+        "duplicate reduced_transparency is ignored",
+    );
+
+    // SurfaceCreated replays cached accent and reduced_transparency.
+    let _ = run(&mut s, Event::Started);
+    let _ = run(&mut s, Event::Resumed);
+    let created = run(
+        &mut s,
+        Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true },
+    );
+    assert!(has(&created, Effect::SetAccent(custom)));
+    assert!(has(&created, Effect::SetReducedTransparency(true)));
+
+    // Finish initial frame so subsequent live changes schedule a fresh frame.
+    let _ = run(&mut s, Event::Frame);
+    let _ = run(&mut s, frame_done(false, None));
+
+    let next = custom.with_selection(crate::Color::WHITE, crate::Color::WHITE);
+    assert_eq!(
+        run(&mut s, Event::AccentChanged(next)),
+        [Effect::SetAccent(next), Effect::ScheduleFrame],
+    );
+    let _ = run(&mut s, Event::Frame);
+    let _ = run(&mut s, frame_done(false, None));
+
+    assert_eq!(
+        run(&mut s, Event::ReducedTransparencyChanged(false)),
+        [Effect::SetReducedTransparency(false), Effect::ScheduleFrame],
+    );
+}

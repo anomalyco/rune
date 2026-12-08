@@ -935,3 +935,27 @@ fn page_push_and_pop_respect_host_visibility_and_focus_without_notifying_buried_
     stack.set_host_focused(true);
     assert_eq!(*log.lock().unwrap(), ["r:v+", "r:f+"]);
 }
+
+#[test]
+fn accent_and_reduced_transparency_sync_into_top_page_runtime() {
+    clear_thread_opened();
+    let default_env = super::page::StackEnv::default();
+    assert_eq!(default_env.accent, crate::SystemAccent::DEFAULT);
+    assert!(!default_env.reduced_transparency);
+
+    let app = App::new(AppSpec::new("Main", (360.0, 800.0), || (), |_, _| el().w_full().h_full()));
+    let (mut stack, _) = make_stack();
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+    assert_eq!(stack.top_runtime_core().unwrap().system_accent(), crate::SystemAccent::DEFAULT);
+    assert!(!stack.top_runtime_core().unwrap().host.system_reduced_transparency());
+
+    let custom = crate::platform::accent::android_accent_from_argb(
+        Some(0xff1a_73e8),
+        Some(0x661a_73e8),
+    );
+    stack.set_accent(custom);
+    stack.set_reduced_transparency(true);
+    let core = stack.top_runtime_core().unwrap();
+    assert_eq!(core.system_accent(), custom);
+    assert!(core.host.system_reduced_transparency());
+}

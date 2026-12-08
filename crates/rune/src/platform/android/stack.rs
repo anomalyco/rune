@@ -162,6 +162,22 @@ impl PageStack {
         }
     }
 
+    pub(crate) fn set_accent(&mut self, accent: crate::SystemAccent) {
+        self.env.accent = accent;
+        let env = self.env.clone();
+        if let Some(top) = self.top_page_mut() {
+            top.sync_env(env);
+        }
+    }
+
+    pub(crate) fn set_reduced_transparency(&mut self, reduced: bool) {
+        self.env.reduced_transparency = reduced;
+        let env = self.env.clone();
+        if let Some(top) = self.top_page_mut() {
+            top.sync_env(env);
+        }
+    }
+
     pub(crate) fn set_host_visible(&mut self, visible: bool) {
         if self.host_visible == visible {
             return;
