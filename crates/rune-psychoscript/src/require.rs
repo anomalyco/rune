@@ -206,9 +206,9 @@ impl ModuleLoader {
         let outcome = (|| -> Result<Val, Val> {
             let eval_res = ctx.eval_compiled(&compiled_mod);
             // `Vm::load_module` deep-clones `FuncProto`s into `vm.protos` and clones
-            // `Arc<ModuleSource>` into `vm.loaded_code`, so the decoded `CompiledModule` can be
-            // released immediately (when `.psbc` or source text exists to re-decode on demand)
-            // before descending into recursive `require()` calls.
+            // `Arc<ModuleSource>` into `vm.loaded_code`, so `.psbc`-backed `CompiledModule`s can be
+            // released immediately (re-decoded lazily on demand) before descending into recursive
+            // `require()` calls; source-only slots stay cached for incremental reuse.
             drop(compiled_mod);
             module.release_compiled();
             let factory = eval_res?;

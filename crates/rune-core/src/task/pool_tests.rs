@@ -9,20 +9,8 @@ fn test_pool(
     tidy_min_gap: Duration,
     tidy: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> PoolHandle {
-    test_pool_with_cap(keep, WorkerCap::Default, linger, tidy_idle, tidy_min_gap, tidy)
-}
-
-fn test_pool_with_cap(
-    keep: usize,
-    max_workers: WorkerCap,
-    linger: Duration,
-    tidy_idle: Duration,
-    tidy_min_gap: Duration,
-    tidy: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> PoolHandle {
     PoolHandle::Owned(Arc::new(Pool::new(
         keep,
-        max_workers,
         linger,
         tidy_idle,
         tidy_min_gap,
@@ -334,101 +322,6 @@ fn tidy_state_machine_transitions() {
 }
 
 #[test]
-fn burst_of_64_jobs_respects_worker_cap_and_completes_all() {
-    let default_cap = default_max_workers();
-    assert!((MIN_MAX_WORKERS..=MAX_MAX_WORKERS).contains(&default_cap));
-
-    let cap = 6;
-    let pool = test_pool_with_cap(
-        0,
-        WorkerCap::Fixed(cap),
-        Duration::from_millis(40),
-        super::super::IDLE,
-        super::super::IDLE_MIN_GAP,
-        None,
-    );
-
-    let active = Arc::new(AtomicUsize::new(0));
-    let peak_active = Arc::new(AtomicUsize::new(0));
-    let peak_threads = Arc::new(AtomicUsize::new(0));
-    let done = Arc::new(AtomicUsize::new(0));
-
-    for i in 0..64 {
-        let active = Arc::clone(&active);
-        let peak_active = Arc::clone(&peak_active);
-        let peak_threads_job = Arc::clone(&peak_threads);
-        let done = Arc::clone(&done);
-        let pool_ref = pool.clone();
-        pool.run(format!("burst-{i}"), Box::new(move || {
-            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-            peak_active.fetch_max(cur, Ordering::SeqCst);
-            peak_threads_job.fetch_max(pool_ref.threads(), Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(8));
-            active.fetch_sub(1, Ordering::SeqCst);
-            done.fetch_add(1, Ordering::SeqCst);
-        }))
-        .unwrap();
-        peak_threads.fetch_max(pool.threads(), Ordering::SeqCst);
-    }
-
-    assert!(
-        wait_until(Duration::from_secs(5), || done.load(Ordering::SeqCst) == 64),
-        "expected all 64 queued jobs to complete, got {}",
-        done.load(Ordering::SeqCst),
-    );
-    assert!(
-        peak_threads.load(Ordering::SeqCst) <= cap,
-        "pool exceeded cap {cap}: peak threads = {}",
-        peak_threads.load(Ordering::SeqCst),
-    );
-    assert!(
-        peak_active.load(Ordering::SeqCst) <= cap,
-        "concurrent active jobs exceeded cap {cap}: peak active = {}",
-        peak_active.load(Ordering::SeqCst),
-    );
-    assert!(
-        wait_until(Duration::from_secs(2), || pool.threads() == 0),
-        "expected zero-keep pool to drain after burst, got {}",
-        pool.threads(),
-    );
-}
-
-#[test]
-fn burst_of_64_jobs_respects_default_max_workers() {
-    let cap = default_max_workers();
-    let pool = test_pool(
-        0,
-        Duration::from_millis(40),
-        super::super::IDLE,
-        super::super::IDLE_MIN_GAP,
-        None,
-    );
-
-    let peak_threads = Arc::new(AtomicUsize::new(0));
-    let done = Arc::new(AtomicUsize::new(0));
-    for i in 0..64 {
-        let peak_threads_job = Arc::clone(&peak_threads);
-        let done = Arc::clone(&done);
-        let pool_ref = pool.clone();
-        pool.run(format!("default-burst-{i}"), Box::new(move || {
-            peak_threads_job.fetch_max(pool_ref.threads(), Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(10));
-            done.fetch_add(1, Ordering::SeqCst);
-        }))
-        .unwrap();
-        peak_threads.fetch_max(pool.threads(), Ordering::SeqCst);
-    }
-
-    assert!(wait_until(Duration::from_secs(5), || done.load(Ordering::SeqCst) == 64));
-    assert!(
-        peak_threads.load(Ordering::SeqCst) <= cap,
-        "default pool exceeded cap {cap}: peak threads = {}",
-        peak_threads.load(Ordering::SeqCst),
-    );
-    assert!(wait_until(Duration::from_secs(2), || pool.threads() == 0));
-}
-
-#[test]
 fn spawn_after_uses_single_lazy_timer_thread_without_parking_workers() {
     let pool = test_pool(
         0,
@@ -474,6 +367,7 @@ fn spawn_after_uses_single_lazy_timer_thread_without_parking_workers() {
         wait_until(Duration::from_secs(2), || !pool.timer_running() && pool.threads() == 0),
         "expected both timer thread and zero-keep workers to retire after linger",
     );
+    assert_eq!(pool.lock_timer().pending.capacity(), 0);
 }
 
 #[test]
@@ -518,17 +412,102 @@ fn spawn_after_wakes_early_when_sooner_timer_inserted() {
 }
 
 #[test]
+fn spawn_after_overflowing_delay_returns_invalid_input() {
+    let pool = test_pool(
+        0,
+        Duration::from_millis(40),
+        super::super::IDLE,
+        super::super::IDLE_MIN_GAP,
+        None,
+    );
+    let err = pool
+        .run_after("overflow".into(), Duration::MAX, Box::new(|| {}))
+        .expect_err("Duration::MAX should overflow Instant and return InvalidInput");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!pool.timer_running());
+    assert_eq!(pool.pending_timers(), 0);
+    assert_eq!(pool.threads(), 0);
+}
+
+#[test]
+fn delayed_job_orders_by_due_then_fifo_seq() {
+    let t0 = crate::time::now();
+    let t1 = t0 + Duration::from_millis(10);
+    let mut heap = BinaryHeap::new();
+    for (due, seq, label) in [
+        (t1, 0, "t1-0"),
+        (t0, 2, "t0-2"),
+        (t0, 0, "t0-0"),
+        (t1, 1, "t1-1"),
+        (t0, 1, "t0-1"),
+    ] {
+        heap.push(DelayedJob {
+            due,
+            seq,
+            job: (label.to_owned(), Box::new(|| {})),
+        });
+    }
+    let popped: Vec<String> = std::iter::from_fn(|| heap.pop().map(|d| d.job.0)).collect();
+    assert_eq!(popped, vec!["t0-0", "t0-1", "t0-2", "t1-0", "t1-1"]);
+}
+
+#[test]
+fn worker_guard_decrements_threads_when_tidy_panics() {
+    let panicked = Arc::new(AtomicUsize::new(0));
+    let hook: Arc<dyn Fn() + Send + Sync> = {
+        let panicked = Arc::clone(&panicked);
+        Arc::new(move || {
+            if panicked.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("simulated tidy panic");
+            }
+        })
+    };
+    let pool = test_pool(
+        1,
+        Duration::from_millis(80),
+        Duration::from_millis(15),
+        Duration::from_secs(60),
+        Some(hook),
+    );
+    let (tx, rx) = mpsc::channel();
+    pool.run("before-tidy-panic".into(), Box::new(move || tx.send(()).unwrap()))
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // After the kept worker's periodic tidy panics, WorkerGuard decrements `threads` back to 0.
+    assert!(
+        wait_until(Duration::from_secs(2), || panicked.load(Ordering::SeqCst) == 1 && pool.threads() == 0),
+        "expected WorkerGuard to reset thread count after tidy panic, got {}",
+        pool.threads(),
+    );
+
+    // Subsequent work still spawns a healthy worker cleanly.
+    pool.set_keep(0);
+    let (tx2, rx2) = mpsc::channel();
+    pool.run("after-tidy-panic".into(), Box::new(move || tx2.send(7usize).unwrap()))
+        .unwrap();
+    assert_eq!(rx2.recv_timeout(Duration::from_secs(2)).unwrap(), 7);
+    assert!(wait_until(Duration::from_secs(2), || pool.threads() == 0));
+}
+
+#[test]
 fn timer_action_state_machine_transitions() {
     let t0 = crate::time::now();
-    let linger = t0 + Duration::from_secs(10);
+    let linger = Some(t0 + Duration::from_secs(10));
 
     // No pending timers: wait until linger, then stop.
     assert_eq!(next_timer_action(None, t0, linger), TimerAction::Wait(Duration::from_secs(10)));
-    assert_eq!(next_timer_action(None, linger, linger), TimerAction::Stop);
+    assert_eq!(next_timer_action(None, t0 + Duration::from_secs(10), linger), TimerAction::Stop);
+    // Overflowed linger deadline waits `LINGER` rather than stopping early or panicking.
+    assert_eq!(next_timer_action(None, t0, None), TimerAction::Wait(LINGER));
 
     // Pending timer in the future overrides linger even if linger already elapsed.
-    let due = linger + Duration::from_secs(5);
-    assert_eq!(next_timer_action(Some(due), linger, linger), TimerAction::Wait(Duration::from_secs(5)));
+    let at_linger = t0 + Duration::from_secs(10);
+    let due = at_linger + Duration::from_secs(5);
+    assert_eq!(
+        next_timer_action(Some(due), at_linger, linger),
+        TimerAction::Wait(Duration::from_secs(5)),
+    );
 
     // Due or overdue pending timer dispatches immediately.
     assert_eq!(next_timer_action(Some(due), due, linger), TimerAction::Dispatch);

@@ -681,8 +681,8 @@ enum SlotState {
     Uncompiled,
     /// Decoded/compiled `CompiledModule` (or syntax error) currently retained in memory.
     Cached(Result<psychoscript::CompiledModule, ScriptError>),
-    /// Compiled or decoded successfully earlier, then dropped after VM loading; re-decoded from
-    /// `psbc` or recompiled from `source` on demand if another VM or dynamic `require()` needs it.
+    /// Decoded successfully from `.psbc` earlier, then dropped after VM loading; re-decoded from
+    /// `psbc` on demand if another VM or dynamic `require()` needs it.
     #[cfg(any(feature = "runtime", test))]
     Released,
 }
@@ -729,7 +729,10 @@ impl ModuleSlot {
 
     #[cfg(any(feature = "runtime", test))]
     fn can_release(&self) -> bool {
-        self.psbc.is_some() || self.source.is_some()
+        // Restrict release to `.psbc`-backed slots: re-decoding `.psbc` is fast and read-only bytes
+        // stay mapped, whereas source-only dev/watch bundles keep their compiled bytecode cached
+        // for zero-UI-compile dynamic `require()` and incremental `compile_from` reuse.
+        self.psbc.is_some()
     }
 
     pub(crate) fn is_compiled(&self) -> bool {
@@ -767,8 +770,8 @@ impl ModuleSlot {
         res
     }
 
-    /// Drops the retained `CompiledModule` once loaded into a VM, keeping `Err` diagnostics and
-    /// never dropping a slot with neither `.psbc` bytes nor source text to re-decode from.
+    /// Drops the retained `CompiledModule` once loaded into a VM for `.psbc`-backed slots, keeping
+    /// `Err` diagnostics and source-only/owned-only slots cached.
     #[cfg(any(feature = "runtime", test))]
     pub(crate) fn release_compiled(&self) -> bool {
         if !self.can_release() {
@@ -843,7 +846,7 @@ impl Compiled {
             .or_else(|| self.bundle.json_files.get(&key).map(|s| &**s))
     }
 
-    /// Releases decoded `CompiledModule` caches for every slot backed by `.psbc` or source text.
+    /// Releases decoded `CompiledModule` caches for every `.psbc`-backed slot.
     #[cfg(feature = "runtime")]
     pub(crate) fn release_compiled(&self) {
         for slot in self.bundle.modules.values() {
@@ -851,7 +854,7 @@ impl Compiled {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime"))]
     pub(crate) fn cached_module_count(&self) -> usize {
         self.bundle
             .modules
