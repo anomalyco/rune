@@ -23,9 +23,9 @@ use crate::syntax::hash_of;
 /// Horizontal padding inside the line-number gutter (left and right of the digits).
 pub(super) const GUTTER_PAD_X: f32 = 10.0;
 
-/// Maximum cached wrap-width entries per thread.
+/// Maximum cached wrap-width entries per runtime.
 const MAX_WRAP_WIDTHS: usize = 64;
-/// Byte budget for cached soft-wrap visual row counts.
+/// Byte budget for cached soft-wrap visual row counts per runtime.
 const WRAP_ROWS_BUDGET: usize = 512 * 1024;
 
 struct WrapRowsEntry {
@@ -38,53 +38,50 @@ struct WrapRowsEntry {
     rows: Rc<[usize]>,
 }
 
-thread_local! {
-    static WRAP_WIDTHS: RefCell<HashMap<(u64, u64), f32>> = {
-        rune::register_thread_rest_hook(rest_gutter_caches);
-        RefCell::new(HashMap::new())
-    };
-    static WRAP_ROWS: RefCell<Budget<u64, WrapRowsEntry>> = {
-        rune::register_thread_rest_hook(rest_gutter_caches);
-        RefCell::new(Budget::new(WRAP_ROWS_BUDGET))
-    };
+pub(crate) struct GutterCaches {
+    wrap_widths: HashMap<u64, f32>,
+    wrap_rows: Budget<u64, WrapRowsEntry>,
 }
 
-fn rest_gutter_caches() {
-    WRAP_WIDTHS.try_with(|m| {
-        if let Ok(mut m) = m.try_borrow_mut() {
-            m.clear();
-            m.shrink_to_fit();
-        }
-    }).ok();
-    WRAP_ROWS.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.rest();
-        }
-    }).ok();
-}
-
-pub(super) fn cached_wrap_width(runtime_id: u64, site: u64) -> Option<f32> {
-    let key = (runtime_id, site);
-    WRAP_WIDTHS.with_borrow(|m| m.get(&key).copied())
-}
-
-pub(super) fn update_wrap_width(runtime_id: u64, site: u64, width: f32) -> bool {
-    if !width.is_finite() || width <= 0.0 {
-        return false;
+impl GutterCaches {
+    fn new() -> Self {
+        Self { wrap_widths: HashMap::new(), wrap_rows: Budget::per_runtime(WRAP_ROWS_BUDGET) }
     }
-    let key = (runtime_id, site);
-    WRAP_WIDTHS.with_borrow_mut(|m| {
-        if let Some(&prev) = m.get(&key)
+
+    fn rest(&mut self, commit_gen: u64) {
+        self.wrap_widths.clear();
+        self.wrap_widths.shrink_to_fit();
+        self.wrap_rows.rest_at(commit_gen);
+    }
+
+    pub(crate) fn wrap_width(&self, site: u64) -> Option<f32> {
+        self.wrap_widths.get(&site).copied()
+    }
+
+    pub(crate) fn update_wrap_width(&mut self, site: u64, width: f32) -> bool {
+        if !width.is_finite() || width <= 0.0 {
+            return false;
+        }
+        if let Some(&prev) = self.wrap_widths.get(&site)
             && (prev - width).abs() <= 0.5
         {
             return false;
         }
-        if m.len() >= MAX_WRAP_WIDTHS && !m.contains_key(&key) {
-            m.clear();
+        if self.wrap_widths.len() >= MAX_WRAP_WIDTHS && !self.wrap_widths.contains_key(&site) {
+            self.wrap_widths.clear();
         }
-        m.insert(key, width);
+        self.wrap_widths.insert(site, width);
         true
-    })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wrap_rows_bytes(&self) -> usize {
+        self.wrap_rows.bytes()
+    }
+}
+
+pub(crate) fn gutter_caches_slot() -> Rc<RefCell<GutterCaches>> {
+    rune::runtime_slot(GutterCaches::new, Some(GutterCaches::rest))
 }
 
 /// Computes the outer gutter width in points for a `digits`-wide digit lane in `style`
@@ -392,18 +389,21 @@ pub(super) fn visual_rows_per_logical_line(
         }
     };
     let key = hash_of((style, width_q, wrap_anywhere, line_count, line_starts_hash, display_text));
-    if let Some(hit) = WRAP_ROWS.with_borrow_mut(|c| {
-        c.get(&key)
-            .filter(|e| {
-                e.width_q == width_q
-                    && e.wrap_anywhere == wrap_anywhere
-                    && e.line_count == line_count
-                    && e.line_starts_hash == line_starts_hash
-                    && e.style == style
-                    && e.src == display_text
-            })
-            .map(|e| e.rows.clone())
-    }) {
+    let caches = gutter_caches_slot();
+    if let Some(hit) = caches
+        .borrow_mut()
+        .wrap_rows
+        .get(&key)
+        .filter(|e| {
+            e.width_q == width_q
+                && e.wrap_anywhere == wrap_anywhere
+                && e.line_count == line_count
+                && e.line_starts_hash == line_starts_hash
+                && e.style == style
+                && e.src == display_text
+        })
+        .map(|e| e.rows.clone())
+    {
         return hit;
     }
 
@@ -463,21 +463,19 @@ pub(super) fn visual_rows_per_logical_line(
     let rows: Rc<[usize]> = counts.into();
     let bytes = display_text.len() + rows.len() * size_of::<usize>() + 96;
     if bytes <= WRAP_ROWS_BUDGET {
-        WRAP_ROWS.with_borrow_mut(|c| {
-            c.insert(
-                key,
-                WrapRowsEntry {
-                    src: display_text.to_owned(),
-                    style,
-                    width_q,
-                    wrap_anywhere,
-                    line_count,
-                    line_starts_hash,
-                    rows: rows.clone(),
-                },
-                bytes,
-            );
-        });
+        caches.borrow_mut().wrap_rows.insert(
+            key,
+            WrapRowsEntry {
+                src: display_text.to_owned(),
+                style,
+                width_q,
+                wrap_anywhere,
+                line_count,
+                line_starts_hash,
+                rows: rows.clone(),
+            },
+            bytes,
+        );
     }
     rows
 }
@@ -752,45 +750,47 @@ mod wrap_rows_rest_tests {
 
     #[test]
     fn wrap_rows_registers_rest_hook_without_touching_wrap_widths() {
+        struct App {
+            show: bool,
+            slot: Rc<RefCell<Option<Rc<RefCell<GutterCaches>>>>>,
+        }
+        fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+            let out = if s.show {
+                LineNumberGutter::new("alpha beta gamma delta epsilon zeta eta theta")
+                    .wrap_width(Some(40.0))
+                    .build(&Kit::neutral(true))
+            } else {
+                el()
+            };
+            *s.slot.borrow_mut() = Some(gutter_caches_slot());
+            out
+        }
         std::thread::spawn(|| {
-            fn view(show: &bool, _: &mut rune::Cx<bool>) -> El {
-                if *show {
-                    let k = Kit::neutral(true);
-                    LineNumberGutter::new("alpha beta gamma delta epsilon zeta eta theta")
-                        .wrap_width(Some(40.0))
-                        .build(&k)
-                } else {
-                    el()
-                }
-            }
-
-            let mut rt = rune::Runtime::new(true, view, (200.0, 120.0), rune::Env::new(true, 1.0));
-            rt.frame(0.0);
-            assert!(
-                WRAP_ROWS.with_borrow(|c| c.bytes()) > 0,
-                "expected LineNumberGutter wrap measurement to populate WRAP_ROWS"
+            let cap = Rc::new(RefCell::new(None));
+            let mut rt = rune::Runtime::new(
+                App { show: true, slot: Rc::clone(&cap) },
+                view,
+                (200.0, 120.0),
+                rune::Env::new(true, 1.0),
             );
-
-            // Advance one commit without the gutter so WRAP_ROWS entries are stale, then rest.
-            rt.update(|show, _| *show = false);
+            rt.frame(0.0);
+            let slot = cap.borrow().clone().unwrap();
+            assert!(slot.borrow().wrap_rows_bytes() > 0, "expected wrap measurement to populate wrap_rows");
+            // Advance one commit without the gutter so wrap_rows entries are stale, then rest.
+            rt.update(|s, _| s.show = false);
             rt.frame(0.0);
             rt.rest();
-            assert_eq!(
-                WRAP_ROWS.with_borrow(|c| c.bytes()),
-                0,
-                "WRAP_ROWS must rest even when WRAP_WIDTHS was never touched first"
-            );
-
-            // Initializing WRAP_WIDTHS afterward remains idempotent and rests both caches.
-            assert!(update_wrap_width(1, 1, 120.0));
-            rt.update(|show, _| *show = true);
+            assert_eq!(slot.borrow().wrap_rows_bytes(), 0, "wrap_rows must rest without touching wrap_widths");
+            // Updating wrap_widths afterward rests both caches on the runtime's slot.
+            assert!(slot.borrow_mut().update_wrap_width(1, 120.0));
+            rt.update(|s, _| s.show = true);
             rt.frame(0.0);
-            assert!(WRAP_ROWS.with_borrow(|c| c.bytes()) > 0);
-            rt.update(|show, _| *show = false);
+            assert!(slot.borrow().wrap_rows_bytes() > 0);
+            rt.update(|s, _| s.show = false);
             rt.frame(0.0);
             rt.rest();
-            assert_eq!(WRAP_ROWS.with_borrow(|c| c.bytes()), 0);
-            assert_eq!(cached_wrap_width(1, 1), None);
+            assert_eq!(slot.borrow().wrap_rows_bytes(), 0);
+            assert_eq!(slot.borrow().wrap_width(1), None);
         })
         .join()
         .unwrap();
