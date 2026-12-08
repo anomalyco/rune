@@ -60,13 +60,19 @@ pub(crate) struct Target {
 pub(crate) struct Pipes {
     device: wgpu::Device,
     layout: wgpu::PipelineLayout,
+    cache: Option<wgpu::PipelineCache>,
     modules: [OnceLock<wgpu::ShaderModule>; KINDS],
     targets: Vec<Target>,
 }
 
 impl Pipes {
-    pub(crate) fn new(device: &wgpu::Device, layout: wgpu::PipelineLayout, format: wgpu::TextureFormat) -> Pipes {
-        let mut pipes = Pipes { device: device.clone(), layout, modules: Default::default(), targets: Vec::new() };
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        layout: wgpu::PipelineLayout,
+        format: wgpu::TextureFormat,
+        cache: Option<wgpu::PipelineCache>,
+    ) -> Pipes {
+        let mut pipes = Pipes { device: device.clone(), layout, cache, modules: Default::default(), targets: Vec::new() };
         pipes.add(format);
         pipes
     }
@@ -138,7 +144,7 @@ impl Pipes {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend_state(blend)), write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: self.cache.as_ref(),
         })
     }
 }
@@ -148,6 +154,7 @@ impl Pipes {
 pub(crate) struct Passes<const N: usize> {
     device: wgpu::Device,
     layout: wgpu::PipelineLayout,
+    cache: Option<wgpu::PipelineCache>,
     label: &'static str,
     source: &'static str,
     entries: [&'static str; N],
@@ -156,8 +163,20 @@ pub(crate) struct Passes<const N: usize> {
 }
 
 impl<const N: usize> Passes<N> {
-    pub(crate) fn new(device: &wgpu::Device, layout: wgpu::PipelineLayout, label: &'static str, source: &'static str, entries: [&'static str; N], format: wgpu::TextureFormat) -> Self {
-        Passes { device: device.clone(), layout, label, source, entries, format, built: OnceLock::new() }
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        layout: wgpu::PipelineLayout,
+        label: &'static str,
+        source: &'static str,
+        entries: [&'static str; N],
+        format: wgpu::TextureFormat,
+        cache: Option<wgpu::PipelineCache>,
+    ) -> Self {
+        Passes { device: device.clone(), layout, cache, label, source, entries, format, built: OnceLock::new() }
+    }
+
+    pub(crate) fn built(&self) -> usize {
+        if self.built.get().is_some() { N } else { 0 }
     }
 
     pub(crate) fn get(&self) -> &[wgpu::RenderPipeline; N] {
@@ -181,7 +200,7 @@ impl<const N: usize> Passes<N> {
                         targets: &[Some(wgpu::ColorTargetState { format: self.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: self.cache.as_ref(),
                 });
                 slots[i].set(pipeline).ok();
             });

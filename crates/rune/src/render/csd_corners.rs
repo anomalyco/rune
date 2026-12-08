@@ -86,6 +86,7 @@ struct Vertex {
                         }
                         shader
                     });
+                let pipeline_cache = super::pipelines::cache::wgpu_pipeline_cache(device);
                 let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("rounded corners"),
                     layout: None,
@@ -130,8 +131,9 @@ struct Vertex {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 });
+                super::pipelines::cache::note_pipeline_compiled(device);
                 if let Some(c) = &cache {
                     c.put_csd_corners(format, pipeline.clone());
                 }

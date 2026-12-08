@@ -136,6 +136,7 @@ struct FxCache {
     device_key: DeviceKey,
     format: wgpu::TextureFormat,
     fx: FxRenderer,
+    compiled_pipelines: usize,
 }
 
 #[derive(Default)]
@@ -177,12 +178,14 @@ impl Compositor<State> for Gfx {
         let device_key = f.device_key();
         if self.fx.as_ref().is_none_or(|c| c.device_key != device_key || c.format != f.format) {
             self.fx = None;
-            let mut fx = FxRenderer::new(device, f.format, FxOptions { dither: true });
+            let cache = f.pipeline_cache();
+            let mut fx = FxRenderer::with_pipeline_cache(device, f.format, FxOptions { dither: true }, cache.as_ref());
             fx.set_fire_sim(device, true);
             fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
-            self.fx = Some(FxCache { device_key, format: f.format, fx });
+            self.fx = Some(FxCache { device_key, format: f.format, fx, compiled_pipelines: 0 });
         }
-        let fx = &mut self.fx.as_mut().unwrap().fx;
+        let cache_entry = self.fx.as_mut().unwrap();
+        let fx = &mut cache_entry.fx;
         fx.set_srgb_blend(f.srgb_blend());
         fx.prepare_with_encoder(device, queue, f.encoder, &FxFrame { viewport: [size.0, size.1], scale: 1.0, layers: &layers, backdrop: None, sources: &[] }, &placements);
         if fire {
@@ -201,5 +204,10 @@ impl Compositor<State> for Gfx {
                 EffectPhase::Draw(pass) => fx.draw_layer_in(pass, s.format, s.origin, k),
             }
         });
+        let compiled = fx.compiled_pipeline_count();
+        if compiled != cache_entry.compiled_pipelines {
+            cache_entry.compiled_pipelines = compiled;
+            f.note_pipeline_compiled();
+        }
     }
 }

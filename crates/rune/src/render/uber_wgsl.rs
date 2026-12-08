@@ -22,10 +22,10 @@ pub(crate) fn windfoil() -> &'static str {
         .as_str()
 }
 
-/// Build-time digest covering Rune's built-in WGSL shaders so persisted Android Vulkan
-/// pipeline caches rotate automatically when any built-in shader changes.
-#[cfg(target_os = "android")]
-pub(crate) fn android_shader_fingerprint() -> String {
+/// Build-time digest covering Rune's built-in WGSL shaders so persisted Vulkan pipeline caches
+/// rotate automatically when any built-in shader changes.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) fn vulkan_shader_fingerprint() -> String {
     let mut h = blake3::Hasher::new();
     for part in [
         WINDFOIL_BLAKE3,

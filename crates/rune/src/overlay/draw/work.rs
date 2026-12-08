@@ -428,6 +428,8 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     crate::render::gpu_events::presented();
     if !overlay.prewarm && !gpu.is_lost() {
         renderer.warm_effects(&gpu.device);
+        #[cfg(target_os = "linux")]
+        crate::render::flush_pipeline_cache_async(&gpu.device);
     }
     // `frame` was consumed by `queue.present`: release texture tracking before post-present poll.
     overlay.core.note_frame_texture_released(overlay.app);

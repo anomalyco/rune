@@ -3,6 +3,8 @@
 
 pub(super) mod cache;
 pub(super) mod fullscreen;
+#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+pub(super) mod vulkan_cache;
 
 use super::{
     ATLAS_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
@@ -168,6 +170,8 @@ impl Renderer {
         }
         let (bgl, layout, spring_layout, shader, pipeline) = built?;
         cache::flush_pipeline_cache_async(device);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::window::rest::maybe_trim_heap_post_compile();
         let atlas = Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_START_ROWS);
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, None);
         let instances = rune_staging::GrowBuffer::new(

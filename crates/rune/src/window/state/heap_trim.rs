@@ -88,6 +88,38 @@ static TRIM_ENABLED: AtomicBool = AtomicBool::new(true);
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 static TRIM_C_HEAP: AtomicBool = AtomicBool::new(false);
 
+/// One-shot state machine for the startup post-compile background glibc heap trim.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PostCompileTrim {
+    #[default]
+    Pending,
+    Running,
+    Done,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+impl PostCompileTrim {
+    /// Transitions `Pending -> Running` and returns `true` once; returns `false` when already
+    /// running or completed.
+    pub(super) fn try_start(&mut self) -> bool {
+        if *self == Self::Pending {
+            *self = Self::Running;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions `Running -> Done` after execution, or back to `Pending` if spawning the
+    /// background task failed so a later compile may retry.
+    pub(super) fn finish(&mut self, completed: bool) {
+        if *self == Self::Running {
+            *self = if completed { Self::Done } else { Self::Pending };
+        }
+    }
+}
+
 /// Explicit state machine for the process-wide background heap trim.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -439,8 +471,8 @@ pub(super) fn probe_glibc_tiers(
 mod glibc {
     use super::{
         HeapSample, PROBE_LOW_MEM_FALLBACK_SIZE, PROBE_MMAP_SIZE, PROBE_SIZE, PROBE_SLEEP_AFTER,
-        ProbeCache, ProbeOutcome, ProbeSizes, TrimEffect, TrimEvent, TrimState, probe_glibc_tiers,
-        step, trim_c_heap_enabled, trim_enabled,
+        PostCompileTrim, ProbeCache, ProbeOutcome, ProbeSizes, TrimEffect, TrimEvent, TrimState,
+        probe_glibc_tiers, step, trim_c_heap_enabled, trim_enabled,
     };
     use std::ffi::{CStr, c_int};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -491,6 +523,7 @@ mod glibc {
     static GLIBC_TRIM: Mutex<ProbeCache<MallocTrimFn>> = Mutex::new(ProbeCache::Unknown);
     static GLIBC_C_TRIM: OnceLock<Option<MallocTrimFn>> = OnceLock::new();
     static COORD: OnceLock<Coordinator> = OnceLock::new();
+    static POST_COMPILE: Mutex<PostCompileTrim> = Mutex::new(PostCompileTrim::Pending);
     static TRIM_CALLS: AtomicU64 = AtomicU64::new(0);
     static LAST_TRIM_NANOS: AtomicU64 = AtomicU64::new(0);
 
@@ -578,18 +611,41 @@ mod glibc {
         glibc_trim_fn().is_some()
     }
 
-    pub(super) fn maybe_trim_heap() {
-        if !trim_enabled() {
-            return;
-        }
-        let trim_fn = if trim_c_heap_enabled() {
+    fn active_trim_fn() -> Option<MallocTrimFn> {
+        if trim_c_heap_enabled() {
             *GLIBC_C_TRIM.get_or_init(resolve_raw_glibc_trim)
         } else {
             glibc_trim_fn()
-        };
-        let Some(trim_fn) = trim_fn else {
+        }
+    }
+
+    pub(super) fn maybe_trim_heap_post_compile() {
+        if !trim_enabled()
+            || !POST_COMPILE.lock().unwrap_or_else(PoisonError::into_inner).try_start()
+        {
             return;
-        };
+        }
+        let spawned = rune_core::task::spawn("malloc-trim-startup", || {
+            if trim_enabled()
+                && let Some(trim_fn) = active_trim_fn()
+            {
+                // SAFETY: `trim_fn` is glibc's `malloc_trim(size_t)` resolved via
+                // `dlsym(RTLD_DEFAULT)` after `active_trim_fn` confirmed either a glibc-backed
+                // global allocator or explicit `App::trim_c_heap_at_rest(true)` opt-in;
+                // `malloc_trim(0)` takes no pointers and releases free arena pages to the OS
+                // without invalidating live allocations.
+                let _ = unsafe { trim_fn(0) };
+            }
+            POST_COMPILE.lock().unwrap_or_else(PoisonError::into_inner).finish(true);
+        });
+        if spawned.is_err() {
+            POST_COMPILE.lock().unwrap_or_else(PoisonError::into_inner).finish(false);
+        }
+    }
+
+    pub(super) fn maybe_trim_heap() {
+        if !trim_enabled() { return; }
+        let Some(trim_fn) = active_trim_fn() else { return };
         let c = coord();
         let should_spawn = {
             let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -658,6 +714,15 @@ pub(crate) fn maybe_trim_heap() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 #[inline]
 pub(crate) fn maybe_trim_heap() {}
+
+/// One-shot guarded background glibc `malloc_trim(0)` after startup pipeline compilation.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn maybe_trim_heap_post_compile() { glibc::maybe_trim_heap_post_compile(); }
+
+/// No-op off Linux/glibc (macOS, Windows, musl, Android, iOS).
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[inline]
+pub(crate) fn maybe_trim_heap_post_compile() {}
 
 /// Returns `true` only on Linux/glibc when the process-wide Rust global allocator is backed by
 /// glibc `malloc`.

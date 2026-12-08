@@ -219,7 +219,9 @@ pub struct FxRenderer {
     blur_weights: Vec<u32>,
     viewport: [u32; 2],
     opts: FxOptions,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     sims: Option<crate::sim::Sims>,
+    sims_compiled: usize,
     /// Upload staging, made by the first `prepare`, and the globals it last wrote.
     staging: Option<(rune_staging::Staging, Globals)>,
     /// Packed explicit scroll-fade stops (`rune::Runtime::fade_stops`) uploaded into `backdrop_encoding.zw`.
@@ -255,6 +257,25 @@ impl FxRenderer {
     /// Panics if the device allows fewer storage buffers per shader stage than rune-fx binds (as on
     /// WebGL2). Check `FxRenderer::supported` first on devices that may lack them.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, opts: FxOptions) -> FxRenderer {
+        Self::with_pipeline_cache(device, format, opts, None)
+    }
+
+    /// Like [`Self::new`], passing an optional `wgpu::PipelineCache` to lazily compiled effect,
+    /// mask-pyramid, backdrop-blur, and fire-simulation pipelines on `device`.
+    ///
+    /// Passing `None` behaves identically to [`Self::new`]. Pass `None` when `device` was created
+    /// without `wgpu::Features::PIPELINE_CACHE`.
+    ///
+    /// When sharing a host-managed persistent cache (such as `rune::compose::Frame::pipeline_cache`
+    /// or `rune::render::Gpu::pipeline_cache`), compare [`Self::compiled_pipeline_count`] across
+    /// frames and notify/flush the host cache whenever the count grows.
+    pub fn with_pipeline_cache(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        opts: FxOptions,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> FxRenderer {
+        let pipeline_cache = pipeline_cache.cloned();
         let allowed = device.limits().max_storage_buffers_per_shader_stage;
         if allowed < crate::support::FRAGMENT_STORAGE_BUFFERS {
             panic!("{}", FxUnsupported::StorageBuffers { needed: crate::support::FRAGMENT_STORAGE_BUFFERS, allowed });
@@ -310,7 +331,7 @@ impl FxRenderer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             })
         });
-        let pipes = Pipes::new(device, layout, format);
+        let pipes = Pipes::new(device, layout, format, pipeline_cache.clone());
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fx globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -350,7 +371,7 @@ impl FxRenderer {
             bind_group_layouts: &[Some(&mip_bgl)],
             immediate_size: 0,
         });
-        let mip = Passes::new(device, mip_layout, "fx mip", include_str!("shaders/mip.wgsl"), ["fs"], MaskPyramid::FORMAT);
+        let mip = Passes::new(device, mip_layout, "fx mip", include_str!("shaders/mip.wgsl"), ["fs"], MaskPyramid::FORMAT, pipeline_cache.clone());
 
         // Backdrop blur pyramid (frosted glass).
         let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -367,7 +388,7 @@ impl FxRenderer {
             bind_group_layouts: &[Some(&blur_bgl)],
             immediate_size: 0,
         });
-        let blur_passes = Passes::new(device, blur_layout, "fx blur", include_str!("shaders/blur.wgsl"), ["fs_down", "fs_up"], wgpu::TextureFormat::Rgba16Float);
+        let blur_passes = Passes::new(device, blur_layout, "fx blur", include_str!("shaders/blur.wgsl"), ["fs_down", "fs_up"], wgpu::TextureFormat::Rgba16Float, pipeline_cache.clone());
         let blur_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fx blur params"),
             size: (BLUR_SLOTS * 256) as u64,
@@ -409,11 +430,27 @@ impl FxRenderer {
             blur_weights: Vec::new(),
             viewport: [0, 0],
             opts,
+            pipeline_cache,
             sims: None,
+            sims_compiled: 0,
             staging: None,
             fade_stops: [0.0; 2],
             uploaded_fade_stops: [0.0; 2],
         }
+    }
+
+    /// The optional `wgpu::PipelineCache` passed to [`Self::with_pipeline_cache`], if any.
+    pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref()
+    }
+
+    /// Monotonic count of pipelines built by this renderer across effect families, mask-pyramid
+    /// passes, backdrop-blur passes, and fire-simulation compute shaders.
+    ///
+    /// Compare across frames to detect lazy pipeline compilation and mark or flush a shared
+    /// `wgpu::PipelineCache`.
+    pub fn compiled_pipeline_count(&self) -> usize {
+        self.pipes.built() + self.mip.built() + self.blur_passes.built() + self.sims_compiled
     }
 
     /// Lets this renderer draw into targets of another format too, so one renderer serves a
@@ -476,7 +513,10 @@ impl FxRenderer {
     /// Off by default; when on, call `simulate` every frame after `prepare` and before drawing.
     pub fn set_fire_sim(&mut self, device: &wgpu::Device, on: bool) {
         match (on, self.sims.is_some()) {
-            (true, false) => self.sims = Some(crate::sim::Sims::new(device)),
+            (true, false) => {
+                self.sims = Some(crate::sim::Sims::new(device, self.pipeline_cache.as_ref()));
+                self.sims_compiled += crate::sim::PIPELINE_COUNT;
+            }
             (false, true) => self.sims = None,
             _ => {}
         }
