@@ -14,7 +14,7 @@ use rune_perf::live::{
 
 use crate::activity::{Activity, ActivityTracker};
 use crate::config::{ConfigError, MonitorConfig};
-use crate::export::{CaptureExport, ExportMeta, build_export};
+use crate::export::{CaptureExport, ExportMeta, build_export, gauge_breakdown};
 use crate::export_ring::{AttemptRecord, ExportFrame, ExportRing, ExportRingState, RingEvent};
 use crate::process::ProcessHistory;
 use crate::spans::{HostAttribution, HostSpanHandle, HostSpanTable};
@@ -77,15 +77,18 @@ enum Visibility {
     Visible,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum CaptureState {
     Live,
     ArmedTrigger,
-    Frozen { frozen_at: Instant },
+    Frozen {
+        frozen_at: Instant,
+        gauges: Vec<(&'static str, u64)>,
+    },
 }
 
 impl CaptureState {
-    fn public(self) -> Capture {
+    fn public(&self) -> Capture {
         match self {
             Self::Live => Capture::Live,
             Self::ArmedTrigger => Capture::ArmedTrigger,
@@ -268,7 +271,10 @@ impl WindowMonitor {
             }
             Control::Freeze => {
                 if !matches!(self.capture, CaptureState::Frozen { .. }) {
-                    self.capture = CaptureState::Frozen { frozen_at: at };
+                    self.capture = CaptureState::Frozen {
+                        frozen_at: at,
+                        gauges: gauge_breakdown(),
+                    };
                 }
             }
             Control::Resume => {
@@ -293,8 +299,9 @@ impl WindowMonitor {
                 self.stats_window.clear();
                 self.app_caches = [CacheCounts::default(); APP_CACHE_SLOTS];
                 self.activity.reset();
-                if let CaptureState::Frozen { frozen_at } = &mut self.capture {
+                if let CaptureState::Frozen { frozen_at, gauges } = &mut self.capture {
                     *frozen_at = at;
+                    *gauges = gauge_breakdown();
                 }
             }
         }
@@ -332,8 +339,8 @@ impl WindowMonitor {
 
     /// Produces a borrowed, allocation-free snapshot evaluated at `at`.
     pub fn snapshot(&self, at: Instant) -> WindowSnapshot<'_> {
-        let eval_at = match self.capture {
-            CaptureState::Frozen { frozen_at } => frozen_at,
+        let eval_at = match &self.capture {
+            CaptureState::Frozen { frozen_at, .. } => *frozen_at,
             _ => at,
         };
         WindowSnapshot { monitor: self, eval_at }
@@ -342,7 +349,10 @@ impl WindowMonitor {
     pub(crate) fn config_ref(&self) -> &MonitorConfig { &self.config }
     pub(crate) fn epoch(&self) -> Option<Instant> { self.epoch }
     pub(crate) fn frozen_at(&self) -> Option<Instant> {
-        match self.capture { CaptureState::Frozen { frozen_at } => Some(frozen_at), _ => None }
+        match &self.capture { CaptureState::Frozen { frozen_at, .. } => Some(*frozen_at), _ => None }
+    }
+    pub(crate) fn frozen_gauges(&self) -> Option<&[(&'static str, u64)]> {
+        match &self.capture { CaptureState::Frozen { gauges, .. } => Some(gauges), _ => None }
     }
     pub(crate) fn held_peak_export(&self, eval_at: Instant) -> Option<ExportFrame> {
         self.held_peak.filter(|p| eval_at < p.expires_at).and_then(|p| p.export_frame)
@@ -472,8 +482,11 @@ impl WindowMonitor {
             }
         }
 
-        if self.capture == CaptureState::ArmedTrigger && breached {
-            self.capture = CaptureState::Frozen { frozen_at: at };
+        if matches!(self.capture, CaptureState::ArmedTrigger) && breached {
+            self.capture = CaptureState::Frozen {
+                frozen_at: at,
+                gauges: gauge_breakdown(),
+            };
             self.sync_gate();
         }
     }

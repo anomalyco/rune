@@ -475,6 +475,7 @@ pub struct TextSystem {
     /// cached colour glyph slots in `GlyphCache`.
     color_epoch: u64,
     color_bytes: usize,
+    color_gauge: procwatch::Lease,
     /// Colour glyphs placed so far, painted or from the mask cache: with the atlas's count, a
     /// change the cache's next write must carry.
     color_placed: u64,

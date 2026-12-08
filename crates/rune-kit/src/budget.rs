@@ -30,11 +30,30 @@ pub(crate) struct Budget<K, V> {
     limit: usize,
     clock: u64,
     last_sweep: u64,
+    gauge: Option<procwatch::Lease>,
 }
 
 impl<K: Hash + Eq, V> Budget<K, V> {
     pub(crate) fn new(limit: usize) -> Self {
-        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0 }
+        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0, gauge: None }
+    }
+
+    pub(crate) fn with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
+        Budget {
+            map: HashMap::new(),
+            bytes: 0,
+            limit,
+            clock: 0,
+            last_sweep: 0,
+            gauge: Some(procwatch::Lease::empty(gauge)),
+        }
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if let Some(g) = &mut self.gauge {
+            g.set(self.bytes);
+        }
     }
 
     pub(crate) fn get<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
@@ -63,6 +82,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     {
         let Some(slot) = self.map.remove(key) else { return false };
         self.bytes -= slot.bytes;
+        self.sync_gauge();
         true
     }
 
@@ -81,6 +101,11 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.bytes
     }
 
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.gauge.as_ref().map_or(0, procwatch::Lease::bytes)
+    }
+
     /// Iterates over currently cached keys without counting them as used.
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
         self.map.keys()
@@ -96,6 +121,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         if self.map.capacity() > cap {
             self.map.shrink_to(cap);
         }
+        self.sync_gauge();
     }
 
     /// Inserts `key`, returning `true` if active TTL sweeping or budget eviction removed at least
@@ -115,6 +141,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         if self.bytes > self.limit {
             evicted |= self.evict(now);
         }
+        self.sync_gauge();
         evicted
     }
 
@@ -242,5 +269,37 @@ mod tests {
         assert!(b.peek("bump").is_some());
         assert!(b.peek("fresh").is_some());
         assert_eq!(b.bytes(), 340);
+    }
+
+    #[test]
+    fn budget_with_gauge_tracks_insert_remove_rest_and_drop() {
+        static TEST_G: procwatch::Gauge = procwatch::Gauge::heap("test.kit.budget");
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        rt.invalidate();
+        rt.frame(0.01);
+        let check_global = |expected: i64| {
+            if procwatch::gauges_enabled() {
+                assert_eq!(TEST_G.get(), expected);
+            }
+        };
+        {
+            let mut b = Budget::with_gauge(512, &TEST_G);
+            b.insert("a", (), 120);
+            b.insert("b", (), 80);
+            assert_eq!(b.gauge_bytes(), 200);
+            check_global(200);
+            assert!(b.remove("a"));
+            assert_eq!(b.gauge_bytes(), 80);
+            check_global(80);
+            rt.invalidate();
+            rt.frame(0.01);
+            b.rest();
+            assert_eq!(b.gauge_bytes(), 0);
+            check_global(0);
+            b.insert("c", (), 50);
+            assert_eq!(b.gauge_bytes(), 50);
+            check_global(50);
+        }
+        check_global(0);
     }
 }

@@ -34,6 +34,7 @@ icu_segmenter = { version = "2.3", default-features = false, features = ["compil
 # has them.
 parley = { workspace = true, features = ["std"] }
 parley_engine = { workspace = true }
+procwatch = { workspace = true }
 rune-core = { workspace = true }
 rune-image = { workspace = true }
 rune-justify = { workspace = true }

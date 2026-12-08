@@ -4669,6 +4669,7 @@ dependencies = [
 name = "rune-mermaid"
 version = "0.0.1"
 dependencies = [
+ "procwatch",
  "rune",
 ]
 
@@ -4802,6 +4803,7 @@ dependencies = [
  "objc2-core-text",
  "parley",
  "parley_engine",
+ "procwatch",
  "rune-core",
  "rune-image",
  "rune-justify",

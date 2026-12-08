@@ -264,6 +264,15 @@ fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         }
         None => out.write_all(b"null")?,
     }
+    if !exp.memory_breakdown.is_empty() {
+        out.write_all(b",\n    \"breakdown\": {")?;
+        for (i, &(name, bytes)) in exp.memory_breakdown.iter().enumerate() {
+            out.write_all(if i == 0 { b" " } else { b", " })?;
+            write_json_str(out, name)?;
+            write!(out, ": {bytes}")?;
+        }
+        out.write_all(b" }")?;
+    }
     out.write_all(
         b",\n    \"cols\": [\"atMs\",\"rss\",\"footprint\",\"commit\",\"heapLive\",\"rssPeak\",\"footprintPeak\"],\n    \"rows\": [",
     )?;

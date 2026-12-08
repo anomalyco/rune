@@ -7,7 +7,7 @@ publish = false
 description = "Opt-in live performance monitor adapter composing rune host signals, rune-perf::live reducers, and procwatch counters"
 
 [dependencies]
-procwatch = { workspace = true }
+procwatch = { workspace = true, features = ["release-gauges"] }
 rune = { workspace = true, default-features = false }
 rune-perf = { workspace = true }
 

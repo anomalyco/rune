@@ -264,3 +264,34 @@ fn collect_pops_frame_when_closure_unwinds() {
     cache().lock().unwrap().finished.record(Arc::from(SRC_OUTER_OK));
     assert_eq!(version("outer-4029"), 1);
 }
+
+#[test]
+fn math_gauge_tracks_ready_bitmap_bytes_across_insert_remove_and_clear() {
+    let mk_ready = |id: u64, byte_len: usize| {
+        CacheEntry::Ready(RenderedMath {
+            id,
+            pixels: Pixels::new(),
+            width_pt: 10.0,
+            height_pt: 10.0,
+            baseline_pt: 8.0,
+            margin_pt: 1.0,
+            byte_len,
+        })
+    };
+    let mut c = MathCache::default();
+    c.commit = 1;
+    c.insert(key("first"), mk_ready(1, 4_096));
+    c.insert(key("pending"), CacheEntry::Pending);
+    c.insert(key("second"), mk_ready(2, 2_048));
+    assert_eq!(c.gauge_bytes(), 6_144);
+    if procwatch::gauges_enabled() {
+        assert!(super::cache::MATH_GAUGE.get() >= 6_144);
+    }
+
+    c.remove_entry(&key("first"));
+    assert_eq!(c.gauge_bytes(), 2_048);
+
+    c.clear_bitmaps();
+    assert_eq!(c.gauge_bytes(), 0);
+    assert!(c.entries.contains_key(&key("pending")), "pending render preserved");
+}

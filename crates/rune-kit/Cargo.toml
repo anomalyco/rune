@@ -7,6 +7,7 @@ description = "Generic, themable components for Rune. Components read only seman
 autotests = false
 
 [dependencies]
+procwatch = { workspace = true }
 rune = { workspace = true }
 rune-headless = { workspace = true }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
@@ -90,7 +91,6 @@ required-features = ["markdown"]
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }
-procwatch = { workspace = true }
 # The accessibility tree tests read and write `Runtime::accessibility_json` (tests/a11y).
 serde_json = { workspace = true }
 # Reference rasteriser for the built-in glyphs (tests/integration/glyphs.rs).

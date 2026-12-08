@@ -186,8 +186,8 @@ impl TextLinksCache {
     fn new() -> Self {
         rune::register_thread_rest_hook(rest_cache);
         Self {
-            blocks: Budget::new(BLOCK_CACHE_BYTES),
-            rows: Budget::new(ROW_CACHE_BYTES),
+            blocks: Budget::with_gauge(BLOCK_CACHE_BYTES, &super::cache::MARKDOWN_GAUGE),
+            rows: Budget::with_gauge(ROW_CACHE_BYTES, &super::cache::MARKDOWN_GAUGE),
             docs: VecDeque::new(),
         }
     }

@@ -18,6 +18,8 @@ use crate::error::MermaidError;
 use crate::layout::steady;
 use crate::{DiagramStyle, Hover, try_scene};
 
+static SCENES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.mermaid.scenes");
+
 /// Scenes kept at most.
 pub(crate) const CACHE_LEN: usize = 24;
 /// Estimated bytes of scenes kept, unless one scene alone is larger.
@@ -113,17 +115,33 @@ impl Entry {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Cache {
     entries: Vec<Entry>,
     bytes: usize,
     clock: u64,
+    gauge: procwatch::Lease,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+            clock: 0,
+            gauge: procwatch::Lease::empty(&SCENES_GAUGE),
+        }
+    }
 }
 
 impl Cache {
     fn new() -> Self {
         rune::register_thread_rest_hook(rest_scenes);
         Cache::default()
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.gauge.set(self.bytes);
     }
 
     /// The scene kept for `k`, marked as just used.
@@ -170,6 +188,7 @@ impl Cache {
             used: self.clock,
             commit: now,
         });
+        self.sync_gauge();
     }
 
     #[cfg(test)]
@@ -198,6 +217,7 @@ impl Cache {
 
     fn recount(&mut self) {
         self.bytes = self.entries.iter().map(|e| e.bytes).sum();
+        self.sync_gauge();
     }
 }
 

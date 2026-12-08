@@ -107,9 +107,9 @@ fn stale_cache_retains_over_three_mib_across_commits_and_trims_on_rest() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(440);
-    // 200 entries * (451 * 64 + 2048) = 6,182,400 B (~5.9 MiB): exceeds the former 3 MiB cap
-    // while fitting comfortably inside the 8 MiB STALE_BYTES budget.
-    let entries: Vec<String> = (0..200).map(|i| format!("entry {i:04} {pad}")).collect();
+    // 120 entries * (451 * 64 + 2048) = 3,709,440 B (~3.54 MiB): exceeds the former 3 MiB cap
+    // while fitting comfortably inside the 4 MiB STALE_BYTES budget.
+    let entries: Vec<String> = (0..120).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
     }
@@ -123,7 +123,7 @@ fn stale_cache_retains_over_three_mib_across_commits_and_trims_on_rest() {
         text.layout_rich("active tab header", &[], style, 1.0, None);
         text.end_commit();
     }
-    assert_eq!(text.cached_layout_count(), 201, "all 200 inactive-tab layouts stay cached past 2 commits");
+    assert_eq!(text.cached_layout_count(), 121, "all 120 inactive-tab layouts stay cached past 2 commits");
 
     // Switching back to the inactive tab must hit every layout without reshaping.
     let shaped_before = text.shaped;
@@ -292,11 +292,11 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     use super::{STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 8 << 20);
-    assert_eq!(STALE_PARAGRAPH_BYTES, 4 << 20);
-    assert_eq!(STALE_ELISION_BYTES, 2 << 20);
-    assert_eq!(STALE_RUN_BYTES, 2 << 20);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 16 << 20);
+    assert_eq!(STALE_BYTES, 4 << 20);
+    assert_eq!(STALE_PARAGRAPH_BYTES, 1 << 20);
+    assert_eq!(STALE_ELISION_BYTES, 512 << 10);
+    assert_eq!(STALE_RUN_BYTES, 512 << 10);
+    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 6 << 20);
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
@@ -373,4 +373,35 @@ fn single_line_start_ltr_layout_reuses_rc_and_id_across_wider_widths_and_rebreak
     let nl2 = ts_nl.layout_rich("a\nb", &[], style, 1.0, Some(350.0));
     assert!(!Rc::ptr_eq(&nl1, &nl2));
     assert_eq!(ts_nl.rebroken, nr0 + 1);
+}
+
+#[test]
+fn layouts_gauge_tracks_active_and_rest_bytes_precisely() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    assert_eq!(text.layouts.gauge_bytes(), 0);
+    let _ = text.layout_rich("first layout entry", &[], style, 1.0, None);
+    let _ = text.layout_rich("second layout entry", &[], style, 1.0, None);
+    text.end_commit();
+
+    let after_first = text.layouts.total_bytes() as usize;
+    assert!(after_first > 0);
+    assert_eq!(text.layouts.gauge_bytes(), after_first);
+    if procwatch::gauges_enabled() {
+        assert!(super::LAYOUTS_GAUGE.get() >= after_first as i64);
+    }
+
+    let _ = text.layout_rich("latest commit only", &[], style, 1.0, None);
+    text.end_commit();
+    let before_rest = text.layouts.total_bytes() as usize;
+    assert_eq!(text.layouts.gauge_bytes(), before_rest);
+
+    text.rest();
+    let after_rest = text.layouts.total_bytes() as usize;
+    assert!(after_rest < before_rest);
+    assert_eq!(text.layouts.gauge_bytes(), after_rest);
+    if procwatch::gauges_enabled() {
+        assert!(super::LAYOUTS_GAUGE.get() >= after_rest as i64);
+    }
 }

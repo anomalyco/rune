@@ -263,9 +263,13 @@ impl Script {
         self.inner.metrics.get()
     }
 
-    /// Runs a full garbage collection cycle and trims host-side scratch tables (call from
-    /// `App::on_rest`). Also disposes and drops any idle prewarmed spare VM from
-    /// [`Script::prewarm`] unless a watched reload is currently compiling or ready to apply.
+    /// Runs a full garbage collection cycle (`GcShrinkMode::Full` inside `psychoscript`) and trims
+    /// host-side scratch tables (call from `App::on_rest`). Also disposes and drops any idle
+    /// prewarmed spare VM from [`Script::prewarm`] unless a watched reload is currently compiling
+    /// or ready to apply.
+    ///
+    /// Note: pinned `psychoscript` runs `GcShrinkMode::Idle` incrementally on `LiveSession::enter`
+    /// exit and does not expose a separate public `gc_idle` method on `LiveSession`.
     pub fn collect_garbage(&self) {
         self.inner.trim_host_buffers();
         if let Some(vm) = self.inner.vm()
