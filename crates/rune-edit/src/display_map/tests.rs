@@ -814,8 +814,7 @@ fn rich_specs_pills_and_soft_breaks_map_multiline_transforms_linearly() {
     let end_start = e.text.find("end").unwrap();
     e.set_concealed([hide_start..hide_end]);
     e.set_replacements([(end_start..end_start + 3, "E1\nE2")]);
-    e.soft_breaks = vec![2, 5];
-    e.sync_invariants();
+    e.set_soft_breaks(vec![2, 5]);
 
     let base = rune_core::tok::TextStyle::new(14.0, 400.0);
     let (spans, _, _, blocks) = e.rich_display_specs(base, crate::RichStyle::default());

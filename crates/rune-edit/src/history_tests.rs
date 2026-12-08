@@ -72,3 +72,588 @@ fn a_stored_step_at_the_end_of_memory_is_rejected_not_overflowed() {
     assert!(!target.restore_history_json(&v));
     assert_eq!(target.text, "abc");
 }
+
+fn key_text(s: &str) -> KeyEvent {
+    KeyEvent { key: Key::Text(s.into()), mods: Mods::default() }
+}
+
+fn key_enter(shift: bool) -> KeyEvent {
+    KeyEvent { key: Key::Enter, mods: Mods { shift, ..Mods::default() } }
+}
+
+fn key_plain(key: Key) -> KeyEvent {
+    KeyEvent { key, mods: Mods::default() }
+}
+
+fn hash_edit(e: &TextEdit) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    e.hash(&mut h);
+    h.finish()
+}
+
+#[test]
+fn plain_blocks_stay_sparse_and_preserve_equality_hash_and_cache_semantics() {
+    // Plain documents keep zero runs and do not populate the dense slice cache for <= 1024 lines.
+    let small = TextEdit::new("a\nb\nc");
+    assert!(small.blocks.is_empty());
+    assert!(!small.blocks.has_cache());
+    assert_eq!(small.blocks(), &[Block::Paragraph; 3]);
+    assert!(!small.blocks.has_cache(), "small plain blocks() borrows static slice without caching");
+
+    // Toggling a heading on and back off collapses back to empty sparse storage.
+    let mut toggled = TextEdit::new("a\nb\nc");
+    toggled.set_caret(0);
+    toggled.set_block(Block::Heading(2));
+    assert_eq!(toggled.blocks.runs().len(), 1);
+    assert_eq!(toggled.blocks(), &[Block::Heading(2), Block::Paragraph, Block::Paragraph]);
+    toggled.set_block(Block::Paragraph);
+    assert!(toggled.blocks.is_empty(), "all-Paragraph resets to sparse empty");
+    toggled.set_caret(toggled.text.len());
+    toggled.clear_history();
+    assert_eq!(toggled, small);
+    assert_eq!(hash_edit(&toggled), hash_edit(&small));
+
+    // Default and TextEdit::new("") share identical canonical representation and hash.
+    let def = TextEdit::default();
+    let empty = TextEdit::new("");
+    assert_eq!(def, empty);
+    assert_eq!(hash_edit(&def), hash_edit(&empty));
+    assert_eq!(def.blocks(), &[Block::Paragraph]);
+
+    // Secure multi-line fields stay sparse and return a single Paragraph slice.
+    let sec = TextEdit::new("line1\nline2\nline3").secure();
+    assert!(sec.blocks.is_empty());
+    assert_eq!(sec.blocks(), &[Block::Paragraph]);
+    assert!(!sec.blocks.has_cache());
+}
+
+#[test]
+fn sparse_blocks_rle_merges_splits_and_handles_large_code_block() {
+    let lines = 10_000usize;
+    let text = "x\n".repeat(lines - 1) + "x";
+    let mut e = TextEdit::from_parts(text, vec![], vec![Block::Code; lines]);
+    assert_eq!(e.blocks.runs().len(), 1, "10k contiguous Code lines collapse to 1 run");
+    assert_eq!(e.blocks.runs()[0].start, 0);
+    assert_eq!(e.blocks.runs()[0].end, lines as u32);
+
+    // Splitting line 0 inside a code block extends the single run in O(1).
+    e.set_caret(1);
+    e.key(&key_enter(false), None);
+    assert_eq!(e.blocks.runs().len(), 1);
+    assert_eq!(e.blocks.runs()[0].end, (lines + 1) as u32);
+
+    // Resetting a middle line splits into 2 runs; setting it back merges back into 1 run.
+    let mid_byte = 2 * 5_000;
+    e.set_caret(mid_byte);
+    e.set_block(Block::Paragraph);
+    assert_eq!(e.blocks.runs().len(), 2);
+    assert_eq!(e.active_block(), Block::Paragraph);
+    e.set_block(Block::Code);
+    assert_eq!(e.blocks.runs().len(), 1);
+
+    // Undo restores the split, then the original 10k-line run.
+    e.undo();
+    assert_eq!(e.blocks.runs().len(), 2);
+    e.undo();
+    assert_eq!(e.blocks.runs().len(), 1);
+    assert_eq!(e.blocks.runs()[0].end, (lines + 1) as u32);
+    e.undo();
+    assert_eq!(e.blocks.runs()[0].end, lines as u32);
+}
+
+#[test]
+fn undo_redo_round_trips_with_mixed_plain_and_styled_blocks() {
+    let mut e = TextEdit::from_parts(
+        "title\nbody\nitem1\nitem2\nquote\ncode\ntail",
+        vec![
+            MarkRange { start: 6, end: 10, mark: Mark::Bold },
+            MarkRange { start: 23, end: 28, mark: Mark::Italic },
+        ],
+        vec![
+            Block::Heading(1),
+            Block::Paragraph,
+            Block::Bullet(0),
+            Block::Bullet(1),
+            Block::Quote,
+            Block::Code,
+            Block::Paragraph,
+        ],
+    );
+    let mut states = Vec::new();
+    let capture = |ed: &TextEdit| {
+        (
+            ed.text.clone(),
+            ed.marks().to_vec(),
+            ed.blocks().to_vec(),
+            ed.soft_breaks().to_vec(),
+        )
+    };
+    let mut step_carets = Vec::new();
+    states.push(capture(&e));
+
+    // Step 1: insert bold text inside body paragraph.
+    e.set_caret(10);
+    let c0 = (e.anchor, e.focus);
+    e.key(&key_text("!"), None);
+    step_carets.push((c0, (e.anchor, e.focus)));
+    states.push(capture(&e));
+
+    // Step 2: indent bullet item1.
+    e.break_history_group();
+    let item1_pos = e.text.find("item1").unwrap();
+    e.set_caret(item1_pos);
+    let c0 = (e.anchor, e.focus);
+    assert!(e.indent_list());
+    step_carets.push((c0, (e.anchor, e.focus)));
+    states.push(capture(&e));
+
+    // Step 3: insert soft break inside quote.
+    let quote_mid = e.text.find("ote").unwrap();
+    e.set_caret(quote_mid);
+    let c0 = (e.anchor, e.focus);
+    e.key(&key_enter(true), None);
+    step_carets.push((c0, (e.anchor, e.focus)));
+    states.push(capture(&e));
+
+    // Step 4: insert horizontal rule at end of tail.
+    e.break_history_group();
+    e.set_caret(e.text.len());
+    let c0 = (e.anchor, e.focus);
+    e.insert_rule();
+    step_carets.push((c0, (e.anchor, e.focus)));
+    states.push(capture(&e));
+
+    // Step 5: toggle heading back to paragraph.
+    e.set_caret(0);
+    let c0 = (e.anchor, e.focus);
+    e.toggle_block(Block::Heading(1));
+    step_carets.push((c0, (e.anchor, e.focus)));
+    states.push(capture(&e));
+
+    // Step 6: type on plain tail line.
+    e.set_caret(e.text.len());
+    let c0 = (e.anchor, e.focus);
+    e.key(&key_text("end"), None);
+    step_carets.push((c0, (e.anchor, e.focus)));
+    states.push(capture(&e));
+
+    assert_eq!(e.history_len(), (step_carets.len(), 0));
+
+    // Walk all the way back with undo and verify exact text, attrs, and pre-edit caret.
+    for i in (0..step_carets.len()).rev() {
+        e.undo();
+        assert_eq!(capture(&e), states[i]);
+        assert_eq!((e.anchor, e.focus), step_carets[i].0);
+    }
+    assert_eq!(e.history_len(), (0, step_carets.len()));
+
+    // Walk all the way forward with redo and verify exact text, attrs, and post-edit caret.
+    for i in 0..step_carets.len() {
+        e.redo();
+        assert_eq!(capture(&e), states[i + 1]);
+        assert_eq!((e.anchor, e.focus), step_carets[i].1);
+    }
+    assert_eq!(e.history_len(), (step_carets.len(), 0));
+}
+
+#[test]
+fn insert_delete_split_merge_lines_across_paragraph_boundaries() {
+    let mut e = TextEdit::from_parts(
+        "\nheading\npara\nbullet\n\ncode\nafter",
+        vec![MarkRange { start: 9, end: 13, mark: Mark::Underline }],
+        vec![
+            Block::Paragraph,
+            Block::Heading(2),
+            Block::Paragraph,
+            Block::Bullet(0),
+            Block::Paragraph,
+            Block::Code,
+            Block::Paragraph,
+        ],
+    );
+    let init_blocks = e.blocks().to_vec();
+    let init_text = e.text.clone();
+
+    // Merge empty leading paragraph into Heading(2): surviving line adopts Heading(2).
+    e.set_selection(0, 1);
+    e.key(&key_plain(Key::Delete), None);
+    assert_eq!(e.text, "heading\npara\nbullet\n\ncode\nafter");
+    assert_eq!(
+        e.blocks(),
+        &[
+            Block::Heading(2),
+            Block::Paragraph,
+            Block::Bullet(0),
+            Block::Paragraph,
+            Block::Code,
+            Block::Paragraph,
+        ]
+    );
+
+    // Split Heading(2) in the middle: first half stays Heading(2), second becomes Paragraph.
+    e.break_history_group();
+    e.set_caret(4);
+    e.key(&key_enter(false), None);
+    assert_eq!(e.text, "head\ning\npara\nbullet\n\ncode\nafter");
+    assert_eq!(
+        e.blocks(),
+        &[
+            Block::Heading(2),
+            Block::Paragraph,
+            Block::Paragraph,
+            Block::Bullet(0),
+            Block::Paragraph,
+            Block::Code,
+            Block::Paragraph,
+        ]
+    );
+
+    // Delete across multiple paragraph boundaries from "para" into "code".
+    e.break_history_group();
+    let from = e.text.find("ra\n").unwrap();
+    let to = e.text.find("de\n").unwrap();
+    e.set_selection(from, to);
+    e.key(&key_plain(Key::Backspace), None);
+    assert_eq!(e.text, "head\ning\npade\nafter");
+    assert_eq!(
+        e.blocks(),
+        &[Block::Heading(2), Block::Paragraph, Block::Paragraph, Block::Paragraph]
+    );
+
+    // Insert multi-line paste in the middle of a paragraph.
+    e.paste("X\nY\nZ");
+    assert_eq!(e.text, "head\ning\npaX\nY\nZde\nafter");
+    assert_eq!(
+        e.blocks(),
+        &[
+            Block::Heading(2),
+            Block::Paragraph,
+            Block::Paragraph,
+            Block::Paragraph,
+            Block::Paragraph,
+            Block::Paragraph,
+        ]
+    );
+
+    // Undo all 4 steps and verify exact initial state.
+    for _ in 0..4 {
+        e.undo();
+    }
+    assert_eq!(e.text, init_text);
+    assert_eq!(e.blocks(), init_blocks.as_slice());
+    assert_eq!(e.marks(), &[MarkRange { start: 9, end: 13, mark: Mark::Underline }]);
+
+    // Redo all 4 steps.
+    for _ in 0..4 {
+        e.redo();
+    }
+    assert_eq!(e.text, "head\ning\npaX\nY\nZde\nafter");
+    assert_eq!(e.blocks().len(), 6);
+    assert_eq!(e.blocks()[0], Block::Heading(2));
+}
+
+#[test]
+fn coalesced_typing_deletes_linebreaks_and_cloned_frame_isolation() {
+    let mut e = TextEdit::new("base").with_return_inserts_newline(true);
+
+    // Sequential typing + newline + more typing coalesce into one step.
+    e.key(&key_text(" "), None);
+    let mid_frame = e.clone(); // Shares history Arc before subsequent coalesced writes!
+    for ch in ["h", "e", "l", "l", "o"] {
+        e.key(&key_text(ch), None);
+    }
+    e.key(&key_enter(false), None);
+    for ch in ["w", "o", "r", "l", "d"] {
+        e.key(&key_text(ch), None);
+    }
+    assert_eq!(e.text, "base hello\nworld");
+    assert_eq!(e.history_len(), (1, 0));
+
+    // Mid-run view clone must remain completely unaffected by in-place append coalescing.
+    assert_eq!(mid_frame.text, "base ");
+    assert_eq!(mid_frame.history_len(), (1, 0));
+    let mut mid_undo = mid_frame.clone();
+    mid_undo.undo();
+    assert_eq!(mid_undo.text, "base");
+
+    // Forward Delete run coalesces, then subsequent typing joins the same Deleting run.
+    e.set_caret(5);
+    e.key(&key_plain(Key::Delete), None);
+    e.key(&key_plain(Key::Delete), None);
+    assert_eq!(e.text, "base llo\nworld");
+    assert_eq!(e.history_len(), (2, 0));
+    e.key(&key_text("H"), None);
+    e.key(&key_text("E"), None);
+    assert_eq!(e.text, "base HEllo\nworld");
+    assert_eq!(e.history_len(), (2, 0));
+
+    // Backward Backspace run starts a new step and coalesces across characters.
+    e.key(&key_plain(Key::Backspace), None);
+    e.key(&key_plain(Key::Backspace), None);
+    assert_eq!(e.text, "base llo\nworld");
+    assert_eq!(e.history_len(), (3, 0));
+
+    e.undo();
+    assert_eq!(e.text, "base HEllo\nworld");
+    e.undo();
+    assert_eq!(e.text, "base hello\nworld");
+    e.undo();
+    assert_eq!(e.text, "base");
+    e.redo();
+    assert_eq!(e.text, "base hello\nworld");
+    e.redo();
+    assert_eq!(e.text, "base HEllo\nworld");
+    e.redo();
+    assert_eq!(e.text, "base llo\nworld");
+}
+
+#[test]
+fn redo_stack_is_truncated_on_new_edit_and_bytes_stay_accurate() {
+    let mut e = TextEdit::from_parts(
+        "one\ntwo",
+        vec![MarkRange { start: 0, end: 3, mark: Mark::Bold }],
+        vec![Block::Quote, Block::Paragraph],
+    );
+    e.set_caret(e.text.len());
+    for word in [" a", " b", " c", " d"] {
+        e.break_history_group();
+        e.paste(word);
+    }
+    assert_eq!(e.history_len(), (4, 0));
+    e.undo();
+    e.undo();
+    assert_eq!(e.text, "one\ntwo a b");
+    assert_eq!(e.history_len(), (2, 2));
+
+    // New edit after undo discards the 2 redo steps and keeps History::bytes exact.
+    e.key(&key_text("!"), None);
+    assert_eq!(e.history_len(), (3, 0));
+    let expected_bytes: usize = e.history.undo.iter().map(Change::bytes).sum();
+    assert_eq!(e.history.bytes, expected_bytes);
+
+    e.redo();
+    assert_eq!(e.text, "one\ntwo a b!", "truncated redo does nothing");
+    e.undo();
+    assert_eq!(e.text, "one\ntwo a b");
+    e.undo();
+    assert_eq!(e.text, "one\ntwo a");
+    e.undo();
+    assert_eq!(e.text, "one\ntwo");
+}
+
+#[test]
+fn large_10k_paragraph_plain_typing_stays_sparse_and_retains_full_undo_history() {
+    let lines = 10_000usize;
+    let doc = "line\n".repeat(lines - 1) + "line";
+    let mut e = TextEdit::new(doc.clone()).with_return_inserts_newline(true);
+    assert!(e.blocks.is_empty(), "10k-line plain doc allocates no blocks");
+    assert!(!e.blocks.has_cache());
+
+    // 1. Coalesced typing run of 200 characters + newlines at end of 10k-line document.
+    for i in 0..200 {
+        if i % 50 == 49 {
+            e.key(&key_enter(false), None);
+        } else {
+            e.key(&key_text("a"), None);
+        }
+    }
+    assert!(e.blocks.is_empty());
+    assert!(!e.blocks.has_cache());
+    assert_eq!(e.history_len(), (1, 0));
+    assert_eq!(e.history.undo[0].before.bytes(), 0);
+    assert_eq!(e.history.undo[0].after.bytes(), 0);
+    e.undo();
+    assert_eq!(e.text, doc);
+
+    // 2. HISTORY_STEPS (128) discrete edits on a 10k-line plain doc must NOT exhaust HISTORY_BYTES!
+    // Previously each step cloned 2x 10k Blocks (~40 KB) -> evicted at ~25 steps.
+    for i in 0..HISTORY_STEPS {
+        e.break_history_group();
+        let ch = if i % 2 == 0 { "x" } else { "y" };
+        e.key(&key_text(ch), None);
+    }
+    assert_eq!(e.history_len(), (HISTORY_STEPS, 0), "all 128 steps retained within HISTORY_BYTES");
+    assert_eq!(e.history.bytes, HISTORY_STEPS, "only the 128 inserted text bytes count");
+    assert!(e.blocks.is_empty());
+
+    // 3. Lazy blocks() materializes exact 10k slice and stays in sync across newline insert/delete.
+    assert_eq!(e.blocks().len(), lines);
+    assert!(e.blocks.has_cache());
+    assert_eq!(e.blocks()[0], Block::Paragraph);
+    assert_eq!(e.blocks()[lines - 1], Block::Paragraph);
+    // Warm cache does not affect equality or Hash.
+    let mut uncached = TextEdit::new(e.text.clone()).with_return_inserts_newline(true);
+    uncached.set_caret(e.focus);
+    let mut no_hist = e.clone();
+    no_hist.clear_history();
+    assert_eq!(no_hist, uncached);
+    assert_eq!(hash_edit(&no_hist), hash_edit(&uncached));
+
+    // Plain single-char edit without newline preserves the warm cache.
+    e.key(&key_text("z"), None);
+    assert!(e.blocks.has_cache());
+    assert_eq!(e.blocks().len(), lines);
+
+    // Newline insert invalidates cache so blocks().len() updates to lines + 1.
+    e.key(&key_enter(false), None);
+    assert_eq!(e.blocks().len(), lines + 1);
+    e.undo();
+    assert_eq!(e.blocks().len(), lines);
+}
+
+#[test]
+fn shared_rich_metadata_arcs_deduplicate_across_discrete_undo_steps() {
+    // Build a 2,000-line doc with 500 bold marks on early lines and 1 heading on line 0.
+    let mut text = String::from("Heading\n");
+    let mut marks = Vec::with_capacity(500);
+    for _ in 0..500 {
+        let s = text.len();
+        text.push_str("bold");
+        marks.push(MarkRange { start: s, end: s + 4, mark: Mark::Bold });
+        text.push_str(" plain\n");
+    }
+    for _ in 0..1_500 {
+        text.push_str("plain tail line\n");
+    }
+    let mut blocks = vec![Block::Paragraph; 1 + count_newlines(text.as_bytes())];
+    blocks[0] = Block::Heading(1);
+
+    let mut e = TextEdit::from_parts(text, marks, blocks);
+    assert_eq!(e.blocks.runs().len(), 1);
+    let initial_marks = e.marks.clone();
+    let initial_blocks = e.blocks.snapshot_sparse();
+
+    // 80 discrete edits at the end: raw sum of 500 MarkRanges * 80 > 1 MiB, but all share one Arc!
+    e.set_caret(e.text.len());
+    for _ in 0..80 {
+        e.break_history_group();
+        e.key(&key_text("!"), None);
+    }
+    assert_eq!(e.history_len(), (80, 0), "shared Arcs must not evict undo history");
+    assert!(e.marks.ptr_eq(&initial_marks), "untouched marks keep the same Arc");
+    assert!(e.blocks.ptr_eq(&initial_blocks), "untouched blocks keep the same Arc");
+    for c in &e.history.undo {
+        assert!(c.before.marks.ptr_eq(&initial_marks));
+        assert!(c.after.marks.ptr_eq(&initial_marks));
+        assert!(c.before.blocks.ptr_eq(&initial_blocks));
+        assert!(c.after.blocks.ptr_eq(&initial_blocks));
+    }
+    assert!(e.history.unique_bytes() < HISTORY_BYTES);
+
+    // Every step still undoes cleanly.
+    for _ in 0..80 {
+        e.undo();
+    }
+    assert_eq!(e.history_len(), (0, 80));
+    assert!(e.marks.ptr_eq(&initial_marks));
+    assert!(e.blocks.ptr_eq(&initial_blocks));
+}
+
+#[test]
+fn history_json_emits_compact_plain_blocks_and_accepts_legacy_dense_paragraphs() {
+    // Plain multi-line doc emits `"k": []` instead of repeating `"p"` per line.
+    let mut plain = TextEdit::new("a\nb\nc\nd");
+    plain.set_caret(plain.text.len());
+    plain.key(&key_text("!"), None);
+    let json = plain.history_json(16, 1 << 20).expect("history json");
+    let step = &json["undo"][0];
+    assert_eq!(step["b"]["k"], serde_json::json!([]));
+    assert_eq!(step["a"]["k"], serde_json::json!([]));
+
+    let mut restored = TextEdit::new("a\nb\nc\nd!");
+    assert!(restored.restore_history_json(&json));
+    restored.undo();
+    assert_eq!(restored.text, "a\nb\nc\nd");
+    assert!(restored.blocks.is_empty());
+
+    // Legacy v2 JSON with explicit dense `["p", "p", "p", "p"]` restores cleanly and canonicalizes.
+    let mut legacy = json.clone();
+    legacy["undo"][0]["b"]["k"] = serde_json::json!(["p", "p", "p", "p"]);
+    legacy["undo"][0]["a"]["k"] = serde_json::json!(["p", "p", "p", "p"]);
+    let mut from_legacy = TextEdit::new("a\nb\nc\nd!");
+    assert!(from_legacy.restore_history_json(&legacy));
+    assert!(from_legacy.history.undo[0].before.blocks.is_empty());
+    assert!(from_legacy.history.undo[0].after.blocks.is_empty());
+
+    // Legacy v2 JSON with wrong non-empty block array length is rejected.
+    let mut bad = json;
+    bad["undo"][0]["a"]["k"] = serde_json::json!(["p", "p"]);
+    let mut target = TextEdit::new("a\nb\nc\nd!");
+    assert!(!target.restore_history_json(&bad));
+
+    // Styled multi-line JSON round-trips undo & redo across line splits.
+    let mut styled = TextEdit::from_parts(
+        "h1\nbody",
+        vec![],
+        vec![Block::Heading(1), Block::Paragraph],
+    );
+    styled.set_caret(2);
+    styled.key(&key_enter(false), None); // "h1\n\nbody"
+    styled.break_history_group();
+    styled.set_caret(styled.text.len());
+    styled.key(&key_text("!"), None);
+    styled.undo(); // Keep 1 undo step and 1 redo step.
+    let sjson = styled.history_json(16, 1 << 20).expect("styled json");
+    let mut srestored = TextEdit::from_parts(
+        styled.text.clone(),
+        styled.marks().to_vec(),
+        styled.blocks().to_vec(),
+    );
+    assert!(srestored.restore_history_json(&sjson));
+    assert_eq!(srestored.history_len(), (1, 1));
+    srestored.undo();
+    assert_eq!(srestored.text, "h1\nbody");
+    assert_eq!(srestored.blocks(), &[Block::Heading(1), Block::Paragraph]);
+    srestored.redo();
+    assert_eq!(srestored.text, "h1\n\nbody");
+    assert_eq!(srestored.blocks(), &[Block::Heading(1), Block::Paragraph, Block::Paragraph]);
+    srestored.redo();
+    assert_eq!(srestored.text, "h1\n\nbody!");
+}
+#[test]
+fn sparse_blocks_rule_navigation_and_unshared_history_eviction() {
+    // Rule-skipping helpers across leading, interior, contiguous, and trailing rules.
+    let sparse = SparseBlocks::from_dense(&[
+        Block::Rule,
+        Block::Paragraph,
+        Block::Rule,
+        Block::Rule,
+        Block::Quote,
+        Block::Rule,
+    ]);
+    assert_eq!(sparse.find_next_not(0, 6, Block::Rule), Some(1));
+    assert_eq!(sparse.find_next_not(1, 6, Block::Rule), Some(4));
+    assert_eq!(sparse.find_next_not(4, 6, Block::Rule), None);
+    assert_eq!(sparse.find_prev_not(1, Block::Rule), None);
+    assert_eq!(sparse.find_prev_not(4, Block::Rule), Some(1));
+    assert_eq!(sparse.find_prev_not(6, Block::Rule), Some(4));
+
+    let all_rules = SparseBlocks::from_dense(&[Block::Rule; 4]);
+    assert_eq!(all_rules.find_next_not(0, 4, Block::Rule), None);
+    assert_eq!(all_rules.find_prev_not(4, Block::Rule), None);
+
+    // Distinct (unshared) large mark slices still evict oldest steps past HISTORY_BYTES.
+    let mut text = String::new();
+    let mut marks = Vec::with_capacity(2_000);
+    for _ in 0..2_000 {
+        let s = text.len();
+        text.push_str("ab");
+        marks.push(MarkRange { start: s, end: s + 1, mark: Mark::Bold });
+    }
+    let mut e = TextEdit::from_parts(text, marks, vec![Block::Paragraph]);
+    // Insert at byte 0 so every edit shifts all 2,000 marks into a distinct Arc slice.
+    for _ in 0..30 {
+        e.break_history_group();
+        e.set_caret(0);
+        e.key(&key_text("z"), None);
+    }
+    assert!(e.history.undo.len() < 30, "unshared mark slices must evict past HISTORY_BYTES");
+    assert!(e.history.undo.len() >= 1, "newest step always survives");
+    assert!(e.history.unique_bytes() <= HISTORY_BYTES || e.history.undo.len() == 1);
+    let after = e.text.clone();
+    e.undo();
+    assert_eq!(e.text.len(), after.len() - 1);
+    e.redo();
+    assert_eq!(e.text, after);
+}

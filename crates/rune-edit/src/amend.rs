@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::display_map::{TransformShift, push_transform_shift};
-use crate::history::{Change, HISTORY_BYTES, HISTORY_STEPS, Run, diff, push_change, shared};
+use crate::history::{Change, Run, diff, push_change, shared};
 
 /// Maps byte offset `pos` in `old` across the differing span `pre..pre + old_mid` ->
 /// `pre..pre + new_mid` in `new`: unchanged at or before `pre`, shifted by `new_mid - old_mid` at
@@ -93,16 +93,21 @@ impl TextEdit {
         }
 
         // Remap inline marks; drop any pill whose own bytes were modified.
-        if !self.marks.is_empty() {
+        if !self.marks.is_empty()
+            && !self
+                .marks
+                .iter()
+                .all(|m| m.end <= pre || (old_mid == new_mid && m.start >= old_end))
+        {
             let mut updated = Vec::with_capacity(self.marks.len());
-            for m in self.marks.drain(..) {
+            for m in self.marks.iter() {
                 if m.end <= pre {
-                    updated.push(m);
+                    updated.push(m.clone());
                 } else if m.start >= old_end {
                     updated.push(MarkRange {
                         start: m.start - old_mid + new_mid,
                         end: m.end - old_mid + new_mid,
-                        mark: m.mark,
+                        mark: m.mark.clone(),
                     });
                 } else if m.mark.is_pill() {
                     // Bytes inside the pill changed: leave its text as plain text.
@@ -110,69 +115,62 @@ impl TextEdit {
                     let start = map_offset(&old, &self.text, pre, old_mid, new_mid, m.start);
                     let end = map_offset(&old, &self.text, pre, old_mid, new_mid, m.end);
                     if start < end {
-                        updated.push(MarkRange { start, end, mark: m.mark });
+                        updated.push(MarkRange { start, end, mark: m.mark.clone() });
                     }
                 }
             }
-            self.marks = updated;
+            self.marks.replace_if_changed(updated);
         }
 
         // Splice per-line blocks and soft breaks when the amended span adds or removes newlines.
         let removed_lines = count_newlines(&old.as_bytes()[pre..old_end]);
         let added_lines = count_newlines(&self.text.as_bytes()[pre..pre + new_mid]);
         if removed_lines > 0 || added_lines > 0 {
-            let line_a = count_newlines(&old.as_bytes()[..pre]);
-            let line_b = line_a + removed_lines;
-            let line_a_start = old[..pre].rfind('\n').map_or(0, |i| i + 1);
-            let line_b_start = old[..old_end].rfind('\n').map_or(0, |i| i + 1);
-            let takes_line_b = line_a < line_b
-                && pre == line_a_start
-                && old_end == line_b_start
-                && old.as_bytes().get(line_a_start) == Some(&b'\n');
-            let merged_block = if takes_line_b {
-                self.blocks.get(line_b).copied().unwrap_or(Block::Paragraph)
-            } else {
-                self.blocks.get(line_a).copied().unwrap_or(Block::Paragraph)
-            };
-            let merged_soft = if takes_line_b {
-                self.soft_breaks.binary_search(&(line_b as u32)).is_ok() && line_a > 0
-            } else {
-                self.soft_breaks.binary_search(&(line_a as u32)).is_ok()
-            };
-            let next_line_blk = match merged_block {
-                Block::Code => Block::Code,
-                _ => Block::Paragraph,
-            };
-            if removed_lines > 0 && line_a + 1 < self.blocks.len() {
-                let end = (line_b + 1).min(self.blocks.len());
-                self.blocks.drain(line_a + 1..end);
-            }
-            if let Some(slot) = self.blocks.get_mut(line_a) {
-                *slot = merged_block;
-            }
-            if added_lines > 0 {
-                let insert_pos = (line_a + 1).min(self.blocks.len());
-                self.blocks.splice(
-                    insert_pos..insert_pos,
-                    std::iter::repeat_n(next_line_blk, added_lines),
-                );
-            }
-            let mut next_soft = Vec::with_capacity(self.soft_breaks.len());
-            for &sb in &self.soft_breaks {
-                let idx = sb as usize;
-                if idx < line_a {
-                    next_soft.push(sb);
-                } else if idx > line_b {
-                    let shifted = idx - removed_lines + added_lines;
-                    if shifted > 0 {
-                        next_soft.push(shifted as u32);
+            if !self.blocks.is_empty() || !self.soft_breaks.is_empty() {
+                let line_a = count_newlines(&old.as_bytes()[..pre]);
+                let line_b = line_a + removed_lines;
+                let line_a_start = old[..pre].rfind('\n').map_or(0, |i| i + 1);
+                let line_b_start = old[..old_end].rfind('\n').map_or(0, |i| i + 1);
+                let takes_line_b = line_a < line_b
+                    && pre == line_a_start
+                    && old_end == line_b_start
+                    && old.as_bytes().get(line_a_start) == Some(&b'\n');
+                let merged_block = if takes_line_b {
+                    self.blocks.get(line_b)
+                } else {
+                    self.blocks.get(line_a)
+                };
+                let next_line_blk = match merged_block {
+                    Block::Code => Block::Code,
+                    _ => Block::Paragraph,
+                };
+                self.blocks.splice_lines(line_a, line_b, merged_block, added_lines, next_line_blk);
+                if !self.soft_breaks.is_empty() {
+                    let merged_soft = if takes_line_b {
+                        self.soft_breaks.binary_search(&(line_b as u32)).is_ok() && line_a > 0
+                    } else {
+                        self.soft_breaks.binary_search(&(line_a as u32)).is_ok()
+                    };
+                    let mut next_soft = Vec::with_capacity(self.soft_breaks.len());
+                    for &sb in &self.soft_breaks {
+                        let idx = sb as usize;
+                        if idx < line_a {
+                            next_soft.push(sb);
+                        } else if idx > line_b {
+                            let shifted = idx - removed_lines + added_lines;
+                            if shifted > 0 {
+                                next_soft.push(shifted as u32);
+                            }
+                        }
                     }
+                    if merged_soft && line_a > 0 {
+                        next_soft.push(line_a as u32);
+                    }
+                    self.soft_breaks.replace_if_changed(next_soft);
                 }
+            } else {
+                self.blocks.invalidate_cache();
             }
-            if merged_soft && line_a > 0 {
-                next_soft.push(line_a as u32);
-            }
-            self.soft_breaks = next_soft;
         }
 
         self.shift_display_transforms_for_replace(pre, old_end, new_mid);
@@ -230,12 +228,7 @@ impl TextEdit {
                         h.run = Run::Closed;
                     } else {
                         h.bytes += last.bytes();
-                        while h.undo.len() > 1
-                            && (h.undo.len() > HISTORY_STEPS || h.bytes > HISTORY_BYTES)
-                            && let Some(evicted) = h.undo.pop_front()
-                        {
-                            h.bytes -= evicted.bytes();
-                        }
+                        h.trim();
                     }
                 }
             } else {
@@ -292,9 +285,8 @@ impl TextEdit {
         }
         self.sync_invariants();
         self.break_history_group();
-        let already_plain = self.marks.is_empty()
-            && self.soft_breaks.is_empty()
-            && self.blocks.iter().all(|&b| b == Block::Paragraph);
+        let already_plain =
+            self.marks.is_empty() && self.soft_breaks.is_empty() && self.blocks.is_empty();
         if next == self.text && already_plain {
             self.anchor = self.text.len();
             self.focus = self.anchor;
@@ -308,14 +300,13 @@ impl TextEdit {
         let before = self.snapshot();
         let old_len = self.text.len();
         let new_len = next.len();
-        let line_count = 1 + count_newlines(next.as_bytes());
         wipe(&mut self.text);
         self.text = next;
         self.anchor = new_len;
         self.focus = new_len;
         self.secondary.clear();
         self.marks.clear();
-        self.blocks = vec![Block::Paragraph; line_count];
+        self.blocks.clear();
         self.soft_breaks.clear();
         self.shift_display_transforms_for_replace(0, old_len, new_len);
         self.record_group_shift(0, old_len, new_len);
