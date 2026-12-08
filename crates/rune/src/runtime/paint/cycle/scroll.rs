@@ -359,7 +359,7 @@ impl RuntimeCore {
             let mut next_snap_phase = st.snap_phase;
             if next_snap_phase.needs_sample(commit_gen, false, s) { return Err("motion: a scroll"); }
             let phase_px = next_snap_phase.step(SnapEvent::Still { drawn: next_drawn_y, exact: next_offset });
-            if scroll::drawn::wrap_phase_px(f64::from(sl.parent_phase) + f64::from(phase_px)).to_bits() != sl.snap_phase.to_bits() {
+            if crate::runtime::scroll::drawn::wrap_phase_px(f64::from(sl.parent_phase) + f64::from(phase_px)).to_bits() != sl.snap_phase.to_bits() {
                 return Err("motion: a scroll");
             }
             let next_held = self.scene.presented(vn.id).is_some_and(|p| {
