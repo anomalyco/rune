@@ -6,10 +6,11 @@
 
 #![allow(unsafe_code)]
 
-use super::pip_state::{
-    PipEffect, PipEvent, PipPhase, can_enter_pip_gate, layer_bounds,
-};
+mod host;
+mod sync;
+
 pub(super) use super::pip_state::PipSlot;
+use super::pip_state::{PipEffect, PipEvent, PipPhase, can_enter_pip_gate, layer_bounds};
 use super::{Objects, park};
 use crate::lock::lock;
 use crate::video::{Kind, Shared, playback_enabled};
@@ -32,8 +33,15 @@ unsafe extern "C" {}
 /// Unique sentinel address identifying our `pictureInPicturePossible` KVO observation.
 static KVO_CONTEXT: u8 = 0;
 
+/// Unique sentinel address identifying our `AVPlayer.timeControlStatus` KVO observation.
+static PLAYER_KVO_CONTEXT: u8 = 0;
+
 fn kvo_context() -> *mut c_void {
     (&raw const KVO_CONTEXT).cast_mut().cast()
+}
+
+fn player_kvo_context() -> *mut c_void {
+    (&raw const PLAYER_KVO_CONTEXT).cast_mut().cast()
 }
 
 pub(super) struct PipDelegateIvars {
@@ -55,6 +63,14 @@ define_class!(
         fn did_start(&self, _controller: *mut AnyObject) {
             self.run_caught(|clip, slot| {
                 let effects = slot.step(PipEvent::DidStart);
+                run_effects(clip, None, effects, true);
+            });
+        }
+
+        #[unsafe(method(pictureInPictureControllerWillStopPictureInPicture:))]
+        fn will_stop(&self, _controller: *mut AnyObject) {
+            self.run_caught(|clip, slot| {
+                let effects = slot.step(PipEvent::WillStop);
                 run_effects(clip, None, effects, true);
             });
         }
@@ -104,15 +120,28 @@ define_class!(
             _change: *mut AnyObject,
             context: *mut c_void,
         ) {
-            if context != kvo_context() {
-                return;
+            if context == kvo_context() {
+                self.run_caught(|clip, slot| {
+                    // SAFETY: `object` is our observed `AVPictureInPictureController` matching `kvo_context()`.
+                    let possible = unsafe { read_possible_ptr(object) };
+                    let effects = slot.step(PipEvent::PossibleChanged(possible));
+                    run_effects(clip, None, effects, true);
+                });
+            } else if context == player_kvo_context() {
+                self.run_caught(|clip, slot| {
+                    if !slot.is_active() {
+                        return;
+                    }
+                    // Hop to `on_main` because `Av::set_rate`/`seek_to` can fire `AVPlayer` KVO
+                    // synchronously while holding `shared.native`.
+                    let weak = Arc::downgrade(clip);
+                    on_main(move || {
+                        if let Some(clip) = weak.upgrade() {
+                            sync::sync_pip_playback(&clip, true);
+                        }
+                    });
+                });
             }
-            self.run_caught(|clip, slot| {
-                // SAFETY: `object` is our observed `AVPictureInPictureController` matching `kvo_context()`.
-                let possible = unsafe { read_possible_ptr(object) };
-                let effects = slot.step(PipEvent::PossibleChanged(possible));
-                run_effects(clip, None, effects, true);
-            });
         }
     }
 );
@@ -131,34 +160,47 @@ impl PipDelegate {
     }
 }
 
-/// Owned `AVPictureInPictureController`, backing `AVPlayerLayer`, and Objective-C delegate.
-/// Created, messaged, and torn down exclusively on the main thread.
+/// Retained snapshot used to dispatch controller commands after releasing clip mutexes.
+struct ControllerHandle {
+    controller: Retained<AnyObject>,
+    alive: Arc<AtomicBool>,
+    slot: Arc<PipSlot>,
+    epoch: u64,
+}
+
+/// Owned `AVPictureInPictureController`, backing `AVPlayerLayer`, optional anchor `NSView` giving
+/// AVKit a live `sourceWindow`, and Objective-C delegate. Main thread only.
 pub(super) struct PipController {
     controller: Retained<AnyObject>,
+    player: Retained<AVPlayer>,
     layer: Retained<AnyObject>,
+    host_view: Option<Retained<AnyObject>>,
     delegate: Retained<PipDelegate>,
     alive: Arc<AtomicBool>,
     slot: Arc<PipSlot>,
     key_path: Retained<NSString>,
+    time_control_key_path: Retained<NSString>,
 }
 
 impl PipController {
     fn attach(
         shared: &Arc<Shared>,
         slot: &Arc<PipSlot>,
-        player: &AVPlayer,
+        player: &Retained<AVPlayer>,
         output: Option<&AVPlayerItemVideoOutput>,
         size: Option<(u32, u32)>,
         mtm: MainThreadMarker,
     ) -> Option<(Self, Effects<PipEffect>)> {
         let ctrl_cls = supported_controller_class()?;
         let layer_cls = AnyClass::get(c"AVPlayerLayer")?;
-        let player_ptr: *const AnyObject = (player as *const AVPlayer).cast();
+        let player_ref: &AVPlayer = player;
+        let player_ptr: *const AnyObject = (player_ref as *const AVPlayer).cast();
         // SAFETY: `layer_cls` is `AVPlayerLayer` and `player_ptr` points to a live `AVPlayer`.
         let layer: Option<Retained<AnyObject>> =
             unsafe { msg_send![layer_cls, playerLayerWithPlayer: player_ptr] };
         let layer = layer?;
         set_layer_bounds(&layer, size);
+        let host_view = host::attach_host_view(&layer, mtm);
 
         if let Some(output) = output {
             // Allow `AVPlayerLayer` / `AVPictureInPictureController` to receive rendered frames
@@ -171,6 +213,7 @@ impl PipController {
                 // SAFETY: `output` is a live `AVPlayerItemVideoOutput` on the main thread.
                 unsafe { output.setSuppressesPlayerRendering(true) };
             }
+            host::detach_layer_and_host(&layer, host_view.as_deref());
             return None;
         };
 
@@ -184,8 +227,9 @@ impl PipController {
         let delegate: Retained<PipDelegate> =
             unsafe { msg_send![super(mtm.alloc::<PipDelegate>().set_ivars(ivars)), init] };
         let key_path = NSString::from_str("pictureInPicturePossible");
-        // SAFETY: `controller` and `delegate` are live main-thread objects; `teardown_inner`
-        // removes the exact KVO observer and clears `delegate` before either drops.
+        let time_control_key_path = NSString::from_str("timeControlStatus");
+        // SAFETY: `controller`, `player_ref`, and `delegate` are live main-thread objects;
+        // `teardown_inner` removes both exact KVO observations and clears `delegate` before drop.
         let possible = unsafe {
             let _: () = msg_send![&*controller, setDelegate: &*delegate];
             let _: () = msg_send![
@@ -195,18 +239,53 @@ impl PipController {
                 options: 0usize,
                 context: kvo_context()
             ];
+            let _: () = msg_send![
+                player_ref,
+                addObserver: &*delegate,
+                forKeyPath: &*time_control_key_path,
+                options: 0usize,
+                context: player_kvo_context()
+            ];
             let possible: Bool = msg_send![&*controller, isPictureInPicturePossible];
             possible.as_bool()
         };
         let effects = slot.step(PipEvent::Attached { possible });
         Some((
-            Self { controller, layer, delegate, alive, slot: Arc::clone(slot), key_path },
+            Self {
+                controller,
+                player: player.clone(),
+                layer,
+                host_view,
+                delegate,
+                alive,
+                slot: Arc::clone(slot),
+                key_path,
+                time_control_key_path,
+            },
             effects,
         ))
     }
 
+    fn handle(&self) -> ControllerHandle {
+        ControllerHandle {
+            controller: self.controller.clone(),
+            alive: Arc::clone(&self.alive),
+            slot: Arc::clone(&self.slot),
+            epoch: self.slot.stop_epoch(),
+        }
+    }
+
+    fn same_instance(&self, expected_alive: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.alive, expected_alive)
+    }
+
+    fn ensure_host_window(&mut self, mtm: MainThreadMarker) {
+        host::ensure_host_window(&mut self.host_view, &self.layer, self.slot.is_active(), mtm);
+    }
+
     pub(super) fn update_bounds(&self, size: Option<(u32, u32)>) {
-        if let Some((w, h)) = size
+        if !self.slot.is_active()
+            && let Some((w, h)) = size
             && w >= 1
             && h >= 1
         {
@@ -220,8 +299,14 @@ impl PipController {
         possible.as_bool()
     }
 
-    /// Detaches KVO and delegate, stops PiP if active, and clears `AVPlayerLayer.player`.
-    /// Main thread only; idempotent across explicit teardown and `Drop`.
+    fn read_active(&self) -> bool {
+        // SAFETY: `controller` is a live `AVPictureInPictureController` on the main thread.
+        let active: Bool = unsafe { msg_send![&*self.controller, isPictureInPictureActive] };
+        active.as_bool()
+    }
+
+    /// Detaches KVO and delegate, stops PiP if active, clears `AVPlayerLayer.player`, and removes
+    /// the anchor `NSView`. Main thread only; idempotent across explicit teardown and `Drop`.
     pub(super) fn teardown(mut self) {
         self.teardown_inner();
     }
@@ -230,14 +315,20 @@ impl PipController {
         if !self.alive.swap(false, Ordering::AcqRel) {
             return;
         }
-        // SAFETY: main-thread teardown; KVO observer and delegate were installed in `attach`, and
-        // `delegate` is cleared before `stopPictureInPicture` so no callback fires during drop.
+        // SAFETY: main-thread teardown; both KVO observers and `delegate` were installed in
+        // `attach`, and `delegate` is cleared before `stopPictureInPicture` so no callback fires.
         unsafe {
             let _: () = msg_send![
                 &*self.controller,
                 removeObserver: &*self.delegate,
                 forKeyPath: &*self.key_path,
                 context: kvo_context()
+            ];
+            let _: () = msg_send![
+                &*self.player,
+                removeObserver: &*self.delegate,
+                forKeyPath: &*self.time_control_key_path,
+                context: player_kvo_context()
             ];
             let _: () = msg_send![&*self.controller, setDelegate: std::ptr::null::<AnyObject>()];
             let active: Bool = msg_send![&*self.controller, isPictureInPictureActive];
@@ -246,6 +337,7 @@ impl PipController {
             }
             let _: () = msg_send![&*self.layer, setPlayer: std::ptr::null::<AnyObject>()];
         }
+        host::detach_layer_and_host(&self.layer, self.host_view.take().as_deref());
         drop(self.slot.step(PipEvent::Detached));
     }
 }
@@ -361,7 +453,8 @@ fn sync_or_attach(
     size: Option<(u32, u32)>,
     mtm: MainThreadMarker,
 ) -> Effects<PipEffect> {
-    if let Some(pip) = objects.pip.as_ref() {
+    if let Some(pip) = objects.pip.as_mut() {
+        pip.ensure_host_window(mtm);
         pip.update_bounds(size);
         let possible = pip.read_possible();
         slot.step(PipEvent::PossibleChanged(possible))
@@ -400,7 +493,7 @@ pub(in crate::video) fn can_enter_picture_in_picture(shared: &Arc<Shared>) -> bo
         }
         return can_enter_pip_gate(shared.kind, true, failed, true, slot.phase());
     };
-    let (failed, phase, controller, pending) = {
+    let (failed, phase, handle, pending) = {
         let mut native = lock(&shared.native);
         native.pip.mark_interested();
         let slot = Arc::clone(&native.pip);
@@ -409,7 +502,7 @@ pub(in crate::video) fn can_enter_picture_in_picture(shared: &Arc<Shared>) -> bo
             (c.failed(), c.size)
         };
         let mut pending = Effects::none();
-        let mut controller = None;
+        let mut handle = None;
         if !failed
             && let Some(objects) = native.player.as_mut().and_then(|p| p.objects.as_mut())
         {
@@ -419,12 +512,12 @@ pub(in crate::video) fn can_enter_picture_in_picture(shared: &Arc<Shared>) -> bo
                     pending.push(effect);
                 }
             }
-            controller = objects.pip.as_ref().map(|pip| pip.controller.clone());
+            handle = objects.pip.as_ref().map(PipController::handle);
         }
-        (failed, slot.phase(), controller, pending)
+        (failed, slot.phase(), handle, pending)
     };
     if !pending.is_empty() {
-        run_effects(shared, controller.as_deref(), pending, true);
+        run_effects(shared, handle.as_ref(), pending, true);
     }
     can_enter_pip_gate(shared.kind, true, failed, true, phase)
 }
@@ -443,7 +536,7 @@ pub(in crate::video) fn request_picture_in_picture(shared: &Arc<Shared>) {
         });
         return;
     };
-    let (controller, effects) = {
+    let (handle, effects) = {
         let mut native = lock(&shared.native);
         native.pip.mark_interested();
         let slot = Arc::clone(&native.pip);
@@ -458,13 +551,16 @@ pub(in crate::video) fn request_picture_in_picture(shared: &Arc<Shared>) {
             return;
         };
         let mut effects = sync_or_attach(shared, &slot, objects, size, mtm);
-        let Some(controller) = objects.pip.as_ref().map(|pip| pip.controller.clone()) else {
+        if objects.pip.is_none() {
+            return;
+        }
+        effects.extend(slot.step(PipEvent::RequestStart));
+        let Some(handle) = objects.pip.as_ref().map(PipController::handle) else {
             return;
         };
-        effects.extend(slot.step(PipEvent::RequestStart));
-        (controller, effects)
+        (handle, effects)
     };
-    run_effects(shared, Some(&controller), effects, false);
+    run_effects(shared, Some(&handle), effects, false);
 }
 
 /// Exits native Picture-in-Picture for a macOS video clip if active or pending.
@@ -472,7 +568,7 @@ pub(in crate::video) fn exit_picture_in_picture(shared: &Arc<Shared>) {
     if shared.kind != Kind::Video || !playback_enabled() {
         return;
     }
-    if MainThreadMarker::new().is_none() {
+    let Some(mtm) = MainThreadMarker::new() else {
         let clip = Arc::downgrade(shared);
         on_main(move || {
             if let Some(clip) = clip.upgrade() {
@@ -480,18 +576,24 @@ pub(in crate::video) fn exit_picture_in_picture(shared: &Arc<Shared>) {
             }
         });
         return;
-    }
-    let (controller, effects) = {
-        let native = lock(&shared.native);
-        let controller = native
+    };
+    let (handle, effects) = {
+        let mut native = lock(&shared.native);
+        if let Some(pip) =
+            native.player.as_mut().and_then(|p| p.objects.as_mut()).and_then(|o| o.pip.as_mut())
+        {
+            pip.ensure_host_window(mtm);
+        }
+        let effects = native.pip.step(PipEvent::RequestStop);
+        let handle = native
             .player
             .as_ref()
             .and_then(|p| p.objects.as_ref())
             .and_then(|o| o.pip.as_ref())
-            .map(|pip| pip.controller.clone());
-        (controller, native.pip.step(PipEvent::RequestStop))
+            .map(PipController::handle);
+        (handle, effects)
     };
-    run_effects(shared, controller.as_deref(), effects, false);
+    run_effects(shared, handle.as_ref(), effects, false);
 }
 
 /// Whether AVKit currently reports this macOS video clip in Picture-in-Picture.
@@ -507,7 +609,7 @@ pub(in crate::video) fn is_picture_in_picture(shared: &Shared) -> bool {
 /// commands and parking hop to `on_main` so AVKit is never re-entered mid-callback.
 fn run_effects(
     shared: &Arc<Shared>,
-    controller: Option<&AnyObject>,
+    handle: Option<&ControllerHandle>,
     effects: Effects<PipEffect>,
     defer_avkit: bool,
 ) {
@@ -522,17 +624,12 @@ fn run_effects(
                             invoke_controller_if(&clip, start);
                         }
                     });
-                } else if let Some(ctrl) = controller {
-                    // SAFETY: main thread, no clip locks held; `ctrl` is a retained controller.
-                    unsafe {
-                        if start {
-                            let _: () = msg_send![ctrl, startPictureInPicture];
-                        } else {
-                            let _: () = msg_send![ctrl, stopPictureInPicture];
-                        }
-                    }
+                } else if let Some(h) = handle {
+                    dispatch_controller(shared, h, start);
                 }
             }
+            PipEffect::RecycleController => {}
+            PipEffect::SyncPlayback => sync::sync_pip_playback(shared, false),
             PipEffect::Unpark => park::unpark(shared),
             PipEffect::MaybePark if defer_avkit => {
                 let clip = Arc::downgrade(shared);
@@ -549,34 +646,39 @@ fn run_effects(
     }
 }
 
+fn dispatch_controller(shared: &Arc<Shared>, handle: &ControllerHandle, start: bool) {
+    if start {
+        // SAFETY: main thread, no clip locks held; `controller` is retained.
+        unsafe {
+            let _: () = msg_send![&*handle.controller, startPictureInPicture];
+        }
+    } else {
+        sync::stop_controller(shared, handle);
+    }
+}
+
 fn invoke_controller_if(shared: &Arc<Shared>, start: bool) {
-    let controller = {
-        let native = lock(&shared.native);
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let handle = {
+        let mut native = lock(&shared.native);
         let phase = native.pip.phase();
         let valid = if start {
             matches!(phase, PipPhase::Starting { cancel: false })
         } else {
-            matches!(phase, PipPhase::Stopping { .. })
+            matches!(phase, PipPhase::Stopping { acknowledged: false, .. })
         };
         if !valid {
             return;
         }
-        native
-            .player
-            .as_ref()
-            .and_then(|p| p.objects.as_ref())
-            .and_then(|o| o.pip.as_ref())
-            .map(|pip| pip.controller.clone())
+        let pip =
+            native.player.as_mut().and_then(|p| p.objects.as_mut()).and_then(|o| o.pip.as_mut());
+        pip.map(|p| {
+            p.ensure_host_window(mtm);
+            p.handle()
+        })
     };
-    if let Some(ctrl) = controller {
-        // SAFETY: main thread, no clip locks held; `ctrl` is a retained controller.
-        unsafe {
-            if start {
-                let _: () = msg_send![&*ctrl, startPictureInPicture];
-            } else {
-                let _: () = msg_send![&*ctrl, stopPictureInPicture];
-            }
-        }
+    if let Some(h) = handle {
+        dispatch_controller(shared, &h, start);
     }
 }
 
@@ -628,4 +730,24 @@ fn notify_view_change(shared: &Arc<Shared>) {
             clip.settle(true);
         }
     });
+}
+
+#[cfg(test)]
+pub(super) fn delegate_class() -> &'static AnyClass {
+    <PipDelegate as objc2::ClassType>::class()
+}
+
+#[cfg(test)]
+pub(super) fn kvo_contexts_distinct() -> bool {
+    kvo_context() != player_kvo_context()
+}
+
+#[cfg(test)]
+pub(super) fn nsapp_is_null() -> bool {
+    host::nsapp_is_null()
+}
+
+#[cfg(test)]
+pub(super) fn has_host_content_view(mtm: MainThreadMarker) -> bool {
+    host::find_host_content_view(mtm).is_some()
 }
