@@ -2,8 +2,9 @@
 //! `@opencode/ui`'s `use-filtered-list`: looping arrows, Ctrl-N/P, composition-safe Enter,
 //! and editor modifiers left to the text field. Fuzzy scores are Rune's own ordering.
 //!
-//! State machine, option types, filtering, keyboard navigation, and hover/toggle transitions
-//! delegate directly to [`crate::headless`] (`rune-headless`).
+//! State machine, option types, filtering, keyboard navigation, and toggle transitions delegate
+//! directly to [`crate::headless`] (`rune-headless`). Pointer hover paints via GPU [`El::hover`]
+//! independently of keyboard [`ComboboxState::active`].
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -14,8 +15,8 @@ pub use rune_headless::{
 };
 use rune_headless::{
     ComboboxFilter, ComboboxKeyOutcome, combobox_option_key, combobox_search_label,
-    handle_combobox_search_key, on_combobox_option_hover, on_combobox_search_change,
-    resolve_combobox_trigger_label, toggle_combobox,
+    handle_combobox_search_key, on_combobox_search_change, resolve_combobox_trigger_label,
+    toggle_combobox,
 };
 
 use super::overlay::{anchor_trigger, trigger_key};
@@ -43,13 +44,7 @@ trait ComboboxBind {
         key: String,
         page: usize,
     ) -> TextInput;
-    fn build_list(
-        &self,
-        list: PopupListCore,
-        options: Rc<Vec<ComboboxOption>>,
-        choices: Rc<[usize]>,
-        k: &Kit,
-    ) -> El;
+    fn build_list(&self, list: PopupListCore, k: &Kit) -> El;
 }
 
 /// The options a query lists, each made a row only when it mounts.
@@ -161,27 +156,16 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
             })
     }
 
-    fn build_list(
-        &self,
-        list: PopupListCore,
-        options: Rc<Vec<ComboboxOption>>,
-        choices: Rc<[usize]>,
-        k: &Kit,
-    ) -> El {
-        let (hover_access, choose_access, choose) =
-            (self.access.clone(), self.access.clone(), self.choose.clone());
+    fn build_list(&self, list: PopupListCore, k: &Kit) -> El {
+        let (choose_access, choose) = (self.access.clone(), self.choose.clone());
         let handlers: PopupHandlers<S> = PopupHandlers {
-            on_active: Some(Rc::new(move |s: &mut S, i| {
-                on_combobox_option_hover(hover_access(s), &options, &choices, i);
-            })),
-            on_hover_change: None,
             on_choose: Some(Rc::new(move |s: &mut S, id: &str, tx: &mut Tx| {
                 choose_access(s).close();
                 if let Some(choose) = &choose {
                     choose(s, id, tx);
                 }
             })),
-            on_close: None,
+            ..PopupHandlers::default()
         };
         list.build_list(k, &handlers)
     }
@@ -341,7 +325,7 @@ impl ComboboxCore {
         list.rows = Some(Rc::new(rows));
         list.active = active_pos;
         list.empty = self.empty;
-        let list = bind.build_list(list, self.options, choices, k);
+        let list = bind.build_list(list, k);
         let results = col().key("results").w_full().padding(4.0).shrink().min_h(0.0).child(list);
         let mut body = col()
             .w_full()

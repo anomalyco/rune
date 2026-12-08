@@ -430,21 +430,31 @@ impl MenuItem {
         }
         if let Some(h) = row_hover {
             // A disabled row still closes an open sibling submenu; it just opens nothing.
+            // Keep the handler attached on every row (matching Menubar) so opening a submenu via
+            // keyboard while the pointer rests on a sibling does not fire a spurious enter, and
+            // skip full-view commits whenever no submenu opens or closes.
             let own = toggle.as_ref().filter(|_| !sub_open).map(|t| t.set.clone());
             let RowHover { bind, index, close: closers } = h;
             e = bind(
                 e.hover_delays(SUBMENU_HOVER_DELAY, Duration::ZERO),
-                Rc::new(move |s: &mut AnyState, inside: bool, _: &mut Tx| {
+                Rc::new(move |s: &mut AnyState, inside: bool, tx: &mut Tx| {
                     if !inside {
+                        tx.live_only();
                         return;
                     }
+                    let mut changed = false;
                     for (i, close) in closers.iter() {
                         if *i != index {
                             close(&mut *s, false);
+                            changed = true;
                         }
                     }
                     if let Some(open) = &own {
                         open(&mut *s, true);
+                        changed = true;
+                    }
+                    if !changed {
+                        tx.live_only();
                     }
                 }),
             );

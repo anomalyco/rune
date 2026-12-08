@@ -3,9 +3,10 @@
 //! inside [`crate::Combobox`].
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{Align, Color, El, GrowthSpec, PointerButton, PointerEvent, Side, Transition, Tx, col, el, row, text};
+use rune::{Align, Color, El, GrowthSpec, PointerButton, PointerEvent, Side, Transition, Tx, TxHandler, col, el, row, text};
 
 use super::overlay::{Placement, anchor_origin, content_key, scrim, scrim_key};
 use super::popover::{PopupSurface, fit_scroll, raised_with, scroll_area_key};
@@ -137,11 +138,28 @@ impl PopupRows for IndexedRows {
 type RowKey = Rc<dyn Fn(usize) -> String>;
 type RowBuild = Rc<dyn Fn(usize, &dyn PopupBind) -> El>;
 
-type ActiveFn<S> = Rc<dyn Fn(&mut S, usize)>;
-type HoverChangeFn<S> = Rc<dyn Fn(&mut S, Option<usize>)>;
+type ActiveFn<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
+type HoverChangeFn<S> = Rc<dyn Fn(&mut S, Option<usize>, &mut Tx)>;
 type ChooseFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 type CloseFn<S> = Rc<dyn Fn(&mut S)>;
 type OutsidePressFn<S> = Rc<dyn Fn(&mut S, PointerButton, PointerEvent, &mut Tx)>;
+
+/// Suppresses row hover callbacks when scroll or layout moves rows under a stationary pointer.
+#[derive(Clone, Default)]
+struct HoverGate {
+    moved: Rc<Cell<bool>>,
+    last_pos: Rc<Cell<Option<(f32, f32)>>>,
+}
+
+impl HoverGate {
+    fn record_move(&self, p: PointerEvent) {
+        let pos = (p.window_x, p.window_y);
+        if self.last_pos.replace(Some(pos)) != Some(pos) { self.moved.set(true); }
+    }
+    fn on_scroll(&self) { self.moved.set(false); }
+    fn clear(&self) { self.moved.set(false); self.last_pos.set(None); }
+    fn take(&self) -> bool { self.moved.replace(false) }
+}
 
 pub(super) trait PopupBind {
     fn bind_disabled_item(&self, item: El) -> El;
@@ -159,35 +177,36 @@ pub(super) struct PopupHandlers<S> {
     pub(super) on_hover_change: Option<HoverChangeFn<S>>,
     pub(super) on_choose: Option<ChooseFn<S>>,
     pub(super) on_close: Option<CloseFn<S>>,
+    gate: HoverGate,
+}
+
+impl<S> Default for PopupHandlers<S> {
+    fn default() -> Self {
+        Self { on_active: None, on_hover_change: None, on_choose: None, on_close: None, gate: HoverGate::default() }
+    }
 }
 
 impl<S: 'static> PopupBind for PopupHandlers<S> {
     fn bind_disabled_item(&self, mut item: El) -> El {
         if let Some(on_hover_change) = &self.on_hover_change {
-            let on_hover_change = on_hover_change.clone();
-            item = item.on_hover(move |s: &mut S| on_hover_change(s, None));
+            let (on_hover_change, gate) = (on_hover_change.clone(), self.gate.clone());
+            item = item.on_hover_handler(TxHandler::new(move |s: &mut S, tx: &mut Tx| {
+                if !gate.take() { tx.live_only(); return; }
+                on_hover_change(s, None, tx);
+            }));
         }
         item.on_press(|_: &mut S| {})
     }
 
     fn bind_item(&self, mut item: El, index: usize, id: String) -> El {
-        match (&self.on_active, &self.on_hover_change) {
-            (Some(on_active), Some(on_hover_change)) => {
-                let (on_active, on_hover_change) = (on_active.clone(), on_hover_change.clone());
-                item = item.on_hover(move |s: &mut S| {
-                    on_active(s, index);
-                    on_hover_change(s, Some(index));
-                });
-            }
-            (Some(on_active), None) => {
-                let on_active = on_active.clone();
-                item = item.on_hover(move |s: &mut S| on_active(s, index));
-            }
-            (None, Some(on_hover_change)) => {
-                let on_hover_change = on_hover_change.clone();
-                item = item.on_hover(move |s: &mut S| on_hover_change(s, Some(index)));
-            }
-            (None, None) => {}
+        if self.on_active.is_some() || self.on_hover_change.is_some() {
+            let (on_active, on_hover_change, gate) =
+                (self.on_active.clone(), self.on_hover_change.clone(), self.gate.clone());
+            item = item.on_hover_handler(TxHandler::new(move |s: &mut S, tx: &mut Tx| {
+                if !gate.take() { tx.live_only(); return; }
+                if let Some(f) = &on_active { f(s, index, tx); }
+                if let Some(f) = &on_hover_change { f(s, Some(index), tx); }
+            }));
         }
         if let Some(on_choose) = &self.on_choose {
             let on_choose = on_choose.clone();
@@ -198,17 +217,22 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
     }
 
     fn bind_viewport(&self, viewport: El) -> El {
-        match &self.on_hover_change {
-            Some(on_hover_change) => {
-                let on_hover_change = on_hover_change.clone();
-                viewport.on_hover_change(move |s: &mut S, inside: bool, _| {
-                    if !inside {
-                        on_hover_change(s, None);
-                    }
-                })
-            }
-            None => viewport,
+        if self.on_active.is_none() && self.on_hover_change.is_none() {
+            return viewport;
         }
+        let (move_gate, scroll_gate, leave_gate) = (self.gate.clone(), self.gate.clone(), self.gate.clone());
+        let on_hover_change = self.on_hover_change.clone();
+        viewport
+            .on_pointer_move_any(move |p, tx| { move_gate.record_move(p); tx.live_only(); })
+            .chain_scroll_offset(move |_| scroll_gate.on_scroll())
+            .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
+                if inside { tx.live_only(); return; }
+                leave_gate.clear();
+                match &on_hover_change {
+                    Some(f) => f(s, None, tx),
+                    None => tx.live_only(),
+                }
+            })
     }
 
     fn scrim(&self, key: String) -> Option<El> {
@@ -228,6 +252,7 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
             on_hover_change: self.on_hover_change.clone(),
             on_choose: self.on_choose.clone(),
             on_close: None,
+            gate: self.gate.clone(),
         };
         list.virtual_rows(count, row_h, move |_: &S, i| Cow::Owned(key(i)), move |_: &S, i| build(i, &bind))
     }
@@ -408,6 +433,9 @@ fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, 
         .radius(row_r)
         .transition(Transition::opacity())
         .fill(if active { k.c.hover } else { Color::TRANSPARENT });
+    if !active && !option.disabled {
+        item = k.apply_hover_motion(item.hover(k.c.hover));
+    }
     if let Some(leading) = &option.leading {
         item = item.child(leading.clone());
     }
@@ -485,12 +513,7 @@ impl<S: 'static> PopupList<S> {
     pub fn new(key: impl Into<String>, anchor: impl Into<String>) -> Self {
         Self {
             core: PopupListCore::new(key.into(), anchor.into()),
-            handlers: PopupHandlers {
-                on_active: None,
-                on_hover_change: None,
-                on_choose: None,
-                on_close: None,
-            },
+            handlers: PopupHandlers::default(),
             on_outside_press: None,
         }
     }
@@ -632,22 +655,29 @@ impl<S: 'static> PopupList<S> {
     pub fn active(mut self, active: Option<usize>) -> Self { self.core.active = active; self }
     pub fn empty_message(mut self, text: impl Into<String>) -> Self { self.core.empty = text.into(); self }
     pub fn label(mut self, label: impl Into<String>) -> Self { self.core.label = Some(label.into()); self }
-    pub fn on_active(mut self, f: impl Fn(&mut S, usize) + 'static) -> Self { self.handlers.on_active = Some(Rc::new(f)); self }
-    /// Called with `Some(index)` when the pointer enters an enabled row and `None` when it moves
-    /// onto a disabled row, leaves the list viewport (including padding or outside the window), or
-    /// the list unmounts while hovered. Moving directly between two enabled rows reports
-    /// `Some(next)` without an intervening `None`.
-    ///
-    /// Works in both [`Self::build`] and [`Self::build_list`], and composes with [`Self::on_active`].
-    ///
-    /// ```
-    /// use rune_kit::PopupList;
-    ///
-    /// struct App { hovered: Option<usize> }
-    /// let _list = PopupList::<App>::new("entities", "click")
-    ///     .on_hover_change(|s: &mut App, hovered| s.hovered = hovered);
-    /// ```
-    pub fn on_hover_change(mut self, f: impl Fn(&mut S, Option<usize>) + 'static) -> Self {
+    /// Called when a moving pointer enters an enabled row; suppressed during stationary-pointer
+    /// scroll frames so scrolling does not commit the view. Pointer hover paints via GPU
+    /// [`El::hover`] by default without setting this callback.
+    pub fn on_active(self, f: impl Fn(&mut S, usize) + 'static) -> Self {
+        self.on_active_tx(move |s: &mut S, index: usize, _: &mut Tx| f(s, index))
+    }
+    /// Like [`Self::on_active`], also passing [`Tx`] so live-preview callers can call
+    /// [`Tx::live_only`] and avoid full-view commits.
+    pub fn on_active_tx(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
+        self.handlers.on_active = Some(Rc::new(f));
+        self
+    }
+    /// Called with `Some(index)` when a moving pointer enters an enabled row and `None` when it
+    /// moves onto a disabled row, leaves the list viewport, or the list unmounts while hovered.
+    /// Row-crossing calls are suppressed during stationary-pointer scroll frames. Moving directly
+    /// between enabled rows reports `Some(next)` without an intervening `None`.
+    /// Works in [`Self::build`] and [`Self::build_list`], and composes with [`Self::on_active`].
+    pub fn on_hover_change(self, f: impl Fn(&mut S, Option<usize>) + 'static) -> Self {
+        self.on_hover_change_tx(move |s: &mut S, hovered: Option<usize>, _: &mut Tx| f(s, hovered))
+    }
+    /// Like [`Self::on_hover_change`], also passing [`Tx`] so live-preview callers can update
+    /// [`rune::Live`] state and call [`Tx::live_only`] without committing the view.
+    pub fn on_hover_change_tx(mut self, f: impl Fn(&mut S, Option<usize>, &mut Tx) + 'static) -> Self {
         self.handlers.on_hover_change = Some(Rc::new(f));
         self
     }
@@ -751,6 +781,9 @@ impl<S: 'static> PopupList<S> {
     }
 }
 
+#[cfg(test)]
+#[path = "popup_list_hover_tests.rs"]
+mod hover_tests;
 #[cfg(test)]
 #[path = "popup_list_tests.rs"]
 mod tests;
