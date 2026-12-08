@@ -324,3 +324,150 @@ fn window_script_replays_drag_toward_and_resets_cached_target_between_drags() {
     assert!(turn.lines.iter().any(|l| l.starts_with("rune-script-done")), "{:?}", turn.lines);
     assert_eq!(ups, vec![(110.0, 50.0), (50.0, 130.0)]);
 }
+
+#[test]
+fn window_script_replays_wheel_momentum_and_stamps_scheduled_event_times() {
+    use crate::{Cx, El, GesturePhase, Key, WheelEvent, el};
+
+    #[derive(Default)]
+    struct Seen {
+        wheels: Vec<(WheelEvent, Option<Instant>)>,
+        keys: Vec<(Key, Option<Instant>)>,
+    }
+
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El {
+        el().key("reader").size(200.0, 200.0).on_wheel(|s: &mut Seen, ev: WheelEvent, tx| {
+            s.wheels.push((ev, tx.input_time()));
+            true
+        })
+    }
+
+    let wall_start = crate::time::now();
+    // Simulate a 250 ms gap between Host::new (`wall_start`) and the first drawn frame (`script_start`).
+    let script_start = wall_start + secs(0.25);
+
+    let mut rt = crate::runtime::Runtime::new(Seen::default(), view, (200.0, 200.0), crate::runtime::Env::new(true, 1.0));
+    rt.wall_start = Some(wall_start);
+    rt.on_key = Some(|s, e, tx| { s.keys.push((e.key.clone(), tx.input_time())); true });
+    rt.frame(0.0);
+
+    let mut s = WindowScript::new(
+        load_script(&serde_json::json!([
+            {"t": 0.050, "focus": false},
+            {"t": 0.060, "prefer": {"reduce_motion": true}},
+            {"t": 0.080, "type": "key", "name": "down"},
+            {"t": 0.100, "type": "wheel", "x": 50, "y": 50, "dy": -40, "precise": false},
+            {"t": 0.150, "type": "wheel", "dy": -40, "precise": false},
+            {"t": 0.400, "type": "wheel", "dy": -40, "precise": false},
+            {"t": 0.420, "type": "wheel", "dy": -12, "phase": "began", "momentum": true, "precise": true},
+            {"t": 0.436, "type": "wheel", "dy": -6, "phase": "moved", "momentum": true, "precise": true, "time": 42.5},
+            {"t": 0.452, "type": "wheel", "dy": 0, "phase": "ended", "momentum": true, "precise": true},
+        ])),
+        wall_start,
+    );
+    s.start(script_start);
+
+    // Deliver the entire burst in a single slow frame 500 ms after the first frame (> 160 ms debounce).
+    let mut non_input_scopes = Vec::new();
+    let turn = s.replay(script_start + secs(0.500), |e, last_down, drag_target| {
+        if matches!(e.kind, Kind::Focus(_) | Kind::Prefer(_)) {
+            non_input_scopes.push(crate::input::time::current());
+        }
+        let at = crate::tooling::script_point(rt.core(), e, last_down, drag_target)?;
+        let (core, mut driver) = rt.split_mut();
+        let handled = crate::tooling::script_input_at(core, &mut driver, &e.kind, at, Some(e.t));
+        Ok((at, handled))
+    });
+    assert!(turn.ran);
+    assert_eq!(crate::input::time::current(), None, "replay must restore thread-local input time scope");
+    assert_eq!(non_input_scopes, vec![None, None], "Focus and Prefer must stay unstamped like WindowEvent::Focused");
+
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.keys, vec![(Key::Down, Some(script_start + secs(0.080)))]);
+    let wheels = &rt.state.wheels;
+    assert_eq!(wheels.len(), 6);
+    let expected = [
+        (GesturePhase::Moved, false, 0.350, 0.100),
+        (GesturePhase::Moved, false, 0.400, 0.150),
+        (GesturePhase::Moved, false, 0.650, 0.400),
+        (GesturePhase::Began, true, 0.670, 0.420),
+        (GesturePhase::Moved, true, 42.5, 0.436),
+        (GesturePhase::Ended, true, 0.702, 0.452),
+    ];
+    for (idx, (phase, momentum, expected_time, script_t)) in expected.into_iter().enumerate() {
+        let (ev, input_time) = wheels[idx];
+        assert_eq!(ev.phase, phase, "wheel {idx} phase");
+        assert_eq!(ev.momentum, momentum, "wheel {idx} momentum");
+        assert_eq!(input_time, Some(script_start + secs(script_t)), "wheel {idx} input_time");
+        let got = ev.time.expect("dispatched wheel must carry time");
+        assert!((got - expected_time).abs() <= 1e-6, "wheel {idx}: expected {expected_time}, got {got}");
+    }
+    // Event gaps match the script (50 ms within burst, 250 ms across bursts) despite the 500 ms frame stall.
+    let within = wheels[1].0.time.unwrap() - wheels[0].0.time.unwrap();
+    let across = wheels[2].0.time.unwrap() - wheels[1].0.time.unwrap();
+    assert!((within - 0.050).abs() <= 1e-6, "within={within}");
+    assert!((across - 0.250).abs() <= 1e-6, "across={across}");
+    let instant_within = wheels[1].1.unwrap().duration_since(wheels[0].1.unwrap()).as_secs_f64();
+    let instant_across = wheels[2].1.unwrap().duration_since(wheels[1].1.unwrap()).as_secs_f64();
+    assert!((instant_within - 0.050).abs() <= 1e-6, "instant_within={instant_within}");
+    assert!((instant_across - 0.250).abs() <= 1e-6, "instant_across={instant_across}");
+}
+
+#[test]
+fn window_script_stamps_coalesced_drag_times_from_scheduled_instants() {
+    use crate::{Cx, Drag, El, Phase, el};
+
+    #[derive(Default)]
+    struct Seen {
+        drags: Vec<(Phase, f64, Option<Instant>)>,
+    }
+
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El {
+        el().key("pad").size(200.0, 200.0).on_drag(|s: &mut Seen, d: &mut Drag, tx| {
+            s.drags.push((d.phase, d.time(), tx.input_time()));
+        })
+    }
+
+    let wall_start = crate::time::now();
+    let script_start = wall_start + secs(0.100);
+    let mut rt = crate::runtime::Runtime::new(Seen::default(), view, (200.0, 200.0), crate::runtime::Env::new(true, 1.0));
+    rt.wall_start = Some(wall_start);
+    rt.frame(0.0);
+
+    let mut s = WindowScript::new(
+        load_script(&serde_json::json!([
+            {"t": 0.000, "type": "down", "x": 20, "y": 20},
+            {"t": 0.020, "type": "move", "x": 50, "y": 20},
+            {"t": 0.050, "type": "move", "x": 90, "y": 20},
+            {"t": 0.080, "type": "up", "x": 90, "y": 20},
+        ])),
+        wall_start,
+    );
+    s.start(script_start);
+    let turn = s.replay(script_start + secs(0.500), |e, last_down, drag_target| {
+        let at = crate::tooling::script_point(rt.core(), e, last_down, drag_target)?;
+        let (core, mut driver) = rt.split_mut();
+        let handled = crate::tooling::script_input_at(core, &mut driver, &e.kind, at, Some(e.t));
+        Ok((at, handled))
+    });
+    assert!(turn.ran);
+    assert_eq!(crate::input::time::current(), None);
+    rt.frame(0.0);
+
+    let expected = [
+        (Phase::Down, 0.100, 0.000),
+        (Phase::Move, 0.120, 0.020),
+        (Phase::Move, 0.150, 0.050),
+        (Phase::Up, 0.180, 0.080),
+    ];
+    assert_eq!(rt.state.drags.len(), expected.len());
+    for (idx, (phase, expected_s, script_t)) in expected.into_iter().enumerate() {
+        let (got_phase, got_s, got_instant) = rt.state.drags[idx];
+        assert_eq!(got_phase, phase, "drag {idx} phase");
+        assert!((got_s - expected_s).abs() <= 1e-6, "drag {idx}: expected {expected_s}, got {got_s}");
+        assert_eq!(got_instant, Some(script_start + secs(script_t)), "drag {idx} input_time");
+    }
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}

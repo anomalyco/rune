@@ -537,7 +537,7 @@ fn run_headless_pool(
                     w.size = w.app.rt().window_viewport();
                 }
                 kind => {
-                    pool.windows[target_idx].app.script_input(kind, (x, y));
+                    pool.windows[target_idx].app.script_input_at(kind, (x, y), e.t);
                 }
             }
             if let Some((ov, _)) = state.overlay.as_mut() {

@@ -7,7 +7,7 @@ use crate::app::Shared;
 use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::runtime::{AppDriver, HostRuntime, RuntimeCore, SharedWindowDefaults, Waker};
-use crate::tooling::{Kind, script_input};
+use crate::tooling::{Kind, script_input_at};
 
 pub(super) type HeadlessRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
@@ -62,8 +62,12 @@ impl dyn HeadlessApp + '_ {
     pub(super) fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
         self.driver(|rt, app| rt.resolve_popup(app, picked))
     }
+    #[cfg(test)]
     pub(super) fn script_input(&mut self, kind: &Kind, at: (f32, f32)) {
-        self.driver(|rt, app| { script_input(rt, app, kind, at); });
+        self.driver(|rt, app| { script_input_at(rt, app, kind, at, None); });
+    }
+    pub(super) fn script_input_at(&mut self, kind: &Kind, at: (f32, f32), t: f64) {
+        self.driver(|rt, app| { script_input_at(rt, app, kind, at, Some(t)); });
     }
     pub(super) fn set_live_visible(&mut self, visible: bool) {
         self.driver(|rt, app| rt.set_live_visible(app, visible));

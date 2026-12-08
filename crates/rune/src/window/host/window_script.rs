@@ -63,13 +63,18 @@ impl WindowScript {
         }
     }
 
-    fn next_event_at(&self) -> Option<Instant> {
-        let start = self.start.filter(|_| !self.stopped)?;
-        let event = self.events.get(self.next)?;
+    /// The wall-clock instant at which `event` is scheduled to replay (`start + event.t`).
+    pub(in crate::window) fn event_at(&self, event: &Ev) -> Option<Instant> {
+        let start = self.start?;
         // A time no duration or instant can hold ends the replay here instead of panicking:
         // 1e300 s is a finite JSON number and a wait no clock can reach.
         let wait = Duration::try_from_secs_f64(event.t.max(0.0)).ok()?;
         start.checked_add(wait)
+    }
+
+    fn next_event_at(&self) -> Option<Instant> {
+        if self.stopped { return None; }
+        self.event_at(self.events.get(self.next)?)
     }
 
     /// The events due at `now`, in script order; each is handed out once. None before the first frame.
@@ -115,6 +120,11 @@ impl WindowScript {
                 continue;
             }
             if e.kind.is_down() { self.drag_target = None; }
+            let _input = if e.kind.stamps_input_time() {
+                self.event_at(&e).map(|at| crate::input::time::scope(Some(at)))
+            } else {
+                None
+            };
             match step(&e, self.last_down, &mut self.drag_target) {
                 Ok((at, true)) => {
                     if e.kind.is_down() { self.last_down = at; }
@@ -158,7 +168,7 @@ impl super::Host {
         let turn = script.replay(now, |e, last_down, drag_target| {
             let at = crate::tooling::script_point(app.rt(), e, last_down, drag_target)?;
             let mut handled = false;
-            app.with_driver(&mut |rt, driver| handled = crate::tooling::script_input(rt, driver, &e.kind, at));
+            app.with_driver(&mut |rt, driver| handled = crate::tooling::script_input_at(rt, driver, &e.kind, at, Some(e.t)));
             Ok((at, handled))
         });
         if !turn.lines.is_empty() {
