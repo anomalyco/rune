@@ -301,12 +301,20 @@ fn clip_inside_rotated_element_and_rotated_element_inside_rounded_clip() {
                 ),
             )
             .child(
+                // Child subtree forces an offscreen turned layer inside the rounded clip.
                 el().key("outer_round").size(80.0, 40.0).radius(12.0).clip_rounded(12.0).child(
-                    el().key("turned_in_round").size(80.0, 20.0).fill(Color::WHITE).rotate(0.4),
+                    el().key("turned_in_round").size(80.0, 20.0).fill(Color::WHITE).rotate(0.4)
+                        .child(el().key("turned_dot").size(8.0, 8.0).fill(Color::BLACK)),
+                ),
+            )
+            .child(
+                // Plain rotated leaf box direct-rotates without a turned layer and keeps the rounded clip.
+                el().key("outer_round_leaf").size(80.0, 40.0).radius(12.0).clip_rounded(12.0).child(
+                    el().key("turned_leaf_in_round").size(80.0, 20.0).fill(Color::WHITE).rotate(0.4),
                 ),
             )
     }
-    let mut rt = Runtime::new(Vec::new(), view, (240.0, 240.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(Vec::new(), view, (240.0, 280.0), Env::new(true, 1.0));
     rt.frame(0.0);
     // Inside the rotated clip (80, 80): hits `inner`.
     rt.pointer_move(80.0, 80.0);
@@ -322,11 +330,53 @@ fn clip_inside_rotated_element_and_rotated_element_inside_rounded_clip() {
     rt.frame(0.0);
     assert_eq!(rt.state, ["inner"], "protruding part of child is clipped by rotated parent");
 
-    // The turned layer inside `outer_round` carries both the turn (`border[1] != 0`) and the packed rounded clip (`fade[3] != 0`).
-    let turned_layer = rt.instances.iter()
-        .find(|q| q.params[1] == rune::render::KIND_LAYER && (q.border[1] - 0.4).abs() < 1e-4)
-        .expect("turned layer inside rounded clip");
-    assert_ne!(turned_layer.fade[3], 0, "turned layer composite preserves ancestor per-corner rounded clip");
+    // Only the rotated subtree inside `outer_round` opens a turned layer; it carries both the turn
+    // (`border[1] != 0`) and the packed rounded clip (`fade[3] != 0`).
+    let turned_layers: Vec<_> = rt.instances.iter()
+        .filter(|q| q.params[1] == rune::render::KIND_LAYER && (q.border[1] - 0.4).abs() < 1e-4)
+        .collect();
+    assert_eq!(turned_layers.len(), 1, "only rotated subtree opens a turned layer");
+    assert_ne!(turned_layers[0].fade[3], 0, "turned layer composite preserves ancestor per-corner rounded clip");
+
+    // The plain rotated leaf inside `outer_round_leaf` direct-rotates to `KIND_SEGMENT` and keeps
+    // the exact ancestor rounded clip bounds and packed per-corner radii.
+    let turned_leaf = rt.instances.iter()
+        .find(|q| q.params[1] == rune::render::KIND_SEGMENT)
+        .expect("direct-rotated leaf inside rounded clip");
+    assert_eq!(turned_leaf.clip, [50.0, 170.0, 130.0, 210.0], "direct-rotated leaf keeps rounded clip rect");
+    assert_eq!(turned_leaf.fade[3], turned_layers[0].fade[3], "direct-rotated leaf preserves ancestor per-corner rounded clip");
+
+    // Verify CPU rasterization masks the direct-rotated leaf outside the rounded top-left corner.
+    let mut leaf_rt = Runtime::new(
+        (),
+        |_, _| {
+            el().size(80.0, 40.0).fill(Color::BLACK).child(
+                el().size(80.0, 40.0).radius(12.0).clip_rounded(12.0).child(
+                    el().size(80.0, 20.0).fill(Color::WHITE).rotate(0.4),
+                ),
+            )
+        },
+        (80.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    leaf_rt.frame(0.0);
+    let scene = rune::render::cpu_boot::Scene::new(
+        &leaf_rt.instances,
+        &leaf_rt.text.atlas,
+        &leaf_rt.images,
+        (80, 40),
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    let mut buf = vec![0u8; 80 * 40 * 4];
+    rune::render::cpu_boot::CpuPainter::new(1)
+        .paint(&scene, &mut rune::render::cpu_boot::Target::new(&mut buf, 80, 40))
+        .expect("plain rotated leaf inside rounded clip paints on CPU");
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 80 + x) * 4;
+        [buf[i + 2], buf[i + 1], buf[i], buf[i + 3]]
+    };
+    assert_eq!(px(40, 10), [255, 255, 255, 255], "bar centre inside rounded clip paints white");
+    assert_eq!(px(1, 1), [0, 0, 0, 255], "rotated bar pixel outside r=12 corner is masked");
 }
 
 #[test]
