@@ -66,15 +66,25 @@ pub fn set_direct_texture_rect(direct: DirectTextureRect) {
 
 /// The size of a new chunk; a larger write up to `KEEP_CHUNK_MAX` gets its next power of two.
 const CHUNK: u64 = 128 * 1024;
-/// Returned normal chunks kept for reuse, by count and in bytes.
+/// Returned normal chunks kept for reuse during active frames, by count and in bytes.
 const KEEP_CHUNKS: usize = 8;
 const KEEP_BYTES: u64 = 4 << 20;
 const KEEP_CHUNK_MAX: u64 = KEEP_BYTES;
+/// Returned normal chunks kept warm across idle `trim_oversized` calls (smallest first), so
+/// typical frames (<= 512 KiB) reuse mapped memory with zero allocations while idle 2-4 MiB
+/// burst chunks are released back to the OS/driver.
+const IDLE_KEEP_CHUNKS: usize = 2;
+const IDLE_KEEP_BYTES: u64 = 1 << 20;
+const _: () = assert!(IDLE_KEEP_BYTES <= KEEP_CHUNK_MAX);
 /// Staged bytes past which a write first submits what is pending, so a caller that never
 /// flushes can't grow the chunks without bound.
 const MAX_PENDING: u64 = 16 << 20;
-/// Staged texture rows start at this alignment, and `bytes_per_row` is a multiple of it.
+/// Staged texture row stride alignment (`bytes_per_row` is a multiple of this, 256 bytes).
 const ROW_ALIGN: u64 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64;
+/// Buffer offset alignment for staged texture copies (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`),
+/// avoiding temporary `GpuOnly` intermediate copies (`buf_tex_intermediate`) on D3D12 GPUs
+/// without `UnrestrictedBufferTextureCopyPitchSupported`.
+const TEX_OFFSET_ALIGN: u64 = 512;
 
 /// A shared handle to one set of staging chunks and the writes pending in them: the chunks,
 /// the count of lost ones, whether any are pending or mapped (so `flush` and `submit` with
@@ -286,7 +296,7 @@ impl Staging {
         }
         let padded = u64::from(row).next_multiple_of(ROW_ALIGN);
         let size = padded * u64::from(height);
-        let (src, at) = s.stage(size, ROW_ALIGN, self, |view| {
+        let (src, at) = s.stage(size, TEX_OFFSET_ALIGN, self, |view| {
             if padded == u64::from(row) { return view.copy_from_slice(data); }
             for (r, line) in data.chunks_exact(row as usize).enumerate() {
                 let start = r * padded as usize;
@@ -363,21 +373,29 @@ impl Staging {
     /// makes a new one. Chunks holding pending writes stay.
     pub fn trim(&self) {
         let mut s = self.lock();
-        s.step_oversized(self, oversized::Event::Trim);
+        s.step_oversized_no_receive(self, oversized::Event::Trim);
         while s.returned.try_recv().is_ok() {}
         s.free.clear();
-        s.oversized_free.clear();
     }
 
-    /// Frees only retained oversized (> 4 MiB) chunks and resets the oversized pool, keeping
-    /// normal <= 4 MiB chunks intact for the next frame.
+    /// Frees retained oversized (> 4 MiB) chunks, resets the oversized pool, and trims idle
+    /// normal chunks down to `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (2 chunks, 1 MiB total),
+    /// keeping the smallest chunks warm so the next typical frame allocates nothing while
+    /// releasing 2-4 MiB burst chunks.
     pub fn trim_oversized(&self) {
         let mut s = self.lock();
-        s.step_oversized(self, oversized::Event::Trim);
-        s.oversized_free.clear();
-        // Drain returned chunks: normal <= 4 MiB chunks move into `free`; oversized chunks are
-        // dropped because the pool is now `Cold`.
-        s.receive();
+        // Reset the oversized pool and invalidate in-flight oversized callbacks without running
+        // `receive()`, then drain `returned` directly so neither a stale 2-4 MiB chunk in `free`
+        // nor an earlier 2-4 MiB chunk in FIFO order inside `returned` can discard a returning
+        // small warm chunk. Oversized and `> IDLE_KEEP_BYTES` chunks drop immediately.
+        s.step_oversized_no_receive(self, oversized::Event::Trim);
+        while let Ok(mut chunk) = s.returned.try_recv() {
+            if chunk.buffer.size() <= IDLE_KEEP_BYTES {
+                chunk.used = 0;
+                s.free.push(chunk);
+            }
+        }
+        s.trim_free_to_idle();
     }
 }
 
@@ -390,7 +408,35 @@ impl Inner {
         self.oversized_free.iter().map(|c| c.buffer.size()).sum()
     }
 
-    fn step_oversized(&mut self, staging: &Staging, event: oversized::Event) -> Option<oversized::Effect> {
+    /// Trims `free` to at most `IDLE_KEEP_CHUNKS` chunks and `IDLE_KEEP_BYTES` total bytes,
+    /// retaining the smallest chunks first for typical next-frame uploads.
+    fn trim_free_to_idle(&mut self) {
+        if self.free.len() <= IDLE_KEEP_CHUNKS
+            && self.free.iter().map(|c| c.buffer.size()).sum::<u64>() <= IDLE_KEEP_BYTES
+        {
+            return;
+        }
+        self.free.sort_by_key(|c| c.buffer.size());
+        let mut kept_bytes = 0u64;
+        let mut keep_len = 0usize;
+        for c in &self.free {
+            let size = c.buffer.size();
+            if keep_len >= IDLE_KEEP_CHUNKS || kept_bytes + size > IDLE_KEEP_BYTES {
+                break;
+            }
+            kept_bytes += size;
+            keep_len += 1;
+        }
+        self.free.truncate(keep_len);
+    }
+
+    /// Advances the oversized state machine and, on `Effect::Evict`, invalidates in-flight
+    /// recyclable oversized callbacks and clears `oversized_free` without draining `returned`.
+    fn step_oversized_no_receive(
+        &mut self,
+        staging: &Staging,
+        event: oversized::Event,
+    ) -> Option<oversized::Effect> {
         let effect = oversized::step(&mut self.oversized, event);
         staging.oversized_active.store(self.oversized.is_active(), Ordering::Release);
         if matches!(effect, Some(oversized::Effect::Evict)) {
@@ -399,6 +445,13 @@ impl Inner {
             self.oversized_keep.store(false, Ordering::Release);
             self.oversized_keep = Arc::new(AtomicBool::new(true));
             self.oversized_free.clear();
+        }
+        effect
+    }
+
+    fn step_oversized(&mut self, staging: &Staging, event: oversized::Event) -> Option<oversized::Effect> {
+        let effect = self.step_oversized_no_receive(staging, event);
+        if matches!(effect, Some(oversized::Effect::Evict)) {
             // Drain already-returned chunks now that `oversized` is `Cold`: normal <= 4 MiB
             // chunks move into `free`, while returned oversized buffers drop immediately instead
             // of staying queued in `returned` across empty flushes until the next `stage` miss.

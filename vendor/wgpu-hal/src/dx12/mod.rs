@@ -92,7 +92,14 @@ mod suballocation;
 mod types;
 mod view;
 
-use alloc::{borrow::ToOwned as _, collections::VecDeque, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    borrow::ToOwned as _,
+    boxed::Box,
+    collections::VecDeque,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{ffi, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
 
 use arrayvec::ArrayVec;
@@ -1103,6 +1110,10 @@ pub struct Device {
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
     shader_cache: Mutex<ShaderCache>,
+    /// Rune: weak cache of immutable internal sampler index buffers keyed by sampler-heap index
+    /// sequence, avoiding repeated `CreateCommittedResource` calls across bind groups that share
+    /// the same sampler indices while freeing resources as soon as the last `BindGroup` drops.
+    sampler_index_buffers: Mutex<HashMap<Box<[sampler::SamplerIndex]>, Weak<SamplerIndexBuffer>>>,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
 }
@@ -1577,6 +1588,7 @@ enum DynamicBuffer {
 
 #[derive(Debug)]
 struct SamplerIndexBuffer {
+    key: Box<[sampler::SamplerIndex]>,
     buffer: Direct3D12::ID3D12Resource,
     allocation: suballocation::Allocation,
 }
@@ -1584,7 +1596,7 @@ struct SamplerIndexBuffer {
 #[derive(Debug)]
 pub struct BindGroup {
     handle_views: Option<descriptor::DualHandle>,
-    sampler_index_buffer: Option<SamplerIndexBuffer>,
+    sampler_index_buffer: Option<Arc<SamplerIndexBuffer>>,
     dynamic_buffers: Vec<DynamicBuffer>,
 }
 
