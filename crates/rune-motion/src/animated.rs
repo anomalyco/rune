@@ -16,6 +16,7 @@ pub struct Animated<T: Animatable> {
     blend: Blend,
     velocity: Velocity,
     eps: Eps,
+    rest_within: Option<f32>,
     _t: core::marker::PhantomData<T>,
 }
 
@@ -31,6 +32,7 @@ impl<T: Animatable> Animated<T> {
             blend: Blend::Auto,
             velocity: Velocity::Inherit,
             eps: PropClass::Other.eps(2.0),
+            rest_within: None,
             _t: core::marker::PhantomData,
         }
     }
@@ -50,6 +52,7 @@ impl<T: Animatable> Animated<T> {
         self.curve = Curve::Instant;
         self.blend = Blend::Auto;
         self.velocity = Velocity::Inherit;
+        self.rest_within = None;
     }
 
     /// Animates to `target` from the exact state at `now`. An unchanged target is a no-op.
@@ -75,21 +78,23 @@ impl<T: Animatable> Animated<T> {
             Velocity::Zero => Velocity::Zero,
             _ => Velocity::Inherit,
         };
+        self.rest_within = anim.sanitized_rest_within();
+        let eps = self.rest_within.map_or(self.eps, Eps::from_pos);
         for (i, &t) in tg.iter().enumerate().take(T::LANES) {
             let (o, v) = self.layers[i].sample(now);
-            self.restart_lane(i, self.target[i] + o, velocity.unwrap_or(v), t, anim.curve, blend, now);
+            self.restart_lane(i, self.target[i] + o, velocity.unwrap_or(v), t, anim.curve, blend, now, eps);
         }
     }
 
     /// Restarts lane `i` at `x` with velocity `v`. One layer per lane here, so every curve
     /// replaces the previous layer from exact (x, v); decay picks its own target.
     #[allow(clippy::too_many_arguments)]
-    fn restart_lane(&mut self, i: usize, x: f32, v: f32, target: f32, curve: Curve, blend: Blend, now: f64) {
+    fn restart_lane(&mut self, i: usize, x: f32, v: f32, target: f32, curve: Curve, blend: Blend, now: f64, eps: Eps) {
         match curve {
             Curve::Decay(d) => {
                 self.origin[i] = x;
                 self.target[i] = x + v / d.k();
-                self.layers[i] = Layer::decay(d.k(), now, v, self.eps);
+                self.layers[i] = Layer::decay(d.k(), now, v, eps);
             }
             Curve::Tween { duration, easing } if blend == Blend::Proportional => {
                 let in_flight = self.layers[i].kind != Kind::Rest && self.layers[i].end > now;
@@ -107,7 +112,7 @@ impl<T: Animatable> Animated<T> {
             _ => {
                 self.origin[i] = x;
                 self.target[i] = target;
-                self.layers[i] = Layer::start(&curve, now, x - target, v, self.eps);
+                self.layers[i] = Layer::start(&curve, now, x - target, v, eps);
             }
         }
     }
@@ -120,10 +125,16 @@ impl<T: Animatable> Animated<T> {
         }
     }
 
-    /// Retargets on the animation policy last used (preserving `Blend::Proportional` and
-    /// `Velocity::Zero`, while resetting any one-shot uniform velocity impulse to inherit).
+    /// Retargets on the animation policy last used (preserving `Blend::Proportional`,
+    /// `Velocity::Zero`, and `rest_within`, while resetting any one-shot uniform velocity
+    /// impulse to inherit).
     pub fn retarget(&mut self, target: T, now: f64) {
-        let anim = Anim { blend: self.blend, velocity: self.velocity, ..Anim::new(self.curve) };
+        let anim = Anim {
+            blend: self.blend,
+            velocity: self.velocity,
+            rest_within: self.rest_within,
+            ..Anim::new(self.curve)
+        };
         self.animate_to(target, anim, now);
     }
 
@@ -135,9 +146,11 @@ impl<T: Animatable> Animated<T> {
         self.curve = curve;
         self.blend = Blend::Auto;
         self.velocity = Velocity::Inherit;
+        self.rest_within = None;
+        let eps = self.eps;
         for i in 0..T::LANES {
             let x = self.target[i] + self.layers[i].sample(now).0;
-            self.restart_lane(i, x, v[i], tg[i], curve, Blend::Merge, now);
+            self.restart_lane(i, x, v[i], tg[i], curve, Blend::Merge, now, eps);
         }
     }
 

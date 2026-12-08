@@ -18,6 +18,17 @@ pub struct Eps {
     pub vel: f32,
 }
 
+impl Eps {
+    /// Builds settle thresholds from a positive finite position epsilon, deriving the velocity
+    /// threshold as `pos * 10.0` (capped at `f32::MAX` so extreme thresholds stay finite),
+    /// matching [`PropClass::eps`](crate::PropClass::eps) and
+    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from).
+    #[inline]
+    pub(crate) fn from_pos(pos: f32) -> Eps {
+        Eps { pos, vel: (pos * 10.0).min(f32::MAX) }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Kind {

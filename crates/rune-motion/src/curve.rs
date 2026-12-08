@@ -38,6 +38,7 @@ impl Curve {
             velocity: Velocity::Zero,
             token: 0,
             preserve_reduced_easing: false,
+            rest_within: None,
         }
     }
     pub const fn linear(duration: f32) -> Curve {
@@ -162,6 +163,22 @@ pub struct Anim {
     /// curves, and spatial/transform properties still follow
     /// [`PropClass::reduce`](crate::PropClass::reduce).
     pub preserve_reduced_easing: bool,
+    /// Optional per-animation settle position threshold, in the property's own units.
+    ///
+    /// When `Some(pos)` with a finite positive `pos`, springs and decays settle once both
+    /// `|offset| <= pos` and `|velocity| <= pos * 10.0` (matching
+    /// [`PropClass::eps`](crate::PropClass::eps) and
+    /// [`Spring::settling_duration_from`](crate::Spring::settling_duration_from)) and snap both
+    /// position and velocity to `(target, 0)`. When `None` (the default), or when set directly
+    /// to a non-finite, zero, or negative value, the property class default is used.
+    pub rest_within: Option<f32>,
+}
+
+/// Keeps only positive finite settle position thresholds; `NaN`, `±inf`, zero, and negative
+/// values normalize to `None` (falling back to [`crate::PropClass::eps`]).
+#[inline]
+pub(crate) fn sanitize_rest_within(pos: f32) -> Option<f32> {
+    (pos.is_finite() && pos > 0.0).then_some(pos)
 }
 
 impl Anim {
@@ -173,6 +190,7 @@ impl Anim {
             velocity: Velocity::Inherit,
             token: 0,
             preserve_reduced_easing: false,
+            rest_within: None,
         }
     }
     pub const INSTANT: Anim = Anim::new(Curve::Instant);
@@ -193,6 +211,19 @@ impl Anim {
             class.reduce_preserving_easing(self.curve)
         } else {
             class.reduce(self.curve)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sanitized_rest_within(&self) -> Option<f32> {
+        self.rest_within.and_then(sanitize_rest_within)
+    }
+
+    #[inline]
+    pub(crate) fn eps_for(&self, class: crate::props::PropClass, pixel_scale: f32) -> crate::layer::Eps {
+        match self.sanitized_rest_within() {
+            Some(pos) => crate::layer::Eps::from_pos(pos),
+            None => class.eps(pixel_scale),
         }
     }
 }
@@ -253,6 +284,17 @@ pub trait AnimExt: Into<Anim> + Sized {
     /// properties still reduce via [`PropClass::reduce`](crate::PropClass::reduce).
     fn preserve_reduced_easing(self) -> Anim {
         Anim { preserve_reduced_easing: true, ..self.into() }
+    }
+    /// Set the settle position threshold, in the property's own units (with velocity threshold
+    /// derived as `pos * 10.0`).
+    ///
+    /// For example, `spring.rest_within(0.5 / scale)` lets a point-valued offset settle once
+    /// within half a device pixel of its target instead of waiting for `PropClass::Spatial`'s
+    /// default `1 / (128 * scale)` pt tail, snapping both position and velocity to `(target, 0)`.
+    /// Non-finite (`NaN`, `±inf`), zero, or negative values clear the override and fall back to
+    /// the property class's default [`PropClass::eps`](crate::PropClass::eps).
+    fn rest_within(self, pos: f32) -> Anim {
+        Anim { rest_within: sanitize_rest_within(pos), ..self.into() }
     }
 }
 impl<T: Into<Anim>> AnimExt for T {}

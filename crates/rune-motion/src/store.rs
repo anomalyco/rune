@@ -84,6 +84,8 @@ struct Pending {
     velocity: f32,
     curve: Curve,
     blend: Blend,
+    /// `None`: derive from `PropClass::eps(pixel_scale)` when due.
+    rest_within: Option<f32>,
     next: u32,
 }
 
@@ -589,7 +591,8 @@ impl AnimationStore {
         if self.reduced_motion {
             anim.curve = anim.reduce_for(class);
         }
-        let eps = class.eps(self.pixel_scale);
+        let rest_within = anim.sanitized_rest_within();
+        let eps = anim.eps_for(class, self.pixel_scale);
         let blend = anim.resolved_blend();
         let l0 = self.t_lane0[t] as usize;
         let mut changed = false;
@@ -616,6 +619,7 @@ impl AnimationStore {
                     velocity: vel.unwrap_or(f32::NAN),
                     curve: anim.curve,
                     blend,
+                    rest_within,
                     next: NONE,
                 });
                 max_end = max_end.max(now + anim.delay as f64 + anim.curve.logical_duration() as f64);
@@ -663,7 +667,6 @@ impl AnimationStore {
             self.apply_due(t, now);
         }
         let class = self.t_meta[t].class;
-        let eps = class.eps(self.pixel_scale);
         let l0 = self.t_lane0[t] as usize;
         let mut end = now;
         for (i, (&target, &vel)) in targets.iter().zip(&vels).enumerate() {
@@ -671,6 +674,8 @@ impl AnimationStore {
             if self.reduced_motion {
                 anim.curve = anim.reduce_for(class);
             }
+            let rest_within = anim.sanitized_rest_within();
+            let eps = anim.eps_for(class, self.pixel_scale);
             let blend = anim.resolved_blend();
             let l = l0 + i;
             self.cancel_pending(l);
@@ -681,6 +686,7 @@ impl AnimationStore {
                     velocity: vel,
                     curve: anim.curve,
                     blend,
+                    rest_within,
                     next: NONE,
                 });
                 end = end.max(now + anim.delay as f64 + anim.curve.logical_duration() as f64);

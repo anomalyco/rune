@@ -6,6 +6,7 @@ mod presence_draw;
 mod proportional;
 mod quality;
 mod reduced_easing;
+mod rest_within;
 mod scene;
 mod siblings;
 mod spring;

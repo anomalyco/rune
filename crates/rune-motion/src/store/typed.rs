@@ -119,6 +119,7 @@ impl AnimationStore {
                             velocity: f32::NAN,
                             curve: Curve::Spring(spring),
                             blend: Blend::Merge,
+                            rest_within: None,
                             next: NONE,
                         });
                     }
