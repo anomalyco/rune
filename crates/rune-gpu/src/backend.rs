@@ -190,11 +190,12 @@ pub fn native(device: &wgpu::Device) -> bool {
 }
 
 /// Features a device on `adapter` gets whether or not a compositor asks: all the native backend
-/// offers, which cost it nothing, so a prewarmed device serves any compositor it can draw for.
+/// offers on that adapter, which cost it nothing, so a prewarmed device serves any compositor it
+/// can draw for.
 pub fn free_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     if crate::metal::owns_adapter(adapter) {
-        return crate::metal::FEATURES;
+        return adapter.features();
     }
     let _ = adapter;
     // Dmabuf frames from other processes (`native_surface::linux`): extensions the device enables
