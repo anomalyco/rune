@@ -61,6 +61,8 @@ pub(crate) struct Shared {
     builtin_disabled: AtomicBool,
     /// Whether sampled textures on this device use `MTLStorageMode::Shared` (`crate::shared_texture`).
     shared_textures: AtomicBool,
+    /// Active per-device color render target limit (`<= 8` on `Apple2+`/`Mac2`/`Metal3`, `<= 4` on `Apple1`).
+    pub(super) max_color_attachments: usize,
     pub(super) state: Mutex<State>,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
@@ -332,12 +334,12 @@ pub(super) fn probe_bc_texture_compression(raw: &ProtocolObject<dyn MTLDevice>) 
         .then(|| raw.supportsBCTextureCompression())
 }
 
-/// Probes the hardware and MSL capabilities of `device` and maps them to `wgpu::Features`.
-pub(super) fn features(device: &Obj<dyn MTLDevice>) -> wgpu::Features {
+/// Probes the hardware and MSL capabilities of `device`.
+pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::MetalCapabilities {
     let raw = &**device;
     let float32_filtering = probe_float32_filtering(raw);
     let bc_texture_compression = probe_bc_texture_compression(raw);
-    crate::features::metal_features(crate::features::MetalCapabilities {
+    crate::features::MetalCapabilities {
         timestamp_query: super::query::supported(device),
         apple1: raw.supportsFamily(MTLGPUFamily::Apple1),
         apple2: raw.supportsFamily(MTLGPUFamily::Apple2),
@@ -349,11 +351,12 @@ pub(super) fn features(device: &Obj<dyn MTLDevice>) -> wgpu::Features {
         float32_filtering,
         bc_texture_compression,
         msl_version: msl_version(raw).0,
-    })
+    }
 }
 
 pub(super) fn new(
     device: Obj<dyn MTLDevice>,
+    caps: crate::features::MetalCapabilities,
     supported_features: wgpu::Features,
     desc: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<(MetalDevice, MetalQueue), wgpu::RequestDeviceError> {
@@ -375,16 +378,19 @@ pub(super) fn new(
         event.setLabel(Some(&NSString::from_str("rune metal event")));
     }
     let shared_textures = AtomicBool::new(crate::shared_texture::device_supports_shared_textures(
-        device.supportsFamily(MTLGPUFamily::Apple1),
+        caps.apple1,
         &device.name().to_string(),
     ));
-    let msl = AtomicU16::new(crate::msl_version::encode_msl_version(msl_version(&device).0));
+    let hw_max_color = crate::features::max_color_attachments(caps);
+    let max_color_attachments = desc.required_limits.max_color_attachments.min(hw_max_color);
+    let msl = AtomicU16::new(crate::msl_version::encode_msl_version(caps.msl_version));
     let shared = Arc::new(Shared {
         queue,
         event,
         msl,
         builtin_disabled: AtomicBool::new(false),
         shared_textures,
+        max_color_attachments: max_color_attachments as usize,
         state: Mutex::new(State::default()),
         buffers: Arc::default(),
         bind_groups: Arc::default(),
@@ -402,7 +408,9 @@ pub(super) fn new(
         faults: AtomicU32::new(0),
         device,
     });
-    let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits: desc.required_limits.clone() };
+    let mut limits = desc.required_limits.clone();
+    limits.max_color_attachments = max_color_attachments;
+    let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits };
     Ok((device, MetalQueue(shared)))
 }
 
