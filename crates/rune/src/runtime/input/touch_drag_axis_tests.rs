@@ -297,3 +297,319 @@ fn memo_reuse_updates_when_touch_drag_axis_changes() {
     );
     assert_eq!(rt.state.drags, vec![(Phase::Down, false), (Phase::Up, true)]);
 }
+
+#[test]
+fn horizontal_touch_drag_axis_child_hands_off_vertically_to_claims_drag_axis_ancestor() {
+    #[derive(Default)]
+    struct SheetSlider {
+        order: Vec<(&'static str, Phase, bool)>,
+        slider: Vec<(Phase, f32, f32, bool, bool)>,
+        sheet: Vec<(Phase, f32, f32, bool, bool)>,
+        slider_up_data: Option<f32>,
+        sheet_down_data: Option<f32>,
+        slider_taps: usize,
+        sheet_taps: usize,
+    }
+    fn view(_: &SheetSlider, _: &mut Cx<SheetSlider>) -> El {
+        col().key("sheet")
+            .size(200.0, 200.0)
+            .on_press(|s: &mut SheetSlider| s.sheet_taps += 1)
+            .on_drag(|s: &mut SheetSlider, d: &mut Drag, _| {
+                if d.phase == Phase::Down {
+                    s.sheet_down_data = Some(d.data);
+                }
+                s.order.push(("sheet", d.phase, d.cancelled()));
+                s.sheet.push((d.phase, d.dx, d.dy, d.cancelled(), d.touch()));
+            })
+            .claims_drag_axis(false)
+            .child(
+                el().key("slider")
+                    .size(200.0, 80.0)
+                    .on_press(|s: &mut SheetSlider| s.slider_taps += 1)
+                    .on_drag(|s: &mut SheetSlider, d: &mut Drag, _| {
+                        if d.phase == Phase::Down {
+                            d.data = 42.0;
+                        } else if d.phase == Phase::Up {
+                            s.slider_up_data = Some(d.data);
+                        }
+                        s.order.push(("slider", d.phase, d.cancelled()));
+                        s.slider.push((d.phase, d.dx, d.dy, d.cancelled(), d.escaped()));
+                    })
+                    .touch_drag_axis(true),
+            )
+    }
+    let mut rt = Runtime::new(SheetSlider::default(), view, (200.0, 200.0), Env::default());
+    rt.frame(0.0);
+
+    // 1. Horizontal touch swipe drags the slider; vertical claiming sheet stays untouched.
+    rt.touch(1, TouchPhase::Started, 100.0, 40.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 145.0, 43.0, 0.01);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Drag));
+    rt.touch(1, TouchPhase::Ended, 145.0, 43.0, 0.02);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sheet.is_empty(), "horizontal swipe must not claim vertical sheet");
+    assert!(rt.state.slider.iter().any(|&(p, dx, _, c, _)| p == Phase::Move && dx == 45.0 && !c));
+    assert_eq!(rt.state.slider.last().map(|&(p, _, _, c, e)| (p, c, e)), Some((Phase::Up, false, false)));
+    assert_eq!((rt.state.slider_taps, rt.state.sheet_taps), (0, 0));
+
+    // 2. Vertical touch swipe cancels slider (preserving its d.data) and hands off to sheet.
+    rt.state = SheetSlider::default();
+    rt.touch(2, TouchPhase::Started, 100.0, 40.0, 0.10);
+    rt.frame(1.0 / 60.0);
+    rt.touch(2, TouchPhase::Moved, 103.0, 95.0, 0.12);
+    assert_eq!(
+        rt.pointer.touch.single().map(|f| f.mode),
+        Some(Mode::Drag),
+        "orthogonal touch swipe must hand off to Mode::Drag, not Mode::Cancelled"
+    );
+    rt.touch(2, TouchPhase::Moved, 103.0, 125.0, 0.14);
+    rt.touch(2, TouchPhase::Ended, 103.0, 125.0, 0.16);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.touching());
+    assert_eq!((rt.state.slider_taps, rt.state.sheet_taps), (0, 0));
+    assert_eq!(rt.state.slider_up_data, Some(42.0), "slider cancelled Up must keep slider's d.data");
+    assert_eq!(rt.state.sheet_down_data, Some(0.0), "sheet Down must start with fresh d.data");
+    assert_eq!(
+        rt.state.slider,
+        vec![(Phase::Down, 0.0, 0.0, false, false), (Phase::Up, 0.0, 0.0, true, false)],
+        "slider must hear exactly Down and one cancelled non-escaped Up with no Move"
+    );
+    assert_eq!(rt.state.sheet.first(), Some(&(Phase::Down, 0.0, 0.0, false, true)));
+    assert!(rt.state.sheet.iter().any(|&(p, dx, dy, c, t)| p == Phase::Move && dx == 3.0 && dy == 55.0 && !c && t));
+    assert!(rt.state.sheet.iter().any(|&(p, dx, dy, c, t)| p == Phase::Move && dx == 3.0 && dy == 85.0 && !c && t));
+    assert_eq!(rt.state.sheet.last(), Some(&(Phase::Up, 3.0, 85.0, false, true)));
+    assert_eq!(
+        &rt.state.order[..3],
+        &[("slider", Phase::Down, false), ("slider", Phase::Up, true), ("sheet", Phase::Down, false)],
+        "slider cancelled Up must precede sheet Down"
+    );
+
+    // 3. Tap within TOUCH_SLOP clicks slider and leaves sheet untouched.
+    rt.state = SheetSlider::default();
+    rt.touch(3, TouchPhase::Started, 100.0, 40.0, 0.20);
+    rt.touch(3, TouchPhase::Moved, 102.0, 41.0, 0.21);
+    rt.touch(3, TouchPhase::Ended, 102.0, 41.0, 0.22);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.slider_taps, rt.state.sheet_taps), (1, 0));
+    assert!(rt.state.sheet.is_empty());
+    assert_eq!(rt.state.slider.last().map(|&(p, _, _, c, _)| (p, c)), Some((Phase::Up, false)));
+
+    // 4. TouchCancelled mid-claimed-drag cancels sheet without sending a duplicate Up to slider.
+    rt.state = SheetSlider::default();
+    rt.touch(4, TouchPhase::Started, 100.0, 40.0, 0.30);
+    rt.touch(4, TouchPhase::Moved, 102.0, 95.0, 0.32);
+    rt.touch(4, TouchPhase::Cancelled, 102.0, 95.0, 0.34);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.touching());
+    assert_eq!(rt.state.slider.iter().filter(|&&(p, ..)| p == Phase::Up).count(), 1);
+    assert_eq!(rt.state.sheet.last().map(|&(p, _, _, c, t)| (p, c, t)), Some((Phase::Up, true, true)));
+
+    // 5. Mouse vertical drag ignores touch_drag_axis and stays with slider.
+    rt.state = SheetSlider::default();
+    rt.pointer_move(100.0, 40.0);
+    rt.pointer_down(100.0, 40.0);
+    rt.pointer_move(100.0, 95.0);
+    rt.pointer_up(100.0, 95.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sheet.is_empty(), "mouse drag must not claim touch_drag_axis child");
+    assert!(rt.state.slider.iter().any(|&(p, _, dy, c, _)| p == Phase::Move && dy == 55.0 && !c));
+    assert_eq!(rt.state.slider.last().map(|&(p, _, _, c, _)| (p, c)), Some((Phase::Up, false)));
+}
+
+#[test]
+fn vertical_touch_drag_axis_child_hands_off_horizontally_to_claims_drag_axis_ancestor() {
+    #[derive(Default)]
+    struct PagerVSlider {
+        child: Vec<(Phase, f32, f32, bool, bool)>,
+        pager: Vec<(Phase, f32, f32, bool, bool)>,
+        child_taps: usize,
+        pager_taps: usize,
+    }
+    fn view(_: &PagerVSlider, _: &mut Cx<PagerVSlider>) -> El {
+        row().key("pager")
+            .size(200.0, 200.0)
+            .on_press(|s: &mut PagerVSlider| s.pager_taps += 1)
+            .on_drag(|s: &mut PagerVSlider, d: &mut Drag, _| {
+                s.pager.push((d.phase, d.dx, d.dy, d.cancelled(), d.touch()));
+            })
+            .claims_drag_axis(true)
+            .child(
+                el().key("vslider")
+                    .size(200.0, 200.0)
+                    .on_press(|s: &mut PagerVSlider| s.child_taps += 1)
+                    .on_drag(|s: &mut PagerVSlider, d: &mut Drag, _| {
+                        s.child.push((d.phase, d.dx, d.dy, d.cancelled(), d.escaped()));
+                    })
+                    .touch_drag_axis(false),
+            )
+    }
+    let mut rt = Runtime::new(PagerVSlider::default(), view, (200.0, 200.0), Env::default());
+    rt.frame(0.0);
+
+    // 1. Vertical touch swipe drags the child; horizontal claiming pager stays untouched.
+    rt.touch(1, TouchPhase::Started, 100.0, 60.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 102.0, 120.0, 0.01);
+    rt.touch(1, TouchPhase::Ended, 102.0, 120.0, 0.02);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.pager.is_empty());
+    assert!(rt.state.child.iter().any(|&(p, _, dy, c, _)| p == Phase::Move && dy == 60.0 && !c));
+    assert_eq!(rt.state.child.last().map(|&(p, _, _, c, _)| (p, c)), Some((Phase::Up, false)));
+
+    // 2. Horizontal touch swipe cancels vertical child and hands off to horizontal pager.
+    rt.state = PagerVSlider::default();
+    rt.touch(2, TouchPhase::Started, 60.0, 100.0, 0.10);
+    rt.touch(2, TouchPhase::Moved, 120.0, 103.0, 0.12);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Drag));
+    rt.touch(2, TouchPhase::Ended, 120.0, 103.0, 0.14);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.touching());
+    assert_eq!((rt.state.child_taps, rt.state.pager_taps), (0, 0));
+    assert_eq!(
+        rt.state.child,
+        vec![(Phase::Down, 0.0, 0.0, false, false), (Phase::Up, 0.0, 0.0, true, false)]
+    );
+    assert_eq!(rt.state.pager.first(), Some(&(Phase::Down, 0.0, 0.0, false, true)));
+    assert!(rt.state.pager.iter().any(|&(p, dx, dy, c, t)| p == Phase::Move && dx == 60.0 && dy == 3.0 && !c && t));
+    assert_eq!(rt.state.pager.last(), Some(&(Phase::Up, 60.0, 3.0, false, true)));
+}
+
+#[test]
+fn same_axis_and_scroll_arbitration_with_touch_drag_axis_and_claims_drag_axis() {
+    #[derive(Default)]
+    struct Arb {
+        same_anc: Vec<Phase>,
+        same_child: Vec<(Phase, bool)>,
+        free_anc: Vec<Phase>,
+        free_child: Vec<(Phase, bool)>,
+        outer_claim: Vec<Phase>,
+        outer_claim_child: Vec<(Phase, bool)>,
+        inner_claim: Vec<(Phase, bool)>,
+        inner_claim_child: Vec<(Phase, bool)>,
+    }
+    fn view(_: &Arb, _: &mut Cx<Arb>) -> El {
+        col().key("root")
+            .size(200.0, 400.0)
+            // [0..100]: same-axis touch_drag_axis(true) inside claims_drag_axis(true).
+            .child(
+                row().key("same-anc")
+                    .size(200.0, 100.0)
+                    .on_drag(|s: &mut Arb, d: &mut Drag, _| s.same_anc.push(d.phase))
+                    .claims_drag_axis(true)
+                    .child(
+                        el().key("same-child")
+                            .size(200.0, 100.0)
+                            .on_drag(|s: &mut Arb, d: &mut Drag, _| s.same_child.push((d.phase, d.cancelled())))
+                            .touch_drag_axis(true),
+                    ),
+            )
+            // [100..200]: unconstrained on_drag inside claims_drag_axis(false).
+            .child(
+                col().key("free-anc")
+                    .size(200.0, 100.0)
+                    .on_drag(|s: &mut Arb, d: &mut Drag, _| s.free_anc.push(d.phase))
+                    .claims_drag_axis(false)
+                    .child(
+                        el().key("free-child")
+                            .size(200.0, 100.0)
+                            .on_drag(|s: &mut Arb, d: &mut Drag, _| s.free_child.push((d.phase, d.cancelled()))),
+                    ),
+            )
+            // [200..300]: outer claims_drag_axis(false) -> inner vertical scroll -> horizontal child.
+            .child(
+                col().key("outer-claim")
+                    .size(200.0, 100.0)
+                    .on_drag(|s: &mut Arb, d: &mut Drag, _| s.outer_claim.push(d.phase))
+                    .claims_drag_axis(false)
+                    .child(
+                        col().key("inner-vscroll")
+                            .size(200.0, 100.0)
+                            .scroll(ScrollSpec { stick_bottom: false })
+                            .child(
+                                el().key("outer-claim-child")
+                                    .size(200.0, 400.0)
+                                    .on_drag(|s: &mut Arb, d: &mut Drag, _| {
+                                        s.outer_claim_child.push((d.phase, d.cancelled()));
+                                    })
+                                    .touch_drag_axis(true),
+                            ),
+                    ),
+            )
+            // [300..400]: outer vertical scroll -> inner claims_drag_axis(false) -> horizontal child.
+            .child(
+                col().key("outer-vscroll")
+                    .size(200.0, 100.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col().key("inner-claim")
+                            .size(200.0, 400.0)
+                            .on_drag(|s: &mut Arb, d: &mut Drag, _| s.inner_claim.push((d.phase, d.cancelled())))
+                            .claims_drag_axis(false)
+                            .child(
+                                el().key("inner-claim-child")
+                                    .size(200.0, 400.0)
+                                    .on_drag(|s: &mut Arb, d: &mut Drag, _| {
+                                        s.inner_claim_child.push((d.phase, d.cancelled()));
+                                    })
+                                    .touch_drag_axis(true),
+                            ),
+                    ),
+            )
+    }
+    let mut rt = Runtime::new(Arb::default(), view, (200.0, 400.0), Env::default());
+    rt.frame(0.0);
+    let inner_v = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("inner-vscroll")).unwrap().id;
+    let outer_v = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-vscroll")).unwrap().id;
+
+    // 1a. Same-axis horizontal swipe stays with child.
+    rt.touch(1, TouchPhase::Started, 60.0, 50.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 120.0, 52.0, 0.01);
+    rt.touch(1, TouchPhase::Ended, 120.0, 52.0, 0.02);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.same_anc.is_empty());
+    assert!(rt.state.same_child.contains(&(Phase::Move, false)));
+    assert_eq!(rt.state.same_child.last(), Some(&(Phase::Up, false)));
+
+    // 1b. Vertical swipe on horizontal child inside horizontal claimer cancels without claiming.
+    rt.state.same_child.clear();
+    rt.touch(2, TouchPhase::Started, 60.0, 20.0, 0.10);
+    rt.touch(2, TouchPhase::Moved, 62.0, 80.0, 0.11);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Cancelled));
+    rt.touch(2, TouchPhase::Ended, 62.0, 80.0, 0.12);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.same_anc.is_empty());
+    assert_eq!(rt.state.same_child, vec![(Phase::Down, false), (Phase::Up, true)]);
+
+    // 2. Unconstrained on_drag child keeps vertical swipe inside vertical claimer.
+    rt.touch(3, TouchPhase::Started, 100.0, 120.0, 0.20);
+    rt.touch(3, TouchPhase::Moved, 100.0, 180.0, 0.21);
+    rt.touch(3, TouchPhase::Ended, 100.0, 180.0, 0.22);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.free_anc.is_empty());
+    assert!(rt.state.free_child.contains(&(Phase::Move, false)));
+    assert_eq!(rt.state.free_child.last(), Some(&(Phase::Up, false)));
+
+    // 3. Inner vertical scroll strictly inside outer vertical claimer pans first.
+    rt.touch(4, TouchPhase::Started, 100.0, 280.0, 0.30);
+    rt.touch(4, TouchPhase::Moved, 101.0, 220.0, 0.32);
+    rt.touch(4, TouchPhase::Ended, 101.0, 220.0, 0.34);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.scroll.scrolls[&inner_v].offset >= 50.0,
+        "inner vertical scroll must win over outer claimer, got {}",
+        rt.scroll.scrolls[&inner_v].offset
+    );
+    assert!(rt.state.outer_claim.is_empty());
+    assert_eq!(rt.state.outer_claim_child, vec![(Phase::Down, false), (Phase::Up, true)]);
+
+    // 4. Inner vertical claimer strictly inside outer vertical scroll claims first.
+    rt.touch(5, TouchPhase::Started, 100.0, 380.0, 0.40);
+    rt.touch(5, TouchPhase::Moved, 101.0, 320.0, 0.42);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Drag));
+    rt.touch(5, TouchPhase::Ended, 101.0, 320.0, 0.44);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scroll.scrolls[&outer_v].offset, 0.0, "outer scroll must yield to inner claimer");
+    assert_eq!(rt.state.inner_claim.first(), Some(&(Phase::Down, false)));
+    assert!(rt.state.inner_claim.contains(&(Phase::Move, false)));
+    assert_eq!(rt.state.inner_claim.last(), Some(&(Phase::Up, false)));
+    assert_eq!(rt.state.inner_claim_child, vec![(Phase::Down, false), (Phase::Up, true)]);
+}
