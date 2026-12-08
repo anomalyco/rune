@@ -66,6 +66,7 @@ impl El {
             };
             c.concealed.iter().any(|&(s, e)| !inside_one(s, e))
                 || c.replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
+                || c.a11y_replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
         });
         let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0 || projection_crosses_paragraph;
         if whole || dirs.iter().all(|&d| d == dirs[0]) {
@@ -139,6 +140,8 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
         cold.concealed = t.cold.concealed.iter().filter_map(|&(s, e)| clip(s, e)).collect();
         cold.replacements = t.cold.replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
         cold.source_uncopied = t.cold.source_uncopied.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+        cold.a11y_replacements = t.cold.a11y_replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
+        cold.source_a11y_replacements = t.cold.source_a11y_replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
         cold.span_styles = t.cold.span_styles.iter().filter_map(|s| clip(s.start(), s.end()).map(|(a, b)| s.with_range(a, b))).collect();
         cold.span_boxes = t.cold.span_boxes.iter().filter_map(|b| {
             let (start, end) = clip(b.start, b.end)?;

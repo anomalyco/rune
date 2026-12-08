@@ -120,6 +120,8 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has soft line breaks")
     } else if !t.cold.uncopied.is_empty() {
         Some("it has `.uncopied(..)` ranges")
+    } else if !t.cold.a11y_replacements.is_empty() {
+        Some("it has `.a11y_replace(..)` or `.a11y_exclude(..)` ranges")
     } else if t.cold.trailing_last_line.is_some() {
         Some("it has `.trailing_on_last_line(..)`")
     } else if !t.cold.line_widgets.is_empty() {
