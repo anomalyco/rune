@@ -271,6 +271,10 @@ impl Host {
     /// Marks this host permanently finished, closing its `WindowHandle` and `AppHandle` queues
     /// so queued and subsequent requests drop instead of waking a dead slot.
     pub(in crate::window) fn finish_host(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(window) = self.native_handle.native_window() {
+            crate::taskbar::linux::remove(u64::from(window.id()));
+        }
         self.life.finish();
         self.native_handle.mark_closed(None);
         self.app.close_shared();
@@ -334,6 +338,10 @@ impl Host {
     /// (`placement`, `display`, `scale`, `with_raw_handle`, etc.) treat it as closed immediately
     /// even when `self.win` is intentionally kept alive for fast exit after `destroy_window_now`.
     pub(super) fn clear_native_handle(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(window) = self.native_handle.native_window() {
+            crate::taskbar::linux::remove(u64::from(window.id()));
+        }
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.native.number.store(0, Ordering::Release);
