@@ -665,6 +665,17 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
         n.text_epoch = text.text_epoch();
         return;
     }
+    if !live && text.has_measurer() {
+        let input = spec.as_text_input(scale, is_input);
+        let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
+        let pw = super::text_layout::plain_wrap(spec);
+        if let Some(custom) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
+            n.text_layout = Some(custom);
+            n.set_elided(None);
+            n.text_epoch = text.text_epoch();
+            return;
+        }
+    }
     let wrap = spec.wrap.then_some(w * scale + super::text_layout::FIT_SLACK);
     // A by-paragraph field keeps what its last layout (still on it) shares with this one.
     let mut layout = if live {
@@ -674,6 +685,12 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
             TextLayout::Single(l) => l,
             TextLayout::Columns(c) => {
                 n.text_layout = Some(TextLayout::Columns(c));
+                n.set_elided(None);
+                n.text_epoch = text.text_epoch();
+                return;
+            }
+            TextLayout::Custom(c) => {
+                n.text_layout = Some(TextLayout::Custom(c));
                 n.set_elided(None);
                 n.text_epoch = text.text_epoch();
                 return;

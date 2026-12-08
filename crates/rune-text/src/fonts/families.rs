@@ -133,7 +133,9 @@ impl TextSystem {
         if self.preferred_emoji == next {
             return false;
         }
-        measure::note_emoji_family(next.as_deref());
+        if !self.isolated {
+            measure::note_emoji_family(next.as_deref());
+        }
         self.apply_emoji_family(next.as_deref());
         true
     }
@@ -159,7 +161,9 @@ impl TextSystem {
         if self.families.0 == sans && self.families.1 == mono {
             return false;
         }
-        measure::note_families(sans, mono);
+        if !self.isolated {
+            measure::note_families(sans, mono);
+        }
         self.apply_families(sans, mono);
         true
     }
@@ -230,6 +234,9 @@ impl TextSystem {
     /// followed them.
     #[doc(hidden)]
     pub fn families_behind(&self) -> bool {
+        if self.isolated {
+            return self.async_fallbacks_ready();
+        }
         CHOSEN.with_borrow(|chosen| chosen.epoch != self.chosen)
             || self.script_fonts_behind()
             || self.full_faces_behind()
@@ -240,6 +247,9 @@ impl TextSystem {
     /// changed.
     #[doc(hidden)]
     pub fn follow_chosen(&mut self) -> bool {
+        if self.isolated {
+            return false;
+        }
         let mut changed = CHOSEN.with_borrow(|chosen| {
             if chosen.epoch == self.chosen {
                 return false;
@@ -293,6 +303,7 @@ pub fn resolved_family_of(layout: &TextLayout) -> Option<String> {
     match layout {
         TextLayout::Single(l) => layout_resolved_family(l),
         TextLayout::Columns(c) => layout_resolved_family(&c.layout),
+        TextLayout::Custom(_) => None,
         TextLayout::Paragraphs(p) => p
             .paragraphs
             .iter()

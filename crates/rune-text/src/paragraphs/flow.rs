@@ -14,6 +14,7 @@ impl<'a> TextFlow<'a> {
             TextFlow::Single(l) => l.width(),
             TextFlow::Columns(c) => c.width,
             TextFlow::Paragraphs(p) => p.width,
+            TextFlow::Custom(c) => c.width,
         }
     }
 
@@ -22,6 +23,7 @@ impl<'a> TextFlow<'a> {
             TextFlow::Single(l) => l.full_width(),
             TextFlow::Columns(c) => c.full_width,
             TextFlow::Paragraphs(p) => p.full_width,
+            TextFlow::Custom(c) => c.full_width,
         }
     }
 
@@ -30,6 +32,7 @@ impl<'a> TextFlow<'a> {
             TextFlow::Single(l) => l.height(),
             TextFlow::Columns(c) => c.height,
             TextFlow::Paragraphs(p) => p.height,
+            TextFlow::Custom(c) => c.height,
         }
     }
 
@@ -40,12 +43,14 @@ impl<'a> TextFlow<'a> {
             TextFlow::Single(l) => Flow::of_layout(l),
             TextFlow::Columns(c) => Flow::of_layout(&c.layout),
             TextFlow::Paragraphs(p) => p.paragraphs.first().map_or(Flow::Ltr, |q| q.flow),
+            TextFlow::Custom(_) => Flow::Ltr,
         }
     }
 
     /// [`stream_height_lag`](crate::stream_height_lag) of it.
     pub fn stream_height_lag(self, width: f32, scale: f32) -> f32 {
         match self {
+            TextFlow::Custom(_) => 0.0,
             TextFlow::Single(l) => crate::stream_height_lag(l, width, scale),
             TextFlow::Columns(c) => {
                 let Some(last_col) = c.columns.last() else { return 0.0 };
@@ -72,6 +77,7 @@ impl<'a> TextFlow<'a> {
     /// [`spec_height_with_mode`](crate::spec_height_with_mode) of it.
     #[doc(hidden)] pub fn spec_height_with_mode(self, style: TextStyle, scale: f32, exact: bool, mode: crate::LineHeightMode) -> f32 {
         match self {
+            TextFlow::Custom(c) => c.spec_height_with_mode(style, scale, exact, mode),
             TextFlow::Single(l) => crate::spec_height_with_mode(l, style, scale, exact, mode),
             TextFlow::Columns(c) => {
                 let has_content = crate::layout::line_metrics::layout_has_content(&c.layout);
@@ -101,6 +107,7 @@ impl<'a> TextFlow<'a> {
     /// Its pieces that meet device rows `top..bottom`, top to bottom (or in column order).
     #[doc(hidden)] pub fn pieces_in(self, top: f32, bottom: f32) -> Pieces<'a> {
         match self {
+            TextFlow::Custom(_) => Pieces { whole: None, paragraphs: [].iter().enumerate(), columns: None, disjoint_spans: false, top, bottom },
             TextFlow::Single(l) => Pieces { whole: Some(Piece::whole(l)), paragraphs: [].iter().enumerate(), columns: None, disjoint_spans: false, top, bottom },
             TextFlow::Columns(c) => Pieces { whole: None, paragraphs: [].iter().enumerate(), columns: Some((c, c.columns.iter().enumerate())), disjoint_spans: false, top, bottom },
             TextFlow::Paragraphs(p) => {
@@ -120,6 +127,7 @@ impl<'a> TextFlow<'a> {
     /// the caret after its last word included.
     #[doc(hidden)] pub fn piece_at(self, at: usize) -> Piece<'a> {
         match self {
+            TextFlow::Custom(_) => unreachable!("TextFlow::Custom has no Parley Piece"),
             TextFlow::Single(l) => Piece::whole(l),
             TextFlow::Columns(c) => {
                 if c.columns.is_empty() {
@@ -138,6 +146,7 @@ impl<'a> TextFlow<'a> {
     /// The piece at device row `y`, the first or last past either end.
     fn piece_at_y(self, y: f32) -> Piece<'a> {
         match self {
+            TextFlow::Custom(_) => unreachable!("TextFlow::Custom has no Parley Piece"),
             TextFlow::Single(l) => Piece::whole(l),
             TextFlow::Columns(c) => c.columns.first().map_or_else(|| Piece::whole(&c.layout), |col| Piece::of_column(0, c, col)),
             TextFlow::Paragraphs(p) => {
@@ -162,7 +171,7 @@ impl<'a> TextFlow<'a> {
             TextFlow::Paragraphs(pl) => {
                 (if p.index == 0 { pl.text_indent_px } else { 0.0 }) + pl.line_layout_first_px(p.index)
             }
-            TextFlow::Single(_) | TextFlow::Columns(_) => 0.0,
+            TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => 0.0,
         };
         match (p.flow, self) {
             (Flow::Rtl, TextFlow::Paragraphs(pl)) => (pl.max_width.unwrap_or(pl.width) - p.pad[1] - indent - size).max(p.pad[0]),
@@ -179,6 +188,7 @@ impl<'a> TextFlow<'a> {
 
     /// The caret's box at content byte `at`, on `side` of it, `size` px wide.
     pub fn caret(self, at: usize, side: parley::layout::Affinity, size: f32) -> parley::BoundingBox {
+        if let TextFlow::Custom(c) = self { return c.caret(at, side, size); }
         if let TextFlow::Columns(cl) = self {
             let c = parley::editing::Cursor::from_byte_index(&cl.layout, at, side);
             let mut bb = cursor_geometry(&c, &cl.layout, size);
@@ -210,6 +220,7 @@ impl<'a> TextFlow<'a> {
     /// half-leading.
     #[doc(hidden)]
     pub fn line_bounds(self, at: usize, side: parley::layout::Affinity) -> (f32, f32) {
+        if let TextFlow::Custom(c) = self { return c.line_bounds(at, side); }
         if let TextFlow::Columns(cl) = self {
             let y_off = cl.column_for_byte(at, side).map_or(0.0, |col| col.y_offset);
             let c = parley::editing::Cursor::from_byte_index(&cl.layout, at, side);
@@ -231,6 +242,7 @@ impl<'a> TextFlow<'a> {
 
     /// The caret a press at `(x, y)` puts down.
     #[doc(hidden)] pub fn hit(self, x: f32, y: f32) -> Hit {
+        if let TextFlow::Custom(c) = self { return c.hit(x, y); }
         if let TextFlow::Columns(cl) = self {
             let Some(col) = cl.column_for_x(x) else {
                 return Hit { index: 0, side: parley::layout::Affinity::Downstream, before: None };
@@ -266,6 +278,7 @@ impl<'a> TextFlow<'a> {
 
     /// The first (`!end`) or last (`end`) byte of the visual line holding byte `at`.
     pub fn line_edge(self, at: usize, end: bool) -> usize {
+        if let TextFlow::Custom(c) = self { return c.line_edge(at, end); }
         let p = self.piece_at(at);
         if p.is_blank() { return p.start; }
         p.content(line_edge(p.layout, p.shaped(at), end))
@@ -274,6 +287,7 @@ impl<'a> TextFlow<'a> {
     /// Like [`Self::line_edge`], preserving affinity for soft-wrapped line ends.
     #[doc(hidden)]
     pub fn line_edge_with_affinity(self, at: usize, side: parley::layout::Affinity, end: bool) -> (usize, parley::layout::Affinity) {
+        if let TextFlow::Custom(c) = self { return c.line_edge_with_affinity(at, side, end); }
         let p = self.piece_at(at);
         if p.is_blank() { return (p.start, parley::layout::Affinity::Downstream); }
         let (byte, aff) = cursor::line_edge_with_affinity(p.layout, p.shaped(at), side, end);
@@ -290,6 +304,7 @@ impl<'a> TextFlow<'a> {
     /// reports `(0, 1)`.
     pub fn visual_line(self, at: usize, side: parley::layout::Affinity) -> (usize, usize) {
         match self {
+            TextFlow::Custom(c) => c.visual_line(at, side),
             TextFlow::Single(l) => single_visual_line(l, at, side),
             TextFlow::Columns(c) => single_visual_line(&c.layout, at, side),
             TextFlow::Paragraphs(pl) => {
@@ -320,6 +335,7 @@ impl<'a> TextFlow<'a> {
     /// scanning every paragraph of a multi-paragraph layout.
     pub fn at_visual_edge(self, at: usize, side: parley::layout::Affinity, top: bool) -> bool {
         match self {
+            TextFlow::Custom(c) => c.at_visual_edge(at, side, top),
             TextFlow::Single(l) => {
                 let (line, total) = single_visual_line(l, at, side);
                 if top { line == 0 } else { line + 1 >= total }
@@ -381,6 +397,7 @@ impl<'a> TextFlow<'a> {
     #[doc(hidden)]
     pub fn move_line_strict(self, at: usize, side: parley::layout::Affinity, down: bool, goal: Option<f32>) -> Option<(usize, parley::layout::Affinity, f32)> {
         let pl = match self {
+            TextFlow::Custom(c) => return c.move_line_strict(at, side, down, goal),
             TextFlow::Single(l) => return cursor::move_line_strict(l, at, side, down, goal),
             TextFlow::Columns(cl) => return move_line_columns(cl, at, side, down, goal, true),
             TextFlow::Paragraphs(pl) => pl,
@@ -392,6 +409,7 @@ impl<'a> TextFlow<'a> {
     #[doc(hidden)]
     pub fn edge_line_hit(self, x: f32, first: bool) -> (usize, parley::layout::Affinity) {
         match self {
+            TextFlow::Custom(c) => c.edge_line_hit(x, first),
             TextFlow::Single(l) => {
                 if l.is_empty() { return (0, parley::layout::Affinity::Downstream); }
                 let idx = if first { 0 } else { l.len() - 1 };
@@ -426,6 +444,7 @@ impl<'a> TextFlow<'a> {
     /// line, `None` on the last.
     pub fn move_line(self, at: usize, down: bool, goal: Option<f32>) -> Option<(usize, f32)> {
         let pl = match self {
+            TextFlow::Custom(c) => return c.move_line(at, down, goal),
             TextFlow::Single(l) => return move_line(l, at, down, goal),
             TextFlow::Columns(cl) => return move_line_columns(cl, at, parley::layout::Affinity::Downstream, down, goal, false).map(|(i, _, x)| (i, x)),
             TextFlow::Paragraphs(pl) => pl,
@@ -461,6 +480,7 @@ impl<'a> TextFlow<'a> {
     pub fn range_boxes(self, a: usize, b: usize, pill_boxes: bool) -> Vec<(parley::BoundingBox, f32)> {
         let baseline = |l: &Layout<Ink>, i: usize| l.get(i).map_or(0.0, |line| line.metrics().baseline);
         let pl = match self {
+            TextFlow::Custom(c) => return c.range_boxes(a, b),
             TextFlow::Single(l) => return range_boxes(l, a, b, pill_boxes).into_iter().map(|(bb, i)| (bb, baseline(l, i))).collect(),
             TextFlow::Columns(cl) => {
                 let mut out = Vec::new();
@@ -547,6 +567,7 @@ impl<'a> TextFlow<'a> {
             return out;
         }
         match self {
+            TextFlow::Custom(c) => return c.inline_range_boxes(a, b),
             TextFlow::Single(l) => piece_boxes(l, a, b, 0.0, &mut out),
             TextFlow::Columns(cl) => {
                 let mut raw = Vec::new();
@@ -576,6 +597,7 @@ impl<'a> TextFlow<'a> {
     /// The span its lines cover across, from the leftmost line start to the rightmost end, or
     /// `None` with no lines.
     pub fn extent(self) -> Option<(f32, f32)> {
+        if let TextFlow::Custom(c) = self { return c.extent(); }
         let (lo, hi) = self.pieces().flat_map(|p| {
             let x = p.x;
             p.line_range().filter_map(move |li| p.layout.get(li)).map(move |l| {
@@ -604,6 +626,7 @@ impl<'a> TextFlow<'a> {
             (m.block_min_coord, bot)
         };
         match self {
+            TextFlow::Custom(c) => c.line_span(start, end, line_px),
             TextFlow::Single(layout) => {
                 let mut span: Option<(f32, f32)> = None;
                 for line in layout.lines() {
@@ -675,6 +698,7 @@ impl<'a> TextFlow<'a> {
 
     /// Its lines top to bottom, each marked when a paragraph ends with it.
     #[doc(hidden)] pub fn block_lines(self, line_px: f32) -> Vec<BlockLine> {
+        if let TextFlow::Custom(c) = self { return c.block_lines(line_px); }
         let mut out = Vec::new();
         for p in self.pieces() {
             let at = out.len();
@@ -693,45 +717,6 @@ impl<'a> TextFlow<'a> {
         }
         out
     }
-}
-
-fn move_line_columns(
-    cl: &crate::ColumnLayout,
-    at: usize,
-    side: parley::layout::Affinity,
-    down: bool,
-    goal: Option<f32>,
-    strict: bool,
-) -> Option<(usize, parley::layout::Affinity, f32)> {
-    let total = cl.columns.last().map_or(0, |c| c.lines.end);
-    if total == 0 {
-        return None;
-    }
-    let (idx, _) = cursor::line_for_cursor(&cl.layout, at, side)?;
-    let idx = idx.min(total - 1);
-    let src_col = cl.column_for_line(idx)?;
-    let cur = parley::editing::Cursor::from_byte_index(&cl.layout, at, side);
-    let bb = cursor_geometry(&cur, &cl.layout, 0.0);
-    let local_x = goal.map_or(bb.x0 as f32, |gx| gx - src_col.x);
-    let next_idx = if down {
-        if idx + 1 >= total {
-            return None;
-        }
-        idx + 1
-    } else if idx == 0 {
-        return (!strict).then_some((0, parley::layout::Affinity::Downstream, src_col.x + local_x));
-    } else {
-        idx - 1
-    };
-    let dst_col = cl.column_for_line(next_idx)?;
-    let m = *cl.layout.get(next_idx)?.metrics();
-    let hit = cursor::cursor_from_point_in_lines(
-        &cl.layout,
-        dst_col.lines.clone(),
-        local_x,
-        (m.block_min_coord + m.block_max_coord) * 0.5,
-    );
-    Some((hit.index(), hit.affinity(), dst_col.x + local_x))
 }
 
 fn single_visual_line(

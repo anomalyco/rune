@@ -600,7 +600,7 @@ fn same_node(
     });
     let same_layout = match text_layout {
         None => old_layout_id.is_none() && old.text_layout.is_none(),
-        Some(TextLayout::Paragraphs(_) | TextLayout::Columns(_)) => false,
+        Some(TextLayout::Paragraphs(_) | TextLayout::Columns(_) | TextLayout::Custom(_)) => false,
         Some(TextLayout::Single(l)) => old_layout_id.is_some() && text.layout_id(l) == old_layout_id,
     };
     if !same_layout {

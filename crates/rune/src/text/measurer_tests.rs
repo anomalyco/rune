@@ -1,0 +1,403 @@
+//! Headless `Runtime` integration tests for per-instance [`FontConfig`] isolation and pluggable
+//! [`TextMeasurer`] (`#3993`).
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use crate::text::{
+    CaretSide, CaretStop, FontConfig, LineEnd, MeasuredLine, MeasuredText, PlainWrap, Span,
+    TextLayout, TextMeasureRequest, TextMeasurer, TextSystem, TextWidth, VisualCluster, advance,
+    content_widths, measure,
+};
+use crate::{Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit, TextGeometryLine, TextStyle, col, el, rich, row, text, text_input};
+
+const INTER: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
+
+struct MockGridMeasurer {
+    cell_w: Rc<Cell<f32>>,
+    line_h: f32,
+    decline_rtl: bool,
+    seen: Rc<RefCell<Vec<(String, TextWidth, f32)>>>,
+}
+
+impl MockGridMeasurer {
+    fn new(cell_w: f32, line_h: f32) -> (Rc<Self>, Rc<Cell<f32>>, Rc<RefCell<Vec<(String, TextWidth, f32)>>>) {
+        let w = Rc::new(Cell::new(cell_w));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let m = Rc::new(Self {
+            cell_w: Rc::clone(&w),
+            line_h,
+            decline_rtl: true,
+            seen: Rc::clone(&seen),
+        });
+        (m, w, seen)
+    }
+}
+
+impl TextMeasurer for MockGridMeasurer {
+    fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+        self.seen.borrow_mut().push((req.display.to_owned(), req.width, req.scale));
+        if self.decline_rtl && req.display.chars().any(|c| ('\u{0590}'..='\u{06FF}').contains(&c)) {
+            return None;
+        }
+        let cw = self.cell_w.get();
+        let max_w = match req.width {
+            TextWidth::MaxContent => f32::INFINITY,
+            TextWidth::MinContent => 0.0,
+            TextWidth::AtMost(w) => w.max(0.0),
+        };
+        let s = req.display;
+        let bytes = s.as_bytes();
+        let mut lines = Vec::new();
+        let mut top = 0.0f32;
+        let mut pstart = 0usize;
+        loop {
+            let nl = bytes[pstart..].iter().position(|&b| b == b'\n').map(|o| pstart + o);
+            let pend = nl.unwrap_or(s.len());
+            let para = &s[pstart..pend];
+            let chars: Vec<(usize, usize)> = para.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect();
+            if chars.is_empty() {
+                lines.push(MeasuredLine {
+                    bytes: pstart..pend,
+                    end: if nl.is_some() { LineEnd::HardBreak } else { LineEnd::EndOfText },
+                    top,
+                    height: self.line_h,
+                    baseline: top + self.line_h * 0.8,
+                    advance: 0.0,
+                    full_advance: 0.0,
+                    clusters: Vec::new(),
+                    carets: vec![CaretStop { byte: pstart, side: CaretSide::Downstream, x: 0.0 }],
+                });
+                top += self.line_h;
+            } else {
+                let mut i = 0;
+                while i < chars.len() {
+                    let lstart = chars[i].0;
+                    let mut x = 0.0f32;
+                    let mut clusters = Vec::new();
+                    let mut carets = vec![CaretStop { byte: pstart + lstart, side: CaretSide::Downstream, x: 0.0 }];
+                    let mut lend = lstart;
+                    let mut wrapped = false;
+                    while i < chars.len() {
+                        let (cs, ce) = chars[i];
+                        if req.wrap != PlainWrap::NoWrap && !clusters.is_empty() && x + cw > max_w + 1e-4 {
+                            wrapped = true;
+                            break;
+                        }
+                        clusters.push(VisualCluster { bytes: (pstart + cs)..(pstart + ce), x: x..(x + cw) });
+                        x += cw;
+                        lend = ce;
+                        i += 1;
+                    }
+                    for (ci, cl) in clusters.iter().enumerate() {
+                        let soft_last = wrapped && ci + 1 == clusters.len();
+                        carets.push(CaretStop {
+                            byte: cl.bytes.end,
+                            side: if soft_last { CaretSide::Upstream } else { CaretSide::Downstream },
+                            x: cl.x.end,
+                        });
+                    }
+                    lines.push(MeasuredLine {
+                        bytes: (pstart + lstart)..(pstart + lend),
+                        end: if wrapped { LineEnd::SoftWrap } else if nl.is_some() { LineEnd::HardBreak } else { LineEnd::EndOfText },
+                        top,
+                        height: self.line_h,
+                        baseline: top + self.line_h * 0.8,
+                        advance: x,
+                        full_advance: x,
+                        clusters,
+                        carets,
+                    });
+                    top += self.line_h;
+                }
+            }
+            match nl {
+                Some(pos) => pstart = pos + 1,
+                None => break,
+            }
+        }
+        Some(MeasuredText { lines })
+    }
+}
+
+fn node_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
+    rt.tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing node {key}"))
+        .target
+}
+
+#[test]
+fn two_runtimes_independent_measurers_reflow_invalidation_and_view_parity() {
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+
+    #[derive(Default)]
+    struct S {
+        view_w: Cell<f32>,
+        view_adv: Cell<f32>,
+        view_cw: Cell<(f32, f32)>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        s.view_w.set(measure("hello", &[], style, None).0);
+        s.view_adv.set(advance("hello", style));
+        s.view_cw.set(content_widths("abcd", &[], style));
+        col().w_full().child(
+            row()
+                .child(text("hello").key("label").font(style))
+                .child(el().key("sibling").size(20.0, 10.0)),
+        ).child(
+            text("abcdef").key("wrapped").font(style).w_full().wrap().wrap_anywhere(),
+        )
+    }
+
+    let (m_a, cell_a, seen_a) = MockGridMeasurer::new(10.0, 18.0);
+    let (m_b, _, _) = MockGridMeasurer::new(16.0, 24.0);
+
+    let ts_a = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m_a));
+    let ts_b = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m_b));
+
+    let mut rt_a = Runtime::with_text(S::default(), view, (60.0, 200.0), Env::new(true, 2.0), ts_a);
+    let mut rt_b = Runtime::with_text(S::default(), view, (60.0, 200.0), Env::new(true, 1.0), ts_b);
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+
+    // View-time measure* matches each runtime's own measurer.
+    assert_eq!(rt_a.state.view_w.get(), 50.0);
+    assert_eq!(rt_a.state.view_adv.get(), 50.0);
+    assert_eq!(rt_a.state.view_cw.get(), (10.0, 40.0));
+    assert_eq!(rt_b.state.view_w.get(), 80.0);
+    assert_eq!(rt_b.state.view_adv.get(), 80.0);
+    assert_eq!(rt_b.state.view_cw.get(), (16.0, 64.0));
+
+    // Exact custom layout size and sibling placement.
+    let ra = node_rect(&rt_a, "label");
+    let sa = node_rect(&rt_a, "sibling");
+    assert_eq!((ra[2] - ra[0], ra[3] - ra[1]), (50.0, 18.0));
+    assert_eq!(sa[0], 50.0);
+
+    let rb = node_rect(&rt_b, "label");
+    let sb = node_rect(&rt_b, "sibling");
+    assert_eq!((rb[2] - rb[0], rb[3] - rb[1]), (80.0, 24.0));
+    assert_eq!(sb[0], 80.0);
+
+    // Zero Parley shaping and zero native glyph quads for custom-measured leaves.
+    assert_eq!(rt_a.text.shaped, 0);
+    assert_eq!(rt_b.text.shaped, 0);
+    assert_eq!(rt_a.instances.iter().filter(|i| i.params[1] == crate::render::KIND_GLYPH).count(), 0);
+
+    // Scale was forwarded to provider.
+    assert!(seen_a.borrow().iter().any(|(_, _, sc)| (*sc - 2.0).abs() < 1e-4));
+
+    // Narrow viewport reflows wrapped custom text (60pt -> 1 line, 30pt -> 2 lines of 18pt = 36pt).
+    let wa_wide = node_rect(&rt_a, "wrapped");
+    assert_eq!(wa_wide[3] - wa_wide[1], 18.0);
+    rt_a.set_viewport((30.0, 200.0), 2.0);
+    rt_a.frame(1.0 / 60.0);
+    let wa_narrow = node_rect(&rt_a, "wrapped");
+    assert_eq!(wa_narrow[3] - wa_narrow[1], 36.0);
+
+    // `invalidate_text_measurements()` picks up changed provider metrics on next frame.
+    cell_a.set(14.0);
+    rt_a.invalidate_text_measurements();
+    rt_a.frame(1.0 / 60.0);
+    let ra2 = node_rect(&rt_a, "label");
+    assert_eq!(ra2[2] - ra2[0], 70.0);
+    assert_eq!(rt_a.state.view_w.get(), 70.0);
+
+    // Accessibility tree builds cleanly over `TextLayout::Custom` without panicking.
+    let _tree = rt_a.accessibility_tree();
+}
+
+#[test]
+fn custom_measurer_text_edit_click_drag_keys_scroll_placeholder_and_preedit() {
+    struct State {
+        multi: TextEdit,
+        single: TextEdit,
+        empty: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .w_full()
+            .child(
+                text_input(&s.multi, style)
+                    .key("multi")
+                    .w(200.0)
+                    .h(60.0)
+                    .on_edit(|st: &mut State| &mut st.multi),
+            )
+            .child(
+                text_input(&s.single, style)
+                    .key("single")
+                    .single_line()
+                    .w(50.0)
+                    .h(20.0)
+                    .on_edit(|st: &mut State| &mut st.single),
+            )
+            .child(
+                text_input(&s.empty, style)
+                    .key("empty")
+                    .placeholder("type here")
+                    .w(120.0)
+                    .h(20.0)
+                    .on_edit(|st: &mut State| &mut st.empty),
+            )
+    }
+
+    let (m, _, _) = MockGridMeasurer::new(10.0, 20.0);
+    let ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m));
+    let mut rt = Runtime::with_text(
+        State {
+            multi: TextEdit::new("abcd\nef"),
+            single: TextEdit::new("0123456789"),
+            empty: TextEdit::new(""),
+        },
+        view,
+        (240.0, 140.0),
+        Env::new(true, 1.0),
+        ts,
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.text.shaped, 0, "placeholder and fields must invoke zero Parley shaping");
+
+    // Click at x = 31pt (nearest caret is col 3 = byte 3 on line 0 of `multi`).
+    let mr = node_rect(&rt, "multi");
+    rt.pointer_down(mr[0] + 31.0, mr[1] + 10.0);
+    rt.pointer_up(mr[0] + 31.0, mr[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.multi.focus, 3);
+
+    // Home / End move to line start/end.
+    rt.key(KeyEvent { key: Key::Home, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.multi.focus, 0);
+    rt.key(KeyEvent { key: Key::End, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.multi.focus, 4);
+
+    // Down keeps goal-x across shorter line 1 ("ef" -> byte 7), Up returns to byte 4.
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.multi.focus, 7);
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.multi.focus, 4);
+
+    // Drag selection across line 0 bytes 1..3.
+    rt.pointer_down(mr[0] + 10.0, mr[1] + 10.0);
+    rt.pointer_move(mr[0] + 30.0, mr[1] + 10.0);
+    rt.pointer_up(mr[0] + 30.0, mr[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.multi.range(), (1, 3));
+
+    // IME preedit renders cleanly through custom measurer with zero Parley shaping.
+    rt.ime(Ime::Preedit("xy".into(), Some((2, 2)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.multi.preedit().map(|(p, _)| p), Some("xy"));
+    rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(1.0 / 60.0);
+
+    // Single-line scroll shifts when caret moves past 50pt box in 100pt text ("0123456789").
+    let sr = node_rect(&rt, "single");
+    rt.pointer_down(sr[0] + 5.0, sr[1] + 10.0);
+    rt.pointer_up(sr[0] + 5.0, sr[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::End, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.single.focus, 10);
+    let caret = rt.core().edit.caret_rect().expect("focused single-line caret rect");
+    assert!(caret[0] <= sr[0] + 51.0, "single_line_scroll must keep caret inside 50pt box, got {caret:?}");
+    assert!(caret[0] >= sr[0] + 40.0, "caret should sit near right edge of 50pt box, got {caret:?}");
+    assert_eq!(rt.text.shaped, 0);
+}
+
+#[test]
+fn custom_measurer_fallback_secure_masking_and_text_geometry_precedence() {
+    struct State {
+        secret: TextEdit,
+        app_drawn: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        let geom = vec![TextGeometryLine {
+            range: 0..2,
+            rect: [0.0, 0.0, 100.0, 30.0],
+            carets: vec![0.0, 50.0, 100.0],
+        }];
+        col()
+            .child(rich("bold", vec![Span::new(0, 4).bold()]).key("rich").font(style))
+            .child(text("שלום").key("bidi").font(style))
+            .child(
+                text_input(&s.secret, style)
+                    .key("secret")
+                    .single_line()
+                    .secure()
+                    .w(120.0)
+                    .h(20.0)
+                    .on_edit(|st: &mut State| &mut st.secret),
+            )
+            .child(
+                text_input(&s.app_drawn, style)
+                    .key("geom")
+                    .text_geometry(geom)
+                    .w(100.0)
+                    .h(30.0)
+                    .on_edit(|st: &mut State| &mut st.app_drawn),
+            )
+    }
+
+    let (m, _, seen) = MockGridMeasurer::new(10.0, 20.0);
+    let ts_custom = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m));
+    let ts_native = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false));
+
+    let mk_state = || {
+        let mut secret = TextEdit::new("hunter2");
+        secret.set_secure(true);
+        State { secret, app_drawn: TextEdit::new("hi") }
+    };
+
+    let mut rt_c = Runtime::with_text(mk_state(), view, (300.0, 200.0), Env::new(true, 1.0), ts_custom);
+    let mut rt_n = Runtime::with_text(mk_state(), view, (300.0, 200.0), Env::new(true, 1.0), ts_native);
+    rt_c.frame(0.0);
+    rt_n.frame(0.0);
+
+    // Rich and declined bidi leaves match native `Runtime::with_text` identically.
+    assert_eq!(node_rect(&rt_c, "rich"), node_rect(&rt_n, "rich"));
+    assert_eq!(node_rect(&rt_c, "bidi"), node_rect(&rt_n, "bidi"));
+    assert!(matches!(
+        rt_c.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich")).unwrap().text_layout,
+        Some(TextLayout::Single(_))
+    ));
+    assert!(matches!(
+        rt_c.tree.nodes.iter().find(|n| n.key.as_deref() == Some("bidi")).unwrap().text_layout,
+        Some(TextLayout::Single(_))
+    ));
+
+    // Secure field NEVER exposes the raw secret value to `TextMeasurer`.
+    let saw_secret = seen.borrow().iter().any(|(s, _, _)| s.contains("hunter"));
+    assert!(!saw_secret, "raw secret leaked to TextMeasurer: {:?}", *seen.borrow());
+    assert!(seen.borrow().iter().any(|(s, _, _)| s.chars().all(|c| c == '•') && s.chars().count() == 7));
+
+    // Focus secret field and send Home/End; `focused_layout` still never exposes raw secret.
+    let sec_r = node_rect(&rt_c, "secret");
+    rt_c.pointer_down(sec_r[0] + 15.0, sec_r[1] + 10.0);
+    rt_c.pointer_up(sec_r[0] + 15.0, sec_r[1] + 10.0);
+    rt_c.frame(1.0 / 60.0);
+    rt_c.key(KeyEvent { key: Key::End, mods: Mods::default() });
+    rt_c.frame(1.0 / 60.0);
+    assert!(!seen.borrow().iter().any(|(s, _, _)| s.contains("hunter")));
+
+    // Explicit `El::text_geometry` retains precedence over `TextMeasurer` (50pt per char vs 10pt).
+    let gr = node_rect(&rt_c, "geom");
+    rt_c.pointer_down(gr[0] + 45.0, gr[1] + 15.0);
+    rt_c.pointer_up(gr[0] + 45.0, gr[1] + 15.0);
+    rt_c.frame(1.0 / 60.0);
+    assert_eq!(rt_c.state.app_drawn.focus, 1);
+}

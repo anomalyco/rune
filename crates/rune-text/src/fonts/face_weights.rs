@@ -51,16 +51,26 @@ pub(crate) fn register(
     data: &'static [u8],
 ) -> Vec<FamilyId> {
     let faces = DECLARED.lock().map_or(&[][..], |d| *d);
-    register_with(collection, aliases, data, faces)
+    register_blob_with(collection, aliases, Blob::new(Arc::new(data)), data, faces)
 }
 
-fn register_with(
+pub(crate) fn register_blob(
     collection: &mut Collection,
     aliases: &mut super::aliases::FamilyAliases,
-    data: &'static [u8],
+    blob: Blob<u8>,
+    data: &[u8],
+) -> Vec<FamilyId> {
+    let faces = DECLARED.lock().map_or(&[][..], |d| *d);
+    register_blob_with(collection, aliases, blob, data, faces)
+}
+
+fn register_blob_with(
+    collection: &mut Collection,
+    aliases: &mut super::aliases::FamilyAliases,
+    blob: Blob<u8>,
+    data: &[u8],
     faces: &[FaceWeights],
 ) -> Vec<FamilyId> {
-    let blob = Blob::new(Arc::new(data));
     let added = collection.register_fonts(blob.clone(), None);
     aliases.record_faces(collection, data, &added);
     // An override applies to every face of the file, so a collection file stays as it is.

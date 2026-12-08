@@ -250,7 +250,9 @@ impl TextSystem {
         if !changed {
             return false;
         }
-        measure::note_script_fallbacks(&self.script_fallbacks);
+        if !self.isolated {
+            measure::note_script_fallbacks(&self.script_fallbacks);
+        }
         self.drop_shaped();
         true
     }
@@ -274,7 +276,9 @@ impl TextSystem {
         if slot.len() == before {
             return false;
         }
-        measure::note_script_fallbacks(&self.script_fallbacks);
+        if !self.isolated {
+            measure::note_script_fallbacks(&self.script_fallbacks);
+        }
         self.drop_shaped();
         true
     }
@@ -286,7 +290,9 @@ impl TextSystem {
         if self.script_fallbacks.remove(&key).is_none() {
             return false;
         }
-        measure::note_script_fallbacks(&self.script_fallbacks);
+        if !self.isolated {
+            measure::note_script_fallbacks(&self.script_fallbacks);
+        }
         self.drop_shaped();
         true
     }
@@ -303,7 +309,9 @@ impl TextSystem {
             return false;
         }
         self.script_fallbacks = next;
-        measure::note_script_fallbacks(&self.script_fallbacks);
+        if !self.isolated {
+            measure::note_script_fallbacks(&self.script_fallbacks);
+        }
         self.drop_shaped();
         true
     }
@@ -334,12 +342,15 @@ impl TextSystem {
     /// Whether the thread-local script fallback map ([`set_script_fonts`]) changed since this
     /// text system last followed it.
     pub(crate) fn script_fonts_behind(&self) -> bool {
-        chosen_epoch() != self.script_fonts_epoch
+        !self.isolated && chosen_epoch() != self.script_fonts_epoch
     }
 
     /// Follows any change made via [`set_script_fonts`] / [`choose_script_fallback`] since this
     /// text system last checked; returns `true` when its map changed.
     pub(crate) fn follow_script_fonts(&mut self) -> bool {
+        if self.isolated {
+            return false;
+        }
         let epoch = chosen_epoch();
         if epoch == self.script_fonts_epoch {
             return false;

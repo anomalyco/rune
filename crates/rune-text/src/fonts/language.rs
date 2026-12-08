@@ -89,7 +89,7 @@ impl TextSystem {
     /// changed since this text system last shaped, else [`Self::language`].
     #[doc(hidden)]
     pub fn current_language(&self) -> Option<Language> {
-        if EPOCH.load(Ordering::Relaxed) != self.language_epoch {
+        if !self.isolated && EPOCH.load(Ordering::Relaxed) != self.language_epoch {
             *CHOSEN.lock().unwrap_or_else(|e| e.into_inner())
         } else {
             self.language
@@ -109,6 +109,9 @@ impl TextSystem {
 
     /// Takes up the language [`set_language`] chose since this text system last looked.
     pub(crate) fn follow_language(&mut self) {
+        if self.isolated {
+            return;
+        }
         let epoch = EPOCH.load(Ordering::Relaxed);
         if epoch == self.language_epoch {
             return;

@@ -1,0 +1,434 @@
+//! Unit tests for per-instance [`FontConfig`] isolation, [`TextMeasurer`], [`CustomTextLayout`],
+//! [`TextFlow::Custom`], and view-time [`crate::measure`] parity.
+
+use std::cell::Cell;
+use std::num::NonZeroU8;
+use std::rc::Rc;
+
+use parley::layout::Affinity;
+use rune_core::tok::{Family, TextStyle};
+
+use crate::{
+    CaretSide, CaretStop, CustomTextLayout, FontConfig, LineEnd, LineHeightMode, MeasuredLine,
+    MeasuredText, PlainAlign, PlainWrap, RichLayoutOptions, TextFlow, TextLayout,
+    TextMeasureRequest, TextMeasurer, TextSystem, TextWidth, VisualCluster, advance,
+    content_widths, font_epoch, lend, measure, measure_lines_with, measure_with,
+    system_fonts_enabled,
+};
+
+const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
+const PLEX_MONO: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+/// Simple fixed-cell measurer: each Unicode scalar has deterministic column width (2 for CJK /
+/// emoji, 0 for combining accents, tab to `tab_columns`, else 1). Groups combining marks and ZWJ
+/// emoji into single [`VisualCluster`]s so hit-testing never splits mid-cluster.
+struct GridMeasurer {
+    cell_w: Rc<Cell<f32>>,
+    line_h: f32,
+    decline_bidi: bool,
+}
+
+impl GridMeasurer {
+    fn new(cell_w: f32, line_h: f32) -> (Self, Rc<Cell<f32>>) {
+        let w = Rc::new(Cell::new(cell_w));
+        (Self { cell_w: Rc::clone(&w), line_h, decline_bidi: false }, w)
+    }
+}
+
+fn clusters_of(s: &str) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut iter = s.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        let mut end = start + ch.len_utf8();
+        let mut cols = if ch == '\u{0301}' {
+            0
+        } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ch as u32 >= 0x1F300 {
+            2
+        } else {
+            1
+        };
+        while let Some(&(_, next)) = iter.peek() {
+            if next == '\u{0301}' {
+                end += next.len_utf8();
+                iter.next();
+            } else if next == '\u{200D}' {
+                end += next.len_utf8();
+                iter.next();
+                if let Some(&(_, joined)) = iter.peek() {
+                    end += joined.len_utf8();
+                    iter.next();
+                    cols = 2;
+                }
+            } else {
+                break;
+            }
+        }
+        out.push((start, end, cols));
+    }
+    out
+}
+
+impl TextMeasurer for GridMeasurer {
+    fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+        if self.decline_bidi && req.display.chars().any(|c| ('\u{0590}'..='\u{06FF}').contains(&c)) {
+            return None;
+        }
+        let cw = self.cell_w.get();
+        let tab = usize::from(req.tab_columns.get());
+        let max_w = match req.width {
+            TextWidth::MaxContent => f32::INFINITY,
+            TextWidth::MinContent => 0.0,
+            TextWidth::AtMost(w) => w.max(0.0),
+        };
+        let s = req.display;
+        let mut lines = Vec::new();
+        let mut top = 0.0f32;
+        let baseline_off = self.line_h * 0.8;
+
+        let mut para_start = 0usize;
+        let bytes = s.as_bytes();
+        loop {
+            let nl = bytes[para_start..].iter().position(|&b| b == b'\n').map(|o| para_start + o);
+            let para_end = nl.unwrap_or(s.len());
+            let para = &s[para_start..para_end];
+            let para_clusters = clusters_of(para);
+
+            if para_clusters.is_empty() {
+                lines.push(MeasuredLine {
+                    bytes: para_start..para_end,
+                    end: if nl.is_some() { LineEnd::HardBreak } else { LineEnd::EndOfText },
+                    top,
+                    height: self.line_h,
+                    baseline: top + baseline_off,
+                    advance: 0.0,
+                    full_advance: 0.0,
+                    clusters: Vec::new(),
+                    carets: vec![CaretStop { byte: para_start, side: CaretSide::Downstream, x: 0.0 }],
+                });
+                top += self.line_h;
+            } else {
+                let mut idx = 0usize;
+                while idx < para_clusters.len() {
+                    let line_start_rel = para_clusters[idx].0;
+                    let mut x = 0.0f32;
+                    let mut col = 0usize;
+                    let mut vis_clusters = Vec::new();
+                    let mut carets = vec![CaretStop {
+                        byte: para_start + line_start_rel,
+                        side: CaretSide::Downstream,
+                        x: 0.0,
+                    }];
+                    let mut last_rel_end = line_start_rel;
+                    let mut wrapped = false;
+
+                    while idx < para_clusters.len() {
+                        let (cs, ce, c_cols) = para_clusters[idx];
+                        let is_tab = &para[cs..ce] == "\t";
+                        let step_cols = if is_tab { tab - (col % tab) } else { c_cols };
+                        let adv = step_cols as f32 * cw;
+                        let is_space = &para[cs..ce] == " ";
+                        if req.wrap != PlainWrap::NoWrap
+                            && !vis_clusters.is_empty()
+                            && !is_space
+                            && x + adv > max_w + 1e-4
+                        {
+                            wrapped = true;
+                            break;
+                        }
+                        vis_clusters.push(VisualCluster {
+                            bytes: (para_start + cs)..(para_start + ce),
+                            x: x..(x + adv),
+                        });
+                        x += adv;
+                        col += step_cols;
+                        last_rel_end = ce;
+                        idx += 1;
+                    }
+
+                    let end_kind = if wrapped {
+                        LineEnd::SoftWrap
+                    } else if nl.is_some() {
+                        LineEnd::HardBreak
+                    } else {
+                        LineEnd::EndOfText
+                    };
+
+                    for (ci, vc) in vis_clusters.iter().enumerate() {
+                        let is_soft_last = wrapped && ci + 1 == vis_clusters.len();
+                        carets.push(CaretStop {
+                            byte: vc.bytes.end,
+                            side: if is_soft_last { CaretSide::Upstream } else { CaretSide::Downstream },
+                            x: vc.x.end,
+                        });
+                    }
+
+                    let full_advance = x;
+                    let mut advance_trimmed = full_advance;
+                    for vc in vis_clusters.iter().rev() {
+                        if &s[vc.bytes.clone()] == " " {
+                            advance_trimmed = vc.x.start;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    lines.push(MeasuredLine {
+                        bytes: (para_start + line_start_rel)..(para_start + last_rel_end),
+                        end: end_kind,
+                        top,
+                        height: self.line_h,
+                        baseline: top + baseline_off,
+                        advance: advance_trimmed,
+                        full_advance,
+                        clusters: vis_clusters,
+                        carets,
+                    });
+                    top += self.line_h;
+                }
+            }
+
+            match nl {
+                Some(pos) => para_start = pos + 1,
+                None => break,
+            }
+        }
+
+        Some(MeasuredText { lines })
+    }
+}
+
+#[test]
+fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
+    let global_sys_before = system_fonts_enabled();
+    let global_epoch_before = font_epoch();
+
+    let mut a = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER])
+            .families("Inter", "ui-monospace")
+            .system_fonts(false)
+            .emoji_family("MockEmojiA")
+            .script_fallback(*b"Hebr", "MockHebrewA")
+            .language("ja"),
+    );
+    let mut b = TextSystem::with_config(
+        FontConfig::new()
+            .with_font(PLEX_MONO.to_vec())
+            .families("IBM Plex Mono", "IBM Plex Mono")
+            .system_fonts(false)
+            .emoji_family("MockEmojiB")
+            .script_fallback(*b"Hebr", "MockHebrewB")
+            .language("ko"),
+    );
+
+    assert!(a.is_isolated());
+    assert!(b.is_isolated());
+    assert!(!a.system_fonts_allowed());
+    assert!(!b.system_fonts_allowed());
+    assert_eq!(system_fonts_enabled(), global_sys_before);
+    assert_eq!(font_epoch(), global_epoch_before);
+
+    // Distinct per-instance metadata.
+    assert_eq!(a.families(), ("Inter", "ui-monospace"));
+    assert_eq!(b.families(), ("IBM Plex Mono", "IBM Plex Mono"));
+    assert_eq!(a.emoji_family(), Some("MockEmojiA"));
+    assert_eq!(b.emoji_family(), Some("MockEmojiB"));
+    assert_eq!(a.script_fallback(*b"Hebr"), &["MockHebrewA"]);
+    assert_eq!(b.script_fallback(*b"Hebr"), &["MockHebrewB"]);
+    assert_eq!(a.language().map(|l| l.to_string()).as_deref(), Some("ja"));
+    assert_eq!(b.language().map(|l| l.to_string()).as_deref(), Some("ko"));
+
+    // Distinct font metrics between Inter (proportional) and IBM Plex Mono (monospace).
+    let style = TextStyle::new(14.0, 400.0);
+    let (wa_i, _) = a.measure("iiii", style, 1.0);
+    let (wa_m, _) = a.measure("mmmm", style, 1.0);
+    assert!(wa_m > wa_i, "Inter is proportional: mmmm ({wa_m}) > iiii ({wa_i})");
+
+    let (wb_i, _) = b.measure("iiii", style, 1.0);
+    let (wb_m, _) = b.measure("mmmm", style, 1.0);
+    assert!((wb_m - wb_i).abs() < 0.05, "IBM Plex Mono is fixed-pitch: {wb_i} vs {wb_m}");
+
+    // Mutating `a` does not touch `b` or process-wide `font_epoch()`.
+    assert!(a.set_families("Inter", "Inter"));
+    assert!(a.set_emoji_family(Some("OtherEmoji")));
+    assert!(a.set_script_fallback(*b"Arab", "MockArabic"));
+    assert_eq!(b.families(), ("IBM Plex Mono", "IBM Plex Mono"));
+    assert_eq!(b.emoji_family(), Some("MockEmojiB"));
+    assert!(b.script_fallback(*b"Arab").is_empty());
+    assert_eq!(font_epoch(), global_epoch_before);
+
+    // `system_fonts(false)` keeps `ui-monospace` and unknown installed families on Inter only.
+    let (wa_sans, _) = a.measure("iiii mmmm", style, 1.0);
+    let (wa_sysmono, _) = a.measure("iiii mmmm", style.family(Family::SystemMono), 1.0);
+    let (wa_courier, _) = a.measure("iiii mmmm", style.family(Family::Named("Courier New")), 1.0);
+    assert_eq!(wa_sans, wa_sysmono);
+    assert_eq!(wa_sans, wa_courier);
+
+    // Instance-local `add_font_bytes` adds IBM Plex Mono strictly to `a`.
+    let added = a.add_font_bytes(PLEX_MONO.to_vec());
+    assert!(!added.is_empty());
+    assert!(a.set_families("Inter", "IBM Plex Mono"));
+    let (wa_mono_i, _) = a.measure("iiii", style.mono(), 1.0);
+    let (wa_mono_m, _) = a.measure("mmmm", style.mono(), 1.0);
+    assert!((wa_mono_m - wa_mono_i).abs() < 0.05);
+    assert_eq!(font_epoch(), global_epoch_before);
+
+    // Isolated instances ignore global `choose_families` / `follow_chosen` / `follow_full_faces`.
+    assert!(!a.follow_chosen());
+    assert!(!a.follow_full_faces());
+    assert!(!b.follow_chosen());
+    assert!(!b.follow_full_faces());
+}
+
+#[test]
+fn font_config_system_fonts_per_instance_isolation() {
+    let mut off = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false));
+    let on = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(true));
+    assert!(!off.system_fonts_allowed());
+    assert_eq!(on.system_fonts_allowed(), system_fonts_enabled());
+    // Loading non-ASCII missing glyphs on `off` loads no OS fallback and still measures cleanly.
+    let (w, h) = off.measure("中文 ✓ 😀", TextStyle::new(14.0, 400.0), 1.0);
+    assert!(w >= 0.0 && h > 0.0);
+}
+
+#[test]
+fn custom_measurer_clusters_unicode_tabs_trailing_spaces_and_soft_wrap() {
+    let (gm, _) = GridMeasurer::new(10.0, 20.0);
+    let req = |display, width, wrap| TextMeasureRequest {
+        display,
+        style: TextStyle::new(14.0, 400.0),
+        width,
+        wrap,
+        align: PlainAlign::Start,
+        line_height_mode: LineHeightMode::Relative,
+        exact_lines: true,
+        tab_columns: NonZeroU8::new(4).unwrap(),
+        scale: 2.0,
+    };
+
+    // 1. Empty string.
+    let empty = CustomTextLayout::new(gm.layout(&req("", TextWidth::MaxContent, PlainWrap::NoWrap)).unwrap(), 2.0);
+    let flow = TextFlow::Custom(&empty);
+    assert_eq!(flow.width(), 0.0);
+    assert_eq!(flow.height(), 40.0);
+    assert_eq!(flow.visual_line(0, Affinity::Downstream), (0, 1));
+    assert!(flow.at_visual_edge(0, Affinity::Downstream, true));
+    assert!(flow.at_visual_edge(0, Affinity::Downstream, false));
+    assert_eq!(flow.hit(5.0, 5.0).index, 0);
+
+    // 2. Trailing newline `"a\n"` -> two visual lines (line 0: `0..1` HardBreak, line 1: `2..2` EndOfText).
+    let nl = CustomTextLayout::new(gm.layout(&req("a\n", TextWidth::MaxContent, PlainWrap::NoWrap)).unwrap(), 1.0);
+    let flow = TextFlow::Custom(&nl);
+    assert_eq!(nl.measured.lines.len(), 2);
+    assert_eq!(nl.measured.lines[0].end, LineEnd::HardBreak);
+    assert_eq!(flow.visual_line(0, Affinity::Downstream), (0, 2));
+    assert_eq!(flow.visual_line(1, Affinity::Downstream), (0, 2));
+    assert_eq!(flow.visual_line(2, Affinity::Downstream), (1, 2));
+    assert_eq!(flow.move_line(1, true, None), Some((2, 10.0)));
+    assert_eq!(flow.move_line(2, false, Some(10.0)), Some((1, 10.0)));
+
+    // 3. Trailing spaces: `advance` excludes them, `full_advance` includes them.
+    let sp = CustomTextLayout::new(gm.layout(&req("ab  ", TextWidth::AtMost(100.0), PlainWrap::Word)).unwrap(), 1.0);
+    assert_eq!(sp.width, 20.0);
+    assert_eq!(sp.full_width, 40.0);
+
+    // 4. Tabs expand to `tab_columns` (4 columns -> `"a\tb"` = col 0..1, tab col 1..4, b col 4..5 = 50pt).
+    let tab = CustomTextLayout::new(gm.layout(&req("a\tb", TextWidth::MaxContent, PlainWrap::NoWrap)).unwrap(), 1.0);
+    assert_eq!(tab.full_width, 50.0);
+
+    // 5. Double-width CJK, combining mark, and ZWJ emoji: never split mid-scalar on hit-test.
+    let uni = "中e\u{0301}👩\u{200D}🚀";
+    let ul = CustomTextLayout::new(gm.layout(&req(uni, TextWidth::MaxContent, PlainWrap::NoWrap)).unwrap(), 1.0);
+    // "中" = 2 cols (20), "e\u{0301}" = 1 col (10), "👩\u{200D}🚀" = 2 cols (20) -> 50pt.
+    assert_eq!(ul.full_width, 50.0);
+    let flow = TextFlow::Custom(&ul);
+    for px in 0..=50 {
+        let h = flow.hit(px as f32, 10.0);
+        assert!(uni.is_char_boundary(h.index), "hit at {px} split scalar: {}", h.index);
+        assert!(
+            matches!(h.index, 0 | 3 | 6 | 17),
+            "hit at {px} split grapheme cluster: {}",
+            h.index
+        );
+    }
+    let boxes = flow.range_boxes(3, 6);
+    assert_eq!(boxes.len(), 1);
+    assert_eq!((boxes[0].0.x0, boxes[0].0.x1), (20.0, 30.0));
+
+    // 6. Soft-wrap upstream/downstream affinity at byte 3 (`"abcde"` at width 30pt -> `"abc"` | `"de"`).
+    let sw = CustomTextLayout::new(gm.layout(&req("abcde", TextWidth::AtMost(30.0), PlainWrap::Anywhere)).unwrap(), 2.0);
+    let flow = TextFlow::Custom(&sw);
+    assert_eq!(sw.measured.lines.len(), 2);
+    assert_eq!(sw.measured.lines[0].end, LineEnd::SoftWrap);
+    assert_eq!(flow.visual_line(3, Affinity::Upstream), (0, 2));
+    assert_eq!(flow.visual_line(3, Affinity::Downstream), (1, 2));
+    assert_eq!(flow.line_edge_with_affinity(1, Affinity::Downstream, true), (3, Affinity::Upstream));
+    assert_eq!(flow.line_edge_with_affinity(4, Affinity::Downstream, false), (3, Affinity::Downstream));
+    let c_up = flow.caret(3, Affinity::Upstream, 2.0);
+    let c_dn = flow.caret(3, Affinity::Downstream, 2.0);
+    assert_eq!((c_up.x0, c_up.y0), (60.0, 0.0));
+    assert_eq!((c_dn.x0, c_dn.y0), (0.0, 40.0));
+    assert_eq!(sw.first_baseline(), Some(32.0));
+    assert_eq!(flow.extent(), Some((0.0, 60.0)));
+    assert_eq!(flow.line_span(0, 5, 40.0), Some((0.0, 80.0)));
+    assert_eq!(flow.block_lines(40.0).len(), 2);
+}
+
+#[test]
+fn view_time_measure_routes_through_lent_text_system_measurer_and_invalidates() {
+    let (mut gm, cell_w) = GridMeasurer::new(8.0, 16.0);
+    gm.decline_bidi = true;
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER])
+            .system_fonts(false)
+            .measurer(Rc::new(gm)),
+    );
+    let mut default_ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false));
+    assert!(ts.has_measurer());
+    assert!(!default_ts.has_measurer());
+
+    let style = TextStyle::new(14.0, 400.0);
+    let (w, h, adv, cw, lines, ep1) = lend(&mut ts, || {
+        let (w, h) = measure("hello", &[], style, None);
+        let adv = advance("hello", style);
+        let cw = content_widths("abcd", &[], style);
+        let lines = measure_lines_with(
+            "abcdef",
+            style,
+            Some(24.0),
+            RichLayoutOptions::new().wrap_anywhere(),
+        );
+        (w, h, adv, cw, lines, font_epoch())
+    });
+
+    assert_eq!((w, h), (40.0, 16.0));
+    assert_eq!(adv, 40.0);
+    assert_eq!(cw, (8.0, 32.0));
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].0, 0..3);
+    assert_eq!(lines[1].0, 3..6);
+    assert_eq!(ts.shaped, 0, "accepted plain measurements must invoke zero Parley shaping");
+
+    // `measure_with` on declined bidi text falls back to native Parley identically to `default_ts`.
+    let bidi_custom = lend(&mut ts, || measure_with("שלום", &[], style, None, RichLayoutOptions::default()));
+    let bidi_default = lend(&mut default_ts, || measure_with("שלום", &[], style, None, RichLayoutOptions::default()));
+    assert_eq!(bidi_custom, bidi_default);
+
+    // Updating provider cell width + `invalidate_measurements()` updates both `measure` and lent `font_epoch()`.
+    cell_w.set(12.0);
+    ts.invalidate_measurements();
+    let (w2, ep2) = lend(&mut ts, || (measure("hello", &[], style, None).0, font_epoch()));
+    assert_eq!(w2, 60.0);
+    assert_ne!(ep1, ep2);
+
+    // Distinct isolated instances have distinct lent `font_epoch()` values.
+    let ep_default = lend(&mut default_ts, font_epoch);
+    assert_ne!(ep2, ep_default);
+
+    // `TextLayout::custom()` returns `Some` only on `Custom` variant.
+    let custom_tl = TextLayout::Custom(Rc::new(CustomTextLayout::new(MeasuredText { lines: Vec::new() }, 1.0)));
+    assert!(custom_tl.custom().is_some());
+    assert!(custom_tl.single().is_none());
+    assert!(custom_tl.columns().is_none());
+}

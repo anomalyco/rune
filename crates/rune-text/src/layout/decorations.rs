@@ -386,6 +386,7 @@ impl TextSystem {
             let ring = h.ring.map(|(c, rw)| (c, rw * scale));
             let byte = (b as u32).saturating_sub(1);
             match flow {
+                TextFlow::Custom(c) => crate::measurer::push_highlight_boxes(c, a..b, rows.clone(), origin, pad, vpad, radius, h.bg, ring, byte, out),
                 TextFlow::Single(l) => {
                     let boxes = range_boxes(l, a, b, false);
                     push_highlight_boxes(l, 0, cache.as_mut(), boxes, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);

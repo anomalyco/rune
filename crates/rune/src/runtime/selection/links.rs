@@ -74,7 +74,7 @@ fn link_hit_candidates<'a>(
         x >= ox + (x0 - 0.5) as f32 / px - eps && x <= ox + (x1 + 0.5) as f32 / px + eps
     };
     let para_count = match flow {
-        TextFlow::Single(_) | TextFlow::Columns(_) => 1,
+        TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => 1,
         TextFlow::Paragraphs(pl) => pl.paragraphs.len(),
     };
     let py = (y - oy) * px;

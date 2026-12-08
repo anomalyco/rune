@@ -360,6 +360,12 @@ impl<S: 'static> Runtime<S> {
         self.core().script_fallback(script)
     }
 
+    /// Invalidates cached text layouts, memos, and leaf measurements when an external
+    /// [`TextMeasurer`](crate::text::TextMeasurer) changes its metrics (for example cell size or
+    /// zoom), triggering a full rebuild and relayout on the next frame.
+    #[inline(always)]
+    pub fn invalidate_text_measurements(&mut self) { self.core_mut().invalidate_text_measurements(); }
+
     #[inline(always)]
     pub(crate) fn follow_font_families(&mut self) -> bool { self.core_mut().follow_font_families() }
 

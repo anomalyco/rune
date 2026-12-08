@@ -23,18 +23,21 @@ impl RuntimeCore {
         } else {
             (f32::NEG_INFINITY, f32::INFINITY)
         };
-        let shown_bytes = flow.pieces_in(top, bottom).fold(None, |acc: Option<(usize, usize)>, p| {
-            let end = p.end.saturating_add(1);
-            Some(match acc {
-                Some((lo, hi)) => (lo.min(p.start), hi.max(end)),
-                None => (p.start, end),
-            })
-        });
+        let shown_bytes = match flow {
+            crate::text::TextFlow::Custom(c) => c.visible_byte_range(top, bottom),
+            _ => flow.pieces_in(top, bottom).fold(None, |acc: Option<(usize, usize)>, p| {
+                let end = p.end.saturating_add(1);
+                Some(match acc {
+                    Some((lo, hi)) => (lo.min(p.start), hi.max(end)),
+                    None => (p.start, end),
+                })
+            }),
+        };
         let departing = self.motion.flights().iter().any(|f| {
             f.departs(&n.path, n.key.as_deref()) && f.alphas(f.destination, now, self.reduced_motion).0 > 0.0
         });
         let pl_alpha = self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion);
-        if e.text.is_empty() && e.preedit().is_none() && !inp.placeholder.is_empty() && !departing && pl_alpha > 0.001 {
+        if !matches!(flow, crate::text::TextFlow::Custom(_)) && e.text.is_empty() && e.preedit().is_none() && !inp.placeholder.is_empty() && !departing && pl_alpha > 0.001 {
             let ll0_x = spec.cold.line_layouts.first().map_or(0.0, |l| l.first_line_x);
             let ti_pt = spec.cold.text_indent + ll0_x;
             let ti = if ti_pt == 0.0 || !ti_pt.is_finite() {

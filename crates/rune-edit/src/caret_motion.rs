@@ -446,7 +446,11 @@ pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize
     if (ca.y0 - cb.y0).abs() < 1.0 {
         return if (ca.x0 <= cb.x0) != right { a } else { b };
     }
-    let forward = right == (l.piece_at(focus).flow == rune_text::Flow::Ltr);
+    let is_ltr = match l {
+        rune_text::TextFlow::Custom(_) => true,
+        _ => l.piece_at(focus).flow == rune_text::Flow::Ltr,
+    };
+    let forward = right == is_ltr;
     if forward { b } else { a }
 }
 
@@ -456,6 +460,9 @@ pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize
 /// stops of their own that leave the caret on the same byte, so it steps on past them.
 #[doc(hidden)]
 pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow: Arrow, hidden: bool) -> Option<(Landing, rune_text::Flow)> {
+    if matches!(text, rune_text::TextFlow::Custom(_)) {
+        return None;
+    }
     let p = text.piece_at(at);
     if CaretMotion::of(p.layout, hidden) == CaretMotion::Logical {
         return None;
@@ -482,6 +489,9 @@ pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow
 /// right-to-left run to the left. A word forward goes on past it off macOS.
 #[doc(hidden)]
 pub fn space_ahead(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, right: bool) -> bool {
+    if matches!(text, rune_text::TextFlow::Custom(_)) {
+        return false;
+    }
     let p = text.piece_at(at);
     rune_text::space_ahead(p.layout, p.shaped(at), side, right)
 }
