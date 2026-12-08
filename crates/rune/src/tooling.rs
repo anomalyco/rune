@@ -766,6 +766,9 @@ mod strip_tests;
 #[cfg(test)]
 #[path = "tooling/scene_setup_tests.rs"]
 mod scene_setup_tests;
+#[cfg(test)]
+#[path = "tooling/prefer_tests.rs"]
+mod prefer_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "tooling/frame_sink_tests.rs"]
 mod frame_sink_tests;

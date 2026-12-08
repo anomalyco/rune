@@ -188,6 +188,7 @@ impl HostedWindow {
             (spec, rt, shared, shortcuts, menus)
         };
         rt.core_mut().set_window_key(Some(&key));
+        own.apply_accessibility_preferences_with(args, rt.core_mut());
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false)
                 .map_err(crate::tooling::StartError::Headless)?;
@@ -508,6 +509,7 @@ pub(super) struct WindowPool {
     pub(super) scale: f32,
     pub(super) dark: bool,
     pub(super) wake: HeadlessWake,
+    pub(super) script_prefs: crate::tooling::LivePrefs,
     quit: quit::PoolQuit,
 }
 
@@ -544,8 +546,7 @@ impl WindowPool {
             target_key,
             scale,
             dark,
-            wake,
-            quit: quit::PoolQuit::default(),
+            wake, script_prefs: Default::default(), quit: quit::PoolQuit::default(),
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
         pool.drain_opened(args, desktop, None, true)?;
@@ -652,6 +653,7 @@ impl WindowPool {
                 }
                 let is_target = self.target_key.as_deref() == Some(spec.key());
                 let mut win = spec.into_headless(args, is_target, false, self.scale, self.dark, self.wake.clone())?;
+                self.script_prefs.apply_to(win.app.rt_mut());
                 win.start_on_desktop(desktop);
                 win.opened_on_frame = current_frame;
                 let idx = self.windows.len();

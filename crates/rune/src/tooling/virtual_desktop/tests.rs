@@ -125,7 +125,7 @@ fn two_windows() -> (Desk, Log) {
         .collect();
     let desk = Desk {
         members, opened_on_frame: vec![None; 2], z: vec![0, 1], focus: Focus::of(Some(1), true),
-        pointer: Pointer::Out, files: Files::None, origin: (0.0, 0.0), scale: 1.0,
+        pointer: Pointer::Out, files: Files::None, origin: (0.0, 0.0), scale: 1.0, script_prefs: Default::default(),
     };
     (desk, log)
 }

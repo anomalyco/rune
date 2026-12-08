@@ -506,6 +506,8 @@ fn run_headless_pool(
                 Kind::OpenUrl(url) => pool.windows[target_idx].app.run_open_url(url),
                 Kind::OpenFiles(paths) => pool.windows[target_idx].app.run_open_files(paths),
                 Kind::Service { message, input } => pool.windows[target_idx].app.run_service(message, input),
+                Kind::Prefer(p) => pool.apply_prefs(LivePrefs::from_prefer(*p)),
+                Kind::TextScale(s) => pool.apply_prefs(LivePrefs::from_text_scale(*s)),
                 Kind::Shortcut(shortcut) => fire_in_pool(&pool, |w| w.shortcuts_core.fire(shortcut))
                     .map_err(|e| StartError::Headless(format!("script shortcut: {e}")))?,
                 Kind::Menu(item) => fire_in_pool(&pool, |w| w.menus.fire(item))

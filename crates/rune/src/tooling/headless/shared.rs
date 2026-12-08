@@ -111,6 +111,7 @@ impl HostedWindow {
         if let Some(bars) = args.scroll_bars {
             typed.rt_mut().set_system_scroll_bars(bars);
         }
+        args.apply_accessibility_preferences(typed.rt_mut());
         if spec.fit_content_height {
             let height = crate::window::frame::clamp_size((size.0, typed.content_height()), limits.0, limits.1).1;
             typed.rt_mut().set_viewport((size.0, height), scale);

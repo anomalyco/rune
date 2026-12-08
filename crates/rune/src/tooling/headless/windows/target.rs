@@ -120,4 +120,15 @@ impl WindowPool {
             .into_iter()
             .any(|i| self.windows[i].visible() && self.windows[i].app.rt().find(key).is_some())
     }
+
+    /// Applies mid-run host accessibility overrides to every live window and remembers them for
+    /// windows opened later in the same run.
+    pub(in crate::tooling::headless) fn apply_prefs(&mut self, patch: crate::tooling::LivePrefs) {
+        self.script_prefs.merge_from(patch);
+        for w in &mut self.windows {
+            if !w.finished() {
+                patch.apply_to(w.app.rt_mut());
+            }
+        }
+    }
 }

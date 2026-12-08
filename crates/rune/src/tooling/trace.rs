@@ -655,6 +655,25 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
         "elements": els,
         "warnings": rt.commit.key_warnings().unwrap_or_default(),
     });
+    if rt.host.system_reduced_motion()
+        || rt.host.system_reduced_transparency()
+        || rt.system_increased_contrast()
+    {
+        let mut prefer = serde_json::Map::new();
+        if rt.host.system_reduced_motion() {
+            prefer.insert("reduce_motion".into(), true.into());
+        }
+        if rt.host.system_reduced_transparency() {
+            prefer.insert("reduce_transparency".into(), true.into());
+        }
+        if rt.system_increased_contrast() {
+            prefer.insert("increase_contrast".into(), true.into());
+        }
+        tree["prefer"] = Value::Object(prefer);
+    }
+    if rt.system_text_scale().to_bits() != crate::platform::text_scale::DEFAULT.to_bits() {
+        tree["text_scale"] = ((f64::from(rt.system_text_scale()) * 10000.0).round() / 10000.0).into();
+    }
     if let Some(menu) = rt.popup_json() { tree["popupMenu"] = menu; }
     if let Some(dialog) = rt.file_dialog_json() { tree["fileDialog"] = dialog; }
     if let Some(share) = rt.share_json() { tree["share"] = share; }

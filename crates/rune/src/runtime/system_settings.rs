@@ -524,11 +524,8 @@ impl RuntimeCore {
     }
 
     /// What [`Cx::system_increased_contrast`] currently reports.
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn system_increased_contrast(&self) -> bool {
-        self.host.system_increased_contrast
-    }
+    pub(crate) fn system_increased_contrast(&self) -> bool { self.host.system_increased_contrast }
 
     /// What [`Cx::system_contrast`] reports. Native Windows windows set it from the system's
     /// contrast theme as they open and when it changes; headless runs keep None.

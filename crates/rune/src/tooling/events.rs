@@ -41,6 +41,10 @@ pub(crate) enum Kind {
     OpenFiles(Vec<PathBuf>),
     /// A macOS `NSServices` invocation (`App::on_service`).
     Service { message: String, input: crate::ServiceInput },
+    /// `{"prefer": {...}}`: updates host accessibility preferences mid-run across every open window.
+    Prefer(PreferPrefs),
+    /// `{"text_scale": <f32>}`: updates the host system text-size scale factor mid-run.
+    TextScale(f32),
     Menu(String),
     /// Answers the open pop-up menu: an item's id, or `None` to dismiss it.
     PopupMenu(Option<String>),
@@ -139,6 +143,8 @@ pub(crate) fn script_input(
         Kind::ButtonUp(b) => core.button_up(app, x, y, *b),
         Kind::KeyUp(k) => { core.key_up(app, k.clone()); }
         Kind::PhysicalKey(event, k, base) => core.physical_key_input(app, event.clone(), k.clone(), *base),
+        Kind::Prefer(prefs) => prefs.apply_to(core),
+        Kind::TextScale(scale) => { core.set_system_text_scale(*scale); }
         Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Service { .. } | Kind::Menu(_) | Kind::PopupMenu(_)
         | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
     }
@@ -267,6 +273,12 @@ impl Ev {
             Kind::OpenUrl(url) => ScriptEvent::OpenUrl(url.clone()),
             Kind::OpenFiles(paths) => ScriptEvent::OpenFiles(paths.clone()),
             Kind::Service { message, input } => ScriptEvent::Service { message: message.clone(), input: input.clone() },
+            Kind::Prefer(p) => ScriptEvent::Prefer {
+                reduce_motion: p.reduce_motion,
+                reduce_transparency: p.reduce_transparency,
+                increase_contrast: p.increase_contrast,
+            },
+            Kind::TextScale(scale) => ScriptEvent::TextScale(*scale),
             Kind::Menu(item) => ScriptEvent::Menu(item.clone()),
             Kind::PopupMenu(picked) => ScriptEvent::PopupMenu(picked.clone()),
             Kind::FileDialog(path) => ScriptEvent::FileDialog(path.clone()),

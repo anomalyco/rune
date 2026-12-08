@@ -26,7 +26,7 @@ impl Window {
         let shared: Arc<Shared<S>> = Arc::default();
         let shortcuts = crate::shortcuts::Guard::attach(&shared, Arc::new(|| {}), true, false);
         let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-        let shared_rt = shared_runtime_for_spec(
+        let mut shared_rt = shared_runtime_for_spec(
             &spec,
             shared_state,
             size,
@@ -35,6 +35,7 @@ impl Window {
             args.font_smoothing,
             false,
         );
+        args.apply_accessibility_preferences(shared_rt.core_mut());
         let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.core.clone());
         let on_ready = spec
             .on_ready

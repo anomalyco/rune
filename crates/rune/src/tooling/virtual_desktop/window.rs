@@ -77,6 +77,8 @@ pub(crate) trait Member {
     fn reopen_hook(&mut self, has_visible_windows: bool) -> bool;
     /// Runs `App::on_power` if live.
     fn power_hook(&mut self, _event: crate::PowerEvent) {}
+    /// Applies mid-run host accessibility preference overrides if live.
+    fn apply_prefs(&mut self, _prefs: crate::tooling::LivePrefs) {}
     /// Shows it in front with the keyboard, as the default reopen.
     fn reopen(&mut self) -> Changes;
     /// Runs `App::on_close_request` and closes the window unless it defers.
@@ -341,6 +343,7 @@ impl Window {
         let dark = own.theme.as_deref() != Some("light");
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, Env::new(dark, scale), Arc::new(|| {}), Some(runtime));
         rt.core_mut().set_window_key(Some(&key));
+        own.apply_accessibility_preferences_with(args, rt.core_mut());
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false)
                 .map_err(crate::tooling::StartError::Headless)?;

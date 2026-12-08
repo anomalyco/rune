@@ -40,6 +40,7 @@ pub(crate) fn export<S: 'static>(app: crate::app::App<S>, window_key: &str, args
     runtime.respect_user_font_smoothing = false;
     let mut rt = runtime_for_configured(&spec, state, (plan.widths[0], plan.height), Env::new(plan.dark, plan.scale), std::sync::Arc::new(|| {}), Some(runtime));
     rt.core_mut().set_window_key(Some(window_key));
+    args.apply_accessibility_preferences(rt.core_mut());
     let (core, mut driver) = rt.split_mut();
     export_core(core, &mut driver, fit_height, document, plan).map_err(StartError::Window)
 }

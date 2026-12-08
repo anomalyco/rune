@@ -249,6 +249,16 @@ define_flags! {
         value: FlagValue::Required("dark|light"),
         description: "system appearance",
     },
+    Prefer => {
+        name: "--prefer",
+        value: FlagValue::Required("LIST"),
+        description: "accessibility preferences: comma-separated reduce-motion, reduce-transparency, increase-contrast",
+    },
+    TextScale => {
+        name: "--text-scale",
+        value: FlagValue::Required("N"),
+        description: "system text-size scale factor (default 1.0, clamped to 0.25..=5.0)",
+    },
     ScrollBars => {
         name: "--scroll-bars",
         value: FlagValue::Required("MODE"),
