@@ -620,6 +620,9 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             if e.stuck.abs() > 0.001 {
                 v["stuck"] = r2(e.stuck).into();
             }
+            if e.stuck_xy[0].abs() > 0.001 || e.stuck_xy[1].abs() > 0.001 {
+                v["stuckXy"] = e.stuck_xy.map(r2).to_vec().into();
+            }
             if e.material_fallback {
                 v["materialFallback"] = true.into();
             }

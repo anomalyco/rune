@@ -165,7 +165,7 @@ impl RuntimeCore {
         self.scroll.sticky_bands.clear();
         self.scroll.sticky_frame.clear();
         if self.tree.has_sticky {
-            self.scroll.stuck.resize(n_nodes, 0.0);
+            self.scroll.stuck.resize(n_nodes, [0.0; 2]);
             self.scroll.sticky_frame.resize(n_nodes, sticky::UNBOUNDED);
         }
         let sel_ranges = self.painted_selection_ranges();

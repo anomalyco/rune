@@ -130,10 +130,17 @@ pub struct ElementInfo {
     pub item_selected: bool,
     /// Whether the element is still changing ([`El::busy`], ARIA `aria-busy`).
     pub busy: bool,
-    /// How far [`El::sticky_top`], [`El::sticky_bottom`] or [`El::sticky_left`] moved it from
-    /// where scrolling put it this frame, in points: down for a stuck header, up for a stuck
-    /// footer, right for a stuck left element, 0 when it isn't stuck. `rect` already includes it.
+    /// How far [`El::sticky_top`], [`El::sticky_bottom`], [`El::sticky_left`] or
+    /// [`El::sticky_right`] moved it from where scrolling put it this frame, in points: vertical
+    /// shift when non-zero, otherwise horizontal shift (for backward compatibility; see
+    /// `stuck_xy` for simultaneous two-axis sticky shifts). `rect` already includes it.
     pub stuck: f32,
+    /// Per-axis sticky shift `[dx, dy]` this frame, in points: positive `dx` shifts right
+    /// (`sticky_left` in LTR or `sticky_right` mirrored in RTL), negative `dx` shifts left
+    /// (`sticky_right` in LTR or `sticky_left` mirrored in RTL), positive `dy` shifts down
+    /// (`sticky_top`), negative `dy` shifts up (`sticky_bottom`). `[0.0, 0.0]` when not stuck.
+    /// `rect` already includes it.
+    pub stuck_xy: [f32; 2],
     /// True when this visible [`El::system_material`](crate::El::system_material) element
     /// exceeded the window's native material cap ([`App::max_native_materials`](crate::App::max_native_materials),
     /// default [`MAX_NATIVE_MATERIALS`](crate::MAX_NATIVE_MATERIALS)) on the last frame and drew
@@ -528,7 +535,8 @@ impl RuntimeCore {
                     expanded: n.a11y.expanded,
                     item_selected: n.focus.selected,
                     busy: n.a11y.more.as_deref().is_some_and(|m| m.busy),
-                    stuck: self.scroll.stuck.get(i).copied().unwrap_or(0.0),
+                    stuck: sticky::scalar_stuck(self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2])),
+                    stuck_xy: self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]),
                     material_fallback: self.paint.material_fallback(n.id),
                     virtual_extent: self.commit.virtuals.contains_key(&n.path) && n.vis.fill.a == 0.0
                         && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text.is_none() && n.vis.icon.is_none(),
@@ -553,7 +561,7 @@ impl RuntimeCore {
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
                     (r.edges()[3].min(c[3]) - r.y.max(c[1])).max(0.0)],
                 revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, drag_out: false,
-                help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, busy: false, stuck: 0.0, material_fallback: false,
+                help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, busy: false, stuck: 0.0, stuck_xy: [0.0; 2], material_fallback: false,
             });
         }
         self.link_elements(&mut elements);
@@ -628,8 +636,8 @@ impl RuntimeCore {
     /// ramping linearly over [`sticky::SHADOW_RAMP`] points of sticky shift).
     pub(in crate::runtime) fn stuck_shadow_alpha(&self, i: usize) -> f32 {
         if !self.tree.has_sticky { return 0.0; }
-        let stuck = self.scroll.stuck.get(i).copied().unwrap_or(0.0);
-        (stuck.abs() / sticky::SHADOW_RAMP).min(1.0)
+        let stuck = self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]);
+        (sticky::max_stuck(stuck) / sticky::SHADOW_RAMP).min(1.0)
     }
 
     /// Presented shadows for node `i`: sprung `El::box_shadow`s followed by active

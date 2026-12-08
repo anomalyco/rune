@@ -195,14 +195,8 @@ impl RuntimeCore {
             // A stuck element draws where it's held, not where scrolling puts it: its shift last
             // frame brings it, and everything it holds, back into its viewport (a header's
             // ticking number mounts in sight there).
-            let (shift_min, shift_max) = match olds[i].filter(|_| self.tree.has_sticky).and_then(|o| self.scroll.stuck.get(o).filter(|s| **s != 0.0).map(|&s| (o, s))) {
-                Some((o, s)) => {
-                    let axis = usize::from(!matches!(self.sticky_of(o), Some((crate::el::StickyEdge::Left, ..))));
-                    let (mut lo, mut hi) = (shift_min, shift_max);
-                    lo[axis] -= s;
-                    hi[axis] -= s;
-                    (lo, hi)
-                }
+            let (shift_min, shift_max) = match olds[i].filter(|_| self.tree.has_sticky).and_then(|o| self.scroll.stuck.get(o).copied().filter(|&s| s != [0.0; 2])) {
+                Some([sx, sy]) => ([shift_min[0] - sx, shift_min[1] - sy], [shift_max[0] - sx, shift_max[1] - sy]),
                 None => (shift_min, shift_max),
             };
             let t = n.target;

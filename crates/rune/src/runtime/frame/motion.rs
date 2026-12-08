@@ -279,7 +279,7 @@ impl RuntimeCore {
             |id| motion.launches().launched(id),
             |i| {
                 (scroll.requests.has_keeps() && scroll.requests.keeps().any(|k| k.hold.as_ref().is_some_and(|h| h.path == tree.nodes[i].path)))
-                    || tree.nodes[i].sticky.as_ref().and_then(|s| s.edge).is_some()
+                    || tree.nodes[i].sticky.as_deref().is_some_and(crate::el::Sticky::has_edge)
             },
             |i| !scene.exiting().is_empty() && std::iter::successors(Some(i), |&p| tree.nodes[p].parent).any(|p| matches!(scene.phase(tree.nodes[p].id), Some(PresencePhase::Exiting { .. }))),
         );

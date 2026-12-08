@@ -300,6 +300,26 @@ pub(super) fn flight_cover(
 
 impl RuntimeCore {
     #[inline(always)]
+    fn exempt_sticky_fade(
+        &self,
+        i: usize,
+        viewport: Option<usize>,
+        slot: usize,
+        pinh: &Inh,
+        pcold_buf: &mut Option<InhCold>,
+    ) {
+        let Some(viewport) = viewport.filter(|&v| self.tree.nodes[v].scroll_edges.fade > 0.0) else { return };
+        let Some(parent) = self.tree.nodes[i].parent else { return };
+        let (w0, o0) = self.sticky_fade(parent, viewport, slot, false);
+        let (w1, o1) = self.sticky_fade(parent, viewport, slot, true);
+        let pcold = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
+        pcold.fade[slot] = w0;
+        pcold.fade_origin[slot] = o0;
+        pcold.paint_fade[slot] = w1;
+        pcold.paint_fade_origin[slot] = o1;
+    }
+
+    #[inline(always)]
     pub(super) fn apply_sticky_inh(
         &mut self,
         i: usize,
@@ -310,45 +330,52 @@ impl RuntimeCore {
     ) -> f32 {
         // `El::stuck_fade`: how much of a stuck header's title shows.
         let mut kids_fade = 1.0f32;
-        if let Some((edge, inset, tail)) = self.sticky_of(i) {
-            let n = &self.tree.nodes[i];
+        let sticky_y = self.sticky_y_of(i);
+        let sticky_x = self.sticky_x_of(i);
+        if sticky_y.is_none() && sticky_x.is_none() {
+            return kids_fade;
+        }
+        let own_off = self.scene.get(self.tree.nodes[i].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let (top, left) = (p.rect.y - own_off.y + pinh.dy, p.rect.x - own_off.x + pinh.dx);
+        let h = if self.paint.row_h[i] >= 0.0 { self.paint.row_h[i] } else { p.rect.h };
+        let rect = [top, top + h, left, left + p.rect.w];
+        let mut stuck_xy = [0.0f32; 2];
+
+        if let Some(&(_, band_top)) = self.scroll.sticky_bands.iter().find(|b| Some(b.0) == node_parent) {
+            pinh.paint_clip[1] = band_top;
+        }
+        if let Some((edge, inset, tail)) = sticky_y {
             let (frame, viewport) = self.sticky_frame_of(i, edge);
-            let own_off = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-            let (top, left) = (p.rect.y - own_off.y + pinh.dy, p.rect.x - own_off.x + pinh.dx);
-            let h = if self.paint.row_h[i] >= 0.0 { self.paint.row_h[i] } else { p.rect.h };
-            let shift = sticky::shift(edge, if tail { inset - h } else { inset }, [top, top + h, left, left + p.rect.w], frame);
-            self.scroll.stuck[i] = shift;
-            if edge == crate::el::StickyEdge::Top { kids_fade = self.stuck_fade(i, top + shift, pinh.dy); }
-            if let Some(&(_, top)) = self.scroll.sticky_bands.iter().find(|b| Some(b.0) == node_parent) {
-                pinh.paint_clip[1] = top;
+            let dy = sticky::shift(edge, if tail { inset - h } else { inset }, rect, frame);
+            stuck_xy[1] = dy;
+            if edge == crate::el::StickyEdge::Top {
+                kids_fade = self.stuck_fade(i, top + dy, pinh.dy);
             }
-            if edge == crate::el::StickyEdge::Left { pinh.dx += shift } else { pinh.dy += shift }
-            pinh.scroll_rigid((edge != crate::el::StickyEdge::Left) as usize, shift);
+            pinh.dy += dy;
+            pinh.scroll_rigid(1, dy);
             // A header stuck vertically cancels the viewport scroll offset and pins to the
             // viewport edge; drop any inherited content-reflow phase so it stays flush with it.
-            let cur_cold = self.paint.inh_cold_of(pinh);
-            if edge != crate::el::StickyEdge::Left
-                && shift != 0.0
-                && (cur_cold.in_scroll || cur_cold.snap_phase != 0.0 || cur_cold.snap_phase_err != 0.0 || cur_cold.snap_phase_exact != 0.0)
-            {
-                let pc = pcold_buf.get_or_insert_with(|| *cur_cold);
+            let clear_snap = dy != 0.0 && {
+                let c = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+                c.in_scroll || c.snap_phase != 0.0 || c.snap_phase_err != 0.0 || c.snap_phase_exact != 0.0
+            };
+            if clear_snap {
+                let pc = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
                 pc.clear_scroll_snap();
             }
-            let slot = match edge {
-                crate::el::StickyEdge::Left => 0,
-                crate::el::StickyEdge::Top => 1,
-                crate::el::StickyEdge::Bottom => 3,
-            };
-            if let Some(viewport) = viewport.filter(|&v| self.tree.nodes[v].scroll_edges.fade > 0.0) {
-                let (w0, o0) = self.sticky_fade(n.parent.unwrap(), viewport, slot, false);
-                let (w1, o1) = self.sticky_fade(n.parent.unwrap(), viewport, slot, true);
-                let pcold = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
-                pcold.fade[slot] = w0;
-                pcold.fade_origin[slot] = o0;
-                pcold.paint_fade[slot] = w1;
-                pcold.paint_fade_origin[slot] = o1;
-            }
+            let slot = if edge == crate::el::StickyEdge::Top { 1 } else { 3 };
+            self.exempt_sticky_fade(i, viewport, slot, pinh, pcold_buf);
         }
+        if let Some((edge, inset)) = sticky_x {
+            let (frame, viewport) = self.sticky_frame_of(i, edge);
+            let dx = sticky::shift(edge, inset, rect, frame);
+            stuck_xy[0] = dx;
+            pinh.dx += dx;
+            pinh.scroll_rigid(0, dx);
+            let slot = if edge == crate::el::StickyEdge::Left { 0 } else { 2 };
+            self.exempt_sticky_fade(i, viewport, slot, pinh, pcold_buf);
+        }
+        self.scroll.stuck[i] = stuck_xy;
         kids_fade
     }
 }

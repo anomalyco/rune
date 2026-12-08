@@ -743,9 +743,7 @@ pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el
 /// `v.before` padding and flex gaps remain unchanged.
 pub(crate) fn prepare_sticky_row(row: &mut El, pinned_out_of_window: Option<(f32, f32, f32)>) {
     let sticky = row.cold_mut().sticky.get_or_insert_with(Default::default);
-    if sticky.edge.is_none() {
-        sticky.edge = Some(crate::el::StickyEdge::Top);
-    }
+    sticky.ensure_top();
     if let Some((top, pad_left, pad_right)) = pinned_out_of_window {
         row.set_pin(Some(pad_left), Some(top), Some(pad_right), None);
         if (pad_left > 0.0 || pad_right > 0.0)

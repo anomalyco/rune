@@ -1,25 +1,96 @@
 //! Sticky elements: `El::sticky_top`, `El::sticky_top_showing`, `El::sticky_bottom`,
-//! `El::sticky_left` and `El::stuck_shadow`. The shifts are worked out in `runtime/scroll/sticky.rs`.
+//! `El::sticky_left`, `El::sticky_right` and `El::stuck_shadow`. The shifts are worked out in
+//! `runtime/scroll/sticky.rs`.
 use crate::el::El;
 use crate::el::Shadow;
 
-/// Which viewport edge an [`El::sticky_top`], [`El::sticky_bottom`] or [`El::sticky_left`]
-/// element holds to.
+/// Which viewport edge an [`El::sticky_top`], [`El::sticky_bottom`], [`El::sticky_left`] or
+/// [`El::sticky_right`] element holds to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StickyEdge { Top, Bottom, Left }
+pub(crate) enum StickyEdge { Top, Bottom, Left, Right }
 
-/// `El::sticky_top`, `El::sticky_bottom`, `El::sticky_left` and `El::stuck_shadow`.
+impl StickyEdge {
+    /// True for horizontal sticky edges (`Left` and `Right`).
+    #[inline]
+    pub(crate) const fn is_horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+/// Vertical sticky constraint (`El::sticky_top`, `El::sticky_top_showing`, `El::sticky_bottom`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StickyY {
+    pub(crate) edge: StickyEdge,
+    pub(crate) inset: f32,
+    /// `inset` counts from the element's bottom (`El::sticky_top_showing`).
+    pub(crate) tail: bool,
+}
+
+/// Horizontal sticky constraint (`El::sticky_left`, `El::sticky_right`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StickyX {
+    pub(crate) edge: StickyEdge,
+    pub(crate) inset: f32,
+}
+
+/// `El::sticky_top`, `El::sticky_bottom`, `El::sticky_left`, `El::sticky_right` and
+/// `El::stuck_shadow`. Vertical (`y`) and horizontal (`x`) constraints are independent so a
+/// single element can pin to both axes at once (for example, a frozen corner header cell).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Sticky {
-    pub edge: Option<StickyEdge>,
-    pub inset: f32,
-    /// `inset` counts from the element's bottom (`El::sticky_top_showing`).
-    pub tail: bool,
+    pub(crate) y: Option<StickyY>,
+    pub(crate) x: Option<StickyX>,
     pub shadows: Vec<Shadow>,
     /// `El::stuck_fade`: lead and span, in points.
     pub fade: Option<[f32; 2]>,
     /// `El::stuck_reveal`: the parent's shift, in points, at which this element shows whole.
     pub reveal: Option<f32>,
+}
+
+impl Sticky {
+    /// Whether this element carries a vertical or horizontal sticky constraint.
+    #[inline]
+    pub(crate) const fn has_edge(&self) -> bool {
+        self.y.is_some() || self.x.is_some()
+    }
+
+    /// Whether this element has a vertical `Top` sticky constraint.
+    #[inline]
+    pub(crate) const fn is_top(&self) -> bool {
+        matches!(self.y, Some(StickyY { edge: StickyEdge::Top, .. }))
+    }
+
+    /// Authored vertical sticky constraint `(edge, inset, tail)`, if any.
+    #[inline]
+    pub(crate) const fn vertical(&self) -> Option<(StickyEdge, f32, bool)> {
+        match self.y {
+            Some(y) => Some((y.edge, y.inset, y.tail)),
+            None => None,
+        }
+    }
+
+    /// Authored horizontal sticky constraint `(edge, inset)`, if any (before RTL mirroring).
+    #[inline]
+    pub(crate) const fn horizontal(&self) -> Option<(StickyEdge, f32)> {
+        match self.x {
+            Some(x) => Some((x.edge, x.inset)),
+            None => None,
+        }
+    }
+
+    /// Ensure a vertical constraint is present, defaulting to `sticky_top(0.0)` without
+    /// disturbing any existing vertical or horizontal sticky constraint.
+    #[inline]
+    pub(crate) fn ensure_top(&mut self) {
+        if self.y.is_none() {
+            self.y = Some(StickyY { edge: StickyEdge::Top, inset: 0.0, tail: false });
+        }
+    }
+}
+
+#[inline]
+fn finite_inset(inset: f32) -> f32 {
+    if inset.is_finite() { inset } else { 0.0 }
 }
 
 impl El {
@@ -29,12 +100,17 @@ impl El {
     /// edge (inside its padding) pushes it up and out, so the next section's header takes over.
     /// It never moves above where scrolling puts it.
     ///
+    /// Combines independently with [`El::sticky_left`] or [`El::sticky_right`] for simultaneous
+    /// two-axis sticky positioning (for example, a frozen corner header cell in a bidirectional
+    /// scroller). Setting `sticky_top` only replaces an earlier vertical sticky constraint.
+    ///
     /// The shift is worked out each frame from that frame's scroll offset, so it never lags a
     /// scroll. Layout doesn't move; drawing, hit testing, the focus ring, children,
     /// [`El::on_drawn_layout`] and [`ElementInfo::rect`](crate::runtime::ElementInfo) follow the
-    /// drawn place, and [`ElementInfo::stuck`](crate::runtime::ElementInfo) reads the shift. It
+    /// drawn place, and [`ElementInfo::stuck`](crate::runtime::ElementInfo) /
+    /// [`ElementInfo::stuck_xy`](crate::runtime::ElementInfo) read the shift. It
     /// draws, and hit tests, above its later siblings, and [`El::scroll_edge_fade`] skips the
-    /// edge it sticks to so its fill and text stay opaque while rows scrolling under it fade.
+    /// edge(s) it sticks to so its fill and text stay opaque while rows scrolling under it fade.
     /// Give it a fill, so rows don't show through, and see [`El::stuck_shadow`] for a shadow or
     /// divider while it's stuck.
     ///
@@ -47,44 +123,65 @@ impl El {
     /// Cached subtrees containing sticky elements draw live rather than baking their shifts.
     pub fn sticky_top(mut self, inset: f32) -> Self {
         let s = self.cold_mut().sticky.get_or_insert_with(Default::default);
-        s.edge = Some(StickyEdge::Top);
-        s.inset = if inset.is_finite() { inset } else { 0.0 };
-        s.tail = false;
+        s.y = Some(StickyY { edge: StickyEdge::Top, inset: finite_inset(inset), tail: false });
         self
     }
     /// [`El::sticky_top`] held with only its bottom `show` points in view: an item page's header
     /// that scrolls up until just its bar is left, then stays. Unlike `sticky_top(show - h)` it
     /// follows the element's height as laid out in the frame that draws it, so a header that
     /// grows or a new page's taller one sticks in the right place on its first frame.
+    /// Preserves any horizontal sticky constraint set with [`El::sticky_left`] or
+    /// [`El::sticky_right`].
     pub fn sticky_top_showing(mut self, show: f32) -> Self {
-        self = self.sticky_top(show);
-        if let Some(s) = self.cold.get_mut_if_some().and_then(|c| c.sticky.as_mut()) { s.tail = true; }
+        let s = self.cold_mut().sticky.get_or_insert_with(Default::default);
+        s.y = Some(StickyY { edge: StickyEdge::Top, inset: finite_inset(show), tail: true });
         self
     }
     /// [`El::sticky_top`] against the viewport's bottom edge: held `inset` points above it while
     /// its parent is in view, and pushed down by its parent's top edge (a section footer).
+    /// Combines independently with [`El::sticky_left`] or [`El::sticky_right`].
     pub fn sticky_bottom(mut self, inset: f32) -> Self {
         let s = self.cold_mut().sticky.get_or_insert_with(Default::default);
-        s.edge = Some(StickyEdge::Bottom);
-        s.inset = if inset.is_finite() { inset } else { 0.0 };
+        s.y = Some(StickyY { edge: StickyEdge::Bottom, inset: finite_inset(inset), tail: false });
         self
     }
-    /// Hold this element `inset` points right of the left edge of the nearest horizontal scroll
-    /// viewport around it ([`El::scroll_x`] or [`El::scroll_xy`]) while its parent is in view:
-    /// [`El::sticky_top`] on the other axis. Give it the viewport's width (not the scrolling
-    /// content's) so it spans what shows: a row header whose end controls stay in view while
-    /// the code under it scrolls sideways (horizontal scrolling starts at the left edge, so
-    /// there is no `sticky_right`). Its parent's right edge pushes it out. Without a
-    /// horizontal scroll ancestor this is a no-op. [`ElementInfo::stuck`](crate::runtime::ElementInfo)
-    /// reads the shift to the right.
+    /// Hold this element `inset` points from the start edge (left in LTR, mirrored to right under
+    /// [`Direction::Rtl`](crate::Direction::Rtl) unless [`El::unmirrored`] keeps it physical) of
+    /// the nearest horizontal scroll viewport around it ([`El::scroll_x`] or [`El::scroll_xy`])
+    /// while its parent is in view: [`El::sticky_top`] on the other axis.
+    ///
+    /// In LTR its parent's right edge pushes it out; when mirrored under `Direction::Rtl`, its
+    /// parent's left edge pushes it out (with negative horizontal shift). Combines independently
+    /// with [`El::sticky_top`], [`El::sticky_top_showing`] or [`El::sticky_bottom`] without
+    /// overwriting the vertical axis. Without a horizontal scroll ancestor this is a no-op.
+    /// [`ElementInfo::stuck_xy`](crate::runtime::ElementInfo) reads `[dx, dy]`;
+    /// [`ElementInfo::stuck`](crate::runtime::ElementInfo) returns `dx` when `dy == 0.0`.
     pub fn sticky_left(mut self, inset: f32) -> Self {
         let s = self.cold_mut().sticky.get_or_insert_with(Default::default);
-        s.edge = Some(StickyEdge::Left);
-        s.inset = if inset.is_finite() { inset } else { 0.0 };
+        s.x = Some(StickyX { edge: StickyEdge::Left, inset: finite_inset(inset) });
         self
     }
-    /// A shadow drawn only while this [`El::sticky_top`], [`El::sticky_bottom`] or
-    /// [`El::sticky_left`] element is stuck, fading in over its first 8 points of shift, so it
+    /// Hold this element `inset` points from the end edge (right in LTR, mirrored to left under
+    /// [`Direction::Rtl`](crate::Direction::Rtl) unless [`El::unmirrored`] keeps it physical) of
+    /// the nearest horizontal scroll viewport around it ([`El::scroll_x`] or [`El::scroll_xy`])
+    /// while its parent is in view: the horizontal counterpart to [`El::sticky_bottom`] and the
+    /// trailing twin of [`El::sticky_left`].
+    ///
+    /// In LTR its parent's left edge clamps it and shifts are negative (moved left from where
+    /// scrolling put it); when mirrored under `Direction::Rtl`, its parent's right edge clamps it
+    /// and shifts are positive (moved right). Combines independently with [`El::sticky_top`],
+    /// [`El::sticky_top_showing`] or [`El::sticky_bottom`] without overwriting the vertical axis.
+    /// Without a horizontal scroll ancestor this is a no-op.
+    /// [`ElementInfo::stuck_xy`](crate::runtime::ElementInfo) reads `[dx, dy]`;
+    /// [`ElementInfo::stuck`](crate::runtime::ElementInfo) returns `dx` when `dy == 0.0`.
+    pub fn sticky_right(mut self, inset: f32) -> Self {
+        let s = self.cold_mut().sticky.get_or_insert_with(Default::default);
+        s.x = Some(StickyX { edge: StickyEdge::Right, inset: finite_inset(inset) });
+        self
+    }
+    /// A shadow drawn only while this [`El::sticky_top`], [`El::sticky_bottom`],
+    /// [`El::sticky_left`] or [`El::sticky_right`] element is stuck, fading in over its first 8
+    /// points of shift (using the larger axis shift when stuck on both axes), so it
     /// follows the scroll exactly: an elevation under a stuck header, or a hairline divider with
     /// `Shadow { y: 0.5, color, ..Default::default() }` under an opaque one. Several stack.
     /// Active stuck shadows appear at their current fade in
