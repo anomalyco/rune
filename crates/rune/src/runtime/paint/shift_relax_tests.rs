@@ -371,4 +371,38 @@ fn shift_still_refuses_cutout_scaled_truncate_fade_and_nested_outer_rounded() {
         )
     }
     check_scroll_parity(|| (), nested_outer_round_view, &[1.0], false, "nested_outer_round_refusal");
+
+    // 5. Blurred `KIND_LAYER` (`params[2] > 0`) must stay refused so overhanging children inside
+    //    the blur cannot escape `safe`.
+    fn blurred_layer_view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = col().w_full().gap(12.0).py(24.0);
+        for i in 0..10 {
+            list = list.child(
+                row().key(format!("blur-{i}")).size(200.0, 30.0).blur(6.0).fill(rgb(0.2, 0.3, 0.4))
+                    .child(el().size(40.0, 20.0).fill(rgb(0.9, 0.5, 0.2))),
+            );
+        }
+        col().size(420.0, 420.0).child(
+            col().key("vp").size(380.0, 360.0).scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    check_scroll_parity(|| (), blurred_layer_view, &[1.0], false, "blurred_layer_refusal");
+}
+
+#[test]
+fn shift_reuses_clipped_child_inside_isolated_layer_inh_clips_exact() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = col().w_full().gap(10.0).py(24.0);
+        for i in 0..16 {
+            list = list.child(
+                row().key(format!("iso-{i}")).size(300.0, 34.0).opacity(0.6).fill(rgb(0.2, 0.22, 0.3))
+                    .child(col().size(90.0, 24.0).clip_soft(0.0).child(el().size(60.0, 18.0).fill(rgb(0.8, 0.4, 0.3))))
+                    .child(el().size(40.0, 18.0).fill(rgb(0.3, 0.7, 0.5))),
+            );
+        }
+        col().size(420.0, 420.0).child(
+            col().key("vp").size(380.0, 360.0).scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    check_scroll_parity(|| (), view, &[1.0, 1.5, 2.0], true, "clipped_child_in_iso_layer");
 }

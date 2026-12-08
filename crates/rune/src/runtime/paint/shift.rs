@@ -22,6 +22,7 @@ pub(super) const HAS_HIT: u16 = 1 << 6;
 pub(super) const HAS_LAYER: u16 = 1 << 7;
 pub(super) const INNER_ROUND: u16 = 1 << 8;
 pub(super) const HAS_TEXT_FADE: u16 = 1 << 9;
+pub(super) const SELF_LAYER: u16 = 1 << 10;
 
 const EMPTY_BOUNDS: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 
@@ -172,37 +173,27 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         bounds = union_bounds(bounds, tb);
     }
 
-    let mut has_layer = info.isolate;
+    let mut self_layer = false;
     let start = rt.paint.keep.recs[i].inst[0] as usize;
     for q in &rt.instances[start..] {
         let kind = q.params[1];
-        if kind == KIND_LAYER_END {
-            continue;
-        }
+        if kind == KIND_LAYER_END { continue; }
         if kind == KIND_LAYER {
-            if layers::shift_layer_ok(q) {
-                has_layer = true;
-            } else {
-                shift_vis = false;
-            }
+            self_layer = true;
+            if !layers::shift_layer_ok(q) { shift_vis = false; }
         }
         bounds = union_bounds(bounds, reach(q));
     }
-
     let has_text_fade = n.text.as_ref().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
-    let inner_clip = n.vis.clip.is_some()
-        || n.scroll.is_some()
-        || has_round
-        || n.elided.is_some()
-        || has_text_fade
-        || n.text.as_ref().is_some_and(|t| t.truncate);
+    let inner_clip = n.vis.clip.is_some() || n.scroll.is_some() || has_round || n.elided.is_some()
+        || has_text_fade || n.text.as_ref().is_some_and(|t| t.truncate);
     let mut flags = 0u16;
     if info.visible { flags |= ANY_SEEN; }
     if shift_vis { flags |= SHIFT_VIS; }
     if shift_off { flags |= SHIFT_OFF; }
     if inner_clip { flags |= INNER_CLIP; }
     if info.hover_owner { flags |= INNER_HOVER; }
-    if has_layer { flags |= HAS_LAYER; }
+    if self_layer { flags |= HAS_LAYER | SELF_LAYER; }
     if has_round { flags |= INNER_ROUND; }
     if has_text_fade { flags |= HAS_TEXT_FADE; }
 
@@ -215,7 +206,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
 /// Where instance `q` can draw: its rect padded 2 px (a shadow by its blur), and whatever its
 /// softness, an effect's bleed or a turned glyph reach past that (`Instance::damage_quad_bounds`).
 pub(super) fn reach(q: &Instance) -> [f32; 4] {
-    let pad = if q.params[1] == KIND_SHADOW || (q.params[1] == KIND_LAYER && q.params[2] > 0.0) { q.params[2] * 3.0 + 2.0 } else { 2.0 };
+    let pad = if q.params[1] == KIND_SHADOW { q.params[2] * 3.0 + 2.0 } else { 2.0 };
     let padded = inset_edge([q.rect[0], q.rect[1], q.rect[0] + q.rect[2], q.rect[1] + q.rect[3]], [-pad; 4]);
     q.damage_quad_bounds().map_or(padded, |(x0, y0, x1, y1)| union_bounds(padded, [x0, y0, x1, y1]))
 }
@@ -555,8 +546,11 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
     let has_round = (plan.flags & INNER_ROUND) != 0;
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_sticky = rt.tree.has_sticky;
-    let (mut last_old_cold, mut last_new_cold) = (0u32, 0u32);
+    let (mut last_old_cold, mut last_new_cold, mut layer_end) = (0u32, 0u32, 0usize);
     for d in 0..len {
+        if has_layer && (k.prev_shift[o + d].flags & SELF_LAYER) != 0 {
+            layer_end = layer_end.max((k.prev[o + d].end as usize).saturating_sub(o));
+        }
         let idx = i + d;
         let old_idx = o + d;
         let mut h = k.inh[old_idx];
@@ -617,7 +611,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         }
         if has_clip || has_layer || plan.clip_changed {
             if plan.mode == ShiftMode::Visible {
-                layers::patch_visible_inh_clips(&mut h, &plan, has_clip);
+                layers::patch_visible_inh_clips(&mut h, &plan, has_clip, d < layer_end);
             } else {
                 let n = &rt.tree.nodes[idx];
                 let mut pc = if d == 0 { plan.outer_paint_clip } else { rt.paint.inh_scratch[n.parent.unwrap()].paint_clip };
@@ -782,7 +776,7 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
         });
         if sticky_differ { differ.push("sticky frames"); }
     }
-    if plan.clip_changed && plan.mode == ShiftMode::Visible && super::reclip::visible_inh_clips_differ(&rt.paint.inh_scratch[r..r + len], &k.inh[o..o + len], plan.old_outer_clip, plan.outer_clip, plan.old_outer_paint_clip, plan.outer_paint_clip, (plan.flags & INNER_CLIP) != 0, plan.shift_x, plan.shift_y) { differ.push("inh clips"); }
+    if plan.mode == ShiftMode::Visible && (plan.clip_changed || (plan.flags & (INNER_CLIP | HAS_LAYER)) != 0) && layers::visible_inh_clips_differ(&rt.paint.inh_scratch[r..r + len], &k.inh[o..o + len], &k.prev[o..o + len], &k.prev_shift[o..o + len], o, &plan) { differ.push("inh clips"); }
     if plan.mode == ShiftMode::Visible && (plan.flags & INNER_ROUND) != 0 && layers::visible_rounded_differ(&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold, &k.inh[o..o + len], &k.inh_cold, plan.shift_x, plan.shift_y) { differ.push("rounded clips"); }
     if plan.mode == ShiftMode::Visible && layers::overlay_hits_differ(&rt.hit.overlay_hits[range(now.overlay)], &k.overlay[range(was.overlay)], &plan, pow2) { differ.push("overlay hits"); }
     if now.glyphs[1] - now.glyphs[0] != was.glyphs[1] - was.glyphs[0] { differ.push("glyph count"); }

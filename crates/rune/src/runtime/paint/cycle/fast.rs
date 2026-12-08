@@ -1,8 +1,13 @@
 //! In-place `loop_step` opacity-slot recording, validation, and patching for `AnimSource::TRACKS`
-//! (`prop::OPACITY` springs/tweens) and direct `AnimSource::LIVE` (`Property::Opacity` without
-//! enter/leave transitions, or linear `Live::tween`). Settling, delayed-start, visibility-crossing
-//! (`0.001`), primitive-cull-crossing (`0.0005`), `flat_base` translucency-crossing, and layer
-//! un-isolation (`1.0`) frames fall back to an ordinary paint for bit-exact parity.
+//! (`prop::OPACITY` springs/tweens, including `Live::smooth` / `Live::smooth_with` springs) and
+//! active `AnimSource::LIVE` `Tween::linear` opacity tracks.
+//!
+//! External shared-wake publishers (`live_wake()` / `live_notifier()`, used by direct `Live::set`,
+//! `LiveText`, `rune-spell`, and LCD `render/variant.rs`) are never drained by `loop_step`: any
+//! `visible_pending()` wake returns `Err("a live value")` so zero wakes can ever be swallowed.
+//! Settling, delayed-start, visibility-crossing (`0.001`), primitive-cull-crossing (`0.0005`),
+//! `flat_base` translucency-crossing, and layer un-isolation (`1.0`) frames fall back to an
+//! ordinary paint for bit-exact parity.
 
 use crate::live::{LatchOp, LiveValue, Property};
 use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_RECT, Kind};
@@ -14,10 +19,10 @@ const CULL_MARGIN: f32 = 1e-6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum OpacitySource {
-    /// Active `prop::OPACITY` spring/tween in `Scene::store()`.
+    /// Active `prop::OPACITY` spring/tween in `Scene::store()` (including `Live::smooth` springs).
     Track,
-    /// Direct `Live<f32>` `Property::Opacity` binding (`enter.is_none() && leave.is_none()`).
-    LiveDirect,
+    /// Linear `Tween<f32>` `Property::Opacity` binding (`is_tween() && enter.is_none() && leave.is_none()`).
+    LiveTween,
 }
 
 pub(super) struct OpenTrackLayer {
@@ -75,19 +80,22 @@ pub(super) struct OpacityPlan {
 pub(super) fn opacity_slot_source(scene: &rune_motion::Scene, n: &Node) -> Option<OpacitySource> {
     if n.looping.is_some() { return None; }
     let store = scene.store();
-    if store.is_animating(n.id, rune_motion::prop::PRESENCE) { return None; }
-    if scene.presented(n.id)?.phase != rune_motion::Phase::Present { return None; }
-    if store.is_animating(n.id, rune_motion::prop::OPACITY) {
-        return Some(OpacitySource::Track);
-    }
-    let mut direct = 0u8;
-    for b in &n.live {
-        if b.property == Property::Opacity {
-            if b.enter.is_some() || b.leave.is_some() { return None; }
-            direct = direct.saturating_add(1);
+    let has_active = store.active_len() > 0;
+    if !has_active && n.live.is_empty() { return None; }
+    if has_active && store.is_animating(n.id, rune_motion::prop::PRESENCE) { return None; }
+    let track_active = has_active && store.is_animating(n.id, rune_motion::prop::OPACITY);
+    if !track_active {
+        let mut tween_count = 0u8;
+        for b in &n.live {
+            if b.property == Property::Opacity {
+                if !b.is_tween() || b.enter.is_some() || b.leave.is_some() { return None; }
+                tween_count = tween_count.saturating_add(1);
+            }
         }
+        if tween_count != 1 { return None; }
     }
-    (direct == 1).then_some(OpacitySource::LiveDirect)
+    if scene.presented(n.id)?.phase != rune_motion::Phase::Present { return None; }
+    Some(if track_active { OpacitySource::Track } else { OpacitySource::LiveTween })
 }
 
 #[inline]
@@ -299,8 +307,13 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime::paint) fn wants_leaf_opacity_slot(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
-        matches!(n.looping.as_ref().map(|l| l.kind), Some(rune_motion::LoopKind::OpacityCycle(_)))
-            || opacity_slot_source(&self.scene, n).is_some()
+        if let Some(l) = n.looping.as_deref() {
+            return matches!(l.kind, rune_motion::LoopKind::OpacityCycle(_));
+        }
+        if n.live.is_empty() && self.scene.store().active_len() == 0 {
+            return false;
+        }
+        opacity_slot_source(&self.scene, n).is_some()
     }
 
     pub(super) fn maybe_open_track_layer(&mut self, info: &CycleLayerOpen) {
@@ -343,6 +356,9 @@ impl RuntimeCore {
     }
 
     pub(super) fn maybe_record_leaf_track(&mut self, info: &LeafCycleInfo) {
+        let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
+        // Never record a parent whose children were `.raise()`d / lifted into a separate paint slot.
+        if end != info.node + 1 { return; }
         let n = &self.tree.nodes[info.node];
         let Some(source) = opacity_slot_source(&self.scene, n) else { return };
         if self.paint.keep.cycles.open_cycle.is_some() {
@@ -397,7 +413,6 @@ impl RuntimeCore {
             fill_base_a: info.fill_base[3], border_base_a: info.border_base_a,
             fill_above: info.fill_base[3] * info.o > 0.0005, border_above: info.border_base_a * info.o > 0.0005,
         });
-        let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
         let pinh_opacity = if info.base_own > 0.0 { info.base_opacity / info.base_own } else { return };
         if !pinh_opacity.is_finite() { return; }
         self.paint.keep.cycles.track_slots.push(OpacityTrackSlot {
@@ -411,7 +426,7 @@ impl RuntimeCore {
 
     #[inline]
     pub(super) fn has_live_opacity_slots(&self) -> bool {
-        self.paint.keep.cycles.track_slots.iter().any(|s| s.source == OpacitySource::LiveDirect)
+        self.paint.keep.cycles.track_slots.iter().any(|s| s.source == OpacitySource::LiveTween)
     }
 
     pub(super) fn waiting_work_after_live(&self) -> Option<&'static str> {
@@ -423,7 +438,7 @@ impl RuntimeCore {
         else { None }
     }
 
-    pub(super) fn plan_opacity_slots(&mut self, wall: f64, t: f64, want_live: bool) -> Result<OpacityPlan, &'static str> {
+    pub(super) fn plan_opacity_slots(&mut self, wall: f64, t: f64, want_live_tween: bool) -> Result<OpacityPlan, &'static str> {
         let mut plan = OpacityPlan {
             track_updates: Vec::new(), live_updates: Vec::new(),
             any_live_active: false, touched_live_lane: false,
@@ -451,10 +466,19 @@ impl RuntimeCore {
             }
             if running && plan.track_updates.is_empty() { return Err("motion: a track"); }
         }
-        if want_live {
-            if self.motion.rewind().is_some() || self.tree.has_live_pixels || self.tree.has_pixel_aspect
-                || self.frame.live_size_springs || !self.frame.has_live_subscriptions()
-                || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty() || !self.has_live_opacity_slots()
+        if want_live_tween {
+            // Never drain external `live_wake()` publishers (spell-check, LCD pipelines, video,
+            // direct `Live::set`, `LiveText`, etc.): refuse whenever the shared atomic is set.
+            if self.frame.live.waker().visible_pending()
+                || !self.frame.live.dirty()
+                || self.motion.rewind().is_some()
+                || self.tree.has_live_pixels
+                || self.tree.has_pixel_aspect
+                || self.frame.live_size_springs
+                || !self.frame.has_live_subscriptions()
+                || !self.motion.flying.is_empty()
+                || !self.scene.exiting().is_empty()
+                || !self.has_live_opacity_slots()
             {
                 return Err("a live value");
             }
@@ -474,14 +498,18 @@ impl RuntimeCore {
                     let (op, active) = bound.peek_read(&self.frame.live_clock, wall);
                     if op.is_none() && !active { continue; }
                     if !self.scene.contains(node.id)
-                        || bound.property != Property::Opacity || bound.enter.is_some() || bound.leave.is_some()
-                        || bound.seen.is_none() || (bound.is_tween() && !active)
+                        || bound.property != Property::Opacity
+                        || !bound.is_tween()
+                        || bound.enter.is_some()
+                        || bound.leave.is_some()
+                        || bound.seen.is_none()
+                        || !active
                     {
                         return Err("a live value");
                     }
-                    let idx = slots.iter().position(|s| s.node == i && s.source == OpacitySource::LiveDirect)
+                    let idx = slots.iter().position(|s| s.node == i && s.source == OpacitySource::LiveTween)
                         .ok_or("a live value")?;
-                    plan.any_live_active |= active;
+                    plan.any_live_active = true;
                     if let Some(op) = op {
                         let v = decode_opacity_op(op);
                         if !slots[idx].accepts(v) { return Err("a live value"); }
@@ -489,6 +517,7 @@ impl RuntimeCore {
                     }
                 }
             }
+            if !plan.any_live_active { return Err("a live value"); }
             plan.touched_live_lane = true;
         }
         if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty()) && self.tree.has_drawn_layout() {
@@ -498,7 +527,7 @@ impl RuntimeCore {
                 for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
                     let s = &slots[idx];
                     if lists.on_visible.iter().any(|&oi| oi >= s.node && oi < s.end) {
-                        return Err(if s.source == OpacitySource::LiveDirect { "a live value" } else { "motion: a track" });
+                        return Err(if s.source == OpacitySource::LiveTween { "a live value" } else { "motion: a track" });
                     }
                 }
             }
@@ -514,46 +543,67 @@ impl RuntimeCore {
     }
 
     pub(super) fn apply_opacity_plan(&mut self, plan: &OpacityPlan, wall: f64, patched: &mut Vec<u32>) {
+        let mut applied_live = false;
         if plan.touched_live_lane {
-            let took = self.take_live_wake();
-            let began = self.frame.live.latch_begin(took || self.live_pending(), self.frame.has_live_subscriptions());
+            // Never call `take_live_wake()`: leave the shared external `Wake` atomic untouched.
+            let began = self.frame.live.latch_begin(false, self.frame.has_live_subscriptions());
             let mut active_now = plan.any_live_active;
-            for &(idx, v_peeked) in &plan.live_updates {
+            let mut need_rearm = false;
+            for &(idx, _) in &plan.live_updates {
+                if self.frame.live.waker().visible_pending() {
+                    need_rearm = true;
+                    break;
+                }
                 let (node_idx, node_id) = {
                     let s = &self.paint.keep.cycles.track_slots[idx];
                     (s.node, s.node_id)
                 };
-                let mut v_apply = v_peeked;
+                let mut v_commit = None;
                 if let Some(cold) = self.tree.nodes[node_idx].cold.get_mut_if_some() {
                     for bound in &mut cold.live {
-                        if bound.property == Property::Opacity && bound.enter.is_none() && bound.leave.is_none() {
+                        if bound.property == Property::Opacity && bound.is_tween() && bound.enter.is_none() && bound.leave.is_none() {
                             let prev_seen = bound.seen;
                             let (op, act) = bound.read(&self.frame.live_clock, wall);
                             if let Some(op) = op {
                                 let v_actual = decode_opacity_op(op);
-                                if self.paint.keep.cycles.track_slots[idx].accepts(v_actual) {
-                                    v_apply = v_actual;
-                                    active_now |= act;
+                                if act && self.paint.keep.cycles.track_slots[idx].accepts(v_actual) {
+                                    v_commit = Some(v_actual);
+                                    active_now = true;
                                 } else {
+                                    // Do not apply an unaccepted/finishing value: restore `seen`
+                                    // and re-arm strictly after `latch_end` so the next frame
+                                    // takes an ordinary paint cleanly.
                                     bound.seen = prev_seen;
-                                    self.frame.live.set();
+                                    need_rearm = true;
                                 }
+                            } else if act {
+                                active_now = true;
                             } else {
-                                active_now |= act;
+                                need_rearm = true;
                             }
                             break;
                         }
                     }
                 }
-                self.scene.set(node_id, rune_motion::prop::OPACITY, v_apply);
-                self.apply_single_opacity_slot(idx, v_apply, patched);
+                if let Some(v_apply) = v_commit {
+                    self.scene.set(node_id, rune_motion::prop::OPACITY, v_apply);
+                    self.apply_single_opacity_slot(idx, v_apply, patched);
+                    applied_live = true;
+                }
             }
-            let still_live = if began { self.frame.live.latch_end(active_now) } else { active_now };
+            if self.frame.live.waker().visible_pending() {
+                need_rearm = true;
+            }
+            let keep_live = active_now || need_rearm;
+            let still_live = if began { self.frame.live.latch_end(keep_live) } else { keep_live };
+            if need_rearm {
+                self.frame.live.set();
+            }
             let mut sources = self.motion.anim_sources() & !AnimSource::LIVE;
-            if still_live { sources |= AnimSource::LIVE; }
+            if still_live || need_rearm { sources |= AnimSource::LIVE; }
             self.motion.set_anim_sources(sources);
         }
-        if !plan.track_updates.is_empty() || !plan.live_updates.is_empty() {
+        if !plan.track_updates.is_empty() || applied_live {
             let _exited_empty = self.scene.frame().exited.is_empty();
             debug_assert!(_exited_empty, "loop_step must never retire exiting nodes");
             self.paint.record_moved(self.scene.paint_changed().iter().copied());

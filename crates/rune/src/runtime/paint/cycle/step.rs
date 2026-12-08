@@ -86,35 +86,35 @@ impl RuntimeCore {
         let has_live_slots = self.has_live_opacity_slots();
         let has_scroll_slots = !keep.scrolls.is_empty();
         let has_tracks = (self.motion.anim_sources & AnimSource::TRACKS) != 0 || self.scene.store().running();
-        let has_live = self.live_pending() || (self.motion.anim_sources & AnimSource::LIVE) != 0;
+        let external_live_wake = self.frame.live.waker().visible_pending();
+        let has_live = !external_live_wake && self.frame.live.dirty() && (self.motion.anim_sources & AnimSource::LIVE) != 0;
         let has_scroll = (self.motion.anim_sources & AnimSource::SCROLL) != 0;
-        let pure_live_wake = !self.animating && !has_loops && !has_icons && !has_tracks && !has_scroll && has_live;
-        let max_dt = if !self.animating && !has_live && let Some(step) = self.ambient {
+        let max_dt = if !self.animating && let Some(step) = self.ambient {
             f64::from(step) + crate::frame::clock::MAX_GAP
         } else {
             crate::frame::clock::MAX_GAP
         };
         let waiting = match self.waiting_work() {
-            Some("a live value") if has_live_slots => self.waiting_work_after_live(),
+            Some("a live value") if has_live && has_live_slots => self.waiting_work_after_live(),
             other => other,
         };
         let why = if !has_loops && !has_icons && !has_tracks && !has_live && !has_scroll { "no loop" }
             else if has_loops && loops != self.motion.loops_len() { self.loop_refusal() }
             else if keep.mixed || keep.generation != self.commit.commits { "other motion or a commit" }
             else if (self.wall_start.is_none() && !virtual_check) || self.reduced_motion || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
-            else if !dt.is_finite() || dt < 0.0 || (!pure_live_wake && (self.animating || !has_icons) && dt > max_dt) { "late" }
+            else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
             else if self.has_dirty_shape_for_mode() { "versioned shape changed" }
             else { waiting.unwrap_or_default() };
         if !why.is_empty() { return Err(why); }
-        // Running, only loops / icons / recorded opacity tracks / direct live opacity / rigid scrolls move;
-        // resting, a stepped cycle's wake, animated icon's wake, or direct live opacity update is due.
+        // Running, only loops / icons / recorded opacity tracks / linear live opacity tweens / rigid scrolls move;
+        // resting, a stepped cycle's or animated icon's wake is due.
         let due = self.motion.loop_wake().is_some_and(|(due, _)| wall >= due);
         let mut allowed = AnimSource::LOOP;
         if has_icons { allowed |= AnimSource::ICON_ANIM; }
         if has_track_slots { allowed |= AnimSource::TRACKS; }
-        if has_live_slots { allowed |= AnimSource::LIVE; }
+        if has_live_slots && has_live { allowed |= AnimSource::LIVE; }
         if has_scroll_slots { allowed |= AnimSource::SCROLL; }
         if self.animating && (self.motion.anim_sources & !allowed) != 0 {
             let other = [(AnimSource::TRACKS, "motion: a track"), (AnimSource::GROWTH, "motion: growth"), (AnimSource::SCROLL, "motion: a scroll"),
@@ -124,7 +124,7 @@ impl RuntimeCore {
                 (AnimSource::ICON_ANIM, "motion: an animated icon"), (AnimSource::SHADER_CLOCK, "motion: a shader clock"), (AnimSource::CARET_PULSE, "motion: a pulsing caret")];
             return Err(other.iter().find(|(bit, _)| self.motion.anim_sources & bit != 0).map_or("motion: unknown", |o| o.1));
         }
-        if !self.animating && !due && !has_live { return Err("no loop due"); }
+        if !self.animating && !due { return Err("no loop due"); }
         if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && self.ambient.is_none()) { return Err("a slot moved"); }
         if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
         let mut t = self.t + dt * f64::from(self.time_scale);

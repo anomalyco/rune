@@ -1,18 +1,19 @@
-//! Layer-depth instance shifting, rounded-clip mask translation, and overlay-hit verification
-//! helpers split from `shift.rs` so `PaintKeep::shift` stays compact and reuses the same rules
-//! across `copy_shifted`, `check_shifted`, and `loop_step` rigid scroll patching.
+//! Layer-depth instance shifting, rounded-clip mask translation, layer-aware `Inh` clip patching,
+//! and overlay-hit verification helpers split from `shift.rs` so `PaintKeep::shift` stays compact
+//! and shares identical rules with `loop_step` rigid scroll patching.
 
 use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
 use crate::runtime::paint::inh::{Inh, InhCold};
+use crate::runtime::paint::keep::PaintRec;
+
 use super::super::reclip::{OPEN_EDGE, near_rect, patch_inh_clips, patch_instance_clip};
+use super::{INNER_CLIP, SELF_LAYER, ShiftPlan, ShiftRec, shift_hit};
 
-use super::{INNER_CLIP, ShiftPlan, shift_hit};
-
-/// True when a `KIND_LAYER` record carries only translation-invariant plain scope metadata
-/// (upright, no cache key, no element shader, and no circular cutout hole).
+/// True when a `KIND_LAYER` record carries only translation-invariant unblurred scope metadata
+/// (no layer blur, no cache key, no element shader, upright, and no circular cutout hole).
 #[inline(always)]
 pub(super) fn shift_layer_ok(q: &Instance) -> bool {
-    q.params[3] == 0.0 && q.border[1] == 0.0 && q.radii == [0.0; 4]
+    q.params[2] == 0.0 && q.params[3] == 0.0 && q.border[1] == 0.0 && q.radii == [0.0; 4]
 }
 
 /// Shifts a single instance while tracking nested isolated `KIND_LAYER` / `KIND_LAYER_END` scope
@@ -49,7 +50,7 @@ pub(super) fn shift_instance_at_depth(q: &mut Instance, plan: &ShiftPlan, layer_
 
 /// Translates every finite (`|edge| < OPEN_EDGE`) clip edge by `(shift_x, shift_y)`.
 #[inline(always)]
-fn shift_open_clip(clip: &mut [f32; 4], shift_x: f32, shift_y: f32) {
+pub(in crate::runtime::paint::keep) fn shift_open_clip(clip: &mut [f32; 4], shift_x: f32, shift_y: f32) {
     if shift_x != 0.0 {
         if clip[0].abs() < OPEN_EDGE { clip[0] += shift_x; }
         if clip[2].abs() < OPEN_EDGE { clip[2] += shift_x; }
@@ -135,11 +136,26 @@ pub(in crate::runtime::paint::keep) fn shift_rounded_mask(
     }
 }
 
-/// Updates a visible shifted descendant's stored `clip` and `paint_clip`, preserving open
-/// (`NO_CLIP`) edges inside isolated layers.
+/// Updates a visible shifted descendant's stored `clip` and `paint_clip`. When `in_layer` is true
+/// (at or inside a node that opened an isolated `KIND_LAYER` within this shifted subtree),
+/// `paint_clip` was reset to `NO_CLIP` on layer open and never references the outer paint clip,
+/// so every finite edge shifts unconditionally via `shift_open_clip`.
 #[inline(always)]
-pub(super) fn patch_visible_inh_clips(h: &mut Inh, plan: &ShiftPlan, has_clip: bool) {
-    if plan.clip_changed {
+pub(super) fn patch_visible_inh_clips(h: &mut Inh, plan: &ShiftPlan, has_clip: bool, in_layer: bool) {
+    if in_layer {
+        if plan.clip_changed {
+            for e in 0..4 {
+                if h.clip[e].to_bits() == plan.old_outer_clip[e].to_bits() {
+                    h.clip[e] = plan.outer_clip[e];
+                } else if has_clip && h.clip[e].abs() < OPEN_EDGE {
+                    h.clip[e] += if e % 2 == 0 { plan.shift_x } else { plan.shift_y };
+                }
+            }
+        } else {
+            shift_outer_or_inner_clip(&mut h.clip, plan.outer_clip, plan.shift_x, plan.shift_y);
+        }
+        shift_open_clip(&mut h.paint_clip, plan.shift_x, plan.shift_y);
+    } else if plan.clip_changed {
         patch_inh_clips(
             &mut h.clip,
             &mut h.paint_clip,
@@ -155,6 +171,33 @@ pub(super) fn patch_visible_inh_clips(h: &mut Inh, plan: &ShiftPlan, has_clip: b
         shift_outer_or_inner_clip(&mut h.clip, plan.outer_clip, plan.shift_x, plan.shift_y);
         shift_outer_or_inner_clip(&mut h.paint_clip, plan.outer_paint_clip, plan.shift_x, plan.shift_y);
     }
+}
+
+/// Debug check: verifies every visible shifted descendant's `clip` and `paint_clip` match
+/// `patch_visible_inh_clips` with isolated-layer nesting tracked via `SELF_LAYER`.
+pub(super) fn visible_inh_clips_differ(
+    now_inh: &[Inh],
+    prev_inh: &[Inh],
+    prev_recs: &[PaintRec],
+    prev_shift: &[ShiftRec],
+    o: usize,
+    plan: &ShiftPlan,
+) -> bool {
+    let has_clip = (plan.flags & INNER_CLIP) != 0;
+    let mut layer_end = 0usize;
+    for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
+        if (prev_shift[d].flags & SELF_LAYER) != 0 {
+            layer_end = layer_end.max((prev_recs[d].end as usize).saturating_sub(o));
+        }
+        let mut expected = *was;
+        patch_visible_inh_clips(&mut expected, plan, has_clip, d < layer_end);
+        if expected.clip.map(f32::to_bits) != cur.clip.map(f32::to_bits)
+            || expected.paint_clip.map(f32::to_bits) != cur.paint_clip.map(f32::to_bits)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Debug check: compares freshly painted instances byte-for-byte against shifted kept instances
@@ -211,7 +254,7 @@ pub(super) fn has_open_edge(clip: [f32; 4]) -> bool {
     clip.iter().any(|e| e.abs() >= OPEN_EDGE)
 }
 
-/// Also exposes `shift_outer_or_inner_clip` to `cycle/scroll.rs` for `inh_scratch` patching.
+/// Exposes `shift_outer_or_inner_clip` to `cycle/scroll.rs` for `inh_scratch` patching.
 #[inline(always)]
 pub(in crate::runtime::paint::keep) fn shift_clip_against_outer(
     clip: &mut [f32; 4],
