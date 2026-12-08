@@ -33,7 +33,8 @@ pub(crate) enum AkRole {
     Button,
     /// Decorative icon: `Role::Image` when labelled or keyed, omitted otherwise.
     Icon,
-    /// A rule between sections is decoration; one that drags (`cx.pressable`) is a splitter.
+    /// Separator: `Role::Splitter` when pressable, focusable, labelled, or keyed; omitted when
+    /// bare so purely decorative unlabelled hairlines stay out of the tree.
     Separator,
     /// Wrapper around a text field: kept as a group when keyed, omitted otherwise.
     TextBoxWrapper,
@@ -257,7 +258,7 @@ pub(crate) fn map(role: &str, cx: &RoleCtx) -> Option<Role> {
         AkRole::Fixed(r) => Some(r),
         AkRole::Button => Some(if cx.default_button { Role::DefaultButton } else { Role::Button }),
         AkRole::Icon => (cx.labelled || cx.keyed).then_some(Role::Image),
-        AkRole::Separator => cx.pressable.then_some(Role::Splitter),
+        AkRole::Separator => (cx.pressable || cx.focusable || cx.labelled || cx.keyed).then_some(Role::Splitter),
         AkRole::TextBoxWrapper => cx.keyed.then_some(Role::Group),
         AkRole::Omit => None,
         AkRole::Group => group(cx),
