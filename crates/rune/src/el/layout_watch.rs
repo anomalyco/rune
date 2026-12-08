@@ -239,9 +239,10 @@ impl El {
     }
     /// Called with `true` when this element comes on screen and `false` when it leaves, as a
     /// web page's `IntersectionObserver` reports: on screen is half of it showing in the window
-    /// (or, for an element taller or wider than the window, half of what the window could show
-    /// of it), where the frame drew it after scroll viewports and a
-    /// web page's own scroll ([`App::web_document`](crate::App::web_document)). It starts off
+    /// and its ancestor scroll/clip bounds (or, for an element taller or wider than those bounds,
+    /// half of what could fit inside them) with non-zero effective opacity, where the frame drew
+    /// it after scroll viewports, ancestor clips, and a web page's own scroll
+    /// ([`App::web_document`](crate::App::web_document)). It starts off
     /// screen, so the first report is the first time it shows. Use it to play a demo when the
     /// reader reaches it, or to stop a loop nobody can see.
     pub fn on_visible<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
