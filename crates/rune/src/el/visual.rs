@@ -181,6 +181,10 @@ pub struct VisualCold {
     pub(crate) hover_brightness: Option<f32>,
     /// `El::press_brightness`: target brightness multiplier while pressed.
     pub(crate) press_brightness: Option<f32>,
+    /// `El::hover_scale`: target scale multiplier while hovered or keyboard-focused.
+    pub(crate) hover_scale: Option<f32>,
+    /// `El::group_scale`: target scale multiplier while the nearest ancestor hover group is lit.
+    pub(crate) group_scale: Option<f32>,
     /// `El::brightness_motion`: curve override for `El::brightness` changes.
     pub(crate) brightness_motion: Option<Box<Anim>>,
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
@@ -290,6 +294,8 @@ impl Empty for VisualCold {
         brightness: 1.0,
         hover_brightness: None,
         press_brightness: None,
+        hover_scale: None,
+        group_scale: None,
         brightness_motion: None,
         paint_contain: None,
         motion_snaps: false,
@@ -506,6 +512,13 @@ impl Visual {
     pub(crate) fn tracks_hover_paint(&self) -> bool {
         self.hover().a > 0.0
             || self.cold.get().is_some_and(|c| c.hover_fill.is_some() || c.hover_border.is_some() || c.hover_brightness.is_some())
+    }
+
+    /// Whether hover or an ancestor hover group scales this element (`El::hover_scale` or
+    /// `El::group_scale`).
+    #[inline]
+    pub(crate) fn tracks_hover_scale(&self) -> bool {
+        self.cold.get().is_some_and(|c| c.hover_scale.is_some() || c.group_scale.is_some())
     }
 
     /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`,

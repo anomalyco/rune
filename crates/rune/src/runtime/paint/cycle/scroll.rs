@@ -122,6 +122,7 @@ fn bounds_outside_safe(b: [f32; 4], safe: [f32; 4], axes_x: bool, axes_y: bool) 
 #[inline]
 fn node_pointer_interactive(m: &Node) -> bool {
     m.vis.tracks_hover_paint()
+        || m.vis.tracks_hover_scale()
         || m.vis.tracks_press()
         || m.vis_flags.hit()
         || m.vis_flags.hover_group()

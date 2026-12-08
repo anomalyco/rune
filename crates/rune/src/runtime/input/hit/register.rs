@@ -31,6 +31,10 @@ impl RuntimeCore {
                 [rect_pt[0] - press_off[0], rect_pt[1] - press_off[1],
                     rect_pt[2] - press_off[0], rect_pt[3] - press_off[1]]
             } else { rect_pt };
+            let rect_pt = if (self.tree.has_hover_scale || self.tree.has_group_scale) && n.above.is_none() {
+                let turn_k = self.paint.inh_scratch.get(i).map_or(0, |h| h.turn);
+                self.unscale_hover_rect_from(n.parent, rect_pt, turn_k)
+            } else { rect_pt };
             let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
             let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
             let cr = [
@@ -91,5 +95,51 @@ impl RuntimeCore {
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
             self.hit.push_drop_hit(self.tree.nodes[i].id, r, hits_before);
         }
+    }
+
+    /// Unscales `rect` (points, `[x0, y0, x1, y1]`) by active `El::hover_scale` and
+    /// `El::group_scale` factors walking up from `start` within the same `El::rotate` layer
+    /// (stopping at any anchored overlay), so hover and hit geometry remain at the resting box.
+    pub(in crate::runtime) fn unscale_hover_rect_from(
+        &self,
+        start: Option<usize>,
+        mut rect: [f32; 4],
+        turn_k: u32,
+    ) -> [f32; 4] {
+        let mut cur = start;
+        while let Some(p) = cur {
+            let pn = &self.tree.nodes[p];
+            if self.paint.inh_scratch.get(p).map_or(0, |h| h.turn) != turn_k {
+                break;
+            }
+            let hk = pn.vis.cold.get().map_or(1.0, |vc| {
+                let h = if vc.hover_scale.is_some() { self.scene.get(pn.id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
+                let g = if vc.group_scale.is_some() { self.scene.get(pn.id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
+                h * g
+            });
+            if hk > 1e-5 && (hk - 1.0).abs() > 1e-5 {
+                let box_edges = if turn_k != 0 {
+                    self.paint.unturned_drawn.get(p).map(|u| u.0)
+                } else {
+                    self.paint.drawn.get(p).map(|d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
+                };
+                if let Some(be) = box_edges {
+                    let [ox, oy] = pn.vis.origin.unwrap_or([0.5, 0.5]);
+                    let ax = be[0] + ox * (be[2] - be[0]);
+                    let ay = be[1] + oy * (be[3] - be[1]);
+                    rect = [
+                        ax + (rect[0] - ax) / hk,
+                        ay + (rect[1] - ay) / hk,
+                        ax + (rect[2] - ax) / hk,
+                        ay + (rect[3] - ay) / hk,
+                    ];
+                }
+            }
+            if pn.above.is_some() {
+                break;
+            }
+            cur = pn.parent;
+        }
+        rect
     }
 }

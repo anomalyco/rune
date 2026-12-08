@@ -215,8 +215,7 @@ impl RuntimeCore {
             let (mut clip, mut fade) = (pinh.paint_clip, pcold.paint_fade);
             let mut fade_origin = pcold.paint_fade_origin;
             let mut rounded = pcold.rounded;
-            let has_press_scale = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
-            let press_k = if has_press_scale { self.scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
+            let (press_k, state_scale_end, state_scale_anim) = pose::interaction_scales(&self.scene, n);
             let has_press_offset = n.handlers.get().is_some_and(|h| h.press_offset.is_some());
             let press_off = if has_press_offset {
                 [self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0)]
@@ -248,15 +247,14 @@ impl RuntimeCore {
                 pose::step_static_scale(&mut self.paint.static_scales, &mut self.paint.scale_frame, n.id, tracked_scale, self.t, self.settled, has_live_scale)
             } else { false };
             let own_loop_scaling = loop_scale.is_some() && track.is_some_and(|l| !self.reduced_motion && l.active(lnow));
-            let press_scale_anim = has_press_scale && store.is_animating(n.id, P_PRESS_SCALE);
-            let own_scale_anim = press_scale_anim || p_scale_anim || own_loop_scaling;
+            let own_scale_anim = state_scale_anim || p_scale_anim || own_loop_scaling;
             let presence_anim = store.is_animating(n.id, prop::PRESENCE);
             let presence_scales = presence_anim && self.scene.presence_scales(n.id);
             let prop_scale_anim = store.is_animating(n.id, prop::SCALE);
             let scale_animating = prop_scale_anim || presence_scales || own_scale_anim;
             let own_scale_moving = presence_scales || own_scale_anim;
             let scale_lands_at_one = pcold.scale_lands_at_one && pose::own_scale_lands_at_one(
-                store, n.id, p.phase, own_loop_scaling, scale_settling, press_scale_anim, press_k,
+                store, n.id, p.phase, own_loop_scaling, scale_settling, state_scale_end,
                 p_scale_target.unwrap_or(static_k), loop_scale, presence_scales, prop_scale_anim, p.transform.scale.x,
             );
             let scale_motion = pinh.scale_motion.max(

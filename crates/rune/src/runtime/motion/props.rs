@@ -19,6 +19,10 @@ pub(in crate::runtime) const P_OUTLINE: Prop<Color> = Prop::custom(77, PropClass
 pub(in crate::runtime) const P_BORDER_BOTTOM: Prop<Color> = Prop::custom(78, PropClass::Color);
 /// `El::press_scale`'s presented factor, multiplied into the element's own scale.
 pub(in crate::runtime) const P_PRESS_SCALE: Prop<f32> = Prop::custom(79, PropClass::Scale);
+/// `El::hover_scale`'s presented factor, multiplied into the element's own scale.
+pub(in crate::runtime) const P_HOVER_SCALE: Prop<f32> = Prop::custom(105, PropClass::Scale);
+/// `El::group_scale`'s presented factor, multiplied into the element's own scale.
+pub(in crate::runtime) const P_GROUP_SCALE: Prop<f32> = Prop::custom(106, PropClass::Scale);
 /// `El::press_offset`'s presented horizontal and vertical shift in points.
 pub(in crate::runtime) const P_PRESS_OX: Prop<f32> = Prop::custom(96, PropClass::Spatial);
 pub(in crate::runtime) const P_PRESS_OY: Prop<f32> = Prop::custom(97, PropClass::Spatial);
@@ -62,6 +66,8 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         100 => "brightness",
         101 => "w-frac",
         102 => "h-frac",
+        105 => "hover-scale",
+        106 => "group-scale",
         _ => "custom",
     }
 }
