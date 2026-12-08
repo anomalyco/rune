@@ -230,7 +230,7 @@ fn inherited_window_args(args: &Args, selected: bool) -> Args {
     // --size is the whole output here; each window keeps its own size.
     let mut inherited = args.clone();
     inherited.size = None;
-    if !selected { inherited.scene = None; inherited.playground = None; inherited.variant = None; }
+    if !selected { inherited.scene = None; inherited.playground = None; inherited.variant = None; inherited.stage = None; }
     inherited
 }
 
@@ -336,7 +336,7 @@ impl Window {
         if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
         let shortcuts = crate::shortcuts::Guard::attach(&shared, Arc::new(|| {}), true, false);
         let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-        let size = own.size.unwrap_or(spec.size);
+        let mut size = own.size.unwrap_or(spec.size);
         let min_size = spec.min_size;
         let dark = own.theme.as_deref() != Some("light");
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, Env::new(dark, scale), Arc::new(|| {}), Some(runtime));
@@ -344,6 +344,10 @@ impl Window {
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false)
                 .map_err(crate::tooling::StartError::Headless)?;
+        }
+        if own.playground.is_some() && let Some(stage) = own.stage && let Some(window) = crate::playground::window_size_for_stage(&rt, stage) {
+            size = window;
+            rt.set_viewport(size, scale);
         }
         let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.core.clone());
         let rt = match shared_state {

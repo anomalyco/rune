@@ -67,6 +67,20 @@ pub(super) fn clamp_pair(sidebar: f32, side: f32, viewport_w: f32) -> (f32, f32)
     (sidebar, side)
 }
 
+/// Window width in points whose playground stage area (between the two 1 pt separators) is
+/// `stage_w` wide for `(sidebar, side)`, inverting [`clamp_pair`]. Below [`STAGE_MIN`], both
+/// columns clamp to `(SIDEBAR_MIN, SIDE_MIN)`.
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+pub(super) fn window_width_for_stage(sidebar: f32, side: f32, stage_w: f32) -> f32 {
+    if stage_w >= STAGE_MIN {
+        let sidebar = sidebar.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        let side = side.clamp(SIDE_MIN, SIDE_MAX);
+        sidebar + side + 2.0 + stage_w
+    } else {
+        SIDEBAR_MIN + SIDE_MIN + 2.0 + stage_w
+    }
+}
+
 impl Controls {
     pub(super) fn set_widths(&mut self, sidebar: f32, side: f32) {
         if sidebar.is_finite() && sidebar > 0.0 {
@@ -94,6 +108,11 @@ impl LiveCore {
 
     pub(super) fn widths(&self, viewport_w: f32) -> (f32, f32) {
         clamp_pair(self.controls.sidebar_w, self.controls.side_w, viewport_w)
+    }
+
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    pub(crate) fn window_size_for_stage(&self, stage: (f32, f32)) -> (f32, f32) {
+        (window_width_for_stage(self.controls.sidebar_w, self.controls.side_w, stage.0), stage.1)
     }
 
     pub(super) fn sidebar_edge(&self, sidebar_w: f32, viewport: (f32, f32)) -> El {

@@ -186,6 +186,7 @@ fn flags_and_parser_stay_synchronized() {
             "--settle" => (vec!["--snap", "out.png"], None),
             "--at" | "--start" => (vec![], Some("0.5")),
             "--size" => (vec![], Some("800x600")),
+            "--stage" => (vec!["--playground"], Some("840x900")),
             "--scale" => (vec![], Some("2")),
             "--theme" => (vec![], Some("dark")),
             "--scroll-bars" => (vec![], Some("always")),
@@ -393,4 +394,72 @@ fn inspect_socket_flag_parsing_validation_and_gating() {
     };
     assert!(headless.validate().is_err());
     assert!(RELAUNCH_DROPS.contains(&"--inspect-socket"));
+}
+
+#[test]
+fn stage_flag_parsing_validation_and_gating() {
+    use super::args::parse_stage;
+
+    assert_eq!(parse_stage("840x900"), Ok((840.0, 900.0)));
+    assert_eq!(parse_stage("400x300.5"), Ok((400.0, 300.5)));
+    assert_eq!(parse_stage(" 120 x 80 "), Ok((120.0, 80.0)));
+    for bad in ["0x900", "840x0", "-1x900", "NaNx900", "infx900", "840", "axb", "840x900x1", ""] {
+        let err = parse_stage(bad).unwrap_err();
+        assert!(err.contains("--stage is WxH, both above 0"), "{bad}: {err}");
+    }
+
+    let raw = vec_s(&["--playground", "Sheet/Pane", "--stage", "840x900", "--snap", "out.png"]);
+    let (off, extra_off) = Args::parse_process_argv(raw.clone(), false);
+    assert!(off.stage.is_none());
+    assert!(!off.headless());
+    assert_eq!(extra_off, raw, "release builds without tooling ignore --stage");
+
+    let (bare, extra) = Args::try_parse_from(vec_s(&["--playground", "--stage", "840x900"])).unwrap();
+    assert_eq!(bare.stage, Some((840.0, 900.0)));
+    assert!(!bare.headless());
+    assert!(extra.is_empty());
+
+    let (snap, _) = Args::try_parse_from(vec_s(&["--playground", "Sheet/Pane", "--stage", "840x900", "--scale", "2", "--snap", "out.png"])).unwrap();
+    assert_eq!(snap.stage, Some((840.0, 900.0)));
+    assert!(snap.headless());
+
+    let (reordered, _) = Args::try_parse_from(vec_s(&["--stage", "1340x1520", "--playground", "Sheet/Pane", "--stage-only", "--out", "frames"])).unwrap();
+    assert_eq!(reordered.stage, Some((1340.0, 1520.0)));
+    assert!(reordered.stage_only);
+
+    let (whole, _) = Args::try_parse_from(vec_s(&["--playground", "Sheet/Pane", "--stage", "840x900", "--whole-window", "--snap", "out.png"])).unwrap();
+    assert_eq!(whole.stage, Some((840.0, 900.0)));
+    assert!(whole.whole_window);
+
+    let (legacy, _) = Args::try_parse_from(vec_s(&["--playground", "Sheet/Pane", "--size", "1306x900", "--snap", "out.png"])).unwrap();
+    assert_eq!(legacy.size, Some((1306.0, 900.0)));
+    assert!(legacy.stage.is_none());
+
+    let missing_val = Args::try_parse_from(vec_s(&["--playground", "--stage"])).unwrap_err().message();
+    assert!(missing_val.contains("needs a value"), "{missing_val}");
+
+    let bad_val = Args::try_parse_from(vec_s(&["--playground", "--stage", "0x900"])).unwrap_err().message();
+    assert!(bad_val.contains("--stage is WxH"), "{bad_val}");
+
+    let no_pg = Args::try_parse_from(vec_s(&["--stage", "840x900", "--snap", "out.png"])).unwrap_err().message();
+    assert!(no_pg.contains("--stage needs --playground"), "{no_pg}");
+
+    let conflict = Args::try_parse_from(vec_s(&["--playground", "--size", "1306x900", "--stage", "840x900"])).unwrap_err().message();
+    assert!(conflict.contains("--stage conflicts with --size"), "{conflict}");
+
+    assert_eq!(
+        Args { stage: Some((840.0, 900.0)), ..Args::defaults() }.validate(),
+        Err("--stage needs --playground"),
+    );
+    assert_eq!(
+        Args { playground: Some(None), size: Some((1306.0, 900.0)), stage: Some((840.0, 900.0)), ..Args::defaults() }.validate(),
+        Err("--stage conflicts with --size"),
+    );
+    for bad in [(0.0, 100.0), (100.0, 0.0), (-1.0, 100.0), (100.0, -1.0), (f32::NAN, 100.0), (100.0, f32::INFINITY)] {
+        assert_eq!(
+            Args { playground: Some(None), stage: Some(bad), ..Args::defaults() }.validate(),
+            Err("--stage must be finite and above zero"),
+            "{bad:?}",
+        );
+    }
 }

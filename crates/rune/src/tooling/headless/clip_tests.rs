@@ -359,3 +359,131 @@ fn catalog_capture_idle_includes_queued_handle_updates() {
     assert!(win.pending());
     assert!(!window_idle(&win), "a quiet runtime with an undrained handle update is not idle");
 }
+
+#[test]
+fn stage_flag_sizes_hosted_window_around_playground_columns() {
+    let make_app = |widths: Option<(f32, f32)>, enabled: Option<bool>| {
+        let mut a = crate::App::new(spec());
+        if let Some(on) = enabled {
+            let mut pg = crate::Playground::new()
+                .enabled(on)
+                .stage("Delayed", crate::Stage::Fill);
+            if let Some((sb, sd)) = widths {
+                pg = pg.widths(move || (sb, sd), |_, _| {});
+            }
+            a = a.playground(pg);
+        }
+        a
+    };
+    let host = |app, options, cli: &[&str], selected: bool, apply_scene: bool, scale: f32| {
+        let parsed = args(cli);
+        let mut win = super::super::windows::HostedWindow::from_app(
+            "main".into(), app, options, None, false, &parsed,
+            selected, apply_scene, scale, true, super::super::HeadlessWake::default(),
+        ).unwrap();
+        win.app.frame(0.0);
+        (win, parsed)
+    };
+    let stage_rect = |win: &super::super::windows::HostedWindow| {
+        win.app.rt().elements().into_iter()
+            .find(|e| !e.exiting && e.key.as_deref().is_some_and(crate::playground::is_stage))
+            .expect("stage element")
+            .rect
+    };
+
+    // Default column widths (200 + 264 + 2 = 466 pt): 840x900 stage -> 1306x900 window, 1680x1800 px at 2x.
+    let (win, a) = host(
+        make_app(None, Some(true)),
+        Default::default(),
+        &["--playground", "Test/Delayed", "--stage", "840x900", "--scale", "2", "--snap", "out.png"],
+        true, true, 2.0,
+    );
+    assert_eq!(win.size, (1306.0, 900.0));
+    assert_eq!(stage_rect(&win), [201.0, 0.0, 840.0, 900.0]);
+    assert_eq!(crop::snap_rect(win.app.rt(), &a, 2.0, (2612, 1800)).unwrap(), Some([402, 0, 1680, 1800]));
+
+    // --stage-only frames crop to the exact 840x900 stage as well.
+    let (win, a) = host(
+        make_app(None, Some(true)),
+        Default::default(),
+        &["--playground", "Test/Delayed", "--stage", "840x900", "--scale", "2", "--stage-only", "--out", "frames"],
+        true, true, 2.0,
+    );
+    assert_eq!(win.size, (1306.0, 900.0));
+    assert_eq!(crop::clip_rect(win.app.rt(), &a, 2.0, (2612, 1800)).unwrap(), Some([402, 0, 1680, 1800]));
+
+    // --whole-window keeps the resized window uncropped while the stage inside is still 840x900.
+    let (win, a) = host(
+        make_app(None, Some(true)),
+        Default::default(),
+        &["--playground", "Test/Delayed", "--stage", "840x900", "--scale", "2", "--whole-window", "--snap", "out.png"],
+        true, true, 2.0,
+    );
+    assert_eq!(win.size, (1306.0, 900.0));
+    assert_eq!(stage_rect(&win), [201.0, 0.0, 840.0, 900.0]);
+    assert_eq!(crop::snap_rect(win.app.rt(), &a, 2.0, (2612, 1800)).unwrap(), None);
+
+    // Custom Playground::widths (240 + 310 + 2 = 552 pt): stage stays 840x900 (1680x1800 px at 2x).
+    let (win, a) = host(
+        make_app(Some((240.0, 310.0)), Some(true)),
+        Default::default(),
+        &["--playground", "Test/Delayed", "--stage", "840x900", "--scale", "2", "--snap", "out.png"],
+        true, true, 2.0,
+    );
+    assert_eq!(win.size, (1392.0, 900.0));
+    assert_eq!(stage_rect(&win), [241.0, 0.0, 840.0, 900.0]);
+    assert_eq!(crop::snap_rect(win.app.rt(), &a, 2.0, (2784, 1800)).unwrap(), Some([482, 0, 1680, 1800]));
+
+    // Narrow stage (< STAGE_MIN = 200 pt): columns clamp to (150, 180) and stage stays exact 120x200.
+    let (win, a) = host(
+        make_app(Some((240.0, 310.0)), Some(true)),
+        Default::default(),
+        &["--playground", "Test/Delayed", "--stage", "120x200", "--scale", "2", "--snap", "out.png"],
+        true, true, 2.0,
+    );
+    assert_eq!(win.size, (452.0, 200.0));
+    assert_eq!(stage_rect(&win), [151.0, 0.0, 120.0, 200.0]);
+    assert_eq!(crop::snap_rect(win.app.rt(), &a, 2.0, (904, 400)).unwrap(), Some([302, 0, 240, 400]));
+
+    // --stage overrides WindowOptions::physical_size, matching --size.
+    let opts = crate::WindowOptions { physical_size: Some((1000, 1000)), ..Default::default() };
+    let (win, _) = host(
+        make_app(None, Some(true)),
+        opts,
+        &["--playground", "Test/Delayed", "--stage", "840x900", "--scale", "2", "--snap", "out.png"],
+        true, true, 2.0,
+    );
+    assert_eq!(win.size, (1306.0, 900.0));
+
+    // Absent and disabled playgrounds keep the window's own size.
+    for enabled in [None, Some(false)] {
+        let (win, _) = host(
+            make_app(None, enabled),
+            Default::default(),
+            &["--playground", "Test/Delayed", "--stage", "840x900", "--snap", "out.png"],
+            true, true, 2.0,
+        );
+        assert_eq!(win.size, (600.0, 160.0));
+    }
+
+    // Non-selected and non-scene windows do not inherit --stage.
+    for (selected, apply_scene) in [(false, true), (true, false), (false, false)] {
+        let (win, _) = host(
+            make_app(None, Some(true)),
+            Default::default(),
+            &["--playground", "Test/Delayed", "--stage", "840x900", "--snap", "out.png"],
+            selected, apply_scene, 2.0,
+        );
+        assert_eq!(win.size, (600.0, 160.0));
+    }
+
+    // Legacy --size remains backward-compatible.
+    let (win, a) = host(
+        make_app(None, Some(true)),
+        Default::default(),
+        &["--playground", "Test/Delayed", "--size", "1306x900", "--scale", "2", "--snap", "out.png"],
+        true, true, 2.0,
+    );
+    assert_eq!(win.size, (1306.0, 900.0));
+    assert_eq!(crop::snap_rect(win.app.rt(), &a, 2.0, (2612, 1800)).unwrap(), Some([402, 0, 1680, 1800]));
+}

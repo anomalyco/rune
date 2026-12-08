@@ -219,7 +219,7 @@ impl Windows {
                     continue;
                 };
                 let mut args = self.args.clone();
-                (args.scene, args.size) = (None, None);
+                (args.scene, args.size, args.stage) = (None, None, None);
                 let mut overlays = Vec::new();
                 let mut on_displays = Vec::new();
                 #[cfg(all(debug_assertions, not(target_os = "android")))]

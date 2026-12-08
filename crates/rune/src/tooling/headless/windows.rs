@@ -98,13 +98,9 @@ pub(crate) struct HostedWindow {
 
 fn inherited_headless_args(args: &Args, selected: bool, apply_scene: bool) -> Args {
     let mut inherited = args.clone();
-    if !selected {
-        inherited.size = None;
-    }
+    if !selected { (inherited.size, inherited.stage) = (None, None); }
     if !apply_scene {
-        inherited.scene = None;
-        inherited.playground = None;
-        inherited.variant = None;
+        (inherited.scene, inherited.playground, inherited.variant, inherited.stage) = (None, None, None, None);
     }
     inherited
 }
@@ -153,7 +149,7 @@ impl HostedWindow {
         wake: HeadlessWake,
     ) -> Result<Self, crate::tooling::StartError> {
         let own = app.try_resolve_args(inherited_headless_args(args, selected, apply_scene))?;
-        let size = if selected {
+        let mut size = if selected {
             own.size.or_else(|| options.physical_size.map(|(w, h)| (w as f32 / scale, h as f32 / scale))).unwrap_or(app.spec.size)
         } else {
             options.physical_size.map(|(w, h)| (w as f32 / scale, h as f32 / scale)).unwrap_or(app.spec.size)
@@ -194,6 +190,10 @@ impl HostedWindow {
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false)
                 .map_err(crate::tooling::StartError::Headless)?;
+        }
+        if selected && own.playground.is_some() && let Some(stage) = own.stage && let Some(window) = crate::playground::window_size_for_stage(&rt, stage) {
+            size = window;
+            rt.set_viewport(size, scale);
         }
         let shared_core = shared.core.clone();
         let shortcuts_core = shared.shortcuts.core.clone();

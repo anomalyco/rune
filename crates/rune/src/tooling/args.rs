@@ -12,6 +12,8 @@ pub struct Args {
     pub scene: Option<String>,
     pub at: Option<f64>,
     pub size: Option<(f32, f32)>,
+    /// `--stage WxH`: playground stage size in points; sizes the window around its columns.
+    pub(crate) stage: Option<(f32, f32)>,
     pub scale: Option<f32>,
     pub theme: Option<String>,
     pub scroll_bars: Option<crate::ScrollBars>,
@@ -249,6 +251,7 @@ impl Args {
                     a.at = if a.at_mark.is_none() { Some(num_val(&v)?) } else { None };
                 }
                 Some(FlagId::Size) => a.size = Some(parse_size(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Stage) => a.stage = Some(parse_stage(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Theme) => a.theme = Some(val(&mut i)?),
                 Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)?).map_err(StartError::Headless)?),
@@ -342,6 +345,11 @@ impl Args {
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.variant.is_some() && self.playground.is_none() { return Err("--variant needs --playground"); }
+        if self.stage.is_some() && self.playground.is_none() { return Err("--stage needs --playground"); }
+        if self.stage.is_some() && self.size.is_some() { return Err("--stage conflicts with --size"); }
+        if self.stage.is_some_and(|(w, h)| !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0) {
+            return Err("--stage must be finite and above zero");
+        }
         let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some();
         let frame_range = self.frames.is_some() || self.duration.is_some() || self.until_idle.is_some() || self.max_duration.is_some();
         let crop_target = pixels || frame_range;
@@ -481,10 +489,19 @@ pub(crate) fn parse_tree_at(v: &str) -> Result<Vec<TreeTime>, String> {
     Ok(out)
 }
 
+fn parse_dimensions(flag: &str, v: &str) -> Result<(f32, f32), String> {
+    v.split_once('x').and_then(|(w, h)| Some((positive(w)?, positive(h)?)))
+        .ok_or_else(|| format!("{flag} is WxH, both above 0: {v}"))
+}
+
 /// `--size WxH`, in points.
 pub(crate) fn parse_size(v: &str) -> Result<(f32, f32), String> {
-    v.split_once('x').and_then(|(w, h)| Some((positive(w)?, positive(h)?)))
-        .ok_or_else(|| format!("--size is WxH, both above 0: {v}"))
+    parse_dimensions("--size", v)
+}
+
+/// `--stage WxH`, in points.
+pub(crate) fn parse_stage(v: &str) -> Result<(f32, f32), String> {
+    parse_dimensions("--stage", v)
 }
 
 pub(crate) fn parse_scale(v: &str) -> Result<f32, String> {
