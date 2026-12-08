@@ -157,6 +157,7 @@ pub use backdrop_blur::MAX_BACKDROP_BLURS;
 pub use device::Gpu;
 pub use device::prewarm_gpu;
 pub use device::prewarm_gpu_on;
+pub use device::set_gpu_experimental_features;
 pub use device::set_gpu_limits;
 pub use device::set_gpu_memory_policy;
 pub use device::set_gpu_power_preference;

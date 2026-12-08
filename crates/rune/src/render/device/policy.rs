@@ -1,5 +1,6 @@
-//! Startup GPU prewarm and process-wide policy setters (`prewarm_gpu`, `set_gpu_memory_policy`,
-//! `set_gpu_limits`, `set_gpu_power_preference`).
+//! Startup GPU prewarm and process-wide policy setters (`prewarm_gpu`,
+//! `set_gpu_experimental_features`, `set_gpu_memory_policy`, `set_gpu_limits`,
+//! `set_gpu_power_preference`).
 
 use super::super::prewarm;
 
@@ -190,8 +191,56 @@ pub(crate) fn shutdown_prewarm() -> super::super::warm_machine::ShutdownOutcome 
     prewarm::shutdown(super::super::warm_machine::SHUTDOWN_TIMEOUT)
 }
 
+/// Opts in (or back out) of forwarding wgpu's experimental features (`EXPERIMENTAL_*` flags in
+/// [`wgpu::Features::all_experimental_mask`], such as `EXPERIMENTAL_RAY_QUERY` and
+/// `EXPERIMENTAL_MESH_SHADER`) when creating GPU devices from now on, process-wide.
+///
+/// Defaults to [`wgpu::ExperimentalFeatures::disabled`]: without opting in, experimental bits
+/// returned from [`crate::Compositor::features`] (or passed to [`crate::render::Gpu::try_with_features`])
+/// are stripped from `required_features` so device creation still succeeds without them.
+/// Enabling requires passing a token created via `unsafe { wgpu::ExperimentalFeatures::enabled() }`,
+/// acknowledging wgpu's experimental feature safety contract (potential UB-containing bugs in
+/// experimental APIs). Even when enabled, an experimental feature is only requested when both the
+/// compositor asks for it and the adapter advertises it; pair with [`set_gpu_limits`] to raise
+/// feature-gated limits (such as `max_blas_primitive_count`).
+///
+/// Call before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
+/// [`crate::App::run`] (or use [`crate::App::gpu_experimental_features`]). Changing the enabled
+/// state restarts (macOS) or discards (Windows/Linux) any prewarmed or parked GPU; live devices
+/// keep their existing features, while devices recreated after loss follow the active token.
+///
+/// # Example
+///
+/// ```no_run
+/// // SAFETY: Caller accepts wgpu's experimental feature safety contract.
+/// rune::set_gpu_experimental_features(unsafe { rune::wgpu::ExperimentalFeatures::enabled() });
+/// ```
+pub fn set_gpu_experimental_features(features: wgpu::ExperimentalFeatures) {
+    apply_gpu_experimental_features(
+        features,
+        crate::gpu::experimental::choose,
+        invalidate_prewarm_for_policy,
+    );
+}
+
+/// Updates the experimental feature token before invalidating any prewarmed or parked GPU so a
+/// restarted thread always reads the new setting.
+pub(in crate::render) fn apply_gpu_experimental_features(
+    features: wgpu::ExperimentalFeatures,
+    choose: impl FnOnce(wgpu::ExperimentalFeatures) -> bool,
+    invalidate: impl FnOnce(),
+) {
+    if choose(features) {
+        invalidate();
+    }
+}
+
 /// Re-opens a cleanly drained warm-up slot when a new event loop starts in the same process.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reopen_prewarm() {
     prewarm::reopen();
 }
+
+#[cfg(test)]
+#[path = "experimental_tests.rs"]
+mod experimental_tests;

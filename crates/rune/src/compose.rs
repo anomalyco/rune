@@ -49,11 +49,13 @@ pub use crate::runtime::ScaledPaint;
 pub trait Compositor<S: 'static>: 'static {
     /// Device features to request when the adapter has them (e.g. `TIMESTAMP_QUERY`).
     /// `IMMEDIATES` also raises `max_immediate_size` to the adapter's (4 KB on Metal): per-draw
-    /// values set with `RenderPass::set_immediates` travel inside the pass, where a uniform
-    /// written through the queue or `Frame::write_buffer` costs the frame another command buffer.
-    fn features(&self) -> wgpu::Features {
-        wgpu::Features::empty()
-    }
+    /// values set with `RenderPass::set_immediates` travel inside the pass without another command
+    /// buffer. Experimental bits (`wgpu::Features::all_experimental_mask()`, e.g.
+    /// `EXPERIMENTAL_RAY_QUERY`) are dropped unless the app opts in via
+    /// [`crate::App::gpu_experimental_features`] or [`crate::set_gpu_experimental_features`] with
+    /// `unsafe { wgpu::ExperimentalFeatures::enabled() }`; always check `f.device.features()`, and
+    /// raise feature-gated limits with [`crate::App::gpu_limits`].
+    fn features(&self) -> wgpu::Features { wgpu::Features::empty() }
 
     /// Draws the frame into `f.target`. Runs after `Runtime::frame` built the instances, in the
     /// window and headless alike. Nothing has been recorded yet; `El::pixels` images are uploaded.
@@ -106,9 +108,7 @@ pub trait Compositor<S: 'static>: 'static {
     /// true while waiting: wait on a worker with a [`GpuHandle`] (`Queue::on_submitted_work_done`
     /// and `Device::poll`), then wake the window once with the app's `Waker` (`AppSpec::setup`)
     /// or `AppHandle::wake`, so it stays idle meanwhile.
-    fn animating(&self) -> bool {
-        false
-    }
+    fn animating(&self) -> bool { false }
 
     /// Whether the last frame drew anything of the compositor's own, besides `Frame::draw_ui`.
     /// False lets the window treat it as Rune's default frame: a due timer whose frame would
@@ -122,9 +122,7 @@ pub trait Compositor<S: 'static>: 'static {
     /// Compositors returning `false` should either trigger custom passes via `El::effect` or
     /// `El::mark`, or scope custom render passes and attachments to `(0, 0)..Frame::size`;
     /// otherwise keep the default `true`.
-    fn draws_own(&self) -> bool {
-        true
-    }
+    fn draws_own(&self) -> bool { true }
 
     /// Opts in to partial frames: a frame where only small regions change redraws only them into
     /// the frame the window keeps, and on Windows presents only them, as a window without a

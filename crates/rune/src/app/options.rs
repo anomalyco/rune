@@ -617,6 +617,20 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Opts in (or out) of wgpu experimental features (`EXPERIMENTAL_*`) for devices created from
+    /// here on, process-wide (see [`crate::set_gpu_experimental_features`]). Defaults to disabled,
+    /// stripping [`wgpu::Features::all_experimental_mask`] so `request_device` never fails; enable
+    /// with `unsafe { wgpu::ExperimentalFeatures::enabled() }` (accepting wgpu's safety contract).
+    /// ```no_run
+    /// use rune::{App, AppSpec, el, wgpu};
+    /// // SAFETY: Caller accepts wgpu's experimental feature safety contract.
+    /// App::new(AppSpec::new("Ray", (640.0, 480.0), || (), |_, _| el())).gpu_experimental_features(unsafe { wgpu::ExperimentalFeatures::enabled() }).run();
+    /// ```
+    pub fn gpu_experimental_features(self, features: wgpu::ExperimentalFeatures) -> Self {
+        crate::render::set_gpu_experimental_features(features);
+        self
+    }
+
     /// Sets how many idle worker threads Rune's shared native task pool keeps alive indefinitely
     /// (default `2`).
     ///

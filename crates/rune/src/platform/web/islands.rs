@@ -304,7 +304,7 @@ impl IslandManager {
             }
             let pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>> = Rc::default();
             if let Some(shared_gpu) = shared_webgpu.as_ref()
-                && pending.compositor_features.is_empty()
+                && crate::gpu::experimental::filter(pending.compositor_features).is_empty()
             {
                 *pending_gpu.borrow_mut() = Some(share_webgpu_canvas(shared_gpu, &canvas));
             } else {
