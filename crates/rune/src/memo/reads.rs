@@ -69,7 +69,7 @@ impl Seen {
 }
 
 /// Each cell once, at the latest version a frame recorded for it.
-pub(super) fn dedup_states(states: &mut Vec<(u32, u64)>) {
+pub(super) fn dedup_states(states: &mut Vec<(u64, u64)>) {
     if states.len() < 2 || states.windows(2).all(|w| w[0].0 < w[1].0) {
         return;
     }
@@ -94,7 +94,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
 }
 
 /// Appends `cx` and `states` reads to the innermost building memo/region frame, if any.
-pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u32, u64)], deferred: &[super::deferred::Deferred]) {
+pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u64, u64)], deferred: &[super::deferred::Deferred]) {
     let Some(frame) = frames.last_mut() else { return };
     if !states.is_empty() {
         frame.states.extend_from_slice(states);
@@ -279,7 +279,7 @@ fn record(read: impl FnOnce() -> Read) {
 #[derive(Default, Clone)]
 pub(crate) struct Reads {
     pub(super) cx: Vec<Read>,
-    pub(super) states: Vec<(u32, u64)>,
+    pub(super) states: Vec<(u64, u64)>,
     pub(super) deferred: Vec<super::deferred::Deferred>,
 }
 
@@ -296,7 +296,7 @@ impl Reads {
     }
 
     pub(super) fn holds(&self, seen: Option<&Seen>) -> bool {
-        crate::tracked::all_hold(&self.states)
+        crate::tracked::all_hold_generational(&self.states)
             && seen.is_none_or(|s| self.cx.iter().all(|r| s.holds(r)))
             && self.deferred.iter().all(|r| r.holds(seen))
     }
@@ -321,7 +321,7 @@ fn begin_recording() -> bool {
     SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|s| !s.verifying).map(|s| s.reads.push(Reads::default())).is_some())
 }
 
-fn end_recording(framed: bool, states: Vec<(u32, u64)>) -> Reads {
+fn end_recording(framed: bool, states: Vec<(u64, u64)>) -> Reads {
     let mut reads = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|_| framed).and_then(|s| s.reads.pop())).unwrap_or_default();
     reads.states.extend(states);
     dedup_states(&mut reads.states);
@@ -341,7 +341,7 @@ pub(crate) fn recording_with<R>(tracked: bool, f: impl FnOnce() -> R) -> (R, Rea
     let tracked_scope = tracked.then(crate::tracked::ReadScope::new);
     let paused = (!tracked).then(crate::tracked::Paused::new);
     let out = f();
-    let states = tracked_scope.map(|s| s.finish()).unwrap_or_default();
+    let states = tracked_scope.map(|s| s.finish_generational()).unwrap_or_default();
     drop(paused);
     (out, scope.finish(states))
 }
@@ -349,7 +349,7 @@ pub(crate) fn recording_with<R>(tracked: bool, f: impl FnOnce() -> R) -> (R, Rea
 struct Recording(bool);
 
 impl Recording {
-    fn finish(mut self, states: Vec<(u32, u64)>) -> Reads {
+    fn finish(mut self, states: Vec<(u64, u64)>) -> Reads {
         end_recording(std::mem::take(&mut self.0), states)
     }
 }

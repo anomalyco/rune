@@ -166,3 +166,83 @@ fn derived_replacement_drops_old_value_after_releasing_borrow() {
     cache.get_or_compute(1, || Value(None));
     assert!(dropped.get());
 }
+#[test]
+fn derived_get_eq_inside_region_reuses_rc_and_never_pins_stale() {
+    let parity = Derived::new();
+    let mut input = Tracked::new(2u32);
+    let mut cache = MemoCache::default();
+    let mut first_rc: Option<Rc<bool>> = None;
+
+    let guard = scope(cache);
+    region("derived-eq", || {
+        let even = parity.get_eq(|| (*input).is_multiple_of(2));
+        first_rc = Some(even.clone());
+        el().w(if *even { 10.0 } else { 20.0 })
+    });
+    cache = guard.finish().0;
+    assert_eq!(cache.builds, 1);
+
+    // Same parity: outer region still rebuilds because upstream reads are forwarded soundly,
+    // while `Derived::get_eq` reuses the original `Rc<bool>` allocation.
+    *input = 4;
+    let mut reused = false;
+    let guard = scope(cache);
+    region("derived-eq", || {
+        let even = parity.get_eq(|| (*input).is_multiple_of(2));
+        reused = Rc::ptr_eq(first_rc.as_ref().unwrap(), &even);
+        el().w(if *even { 10.0 } else { 20.0 })
+    });
+    cache = guard.finish().0;
+    assert_eq!(cache.builds, 2);
+    assert!(reused, "equal recompute inside region reuses existing Rc");
+
+    // Flipping parity updates the region instead of pinning to stale `true`.
+    *input = 5;
+    let mut saw_even = true;
+    let guard = scope(cache);
+    region("derived-eq", || {
+        let even = parity.get_eq(|| (*input).is_multiple_of(2));
+        saw_even = *even;
+        el().w(if *even { 10.0 } else { 20.0 })
+    });
+    cache = guard.finish().0;
+    assert_eq!(cache.builds, 3);
+    assert!(!saw_even);
+    assert!(!region_warnings().iter().any(|w| w.contains("derived-eq")));
+}
+
+#[test]
+fn region_invalidates_when_dropped_tracked_slot_is_reused() {
+    std::thread::spawn(|| {
+        let mut cell = Some(Tracked::new(10u32));
+        let old_id = Tracked::id(cell.as_ref().unwrap());
+        let old_tok = Tracked::token(cell.as_ref().unwrap());
+        let mut cache = MemoCache::default();
+
+        let guard = scope(cache);
+        region("aba-region", || el().w(**cell.as_ref().unwrap() as f32));
+        cache = guard.finish().0;
+        assert_eq!(cache.builds, 1);
+
+        // Drop and immediately allocate a replacement on the same thread: reuses the internal
+        // slab slot via LOCAL_FREE while issuing a fresh never-reused Tracked::id and token.
+        drop(cell.take());
+        let replacement = Tracked::new(10u32);
+        assert_ne!(Tracked::id(&replacement), old_id);
+        assert_ne!(Tracked::token(&replacement), old_tok);
+        cell = Some(replacement);
+
+        let guard = scope(cache);
+        region("aba-region", || el().w(**cell.as_ref().unwrap() as f32));
+        cache = guard.finish().0;
+        assert_eq!(cache.builds, 2, "recycled slot generation mismatch must invalidate region");
+
+        // Next frame hits cache cleanly with the replacement cell's generation.
+        let guard = scope(cache);
+        region("aba-region", || el().w(**cell.as_ref().unwrap() as f32));
+        cache = guard.finish().0;
+        assert_eq!(cache.builds, 2, "live replacement cell caches normally");
+    })
+    .join()
+    .expect("region ABA thread panicked");
+}
