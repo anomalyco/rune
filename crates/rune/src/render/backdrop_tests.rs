@@ -460,13 +460,32 @@ fn main_pass_backdrop_skips_rgba16float_after_isolated_layer_runs() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let main_fmt = wgpu::TextureFormat::Bgra8Unorm;
-    let mut renderer = Renderer::new(device, main_fmt);
-    let layer_fmt = renderer.layer_format();
-    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8Unorm);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let size = (256, 128);
 
-    // Frame 1: an isolated opacity layer populates `renderer.extra` with `layer_fmt` (`Rgba8Unorm`).
+    // Default aligned Bgra8Unorm (srgb_blend = true) reuses main_fmt for layers with zero extra
+    // uber pipeline and shares a single pooled backdrop copy across root and layer blurs.
+    let mut aligned = Renderer::new(device, main_fmt);
+    assert_eq!(aligned.layer_format(), main_fmt);
+    let aligned_mixed = [
+        Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        rect([0.0, 0.0, 64.0, 64.0], [1.0, 0.0, 0.0, 1.0]),
+        blur([8.0, 8.0, 32.0, 32.0], 8.0),
+        Instance::end_layer(),
+        blur([100.0, 20.0, 64.0, 32.0], 8.0),
+    ];
+    aligned.prepare(device, queue, &mut text.atlas, &aligned_mixed, size);
+    assert!(aligned.extra.is_empty(), "aligned Bgra8Unorm must not add an extra uber pipeline");
+    assert_eq!(aligned.backdrops.len(), 1, "root and layer blurs share one Bgra8Unorm backdrop copy");
+    assert_eq!(aligned.backdrops[0].format, main_fmt);
+
+    // Distinct layer format (mismatched linear override: Bgra8Unorm -> Rgba8UnormSrgb).
+    let mut renderer = Renderer::new(device, main_fmt);
+    renderer.set_srgb_blend(false);
+    let layer_fmt = renderer.layer_format();
+    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8UnormSrgb);
+
+    // Frame 1: an isolated opacity layer populates `renderer.extra` with `layer_fmt` (`Rgba8UnormSrgb`).
     let iso = [
         Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
         rect([0.0, 0.0, 64.0, 64.0], [1.0, 0.0, 0.0, 1.0]),
@@ -510,7 +529,10 @@ fn layer_backdrop_and_pyramid_shrink_and_release_when_unused() {
     let (device, queue) = (&gpu.device, &gpu.queue);
     let main_fmt = wgpu::TextureFormat::Bgra8Unorm;
     let mut renderer = Renderer::new(device, main_fmt);
+    // Mismatched linear override keeps layer_format (Rgba8UnormSrgb) distinct from Bgra8Unorm.
+    renderer.set_srgb_blend(false);
     let layer_fmt = renderer.layer_format();
+    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8UnormSrgb);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let images = crate::pixels::ImageAtlas::default();
     let size = (1024, 768);
@@ -575,10 +597,12 @@ fn explicit_add_format_rgba16float_keeps_main_pass_backdrop() {
     );
     assert!(renderer.backdrops.iter().any(|b| b.format == OFFSCREEN_FORMAT));
 
-    // Also exercise explicit add_format matching an SDR layer_format (Bgra8Unorm -> Rgba8Unorm).
+    // Also exercise explicit add_format matching a distinct SDR layer_format
+    // (mismatched linear override: Bgra8Unorm -> Rgba8UnormSrgb).
     let mut sdr = Renderer::new(device, wgpu::TextureFormat::Bgra8Unorm);
+    sdr.set_srgb_blend(false);
     let sdr_layer = sdr.layer_format();
-    assert_eq!(sdr_layer, wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(sdr_layer, wgpu::TextureFormat::Rgba8UnormSrgb);
     sdr.add_format(device, sdr_layer);
     sdr.prepare(device, queue, &mut text.atlas, &[slot], size);
     assert!(
@@ -592,9 +616,13 @@ fn explicit_add_format_rgba16float_keeps_main_pass_backdrop() {
 fn format_change_seeds_active_backdrop_and_ignores_idle_cooldown() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
-    let main_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    // Keep main_fmt (Bgra8UnormSrgb), layer_fmt (Rgba8Unorm via srgb_blend override),
+    // seeded OFFSCREEN_FORMAT_LINEAR (Rgba8UnormSrgb), and idle-ignored Bgra8Unorm all distinct.
+    let main_fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
     let mut renderer = Renderer::new(device, main_fmt);
+    renderer.set_srgb_blend(true);
     let layer_fmt = renderer.layer_format();
+    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8Unorm);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let size = (1024, 768);
 
@@ -627,7 +655,7 @@ fn format_change_seeds_active_backdrop_and_ignores_idle_cooldown() {
     let plain = [rect([0.0, 0.0, 64.0, 64.0], [1.0; 4])];
     renderer.prepare(device, queue, &mut text.atlas, &plain, size);
     let count_before = renderer.backdrops.len();
-    renderer.add_format(device, wgpu::TextureFormat::Bgra8UnormSrgb);
+    renderer.add_format(device, wgpu::TextureFormat::Bgra8Unorm);
     assert_eq!(renderer.backdrops.len(), count_before, "idle cooldown must not seed new backdrop formats");
-    assert!(!renderer.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8UnormSrgb));
+    assert!(!renderer.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8Unorm));
 }

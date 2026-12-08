@@ -424,8 +424,11 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
         eprintln!("rune: could not rebuild the renderer pipeline for a blend switch: {error}");
         return false;
     }
+    let mid_layer_fmt = renderer.layer_format();
     renderer.set_srgb_blend(rt.srgb_blend());
-    if renderer.layer_format() != old_layer_fmt && !rt.text.atlas.resident_caches.is_empty() {
+    if (mid_layer_fmt != old_layer_fmt || renderer.layer_format() != old_layer_fmt)
+        && !rt.text.atlas.resident_caches.is_empty()
+    {
         rt.text.atlas.resident_caches.clear();
         rt.invalidate();
     }
@@ -441,8 +444,11 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
 pub(crate) fn rebuild_renderer_core(device: &wgpu::Device, renderer: &mut Renderer, target: wgpu::TextureFormat, rt: &mut RuntimeCore) {
     let old_layer_fmt = renderer.layer_format();
     renderer.set_format(device, target);
+    let mid_layer_fmt = renderer.layer_format();
     renderer.set_srgb_blend(rt.srgb_blend());
-    if renderer.layer_format() != old_layer_fmt && !rt.text.atlas.resident_caches.is_empty() {
+    if (mid_layer_fmt != old_layer_fmt || renderer.layer_format() != old_layer_fmt)
+        && !rt.text.atlas.resident_caches.is_empty()
+    {
         rt.text.atlas.resident_caches.clear();
         rt.invalidate();
     }
