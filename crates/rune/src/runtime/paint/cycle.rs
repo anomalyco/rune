@@ -22,8 +22,8 @@ pub(in crate::runtime) struct CyclePaint {
     pub(super) slide_glyphs: Vec<([f32; 4], bool)>,
     pub(super) slide_poses: Vec<super::slide::SlidePose>,
     pub(in crate::runtime::paint) icons: Vec<IconSlot>,
-    pub(super) track_slots: Vec<fast::OpacityTrackSlot>,
-    pub(super) scrolls: Vec<scroll::ScrollSlot>,
+    track_slots: Vec<fast::OpacityTrackSlot>,
+    scrolls: Vec<scroll::ScrollSlot>,
     mixed: bool,
     /// The node paint last reached, and how many instances it had drawn by then.
     pub(super) opened: (usize, usize),
@@ -32,7 +32,7 @@ pub(in crate::runtime) struct CyclePaint {
     /// The isolated opacity-cycle subtree whose `KIND_LAYER` is currently open.
     pub(super) open_cycle: Option<OpenCycle>,
     /// The isolated `prop::OPACITY` track / direct-live subtree whose `KIND_LAYER` is open.
-    pub(super) open_track: Option<fast::OpenTrackLayer>,
+    open_track: Option<fast::OpenTrackLayer>,
     /// Why this paint recorded no window, rotation, or cycle slot for a loop it drew, if it didn't.
     pub(super) missed: Option<&'static str>,
     /// What the last step would have drawn, while `RUNE_LOOP_CHECK=1` runs ordinary frames instead.

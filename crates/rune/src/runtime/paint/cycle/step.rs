@@ -87,7 +87,8 @@ impl RuntimeCore {
         let has_scroll_slots = !keep.scrolls.is_empty();
         let has_tracks = (self.motion.anim_sources & AnimSource::TRACKS) != 0 || self.scene.store().running();
         let external_live_wake = self.frame.live.waker().visible_pending();
-        let has_live = !external_live_wake && self.frame.live.dirty() && (self.motion.anim_sources & AnimSource::LIVE) != 0;
+        let live_src = (self.motion.anim_sources & AnimSource::LIVE) != 0;
+        let has_live = !external_live_wake && self.frame.live.dirty() && live_src;
         let has_scroll = (self.motion.anim_sources & AnimSource::SCROLL) != 0;
         let max_dt = if !self.animating && let Some(step) = self.ambient {
             f64::from(step) + crate::frame::clock::MAX_GAP
@@ -98,7 +99,7 @@ impl RuntimeCore {
             Some("a live value") if has_live && has_live_slots => self.waiting_work_after_live(),
             other => other,
         };
-        let why = if !has_loops && !has_icons && !has_tracks && !has_live && !has_scroll { "no loop" }
+        let why = if !has_loops && !has_icons && !has_tracks && !live_src && !has_scroll { "no loop" }
             else if has_loops && loops != self.motion.loops_len() { self.loop_refusal() }
             else if keep.mixed || keep.generation != self.commit.commits { "other motion or a commit" }
             else if (self.wall_start.is_none() && !virtual_check) || self.reduced_motion || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
@@ -116,13 +117,14 @@ impl RuntimeCore {
         if has_track_slots { allowed |= AnimSource::TRACKS; }
         if has_live_slots && has_live { allowed |= AnimSource::LIVE; }
         if has_scroll_slots { allowed |= AnimSource::SCROLL; }
-        if self.animating && (self.motion.anim_sources & !allowed) != 0 {
+        let disallowed = self.motion.anim_sources & !allowed;
+        if self.animating && disallowed != 0 {
             let other = [(AnimSource::TRACKS, "motion: a track"), (AnimSource::GROWTH, "motion: growth"), (AnimSource::SCROLL, "motion: a scroll"),
                 (AnimSource::REVEAL, "motion: a reveal"), (AnimSource::LIVE, "motion: a live value"), (AnimSource::TEXT_FILL, "motion: text filling"),
                 (AnimSource::VIRTUAL_FILL, "motion: a list filling"), (AnimSource::SCALE_SETTLE, "motion: a scale settling"),
                 (AnimSource::VIDEO, "motion: a video"), (AnimSource::TEXT_FLIGHT, "motion: a text flight"),
                 (AnimSource::ICON_ANIM, "motion: an animated icon"), (AnimSource::SHADER_CLOCK, "motion: a shader clock"), (AnimSource::CARET_PULSE, "motion: a pulsing caret")];
-            return Err(other.iter().find(|(bit, _)| self.motion.anim_sources & bit != 0).map_or("motion: unknown", |o| o.1));
+            return Err(other.iter().find(|(bit, _)| disallowed & bit != 0).map_or("motion: unknown", |o| o.1));
         }
         if !self.animating && !due { return Err("no loop due"); }
         if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && self.ambient.is_none()) { return Err("a slot moved"); }
