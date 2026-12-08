@@ -411,6 +411,7 @@ pub use platform::desktop_settings::DesktopSettingWatch;
 pub use platform::desktop_settings::desktop_setting;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub use platform::embed;
+pub use platform::idle_inhibit::{KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported};
 #[cfg(target_os = "ios")]
 pub use platform::ios;
 pub use platform::languages::system_languages;

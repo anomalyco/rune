@@ -386,6 +386,9 @@ impl<S: 'static> App<S> {
     /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, and web uses the Screen Wake Lock
     /// API (`navigator.wakeLock`). Fails soft if the platform manager is unavailable.
     ///
+    /// To inhibit **system** sleep without keeping the display lit—or while windows are hidden,
+    /// minimized, or closed—use [`KeepAwakeGuard::system`](crate::KeepAwakeGuard::system).
+    ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};
     ///
