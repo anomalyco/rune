@@ -121,8 +121,10 @@ impl Host {
         }
     }
 
-    /// Synchronizes the window's OS system backdrop and updates `Cx::window_backdrop()`.
-    /// When `WindowBackdrop::None` has never been activated on this `HWND`, makes zero DWM calls.
+    /// Synchronizes the window's OS system backdrop and Windows non-client rendering policy, and
+    /// updates `Cx::window_backdrop()`. Decorated, opaque, own-frame (`CustomFrame`), shadowed
+    /// (`undecorated_shadow(true)`), and CPU-painted windows with `WindowBackdrop::None` make zero
+    /// DWM calls.
     pub(in crate::window) fn sync_window_backdrop(&mut self, force_reapply: bool) {
         #[cfg(target_os = "windows")]
         {
@@ -139,6 +141,9 @@ impl Host {
                 crate::render::Gpu::dx12_swapchain_kind()
             };
             let transparent = self.options.transparent;
+            let borderless = self.options.borderless;
+            let has_titlebar = self.titlebar.is_some();
+            let undecorated_shadow = self.windows_window.undecorated_shadow.unwrap_or(false);
             let Some(w) = self.win.as_mut() else {
                 let rt = self.app.rt_mut();
                 rt.clear_window_backdrop();
@@ -171,11 +176,17 @@ impl Host {
                 ),
                 device_type,
             };
+            let frame = crate::platform::win32::backdrop::WindowFrameFlags {
+                borderless,
+                own_frame: has_titlebar || w.native.frame.is_some(),
+                undecorated_shadow,
+                is_overlay: false,
+            };
             let supported = crate::platform::win32::backdrop::windows_supported_mask(inputs);
-            let outcome = w.native.backdrop.sync(
+            let outcome = w.native.backdrop.sync_with_frame(
                 hwnd as isize,
                 inputs,
-                false,
+                frame,
                 force_reapply,
                 Some(effective_dark),
                 &mut crate::platform::win32::backdrop::RealBackdropSeam,

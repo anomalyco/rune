@@ -1,9 +1,14 @@
-//! Windows 11 whole-window system backdrops (`DWMWA_SYSTEMBACKDROP_TYPE`).
+//! Windows 11 whole-window system backdrops (`DWMWA_SYSTEMBACKDROP_TYPE`) and non-client
+//! rendering policy (`DWMWA_NCRENDERING_POLICY`).
 //!
 //! Uses only documented Win32 DWM attributes:
 //! - `DWMWA_SYSTEMBACKDROP_TYPE` (38, `DWM_SYSTEMBACKDROP_TYPE`, Windows 11 Build 22621+)
 //! - `DWMWA_USE_IMMERSIVE_DARK_MODE` (20, `BOOL`, Windows 11 Build 22000+, synced while a
 //!   backdrop is active so DWM tints Mica / Mica Alt / Acrylic for light or dark mode)
+//! - `DWMWA_NCRENDERING_POLICY` (2, `DWMNCRENDERINGPOLICY`, set to `DWMNCRP_DISABLED` only on
+//!   transparent borderless windows with no custom frame, no `undecorated_shadow`, and no active
+//!   or requested system backdrop so Windows 11 does not draw a stray non-client border/top line
+//!   or rounded corners above DirectComposition content)
 //!
 //! Never calls undocumented `SetWindowCompositionAttribute`, accent policies, or pre-22H2
 //! `DWMWA_MICA_EFFECT` (1029). Does not call `DwmExtendFrameIntoClientArea(-1)` in this first
@@ -21,6 +26,115 @@ pub(crate) const DWMSBT_NONE: i32 = 1;
 pub(crate) const DWMSBT_MAINWINDOW: i32 = 2;
 pub(crate) const DWMSBT_TRANSIENTWINDOW: i32 = 3;
 pub(crate) const DWMSBT_TABBEDWINDOW: i32 = 4;
+
+/// Documented `DWMNCRENDERINGPOLICY` values from `dwmapi.h` (`DWMWA_NCRENDERING_POLICY = 2`).
+pub(crate) const DWMNCRP_USEWINDOWSTYLE: i32 = 0;
+pub(crate) const DWMNCRP_DISABLED: i32 = 1;
+
+/// Desired `DWMWA_NCRENDERING_POLICY` state for a Windows top-level window or GPU overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NcRenderingPolicy {
+    /// Use the window's style bits (`DWMNCRP_USEWINDOWSTYLE = 0`). Preserves native titlebars,
+    /// resize borders, drop shadows, Windows 11 rounded corners, and `DWMWA_SYSTEMBACKDROP_TYPE`
+    /// (Mica / Mica Alt / Acrylic) rendering.
+    UseWindowStyle,
+    /// Disable DWM non-client rendering (`DWMNCRP_DISABLED = 1`) so borderless transparent
+    /// windows without a shadow, custom frame, or system backdrop do not show a stray DWM border
+    /// line or corner rounding above DirectComposition content.
+    Disabled,
+}
+
+impl NcRenderingPolicy {
+    /// Maps this policy to its documented `DWMNCRENDERINGPOLICY` (`i32`) constant.
+    pub(crate) const fn dwm_value(self) -> i32 {
+        match self {
+            Self::UseWindowStyle => DWMNCRP_USEWINDOWSTYLE,
+            Self::Disabled => DWMNCRP_DISABLED,
+        }
+    }
+}
+
+/// All runtime facts that decide `DWMWA_NCRENDERING_POLICY` for a Windows window or overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NcRenderingInputs {
+    /// Whether the window is transparent (`WindowOptions::transparent`, `true` for overlays).
+    pub transparent: bool,
+    /// Whether the window is borderless (`WindowOptions::borderless`, `true` for overlays).
+    pub borderless: bool,
+    /// Whether Rune owns a custom titlebar frame (`App::titlebar` / `CustomFrame`).
+    pub own_frame: bool,
+    /// Whether `WindowsWindowOptions::undecorated_shadow(true)` requested a native drop shadow.
+    pub undecorated_shadow: bool,
+    /// Requested whole-window OS backdrop (`App::window_backdrop` / `Tx::set_window_backdrop`).
+    pub requested_backdrop: WindowBackdrop,
+    /// Currently active whole-window OS backdrop accepted by DWM.
+    pub active_backdrop: WindowBackdrop,
+    /// `true` while drawing through the CPU painter (`SurfaceMode::Cpu` / CPU layered overlay).
+    pub cpu_painter: bool,
+}
+
+/// Window frame flags paired with [`BackdropInputs`] when syncing DWM attributes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowFrameFlags {
+    /// Whether the window is borderless (`WindowOptions::borderless`, `true` for overlays).
+    pub borderless: bool,
+    /// Whether Rune owns a custom titlebar frame (`App::titlebar` / `CustomFrame`).
+    pub own_frame: bool,
+    /// Whether `WindowsWindowOptions::undecorated_shadow(true)` requested a native drop shadow.
+    pub undecorated_shadow: bool,
+    /// Whether the target is a floating overlay (`opaque_fallback` stays `false` for overlays).
+    pub is_overlay: bool,
+}
+
+impl WindowFrameFlags {
+    /// Frame flags for window-backed overlays (always borderless, no custom frame, no shadow).
+    pub(crate) const OVERLAY: Self = Self {
+        borderless: true,
+        own_frame: false,
+        undecorated_shadow: false,
+        is_overlay: true,
+    };
+
+    const fn nc_inputs(self, backdrop: BackdropInputs, active_backdrop: WindowBackdrop) -> NcRenderingInputs {
+        NcRenderingInputs {
+            transparent: backdrop.transparent,
+            borderless: self.borderless,
+            own_frame: self.own_frame,
+            undecorated_shadow: self.undecorated_shadow,
+            requested_backdrop: backdrop.requested,
+            active_backdrop,
+            cpu_painter: backdrop.cpu_painter,
+        }
+    }
+}
+
+/// Pure policy-selection predicate for Windows `DWMWA_NCRENDERING_POLICY`.
+///
+/// Returns [`NcRenderingPolicy::Disabled`] (`DWMNCRP_DISABLED`) **only** when every condition
+/// holds:
+/// 1. `transparent` is `true` (opaque windows keep native DWM frame policy);
+/// 2. `borderless` is `true` (decorated windows keep native titlebar, borders, shadow, corners);
+/// 3. `own_frame` is `false` (custom-titlebar `CustomFrame` windows keep native shadow, corners,
+///    and Aero Snap);
+/// 4. `undecorated_shadow` is `false` (opt-in native shadow requires DWM non-client rendering);
+/// 5. neither `requested_backdrop` nor `active_backdrop` is active (Mica, Mica Alt, Acrylic, and
+///    non-`None` requests that trigger opaque fallback keep `DWMNCRP_USEWINDOWSTYLE`);
+/// 6. `cpu_painter` is `false` (CPU-first windows and `UpdateLayeredWindowIndirect` CPU overlays
+///    never call `DwmSetWindowAttribute`).
+pub(crate) const fn nc_rendering_policy(inputs: NcRenderingInputs) -> NcRenderingPolicy {
+    if inputs.transparent
+        && inputs.borderless
+        && !inputs.own_frame
+        && !inputs.undecorated_shadow
+        && !inputs.requested_backdrop.is_active()
+        && !inputs.active_backdrop.is_active()
+        && !inputs.cpu_painter
+    {
+        NcRenderingPolicy::Disabled
+    } else {
+        NcRenderingPolicy::UseWindowStyle
+    }
+}
 
 /// All runtime facts that decide whether `DWMWA_SYSTEMBACKDROP_TYPE` may activate on a Windows
 /// window or overlay.
@@ -153,6 +267,10 @@ pub(crate) trait BackdropSeam {
     /// Applies `DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, 4)`.
     /// Returns the Win32 `HRESULT` (`>= 0` indicates `S_OK` / success).
     fn set_immersive_dark_mode(&mut self, hwnd: isize, dark: bool) -> i32;
+
+    /// Applies `DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy, 4)`.
+    /// Returns the Win32 `HRESULT` (`>= 0` indicates `S_OK` / success).
+    fn set_nc_rendering_policy(&mut self, hwnd: isize, policy: i32) -> i32;
 }
 
 /// Real Win32 seam backed by `DwmSetWindowAttribute`.
@@ -194,6 +312,21 @@ impl BackdropSeam for RealBackdropSeam {
             )
         }
     }
+
+    fn set_nc_rendering_policy(&mut self, hwnd: isize, policy: i32) -> i32 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute};
+        // SAFETY: `hwnd` is a live top-level window handle owned by this thread; `policy` is a
+        // 4-byte `DWMNCRENDERINGPOLICY` (`i32`) matching `DWMWA_NCRENDERING_POLICY`.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd as HWND,
+                DWMWA_NCRENDERING_POLICY as u32,
+                (&raw const policy).cast(),
+                size_of::<i32>() as u32,
+            )
+        }
+    }
 }
 
 /// DWM backdrop state cached for one live native `HWND`.
@@ -208,6 +341,51 @@ pub(crate) enum AppliedBackdrop {
     Active(WindowBackdrop),
 }
 
+/// Cached `DWMWA_NCRENDERING_POLICY` state for one live native `HWND`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AppliedNcRendering {
+    /// Never written on this `HWND`; Windows' default (`DWMNCRP_USEWINDOWSTYLE`) applies.
+    #[default]
+    Untouched,
+    /// DWM accepted `DWMNCRP_DISABLED` (`HRESULT >= 0`).
+    Disabled,
+    /// Previously disabled, then restored via `DWMNCRP_USEWINDOWSTYLE` (`HRESULT >= 0`).
+    Restored,
+}
+
+/// Per-HWND deduplicating tracker for `DWMWA_NCRENDERING_POLICY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NcRenderingTracker {
+    applied: AppliedNcRendering,
+}
+
+impl NcRenderingTracker {
+    /// Synchronizes `DWMWA_NCRENDERING_POLICY` for `hwnd` toward `target`.
+    pub(crate) fn sync(
+        &mut self,
+        hwnd: isize,
+        target: NcRenderingPolicy,
+        force_reapply: bool,
+        seam: &mut impl BackdropSeam,
+    ) {
+        match target {
+            NcRenderingPolicy::Disabled => {
+                let needs_call = force_reapply || self.applied != AppliedNcRendering::Disabled;
+                if needs_call && seam.set_nc_rendering_policy(hwnd, target.dwm_value()) >= 0 {
+                    self.applied = AppliedNcRendering::Disabled;
+                }
+            }
+            NcRenderingPolicy::UseWindowStyle => {
+                if self.applied == AppliedNcRendering::Disabled
+                    && seam.set_nc_rendering_policy(hwnd, target.dwm_value()) >= 0
+                {
+                    self.applied = AppliedNcRendering::Restored;
+                }
+            }
+        }
+    }
+}
+
 /// Result of syncing [`BackdropTracker`] for a window or overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BackdropSync {
@@ -217,11 +395,16 @@ pub(crate) struct BackdropSync {
     pub opaque_fallback: bool,
 }
 
-/// Per-HWND deduplicating tracker for `DWMWA_SYSTEMBACKDROP_TYPE` and
-/// `DWMWA_USE_IMMERSIVE_DARK_MODE`.
+/// Per-HWND deduplicating tracker for `DWMWA_SYSTEMBACKDROP_TYPE`,
+/// `DWMWA_USE_IMMERSIVE_DARK_MODE`, and `DWMWA_NCRENDERING_POLICY`.
 ///
 /// Guarantees:
-/// - Zero DWM calls while `WindowBackdrop::None` is unchanged from default.
+/// - Zero DWM calls for decorated, opaque, own-frame, shadowed, or CPU-painted windows while
+///   `WindowBackdrop::None` is unchanged from default.
+/// - Disables DWM non-client rendering (`DWMNCRP_DISABLED`) on transparent borderless GPU windows
+///   and overlays with no custom frame, no `undecorated_shadow`, and `WindowBackdrop::None`.
+/// - Restores `DWMNCRP_USEWINDOWSTYLE` before applying a system backdrop, and sets
+///   `DWMNCRP_DISABLED` only after clearing any previous system backdrop.
 /// - Zero redundant DWM calls on steady-state frames.
 /// - Re-application on demand (`force_reapply: true`) across hide/show, maximize/restore,
 ///   recreation, reattach, and theme updates.
@@ -230,14 +413,13 @@ pub(crate) struct BackdropSync {
 pub(crate) struct BackdropTracker {
     applied: AppliedBackdrop,
     applied_dark: Option<bool>,
+    nc: NcRenderingTracker,
 }
 
 impl BackdropTracker {
-    /// Synchronizes DWM backdrop state for `hwnd` against `inputs`.
-    ///
-    /// Pass `dark: Some(is_dark)` to sync `DWMWA_USE_IMMERSIVE_DARK_MODE` whenever a backdrop is
-    /// active (ensuring Mica / Mica Alt / Acrylic tint follows light/dark mode on both windows and
-    /// overlays without touching DWM while no backdrop is active).
+    /// Synchronizes DWM backdrop and non-client rendering state for `hwnd` using default window
+    /// frame flags (`WindowFrameFlags::OVERLAY` when `is_overlay` is `true`, decorated flags
+    /// otherwise).
     pub(crate) fn sync(
         &mut self,
         hwnd: isize,
@@ -247,6 +429,36 @@ impl BackdropTracker {
         dark: Option<bool>,
         seam: &mut impl BackdropSeam,
     ) -> BackdropSync {
+        let frame = if is_overlay { WindowFrameFlags::OVERLAY } else { WindowFrameFlags::default() };
+        self.sync_with_frame(hwnd, inputs, frame, force_reapply, dark, seam)
+    }
+
+    /// Synchronizes DWM backdrop and `DWMWA_NCRENDERING_POLICY` state for `hwnd` against `inputs`
+    /// and `frame`.
+    ///
+    /// Pass `dark: Some(is_dark)` to sync `DWMWA_USE_IMMERSIVE_DARK_MODE` whenever a backdrop is
+    /// active (ensuring Mica / Mica Alt / Acrylic tint follows light/dark mode on both windows and
+    /// overlays without touching DWM while no backdrop is active).
+    pub(crate) fn sync_with_frame(
+        &mut self,
+        hwnd: isize,
+        inputs: BackdropInputs,
+        frame: WindowFrameFlags,
+        force_reapply: bool,
+        dark: Option<bool>,
+        seam: &mut impl BackdropSeam,
+    ) -> BackdropSync {
+        let prior_active = match self.applied {
+            AppliedBackdrop::Active(backdrop) => backdrop,
+            AppliedBackdrop::Untouched | AppliedBackdrop::Cleared => WindowBackdrop::None,
+        };
+        let pre_nc = nc_rendering_policy(frame.nc_inputs(inputs, prior_active));
+        // Restore DWMNCRP_USEWINDOWSTYLE before applying DWMWA_SYSTEMBACKDROP_TYPE so DWM
+        // composites Mica / Mica Alt / Acrylic with non-client rendering enabled.
+        if pre_nc == NcRenderingPolicy::UseWindowStyle {
+            self.nc.sync(hwnd, pre_nc, force_reapply, seam);
+        }
+
         let target = eligible_backdrop(inputs);
         let active = match target {
             None => {
@@ -283,8 +495,16 @@ impl BackdropTracker {
                 }
             }
         };
+
+        // Apply DWMNCRP_DISABLED only after clearing any previously active backdrop, without
+        // retrying a failed pre-backdrop restore twice in the same sync.
+        let post_nc = nc_rendering_policy(frame.nc_inputs(inputs, active));
+        if post_nc == NcRenderingPolicy::Disabled || pre_nc != NcRenderingPolicy::UseWindowStyle {
+            self.nc.sync(hwnd, post_nc, force_reapply, seam);
+        }
+
         let opaque_fallback =
-            needs_opaque_fallback(is_overlay, inputs.transparent, inputs.requested, active);
+            needs_opaque_fallback(frame.is_overlay, inputs.transparent, inputs.requested, active);
         BackdropSync { active, opaque_fallback }
     }
 }
