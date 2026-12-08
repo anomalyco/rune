@@ -103,6 +103,9 @@ pub(super) struct OpenPass<'a, 'p> {
     timestamps: Option<wgpu::RenderPassTimestampWrites<'a>>,
     /// Whether every destination pixel in `view` is guaranteed to have `alpha == 1.0`.
     opaque: bool,
+    /// ID of the `backdrop_blur` batch whose shared pyramid was most recently encoded in this
+    /// pass. Cleared whenever the pass splits again (for another blur batch or an effect hook).
+    blur_batch: Option<u32>,
 }
 
 impl<'a, 'p> ActivePass<'a, 'p> {
@@ -129,7 +132,20 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         view: &'a wgpu::TextureView,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'a>>,
     ) -> Self {
-        ActivePass::Owned(OpenPass { pass, encoder, view, scissor: None, timestamps, opaque: false })
+        ActivePass::Owned(OpenPass { pass, encoder, view, scissor: None, timestamps, opaque: false, blur_batch: None })
+    }
+
+    /// ID of the `backdrop_blur` batch currently live in the renderer's shared pyramid for this pass.
+    pub(super) fn blur_batch(&self) -> Option<u32> {
+        match self {
+            ActivePass::Owned(owned) => owned.blur_batch,
+            ActivePass::Borrowed { .. } | ActivePass::Parked => None,
+        }
+    }
+
+    /// Records which `backdrop_blur` batch was just encoded into the renderer's shared pyramid.
+    pub(super) fn set_blur_batch(&mut self, batch: Option<u32>) {
+        if let ActivePass::Owned(owned) = self { owned.blur_batch = batch; }
     }
 
     /// Marks whether every destination pixel already in the pass's target has `alpha == 1.0`.
@@ -240,9 +256,9 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     }
 
     /// Ends the pass, copies its target into the pooled backdrop of `format` (all of it, or
-    /// only `copy`, a window device-pixel rect `[x0, y0, x1, y1]`), runs `then` on the encoder,
-    /// and re-opens the pass with `LoadOp::Load`. `None` when the pass is borrowed, its target
-    /// lacks `COPY_SRC`, or no backdrop of `format` is pooled.
+    /// only `copy`, window device-pixel rects `[x0, y0, x1, y1]` merged into one union copy when
+    /// compact), runs `then` on the encoder, and re-opens the pass with `LoadOp::Load`. `None`
+    /// when the pass is borrowed, its target lacks `COPY_SRC`, or no backdrop of `format` is pooled.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn split<'r>(
         &mut self,
@@ -251,12 +267,12 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         origin: [f32; 2],
         size: [u32; 2],
         in_layer: bool,
-        copy: Option<[f32; 4]>,
+        copy: Option<&[[f32; 4]]>,
         then: impl FnOnce(&mut wgpu::CommandEncoder, &'r Backdrop),
     ) -> Option<&'r Backdrop> {
         if !self.splittable() { return None; }
         let bd = renderer.backdrops.iter().find(|b| b.format == format)?;
-        let OpenPass { pass, encoder, view, scissor, timestamps, opaque } = self.take()?;
+        let OpenPass { pass, encoder, view, scissor, timestamps, opaque, blur_batch: _ } = self.take()?;
         // The pass ends here: the encoder is free until it re-opens below.
         drop(pass);
         let (vw, vh) = (bd.texture.width(), bd.texture.height());
@@ -276,44 +292,61 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             });
         }
         let src_tex = view.texture();
-        let (src_x, src_y, dst_x, dst_y, copy_w, copy_h) = match copy {
-            None => {
-                let src_x = (-origin[0]).max(0.0) as u32;
-                let src_y = (-origin[1]).max(0.0) as u32;
-                let dst_x = origin[0].max(0.0) as u32;
-                let dst_y = origin[1].max(0.0) as u32;
-                let copy_w = size[0].min(src_tex.width()).saturating_sub(src_x).min(vw.saturating_sub(dst_x));
-                let copy_h = size[1].min(src_tex.height()).saturating_sub(src_y).min(vh.saturating_sub(dst_y));
-                (src_x, src_y, dst_x, dst_y, copy_w, copy_h)
-            }
-            Some(r) => {
-                // The backdrop covers the window from `at` for `dst` pixels.
-                let span = |lo: f32, hi: f32, o: f32, src: u32, at: u32, dst: u32| {
-                    let lo = lo.floor().max(o.ceil()).max(at as f32);
-                    let hi = hi.ceil().min(o + src as f32).min((at + dst) as f32);
-                    (lo, (hi - lo).max(0.0) as u32)
-                };
-                let (x, w) = span(r[0], r[2], origin[0], size[0].min(src_tex.width()), bd.origin[0], vw);
-                let (y, h) = span(r[1], r[3], origin[1], size[1].min(src_tex.height()), bd.origin[1], vh);
-                ((x - origin[0].ceil()) as u32, (y - origin[1].ceil()) as u32, x as u32 - bd.origin[0], y as u32 - bd.origin[1], w, h)
-            }
-        };
-        if copy_w > 0 && copy_h > 0 {
+        let src_size = [size[0].min(src_tex.width()), size[1].min(src_tex.height())];
+        let copy_one = |encoder: &mut wgpu::CommandEncoder, c: CopyRect| {
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: src_tex,
                     mip_level: 0,
-                    origin: wgpu::Origin3d { x: src_x, y: src_y, z: 0 },
+                    origin: wgpu::Origin3d { x: c.src_x, y: c.src_y, z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::TexelCopyTextureInfo {
                     texture: &bd.texture,
                     mip_level: 0,
-                    origin: wgpu::Origin3d { x: dst_x, y: dst_y, z: 0 },
+                    origin: wgpu::Origin3d { x: c.dst_x, y: c.dst_y, z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::Extent3d { width: copy_w, height: copy_h, depth_or_array_layers: 1 },
+                wgpu::Extent3d { width: c.w, height: c.h, depth_or_array_layers: 1 },
             );
+        };
+        match copy {
+            None => {
+                let src_x = (-origin[0]).max(0.0) as u32;
+                let src_y = (-origin[1]).max(0.0) as u32;
+                let dst_x = origin[0].max(0.0) as u32;
+                let dst_y = origin[1].max(0.0) as u32;
+                let w = src_size[0].saturating_sub(src_x).min(vw.saturating_sub(dst_x));
+                let h = src_size[1].saturating_sub(src_y).min(vh.saturating_sub(dst_y));
+                if w > 0 && h > 0 {
+                    copy_one(encoder, CopyRect { src_x, src_y, dst_x, dst_y, w, h });
+                }
+            }
+            Some(rects) => {
+                let mut union: Option<CopyRect> = None;
+                let mut sum_area = 0u64;
+                let mut count = 0usize;
+                for &r in rects {
+                    let Some(c) = clamp_copy_rect(r, origin, src_size, bd.origin, [vw, vh]) else { continue };
+                    sum_area = sum_area.saturating_add(c.area());
+                    count += 1;
+                    union = Some(match union {
+                        Some(u) => u.union(c),
+                        None => c,
+                    });
+                }
+                if let Some(u) = union {
+                    if count == 1 || u.area() <= sum_area.saturating_mul(2) {
+                        copy_one(encoder, u);
+                    } else {
+                        for &r in rects {
+                            if let Some(c) = clamp_copy_rect(r, origin, src_size, bd.origin, [vw, vh]) {
+                                copy_one(encoder, c);
+                            }
+                        }
+                    }
+                }
+            }
         }
         then(&mut *encoder, bd);
         let mut next = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -333,8 +366,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             occlusion_query_set: None,
             multiview_mask: None,
         }).forget_lifetime();
-        let vw = size[0].min(src_tex.width());
-        let vh = size[1].min(src_tex.height());
+        let [vw, vh] = src_size;
         if vw > 0 && vh > 0 {
             next.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
             match scissor {
@@ -342,7 +374,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 None => next.set_scissor_rect(0, 0, vw, vh),
             }
         }
-        *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps, opaque });
+        *self = ActivePass::Owned(OpenPass { pass: next, encoder, view, scissor, timestamps, opaque, blur_batch: None });
         Some(bd)
     }
 }
@@ -449,6 +481,65 @@ impl Renderer {
             self.backdrops.push(entry);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CopyRect {
+    pub(super) src_x: u32,
+    pub(super) src_y: u32,
+    pub(super) dst_x: u32,
+    pub(super) dst_y: u32,
+    pub(super) w: u32,
+    pub(super) h: u32,
+}
+
+impl CopyRect {
+    pub(super) fn area(self) -> u64 {
+        u64::from(self.w).saturating_mul(u64::from(self.h))
+    }
+
+    pub(super) fn union(self, other: Self) -> Self {
+        let src_x = self.src_x.min(other.src_x);
+        let src_y = self.src_y.min(other.src_y);
+        let src_x1 = (self.src_x + self.w).max(other.src_x + other.w);
+        let src_y1 = (self.src_y + self.h).max(other.src_y + other.h);
+        Self {
+            src_x,
+            src_y,
+            dst_x: self.dst_x.min(other.dst_x),
+            dst_y: self.dst_y.min(other.dst_y),
+            w: src_x1 - src_x,
+            h: src_y1 - src_y,
+        }
+    }
+}
+
+/// Clamps window device-pixel rect `r` (`[x0, y0, x1, y1]`) to both the active pass target
+/// (at `origin` with size `src_size`) and the pooled backdrop copy (at `bd_origin` with size
+/// `bd_size`). Returns `None` when empty.
+pub(super) fn clamp_copy_rect(
+    r: [f32; 4],
+    origin: [f32; 2],
+    src_size: [u32; 2],
+    bd_origin: [u32; 2],
+    bd_size: [u32; 2],
+) -> Option<CopyRect> {
+    let span = |lo: f32, hi: f32, o: f32, src: u32, at: u32, dst: u32| {
+        let lo = lo.floor().max(o.ceil()).max(at as f32);
+        let hi = hi.ceil().min(o + src as f32).min((at + dst) as f32);
+        (lo, (hi - lo).max(0.0) as u32)
+    };
+    let (x, w) = span(r[0], r[2], origin[0], src_size[0], bd_origin[0], bd_size[0]);
+    let (y, h) = span(r[1], r[3], origin[1], src_size[1], bd_origin[1], bd_size[1]);
+    if w == 0 || h == 0 { return None; }
+    Some(CopyRect {
+        src_x: (x - origin[0].ceil()) as u32,
+        src_y: (y - origin[1].ceil()) as u32,
+        dst_x: x as u32 - bd_origin[0],
+        dst_y: y as u32 - bd_origin[1],
+        w,
+        h,
+    })
 }
 
 /// Restricts a root render pass to the top-left `viewport` sub-rectangle when rendering into a

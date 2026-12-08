@@ -501,7 +501,7 @@ impl Renderer {
         }
         self.sync_resident_caches(&mut atlas.resident_caches);
         self.prepare_backdrops(device, viewport);
-        self.prepare_backdrop_blur(device, queue, viewport);
+        self.prepare_backdrop_blur(device, queue, instances, viewport);
         if self.first_frame_submitted.load(Ordering::Acquire) {
             self.warm_effects(device);
         }
