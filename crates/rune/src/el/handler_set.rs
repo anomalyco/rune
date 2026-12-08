@@ -67,6 +67,8 @@ pub(crate) struct Handlers {
     pub hover_delay: [f32; 2],
     /// `El::hover_tracks_bounds`.
     pub hover_tracks_bounds: bool,
+    /// `El::wheel_passes_below`.
+    pub wheel_passes_below: bool,
     pub on_pointer_move: Option<PointerFn>,
     /// `El::pointer_lock`: declarative relative mouse-look capture.
     pub pointer_lock: Option<PointerMotionFn>,
@@ -219,6 +221,7 @@ impl Empty for Handlers {
         on_focus_within_change: None,
         hover_delay: [0.0; 2],
         hover_tracks_bounds: false,
+        wheel_passes_below: false,
         on_pointer_move: None,
         pointer_lock: None,
         gestures: None,

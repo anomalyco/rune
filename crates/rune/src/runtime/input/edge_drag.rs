@@ -58,12 +58,13 @@ pub(in crate::runtime) fn in_zone(edge: SwipeEdge, width: f32, viewport: (f32, f
 
 impl RuntimeCore {
     /// For each physical [`SwipeEdge`], the innermost live, allowed `on_edge_drag` ancestor on
-    /// the `chain_start(x, y)` hit path whose zone and layout bounds hold `(x, y)`. Respects
-    /// paint order, clipping, opacity, raised overlays, and open modals.
+    /// the `raw_chain_start(x, y)` hit path whose zone and layout bounds hold `(x, y)` (so
+    /// `El::wheel_passes_below` overlays still block edge drags). Respects paint order, clipping,
+    /// opacity, raised overlays, and open modals.
     pub(in crate::runtime) fn edge_drag_candidates(&self, x: f32, y: f32) -> EdgeCandidates {
         let mut candidates: EdgeCandidates = [None; 4];
         let (viewport, safe) = (self.viewport, self.safe_area());
-        let mut at = self.chain_start(x, y);
+        let mut at = self.raw_chain_start(x, y);
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) {
                 break;

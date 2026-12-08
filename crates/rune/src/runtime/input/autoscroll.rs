@@ -236,7 +236,8 @@ impl RuntimeCore {
     /// scroll. True when it started.
     pub(in crate::runtime) fn autoscroll_down(&mut self, x: f32, y: f32) -> bool {
         if !ENABLED { return false; }
-        let views = (self.scroll_at_axis(x, y, true), self.scroll_at_axis(x, y, false));
+        let start = crate::runtime::gesture_dispatch::WheelStart::At(self.raw_chain_start(x, y));
+        let views = (self.scroll_at_axis_from(x, y, true, start), self.scroll_at_axis_from(x, y, false, start));
         if views == (None, None) { return false; }
         let now = self.now_clock();
         self.pointer.autoscroll_start(views, (x, y), now)
