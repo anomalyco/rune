@@ -24,6 +24,10 @@ extern "C" {
 /// Presents a pending handle-based file dialog through the browser picker, or refuses path/folder
 /// dialogs that require local filesystem paths.
 pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
+    if let Some((id, _)) = rt.take_photo_picker() {
+        rt.answer_file_dialog(id, Ok(DialogAnswer::Unsupported));
+        return;
+    }
     let Some((kind, _)) = rt.file_dialog() else { return };
     if !rt.file_dialog_handles() || kind == FileDialogKind::Folder {
         rt.refuse_file_dialog("native file dialogs are unsupported on web");

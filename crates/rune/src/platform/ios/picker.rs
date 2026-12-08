@@ -394,3 +394,230 @@ impl<G> SecurityScopeTracker<G> {
         self.entries.clear();
     }
 }
+
+/// Apple's `PHPickerConfigurationAssetRepresentationModeCurrent` (`NSInteger = 1`).
+pub(crate) const PHPICKER_REPRESENTATION_CURRENT: isize = 1;
+/// Apple's `PHPickerConfigurationAssetRepresentationModeCompatible` (`NSInteger = 2`).
+pub(crate) const PHPICKER_REPRESENTATION_COMPATIBLE: isize = 2;
+
+static PHOTO_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A claimed iOS photo library picker request ready to be presented by `PHPickerViewController`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IosPhotoPickRequest {
+    pub(crate) id: u64,
+    pub(crate) filter: crate::file_dialog::PhotoFilter,
+    /// `PHPickerConfiguration.selectionLimit`: `0` means unlimited, `>= 1` caps the selection.
+    pub(crate) selection_limit: isize,
+    pub(crate) representation: crate::file_dialog::PhotoRepresentation,
+}
+
+/// Either a `UIDocumentPickerViewController` request or a `PHPickerViewController` request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IosModalPick {
+    Document(IosPickRequest),
+    Photos(IosPhotoPickRequest),
+}
+
+impl IosModalPick {
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn id(&self) -> u64 {
+        match self {
+            Self::Document(req) => req.id,
+            Self::Photos(req) => req.id,
+        }
+    }
+}
+
+/// Claims the next pending photo or document picker request from `rt`.
+pub(crate) fn take_modal_pick(rt: &mut RuntimeCore) -> Option<IosModalPick> {
+    if let Some((id, options)) = rt.take_photo_picker() {
+        return Some(IosModalPick::Photos(IosPhotoPickRequest {
+            id,
+            filter: options.filter,
+            selection_limit: phpicker_selection_limit(options.selection_limit),
+            representation: options.representation,
+        }));
+    }
+    take_pick(rt).map(IosModalPick::Document)
+}
+
+/// Maps [`PhotoRepresentation`](crate::file_dialog::PhotoRepresentation) to iOS's
+/// `PHPickerConfigurationAssetRepresentationMode` raw `NSInteger` value.
+pub(crate) fn phpicker_representation_mode(
+    representation: crate::file_dialog::PhotoRepresentation,
+) -> isize {
+    match representation {
+        crate::file_dialog::PhotoRepresentation::Current => PHPICKER_REPRESENTATION_CURRENT,
+        crate::file_dialog::PhotoRepresentation::Compatible => PHPICKER_REPRESENTATION_COMPATIBLE,
+    }
+}
+
+/// Maps `selection_limit` (`None` = unlimited, `Some(n)` = at least 1) to
+/// `PHPickerConfiguration.selectionLimit` (`0` = unlimited, `>= 1` = limit).
+pub(crate) fn phpicker_selection_limit(limit: Option<std::num::NonZeroUsize>) -> isize {
+    match limit {
+        None => 0,
+        Some(n) => n.get().min(isize::MAX as usize) as isize,
+    }
+}
+
+/// Selects the UTType identifier passed to
+/// `NSItemProvider::loadFileRepresentationForTypeIdentifier:completionHandler:`.
+pub(crate) fn preferred_photo_type_identifier(
+    filter: crate::file_dialog::PhotoFilter,
+    has_image: bool,
+    has_movie: bool,
+    first_registered: Option<&str>,
+) -> String {
+    let preferred = match filter {
+        crate::file_dialog::PhotoFilter::Images => has_image.then_some("public.image"),
+        crate::file_dialog::PhotoFilter::Videos => has_movie.then_some("public.movie"),
+        crate::file_dialog::PhotoFilter::ImagesAndVideos => {
+            if has_movie {
+                Some("public.movie")
+            } else if has_image {
+                Some("public.image")
+            } else {
+                None
+            }
+        }
+    };
+    preferred
+        .or_else(|| first_registered.filter(|s| !s.is_empty()))
+        .unwrap_or("public.item")
+        .to_owned()
+}
+
+/// Chooses a safe single-component filename for a copied photo asset.
+///
+/// Prefers the stem of `suggested_name` paired with the extension from `url_file_name` so
+/// transcoded representations (e.g. HEIC -> JPEG under `PhotoRepresentation::Compatible`) keep a
+/// truthful extension matching their delivered bytes.
+pub(crate) fn resolve_photo_file_name(
+    index: usize,
+    suggested_name: Option<&str>,
+    url_file_name: Option<&str>,
+) -> String {
+    let clean_url = url_file_name.map(sanitize_file_name).filter(|s| !s.is_empty());
+    let url_ext = clean_url
+        .as_deref()
+        .and_then(|n| std::path::Path::new(n).extension())
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+    let clean_suggested = suggested_name
+        .map(sanitize_file_name)
+        .filter(|s| !s.is_empty());
+    match (clean_suggested, url_ext) {
+        (Some(name), Some(ext)) => {
+            let stem = std::path::Path::new(&name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&name);
+            format!("{stem}.{ext}")
+        }
+        (Some(name), None) => name,
+        (None, Some(_)) | (None, None) => clean_url.unwrap_or_else(|| format!("photo-{}", index + 1)),
+    }
+}
+
+/// Maps common photo/video filename extensions (ASCII case-insensitive) to MIME types.
+pub(crate) fn photo_mime_for_extension(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
+        "avif" => Some("image/avif"),
+        "jxl" => Some("image/jxl"),
+        "mov" => Some("video/quicktime"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "avi" => Some("video/x-msvideo"),
+        _ => None,
+    }
+}
+
+struct TempPhotoFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for TempPhotoFile {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.dir));
+    }
+}
+
+struct ScopedTempReader {
+    // Declared before `_temp` so the OS file descriptor closes before removing the directory.
+    file: std::fs::File,
+    _temp: std::sync::Arc<TempPhotoFile>,
+}
+
+impl std::io::Read for ScopedTempReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+struct TempPhotoProvider {
+    temp: std::sync::Arc<TempPhotoFile>,
+    mime: Option<&'static str>,
+    size: u64,
+}
+
+impl crate::file_dialog::FileHandleProvider for TempPhotoProvider {
+    fn reader(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        let file = std::fs::File::open(&self.temp.path)?;
+        Ok(Box::new(ScopedTempReader {
+            file,
+            _temp: std::sync::Arc::clone(&self.temp),
+        }))
+    }
+
+    fn mime(&self) -> Option<&str> {
+        self.mime
+    }
+
+    fn size(&self) -> Option<u64> {
+        Some(self.size)
+    }
+}
+
+/// Copies `src_path` into a unique scoped temporary directory and returns a read-only
+/// [`FileHandle`](crate::FileHandle) whose temporary directory is deleted once the last handle
+/// clone and open reader stream drop.
+pub(crate) fn copy_to_temp_photo_handle(
+    src_path: &std::path::Path,
+    display_name: &str,
+) -> std::io::Result<crate::file_dialog::FileHandle> {
+    let safe_name = sanitize_file_name(display_name);
+    let file_name = if safe_name.is_empty() {
+        "photo".to_owned()
+    } else {
+        safe_name
+    };
+    let seq = PHOTO_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("rune-ios-photo-{pid}-{seq}"));
+    std::fs::create_dir_all(&dir)?;
+    let dest_path = dir.join(&file_name);
+    let temp = std::sync::Arc::new(TempPhotoFile {
+        dir,
+        path: dest_path.clone(),
+    });
+    let size = std::fs::copy(src_path, &dest_path)?;
+    let mime = std::path::Path::new(&file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(photo_mime_for_extension);
+    Ok(crate::file_dialog::FileHandle::from_provider(
+        file_name,
+        TempPhotoProvider { temp, mime, size },
+    ))
+}

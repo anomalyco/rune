@@ -63,6 +63,8 @@ mod machine_tests;
 pub(crate) mod pacing;
 #[cfg(test)]
 mod pacing_tests;
+#[cfg(target_os = "ios")]
+mod photos;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod picker;
 #[cfg(all(test, not(target_arch = "wasm32")))]

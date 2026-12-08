@@ -20,7 +20,11 @@ pub(crate) mod filter;
 mod handle;
 #[cfg(test)]
 mod handle_tests;
+mod photos;
+#[cfg(test)]
+mod photos_tests;
 pub use handle::{FileHandle, FileHandleProvider};
+pub use photos::{PhotoFilter, PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation};
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn claim_web_picked_file(id: u32) -> bool {
     handle::js::claim_picked_file(id)
@@ -450,6 +454,7 @@ pub(crate) enum DialogAnswer {
     Saved(Option<SaveFileChoice>),
     Many(Option<Vec<PathBuf>>),
     Handles(Option<Vec<FileHandle>>),
+    Unsupported,
 }
 
 impl DialogAnswer {
@@ -459,6 +464,7 @@ impl DialogAnswer {
             Self::Saved(choice) => choice.map(|c| c.path),
             Self::Many(paths) => paths.and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) }),
             Self::Handles(handles) => handles.and_then(|list| list.into_iter().find_map(|h| h.path().map(std::path::Path::to_path_buf))),
+            Self::Unsupported => None,
         }
     }
 
@@ -475,6 +481,7 @@ impl DialogAnswer {
             Self::Saved(choice) => choice.map(|c| vec![c.path]),
             Self::Many(paths) => paths,
             Self::Handles(handles) => handles.map(|list| list.into_iter().filter_map(|h| h.path().map(std::path::Path::to_path_buf)).collect()),
+            Self::Unsupported => None,
         }
     }
 
@@ -484,6 +491,7 @@ impl DialogAnswer {
             Self::Saved(choice) => choice.map(|c| FileHandle::from_path(c.path)),
             Self::Many(paths) => paths.and_then(|mut list| if list.is_empty() { None } else { Some(FileHandle::from_path(list.remove(0))) }),
             Self::Handles(handles) => handles.and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) }),
+            Self::Unsupported => None,
         }
     }
 
@@ -493,6 +501,7 @@ impl DialogAnswer {
             Self::Saved(choice) => choice.map(|c| vec![FileHandle::from_path(c.path)]),
             Self::Many(paths) => paths.map(|list| list.into_iter().map(FileHandle::from_path).collect()),
             Self::Handles(handles) => handles,
+            Self::Unsupported => None,
         }
     }
 
@@ -502,6 +511,7 @@ impl DialogAnswer {
             Self::Saved(choice) => choice.is_some(),
             Self::Many(paths) => paths.is_some(),
             Self::Handles(handles) => handles.is_some(),
+            Self::Unsupported => false,
         }
     }
 }
@@ -515,6 +525,7 @@ pub(crate) struct Request {
     pub multiple: bool,
     pub handles: bool,
     pub options: FileDialogOptions,
+    pub photos: Option<PhotoPickerOptions>,
     pub on_answer: AnswerFn,
 }
 
@@ -529,7 +540,7 @@ impl Call {
 impl std::fmt::Debug for Call {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let request = self.0.borrow();
-        f.debug_tuple("FileDialogCall").field(&request.as_ref().map(|r| (r.kind, r.multiple, &r.options))).finish()
+        f.debug_tuple("FileDialogCall").field(&request.as_ref().map(|r| (r.kind, r.multiple, &r.options, &r.photos))).finish()
     }
 }
 
@@ -540,6 +551,7 @@ pub(crate) struct Pending {
     pub multiple: bool,
     pub handles: bool,
     pub options: FileDialogOptions,
+    pub photos: Option<PhotoPickerOptions>,
 }
 
 /// The runtime's one file dialog. Its answer carries its `id`, so an answer to a dialog that
@@ -590,6 +602,7 @@ impl DialogState {
 
 impl Pending {
     pub(crate) fn to_json(&self) -> serde_json::Value {
+        if let Some(photos) = &self.photos { return photos.to_json(); }
         let o = &self.options;
         let filters: Vec<_> = o.filters.iter().map(|(name, ext)| serde_json::json!({ "name": name, "extensions": ext })).collect();
         let mut v = serde_json::json!({ "kind": self.kind.name(), "title": o.title, "filters": filters });
@@ -666,6 +679,7 @@ impl Tx {
             multiple: true,
             handles: false,
             options,
+            photos: None,
             on_answer,
         })))));
     }
@@ -688,6 +702,7 @@ impl Tx {
             multiple: false,
             handles: false,
             options,
+            photos: None,
             on_answer,
         })))));
     }
@@ -701,6 +716,7 @@ impl Tx {
             multiple: false,
             handles: false,
             options,
+            photos: None,
             on_answer,
         })))));
     }
@@ -730,6 +746,7 @@ impl Tx {
             multiple: true,
             handles: true,
             options,
+            photos: None,
             on_answer,
         })))));
     }
@@ -749,6 +766,7 @@ impl Tx {
             multiple: false,
             handles: true,
             options,
+            photos: None,
             on_answer,
         })))));
     }
@@ -763,6 +781,7 @@ impl Tx {
             multiple: false,
             handles: false,
             options,
+            photos: None,
             on_answer,
         })))));
     }

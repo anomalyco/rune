@@ -1,5 +1,5 @@
 use super::*;
-use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle, Pending, Request, SaveFileChoice};
+use crate::file_dialog::{DialogAnswer, DialogOutcome, DialogState, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle, Pending, PhotoPickerOptions, Request, SaveFileChoice};
 
 impl RuntimeCore {
     /// The file dialog showing, or about to show, from [`Tx::open_file`], [`Tx::open_files`],
@@ -100,7 +100,12 @@ impl RuntimeCore {
         }
         if self.host.native_overlay {
             self.trace_event("file-dialog:overlay");
-            self.frame.queue.push(Action::FileDialog(id, Err(FileDialogError("overlays cannot open file dialogs".into()))));
+            let outcome = if request.photos.is_some() {
+                Ok(DialogAnswer::Unsupported)
+            } else {
+                Err(FileDialogError("overlays cannot open file dialogs".into()))
+            };
+            self.frame.queue.push(Action::FileDialog(id, outcome));
             return;
         }
         if self.host.file_dialog.is_open() {
@@ -108,18 +113,37 @@ impl RuntimeCore {
             self.frame.queue.push(Action::FileDialog(id, Err(FileDialogError("a file dialog is already open".into()))));
             return;
         }
-        self.trace_event(format_args!("file-dialog:open:{:?}", request.kind));
+        if request.photos.is_some() {
+            self.trace_event("file-dialog:open:Photos");
+        } else {
+            self.trace_event(format_args!("file-dialog:open:{:?}", request.kind));
+        }
         self.host.file_dialog = DialogState::Requested(Pending {
             id,
             kind: request.kind,
             multiple: request.multiple,
             handles: request.handles,
             options: request.options,
+            photos: request.photos,
         });
     }
 
-    /// The dialog for the host to show, marked shown. Nothing while it shows.
+    /// The photo library picker for the host to show, marked shown. Nothing while one shows or
+    /// when the pending dialog is a regular file dialog.
+    pub(crate) fn take_photo_picker(&mut self) -> Option<(u64, PhotoPickerOptions)> {
+        if !self.host.file_dialog.pending().is_some_and(|d| d.photos.is_some()) {
+            return None;
+        }
+        let d = self.host.file_dialog.show()?;
+        Some((d.id, d.photos.clone()?))
+    }
+
+    /// The dialog for the host to show, marked shown. Nothing while it shows or when the pending
+    /// request is a photo library picker (claimed via [`Self::take_photo_picker`]).
     pub(crate) fn take_file_dialog(&mut self) -> Option<(u64, FileDialogKind, bool, FileDialogOptions)> {
+        if self.host.file_dialog.pending().is_some_and(|d| d.photos.is_some()) {
+            return None;
+        }
         let d = self.host.file_dialog.show()?;
         Some((d.id, d.kind, d.multiple, d.options.clone()))
     }
@@ -199,7 +223,7 @@ impl RuntimeCore {
         for id in self.host.take_offscreen_file_dialog_refusals() {
             self.host.file_dialog_answers.retain(|(d, _)| *d != id);
         }
-        if include_waiting_file_dialog && let Some((id, ..)) = self.take_file_dialog() {
+        if include_waiting_file_dialog && let Some(id) = self.host.file_dialog.show().map(|d| d.id) {
             self.host.file_dialog.answered(id);
             self.host.file_dialog_answers.retain(|(d, _)| *d != id);
         }
@@ -230,8 +254,24 @@ impl RuntimeCore {
 
     /// Answers a dialog this host can't show with `why`.
     pub(crate) fn refuse_file_dialog(&mut self, why: &str) {
-        if let Some((id, ..)) = self.take_file_dialog() {
+        if let Some(id) = self.host.file_dialog.show().map(|d| d.id) {
             self.answer_file_dialog(id, Err(FileDialogError(why.into())));
+        }
+    }
+
+    /// Answers a dialog this host doesn't support: photo library pickers receive
+    /// [`DialogAnswer::Unsupported`] (mapping to `PhotoPickerError::Unsupported`), while regular
+    /// file dialogs receive `FileDialogError(why)`.
+    #[cfg_attr(not(any(test, target_vendor = "apple", target_os = "android")), allow(dead_code))]
+    pub(crate) fn refuse_file_dialog_unsupported(&mut self, why: &str) {
+        if let Some(d) = self.host.file_dialog.show() {
+            let id = d.id;
+            let outcome = if d.photos.is_some() {
+                Ok(DialogAnswer::Unsupported)
+            } else {
+                Err(FileDialogError(why.into()))
+            };
+            self.answer_file_dialog(id, outcome);
         }
     }
 
@@ -248,7 +288,7 @@ impl RuntimeCore {
         let mut refused = false;
         while *remaining > 0 {
             let mut ids = self.host.take_offscreen_file_dialog_refusals();
-            if include_waiting && let Some((id, ..)) = self.take_file_dialog() {
+            if include_waiting && let Some(id) = self.host.file_dialog.show().map(|d| d.id) {
                 self.host.file_dialog.answered(id);
                 ids.push(id);
             }
@@ -266,13 +306,13 @@ impl RuntimeCore {
             }
         }
         let leftover = self.host.take_offscreen_file_dialog_refusals();
-        let waiting = include_waiting.then(|| self.take_file_dialog()).flatten();
+        let waiting = include_waiting.then(|| self.host.file_dialog.show().map(|d| d.id)).flatten();
         if !leftover.is_empty() || waiting.is_some() {
             eprintln!("rune: offscreen file dialog callbacks kept asking for dialogs; dropping pending");
             for id in leftover {
                 self.host.file_dialog_answers.retain(|(d, _)| *d != id);
             }
-            if let Some((id, ..)) = waiting {
+            if let Some(id) = waiting {
                 self.host.file_dialog.answered(id);
                 self.host.file_dialog_answers.retain(|(d, _)| *d != id);
             }
@@ -283,10 +323,13 @@ impl RuntimeCore {
     pub(in crate::runtime) fn run_file_dialog(&mut self, app: &mut dyn AppDriver, id: u64, result: DialogOutcome, one: &mut Tx) -> bool {
         let Some(i) = self.host.file_dialog_answers.iter().position(|(dialog, _)| *dialog == id) else { return false };
         let (_, f) = self.host.file_dialog_answers.remove(i);
-        self.trace_event(format_args!(
-            "file-dialog:answer:{}",
-            if result.as_ref().is_ok_and(DialogAnswer::is_some) { "path" } else if result.is_ok() { "cancel" } else { "error" }
-        ));
+        let tag = match &result {
+            Ok(DialogAnswer::Unsupported) => "unsupported",
+            Ok(ans) if ans.is_some() => "path",
+            Ok(_) => "cancel",
+            Err(_) => "error",
+        };
+        self.trace_event(format_args!("file-dialog:answer:{tag}"));
         f(app.states(), result, one);
         true
     }

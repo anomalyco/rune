@@ -24,6 +24,7 @@ var targets: [Target] = [
         linkerSettings: [
             .linkedFramework("UIKit", .when(platforms: [.iOS])),
             .linkedFramework("UniformTypeIdentifiers", .when(platforms: [.iOS])),
+            .linkedFramework("PhotosUI", .when(platforms: [.iOS])),
             .linkedFramework("QuartzCore", .when(platforms: [.iOS])),
             .linkedFramework("Metal", .when(platforms: [.iOS])),
             .linkedFramework("CoreText", .when(platforms: [.iOS])),

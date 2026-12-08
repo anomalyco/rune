@@ -24,7 +24,7 @@ use super::driver::{BoxedApp, IosApp};
 use super::edit_actions::EditAction;
 use super::edit_menu::EditMenuState;
 use super::field_touch::FieldTouchState;
-use super::files::{ActivePicker, SecurityScopedGuard};
+use super::files::SecurityScopedGuard;
 use super::haptics::HapticEngine;
 use super::keyboard;
 use super::lifecycle::{EventPump, can_destroy_view_on_current_thread};
@@ -52,6 +52,7 @@ pub(super) use selection::{
     handle_floating_cursor_end, handle_floating_cursor_update, handle_motion_ended,
     handle_shake_choice,
 };
+use step::ActiveModalPicker;
 pub(super) use step::{deliver_file_dialog_answer, step_view_retained};
 
 #[link(name = "UIKit", kind = "framework")]
@@ -68,7 +69,7 @@ pub(super) struct ViewInner {
     haptics: HapticEngine,
     observers: Vec<Retained<AnyObject>>,
     scroll_top: top::ScrollToTopSentinel,
-    active_picker: Option<ActivePicker>,
+    active_picker: Option<ActiveModalPicker>,
     security_scopes: SecurityScopeTracker<SecurityScopedGuard>,
     pub(super) text_sessions: SessionManager,
     pub(super) field_touch: FieldTouchState,

@@ -253,6 +253,7 @@ pub use el::text_input;
 pub use file_dialog::{
     FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult,
     FileDialogs, FileHandle, FileHandleProvider, FileHandleResult, FileHandlesResult,
+    PhotoFilter, PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation,
     SaveFileChoice, SaveFileDialogResult, ScriptedFileDialog,
 };
 pub use frame::capture::CaptureError;
