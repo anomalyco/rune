@@ -697,7 +697,7 @@ impl RuntimeCore {
         };
         let now = self.now_clock();
         let path = self.tree.nodes[i].path.clone();
-        let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval);
+        let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval, false);
         let d = self.down_drag(i, x, y, clicks, false);
         let drag_handler = self.drags_with(i, button).then(|| self.tree.nodes[i].handlers.on_drag.clone()).flatten();
         if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.clone(), d, button), activation); }

@@ -87,11 +87,7 @@ impl RuntimeCore {
         let event_time = self.pointer.touch.event_time;
         let Some(held) = self.pointer.press.held() else { return };
         let (path, d, at, button, is_drag, is_touch, activation) = (held.path.clone(), held.drag, held.at, held.button, held.drag_handler.is_some(), held.touch, held.activation);
-        let past_slop = if is_touch {
-            (x - at.0).hypot(y - at.1) > touch_machine::TOUCH_SLOP
-        } else {
-            !press_run::within_slop(at, (x, y))
-        };
+        let past_slop = !press_run::within_drag_slop(at, (x, y), is_touch);
         let velocity = if let Some(held) = self.pointer.press.held_mut() {
             held.moved |= past_slop;
             if drag_move {

@@ -266,7 +266,7 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks();
             1
         } else {
-            self.pointer.press_click(&path, crate::PointerButton::Secondary, now, (x, y), self.double_click_interval)
+            self.pointer.press_click(&path, crate::PointerButton::Secondary, now, (x, y), self.double_click_interval, false)
         };
         let d = self.down_drag(di, x, y, clicks, touch);
         let drag_handler = self.tree.nodes[di].handlers.on_drag.clone();

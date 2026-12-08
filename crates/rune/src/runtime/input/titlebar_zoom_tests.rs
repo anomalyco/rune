@@ -22,11 +22,11 @@ fn pure_machine_drops_clicks_during_toggling_and_before_until_then_accepts_delib
 
     // 1. First double-click at t=0.00, 0.06 -> Drag then DoubleClick.
     assert_eq!(
-        effects(step(&mut state, Event::Region { now: 0.00, point: POINT, interval: INTERVAL, defer: false })),
+        effects(step(&mut state, Event::Region { now: 0.00, point: POINT, interval: INTERVAL, defer: false, touch: false })),
         vec![Request::Action(TitlebarAction::Drag)],
     );
     assert_eq!(
-        effects(step(&mut state, Event::Region { now: 0.06, point: POINT, interval: INTERVAL, defer: false })),
+        effects(step(&mut state, Event::Region { now: 0.06, point: POINT, interval: INTERVAL, defer: false, touch: false })),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
 
@@ -35,8 +35,8 @@ fn pure_machine_drops_clicks_during_toggling_and_before_until_then_accepts_delib
     assert_eq!(state, TitlebarPress::Toggling);
 
     // Any press arriving re-entrantly while Toggling is dropped.
-    assert!(effects(step(&mut state, Event::Region { now: 0.10, point: POINT, interval: INTERVAL, defer: false })).is_empty());
-    assert!(effects(step(&mut state, Event::Empty { now: 0.11, point: POINT, interval: INTERVAL, band: true })).is_empty());
+    assert!(effects(step(&mut state, Event::Region { now: 0.10, point: POINT, interval: INTERVAL, defer: false, touch: false })).is_empty());
+    assert!(effects(step(&mut state, Event::Empty { now: 0.11, point: POINT, interval: INTERVAL, band: true, touch: false })).is_empty());
     assert_eq!(state, TitlebarPress::Toggling);
 
     // Host finishes zoom at t=0.435.
@@ -47,7 +47,7 @@ fn pure_machine_drops_clicks_during_toggling_and_before_until_then_accepts_delib
     //    are ALL dropped with zero Drag and zero DoubleClick.
     for &t in &[0.12, 0.18, 0.24, 0.30, 0.36, 0.40, 0.42, 0.434] {
         assert!(
-            effects(step(&mut state, Event::Region { now: t, point: POINT, interval: INTERVAL, defer: false })).is_empty(),
+            effects(step(&mut state, Event::Region { now: t, point: POINT, interval: INTERVAL, defer: false, touch: false })).is_empty(),
             "stale press at t={t} (< 0.435) must be dropped",
         );
         assert!(effects(step(&mut state, Event::Release)).is_empty());
@@ -57,19 +57,19 @@ fn pure_machine_drops_clicks_during_toggling_and_before_until_then_accepts_delib
     // Focus/pointer cancel during Settled must not wipe the watermark.
     assert!(effects(step(&mut state, Event::Clear)).is_empty());
     assert_eq!(state, TitlebarPress::Settled { until: 0.435 });
-    assert!(effects(step(&mut state, Event::Region { now: 0.4349, point: POINT, interval: INTERVAL, defer: false })).is_empty());
+    assert!(effects(step(&mut state, Event::Region { now: 0.4349, point: POINT, interval: INTERVAL, defer: false, touch: false })).is_empty());
 
     // 3. A click straddling until: stale first click at 0.43 (dropped) + fresh click at 0.44
     //    must NOT pair into a spurious double-click; 0.44 starts a fresh single press.
-    assert!(effects(step(&mut state, Event::Region { now: 0.43, point: POINT, interval: INTERVAL, defer: false })).is_empty());
+    assert!(effects(step(&mut state, Event::Region { now: 0.43, point: POINT, interval: INTERVAL, defer: false, touch: false })).is_empty());
     assert_eq!(
-        effects(step(&mut state, Event::Region { now: 0.44, point: POINT, interval: INTERVAL, defer: false })),
+        effects(step(&mut state, Event::Region { now: 0.44, point: POINT, interval: INTERVAL, defer: false, touch: false })),
         vec![Request::Action(TitlebarAction::Drag)],
     );
 
     // 4. Deliberate second click at 0.50 (after zoom completed) immediately toggles back!
     assert_eq!(
-        effects(step(&mut state, Event::Region { now: 0.50, point: POINT, interval: INTERVAL, defer: false })),
+        effects(step(&mut state, Event::Region { now: 0.50, point: POINT, interval: INTERVAL, defer: false, touch: false })),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
 }
@@ -78,39 +78,39 @@ fn pure_machine_drops_clicks_during_toggling_and_before_until_then_accepts_delib
 fn pure_machine_native_band_empty_drops_stale_clicks_and_non_blocking_toggle_preserves_linux_windows() {
     // 1. Native titlebar band (Event::Empty { band: true }) obeys the same Settled { until } gate.
     let mut band = TitlebarPress::Rest;
-    assert!(effects(step(&mut band, Event::Empty { now: 1.00, point: POINT, interval: INTERVAL, band: true })).is_empty());
+    assert!(effects(step(&mut band, Event::Empty { now: 1.00, point: POINT, interval: INTERVAL, band: true, touch: false })).is_empty());
     assert_eq!(
-        effects(step(&mut band, Event::Empty { now: 1.05, point: POINT, interval: INTERVAL, band: true })),
+        effects(step(&mut band, Event::Empty { now: 1.05, point: POINT, interval: INTERVAL, band: true, touch: false })),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     let _ = step(&mut band, Event::ToggleStart);
     let _ = step(&mut band, Event::ToggleEnd { until: 1.425 });
     for &t in &[1.10, 1.15, 1.30, 1.35] {
-        assert!(effects(step(&mut band, Event::Empty { now: t, point: POINT, interval: INTERVAL, band: true })).is_empty());
+        assert!(effects(step(&mut band, Event::Empty { now: t, point: POINT, interval: INTERVAL, band: true, touch: false })).is_empty());
     }
     // Deliberate double-click after 1.425 works.
-    assert!(effects(step(&mut band, Event::Empty { now: 1.50, point: POINT, interval: INTERVAL, band: true })).is_empty());
+    assert!(effects(step(&mut band, Event::Empty { now: 1.50, point: POINT, interval: INTERVAL, band: true, touch: false })).is_empty());
     assert_eq!(
-        effects(step(&mut band, Event::Empty { now: 1.55, point: POINT, interval: INTERVAL, band: true })),
+        effects(step(&mut band, Event::Empty { now: 1.55, point: POINT, interval: INTERVAL, band: true, touch: false })),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
 
     // 2. Non-blocking toggle (Windows/Linux: until == press time) in deferred-drag mode still
     //    accepts an immediate follow-up double-click with zero Drag.
     let mut linux = TitlebarPress::Rest;
-    assert!(effects(step(&mut linux, Event::Region { now: 2.00, point: POINT, interval: INTERVAL, defer: true })).is_empty());
+    assert!(effects(step(&mut linux, Event::Region { now: 2.00, point: POINT, interval: INTERVAL, defer: true, touch: false })).is_empty());
     let _ = step(&mut linux, Event::Release);
     assert_eq!(
-        effects(step(&mut linux, Event::Region { now: 2.05, point: POINT, interval: INTERVAL, defer: true })),
+        effects(step(&mut linux, Event::Region { now: 2.05, point: POINT, interval: INTERVAL, defer: true, touch: false })),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
     let _ = step(&mut linux, Event::ToggleStart);
     let _ = step(&mut linux, Event::ToggleEnd { until: 2.05 });
     // Immediate click at t=2.05 (== until) is NOT dropped.
-    assert!(effects(step(&mut linux, Event::Region { now: 2.05, point: POINT, interval: INTERVAL, defer: true })).is_empty());
+    assert!(effects(step(&mut linux, Event::Region { now: 2.05, point: POINT, interval: INTERVAL, defer: true, touch: false })).is_empty());
     let _ = step(&mut linux, Event::Release);
     assert_eq!(
-        effects(step(&mut linux, Event::Region { now: 2.10, point: POINT, interval: INTERVAL, defer: true })),
+        effects(step(&mut linux, Event::Region { now: 2.10, point: POINT, interval: INTERVAL, defer: true, touch: false })),
         vec![Request::Action(TitlebarAction::DoubleClick)],
     );
 }
