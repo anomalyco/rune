@@ -253,6 +253,10 @@ impl SelectionTracker {
         self.seats.remove(&seat_id);
     }
 
+    #[cfg_attr(
+        not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))),
+        allow(dead_code)
+    )]
     pub(crate) fn clear(&mut self) {
         self.seats.clear();
     }
