@@ -993,7 +993,7 @@ fn over_256_changed_rects_in_separate_panes_cluster_instead_of_collapsing() {
     assert!((sum as f32) < 0.1 * (1200.0 * 800.0), "clustered area must stay well below MOST: {sum}");
     let (out, _, _) = classify_changed(&old, &new, size, GlyphAtlas::default(), 0, &mut s);
     assert!(matches!(out, Area::Rects(r) if r.len() == 3), "must not collapse to Area::All");
-    let full = |c: f32| (0..180u32).map(|i| mk((i % 15) as f32 * 80.0, (i / 15) as f32 * 66.0, c)).collect::<Vec<_>>();
+    let full = |c: f32| (0..480u32).map(|i| mk((i % 24) as f32 * 50.0, (i / 24) as f32 * 40.0, c)).collect::<Vec<_>>();
     let (all, why, _) = classify_changed(&full(0.2), &full(0.8), size, GlyphAtlas::default(), 0, &mut s);
     assert_eq!((all, why), (Area::All, "most of it changed"));
 }

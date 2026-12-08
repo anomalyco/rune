@@ -25,7 +25,7 @@ use cull::{PresentBaseline, Units, backdrop_effects_fit_present, gather_bounds, 
 use super::*;
 
 /// Rectangles a frame redraws at most.
-pub(crate) const MAX_RECTS: usize = 4;
+pub(crate) const MAX_RECTS: usize = 8;
 
 /// Fullscreen exact-texel blit shader used when the presentation drawable lacks `COPY_DST`
 /// (for example WebGL2 canvas targets): copies every texel via `textureLoad` with no filtering
