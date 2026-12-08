@@ -45,6 +45,8 @@ pub(in crate::window) struct Cpu {
     /// Outcome of the most recent CPU `prepare_render` attempt (so `count_drift` only compares
     /// exact same-scene CPU and GPU frames when the GPU takes over).
     pub(super) last_frame: CpuLastFrame,
+    /// Whether this window already recorded/logged its `cpu_first.needs_gpu` diagnostic.
+    needs_gpu_logged: bool,
 }
 
 /// What a CPU window has of its buffer. GDI draws nothing into a hidden window, so the first
@@ -190,7 +192,7 @@ impl Host {
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         self.native_handle.native.concealed.store(false, Ordering::Release);
         let native = {
-            let mode = SurfaceMode::Cpu { cpu: Cpu { buffer, painter, shown: Shown::Nothing, show: Some(focus), last_frame: CpuLastFrame::None }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
+            let mode = SurfaceMode::Cpu { cpu: Cpu { buffer, painter, shown: Shown::Nothing, show: Some(focus), last_frame: CpuLastFrame::None, needs_gpu_logged: false }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
             let aspect_ratio = self.aspect_ratio.and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
             Native { cloak, frame, aspect_ratio, mode, a11y_start, ..Default::default() }
         };
@@ -390,6 +392,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         let Some(l) = self.host.win.as_mut() else { return RenderPrep::Abort };
         let (width, height) = (l.config.width, l.config.height);
         let rt = self.host.app.rt_mut();
+        let first_frame_ready = l.first_frame.ready();
         let handing_over = matches!(l.native.mode, SurfaceMode::HandingOver { .. });
         let gpu_failed = matches!(l.native.mode, SurfaceMode::Cpu { job: GpuJob::Failed, .. });
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return RenderPrep::Abort };
@@ -419,7 +422,15 @@ impl FrameHost for CpuWindowFrame<'_> {
                     return RenderPrep::Ready(None);
                 }
                 if !gpu_failed {
-                    crate::marks::mark("cpu_first.needs_gpu");
+                    if !cpu.needs_gpu_logged {
+                        cpu.needs_gpu_logged = true;
+                        crate::window::cpu_first::record_needs_gpu(
+                            crate::render::cpu_boot::NeedsGpu::Target,
+                            None,
+                            !first_frame_ready,
+                            true,
+                        );
+                    }
                     self.host.start_gpu_for_needs_gpu();
                 }
                 if self.host.win.as_ref().is_some_and(|w| matches!(w.native.mode, SurfaceMode::Cpu { job: GpuJob::Failed, .. })) {
@@ -465,7 +476,7 @@ impl FrameHost for CpuWindowFrame<'_> {
                 RenderPrep::Ready(Some(painted.rects))
             }
             Err(why) => {
-                let first_frame_ready = l.first_frame.ready();
+                let cause_idx = scene.needs_gpu_cause().and_then(|(_, idx)| idx);
                 let action = needs_gpu_frame_action(first_frame_ready, handing_over, why);
                 // Mid-session degradable NeedsGpu frames paint live without their GPU-only
                 // modifier while the GPU builds off the UI thread, avoiding a full-window freeze.
@@ -509,7 +520,16 @@ impl FrameHost for CpuWindowFrame<'_> {
                     cpu.last_frame = CpuLastFrame::Held;
                 }
                 if !handing_over {
-                    crate::marks::mark("cpu_first.needs_gpu");
+                    if !cpu.needs_gpu_logged {
+                        cpu.needs_gpu_logged = true;
+                        let element = rt.needs_gpu_element_label(why, cause_idx);
+                        crate::window::cpu_first::record_needs_gpu(
+                            why,
+                            element.as_deref(),
+                            !first_frame_ready,
+                            true,
+                        );
+                    }
                     self.host.start_gpu_for_needs_gpu();
                 }
                 if let Some(rects) = degraded_rects {

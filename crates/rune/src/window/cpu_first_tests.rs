@@ -247,3 +247,264 @@ fn macos_opens_on_cpu_decision_matrix() {
         assert!(!CpuFirst::macos_degraded_paint(reason), "{reason:?}");
     }
 }
+
+#[test]
+fn needs_gpu_names_cover_all_variants() {
+    use crate::render::cpu_boot::NeedsGpu;
+
+    let cases = [
+        (NeedsGpu::LinearBlend, "LinearBlend"),
+        (NeedsGpu::NativeSurface, "NativeSurface"),
+        (NeedsGpu::SlugText, "SlugText"),
+        (NeedsGpu::LayerBlur, "LayerBlur"),
+        (NeedsGpu::ElementShader, "ElementShader"),
+        (NeedsGpu::TurnedLayer, "TurnedLayer"),
+        (NeedsGpu::BackdropBlur, "BackdropBlur"),
+        (NeedsGpu::Effect, "Effect"),
+        (NeedsGpu::OutlineGlyph, "OutlineGlyph"),
+        (NeedsGpu::UnknownKind, "UnknownKind"),
+        (NeedsGpu::Target, "Target"),
+    ];
+    for (reason, expected) in cases {
+        assert_eq!(reason.name(), expected);
+    }
+}
+
+#[test]
+fn needs_gpu_log_env_gate_matches_gpu_log_and_perf_warn() {
+    use std::ffi::OsStr;
+
+    let os = OsStr::new;
+    assert!(!super::needs_gpu_log_enabled_for(None, None));
+    assert!(!super::needs_gpu_log_enabled_for(Some(os("")), Some(os(""))));
+    assert!(!super::needs_gpu_log_enabled_for(Some(os("0")), Some(os("0"))));
+    assert!(!super::needs_gpu_log_enabled_for(Some(os("0")), None));
+    assert!(!super::needs_gpu_log_enabled_for(None, Some(os("0"))));
+    assert!(super::needs_gpu_log_enabled_for(Some(os("1")), None));
+    assert!(super::needs_gpu_log_enabled_for(None, Some(os("1"))));
+    assert!(super::needs_gpu_log_enabled_for(Some(os("0")), Some(os("1"))));
+    assert!(super::needs_gpu_log_enabled_for(Some(os("1")), Some(os("0"))));
+    assert!(super::needs_gpu_log_enabled_for(Some(os("true")), None));
+}
+
+#[test]
+fn format_needs_gpu_log_includes_reason_and_optional_element() {
+    use crate::render::cpu_boot::NeedsGpu;
+
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::ElementShader, Some("logout/head"), true, true),
+        "rune: the first frame needs the GPU (ElementShader, element \"logout/head\"); it waits for the GPU instead of showing a CPU frame"
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::ElementShader, None, true, true),
+        "rune: the first frame needs the GPU (ElementShader); it waits for the GPU instead of showing a CPU frame"
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::LayerBlur, Some(""), true, true),
+        "rune: the first frame needs the GPU (LayerBlur); it waits for the GPU instead of showing a CPU frame"
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::LayerBlur, Some("modal/sheet"), false, true),
+        "rune: a frame needs the GPU (LayerBlur, element \"modal/sheet\"); starting GPU handover"
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::SlugText, None, true, false),
+        "rune: the first frame needs the GPU (SlugText); no GPU handover is available on this CPU-only window"
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::OutlineGlyph, Some("badge/glyph"), false, false),
+        "rune: a frame needs the GPU (OutlineGlyph, element \"badge/glyph\"); holding the previous CPU frame (no GPU handover)"
+    );
+}
+
+#[test]
+fn record_needs_gpu_marks_preserves_mark_and_records_first_reason_and_element() {
+    use crate::render::cpu_boot::NeedsGpu;
+
+    {
+        let _scope = crate::marks::test_scope();
+        super::record_needs_gpu_marks(NeedsGpu::ElementShader, Some("logout/head"));
+        // Subsequent events must not overwrite either the mark or the paired notes.
+        super::record_needs_gpu_marks(NeedsGpu::LayerBlur, Some("other/node"));
+
+        let marks = crate::marks::marks();
+        let count = marks.iter().filter(|(name, _)| *name == "cpu_first.needs_gpu").count();
+        assert_eq!(count, 1, "existing cpu_first.needs_gpu mark name must be recorded verbatim once");
+
+        let notes = crate::marks::notes();
+        assert!(notes.contains(&("cpu_first.needs_gpu", "ElementShader")), "notes: {notes:?}");
+        assert!(notes.contains(&("cpu_first.needs_gpu.element", "logout/head")), "notes: {notes:?}");
+    }
+
+    // An unkeyed/scene-wide first event must not inherit a later event's element path.
+    {
+        let _scope = crate::marks::test_scope();
+        super::record_needs_gpu_marks(NeedsGpu::LayerBlur, None);
+        super::record_needs_gpu_marks(NeedsGpu::ElementShader, Some("card/fx"));
+
+        let marks = crate::marks::marks();
+        assert!(marks.iter().any(|(name, _)| *name == "cpu_first.needs_gpu"));
+
+        let notes = crate::marks::notes();
+        assert!(notes.contains(&("cpu_first.needs_gpu", "LayerBlur")), "notes: {notes:?}");
+        assert!(
+            !notes.iter().any(|(k, _)| *k == "cpu_first.needs_gpu.element"),
+            "unkeyed first event must omit element note: {notes:?}"
+        );
+    }
+
+    // Characters that break unescaped note consumers (quotes, backslashes, newlines) are sanitized.
+    {
+        let _scope = crate::marks::test_scope();
+        super::record_needs_gpu_marks(NeedsGpu::BackdropBlur, Some("row\"a\\b\nc"));
+
+        let notes = crate::marks::notes();
+        assert!(notes.contains(&("cpu_first.needs_gpu", "BackdropBlur")), "notes: {notes:?}");
+        assert!(notes.contains(&("cpu_first.needs_gpu.element", "row'a/b c")), "notes: {notes:?}");
+    }
+}
+
+#[test]
+fn scene_needs_gpu_cause_maps_keyed_and_unkeyed_elements() {
+    use crate::render::cpu_boot::{NeedsGpu, Scene};
+    use crate::{Color, ElementShader, Env, Runtime, el};
+
+    const SHADER_WGSL: &str = "\
+@fragment
+fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+    let c = rune_sample_srgb(in.uv);
+    return rune_from_srgb(vec4<f32>(1.0 - c.rgb, c.a));
+}
+";
+
+    // Keyed `El::shader` element (not a turned plain box).
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            el().size(120.0, 120.0).child(
+                el().key("logout").child(
+                    el().key("head")
+                        .size(32.0, 32.0)
+                        .fill(Color::WHITE)
+                        .shader(ElementShader::new(SHADER_WGSL)),
+                ),
+            )
+        },
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (120, 120), rt.clear_color());
+    let (why, idx) = scene.needs_gpu_cause().expect("shader must require GPU");
+    assert_eq!(why, NeedsGpu::ElementShader);
+    assert!(idx.is_some());
+    assert_eq!(rt.core().needs_gpu_element_label(why, idx).as_deref(), Some("logout/head"));
+
+    // Keyed `El::blur` layer with a keyed child blames the layer owner, not its child.
+    let mut rt_blur = Runtime::new(
+        (),
+        |_, _| {
+            el().size(120.0, 120.0).child(
+                el().key("card").child(
+                    el().key("halo")
+                        .size(48.0, 48.0)
+                        .blur(6.0)
+                        .child(el().key("inner").size(16.0, 16.0).fill(Color::WHITE)),
+                ),
+            )
+        },
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_blur.frame(0.0);
+    let scene_blur = Scene::new(
+        &rt_blur.instances,
+        &rt_blur.text.atlas,
+        &rt_blur.images,
+        (120, 120),
+        rt_blur.clear_color(),
+    );
+    let (why, idx) = scene_blur.needs_gpu_cause().expect("blur must require GPU");
+    assert_eq!(why, NeedsGpu::LayerBlur);
+    assert_eq!(rt_blur.core().needs_gpu_element_label(why, idx).as_deref(), Some("card/halo"));
+
+    // Nested `El::backdrop_blur` inside an enclosing opacity layer.
+    let mut rt_bg = Runtime::new(
+        (),
+        |_, _| {
+            el().size(120.0, 120.0).child(
+                el().key("panel")
+                    .size(120.0, 120.0)
+                    .opacity(0.5)
+                    .child(el().size(16.0, 16.0).fill(Color::WHITE))
+                    .child(el().key("glass").size(32.0, 32.0).backdrop_blur(8.0)),
+            )
+        },
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_bg.frame(0.0);
+    let scene_bg = Scene::new(
+        &rt_bg.instances,
+        &rt_bg.text.atlas,
+        &rt_bg.images,
+        (120, 120),
+        rt_bg.clear_color(),
+    );
+    let (why, idx) = scene_bg.needs_gpu_cause().expect("nested backdrop blur must require GPU");
+    assert_eq!(why, NeedsGpu::BackdropBlur);
+    assert_eq!(rt_bg.core().needs_gpu_element_label(why, idx).as_deref(), Some("panel/glass"));
+
+    // Unkeyed leaf inside a keyed ancestor reports the ancestor scope.
+    let mut rt_anc = Runtime::new(
+        (),
+        |_, _| {
+            el().size(120.0, 120.0)
+                .child(el().key("toolbar").child(el().size(32.0, 32.0).fill(Color::WHITE).blur(6.0)))
+        },
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_anc.frame(0.0);
+    let scene_anc = Scene::new(
+        &rt_anc.instances,
+        &rt_anc.text.atlas,
+        &rt_anc.images,
+        (120, 120),
+        rt_anc.clear_color(),
+    );
+    let (why, idx) = scene_anc.needs_gpu_cause().expect("blur must require GPU");
+    assert_eq!(why, NeedsGpu::LayerBlur);
+    assert_eq!(rt_anc.core().needs_gpu_element_label(why, idx).as_deref(), Some("toolbar"));
+
+    // Completely unkeyed element yields `None` cleanly.
+    let mut rt_unkeyed = Runtime::new(
+        (),
+        |_, _| el().size(120.0, 120.0).child(el().size(32.0, 32.0).fill(Color::WHITE).blur(6.0)),
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_unkeyed.frame(0.0);
+    let scene_unkeyed = Scene::new(
+        &rt_unkeyed.instances,
+        &rt_unkeyed.text.atlas,
+        &rt_unkeyed.images,
+        (120, 120),
+        rt_unkeyed.clear_color(),
+    );
+    let (why, idx) = scene_unkeyed.needs_gpu_cause().expect("blur must require GPU");
+    assert_eq!(why, NeedsGpu::LayerBlur);
+    assert_eq!(rt_unkeyed.core().needs_gpu_element_label(why, idx), None);
+
+    // Scene-wide `LinearBlend` yields `None` instance index and `None` element label.
+    let scene_linear = scene_unkeyed.srgb_blend(false);
+    assert_eq!(scene_linear.needs_gpu_cause(), Some((NeedsGpu::LinearBlend, None)));
+    assert_eq!(rt_unkeyed.core().needs_gpu_element_label(NeedsGpu::LinearBlend, None), None);
+}
+
+#[test]
+fn needs_gpu_diagnostics_preserve_core_type_sizes() {
+    assert_eq!(std::mem::size_of::<crate::render::Instance>(), 128);
+    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}

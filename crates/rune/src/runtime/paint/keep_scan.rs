@@ -461,6 +461,34 @@ impl PaintKeep {
         Some((r.id, r.end, r.inst, r.inh, r.keep))
     }
 
+    /// Maps an emitted `instance_index` back to the deepest recorded node whose subtree span
+    /// contains it, or `None` when `PaintKeep` did not record this frame (for example when a node
+    /// was lifted out of tree order) or the index is out of range.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn node_for_instance(&self, nodes: &[Node], instance_index: usize) -> Option<usize> {
+        if !self.recording || self.recs.len() != nodes.len() {
+            return None;
+        }
+        let target = u32::try_from(instance_index).ok()?;
+        let mut best: Option<(usize, u32)> = None;
+        for (i, (rec, node)) in self.recs.iter().zip(nodes.iter()).enumerate() {
+            if rec.id != node.id {
+                continue;
+            }
+            let [start, end] = rec.inst;
+            if start <= target && target < end {
+                let span = end - start;
+                if best.is_none_or(|(best_i, best_span)| span < best_span || (span == best_span && i > best_i)) {
+                    best = Some((i, span));
+                }
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
     /// Releases excess capacity in `PaintKeep`'s stale swap buffers and live record arrays at rest
     /// while keeping the last paint's `recs`/`shift`/`pages` intact for the next paint.
     pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize) {
@@ -699,6 +727,36 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     ps.gradient_glyphs.rest();
     ps.fast.rest(tree);
     ps.keep.rest(live_nodes, live_inst);
+}
+
+impl RuntimeCore {
+    /// Returns the decoded keyed element path (for example `"logout/head"`) responsible for a
+    /// `CpuPainter` `NeedsGpu` refusal on the current painted frame, or `None` when the cause is
+    /// scene-wide, the element and its ancestors have no key, or `PaintKeep` did not record spans.
+    ///
+    /// Called only on the cold `NeedsGpu` refusal path so normal frames allocate nothing.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn needs_gpu_element_label(
+        &self,
+        why: crate::render::cpu_boot::NeedsGpu,
+        instance_index: Option<usize>,
+    ) -> Option<String> {
+        let node_idx = if let Some(idx) = instance_index {
+            self.paint.keep.node_for_instance(&self.tree.nodes, idx)?
+        } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
+            self.tree.nodes.iter().enumerate().find_map(|(i, n)| {
+                (n.vis.surface.is_some() && self.paint.seen.get(i).copied().unwrap_or(false))
+                    .then_some(i)
+            })?
+        } else {
+            return None;
+        };
+        let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
+        (!label.is_empty()).then_some(label)
+    }
 }
 
 #[cfg(test)]

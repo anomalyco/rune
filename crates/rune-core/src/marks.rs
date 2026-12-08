@@ -176,7 +176,10 @@ pub fn metrics() -> Vec<(&'static str, u64)> {
     with_local(|s| s.book.metrics.clone()).unwrap_or_else(|| book().metrics.clone())
 }
 
-/// What Rune chose on the way: `uber` names the uber shader the first renderer drew with.
+/// What Rune chose on the way: `uber` names the uber shader the first renderer drew with,
+/// `adapter` names the GPU adapter, and when a CPU-first frame falls back to the GPU
+/// (`cpu_first.needs_gpu`), `cpu_first.needs_gpu` records the `NeedsGpu` variant name (plus
+/// `cpu_first.needs_gpu.element` with the keyed element path when available).
 pub fn notes() -> Vec<(&'static str, &'static str)> {
     with_local(|s| s.book.notes.clone()).unwrap_or_else(|| book().notes.clone())
 }

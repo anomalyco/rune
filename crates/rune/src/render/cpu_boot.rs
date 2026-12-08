@@ -271,28 +271,38 @@ impl<'a> Scene<'a> {
 
     /// The first thing in this frame only the GPU can draw, or None when `paint` draws all of it.
     pub fn needs_gpu(&self) -> Option<NeedsGpu> {
-        if !self.srgb_blend { return Some(NeedsGpu::LinearBlend); }
-        if self.native_surfaces { return Some(NeedsGpu::NativeSurface); }
-        if self.smoothing == Some(FontSmoothing::Slug) { return Some(NeedsGpu::SlugText); }
+        self.needs_gpu_cause().map(|(why, _)| why)
+    }
+
+    /// The first thing in this frame only the GPU can draw, together with the offending index in
+    /// `self.instances` when the cause is a specific instance (and `None` for scene-wide switches
+    /// like [`NeedsGpu::LinearBlend`], [`NeedsGpu::NativeSurface`], and [`NeedsGpu::SlugText`]).
+    pub(crate) fn needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
+        if !self.srgb_blend { return Some((NeedsGpu::LinearBlend, None)); }
+        if self.native_surfaces { return Some((NeedsGpu::NativeSurface, None)); }
+        if self.smoothing == Some(FontSmoothing::Slug) { return Some((NeedsGpu::SlugText, None)); }
         // How many layer scopes are open: a backdrop blur inside one reads that layer's target.
         let mut depth = 0u32;
-        self.instances.iter().find_map(|i| match i.kind() {
-            Some(Kind::Layer) if i.params[2] != 0.0 => Some(NeedsGpu::LayerBlur),
-            Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => Some(NeedsGpu::ElementShader),
-            // A quarter turn paints (`bin::quarter`); any other needs the GPU's resampling.
-            Some(Kind::Layer) if i.border[1] != 0.0 && bin::quarter(i).is_none() => Some(NeedsGpu::TurnedLayer),
-            Some(Kind::Layer) => { depth += 1; None }
-            Some(Kind::LayerEnd) => { depth = depth.saturating_sub(1); None }
-            Some(Kind::BackdropBlur) if depth > 0 => Some(NeedsGpu::BackdropBlur),
-            Some(Kind::Effect) if self.compositor => Some(NeedsGpu::Effect),
-            // Slug's rays (coverage 1) have no CPU form; Windfoil's box does (outline::coverage).
-            Some(Kind::Glyph) if i.radii[3] > 0.0 && (self.outlines.is_none() || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32) => Some(NeedsGpu::OutlineGlyph),
-            Some(
-                Kind::Rect | Kind::Shadow | Kind::Glyph | Kind::Inset | Kind::Gradient
-                | Kind::Segment | Kind::Triangle | Kind::Image | Kind::Dashed | Kind::Radial
-                | Kind::Effect | Kind::BackdropBlur,
-            ) => None,
-            None => Some(NeedsGpu::UnknownKind),
+        self.instances.iter().enumerate().find_map(|(idx, i)| {
+            let why = match i.kind() {
+                Some(Kind::Layer) if i.params[2] != 0.0 => NeedsGpu::LayerBlur,
+                Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
+                // A quarter turn paints (`bin::quarter`); any other needs the GPU's resampling.
+                Some(Kind::Layer) if i.border[1] != 0.0 && bin::quarter(i).is_none() => NeedsGpu::TurnedLayer,
+                Some(Kind::Layer) => { depth += 1; return None; }
+                Some(Kind::LayerEnd) => { depth = depth.saturating_sub(1); return None; }
+                Some(Kind::BackdropBlur) if depth > 0 => NeedsGpu::BackdropBlur,
+                Some(Kind::Effect) if self.compositor => NeedsGpu::Effect,
+                // Slug's rays (coverage 1) have no CPU form; Windfoil's box does (outline::coverage).
+                Some(Kind::Glyph) if i.radii[3] > 0.0 && (self.outlines.is_none() || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32) => NeedsGpu::OutlineGlyph,
+                Some(
+                    Kind::Rect | Kind::Shadow | Kind::Glyph | Kind::Inset | Kind::Gradient
+                    | Kind::Segment | Kind::Triangle | Kind::Image | Kind::Dashed | Kind::Radial
+                    | Kind::Effect | Kind::BackdropBlur,
+                ) => return None,
+                None => NeedsGpu::UnknownKind,
+            };
+            Some((why, Some(idx)))
         })
     }
 
@@ -300,22 +310,28 @@ impl<'a> Scene<'a> {
     /// [`Scene::needs_gpu`] when `degraded` is false, or only non-degradable reasons
     /// (`SlugText`, `OutlineGlyph`, `UnknownKind`) when `degraded` is true.
     pub(super) fn blocking_needs_gpu(&self) -> Option<NeedsGpu> {
+        self.blocking_needs_gpu_cause().map(|(why, _)| why)
+    }
+
+    /// Like [`Scene::needs_gpu_cause`], returning only non-degradable reasons and their offending
+    /// instance index when `self.degraded` is true.
+    pub(crate) fn blocking_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
         if !self.degraded {
-            return self.needs_gpu();
+            return self.needs_gpu_cause();
         }
         if self.smoothing == Some(FontSmoothing::Slug) {
-            return Some(NeedsGpu::SlugText);
+            return Some((NeedsGpu::SlugText, None));
         }
-        self.instances.iter().find_map(|i| match i.kind() {
+        self.instances.iter().enumerate().find_map(|(idx, i)| match i.kind() {
             Some(Kind::Glyph)
                 if i.radii[3] > 0.0
                     && (self.outlines.is_none()
                         || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32) =>
             {
-                Some(NeedsGpu::OutlineGlyph)
+                Some((NeedsGpu::OutlineGlyph, Some(idx)))
             }
             Some(_) => None,
-            None => Some(NeedsGpu::UnknownKind),
+            None => Some((NeedsGpu::UnknownKind, Some(idx))),
         })
     }
 }
@@ -349,6 +365,24 @@ pub enum NeedsGpu {
 }
 
 impl NeedsGpu {
+    /// Static variant name recorded in `rune::marks::notes()` under `"cpu_first.needs_gpu"` and in
+    /// `RUNE_GPU_LOG` / `RUNE_PERF_WARN` diagnostic lines.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::LinearBlend => "LinearBlend",
+            Self::NativeSurface => "NativeSurface",
+            Self::SlugText => "SlugText",
+            Self::LayerBlur => "LayerBlur",
+            Self::ElementShader => "ElementShader",
+            Self::TurnedLayer => "TurnedLayer",
+            Self::BackdropBlur => "BackdropBlur",
+            Self::Effect => "Effect",
+            Self::OutlineGlyph => "OutlineGlyph",
+            Self::UnknownKind => "UnknownKind",
+            Self::Target => "Target",
+        }
+    }
+
     /// Whether a live CPU fallback frame can paint without this GPU-only feature while a
     /// mid-session GPU handover builds off the UI thread.
     ///
