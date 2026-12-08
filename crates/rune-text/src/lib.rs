@@ -333,6 +333,9 @@ pub use raster::coretext_match::FontSmoothing;
 #[doc(hidden)]
 pub use raster::effects::GlyphEffect;
 pub use raster::macos::smoothing::ApplePipeline;
+#[doc(hidden)]
+pub use raster::subpixel;
+pub use raster::subpixel::SubpixelOrder;
 pub use raster::support::SmoothingSupport;
 #[doc(hidden)]
 pub use raster::support::note_dual_source;
@@ -500,6 +503,8 @@ pub struct TextSystem {
     /// Whether `FontSmoothing::On` honours the host macOS `AppleFontSmoothing` user setting
     /// (`true` for live windows; `false` for deterministic headless runs and explicit overrides).
     respect_user_smoothing: bool,
+    /// Active horizontal LCD subpixel order (lazy host detection or explicit override).
+    subpixel: raster::subpixel::SubpixelState,
     /// The `trak` table of the first font of a family slot at a weight, upright or italic.
     primary_traks: FxHashMap<(Family, u32, bool), Option<Rc<Trak>>>,
     /// The hidden-axis coordinates (`hidden_axes`) of the same first font.

@@ -315,6 +315,49 @@ impl Host {
         }
     }
 
+    /// Synchronises the window's detected horizontal LCD subpixel order when an LCD smoothing mode
+    /// is requested and host preferences are respected. Does nothing for grayscale modes or when an
+    /// explicit `SubpixelOrder` override is active.
+    #[cfg_attr(target_os = "windows", allow(unsafe_code))]
+    pub(in crate::window) fn sync_subpixel_order(&mut self) {
+        if !self.app.rt().text.respect_user_font_smoothing() || !self.app.rt().text.atlas.lcd_wanted {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let detected = {
+            let hmonitor = self.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window)).map(|hwnd| {
+                // SAFETY: `hwnd` came from a live winit window; `MonitorFromWindow` is a read-only
+                // Win32 query returning the nearest monitor handle (or null).
+                unsafe {
+                    windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(
+                        hwnd,
+                        windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                    ) as isize
+                }
+            });
+            hmonitor
+                .and_then(crate::text::subpixel::detect_windows_monitor)
+                .unwrap_or_else(crate::text::subpixel::refresh_system_order)
+        };
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        let detected = {
+            #[cfg(x11)]
+            let x11_order = (!self.wayland)
+                .then(|| self.win.as_ref().and_then(|w| crate::platform::x11::window_ids(&w.window)))
+                .flatten()
+                .and_then(|(_, screen)| crate::platform::x11::query::subpixel_order(screen));
+            #[cfg(not(x11))]
+            let x11_order: Option<crate::text::SubpixelOrder> = None;
+            x11_order.unwrap_or_else(crate::text::subpixel::system_order)
+        };
+        #[cfg(any(target_os = "windows", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+        if self.app.rt_mut().set_detected_subpixel_order(detected)
+            && let Some(w) = &self.win
+        {
+            w.request_redraw();
+        }
+    }
+
     pub(in crate::window) fn set_app_color_scheme(&mut self, scheme: crate::ColorScheme) {
         crate::window::set_app_color_scheme_state(scheme);
         #[cfg(target_os = "macos")]

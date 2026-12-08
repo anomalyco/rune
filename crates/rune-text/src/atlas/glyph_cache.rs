@@ -10,7 +10,7 @@
 //! moved, or any glyph after the atlas evicts a page, asks the atlas again.
 use std::rc::Weak;
 
-use super::glyph_emit::{DIRECT_WRITE_KEY, Placed, atlas_quad, first_line_in_band, place};
+use super::glyph_emit::{Placed, atlas_quad, first_line_in_band, place};
 use crate::*;
 
 /// Bytes all entries may hold before the least recently painted go.
@@ -267,9 +267,8 @@ impl TextSystem {
         }
         let mut cache = std::mem::take(&mut self.glyph_cache);
         let skia = self.direct_write();
-        let tag = self.smoothing.outline_key().unwrap_or_else(|| self.apple.key());
-        let dw_tag = DIRECT_WRITE_KEY | (self.smoothing == FontSmoothing::ClearType) as u8;
-        let (inks, apple) = if skia { (self.windows.inks(), dw_tag) } else { (self.apple.inks(), tag) };
+        let apple = self.glyph_key_tag(skia);
+        let inks = if skia { self.windows.inks() } else { self.apple.inks() };
         let key = Key {
             layout: Rc::as_ptr(layout) as usize,
             inks: inks.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)),

@@ -1,0 +1,378 @@
+use super::*;
+use crate::{FontSmoothing, GlyphQuad, TextStyle, TextSystem, note_dual_source, outline};
+
+fn push_padded_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(data);
+    let rem = data.len() & 3;
+    if rem != 0 {
+        out.resize(out.len() + (4 - rem), 0);
+    }
+}
+
+fn encode_xsettings(little: bool, records: &[(&str, XSettingVal<'_>)]) -> Vec<u8> {
+    let put_u16 = |out: &mut Vec<u8>, v: u16| {
+        out.extend_from_slice(&if little { v.to_le_bytes() } else { v.to_be_bytes() });
+    };
+    let put_u32 = |out: &mut Vec<u8>, v: u32| {
+        out.extend_from_slice(&if little { v.to_le_bytes() } else { v.to_be_bytes() });
+    };
+    let mut out = Vec::new();
+    out.push(if little { b'l' } else { b'B' });
+    out.extend_from_slice(&[0, 0, 0]);
+    put_u32(&mut out, 1); // serial
+    put_u32(&mut out, records.len() as u32);
+    for (name, val) in records {
+        let kind = match val {
+            XSettingVal::Int(_) => 0u8,
+            XSettingVal::Str(_) => 1u8,
+            XSettingVal::Color(_) => 2u8,
+        };
+        out.push(kind);
+        out.push(0);
+        put_u16(&mut out, name.len() as u16);
+        push_padded_bytes(&mut out, name.as_bytes());
+        put_u32(&mut out, 42); // last-change-serial
+        match val {
+            XSettingVal::Int(i) => put_u32(&mut out, *i as u32),
+            XSettingVal::Str(s) => {
+                put_u32(&mut out, s.len() as u32);
+                push_padded_bytes(&mut out, s.as_bytes());
+            }
+            XSettingVal::Color(c) => {
+                for &ch in c {
+                    put_u16(&mut out, ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+enum XSettingVal<'a> {
+    Int(i32),
+    Str(&'a str),
+    Color([u16; 4]),
+}
+
+fn read_atlas_lcd_bytes(text: &TextSystem, quad: &GlyphQuad) -> Vec<u8> {
+    let page = quad.atlas_page();
+    let [ux, uy] = quad.atlas_uv();
+    let w = quad.rect[2].round() as u32 * 3;
+    let h = quad.rect[3].round() as u32;
+    let data = text.atlas.page_data(page).expect("atlas page present");
+    let stride = crate::ATLAS_SIZE as usize;
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for row in 0..h {
+        let start = (uy as u32 + row) as usize * stride + ux as usize;
+        out.extend_from_slice(&data[start..start + w as usize]);
+    }
+    out
+}
+
+#[test]
+fn default_order_and_predicates() {
+    assert_eq!(SubpixelOrder::default(), SubpixelOrder::Rgb);
+    assert!(!SubpixelOrder::Rgb.is_bgr());
+    assert!(SubpixelOrder::Rgb.allows_lcd());
+    assert!(SubpixelOrder::Bgr.is_bgr());
+    assert!(SubpixelOrder::Bgr.allows_lcd());
+    assert!(!SubpixelOrder::Flat.is_bgr());
+    assert!(!SubpixelOrder::Flat.allows_lcd());
+}
+
+#[test]
+fn swap_lcd_bgr_swaps_r_and_b_leaving_g_and_mean_unchanged() {
+    let original = vec![
+        10, 128, 240, // pixel 0
+        255, 64, 0,   // pixel 1
+        33, 33, 33,   // pixel 2 (neutral)
+        7, 199, 123,  // pixel 3
+    ];
+    let mut swapped = original.clone();
+    swap_lcd_bgr(&mut swapped);
+    assert_eq!(
+        swapped,
+        vec![
+            240, 128, 10,
+            0, 64, 255,
+            33, 33, 33,
+            123, 199, 7,
+        ]
+    );
+    for (rgb, bgr) in original.as_chunks::<3>().0.iter().zip(swapped.as_chunks::<3>().0) {
+        assert_eq!(bgr[0], rgb[2], "R channel receives right subpixel");
+        assert_eq!(bgr[1], rgb[1], "G channel stays identical");
+        assert_eq!(bgr[2], rgb[0], "B channel receives left subpixel");
+        let sum_rgb = u16::from(rgb[0]) + u16::from(rgb[1]) + u16::from(rgb[2]);
+        let sum_bgr = u16::from(bgr[0]) + u16::from(bgr[1]) + u16::from(bgr[2]);
+        assert_eq!(sum_rgb, sum_bgr, "grayscale average is preserved");
+    }
+    // Involution: swapping twice restores original bytes.
+    swap_lcd_bgr(&mut swapped);
+    assert_eq!(swapped, original);
+
+    // Empty and trailing non-multiple-of-3 bytes do not panic and remain untouched.
+    let mut empty: [u8; 0] = [];
+    swap_lcd_bgr(&mut empty);
+    let mut ragged = [1u8, 2, 3, 99, 100];
+    swap_lcd_bgr(&mut ragged);
+    assert_eq!(ragged, [3, 2, 1, 99, 100]);
+}
+
+#[test]
+fn windows_dwrite_and_spi_detection_parsing() {
+    assert_eq!(from_dwrite_pixel_geometry(DWRITE_GEOMETRY_FLAT), SubpixelOrder::Flat);
+    assert_eq!(from_dwrite_pixel_geometry(DWRITE_GEOMETRY_RGB), SubpixelOrder::Rgb);
+    assert_eq!(from_dwrite_pixel_geometry(DWRITE_GEOMETRY_BGR), SubpixelOrder::Bgr);
+    assert_eq!(from_dwrite_pixel_geometry(-1), SubpixelOrder::Flat);
+    assert_eq!(from_dwrite_pixel_geometry(99), SubpixelOrder::Flat);
+
+    assert_eq!(from_windows_orientation(WINDOWS_ORIENTATION_BGR), Some(SubpixelOrder::Bgr));
+    assert_eq!(from_windows_orientation(WINDOWS_ORIENTATION_RGB), Some(SubpixelOrder::Rgb));
+    assert_eq!(from_windows_orientation(2), None);
+
+    // Disabled font smoothing or non-ClearType falls back to Flat.
+    assert_eq!(from_windows_smoothing(false, WINDOWS_SMOOTHING_CLEARTYPE, WINDOWS_ORIENTATION_BGR), SubpixelOrder::Flat);
+    assert_eq!(from_windows_smoothing(true, 1, WINDOWS_ORIENTATION_BGR), SubpixelOrder::Flat);
+    assert_eq!(from_windows_smoothing(true, WINDOWS_SMOOTHING_CLEARTYPE, WINDOWS_ORIENTATION_BGR), SubpixelOrder::Bgr);
+    assert_eq!(from_windows_smoothing(true, WINDOWS_SMOOTHING_CLEARTYPE, WINDOWS_ORIENTATION_RGB), SubpixelOrder::Rgb);
+    assert_eq!(from_windows_smoothing(true, WINDOWS_SMOOTHING_CLEARTYPE, 42), SubpixelOrder::Rgb);
+}
+
+#[test]
+fn linux_fontconfig_xft_and_xsettings_parsing() {
+    assert_eq!(from_fontconfig_rgba(FC_RGBA_UNKNOWN), None);
+    assert_eq!(from_fontconfig_rgba(FC_RGBA_RGB), Some(SubpixelOrder::Rgb));
+    assert_eq!(from_fontconfig_rgba(FC_RGBA_BGR), Some(SubpixelOrder::Bgr));
+    assert_eq!(from_fontconfig_rgba(FC_RGBA_VRGB), Some(SubpixelOrder::Flat));
+    assert_eq!(from_fontconfig_rgba(FC_RGBA_VBGR), Some(SubpixelOrder::Flat));
+    assert_eq!(from_fontconfig_rgba(FC_RGBA_NONE), Some(SubpixelOrder::Flat));
+    assert_eq!(from_fontconfig_rgba(99), None);
+
+    assert_eq!(parse_rgba_name("rgb"), Some(SubpixelOrder::Rgb));
+    assert_eq!(parse_rgba_name("  RGB\t"), Some(SubpixelOrder::Rgb));
+    assert_eq!(parse_rgba_name("bgr"), Some(SubpixelOrder::Bgr));
+    assert_eq!(parse_rgba_name("BGR\n"), Some(SubpixelOrder::Bgr));
+    assert_eq!(parse_rgba_name("vrgb"), Some(SubpixelOrder::Flat));
+    assert_eq!(parse_rgba_name("VBGR"), Some(SubpixelOrder::Flat));
+    assert_eq!(parse_rgba_name("none"), Some(SubpixelOrder::Flat));
+    assert_eq!(parse_rgba_name("unknown"), None);
+    assert_eq!(parse_rgba_name(""), None);
+    assert_eq!(parse_rgba_name("pentile"), None);
+
+    assert_eq!(parse_xft_rgba("Xft.dpi: 144\nXft.antialias: 1\nXft.rgba: bgr\n"), Some(SubpixelOrder::Bgr));
+    assert_eq!(parse_xft_rgba("Xft.rgba: rgb\n  Xft.rgba: vrgb\n"), Some(SubpixelOrder::Flat));
+    assert_eq!(parse_xft_rgba("Xft.rgba: bgr\nXft.rgba: unknown\n"), Some(SubpixelOrder::Bgr));
+    assert_eq!(parse_xft_rgba("Xft.dpi: 96\n"), None);
+
+    for little in [true, false] {
+        let blob = encode_xsettings(
+            little,
+            &[
+                ("Xft/Antialias", XSettingVal::Int(1)),
+                ("Net/ThemeName", XSettingVal::Str("Adwaita")),
+                ("Net/Color", XSettingVal::Color([1, 2, 3, 4])),
+                ("Xft/RGBA", XSettingVal::Str("bgr")),
+            ],
+        );
+        assert_eq!(parse_xsettings_rgba(&blob), Some(SubpixelOrder::Bgr), "little={little}");
+
+        let flat_blob = encode_xsettings(little, &[("Xft/RGBA", XSettingVal::Str("vbgr"))]);
+        assert_eq!(parse_xsettings_rgba(&flat_blob), Some(SubpixelOrder::Flat), "little={little}");
+
+        let rgb_blob = encode_xsettings(little, &[("Xft/RGBA", XSettingVal::Str("RGB"))]);
+        assert_eq!(parse_xsettings_rgba(&rgb_blob), Some(SubpixelOrder::Rgb), "little={little}");
+
+        let missing = encode_xsettings(little, &[("Xft/HintStyle", XSettingVal::Str("hintslight"))]);
+        assert_eq!(parse_xsettings_rgba(&missing), None, "little={little}");
+    }
+
+    // Malformed / adversarial inputs return None without panicking or spinning.
+    assert_eq!(parse_xsettings_rgba(&[]), None);
+    assert_eq!(parse_xsettings_rgba(&[b'x'; 24]), None);
+    let mut huge_count = vec![b'l', 0, 0, 0, 1, 0, 0, 0];
+    huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(parse_xsettings_rgba(&huge_count), None);
+    let mut bad_kind = encode_xsettings(true, &[("Xft/Antialias", XSettingVal::Int(1))]);
+    bad_kind[12] = 99;
+    assert_eq!(parse_xsettings_rgba(&bad_kind), None);
+    let truncated = encode_xsettings(true, &[("Xft/RGBA", XSettingVal::Str("bgr"))]);
+    assert_eq!(parse_xsettings_rgba(&truncated[..truncated.len() - 4]), None);
+}
+
+#[test]
+fn windfoil_rgb_vs_bgr_swaps_outer_channels_and_separates_caches() {
+    note_dual_source(true);
+    let mut text = TextSystem::default();
+    let _changed = text.set_respect_user_font_smoothing(false);
+    text.atlas.outlines.set_support(outline::Support::Drawn);
+    text.set_font_smoothing(FontSmoothing::WindfoilRgb);
+    assert_eq!(text.subpixel_order(), SubpixelOrder::Rgb);
+    assert_eq!(text.smoothing, FontSmoothing::WindfoilRgb);
+    assert!(text.atlas.lcd);
+
+    let style = TextStyle::new(15.0, 400.0);
+    let layout = text.layout_rich("Hemp", &[], style, 1.0, None);
+
+    // 1. Emit under RGB (queued GPU fills).
+    let emit_rgb = text.emit_key();
+    let mut rgb_quads = Vec::new();
+    text.glyphs_in_lines_cached(&layout, 0..layout.len(), [10.0, 20.0], 1.0, false, &mut rgb_quads);
+    assert!(!rgb_quads.is_empty());
+    assert!(rgb_quads.iter().all(|q| q.lcd), "RGB WindfoilRgb quads must be LCD masks");
+
+    // Materialize the queued RGB fills using the exact same `outline::fill_mask` coverage.
+    let rgb_fills = text.atlas.take_cpu_fills();
+    assert!(!rgb_fills.is_empty(), "RGB WindfoilRgb queues GPU/CPU outline fills");
+    let mut rgb_masks = std::collections::HashMap::new();
+    for (page, queued) in rgb_fills {
+        for q in queued {
+            let [x, y, w, h] = q.rect;
+            let mut bytes = Vec::with_capacity((w * h) as usize);
+            outline::fill_mask(&text.atlas.outlines, &q.fill, [0, 0], w, h, &mut bytes);
+            rgb_masks.insert((page, x, y, w, h), bytes);
+        }
+    }
+
+    // 2. Switch to BGR: emit_key must change and cached replay must NOT reuse RGB atlas slots.
+    assert!(text.set_subpixel_order(SubpixelOrder::Bgr));
+    assert!(!text.set_subpixel_order(SubpixelOrder::Bgr), "re-setting same order is a no-op");
+    let emit_bgr = text.emit_key();
+    assert_ne!(emit_rgb, emit_bgr, "emit_key must separate RGB and BGR orders");
+    assert_eq!(text.smoothing, FontSmoothing::WindfoilRgb);
+    assert!(text.atlas.lcd);
+
+    let mut bgr_quads = Vec::new();
+    text.glyphs_in_lines_cached(&layout, 0..layout.len(), [10.0, 20.0], 1.0, false, &mut bgr_quads);
+    assert_eq!(bgr_quads.len(), rgb_quads.len());
+    assert!(!text.atlas.has_pending_fills(), "BGR WindfoilRgb masks upload pre-swapped bytes");
+
+    let mut saw_asymmetric_pixel = false;
+    for (rq, bq) in rgb_quads.iter().zip(&bgr_quads) {
+        assert!(bq.lcd, "BGR WindfoilRgb quad must remain an LCD mask");
+        assert_eq!(rq.rect, bq.rect, "BGR glyph quad bounds match RGB");
+        assert_ne!(rq.uv, bq.uv, "BGR must occupy a separate atlas slot from RGB");
+
+        let r_uv = rq.atlas_uv();
+        let rw = rq.rect[2].round() as u32 * 3;
+        let rh = rq.rect[3].round() as u32;
+        let rgb_bytes = rgb_masks
+            .get(&(rq.atlas_page(), r_uv[0] as u32, r_uv[1] as u32, rw, rh))
+            .expect("RGB mask recorded");
+        let bgr_bytes = read_atlas_lcd_bytes(&text, bq);
+        assert_eq!(bgr_bytes.len(), rgb_bytes.len());
+
+        for (r_px, b_px) in rgb_bytes.as_chunks::<3>().0.iter().zip(bgr_bytes.as_chunks::<3>().0) {
+            assert_eq!(b_px[0], r_px[2], "BGR R slot must hold RGB B coverage");
+            assert_eq!(b_px[1], r_px[1], "BGR G slot must stay equal to RGB G coverage");
+            assert_eq!(b_px[2], r_px[0], "BGR B slot must hold RGB R coverage");
+            if r_px[0] != r_px[2] {
+                saw_asymmetric_pixel = true;
+            }
+        }
+    }
+    assert!(saw_asymmetric_pixel, "expected asymmetric subpixel edge coverage in test glyph");
+
+    // 3. Switching back to RGB hits the originally cached RGB atlas slots.
+    assert!(text.set_subpixel_order(SubpixelOrder::Rgb));
+    let mut rgb_again = Vec::new();
+    text.glyphs_in_lines_cached(&layout, 0..layout.len(), [10.0, 20.0], 1.0, false, &mut rgb_again);
+    for (first, second) in rgb_quads.iter().zip(&rgb_again) {
+        assert_eq!(first.uv, second.uv, "switching back to RGB reuses cached RGB slot");
+    }
+
+    // 4. Flat falls back to grayscale twin (`WindfoilChromium`) and clears `atlas.lcd`.
+    assert!(text.set_subpixel_order(SubpixelOrder::Flat));
+    assert_eq!(text.smoothing, FontSmoothing::WindfoilChromium);
+    assert!(!text.atlas.lcd);
+    assert_eq!(text.font_smoothing(), FontSmoothing::WindfoilRgb, "requested mode stays WindfoilRgb");
+
+    // 5. Explicit override is not clobbered by host/monitor detection updates.
+    assert!(!text.set_detected_subpixel_order(SubpixelOrder::Rgb));
+    assert_eq!(text.subpixel_order(), SubpixelOrder::Flat);
+}
+
+#[test]
+fn moving_windfoil_rgb_outline_uses_grayscale_box_on_bgr() {
+    note_dual_source(true);
+    let mut text = TextSystem::default();
+    let _changed = text.set_respect_user_font_smoothing(false);
+    text.atlas.outlines.set_support(outline::Support::Drawn);
+    text.set_font_smoothing(FontSmoothing::WindfoilRgb);
+    text.set_emit(outline::Emit::Outline);
+
+    let style = TextStyle::new(16.0, 400.0);
+    let mut rgb_out = Vec::new();
+    text.glyphs("A", style, 1.0, [4.0, 20.0], &mut rgb_out);
+    assert_eq!(rgb_out[0].outline.expect("outline quad").coverage, 2);
+
+    assert!(text.set_subpixel_order(SubpixelOrder::Bgr));
+    let mut bgr_out = Vec::new();
+    text.glyphs("A", style, 1.0, [4.0, 20.0], &mut bgr_out);
+    assert_eq!(
+        bgr_out[0].outline.expect("outline quad").coverage,
+        0,
+        "moving outline on BGR falls back to grayscale box to avoid inverted shader fringes"
+    );
+}
+
+#[test]
+fn detected_subpixel_order_respects_headless_flag() {
+    let mut text = TextSystem::default();
+    assert_eq!(text.subpixel_order(), SubpixelOrder::Rgb);
+    assert!(text.set_detected_subpixel_order(SubpixelOrder::Bgr));
+    assert_eq!(text.subpixel_order(), SubpixelOrder::Bgr);
+    assert!(text.set_respect_user_font_smoothing(false));
+    assert_eq!(text.subpixel_order(), SubpixelOrder::Rgb, "headless ignores detected host order");
+    assert!(text.set_respect_user_font_smoothing(true));
+    assert_eq!(text.subpixel_order(), SubpixelOrder::Bgr, "live restores detected host order");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn cleartype_bgr_swaps_r_and_b_and_separates_cache_keys() {
+    note_dual_source(true);
+    let mut text = TextSystem::default();
+    let _changed = text.set_respect_user_font_smoothing(false);
+    text.atlas.outlines.set_support(outline::Support::Drawn);
+    text.set_font_smoothing(FontSmoothing::ClearType);
+    if text.smoothing != FontSmoothing::ClearType {
+        return; // DirectWrite unavailable on this host.
+    }
+
+    let style = TextStyle::new(15.0, 400.0);
+    let layout = text.layout_rich("Hemp", &[], style, 1.0, None);
+
+    let mut rgb_quads = Vec::new();
+    text.glyphs_in_lines_cached(&layout, 0..layout.len(), [10.0, 20.0], 1.0, false, &mut rgb_quads);
+    assert!(!rgb_quads.is_empty());
+    assert!(rgb_quads.iter().all(|q| q.lcd));
+
+    assert!(text.set_subpixel_order(SubpixelOrder::Bgr));
+    let mut bgr_quads = Vec::new();
+    text.glyphs_in_lines_cached(&layout, 0..layout.len(), [10.0, 20.0], 1.0, false, &mut bgr_quads);
+    assert_eq!(bgr_quads.len(), rgb_quads.len());
+
+    let mut saw_asymmetric = false;
+    for (rq, bq) in rgb_quads.iter().zip(&bgr_quads) {
+        assert!(bq.lcd);
+        assert_ne!(rq.uv, bq.uv, "ClearType BGR must not reuse RGB atlas slot");
+        let rgb_bytes = read_atlas_lcd_bytes(&text, rq);
+        let bgr_bytes = read_atlas_lcd_bytes(&text, bq);
+        assert_eq!(rgb_bytes.len(), bgr_bytes.len());
+        for (r_px, b_px) in rgb_bytes.as_chunks::<3>().0.iter().zip(bgr_bytes.as_chunks::<3>().0) {
+            assert_eq!(b_px[0], r_px[2]);
+            assert_eq!(b_px[1], r_px[1]);
+            assert_eq!(b_px[2], r_px[0]);
+            if r_px[0] != r_px[2] {
+                saw_asymmetric = true;
+            }
+        }
+    }
+    assert!(saw_asymmetric, "expected asymmetric ClearType subpixel coverage");
+
+    // Flat falls back to DirectWrite grayscale.
+    assert!(text.set_subpixel_order(SubpixelOrder::Flat));
+    assert_eq!(text.smoothing, FontSmoothing::DirectWrite);
+    assert!(!text.atlas.lcd);
+}

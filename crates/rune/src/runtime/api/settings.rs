@@ -500,5 +500,11 @@ impl<S: 'static> Runtime<S> {
     pub fn font_smoothing(&self) -> crate::FontSmoothing { self.core().font_smoothing() }
 
     #[inline(always)]
+    pub fn set_subpixel_order(&mut self, order: crate::SubpixelOrder) { self.core_mut().set_subpixel_order(order); }
+
+    #[inline(always)]
+    pub fn subpixel_order(&self) -> crate::SubpixelOrder { self.core().subpixel_order() }
+
+    #[inline(always)]
     pub fn clear_color(&self) -> [f32; 4] { self.core().clear_color() }
 }

@@ -126,6 +126,35 @@ pub(super) fn with_connection<T>(run: impl FnMut(&X11Connection) -> QueryOutcome
     SHARED.query(X11Connection::connect, run)
 }
 
+/// Reads the desktop's horizontal LCD subpixel order from X11 XSETTINGS (`Xft/RGBA`), falling
+/// back to the root window's `RESOURCE_MANAGER` database (`Xft.rgba`).
+#[cfg(x11)]
+pub(crate) fn subpixel_order(screen: Option<usize>) -> Option<crate::text::SubpixelOrder> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    with_connection(|q| {
+        let Some(info) = q.screen_info(screen) else { return QueryOutcome::NoAnswer };
+        let screen_idx = screen.unwrap_or(q.screen);
+        let root = info.root;
+        let query = || -> Result<Option<crate::text::SubpixelOrder>, x11rb::errors::ReplyError> {
+            let sel_name = format!("_XSETTINGS_S{screen_idx}");
+            let sel_atom = q.connection.intern_atom(true, sel_name.as_bytes())?.reply()?.atom;
+            let prop_atom = q.connection.intern_atom(true, b"_XSETTINGS_SETTINGS")?.reply()?.atom;
+            if sel_atom != x11rb::NONE && prop_atom != x11rb::NONE {
+                let owner = q.connection.get_selection_owner(sel_atom)?.reply()?.owner;
+                if owner != x11rb::NONE {
+                    let reply = q.connection.get_property(false, owner, prop_atom, AtomEnum::ANY, 0, 1 << 16)?.reply()?;
+                    if let Some(order) = crate::text::subpixel::parse_xsettings_rgba(&reply.value) {
+                        return Ok(Some(order));
+                    }
+                }
+            }
+            let reply = q.connection.get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16)?.reply()?;
+            Ok(crate::text::subpixel::parse_xft_rgba(&String::from_utf8_lossy(&reply.value)))
+        };
+        classify_reply(query())
+    })
+}
+
 #[cfg(test)]
 #[path = "query_tests.rs"]
 mod tests;

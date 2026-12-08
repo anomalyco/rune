@@ -658,6 +658,7 @@ pub use text::MiddleTruncate;
 pub use text::PositionedText;
 pub use text::ScriptTag;
 pub use text::SmoothingSupport;
+pub use text::SubpixelOrder;
 pub use text::Span;
 pub use text::SpanBox;
 pub use text::SpanFamily;

@@ -4795,6 +4795,7 @@ dependencies = [
  "fontique",
  "icu_properties",
  "icu_segmenter",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",

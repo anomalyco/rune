@@ -111,6 +111,31 @@ impl RuntimeCore {
         self.text.font_smoothing()
     }
 
+    /// Overrides the horizontal LCD subpixel order used by subpixel text smoothing modes
+    /// (`FontSmoothing::WindfoilRgb`, `FontSmoothing::ClearType`).
+    pub fn set_subpixel_order(&mut self, order: crate::text::SubpixelOrder) {
+        if self.text.set_subpixel_order(order) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Effective horizontal LCD subpixel order.
+    pub fn subpixel_order(&self) -> crate::text::SubpixelOrder {
+        self.text.subpixel_order()
+    }
+
+    /// Updates the host- or monitor-detected horizontal LCD subpixel order without overriding an
+    /// explicit `set_subpixel_order` choice. Returns whether the effective state changed.
+    #[cfg_attr(not(any(target_os = "windows", all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn set_detected_subpixel_order(&mut self, order: crate::text::SubpixelOrder) -> bool {
+        if self.text.set_detected_subpixel_order(order) {
+            self.commit.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn set_respect_user_font_smoothing(&mut self, respect: bool) {
         if self.text.set_respect_user_font_smoothing(respect) {
             self.commit.dirty = true;

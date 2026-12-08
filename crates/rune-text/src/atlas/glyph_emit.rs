@@ -266,7 +266,7 @@ impl TextSystem {
             subpx,
             subpy,
             dilation: if direct_write { gamma as u32 } else { (radius as f32).to_bits() },
-            apple: if direct_write { DIRECT_WRITE_KEY | (self.smoothing == FontSmoothing::ClearType) as u8 } else { self.smoothing.outline_key().unwrap_or_else(|| self.apple.key()) },
+            apple: self.glyph_key_tag(direct_write),
             skew,
             bold: face.bold,
         };
@@ -344,9 +344,11 @@ impl TextSystem {
                 }
                 let (phase_x, shift_y) = (subpx as f32 / coretext_match::PHASES, subpy as f32 / GLIDE_PHASES as f32);
                 #[cfg(target_os = "windows")]
+                let bgr = self.subpixel_order().is_bgr();
+                #[cfg(target_os = "windows")]
                 let placed = (direct_write && !face.bold).then(|| self.windows.rasterize(&mut self.atlas, &windows::Job {
                     font: &font_ref, blob: &font.data, key: (key.font, key.index, key.coords), coords, glyph: glyph as u16, ppem: font_size,
-                    phase_x, shift_y, skew, lum: gamma, lcd: self.smoothing == FontSmoothing::ClearType,
+                    phase_x, shift_y, skew, lum: gamma, lcd: self.smoothing == FontSmoothing::ClearType, bgr,
                 })).flatten();
                 #[cfg(not(target_os = "windows"))]
                 let placed = None;
@@ -477,6 +479,9 @@ pub(crate) const DIRECT_WRITE_KEY: u8 = 0x80;
 /// The glyph key tag of a Windfoil mask (`windfoil.rs`), with the mode's number in its low bits
 /// (`FontSmoothing::outline_key`).
 pub(crate) const WINDFOIL_KEY: u8 = 0x40;
+/// Bit ORed into `GlyphKey::apple` (and `GlyphCache` keys) for BGR LCD masks so RGB and BGR
+/// subpixel masks stay cached separately in the atlas, glyph run cache, and on-disk mask cache.
+pub(crate) const SUBPIXEL_BGR_KEY: u8 = 0x20;
 
 /// Where a glyph with its resting pen at `at` draws at `ppem` device px, gliding by `glide`: its
 /// quad's whole-pixel pen and its x phase (sixtieths, [`coretext_match::PHASES`]) and y phase
