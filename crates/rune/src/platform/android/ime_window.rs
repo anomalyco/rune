@@ -43,8 +43,8 @@ impl SelectionState {
 /// Post-frame synchronization instructions emitted by [`ImeWindow::sync_after_frame`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WindowSync {
-    /// True when the paragraph window's byte origin (`ImeText::start`) moved while IME stayed
-    /// enabled (e.g. caret crossed a newline or slid past the 1 KiB window edge), so Android
+    /// True when the text window's byte origin (`ImeText::start`) moved while IME stayed
+    /// enabled (e.g. caret slid past the 4 KiB window margin on a long document), so Android
     /// must call `InputMethodManager.restartInput(view)` to reset its UTF-16 offset origin.
     pub restart_input: bool,
     /// Updated selection/composing offsets to deliver via `InputMethodManager.updateSelection`.
@@ -114,12 +114,12 @@ struct VisibleWindow {
     composing: Option<Range<usize>>,
 }
 
-/// Host-side Android IME paragraph-window state machine.
+/// Host-side Android IME text-window state machine.
 ///
-/// Tracks the focused field's current paragraph window (`ImeText`, up to 1 KiB either side of the
-/// selection), preserves the pre-composition window while a composition is open, applies
-/// optimistic shadow updates across synchronous `InputConnection` batch edits, and re-anchors to
-/// `RuntimeCore` after every drawn frame.
+/// Tracks the focused field's current bounded multi-line window (`ImeText`, up to 4 KiB around
+/// the selection with sticky origin hysteresis), preserves the pre-composition window while a
+/// composition is open, applies optimistic shadow updates across synchronous `InputConnection`
+/// batch edits, and re-anchors to `RuntimeCore` after every drawn frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ImeWindow {
     phase: WindowPhase,
@@ -171,6 +171,15 @@ fn normalize_utf16_bounds(s: &str, start_u16: i32, end_u16: i32) -> (usize, usiz
 }
 
 impl ImeWindow {
+    /// Byte origin (`ImeText::start`) of the cached window, or `None` when inactive.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn origin(&self) -> Option<usize> {
+        match &self.phase {
+            WindowPhase::Inactive => None,
+            WindowPhase::Committed(base) | WindowPhase::Composing { base, .. } => Some(base.start),
+        }
+    }
+
     /// Clears all cached window and selection state (on blur, pause, or destroy).
     pub(crate) fn clear(&mut self) {
         self.phase = WindowPhase::Inactive;

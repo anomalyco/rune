@@ -69,7 +69,7 @@ pub use history::History;
 pub use ime::Clause;
 pub use ime::Ime;
 #[doc(hidden)]
-pub use ime::ImeText;
+pub use ime::{IME_WINDOW_BYTES, ImeText};
 #[doc(hidden)]
 pub use keys::ALT;
 #[doc(hidden)]
