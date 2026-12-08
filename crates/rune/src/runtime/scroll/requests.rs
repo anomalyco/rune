@@ -46,6 +46,8 @@ pub(crate) struct ScrollTables {
     wheel_curve: crate::WheelCurve,
     /// Optional override for window points scrolled per mouse-wheel line/notch (`None` = platform default).
     wheel_line: Option<f32>,
+    /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
+    pub(in crate::runtime) snap_scratch: super::drawn::SnapScratch,
 }
 
 impl ScrollTables {
@@ -67,6 +69,7 @@ impl ScrollTables {
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
+            snap_scratch: Default::default(),
         }
     }
 
