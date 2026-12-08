@@ -47,7 +47,7 @@ fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-fn pixel_f16(bytes: &[u8], width: u32, x: u32, y: u32) -> [f32; 4] {
+pub(super) fn pixel_f16(bytes: &[u8], width: u32, x: u32, y: u32) -> [f32; 4] {
     let at = ((y * width + x) * 8) as usize;
     [
         f16_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])),
@@ -57,7 +57,7 @@ fn pixel_f16(bytes: &[u8], width: u32, x: u32, y: u32) -> [f32; 4] {
     ]
 }
 
-fn render_into(
+pub(super) fn render_into(
     gpu: &Gpu,
     renderer: &mut SurfaceRenderer,
     draws: &[SurfaceDraw],

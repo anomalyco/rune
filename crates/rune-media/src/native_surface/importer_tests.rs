@@ -327,3 +327,224 @@ fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
     assert!(win.cached_texture_names().is_empty(), "cleared surface must prune shared handles");
     assert!(win.copy_pool_counts().is_empty(), "cleared surface must prune copy ring");
 }
+
+fn rgba16f_frame(width: u32, height: u32, rgba: [u16; 4], transfer: Transfer) -> ByteFrame {
+    let mut pixels = Vec::with_capacity((width * height * 8) as usize);
+    for _ in 0..(width * height) {
+        for ch in rgba {
+            pixels.extend_from_slice(&ch.to_le_bytes());
+        }
+    }
+    ByteFrame {
+        width,
+        height,
+        format: Format::Rgba16Float,
+        color: ColorInfo { matrix: Matrix::Bt709, transfer, gamut: ColorGamut::Srgb },
+        planes: [pixels, Vec::new()],
+    }
+}
+
+/// Samples a single `Rgba16Float` texture with a linear sampler into an `Rgba16Float` target
+/// without clamping, and returns the decoded `[r, g, b, a]` values at pixel `(0, 0)`.
+pub(super) fn sample_rgba16f(gpu: &Gpu, texture: &wgpu::Texture) -> [f32; 4] {
+    let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sample-rgba16f-test"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4(pos[i], 0.0, 1.0);
+}
+
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    return textureSample(tex, samp, vec2(0.5, 0.5));
+}
+"#
+            .into(),
+        ),
+    });
+    let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sample-rgba16f-test"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let view = texture.create_view(&Default::default());
+    let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sample-rgba16f-test"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+        ],
+    });
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sample-rgba16f-target"),
+        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let padded_row = (4u32 * 8).div_ceil(256) * 256;
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sample-rgba16f-readback"),
+        size: (padded_row * 4) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sample-rgba16f-test"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(4) },
+        },
+        wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    let out = {
+        let data = slice.get_mapped_range().expect("mapped range");
+        super::transfer_tests::pixel_f16(&data, 4, 0, 0)
+    };
+    readback.unmap();
+    out
+}
+
+#[test]
+fn rgba16float_byte_frame_validation_and_linear_transfer() {
+    assert_eq!(Format::Bgra.packed_bpp(), Some(4));
+    assert_eq!(Format::Rgba16Float.packed_bpp(), Some(8));
+    assert_eq!(Format::Nv12Video.packed_bpp(), None);
+    assert_eq!(Format::Nv12Full.packed_bpp(), None);
+
+    // Transfer::Linear is an exact unclamped identity (preserves HDR > 1.0 and extended negative values).
+    for x in [-65504.0f32, -0.25, -0.0, 0.0, 0.25, 0.5, 1.0, 4.0, 65504.0] {
+        assert_eq!(linear(x, Transfer::Linear).to_bits(), x.to_bits(), "linear({x})");
+    }
+
+    // Odd dimensions are valid for single-plane Rgba16Float (3 * 5 * 8 = 120 bytes).
+    let surface = NativeSurface::new();
+    surface.push_bytes(rgba16f_frame(3, 5, [0x4400, 0x3800, 0xb400, 0x3c00], Transfer::Linear), 1).unwrap();
+    let latest = surface.latest().unwrap();
+    assert_eq!(latest.size, [3, 5]);
+    assert_eq!(latest.format, Format::Rgba16Float);
+    assert_eq!(latest.color.transfer, Transfer::Linear);
+
+    // Wrong plane 0 length or non-empty plane 1 is rejected.
+    for bad_len in [0usize, 3 * 5 * 4, 3 * 5 * 8 - 1, 3 * 5 * 8 + 1] {
+        let bad = ByteFrame {
+            width: 3,
+            height: 5,
+            format: Format::Rgba16Float,
+            color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Linear, gamut: ColorGamut::Srgb },
+            planes: [vec![0u8; bad_len], Vec::new()],
+        };
+        assert!(surface.push_bytes(bad, 2).is_err(), "expected error for plane0 len {bad_len}");
+    }
+    let bad_chroma = ByteFrame {
+        width: 2,
+        height: 2,
+        format: Format::Rgba16Float,
+        color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Linear, gamut: ColorGamut::Srgb },
+        planes: [vec![0u8; 2 * 2 * 8], vec![0u8; 2]],
+    };
+    assert!(surface.push_bytes(bad_chroma, 3).is_err(), "Rgba16Float must reject non-empty plane 1");
+}
+
+fn assert_rgba16float_byte_import_hdr(gpu: Gpu) {
+    let mut importer = SurfaceImporter::new(&gpu.device);
+    let surface = NativeSurface::new();
+    // Exact IEEE 754 binary16 bits for [4.0, 0.5, -0.25, 1.0].
+    let hdr_bits = [0x4400u16, 0x3800, 0xb400, 0x3c00];
+    surface.push_bytes(rgba16f_frame(4, 4, hdr_bits, Transfer::Linear), 19).unwrap();
+
+    let imported = importer.import(&gpu.queue, &surface).unwrap().expect("Rgba16Float frame imported");
+    assert_eq!(imported.format(), Format::Rgba16Float);
+    assert_eq!(imported.color().transfer, Transfer::Linear);
+    assert_eq!(imported.size(), [4, 4]);
+    assert_eq!(imported.frame_id(), 19);
+    assert_eq!(imported.planes().len(), 1);
+    assert!(imported.chroma().is_none());
+    assert_eq!(imported.texture().format(), wgpu::TextureFormat::Rgba16Float);
+
+    let sampled = sample_rgba16f(&gpu, imported.texture());
+    let expected = [4.0f32, 0.5, -0.25, 1.0];
+    for c in 0..4 {
+        assert!(
+            (sampled[c] - expected[c]).abs() < 1e-3,
+            "channel {c} mismatch: got {sampled:?}, expected {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn rgba16float_byte_frame_import_preserves_hdr_values() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    assert_rgba16float_byte_import_hdr(gpu);
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[test]
+fn rgba16float_byte_frame_import_preserves_hdr_values_on_metal() {
+    let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
+    assert_rgba16float_byte_import_hdr(gpu);
+}

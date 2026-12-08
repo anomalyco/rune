@@ -602,6 +602,9 @@ fn reference_wgsl_convert(y_u8: u8, cb_u8: u8, cr_u8: u8, format: Format, color:
                 let lin = if x < 0.081 { x / 4.5 } else { ((x + 0.099) / 1.099).powf(1.0 / 0.45) }.clamp(0.0, 1.0);
                 if lin <= 0.003_130_8 { lin * 12.92 } else { 1.055 * lin.powf(1.0 / 2.4) - 0.055 }
             }
+            Transfer::Linear => {
+                if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+            }
         };
         (out.clamp(0.0, 1.0) * 255.0).round() as u8
     };
@@ -622,7 +625,7 @@ fn nv12_color_conversions_match_video_wgsl_equations() {
     ];
     for format in [Format::Nv12Video, Format::Nv12Full] {
         for matrix in [Matrix::Bt601, Matrix::Bt709] {
-            for transfer in [Transfer::Srgb, Transfer::Bt709] {
+            for transfer in [Transfer::Srgb, Transfer::Bt709, Transfer::Linear] {
                 let color = ColorInfo { matrix, transfer, gamut: rune_image::ColorGamut::Srgb };
                 for &(y, cb, cr) in &samples {
                     let frame = ByteFrame {
@@ -915,4 +918,28 @@ fn thumbnail_preserves_display_p3_gamut_and_clamps_to_rgba() {
     let srgb_frame = strip.frame(2).unwrap();
     assert_eq!(srgb_frame.gamut(), ColorGamut::Srgb);
     assert_eq!(srgb_frame.pixels().to_rgba(), Some((1, 1, vec![200, 120, 60, 255])));
+}
+
+#[test]
+fn rgba16float_thumbnail_encodes_linear_and_rejects_truncated() {
+    // Two pixels: [4.0, 0.25, -0.25, 1.0] and [0.5, 0.0, 1.0, 1.0] in IEEE 754 binary16.
+    let mut bytes = Vec::with_capacity(16);
+    for h in [0x4400u16, 0x3400, 0xb400, 0x3c00, 0x3800, 0x0000, 0x3c00, 0x3c00] {
+        bytes.extend_from_slice(&h.to_le_bytes());
+    }
+    let frame = ByteFrame {
+        width: 2,
+        height: 1,
+        format: Format::Rgba16Float,
+        color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Linear, gamut: rune_image::ColorGamut::Srgb },
+        planes: [bytes, Vec::new()],
+    };
+    let (w, h, rgba) = byte_frame_to_rgba(&frame, Orient::UP).unwrap();
+    assert_eq!((w, h), (2, 1));
+    let srgb_quarter = (rune_core::color::srgb_encode(0.25) * 255.0).round() as u8;
+    let srgb_half = (rune_core::color::srgb_encode(0.5) * 255.0).round() as u8;
+    assert_eq!(rgba, vec![255, srgb_quarter, 0, 255, srgb_half, 0, 255, 255]);
+
+    let truncated = ByteFrame { planes: [vec![0u8; 15], Vec::new()], ..frame };
+    assert!(byte_frame_to_rgba(&truncated, Orient::UP).is_err());
 }
