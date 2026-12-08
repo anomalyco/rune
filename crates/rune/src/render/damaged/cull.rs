@@ -376,6 +376,17 @@ pub(super) fn rect_to_u32(r: &[i32; 4]) -> [u32; 4] {
     [r[0] as u32, r[1] as u32, (r[2] - r[0]) as u32, (r[3] - r[1]) as u32]
 }
 
+/// Converts `[x, y, width, height]` (`u32`) to half-open `[x0, y0, x1, y1)` (`i32`) without overflow.
+#[inline]
+pub(super) fn u32_rect_to_i32([x, y, w, h]: [u32; 4]) -> [i32; 4] {
+    [
+        x.min(i32::MAX as u32) as i32,
+        y.min(i32::MAX as u32) as i32,
+        x.saturating_add(w).min(i32::MAX as u32) as i32,
+        y.saturating_add(h).min(i32::MAX as u32) as i32,
+    ]
+}
+
 /// Populates `runs` (one inner `Vec` per rectangle in `rects`, recycling excess inner buffers in
 /// `spare`) with the unit ranges reaching each rectangle, a pixel wider still, plus any unit
 /// holding one of `always` (ascending). Returns whether any emitted run contains a `Kind::Layer`.

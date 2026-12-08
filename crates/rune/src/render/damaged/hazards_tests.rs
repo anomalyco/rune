@@ -1,0 +1,629 @@
+use bytemuck::Zeroable;
+
+use super::*;
+use crate::render::{
+    ElementShaderDraw, Gpu, KIND_BACKDROP_BLUR, KIND_RECT, KeptDraw, LayerSpec, NO_CLIP,
+    OFFSCREEN_FORMAT,
+};
+
+fn rect_inst(rect: [f32; 4], fill: [f32; 4]) -> Instance {
+    Instance {
+        rect,
+        fill,
+        clip: NO_CLIP,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        ..Instance::zeroed()
+    }
+}
+
+fn blur_inst(rect: [f32; 4], sigma: f32) -> Instance {
+    Instance {
+        rect,
+        fill: [0.0, 0.0, 0.0, 1.0],
+        clip: NO_CLIP,
+        params: [sigma, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        ..Instance::zeroed()
+    }
+}
+
+fn mode_ok() -> FrameRenderMode {
+    FrameRenderMode { viewport_matches: true, srgb_blend: true, fade_stops: [0; 2] }
+}
+
+fn sample_blur(bounds: [i32; 4], sigma: f32) -> BlurHazard {
+    let inst = blur_inst([bounds[0] as f32, bounds[1] as f32, 40.0, 40.0], sigma);
+    let mut words = [0u32; INSTANCE_WORDS];
+    words.copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(&inst)));
+    BlurHazard {
+        bounds,
+        instance_words: words,
+        region_bits: f32x4_bits([bounds[0] as f32, bounds[1] as f32, bounds[2] as f32, bounds[3] as f32]),
+        has_fade: false,
+        prepared: true,
+        enclosing: None,
+    }
+}
+
+fn sample_layer(local_bounds: [i32; 4], screen_bounds: [i32; 4], blur: f32, turn: Option<(f32, [f32; 2])>) -> LayerHazard {
+    LayerHazard {
+        local_bounds,
+        screen_bounds,
+        rect_bits: f32x4_bits([
+            local_bounds[0] as f32,
+            local_bounds[1] as f32,
+            (local_bounds[2] - local_bounds[0]) as f32,
+            (local_bounds[3] - local_bounds[1]) as f32,
+        ]),
+        clip_bits: f32x4_bits(NO_CLIP),
+        enclosing: None,
+        opacity_bits: f32_bits(1.0),
+        blur_bits: f32_bits(blur),
+        blend: 0,
+        turn_bits: turn.map(|(a, p)| [f32_bits(a), f32_bits(p[0]), f32_bits(p[1])]),
+        free: turn.is_some(),
+        fade: [0; 4],
+        hole_bits: [0; 4],
+        content: LayerContentSig::Rendered { len: 3, hash: (0x1111, 0x2222) },
+    }
+}
+
+#[test]
+fn padded_edges_to_i32_handles_rounding_clamping_empty_and_non_finite() {
+    assert_eq!(padded_edges_to_i32([10.2, 20.8, 50.1, 60.9], 1.0, (200, 100)), Some([9, 19, 52, 62]));
+    assert_eq!(padded_edges_to_i32([-5.0, -2.0, 250.0, 120.0], 1.0, (200, 100)), Some([0, 0, 200, 100]));
+    assert_eq!(padded_edges_to_i32([30.0, 10.0, 30.0, 40.0], 1.0, (200, 100)), Some([0; 4]));
+    assert_eq!(padded_edges_to_i32([40.0, 10.0, 20.0, 40.0], 1.0, (200, 100)), Some([0; 4]));
+    assert_eq!(padded_edges_to_i32([210.0, 10.0, 240.0, 40.0], 1.0, (200, 100)), Some([0; 4]));
+    assert_eq!(padded_edges_to_i32([10.0, 10.0, 20.0, 20.0], 1.0, (0, 100)), Some([0; 4]));
+    assert_eq!(padded_edges_to_i32([f32::NAN, 0.0, 10.0, 10.0], 1.0, (100, 100)), None);
+    assert_eq!(padded_edges_to_i32([0.0, f32::INFINITY, 10.0, 10.0], 1.0, (100, 100)), None);
+    assert_eq!(padded_edges_to_i32([0.0, 0.0, 10.0, f32::NEG_INFINITY], 1.0, (100, 100)), None);
+    assert_eq!(padded_edges_to_i32([0.0, 0.0, 10.0, 10.0], f32::NAN, (100, 100)), None);
+    assert_eq!(padded_edges_to_i32([0.0, 0.0, 10.0, 10.0], -1.0, (100, 100)), None);
+    assert_eq!(f32_bits(-0.0), f32_bits(0.0));
+}
+
+#[test]
+fn rect_intersects_enforces_half_open_disjointness_and_empty_rects() {
+    let a = [10, 20, 50, 60];
+    assert!(rect_intersects(&a, &[49, 59, 80, 90]));
+    assert!(rect_intersects(&a, &[0, 0, 11, 21]));
+    assert!(!rect_intersects(&a, &[50, 20, 80, 60]));
+    assert!(!rect_intersects(&a, &[10, 60, 50, 90]));
+    assert!(!rect_intersects(&a, &[0, 20, 10, 60]));
+    assert!(!rect_intersects(&a, &[10, 0, 50, 20]));
+    assert!(!rect_intersects(&a, &[20, 30, 20, 40]));
+    assert!(!rect_intersects(&[0; 4], &a));
+}
+
+#[test]
+fn check_hazards_allows_strictly_disjoint_blur_and_turned_blurred_layers() {
+    let blurs = vec![sample_blur([13, 0, 127, 91], 8.0)];
+    let layers = LayerHazards {
+        has_shader: false,
+        non_finite: false,
+        entries: vec![
+            sample_layer([19, 99, 61, 141], [19, 99, 61, 141], 6.0, None),
+            sample_layer([19, 150, 51, 182], [189, 150, 221, 182], 0.0, Some((std::f32::consts::PI, [120.0, 166.0]))),
+        ],
+        scopes: vec![(1, 3), (4, 6)],
+    };
+    let prev = RetainedHazards {
+        blurs: blurs.clone(),
+        layers: layers.entries.clone(),
+        srgb_blend: true,
+        fade_stops: [0; 2],
+    };
+    // Exactly outside every padded bound (including in the gap between local and rotated bounds).
+    let disjoint = [[127, 0, 160, 40], [80, 150, 160, 182], [221, 150, 260, 182]];
+    assert_eq!(check_hazards_for_rects(None, &blurs, &layers, &disjoint, mode_ok()), Ok(()));
+    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &layers, &disjoint, mode_ok()), Ok(()));
+}
+
+#[test]
+fn check_hazards_rejects_touching_overlapping_shader_non_finite_and_viewport_mismatch() {
+    let blurs = vec![sample_blur([13, 0, 127, 91], 8.0)];
+    let empty_layers = LayerHazards::default();
+    let prev_blur = RetainedHazards {
+        blurs: blurs.clone(),
+        layers: Vec::new(),
+        srgb_blend: true,
+        fade_stops: [0; 2],
+    };
+    // Touches raw plan_region edge x=126 (inside +1 px bilinear pad [13..127)).
+    assert_eq!(
+        check_hazards_for_rects(Some(&prev_blur), &blurs, &empty_layers, &[[126, 20, 140, 40]], mode_ok()),
+        Err("backdrop blur"),
+    );
+    // Viewport mismatch while a blur is active rejects conservatively.
+    let bad_vp = FrameRenderMode { viewport_matches: false, ..mode_ok() };
+    assert_eq!(
+        check_hazards_for_rects(None, &blurs, &empty_layers, &[[200, 20, 220, 40]], bad_vp),
+        Err("backdrop blur"),
+    );
+    // Empty hazards do not reject viewport mismatch (preserves pre-prepare arm_cycle calls).
+    assert_eq!(check_hazards_for_rects(None, &[], &empty_layers, &[[0, 0, 10, 10]], bad_vp), Ok(()));
+
+    // Turned layer with disjoint local and rotated screen bounds rejects hit on EITHER box.
+    let turned = LayerHazards {
+        entries: vec![sample_layer(
+            [19, 59, 51, 91],
+            [189, 69, 221, 101],
+            0.0,
+            Some((std::f32::consts::PI, [120.0, 80.0])),
+        )],
+        scopes: vec![(0, 2)],
+        ..Default::default()
+    };
+    assert_eq!(check_hazards_for_rects(None, &[], &turned, &[[50, 70, 70, 80]], mode_ok()), Err("layer"));
+    assert_eq!(check_hazards_for_rects(None, &[], &turned, &[[180, 75, 190, 85]], mode_ok()), Err("layer"));
+    assert_eq!(check_hazards_for_rects(None, &[], &turned, &[[100, 70, 140, 90]], bad_vp), Err("layer"));
+
+    // Active El::shader and non-finite layers always abort even with strictly disjoint rects.
+    let shader = LayerHazards { has_shader: true, ..Default::default() };
+    assert_eq!(check_hazards_for_rects(None, &[], &shader, &[[300, 300, 310, 310]], mode_ok()), Err("layer"));
+    let bad_float = LayerHazards { non_finite: true, ..Default::default() };
+    assert_eq!(check_hazards_for_rects(None, &[], &bad_float, &[[300, 300, 310, 310]], mode_ok()), Err("layer"));
+}
+
+#[test]
+fn check_hazards_rejects_added_removed_moved_or_modified_blur_and_layer() {
+    let disjoint = [[260, 100, 290, 120]];
+    let blur_a = sample_blur([10, 10, 80, 60], 8.0);
+    let empty_prev = RetainedHazards { srgb_blend: true, ..Default::default() };
+    let blur_prev = RetainedHazards { blurs: vec![blur_a.clone()], layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2] };
+    let empty_layers = LayerHazards::default();
+
+    // Blur added / removed / moved / sigma changed / prepared flipped / enclosing changed.
+    assert_eq!(check_hazards_for_rects(Some(&empty_prev), &[blur_a.clone()], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[sample_blur([14, 10, 84, 60], 8.0)], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[sample_blur([10, 10, 80, 60], 12.0)], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
+    let mut unprepared = blur_a.clone();
+    unprepared.prepared = false;
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[unprepared], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
+    let mut wrapped = blur_a.clone();
+    wrapped.enclosing = Some(EnclosingLayerSig { depth: 1, hash: (7, 9) });
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[wrapped], &empty_layers, &disjoint, mode_ok()), Err("backdrop blur"));
+
+    // Blend mode flip invalidates active blur; fade_stops flip invalidates faded blur only.
+    let linear_mode = FrameRenderMode { srgb_blend: false, ..mode_ok() };
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[blur_a.clone()], &empty_layers, &disjoint, linear_mode), Err("backdrop blur"));
+    let fade_mode = FrameRenderMode { fade_stops: [1, 2], ..mode_ok() };
+    assert_eq!(check_hazards_for_rects(Some(&blur_prev), &[blur_a.clone()], &empty_layers, &disjoint, fade_mode), Ok(()));
+    let mut faded = blur_a;
+    faded.has_fade = true;
+    let faded_prev = RetainedHazards { blurs: vec![faded.clone()], layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2] };
+    assert_eq!(check_hazards_for_rects(Some(&faded_prev), &[faded], &empty_layers, &disjoint, fade_mode), Err("backdrop blur"));
+
+    // Layer added / removed / rotated / content hash changed / cached texture swapped.
+    let layer_a = sample_layer([10, 10, 50, 50], [10, 10, 50, 50], 4.0, None);
+    let layer_haz = |l: LayerHazard| LayerHazards { entries: vec![l], scopes: vec![(0, 2)], ..Default::default() };
+    let layer_prev = RetainedHazards { blurs: Vec::new(), layers: vec![layer_a.clone()], srgb_blend: true, fade_stops: [0; 2] };
+    assert_eq!(check_hazards_for_rects(Some(&empty_prev), &[], &layer_haz(layer_a.clone()), &disjoint, mode_ok()), Err("layer"));
+    assert_eq!(check_hazards_for_rects(Some(&layer_prev), &[], &empty_layers, &disjoint, mode_ok()), Err("layer"));
+    let mut edited_child = layer_a.clone();
+    edited_child.content = LayerContentSig::Rendered { len: 3, hash: (0x1111, 0x9999) };
+    assert_eq!(check_hazards_for_rects(Some(&layer_prev), &[], &layer_haz(edited_child), &disjoint, mode_ok()), Err("layer"));
+    let mut cached_a = layer_a.clone();
+    cached_a.content = LayerContentSig::Cached { target_identity: 1, cache: Some((10, 20)), content_size: [40, 40] };
+    let mut cached_b = cached_a.clone();
+    cached_b.content = LayerContentSig::Cached { target_identity: 2, cache: Some((10, 20)), content_size: [40, 40] };
+    let cached_prev = RetainedHazards { blurs: Vec::new(), layers: vec![cached_a], srgb_blend: true, fade_stops: [0; 2] };
+    assert_eq!(check_hazards_for_rects(Some(&cached_prev), &[], &layer_haz(cached_b), &disjoint, mode_ok()), Err("layer"));
+    // Unrelated shift in `scopes` (instance index moved) does NOT invalidate an unchanged layer.
+    let shifted_scope = LayerHazards { entries: vec![layer_a], scopes: vec![(10, 12)], ..Default::default() };
+    assert_eq!(check_hazards_for_rects(Some(&layer_prev), &[], &shifted_scope, &disjoint, mode_ok()), Ok(()));
+}
+
+#[test]
+fn check_hazards_rejects_cascading_overlapping_blurs_when_either_intersects_dirty() {
+    let blur_a = sample_blur([13, 5, 117, 99], 8.0);
+    let blur_b = sample_blur([73, 5, 177, 99], 8.0);
+    let blurs = vec![blur_a.clone(), blur_b.clone()];
+    let prev = RetainedHazards { blurs: blurs.clone(), layers: Vec::new(), srgb_blend: true, fade_stops: [0; 2] };
+    let empty_layers = LayerHazards::default();
+
+    // Dirty rect strictly outside both A and B stays partial.
+    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &empty_layers, &[[177, 20, 210, 60]], mode_ok()), Ok(()));
+    // Dirty overlaps only A (which overlaps B) -> full redraw abort.
+    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &empty_layers, &[[10, 20, 30, 60]], mode_ok()), Err("backdrop blur"));
+    // Dirty overlaps only B (which overlaps A) -> full redraw abort.
+    assert_eq!(check_hazards_for_rects(Some(&prev), &blurs, &empty_layers, &[[170, 20, 190, 60]], mode_ok()), Err("backdrop blur"));
+    // Moving A while keeping B stationary aborts even with a distant dirty rect.
+    let moved = vec![sample_blur([20, 5, 124, 99], 8.0), blur_b];
+    assert_eq!(check_hazards_for_rects(Some(&prev), &moved, &empty_layers, &[[240, 20, 260, 60]], mode_ok()), Err("backdrop blur"));
+}
+
+#[test]
+fn check_patched_slots_rejects_blur_unsafe_layer_and_child_inside_hazard_scope() {
+    let plain_layer = Instance::begin_layer([0.0, 0.0, 20.0, 20.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
+    let blurred_layer = Instance::begin_layer([0.0, 0.0, 20.0, 20.0], NO_CLIP, LayerSpec { blur: 4.0, ..Default::default() });
+    let turned_layer = Instance::begin_layer([0.0, 0.0, 20.0, 20.0], NO_CLIP, LayerSpec::default()).turned(0.5, [10.0, 10.0]);
+    let mut shader_layer = plain_layer;
+    shader_layer.params[3] = LAYER_SHADER_PARAM;
+
+    let insts = [
+        plain_layer,
+        rect_inst([0.0, 0.0, 20.0, 20.0], [1.0; 4]),
+        Instance::end_layer(),
+        blur_inst([40.0, 0.0, 30.0, 20.0], 6.0),
+        rect_inst([200.0, 0.0, 20.0, 20.0], [1.0; 4]),
+    ];
+    let layers = LayerHazards {
+        entries: vec![sample_layer([0, 0, 20, 20], [0, 0, 20, 20], 4.0, None)],
+        scopes: vec![(0, 2)],
+        ..Default::default()
+    };
+
+    assert_eq!(check_patched_slots(&[4], &insts, Some(&insts), &layers), Ok(()));
+    assert_eq!(check_patched_slots(&[3], &insts, Some(&insts), &layers), Err("backdrop blur"));
+    assert_eq!(check_patched_slots(&[1], &insts, Some(&insts), &layers), Err("layer"));
+    assert_eq!(check_patched_slots(&[0], &insts, Some(&insts), &layers), Err("layer"));
+
+    // Transitioning a plain layer to blurred, turned, or shader (in either `held` or `instances`).
+    let empty_layers = LayerHazards::default();
+    for unsafe_l in [blurred_layer, turned_layer, shader_layer] {
+        let mut next = insts;
+        next[0] = unsafe_l;
+        assert_eq!(check_patched_slots(&[0], &next, Some(&insts), &empty_layers), Err("layer"));
+        assert_eq!(check_patched_slots(&[0], &insts, Some(&next), &empty_layers), Err("layer"));
+    }
+    let with_shader = LayerHazards { has_shader: true, ..Default::default() };
+    assert_eq!(check_patched_slots(&[4], &insts, None, &with_shader), Err("layer"));
+}
+
+#[test]
+fn hash_instances_detects_single_word_and_length_changes() {
+    let a = [rect_inst([10.0, 20.0, 30.0, 40.0], [1.0, 0.0, 0.0, 1.0])];
+    let b = [rect_inst([10.0, 20.0, 30.0, 40.0], [0.0, 1.0, 0.0, 1.0])];
+    let c = [a[0], a[0]];
+    assert_eq!(hash_instances(&a), hash_instances(&a));
+    assert_ne!(hash_instances(&a), hash_instances(&b));
+    assert_ne!(hash_instances(&a), hash_instances(&c));
+}
+
+fn render_armed_scene(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    atlas: &mut crate::text::Atlas,
+    instances: &[Instance],
+    rects: Option<&[[u32; 4]]>,
+    clear: [f32; 4],
+    size: (u32, u32),
+) -> (Vec<u8>, super::super::Drawn) {
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hazard-test-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let readback = rune_staging::Readback::new(&gpu.device, "hazard-test-readback", size.0, size.1, 4);
+    if let Some(rects) = rects {
+        renderer.arm_damage_culled(&gpu.device, &gpu.queue, instances, rects, clear, size, OFFSCREEN_FORMAT, true);
+    }
+    renderer.prepare_ui(&gpu.device, &gpu.queue, atlas, instances, size);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &view, clear);
+    let drawn = renderer.damage_drawn();
+    readback.copy_from(&mut encoder, &texture);
+    renderer.submit(&gpu.queue, encoder);
+    (readback.read(&gpu.device), drawn)
+}
+
+fn render_fresh(
+    gpu: &Gpu,
+    atlas: &mut crate::text::Atlas,
+    instances: &[Instance],
+    clear: [f32; 4],
+    size: (u32, u32),
+) -> Vec<u8> {
+    let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    render_armed_scene(gpu, &mut fresh, atlas, instances, None, clear, size).0
+}
+
+fn striped_bg(size: (u32, u32)) -> Vec<Instance> {
+    vec![
+        rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.08, 0.1, 0.14, 1.0]),
+        rect_inst([20.0, 0.0, 40.0, size.1 as f32], [0.9, 0.25, 0.2, 1.0]),
+        rect_inst([75.0, 0.0, 40.0, size.1 as f32], [0.2, 0.65, 0.95, 1.0]),
+    ]
+}
+
+#[test]
+fn gpu_partial_damage_backdrop_blur_disjoint_overlap_and_changes() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (320, 128);
+    let clear = [0.05, 0.05, 0.08, 1.0];
+    let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
+    rt.frame(0.0);
+    let atlas = &mut rt.core_mut().text.atlas;
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    // Blur at [40, 24, 60, 40] with sigma = 8.0 -> reach = 26.0 -> region [14, 0, 126, 90], padded [13, 0, 127, 91).
+    let build = |blur: Option<([f32; 4], f32)>, swatch: [f32; 4], extra_before: bool, mid_bar: Option<[f32; 4]>| {
+        let mut v = striped_bg(size);
+        if let Some(col) = mid_bar {
+            v.push(rect_inst([110.0, 40.0, 10.0, 10.0], col));
+        }
+        if extra_before {
+            v.push(rect_inst([244.0, 44.0, 8.0, 8.0], [1.0, 1.0, 0.0, 1.0]));
+        }
+        if let Some((r, sigma)) = blur {
+            v.push(blur_inst(r, sigma));
+        }
+        v.push(rect_inst([240.0, 40.0, 32.0, 32.0], swatch));
+        v
+    };
+    let blur_rect = [40.0, 24.0, 60.0, 40.0];
+    let swatch_dirty = [[238u32, 38, 36, 36]];
+
+    // Frame 1: seeds retained texture whole despite active disjoint BackdropBlur.
+    let s1 = build(Some((blur_rect, 8.0)), [1.0, 0.0, 0.0, 1.0], false, None);
+    let (px1, d1) = render_armed_scene(&gpu, &mut renderer, atlas, &s1, Some(&swatch_dirty), clear, size);
+    assert_eq!(d1, Ok(KeptDraw::Whole));
+    assert_eq!(px1, render_fresh(&gpu, atlas, &s1, clear, size));
+    assert!(renderer.redraws_in_place(false).is_err(), "global redraws_in_place stays conservative");
+
+    // Frame 2: strictly disjoint swatch change takes GPU partial damage.
+    let s2 = build(Some((blur_rect, 8.0)), [0.0, 1.0, 0.0, 1.0], false, None);
+    let (px2, d2) = render_armed_scene(&gpu, &mut renderer, atlas, &s2, Some(&swatch_dirty), clear, size);
+    assert_eq!(d2, Ok(KeptDraw::Partial));
+    assert_eq!(px2, render_fresh(&gpu, atlas, &s2, clear, size));
+
+    // Frame 3: inserting an unrelated instance before the blur (shifting its index) stays partial.
+    let s3 = build(Some((blur_rect, 8.0)), [0.0, 0.8, 0.4, 0.5], true, None);
+    let (px3, d3) = render_armed_scene(&gpu, &mut renderer, atlas, &s3, Some(&swatch_dirty), clear, size);
+    assert_eq!(d3, Ok(KeptDraw::Partial));
+    assert_eq!(px3, render_fresh(&gpu, atlas, &s3, clear, size));
+
+    // Frame 4: dirty rect touching plan_region right edge x=126 (inside +1 px pad [13..127)) aborts.
+    let (px4, d4) = render_armed_scene(&gpu, &mut renderer, atlas, &s2, Some(&[[126, 40, 16, 16]]), clear, size);
+    assert_eq!(d4, Err("backdrop blur"));
+    assert_eq!(px4, render_fresh(&gpu, atlas, &s2, clear, size));
+
+    // Frame 5-6: re-seed, then dirty rect at x=127 (strictly outside padded footprint) stays partial.
+    let (_, d5) = render_armed_scene(&gpu, &mut renderer, atlas, &s2, Some(&swatch_dirty), clear, size);
+    assert_eq!(d5, Ok(KeptDraw::Whole));
+    let (px6, d6) = render_armed_scene(&gpu, &mut renderer, atlas, &s2, Some(&[[127, 40, 16, 16]]), clear, size);
+    assert_eq!(d6, Ok(KeptDraw::Partial));
+    assert_eq!(px6, render_fresh(&gpu, atlas, &s2, clear, size));
+
+    // Frame 7: pixel change inside +3σ source footprint [110..120] (outside blur rect [40..100]) aborts.
+    let s7 = build(Some((blur_rect, 8.0)), [0.0, 1.0, 0.0, 1.0], false, Some([1.0, 1.0, 1.0, 1.0]));
+    let (px7, d7) = render_armed_scene(&gpu, &mut renderer, atlas, &s7, Some(&[[108, 38, 14, 14]]), clear, size);
+    assert_eq!(d7, Err("backdrop blur"));
+    assert_eq!(px7, render_fresh(&gpu, atlas, &s7, clear, size));
+
+    // Moving, changing sigma, or removing the blur aborts even with a disjoint dirty rect.
+    for next in [
+        build(Some(([46.0, 24.0, 60.0, 40.0], 8.0)), [0.0, 1.0, 0.0, 1.0], false, None),
+        build(Some((blur_rect, 12.0)), [0.0, 1.0, 0.0, 1.0], false, None),
+        build(None, [0.0, 1.0, 0.0, 1.0], false, None),
+    ] {
+        let (_, seed) = render_armed_scene(&gpu, &mut renderer, atlas, &s2, Some(&swatch_dirty), clear, size);
+        assert_eq!(seed, Ok(KeptDraw::Whole));
+        let (px, drawn) = render_armed_scene(&gpu, &mut renderer, atlas, &next, Some(&swatch_dirty), clear, size);
+        assert_eq!(drawn, Err("backdrop blur"));
+        assert_eq!(px, render_fresh(&gpu, atlas, &next, clear, size));
+    }
+}
+
+#[test]
+fn gpu_partial_damage_aborts_for_cascading_overlapping_backdrop_blurs() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (320, 128);
+    let clear = [0.05, 0.05, 0.08, 1.0];
+    let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
+    rt.frame(0.0);
+    let atlas = &mut rt.core_mut().text.atlas;
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    // A: [40..90] sigma=8 -> region [14..116]; B: [100..150] sigma=8 -> region [74..176] overlaps A.
+    let build = |include_a: bool, left_bar: [f32; 4], swatch: [f32; 4]| {
+        let mut v = striped_bg(size);
+        v.push(rect_inst([20.0, 40.0, 16.0, 24.0], left_bar));
+        if include_a {
+            v.push(blur_inst([40.0, 32.0, 50.0, 40.0], 8.0));
+        }
+        v.push(blur_inst([100.0, 32.0, 50.0, 40.0], 8.0));
+        v.push(rect_inst([240.0, 40.0, 24.0, 24.0], swatch));
+        v
+    };
+    let swatch_dirty = [[238u32, 38, 28, 28]];
+    let s1 = build(true, [0.9, 0.1, 0.1, 1.0], [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &s1, Some(&swatch_dirty), clear, size).1, Ok(KeptDraw::Whole));
+
+    // Strictly disjoint from both A and B stays partial.
+    let s2 = build(true, [0.9, 0.1, 0.1, 1.0], [0.0, 0.9, 0.2, 1.0]);
+    let (px2, d2) = render_armed_scene(&gpu, &mut renderer, atlas, &s2, Some(&swatch_dirty), clear, size);
+    assert_eq!(d2, Ok(KeptDraw::Partial));
+    assert_eq!(px2, render_fresh(&gpu, atlas, &s2, clear, size));
+
+    // Dirty bar overlaps only A's padded footprint (disjoint from B and from A's own rect) -> aborts whole.
+    let s3 = build(true, [0.1, 1.0, 0.9, 1.0], [0.0, 0.9, 0.2, 1.0]);
+    let (px3, d3) = render_armed_scene(&gpu, &mut renderer, atlas, &s3, Some(&[[18, 38, 20, 28]]), clear, size);
+    assert_eq!(d3, Err("backdrop blur"));
+    assert_eq!(px3, render_fresh(&gpu, atlas, &s3, clear, size));
+
+    // Removing A while B stays (cascading background change) aborts even with a disjoint rect.
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &s3, Some(&swatch_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    let s4 = build(false, [0.1, 1.0, 0.9, 1.0], [0.0, 0.9, 0.2, 1.0]);
+    let (px4, d4) = render_armed_scene(&gpu, &mut renderer, atlas, &s4, Some(&swatch_dirty), clear, size);
+    assert_eq!(d4, Err("backdrop blur"));
+    assert_eq!(px4, render_fresh(&gpu, atlas, &s4, clear, size));
+}
+
+#[test]
+fn gpu_partial_damage_blurred_turned_and_shader_layers() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (320, 160);
+    let clear = [0.06, 0.06, 0.09, 1.0];
+    let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
+    rt.frame(0.0);
+    let atlas = &mut rt.core_mut().text.atlas;
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    // 1. Blurred layer at [40, 40, 40, 40], blur = 6.0 -> grow = 18 -> vis [22..98], padded [21..99).
+    let blurred = |sigma: f32, child: [f32; 4], swatch: [f32; 4]| vec![
+        Instance::begin_layer([40.0, 40.0, 40.0, 40.0], NO_CLIP, LayerSpec { blur: sigma, ..Default::default() }),
+        rect_inst([40.0, 40.0, 40.0, 40.0], child),
+        Instance::end_layer(),
+        rect_inst([240.0, 60.0, 32.0, 32.0], swatch),
+    ];
+    let far_dirty = [[238u32, 58, 36, 36]];
+    let b1 = blurred(6.0, [1.0, 0.2, 0.2, 1.0], [0.2, 0.2, 1.0, 1.0]);
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b1, Some(&far_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    assert!(!renderer.layers.in_place(), "global Layers::in_place stays false for blurred layer");
+    let b2 = blurred(6.0, [1.0, 0.2, 0.2, 1.0], [0.2, 1.0, 0.2, 1.0]);
+    let (px_b2, d_b2) = render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&far_dirty), clear, size);
+    assert_eq!(d_b2, Ok(KeptDraw::Partial));
+    assert_eq!(px_b2, render_fresh(&gpu, atlas, &b2, clear, size));
+    // Touching vis right edge x=98 aborts.
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&[[98, 60, 12, 12]]), clear, size).1, Err("layer"));
+    // Child color edit inside blurred layer aborts even with a disjoint dirty rect.
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&far_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    let b3 = blurred(6.0, [0.1, 0.9, 0.9, 1.0], [0.2, 1.0, 0.2, 1.0]);
+    let (px_b3, d_b3) = render_armed_scene(&gpu, &mut renderer, atlas, &b3, Some(&far_dirty), clear, size);
+    assert_eq!(d_b3, Err("layer"));
+    assert_eq!(px_b3, render_fresh(&gpu, atlas, &b3, clear, size));
+
+    // 2. Turned layer rotated 180 deg around (120, 80): local [20..50, 60..90], screen [190..220, 70..100].
+    let turned = |angle: f32, mid: [f32; 4]| vec![
+        Instance::begin_layer([20.0, 60.0, 30.0, 30.0], NO_CLIP, LayerSpec::default()).turned(angle, [120.0, 80.0]),
+        rect_inst([20.0, 60.0, 30.0, 30.0], [1.0, 0.6, 0.1, 1.0]),
+        Instance::end_layer(),
+        rect_inst([100.0, 68.0, 24.0, 24.0], mid),
+    ];
+    let mid_dirty = [[98u32, 66, 28, 28]];
+    let t1 = turned(std::f32::consts::PI, [0.9, 0.1, 0.5, 1.0]);
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t1, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    let t2 = turned(std::f32::consts::PI, [0.1, 0.9, 0.5, 1.0]);
+    let (px_t2, d_t2) = render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&mid_dirty), clear, size);
+    assert_eq!(d_t2, Ok(KeptDraw::Partial));
+    assert_eq!(px_t2, render_fresh(&gpu, atlas, &t2, clear, size));
+    // Hit rotated screen bounds (disjoint from local).
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&[[195, 75, 16, 16]]), clear, size).1, Err("layer"));
+    // Hit unrotated local bounds (disjoint from rotated screen).
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&[[25, 65, 16, 16]]), clear, size).1, Err("layer"));
+    // Rotating the layer itself aborts even with the disjoint middle rect.
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    let t3 = turned(std::f32::consts::PI + 0.25, [0.1, 0.9, 0.5, 1.0]);
+    let (px_t3, d_t3) = render_armed_scene(&gpu, &mut renderer, atlas, &t3, Some(&mid_dirty), clear, size);
+    assert_eq!(d_t3, Err("layer"));
+    assert_eq!(px_t3, render_fresh(&gpu, atlas, &t3, clear, size));
+
+    // 3. Active El::shader layer always aborts even when dirty rect is disjoint (#4369).
+    const TINT_WGSL: &str = "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv); }";
+    let mut shader_marker = Instance::begin_layer([16.0, 16.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
+    shader_marker.params[3] = LAYER_SHADER_PARAM;
+    let shader_scene = vec![
+        shader_marker,
+        rect_inst([16.0, 16.0, 32.0, 32.0], [1.0, 0.0, 0.0, 1.0]),
+        Instance::end_layer(),
+        rect_inst([240.0, 80.0, 24.0, 24.0], [0.0, 1.0, 0.0, 1.0]),
+    ];
+    let draw_desc = ElementShaderDraw::new(
+        0,
+        crate::ShaderSpec::new(TINT_WGSL),
+        [32.0, 32.0],
+        [16.0, 16.0, 32.0, 32.0],
+        1.0,
+        0.0,
+        [[0.0; 4]; 16],
+        0,
+    );
+    renderer.set_element_shaders(&[draw_desc]);
+    let (_, d_shader) = render_armed_scene(&gpu, &mut renderer, atlas, &shader_scene, Some(&[[238, 78, 28, 28]]), clear, size);
+    assert!(!renderer.layers.in_place());
+    assert_eq!(renderer.redraws_in_place(false), Err("layer"));
+    assert_eq!(d_shader, Err("layer"));
+    renderer.set_element_shaders(&[]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_arm_loop_keeps_partial_with_disjoint_blur_and_turned_layer_and_aborts_on_overlap() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (320, 128);
+    let clear = [0.05, 0.05, 0.08, 1.0];
+    let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
+    rt.frame(0.0);
+    let atlas = &mut rt.core_mut().text.atlas;
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    // Space > 16 unrelated rects around the turned layer so cull_runs skips the layer gap.
+    let mut insts = vec![
+        rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.08, 0.1, 0.14, 1.0]),
+        rect_inst([20.0, 0.0, 30.0, size.1 as f32], [0.85, 0.25, 0.2, 1.0]),
+    ];
+    let near_blur_idx = insts.len() as u32;
+    insts.push(rect_inst([68.0, 30.0, 10.0, 10.0], [0.2, 0.7, 0.9, 1.0]));
+    let blur_idx = insts.len() as u32;
+    // Blur [20, 20, 40, 30], sigma=6 -> reach=20 -> region [0, 0, 80, 70], padded [0, 0, 81, 71).
+    insts.push(blur_inst([20.0, 20.0, 40.0, 30.0], 6.0));
+    for _ in 0..18 {
+        insts.push(rect_inst([8.0, 96.0, 4.0, 4.0], [0.3, 0.3, 0.3, 1.0]));
+    }
+    insts.push(
+        Instance::begin_layer([120.0, 20.0, 30.0, 30.0], NO_CLIP, LayerSpec::default())
+            .turned(std::f32::consts::FRAC_PI_4, [135.0, 35.0]),
+    );
+    let turned_child_idx = insts.len() as u32;
+    insts.push(rect_inst([120.0, 20.0, 30.0, 30.0], [0.95, 0.75, 0.15, 1.0]));
+    insts.push(Instance::end_layer());
+    for _ in 0..18 {
+        insts.push(rect_inst([16.0, 96.0, 4.0, 4.0], [0.3, 0.3, 0.3, 1.0]));
+    }
+    let indicator_idx = insts.len() as u32;
+    insts.push(rect_inst([260.0, 80.0, 20.0, 20.0], [1.0, 0.0, 0.0, 1.0]));
+
+    // Seed held instances and retained frame with the disjoint indicator rect.
+    renderer.next_instances(1, None);
+    let (_, seed) = render_armed_scene(&gpu, &mut renderer, atlas, &insts, Some(&[[258, 78, 24, 24]]), clear, size);
+    assert_eq!(seed, Ok(KeptDraw::Whole));
+
+    // Patch the disjoint indicator via arm_loop -> keeps partial damage and leaves layers untouched.
+    insts[indicator_idx as usize].fill = [0.0, 1.0, 0.3, 1.0];
+    let armed = renderer.arm_loop(
+        &gpu.device, &gpu.queue, 1, &insts, &[indicator_idx], clear, size, OFFSCREEN_FORMAT, true,
+    );
+    assert!(armed.is_ok(), "disjoint arm_loop should succeed: {armed:?}");
+    assert!(renderer.cycle_leaves_layers(), "disjoint indicator must leave layers untouched");
+    renderer.next_instances(1, Some(vec![indicator_idx]));
+    let (px, drawn) = render_armed_scene(&gpu, &mut renderer, atlas, &insts, None, clear, size);
+    assert_eq!(drawn, Ok(KeptDraw::Partial));
+    assert_eq!(px, render_fresh(&gpu, atlas, &insts, clear, size));
+
+    // Patching inside BackdropBlur's padded footprint aborts arm_loop.
+    let mut hit_blur = insts.clone();
+    hit_blur[near_blur_idx as usize].fill = [1.0, 1.0, 1.0, 1.0];
+    assert_eq!(
+        renderer.arm_loop(&gpu.device, &gpu.queue, 1, &hit_blur, &[near_blur_idx], clear, size, OFFSCREEN_FORMAT, true),
+        Err("backdrop blur"),
+    );
+
+    // Patching the BackdropBlur itself aborts arm_loop.
+    let mut edit_blur = insts.clone();
+    edit_blur[blur_idx as usize].params[0] = 10.0;
+    assert_eq!(
+        renderer.arm_loop(&gpu.device, &gpu.queue, 1, &edit_blur, &[blur_idx], clear, size, OFFSCREEN_FORMAT, true),
+        Err("backdrop blur"),
+    );
+
+    // Patching a child inside the turned Layer aborts arm_loop.
+    let mut hit_layer = insts.clone();
+    hit_layer[turned_child_idx as usize].fill = [0.2, 0.2, 1.0, 1.0];
+    assert_eq!(
+        renderer.arm_loop(&gpu.device, &gpu.queue, 1, &hit_layer, &[turned_child_idx], clear, size, OFFSCREEN_FORMAT, true),
+        Err("layer"),
+    );
+}

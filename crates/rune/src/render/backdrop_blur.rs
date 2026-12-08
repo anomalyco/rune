@@ -632,6 +632,10 @@ impl Renderer {
         self.backdrop_blur.as_ref().is_some_and(|b| !b.records.is_empty())
     }
 
+    pub(super) fn has_backdrop_blur_at(&self, at: u32) -> bool {
+        self.backdrop_blur.as_ref().is_some_and(|b| b.records.binary_search_by_key(&at, |r| r.at).is_ok())
+    }
+
     /// Builds what this frame's backdrop blur records need and writes their pyramid uniforms.
     pub(super) fn prepare_backdrop_blur(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, (vw, vh): (u32, u32)) {
         if let Some(b) = &mut self.backdrop_blur { b.records.clear(); }
