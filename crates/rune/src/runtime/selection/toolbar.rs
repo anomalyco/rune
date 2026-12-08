@@ -104,7 +104,7 @@ impl RuntimeCore {
     /// (one click places it — or arms waiting for drag slop on an inline link — two select a word,
     /// three a paragraph, and Shift extends the current one into another text of its group).
     /// Anywhere else it clears the selection.
-    pub(in crate::runtime) fn selection_down(&mut self, target: Option<usize>, x: f32, y: f32) {
+    pub(in crate::runtime) fn selection_down(&mut self, target: Option<usize>, x: f32, y: f32, touch: bool) {
         use super::selectable::{Unit, phase, virtual_selection::EndRef, with_trailing_space};
         let Some(i) = target.filter(|&i| self.is_selectable(i)) else {
             self.clear_text_selection();
@@ -116,7 +116,7 @@ impl RuntimeCore {
         let path = self.tree.nodes[i].path.clone();
         let content = self.content_of(i).to_owned();
         let now = self.now_clock();
-        let clicks = self.edit.selectable.presses.press(&path, now, (x, y), self.double_click_interval).min(3);
+        let clicks = self.edit.selectable.presses.press(&path, now, (x, y), self.double_click_interval, touch).min(3);
         let i_end = EndRef::Mounted(i);
         let holder = self.selection_holder_end().filter(|&h| h == i_end || self.end_same_group(h, i_end));
         match holder {
@@ -145,12 +145,12 @@ impl RuntimeCore {
     /// Primary press on a list item's non-selectable marker: single click arms a drag anchored at
     /// byte 0 of `i` without selecting or moving any caret; Shift+click extends to byte 0; double-
     /// and triple-click select the first word or paragraph of `i` (never the marker itself).
-    fn selection_down_marker(&mut self, i: usize, x: f32, y: f32) {
+    fn selection_down_marker(&mut self, i: usize, x: f32, y: f32, touch: bool) {
         use super::selectable::{Unit, phase, virtual_selection::EndRef, with_trailing_space};
         let path = self.tree.nodes[i].path.clone();
         let content = self.content_of(i).to_owned();
         let now = self.now_clock();
-        let clicks = self.edit.selectable.presses.press(&path, now, (x, y), self.double_click_interval).min(3);
+        let clicks = self.edit.selectable.presses.press(&path, now, (x, y), self.double_click_interval, touch).min(3);
         let i_end = EndRef::Mounted(i);
         let holder = self.selection_holder_end().filter(|&h| h == i_end || self.end_same_group(h, i_end));
         match holder {
@@ -185,15 +185,23 @@ impl RuntimeCore {
     }
 
     /// The selection side of a primary press on `target` at (x, y): it starts or clears a
-    /// selection, unless the press is on an [`El::keeps_text_selection`] element.
+    /// selection, unless the press is on an [`El::keeps_text_selection`] element. Uses the active
+    /// pointer modality (`is_touch_input()`).
     pub(in crate::runtime) fn press_selection(&mut self, target: Option<usize>, x: f32, y: f32) {
+        let touch = self.pointer.is_touch_input();
+        self.press_selection_for(target, x, y, touch);
+    }
+
+    /// Like [`Self::press_selection`] with an explicit `touch` modality so a mouse click arriving
+    /// while a finger is down still applies `CLICK_SLOP`.
+    pub(in crate::runtime) fn press_selection_for(&mut self, target: Option<usize>, x: f32, y: f32, touch: bool) {
         if target.is_some_and(|t| self.press_keeps_selection(t)) { return; }
         if let Some(i) = self.selectable_at(x, y) {
-            self.selection_down(Some(i), x, y);
+            self.selection_down(Some(i), x, y, touch);
         } else if let Some(i) = self.marker_anchor_at(x, y) {
-            self.selection_down_marker(i, x, y);
+            self.selection_down_marker(i, x, y, touch);
         } else {
-            self.selection_down(None, x, y);
+            self.selection_down(None, x, y, touch);
         }
     }
 

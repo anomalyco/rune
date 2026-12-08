@@ -172,7 +172,7 @@ impl RuntimeCore {
         }
         self.playground_pointer_down(app, x);
         if !touch {
-            self.press_selection(target, x, y);
+            self.press_selection_for(target, x, y, false);
             // Inside a draggable row, dragging drags the row; clicks still select words and lines.
             if target.is_some_and(|t| self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some() || self.tree.nodes[t].handlers.app_drag.is_some()) {
                 self.select_step(selectable::phase::Event::Release);
@@ -181,7 +181,7 @@ impl RuntimeCore {
         let Some(ti) = target else {
             self.pointer.clear_press_clicks();
             let now = self.input_clock();
-            self.host.titlebar.press_empty(now, x, y, self.double_click_interval);
+            self.host.titlebar.press_empty(now, x, y, self.double_click_interval, touch);
             if !touch && self.kbd.focus.path().is_some() && !self.armed_marker_in_focused_caret_host() {
                 self.frame.queue.push(Action::Blur);
             }
@@ -195,7 +195,7 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks();
             let now = self.input_clock();
             let defer = !touch && self.host.titlebar.defer_mouse_drag();
-            self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer);
+            self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer, touch);
             if !touch && self.kbd.focus.path().is_some() && !self.press_keeps_focus(ti) {
                 self.frame.queue.push(Action::Blur);
             }
@@ -209,9 +209,11 @@ impl RuntimeCore {
         self.host.titlebar.other_press();
         let now = self.now_clock();
         let n = &self.tree.nodes[ti];
-        let clicks = self.pointer.press_click(&n.path, crate::PointerButton::Primary, now, (x, y), self.double_click_interval);
+        let clicks = self.pointer.press_click(&n.path, crate::PointerButton::Primary, now, (x, y), self.double_click_interval, touch);
         let second = n.handlers.on_double_press.is_some() && pending.is_some_and(|first| {
-            first.path == n.path && press_run::follows(first.at, first.point, now, (x, y), self.double_click_interval)
+            first.path == n.path
+                && first.touch == touch
+                && press_run::follows(first.at, first.point, now, (x, y), self.double_click_interval, touch)
         });
         if let Some(ji) = self.textbox_input(ti) {
             if touch {
@@ -294,7 +296,7 @@ impl RuntimeCore {
             return;
         }
         let held = self.pointer.press.held().filter(|h| h.button == crate::PointerButton::Primary)
-            .map(|h| (h.left, h.moved || !press_run::within_slop(h.at, (x, y))));
+            .map(|h| (h.left, h.moved || !press_run::within_drag_slop(h.at, (x, y), h.touch)));
         if let Some((left, moved)) = held && self.cancel_drag_at(Some((x, y))) {
             // As a normal release: a press that dragged ends the run of clicks.
             if moved { self.pointer.clear_press_clicks(); }
@@ -331,7 +333,7 @@ impl RuntimeCore {
         self.leave_after_release(left);
     }
 
-    /// Releases the held press at (x, y), returning whether the press travelled past `CLICK_SLOP`.
+    /// Releases the held press at (x, y), returning whether the press travelled past `CLICK_SLOP` (mouse) or `TOUCH_SLOP` (touch).
     pub(in crate::runtime) fn release(&mut self, app: &dyn ViewDriver, x: f32, y: f32) -> bool {
         self.release_inner(app, x, y, true)
     }
@@ -365,7 +367,7 @@ impl RuntimeCore {
         let first = (!input_capture && !h.hit.second() && h.inside() && !h.moved && now - h.down_at <= interval
             && h.button == crate::PointerButton::Primary
             && self.live_index(&h.path).is_some_and(|i| self.tree.nodes[i].handlers.on_double_press.is_some()))
-            .then(|| capture::FirstClick { path: h.path.clone(), at: h.down_at, point: h.at });
+            .then(|| capture::FirstClick { path: h.path.clone(), at: h.down_at, point: h.at, touch: h.touch });
         let Some(held) = self.pointer.press.release(first) else { return false };
         let (inside, double) = (held.inside(), held.hit.second());
         let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, activation, vel, .. } = *held;

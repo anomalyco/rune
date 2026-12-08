@@ -1,38 +1,59 @@
 use super::*;
+use crate::runtime::input::pointer::TOUCH_MULTI_TAP_SLOP;
+use crate::runtime::input::touch_machine::TOUCH_SLOP;
+use crate::{PointerButton, TextEdit, TextStyle, col, el, row, text_input};
+
+fn touch_tap<S: 'static>(rt: &mut Runtime<S>, id: u64, down: (f32, f32), up: (f32, f32), t: f64) {
+    rt.frame.test_clock_mut().unwrap().seek(t);
+    rt.touch(id, TouchPhase::Started, down.0, down.1, t);
+    if up != down {
+        rt.touch(id, TouchPhase::Moved, up.0, up.1, t + 0.01);
+    }
+    rt.frame.test_clock_mut().unwrap().seek(t + 0.02);
+    rt.touch(id, TouchPhase::Ended, up.0, up.1, t + 0.02);
+    rt.frame(0.0);
+}
+
+fn mouse_click<S: 'static>(rt: &mut Runtime<S>, pt: (f32, f32), t: f64) {
+    rt.frame.test_clock_mut().unwrap().seek(t);
+    rt.pointer_move(pt.0, pt.1);
+    rt.pointer_down(pt.0, pt.1);
+    rt.frame.test_clock_mut().unwrap().seek(t + 0.02);
+    rt.pointer_up(pt.0, pt.1);
+    rt.frame(0.0);
+}
 
 #[test]
 fn presses_on_one_element_close_in_time_and_place_count_up() {
     let mut run = PressRun::default();
-    assert_eq!(run.press("a", 0.0, (10.0, 10.0), 0.5), 1);
-    assert_eq!(run.press("a", 0.3, (12.0, 9.0), 0.5), 2);
-    assert_eq!(run.press("a", 0.6, (13.0, 9.0), 0.5), 3, "the interval runs from the last press, not the first");
+    assert_eq!(run.press("a", 0.0, (10.0, 10.0), 0.5, false), 1);
+    assert_eq!(run.press("a", 0.3, (12.0, 9.0), 0.5, false), 2);
+    assert_eq!(run.press("a", 0.6, (13.0, 9.0), 0.5, false), 3, "the interval runs from the last press, not the first");
 }
 
 #[test]
 fn another_element_a_late_press_or_a_far_one_starts_again() {
     let mut run = PressRun::default();
-    run.press("a", 0.0, (10.0, 10.0), 0.5);
-    assert_eq!(run.press("b", 0.1, (10.0, 10.0), 0.5), 1);
-    assert_eq!(run.press("b", 0.7, (10.0, 10.0), 0.5), 1);
-    assert_eq!(run.press("b", 0.8, (10.0 + CLICK_SLOP + 1.0, 10.0), 0.5), 1);
+    run.press("a", 0.0, (10.0, 10.0), 0.5, false);
+    assert_eq!(run.press("b", 0.1, (10.0, 10.0), 0.5, false), 1);
+    assert_eq!(run.press("b", 0.7, (10.0, 10.0), 0.5, false), 1);
+    assert_eq!(run.press("b", 0.8, (10.0 + CLICK_SLOP + 1.0, 10.0), 0.5, false), 1);
 }
 
 #[test]
 fn clearing_or_moving_away_ends_the_run() {
     let mut run = PressRun::default();
-    run.press("a", 0.0, (0.0, 0.0), 0.5);
+    run.press("a", 0.0, (0.0, 0.0), 0.5, false);
     run.keep_on(Some("a"));
-    assert_eq!(run.press("a", 0.1, (0.0, 0.0), 0.5), 2);
+    assert_eq!(run.press("a", 0.1, (0.0, 0.0), 0.5, false), 2);
     run.keep_on(Some("b"));
-    assert_eq!(run.press("a", 0.2, (0.0, 0.0), 0.5), 1);
+    assert_eq!(run.press("a", 0.2, (0.0, 0.0), 0.5, false), 1);
     run.clear();
-    assert_eq!(run.press("a", 0.3, (0.0, 0.0), 0.5), 1);
+    assert_eq!(run.press("a", 0.3, (0.0, 0.0), 0.5, false), 1);
 }
 
 #[test]
 fn press_button_counts_per_button_and_resets_when_switching_buttons() {
-    use crate::PointerButton;
-
     let mut run = PressRun::default();
     for button in [
         PointerButton::Primary,
@@ -41,33 +62,296 @@ fn press_button_counts_per_button_and_resets_when_switching_buttons() {
         PointerButton::Back,
     ] {
         run.clear();
-        assert_eq!(run.press_button("canvas", button, 0.0, (10.0, 10.0), 0.5), 1, "{button:?}");
-        assert_eq!(run.press_button("canvas", button, 0.2, (12.0, 11.0), 0.5), 2, "{button:?}");
-        assert_eq!(run.press_button("canvas", button, 0.4, (14.0, 12.0), 0.5), 3, "{button:?}");
+        assert_eq!(run.press_button("canvas", button, 0.0, (10.0, 10.0), 0.5, false), 1, "{button:?}");
+        assert_eq!(run.press_button("canvas", button, 0.2, (12.0, 11.0), 0.5, false), 2, "{button:?}");
+        assert_eq!(run.press_button("canvas", button, 0.4, (14.0, 12.0), 0.5, false), 3, "{button:?}");
     }
 
     run.clear();
-    assert_eq!(run.press_button("canvas", PointerButton::Primary, 0.0, (10.0, 10.0), 0.5), 1);
-    assert_eq!(run.press_button("canvas", PointerButton::Secondary, 0.1, (10.0, 10.0), 0.5), 1);
-    assert_eq!(run.press_button("canvas", PointerButton::Primary, 0.2, (10.0, 10.0), 0.5), 1);
-    assert_eq!(run.press_button("canvas", PointerButton::Middle, 0.3, (10.0, 10.0), 0.5), 1);
-    assert_eq!(run.press_button("canvas", PointerButton::Middle, 0.4, (10.0, 10.0), 0.5), 2);
-    assert_eq!(run.press_button("canvas", PointerButton::Secondary, 0.45, (10.0, 10.0), 0.5), 1);
-    assert_eq!(run.press_button("canvas", PointerButton::Secondary, 0.5, (10.0, 10.0), 0.5), 2);
-    assert_eq!(run.press_button("canvas", PointerButton::Middle, 0.55, (10.0, 10.0), 0.5), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Primary, 0.0, (10.0, 10.0), 0.5, false), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Secondary, 0.1, (10.0, 10.0), 0.5, false), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Primary, 0.2, (10.0, 10.0), 0.5, false), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Middle, 0.3, (10.0, 10.0), 0.5, false), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Middle, 0.4, (10.0, 10.0), 0.5, false), 2);
+    assert_eq!(run.press_button("canvas", PointerButton::Secondary, 0.45, (10.0, 10.0), 0.5, false), 1);
+    assert_eq!(run.press_button("canvas", PointerButton::Secondary, 0.5, (10.0, 10.0), 0.5, false), 2);
+    assert_eq!(run.press_button("canvas", PointerButton::Middle, 0.55, (10.0, 10.0), 0.5, false), 1);
 }
 
 #[test]
 fn press_button_resets_on_element_time_and_distance_expiry() {
-    use crate::PointerButton;
-
     let mut run = PressRun::default();
     for button in [PointerButton::Secondary, PointerButton::Middle] {
         run.clear();
-        assert_eq!(run.press_button("a", button, 0.0, (10.0, 10.0), 0.3), 1);
-        assert_eq!(run.press_button("b", button, 0.1, (10.0, 10.0), 0.3), 1);
-        assert_eq!(run.press_button("b", button, 0.45, (10.0, 10.0), 0.3), 1);
-        assert_eq!(run.press_button("b", button, 0.55, (10.0 + CLICK_SLOP, 10.0), 0.3), 2);
-        assert_eq!(run.press_button("b", button, 0.65, (10.0 + 2.0 * CLICK_SLOP + 0.5, 10.0), 0.3), 1);
+        assert_eq!(run.press_button("a", button, 0.0, (10.0, 10.0), 0.3, false), 1);
+        assert_eq!(run.press_button("b", button, 0.1, (10.0, 10.0), 0.3, false), 1);
+        assert_eq!(run.press_button("b", button, 0.45, (10.0, 10.0), 0.3, false), 1);
+        assert_eq!(run.press_button("b", button, 0.55, (10.0 + CLICK_SLOP, 10.0), 0.3, false), 2);
+        assert_eq!(run.press_button("b", button, 0.65, (10.0 + 2.0 * CLICK_SLOP + 0.5, 10.0), 0.3, false), 1);
     }
+}
+
+#[test]
+fn touch_uses_euclidean_multi_tap_and_drag_slops_while_mouse_keeps_click_slop() {
+    let origin = (100.0, 100.0);
+    // Multi-tap slop: mouse uses per-axis CLICK_SLOP (4.0), touch uses Euclidean TOUCH_MULTI_TAP_SLOP (40.0).
+    assert!(within_slop(origin, (100.0 + CLICK_SLOP, 100.0 + CLICK_SLOP), false));
+    assert!(!within_slop(origin, (100.0 + CLICK_SLOP + 0.5, 100.0), false));
+    assert!(within_slop(origin, (100.0 + 20.0, 100.0), true));
+    assert!(within_slop(origin, (100.0 + TOUCH_MULTI_TAP_SLOP, 100.0), true));
+    assert!(within_slop(origin, (100.0 + 24.0, 100.0 + 32.0), true), "3-4-5 diagonal == 40.0 pt");
+    assert!(!within_slop(origin, (100.0 + 30.0, 100.0 + 30.0), true), "hypot(30, 30) ~= 42.43 > 40.0");
+    assert!(!within_slop(origin, (100.0 + TOUCH_MULTI_TAP_SLOP + 0.5, 100.0), true));
+    assert!(!within_slop(origin, (f32::NAN, 100.0), true));
+    assert!(!within_slop(origin, (f32::NAN, 100.0), false));
+
+    // In-contact drag slop: mouse uses per-axis CLICK_SLOP (4.0), touch uses Euclidean TOUCH_SLOP (8.0).
+    assert!(within_drag_slop(origin, (100.0 + CLICK_SLOP, 100.0 + CLICK_SLOP), false));
+    assert!(!within_drag_slop(origin, (100.0 + 6.0, 100.0), false));
+    assert!(within_drag_slop(origin, (100.0 + 6.0, 100.0), true));
+    assert!(within_drag_slop(origin, (100.0 + TOUCH_SLOP, 100.0), true));
+    assert!(!within_drag_slop(origin, (100.0 + 6.0, 100.0 + 6.0), true), "hypot(6, 6) ~= 8.49 > 8.0");
+    assert!(!within_drag_slop(origin, (f32::NAN, 100.0), true));
+
+    // PressRun counts touch double- and triple-taps beyond CLICK_SLOP, rejects past TOUCH_MULTI_TAP_SLOP,
+    // and never pairs a touch tap with a mouse click.
+    let mut run = PressRun::default();
+    assert_eq!(run.press("box", 0.0, (100.0, 100.0), 0.3, true), 1);
+    assert_eq!(run.press("box", 0.1, (124.0, 132.0), 0.3, true), 2);
+    assert_eq!(run.press("box", 0.2, (144.0, 132.0), 0.3, true), 3);
+    assert_eq!(run.press("box", 0.3, (174.0, 162.0), 0.3, true), 1, "diagonal > TOUCH_MULTI_TAP_SLOP resets");
+    assert_eq!(run.press("box", 0.35, (174.0, 162.0), 0.3, false), 1, "touch -> mouse resets");
+    assert_eq!(run.press("box", 0.4, (174.0, 162.0), 0.3, true), 1, "mouse -> touch resets");
+}
+
+#[test]
+fn runtime_double_press_and_drag_clicks_respect_touch_and_mouse_slops() {
+    #[derive(Default)]
+    struct S {
+        down_clicks: Vec<(u32, bool)>,
+        doubles: Vec<bool>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("pad")
+            .size(300.0, 200.0)
+            .on_drag(|s: &mut S, d: &mut Drag, _| {
+                if d.phase == Phase::Down {
+                    s.down_clicks.push((d.clicks, d.touch()));
+                }
+            })
+            .on_double_press_tx(|s: &mut S, tx| s.doubles.push(tx.touch_tap()))
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.double_click_interval = 0.3;
+    rt.frame(0.0);
+
+    // Touch double-tap with 20 pt separation (> CLICK_SLOP = 4, <= TOUCH_MULTI_TAP_SLOP = 40)
+    // and 6 pt in-contact wobble (<= TOUCH_SLOP = 8), followed by triple-tap +20 pt further.
+    touch_tap(&mut rt, 1, (50.0, 60.0), (56.0, 60.0), 0.0);
+    touch_tap(&mut rt, 2, (70.0, 60.0), (75.0, 60.0), 0.1);
+    touch_tap(&mut rt, 3, (90.0, 60.0), (90.0, 60.0), 0.2);
+    assert_eq!(rt.state.down_clicks, vec![(1, true), (2, true), (3, true)]);
+    assert_eq!(rt.state.doubles, vec![true]);
+
+    // Diagonal touch step of (30, 30) ~= 42.43 pt (> 40.0 pt) resets to single tap and does not double-press.
+    rt.state.down_clicks.clear();
+    rt.state.doubles.clear();
+    touch_tap(&mut rt, 4, (120.0, 90.0), (120.0, 90.0), 0.3);
+    assert_eq!(rt.state.down_clicks, vec![(1, true)]);
+    assert!(rt.state.doubles.is_empty());
+
+    // Mixed modality: mouse click at identical point immediately after touch tap does not pair.
+    rt.state.down_clicks.clear();
+    mouse_click(&mut rt, (120.0, 90.0), 0.35);
+    assert_eq!(rt.state.down_clicks, vec![(1, false)]);
+    assert!(rt.state.doubles.is_empty());
+
+    // Mouse double-click still uses 4.0 pt per-axis CLICK_SLOP.
+    rt.state.down_clicks.clear();
+    mouse_click(&mut rt, (120.0 + CLICK_SLOP + 1.0, 90.0), 0.4);
+    assert_eq!(rt.state.down_clicks, vec![(1, false)], "mouse > CLICK_SLOP resets");
+    assert!(rt.state.doubles.is_empty());
+
+    mouse_click(&mut rt, (120.0 + 2.0 * CLICK_SLOP + 1.0, 90.0 + CLICK_SLOP), 0.45);
+    assert_eq!(rt.state.down_clicks, vec![(1, false), (2, false)], "mouse at exact CLICK_SLOP pairs");
+    assert_eq!(rt.state.doubles, vec![false]);
+}
+
+#[test]
+fn runtime_text_input_multitap_respects_touch_and_mouse_slops() {
+    struct Doc {
+        edit: TextEdit,
+        clicks: Vec<u32>,
+    }
+
+    fn view(s: &Doc, _: &mut Cx<Doc>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().size(480.0, 80.0).child(
+            text_input(&s.edit, style)
+                .key("field")
+                .label("Field")
+                .trailing_space_on_double_click(false)
+                .w_full()
+                .h(36.0)
+                .on_edit(|s: &mut Doc| &mut s.edit)
+                .on_input_press(|s: &mut Doc, press, _| {
+                    s.clicks.push(press.clicks());
+                    false
+                }),
+        )
+    }
+
+    let content = "abcdefghijklmnopqrstuvwxyz alpha";
+    let mut rt = Runtime::new(
+        Doc { edit: TextEdit::new(content), clicks: Vec::new() },
+        view,
+        (480.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.double_click_interval = 0.3;
+    rt.frame(0.0);
+
+    let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).unwrap().rect;
+    let x0 = r[0] + 16.0;
+    let y = r[1] + r[3] * 0.5;
+
+    // Touch double-tap (+20 pt) selects word; triple-tap (+16 pt) selects line.
+    touch_tap(&mut rt, 1, (x0, y), (x0, y), 0.0);
+    assert_eq!(rt.state.edit.anchor, rt.state.edit.focus, "single tap places caret");
+    touch_tap(&mut rt, 2, (x0 + 20.0, y), (x0 + 20.0, y), 0.1);
+    assert_eq!(rt.state.edit.selected(), "abcdefghijklmnopqrstuvwxyz", "touch double-tap within slop selects word");
+    touch_tap(&mut rt, 3, (x0 + 36.0, y), (x0 + 36.0, y), 0.2);
+    assert_eq!(rt.state.edit.selected(), content, "touch triple-tap within slop selects line");
+
+    // Touch tap > TOUCH_MULTI_TAP_SLOP (+45 pt) resets to single-tap caret.
+    touch_tap(&mut rt, 4, (x0 + 81.0, y), (x0 + 81.0, y), 0.3);
+    assert_eq!(rt.state.edit.anchor, rt.state.edit.focus, "touch past TOUCH_MULTI_TAP_SLOP resets");
+    // Mouse click at the same point immediately after a touch tap must not pair.
+    mouse_click(&mut rt, (x0 + 81.0, y), 0.35);
+    assert_eq!(rt.state.edit.anchor, rt.state.edit.focus, "touch -> mouse resets");
+    assert_eq!(rt.state.clicks, vec![1, 2, 3, 1, 1]);
+
+    // Mouse double-click > CLICK_SLOP (+5 pt) resets; at CLICK_SLOP (+4 pt) selects word.
+    rt.state.clicks.clear();
+    mouse_click(&mut rt, (x0, y), 1.0);
+    mouse_click(&mut rt, (x0 + CLICK_SLOP + 1.0, y), 1.1);
+    assert_eq!(rt.state.edit.anchor, rt.state.edit.focus, "mouse past CLICK_SLOP resets");
+    mouse_click(&mut rt, (x0 + 2.0 * CLICK_SLOP + 1.0, y), 1.2);
+    assert_eq!(rt.state.edit.selected(), "abcdefghijklmnopqrstuvwxyz", "mouse within CLICK_SLOP selects word");
+    assert_eq!(rt.state.clicks, vec![1, 1, 2]);
+}
+
+#[test]
+fn runtime_selectable_text_multitap_respects_touch_and_mouse_slops() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().size(480.0, 100.0).child(
+            crate::text("abcdefghijklmnopqrstuvwxyz alpha\nsecond paragraph line")
+                .key("doc")
+                .font(style)
+                .w_full()
+                .h(60.0)
+                .selectable(true)
+                .trailing_space_on_double_click(false),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (480.0, 100.0), Env::new(true, 1.0));
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.double_click_interval = 0.3;
+    rt.frame(0.0);
+
+    let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("doc")).unwrap().rect;
+    let x0 = r[0] + 16.0;
+    let y = r[1] + 10.0;
+
+    // Touch double-tap (+20 pt) selects word; triple-tap (+16 pt) selects first paragraph.
+    touch_tap(&mut rt, 1, (x0, y), (x0, y), 0.0);
+    assert_eq!(rt.selected_text(), None);
+    touch_tap(&mut rt, 2, (x0 + 20.0, y), (x0 + 20.0, y), 0.1);
+    assert_eq!(rt.selected_text().as_deref(), Some("abcdefghijklmnopqrstuvwxyz"));
+    touch_tap(&mut rt, 3, (x0 + 36.0, y), (x0 + 36.0, y), 0.2);
+    let para = rt.selected_text().expect("touch triple-tap selects paragraph");
+    assert!(para.starts_with("abcdefghijklmnopqrstuvwxyz alpha") && !para.contains("second"), "got {para:?}");
+
+    // Touch tap > TOUCH_MULTI_TAP_SLOP (+45 pt) resets to collapsed caret.
+    touch_tap(&mut rt, 4, (x0 + 81.0, y), (x0 + 81.0, y), 0.3);
+    assert_eq!(rt.selected_text(), None);
+
+    // Mouse click > CLICK_SLOP (+5 pt) does not word-select; +4 pt does.
+    mouse_click(&mut rt, (x0, y), 1.0);
+    mouse_click(&mut rt, (x0 + CLICK_SLOP + 1.0, y), 1.1);
+    assert_eq!(rt.selected_text(), None);
+    mouse_click(&mut rt, (x0 + 2.0 * CLICK_SLOP + 1.0, y), 1.2);
+    assert_eq!(rt.selected_text().as_deref(), Some("abcdefghijklmnopqrstuvwxyz"));
+}
+
+#[test]
+fn runtime_titlebar_double_tap_respects_touch_and_mouse_slops() {
+    fn region_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(440.0, 200.0).child(row().key("bar").size(440.0, 80.0).window_drag())
+    }
+
+    let mut rt = Runtime::new((), region_view, (440.0, 200.0), Env::default());
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.double_click_interval = 0.3;
+    rt.frame(0.0);
+
+    // Touch double-tap separated by (24, 32) == 40.0 pt (TOUCH_MULTI_TAP_SLOP) emits DoubleClick.
+    rt.touch(1, TouchPhase::Started, 100.0, 20.0, 0.0);
+    assert_eq!(rt.take_titlebar_action(), None);
+    rt.touch(1, TouchPhase::Ended, 100.0, 20.0, 0.02);
+    rt.frame.test_clock_mut().unwrap().seek(0.12);
+    rt.touch(2, TouchPhase::Started, 124.0, 52.0, 0.12);
+    assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick));
+    rt.touch(2, TouchPhase::Ended, 124.0, 52.0, 0.14);
+
+    // Touch second tap 45 pt away (> TOUCH_MULTI_TAP_SLOP) does not emit DoubleClick.
+    rt.frame.test_clock_mut().unwrap().seek(1.0);
+    rt.touch(3, TouchPhase::Started, 100.0, 20.0, 1.0);
+    assert_eq!(rt.take_titlebar_action(), None);
+    rt.touch(3, TouchPhase::Ended, 100.0, 20.0, 1.02);
+    rt.frame.test_clock_mut().unwrap().seek(1.12);
+    rt.touch(4, TouchPhase::Started, 145.0, 20.0, 1.12);
+    assert_eq!(rt.take_titlebar_action(), None, "touch > TOUCH_MULTI_TAP_SLOP must not double-click titlebar");
+    rt.touch(4, TouchPhase::Ended, 145.0, 20.0, 1.14);
+
+    // Mouse click at exact same point immediately after touch tap must not pair as DoubleClick.
+    rt.frame.test_clock_mut().unwrap().seek(1.2);
+    rt.pointer_down(145.0, 20.0);
+    assert_ne!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick));
+    rt.pointer_up(145.0, 20.0);
+
+    // Mouse second click past CLICK_SLOP (+5 pt) does not emit DoubleClick.
+    rt.frame.test_clock_mut().unwrap().seek(1.28);
+    rt.pointer_down(145.0 + CLICK_SLOP + 1.0, 20.0);
+    assert_ne!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick));
+    rt.pointer_up(145.0 + CLICK_SLOP + 1.0, 20.0);
+
+    // Native titlebar empty band uses the same touch multi-tap slop.
+    fn band_view(_: &(), _: &mut Cx<()>) -> El { el().size(440.0, 200.0) }
+    let mut band_rt = Runtime::new((), band_view, (440.0, 200.0), Env::default());
+    band_rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    band_rt.double_click_interval = 0.3;
+    band_rt.set_native_titlebar_band(60.0);
+    band_rt.frame(0.0);
+
+    band_rt.touch(1, TouchPhase::Started, 100.0, 20.0, 0.0);
+    band_rt.touch(1, TouchPhase::Ended, 100.0, 20.0, 0.02);
+    band_rt.frame.test_clock_mut().unwrap().seek(0.1);
+    band_rt.touch(2, TouchPhase::Started, 125.0, 20.0, 0.1);
+    assert_eq!(band_rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick));
+    band_rt.touch(2, TouchPhase::Ended, 125.0, 20.0, 0.12);
+
+    band_rt.frame.test_clock_mut().unwrap().seek(1.0);
+    band_rt.touch(3, TouchPhase::Started, 100.0, 20.0, 1.0);
+    band_rt.touch(3, TouchPhase::Ended, 100.0, 20.0, 1.02);
+    band_rt.frame.test_clock_mut().unwrap().seek(1.1);
+    band_rt.touch(4, TouchPhase::Started, 145.0, 20.0, 1.1);
+    assert_eq!(band_rt.take_titlebar_action(), None);
+    band_rt.touch(4, TouchPhase::Ended, 145.0, 20.0, 1.12);
 }

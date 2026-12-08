@@ -121,20 +121,22 @@ fn past_drag_threshold(origin: (f32, f32), point: (f32, f32)) -> bool {
     (point.0 - origin.0).abs() >= DRAG_THRESHOLD || (point.1 - origin.1).abs() >= DRAG_THRESHOLD
 }
 
-/// A press that may pair with the next one: when it went down and where.
+/// A press that may pair with the next one: when, where and with which pointer modality.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::runtime) struct Pair {
     /// Clock seconds it went down at.
     pub(in crate::runtime) at: f64,
     /// Window points it went down at.
     pub(in crate::runtime) point: (f32, f32),
+    /// Whether the press came from a touchscreen contact.
+    pub(in crate::runtime) touch: bool,
 }
 
 impl Pair {
-    /// Whether a press at `point` at `now` is this press's second: within the double-click
-    /// interval and the click slop.
-    fn second(self, now: f64, point: (f32, f32), interval: f64) -> bool {
-        press_run::follows(self.at, self.point, now, point, interval)
+    /// Whether a press at `point` at `now` is this press's second: same modality, within the
+    /// double-click interval and that modality's multi-tap slop.
+    fn second(self, now: f64, point: (f32, f32), interval: f64, touch: bool) -> bool {
+        self.touch == touch && press_run::follows(self.at, self.point, now, point, interval, touch)
     }
 }
 
@@ -173,7 +175,7 @@ impl TitlebarPress {
 pub(in crate::runtime) enum Event {
     /// A primary press on a bare `.window_drag()` region. `defer` holds `TitlebarAction::Drag`
     /// until pointer motion crosses [`DRAG_THRESHOLD`].
-    Region { now: f64, point: (f32, f32), interval: f64, defer: bool },
+    Region { now: f64, point: (f32, f32), interval: f64, defer: bool, touch: bool },
     /// The pointer moved to `point` while a deferred press may be held.
     Move { point: (f32, f32) },
     /// The primary pointer button was released.
@@ -184,7 +186,7 @@ pub(in crate::runtime) enum Event {
     Resize { edge: crate::ResizeEdge },
     /// A primary press that hit nothing; `band` when it is in the native titlebar band, where
     /// the system drags the window itself and only the double click is Rune's.
-    Empty { now: f64, point: (f32, f32), interval: f64, band: bool },
+    Empty { now: f64, point: (f32, f32), interval: f64, band: bool, touch: bool },
     /// A primary press on an interactive or non-drag element.
     OtherPress,
     /// A secondary press: `None` outside a bare drag region (or when the window has no menu),
@@ -215,10 +217,10 @@ pub(in crate::runtime) enum Request {
 }
 
 /// The run a `Region` or `Empty` press carries on with or starts, and whether it was a double.
-fn pair_of(last: Option<Pair>, now: f64, point: (f32, f32), interval: f64) -> (Option<Pair>, bool) {
+fn pair_of(last: Option<Pair>, now: f64, point: (f32, f32), interval: f64, touch: bool) -> (Option<Pair>, bool) {
     match last {
-        Some(last) if last.second(now, point, interval) => (None, true),
-        _ => (Some(Pair { at: now, point }), false),
+        Some(last) if last.second(now, point, interval, touch) => (None, true),
+        _ => (Some(Pair { at: now, point, touch }), false),
     }
 }
 
@@ -245,13 +247,13 @@ pub(in crate::runtime) fn step(state: &mut TitlebarPress, event: Event) -> Effec
         // A press on a drag region moves the window at once when `!defer`, or waits in
         // `Holding` until motion crosses `DRAG_THRESHOLD` when `defer`; a second press within
         // the double-click interval and slop always triggers the double-click action.
-        Event::Region { now, point, interval, defer } => {
+        Event::Region { now, point, interval, defer, touch } => {
             match *state {
                 TitlebarPress::Toggling => return Effects::none(),
                 TitlebarPress::Settled { until } if now < until => return Effects::none(),
                 _ => {}
             }
-            let (next, double) = pair_of(pair(state), now, point, interval);
+            let (next, double) = pair_of(pair(state), now, point, interval, touch);
             if double {
                 *state = keep_secondary(state, None);
                 Effects::one(Request::Action(TitlebarAction::DoubleClick))
@@ -289,7 +291,7 @@ pub(in crate::runtime) fn step(state: &mut TitlebarPress, event: Event) -> Effec
             Effects::one(Request::Resize(edge))
         }
         // AppKit drags the band itself and never sees the double click over the content.
-        Event::Empty { now, point, interval, band } => {
+        Event::Empty { now, point, interval, band, touch } => {
             match *state {
                 TitlebarPress::Toggling => return Effects::none(),
                 TitlebarPress::Settled { until } if !band || now < until => return Effects::none(),
@@ -299,7 +301,7 @@ pub(in crate::runtime) fn step(state: &mut TitlebarPress, event: Event) -> Effec
                 if matches!(*state, TitlebarPress::Holding(_)) { *state = TitlebarPress::Rest; }
                 return Effects::none();
             }
-            let (next, double) = pair_of(pair(state), now, point, interval);
+            let (next, double) = pair_of(pair(state), now, point, interval, touch);
             *state = keep_secondary(state, next);
             if double { Effects::one(Request::Action(TitlebarAction::DoubleClick)) } else { Effects::none() }
         }
@@ -365,8 +367,8 @@ impl Titlebar {
 
     /// A press on a `.window_drag()` region: drag (at once or after [`DRAG_THRESHOLD`] when
     /// `defer`), or the double-click action on its second press.
-    pub(in crate::runtime) fn press_region(&mut self, now: f64, x: f32, y: f32, interval: f64, defer: bool) {
-        self.act(Event::Region { now, point: (x, y), interval, defer });
+    pub(in crate::runtime) fn press_region(&mut self, now: f64, x: f32, y: f32, interval: f64, defer: bool, touch: bool) {
+        self.act(Event::Region { now, point: (x, y), interval, defer, touch });
     }
 
     /// Pointer motion while a deferred bare `.window_drag()` press may be held.
@@ -398,9 +400,9 @@ impl Titlebar {
 
     /// A press that hit nothing. In the native band AppKit moves the window itself but doesn't
     /// see the double click over the content view, so the second press asks for it here.
-    pub(in crate::runtime) fn press_empty(&mut self, now: f64, x: f32, y: f32, interval: f64) {
+    pub(in crate::runtime) fn press_empty(&mut self, now: f64, x: f32, y: f32, interval: f64, touch: bool) {
         let band = y < self.native_band;
-        self.act(Event::Empty { now, point: (x, y), interval, band });
+        self.act(Event::Empty { now, point: (x, y), interval, band, touch });
     }
 
     pub(in crate::runtime) fn clear(&mut self) {

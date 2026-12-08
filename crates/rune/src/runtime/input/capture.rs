@@ -56,12 +56,13 @@ impl Hit {
     pub(crate) fn second(self) -> bool { matches!(self, Hit::Tracking { second: true, .. }) }
 }
 
-/// The first click of a possible double press: the element, its down time and point.
+/// The first click of a possible double press: the element, its down time, point and modality.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FirstClick {
     pub(crate) path: String,
     pub(crate) at: f64,
     pub(crate) point: (f32, f32),
+    pub(crate) touch: bool,
 }
 
 /// A press the pointer holds on element `path`.
@@ -648,8 +649,8 @@ impl PointerState {
     pub(super) fn clear_tint(&mut self) { self.tint = Tint::Up; self.hover_dirty = true; }
 
     #[inline]
-    pub(super) fn press_click(&mut self, path: &str, button: PointerButton, now: f64, at: (f32, f32), interval: f64) -> u32 {
-        self.press_clicks.press_button(path, button, now, at, interval)
+    pub(super) fn press_click(&mut self, path: &str, button: PointerButton, now: f64, at: (f32, f32), interval: f64, touch: bool) -> u32 {
+        self.press_clicks.press_button(path, button, now, at, interval, touch)
     }
 
     #[inline]
