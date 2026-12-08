@@ -516,9 +516,11 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
         "frame 1 shifted neighbor must be red",
     );
 
-    // Frame 2: only the 16x16 left child flips red -> green; Damage::plan emits only that rect.
+    // Frame 2: only the 16x16 left child flips red -> green; settle the default Oklab fill-color
+    // spring so the child lands on pure green this frame, and Damage::plan emits only that rect.
     rt.state = true;
     rt.invalidate();
+    rt.settle_all();
     rt.frame(1.0 / 60.0);
     let Plan::Part { draw, .. } =
         damage.plan_with(&rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false)
