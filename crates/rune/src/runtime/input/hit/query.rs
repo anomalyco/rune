@@ -73,7 +73,9 @@ impl RuntimeCore {
             && let Some(&(b, _)) = self.paint.unturned_drawn.get(i)
         {
             let s = self.env.scale;
-            let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
+            let Some([ux, uy]) = t.unturn([x * s, y * s]).map(|p| p.map(|v| v / s)) else {
+                return ([0.0; 4], 0.0, 0.0);
+            };
             return (b, ux, uy);
         }
         (self.drawn_box(i), x, y)
@@ -105,7 +107,9 @@ impl RuntimeCore {
         if !contains(t.outer_clip.map(|v| v / s), x, y) {
             return false;
         }
-        let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
+        let Some([ux, uy]) = t.unturn([x * s, y * s]).map(|p| p.map(|v| v / s)) else {
+            return false;
+        };
         if !contains(r, ux, uy) {
             return false;
         }
@@ -123,6 +127,7 @@ impl RuntimeCore {
         let Some(t) = self.turn_of(i) else {
             return r;
         };
+        if t.is_singular() { return [0.0; 4]; }
         let s = self.env.scale;
         let b = t.bbox(r.map(|v| v * s)).map(|v| v / s);
         let c = t.outer_clip.map(|v| v / s);
@@ -148,7 +153,7 @@ impl RuntimeCore {
                 self.unscale_hover_rect_from(Some(i), b, turn_k)
             } else { b };
             let shown = intersect(b, lc);
-            let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
+            let Some([ux, uy]) = t.unturn([x * s, y * s]).map(|p| p.map(|v| v / s)) else { return false };
             return contains(shown, ux, uy) && slant_contains(b, self.tree.nodes[i].vis.slant, ux, uy);
         }
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);

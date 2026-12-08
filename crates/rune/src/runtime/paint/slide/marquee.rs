@@ -303,7 +303,7 @@ impl paint_state::PaintState {
                 || m.vis.layer_opacity != 1.0 || m.vis.group_opacity.is_some() || m.group_fade() || m.collapsing()
                 || m.vis.cold.get().is_some_and(|vc| {
                     vc.shader.is_some() || vc.hairline || vc.paint_contain.is_some()
-                        || vc.motion_snaps || vc.clip_in_scroll || vc.slant != 0.0
+                        || vc.motion_snaps || vc.clip_in_scroll || vc.slant != 0.0 || vc.affine.is_some()
                 })
             {
                 return Err("a marquee over unsupported layer or surface");

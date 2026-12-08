@@ -529,7 +529,7 @@ impl RuntimeCore {
 
             let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
             let (_, own_sc, sc, _) = pose::resolve_screen_text_scale(
-                n, screen_units, false, pinh.scale, p.transform.scale.x * n.static_scale, ScaleMotion::Still,
+                n, screen_units, false, pinh.scale, p.transform.scale.x * n.static_scale * n.vis.uniform_scale_xy(), ScaleMotion::Still,
             );
             let pivot = match n.vis.origin {
                 Some([ox, oy]) => [p.rect.x + ox * p.rect.w, p.rect.y + oy * p.rect.h],
@@ -563,7 +563,7 @@ impl RuntimeCore {
             } else { raw_edges };
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
-            let can_snap = !snap_disabled && p.transform.rotate == 0.0;
+            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && !n.vis.has_layer_affine();
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let mut r = if can_snap && unscaled { r_exact.map(f32::round) } else { r_exact };
             let hairline_alpha = if n.vis.cold.get().is_some_and(|c| c.hairline) {
@@ -573,30 +573,33 @@ impl RuntimeCore {
             } else { 1.0 };
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
 
-            let own_turn = p.transform.rotate;
-            let own_turn = (own_turn != 0.0 && own_turn.is_finite() && own_turn.abs() > 1e-6).then_some(own_turn);
             let turn_pivot = pose::turn_pivot(None, n.vis.origin, rect_pt, centre_to, s);
+            let own_turn = resolve_own_turn(p.transform.rotate, &n.vis, turn_pivot, sc * s);
             let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {
                 let mut outer_clip = intersect(pinh.clip, clip);
                 if let Some((mask, _)) = rounded { outer_clip = intersect(outer_clip, mask); }
-                compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], turn_pivot, outer_clip))
+                compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], outer_clip))
             };
             let mut screen_r = [r[0], r[1], r[2].max(r[0]), r[3].max(r[1])];
             if let Some(t) = node_turn { screen_r = t.bbox(screen_r); }
-            if let Some(angle) = own_turn {
-                open_turned_layer(
-                    &mut self.instances, &mut layers, (i, self.surfaces.len()), [r[0], r[1], w, h],
-                    (angle, turn_pivot), (&mut clip, &mut fade, &mut fade_origin, &mut rounded),
-                );
+            if let Some(lt) = own_turn {
+                if !node_turn.is_some_and(Turn::is_singular) {
+                    open_turned_layer(
+                        &mut self.instances, &mut layers, (i, self.surfaces.len()), [r[0], r[1], w, h],
+                        lt, (&mut clip, &mut fade, &mut fade_origin, &mut rounded),
+                    );
+                } else {
+                    (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
+                }
                 pinh.clip = NO_CLIP;
             }
             self.paint.drawn[i] = [screen_r[0] / s, screen_r[1] / s, (screen_r[2] - screen_r[0]) / s, (screen_r[3] - screen_r[1]) / s];
             self.paint.drawn_scale[i] = sc;
             let radii = p.radius.0.map(|v| v * sc * s);
             let m = filter_margin + 2.0;
-            let visible = clip[2] > clip[0] && clip[3] > clip[1]
+            let visible = !node_turn.is_some_and(Turn::is_singular) && clip[2] > clip[0] && clip[3] > clip[1]
                 && screen_r[2] >= clip[0].max(vp[0]) - m && screen_r[0] <= clip[2].min(vp[2]) + m
                 && screen_r[3] >= clip[1].max(vp[1]) - m && screen_r[1] <= clip[3].min(vp[3]) + m;
             self.paint.seen[i] = visible;

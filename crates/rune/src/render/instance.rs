@@ -10,7 +10,7 @@ use super::{Blend, LayerSpec, layer_blur};
 mod bounds;
 mod place;
 
-pub(crate) use bounds::turned_bounds;
+pub(crate) use bounds::{LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds, unturn_point_2x3};
 
 /// Constants and ABI parameters parsed directly from `crates/rune/src/shaders/*.wgsl` by `build.rs`.
 #[allow(clippy::excessive_precision, reason = "the generated constants keep the digits the WGSL source wrote")]
@@ -772,7 +772,7 @@ pub(crate) fn end_layer(instances: &mut Vec<Instance>, surfaces: &mut [crate::na
         && matches!(instances[start + 1].kind(), Some(Kind::Effect | Kind::BackdropBlur))
         && scope.fill[3] != 1.0;
     // A layer's `radii` hold its hole (`El::cutout_circle`), which only its composite can cut.
-    if !faded_effect && primitives + videos <= 1 && (primitives + videos == 0 || (scope.border[1] == 0.0 && scope.radii == [0.0; 4])) && scope.params[0] == 0.0 && scope.params[2] == 0.0 && scope.params[3] == 0.0
+    if !faded_effect && primitives + videos <= 1 && (primitives + videos == 0 || (scope.border[1] == 0.0 && scope.radii == [0.0; 4])) && scope.params[0] == 0.0 && scope.params[2] == 0.0 && (scope.params[3] == 0.0 || (primitives + videos == 0 && scope.is_affine_layer()))
         && (transfer_clip || (scope.clip == NO_CLIP && scope.fade == [0; 4])) {
         let opacity = scope.fill[3];
         if primitives == 1 {

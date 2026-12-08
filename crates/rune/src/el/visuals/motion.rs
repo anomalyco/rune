@@ -26,6 +26,99 @@ impl El {
         self
     }
 
+    /// Scale this element and its entire subtree independently along X and Y by `(sx, sy)` about
+    /// its [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
+    ///
+    /// Negative factors mirror/flip the subtree (for example `scale_xy(-1.0, 1.0)` flips
+    /// horizontally), while `0.0` collapses it cleanly to an empty, non-hittable rect. Strictly
+    /// positive uniform pairs (`sx > 0.0 && sx == sy`) with no [`Self::skew_xy`] or
+    /// [`Self::transform_matrix`] stay on the crisp vector/text [`Self::scale`] path without
+    /// allocating an offscreen layer; non-uniform or negative scales composite through an isolated
+    /// affine layer with exact inverse-matrix hit testing.
+    ///
+    /// Multiplies with [`Self::scale`] and composes in CSS order
+    /// (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about [`Self::origin`].
+    /// Non-finite components default to `1.0`.
+    pub fn scale_xy(mut self, sx: f32, sy: f32) -> Self {
+        let clean = |v: f32| if v.is_finite() { if v == 0.0 { 0.0 } else { v } } else { 1.0 };
+        let next = [clean(sx), clean(sy)];
+        if next == [1.0, 1.0] && self.vis.cold.get().is_none_or(|c| c.affine.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
+        tr.scale_xy = next;
+        if tr.is_identity() {
+            cold.affine = None;
+        }
+        self
+    }
+
+    /// Skew (shear) this element and its entire subtree by `(ax, ay)` radians about its
+    /// [`origin`](Self::origin), matching CSS `skew(ax, ay)`:
+    /// `(x, y) -> (x + tan(ax) * y, tan(ay) * x + y)` relative to `origin`.
+    ///
+    /// Unlike [`Self::slant`] (which leans only the element's own outer box while keeping children
+    /// upright), `skew_xy` isolates and transforms the entire subtree together with exact
+    /// inverse-matrix hit testing. Non-finite angles and `|angle| >= FRAC_PI_2` normalize to
+    /// `0.0`. Singular combinations (such as `skew_xy(FRAC_PI_4, FRAC_PI_4)` where
+    /// `tan(ax) * tan(ay) == 1.0`) collapse cleanly to an empty, non-hittable rect.
+    ///
+    /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
+    /// [`Self::origin`].
+    pub fn skew_xy(mut self, ax: f32, ay: f32) -> Self {
+        let clean = |rad: f32| {
+            if rad.is_finite() && rad.abs() < std::f32::consts::FRAC_PI_2 {
+                let t = rad.tan();
+                if t.is_finite() && t != 0.0 { t } else { 0.0 }
+            } else {
+                0.0
+            }
+        };
+        let next = [clean(ax), clean(ay)];
+        if next == [0.0, 0.0] && self.vis.cold.get().is_none_or(|c| c.affine.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
+        tr.skew_xy = next;
+        if tr.is_identity() {
+            cold.affine = None;
+        }
+        self
+    }
+
+    /// Apply a general 2×3 affine transform `[a, b, c, d, tx, ty]` to this element and its entire
+    /// subtree about its [`origin`](Self::origin), in column-major CSS `matrix()` /
+    /// `rune_motion::Transform::to_affine` order:
+    /// `(x, y) -> (a * x + c * y + tx, b * x + d * y + ty)`, with `(x, y)` and `(tx, ty)` in
+    /// logical points relative to `origin`.
+    ///
+    /// Any matrix containing a non-finite value resets to identity. Singular or near-singular
+    /// finite matrices (zero determinant, e.g. `[1.0, 2.0, 2.0, 4.0, 0.0, 0.0]`) are preserved and
+    /// collapse the subtree cleanly to an empty, non-hittable rect without `NaN` or panics.
+    ///
+    /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
+    /// [`Self::origin`].
+    pub fn transform_matrix(mut self, matrix: [f32; 6]) -> Self {
+        let next = if matrix.iter().all(|v| v.is_finite()) {
+            let clean = matrix.map(|v| if v == 0.0 { 0.0 } else { v });
+            (clean != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).then_some(clean)
+        } else {
+            None
+        };
+        if next.is_none() && self.vis.cold.get().is_none_or(|c| c.affine.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
+        tr.matrix = next;
+        if tr.is_identity() {
+            cold.affine = None;
+        }
+        self
+    }
+
     /// Draw this element and everything in it turned `radians` clockwise about its
     /// [`origin`](Self::origin), like SwiftUI's `rotationEffect`: fills, borders, shadows,
     /// text, icons, images, [`Self::effect`] slots, [`Self::native_surface`] and

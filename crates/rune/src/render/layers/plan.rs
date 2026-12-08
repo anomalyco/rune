@@ -31,8 +31,8 @@ pub(super) struct Layer {
     /// Whether `cache` matched a retained texture at the start of `prepare_layers`.
     pub(super) cached_hit: bool,
     pub(super) planned: Planned,
-    /// `Instance::turned`: the composite turns `angle` radians about `pivot`.
-    pub(super) turn: Option<(f32, [f32; 2])>,
+    /// `Instance::turned` or `Instance::affine`: composite transform in device pixels.
+    pub(super) turn: Option<LayerTransform>,
     /// Turned, or inside a turned layer: the window, clips and filter limits above don't line
     /// up with this layer's pixels, so `frame` bounds it instead.
     pub(super) free: bool,
@@ -180,7 +180,7 @@ pub(crate) fn isolated_surfaces(
                 let blur = layer_blur::sigma(inst.params[2]);
                 let cache = inst.params[3] == 1.0;
                 let shader = inst.params[3] == LAYER_SHADER_PARAM;
-                let turn = inst.border[1] != 0.0;
+                let turn = inst.layer_transform().is_some();
                 let hole = if cache { 0.0 } else { inst.radii[3] };
                 let isolates = cache
                     || shader

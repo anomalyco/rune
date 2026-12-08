@@ -459,7 +459,7 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
 }
 
 pub(crate) fn layer_clip_coverage(i: &Primitive, screen: [f32; 2]) -> f32 {
-    clip_coverage(i, screen) * if i.params[3] == 0.0 { hole_alpha(screen, i.radii) } else { 1.0 }
+    clip_coverage(i, screen) * if i.params[3] != 1.0 { hole_alpha(screen, i.radii) } else { 1.0 }
 }
 
 /// A layer's round hole (`El::cutout_circle`): centre `h[0..2]`, clear within `h[2]`, whole from
@@ -524,7 +524,7 @@ fn clip_coverage(i: &Primitive, screen: [f32; 2]) -> f32 {
         else if offset > 0.0 { ramp(hard[edge], 0.0).min(ramp(hard[edge] + offset * width.abs(), width)) }
         else { ramp(hard[edge], width) }
     }).product();
-    let radii = if i.params[1] == 8.0 { i.clip_radii.unwrap_or(i.border) } else { i.clip_radii.unwrap_or([0.0; 4]) };
+    let radii = if i.params[1] == 8.0 && i.params[3] != 3.0 { i.clip_radii.unwrap_or(i.border) } else { i.clip_radii.unwrap_or([0.0; 4]) };
     let packed = pack_clip_radii(i.clip, radii);
     if packed != 0 {
         let half = [(i.clip[2] - i.clip[0]) * 0.5, (i.clip[3] - i.clip[1]) * 0.5];

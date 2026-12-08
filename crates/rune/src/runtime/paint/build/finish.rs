@@ -89,7 +89,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) own_scale_moving: bool,
     pub(super) scale_motion: ScaleMotion,
     pub(super) cover: Option<(f32, [f32; 2])>,
-    pub(super) own_turn: Option<f32>,
+    pub(super) own_turn: Option<crate::render::LayerTransform>,
     pub(super) node_turn: Option<Turn>,
     pub(super) turn_index: u32,
     pub(super) growth_bottom: Option<f32>,

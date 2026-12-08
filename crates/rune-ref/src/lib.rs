@@ -100,7 +100,7 @@ impl Scene {
                 if layer_depth == MAX_LAYER_DEPTH || p.params[2] != 0.0 {
                     return Err(format!("unsupported layer {} ({})", p.node, p.source));
                 }
-                if !matches!(p.params[0], 0.0 | 1.0) || !matches!(p.params[3], 0.0 | 1.0)
+                if !matches!(p.params[0], 0.0 | 1.0) || !matches!(p.params[3], 0.0 | 1.0 | 3.0)
                     || (p.params[3] == 1.0 && p.radii.iter().chain(p.uv.iter())
                         .any(|v| !v.is_finite() || !(0.0..=65535.0).contains(v) || v.fract() != 0.0))
                 {
@@ -127,7 +127,7 @@ impl Scene {
                 // A negative fade width is a linear ramp.
                 // Negative corner radii select Apple continuous corners (`sd_continuous`).
                 // A layer's `radii` are its hole, whose centre may lie anywhere.
-                || (p.params[1] == 8.0 && p.params[3] == 0.0 && (p.radii[2] < 0.0 || p.radii[3] < p.radii[2]))
+                || (p.params[1] == 8.0 && p.params[3] != 1.0 && (p.radii[2] < 0.0 || p.radii[3] < p.radii[2]))
                 // Kinds 7 (image) and 13 (backdrop blur) are not implemented in the scalar oracle
                 // and stay rejected.
                 || !(0..=6).chain([8, 9, 10, 11, 12]).any(|k| p.params[1] == k as f32)
@@ -135,8 +135,10 @@ impl Scene {
                 || (p.params[0] < 0.0 && !matches!(p.params[1] as u32, 2 | 3))
                 || p.params[2] < 0.0
                 || !color(&p.fill)
-                || (if p.params[1] == 8.0 {
+                || (if p.params[1] == 8.0 && p.params[3] != 3.0 {
                     p.border.iter().any(|&v| v < 0.0) && p.border.iter().any(|&v| v > 0.0)
+                } else if p.params[1] == 8.0 && p.params[3] == 3.0 {
+                    false
                 } else if p.params[1] == 12.0 {
                     // Effect slots carry their 32-bit mark as two 16-bit floats in `border[0..2]`.
                     false
@@ -149,7 +151,7 @@ impl Scene {
                 })
                 || p.turn.is_some_and(|t| {
                     p.params[1] != 8.0
-                        || p.params[3] == 1.0
+                        || p.params[3] != 0.0
                         || t[0] == 0.0
                         || t.iter().any(|v| !v.is_finite() || v.abs() > 1e6)
                 })
@@ -231,7 +233,7 @@ impl Frame {
             let p = &scene.primitives[cursor];
             if p.params[1] == 8.0 {
                 let close = layer::find_layer_close(&scene.primitives, cursor, end);
-                let clip_radii = p.clip_radii.unwrap_or(p.border);
+                let clip_radii = if p.params[3] == 3.0 { p.clip_radii.unwrap_or([0.0; 4]) } else { p.clip_radii.unwrap_or(p.border) };
                 let inline = !additive
                     && p.params[3] == 0.0
                     && p.fill[3] == 1.0
@@ -286,9 +288,24 @@ impl Frame {
                             scope.child_ctx,
                             layer_additive,
                         );
-                        let turn = p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, libm::sinf(a), libm::cosf(a), [px, py]));
-                        let (x0, y0, x1, y1) = match turn {
-                            Some((angle, _, _, pivot)) => {
+                        let affine = (p.params[3] == 3.0)
+                            .then_some([p.border[0], p.border[1], p.border[2], p.border[3], p.uv[0], p.uv[1]]);
+                        let turn = if affine.is_some() { None } else { p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, libm::sinf(a), libm::cosf(a), [px, py])) };
+                        let (x0, y0, x1, y1) = match (affine, turn) {
+                            (Some(m), _) => {
+                                let quad = layer::affine_bounds(
+                                    [lx as f32 - 1.0, ly as f32 - 1.0, rx as f32 + 1.0, ry as f32 + 1.0],
+                                    m,
+                                );
+                                let edge = |v: f32, o: i32, max: u32| (v - o as f32).clamp(0.0, max as f32) as u32;
+                                (
+                                    edge(libm::floorf(quad[0]), ox, tw).max(scissor[0]),
+                                    edge(libm::floorf(quad[1]), oy, th).max(scissor[1]),
+                                    edge(libm::ceilf(quad[2]), ox, tw).min(scissor[2]),
+                                    edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
+                                )
+                            }
+                            (None, Some((angle, _, _, pivot))) => {
                                 let quad = layer::turned_bounds(
                                     [lx as f32 - 1.0, ly as f32 - 1.0, rx as f32 + 1.0, ry as f32 + 1.0],
                                     angle,
@@ -302,7 +319,7 @@ impl Frame {
                                     edge(libm::ceilf(quad[3]), oy, th).min(scissor[3]),
                                 )
                             }
-                            None => (
+                            (None, None) => (
                                 ((lx - ox).max(0) as u32).max(scissor[0]),
                                 ((ly - oy).max(0) as u32).max(scissor[1]),
                                 ((rx - ox).max(0) as u32).min(scissor[2]),
@@ -319,13 +336,31 @@ impl Frame {
                                     continue;
                                 }
                                 let at = (y * tw + x) as usize;
-                                let (src, src_owner) = match turn {
-                                    Some((_, sn, cs, pivot)) => {
+                                let sample_uv = match (affine, turn) {
+                                    (Some(m), _) => {
+                                        let [a, b, c, d, tx, ty] = m.map(f64::from);
+                                        let det = a * d - b * c;
+                                        let norm_sq = a * a + b * b + c * c + d * d;
+                                        if !det.is_finite() || det.abs() <= 1e-12 * norm_sq.max(1.0) {
+                                            continue;
+                                        }
+                                        let (qx, qy) = (f64::from(sx) - tx, f64::from(sy) - ty);
+                                        Some((
+                                            ((d * qx - b * qy) / det) as f32 - lx as f32 - 0.5,
+                                            ((-c * qx + a * qy) / det) as f32 - ly as f32 - 0.5,
+                                        ))
+                                    }
+                                    (None, Some((_, sn, cs, pivot))) => {
                                         let (qx, qy) = (sx - pivot[0], sy - pivot[1]);
-                                        let (ux, uy) = (
+                                        Some((
                                             pivot[0] + cs * qx + sn * qy - lx as f32 - 0.5,
                                             pivot[1] + cs * qy - sn * qx - ly as f32 - 0.5,
-                                        );
+                                        ))
+                                    }
+                                    (None, None) => None,
+                                };
+                                let (src, src_owner) = match sample_uv {
+                                    Some((ux, uy)) => {
                                         let (bx, by) = (libm::floorf(ux), libm::floorf(uy));
                                         let (fx, fy) = (ux - bx, uy - by);
                                         let texel = |tx: i32, ty: i32| -> [f32; 4] {

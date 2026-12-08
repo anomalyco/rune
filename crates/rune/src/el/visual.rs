@@ -10,6 +10,62 @@ use crate::el::{Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
 use crate::text::Icon;
 
+/// Cold 2D affine subtree transform storage (`El::scale_xy`, `El::skew_xy`,
+/// `El::transform_matrix`). Composes in CSS order about `El::origin`:
+/// `translate * rotate * skew_xy * scale_xy * matrix`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SubtreeTransform {
+    /// Per-axis scale `[sx, sy]` about `origin`; negative values mirror/flip (default `[1.0, 1.0]`).
+    pub(crate) scale_xy: [f32; 2],
+    /// Skew tangents `[tan(ax), tan(ay)]` matching CSS `skew(ax, ay)` (default `[0.0, 0.0]`).
+    pub(crate) skew_xy: [f32; 2],
+    /// General 2×3 column-major CSS `matrix(a, b, c, d, tx, ty)` in logical points about `origin`.
+    pub(crate) matrix: Option<[f32; 6]>,
+}
+
+impl SubtreeTransform {
+    pub(crate) const IDENTITY: Self = Self {
+        scale_xy: [1.0, 1.0],
+        skew_xy: [0.0, 0.0],
+        matrix: None,
+    };
+
+    #[inline]
+    pub(crate) fn is_identity(&self) -> bool {
+        self.scale_xy == [1.0, 1.0] && self.skew_xy == [0.0, 0.0] && self.matrix.is_none()
+    }
+
+    /// Returns `Some(k)` when this transform reduces to a strictly positive uniform scale `k`,
+    /// which stays on the crisp vector/text `El::scale` path without allocating an isolated layer.
+    #[inline]
+    pub(crate) fn uniform_positive_scale(&self) -> Option<f32> {
+        let [sx, sy] = self.scale_xy;
+        (self.matrix.is_none() && self.skew_xy == [0.0, 0.0] && sx > 0.0 && sx == sy).then_some(sx)
+    }
+
+    #[inline]
+    pub(crate) fn needs_layer(&self) -> bool {
+        !self.is_identity() && self.uniform_positive_scale().is_none()
+    }
+
+    /// True when the local 2×2 linear part is definitely singular or zero-scale.
+    #[inline]
+    pub(crate) fn is_singular(&self) -> bool {
+        let [sx, sy] = self.scale_xy;
+        if sx == 0.0 || sy == 0.0 {
+            return true;
+        }
+        let [kx, ky] = self.skew_xy;
+        if (1.0 - f64::from(kx) * f64::from(ky)).abs() <= 1e-12 {
+            return true;
+        }
+        if let Some([a, b, c, d, _, _]) = self.matrix {
+            return crate::render::invert_affine_2x3([a, c, b, d, 0.0, 0.0]).is_none();
+        }
+        false
+    }
+}
+
 /// Paint-time pixel-snapping containment mode (`El::paint_contained` / `El::paint_contained_self`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PaintContain {
@@ -210,6 +266,8 @@ pub struct VisualCold {
     /// Tangent of `El::slant`'s horizontal box lean (`tan(radians)`), positive leaning the top
     /// edge right; `0.0` is upright.
     pub(crate) slant: f32,
+    /// Cold 2D affine subtree transform (`El::scale_xy`, `El::skew_xy`, `El::transform_matrix`).
+    pub(crate) affine: Option<Box<SubtreeTransform>>,
     /// App-defined tag a compositor reads per instance (`Runtime::marks`); 0 inherits the parent's.
     pub mark: u32,
     /// `El::mirror_in_rtl`: its icon flips left to right in a right-to-left element.
@@ -310,6 +368,7 @@ impl Empty for VisualCold {
         blur: 0.0,
         rotate: 0.0,
         slant: 0.0,
+        affine: None,
         mark: 0,
         mirror_rtl: false,
         paint_order: 0,
@@ -533,6 +592,35 @@ impl Visual {
     #[inline]
     pub(crate) fn tracks_hover_scale(&self) -> bool {
         self.cold.get().is_some_and(|c| c.hover_scale.is_some() || c.group_scale.is_some())
+    }
+
+    /// Positive uniform scale factor from `El::scale_xy(k, k)` (when no skew/matrix is set),
+    /// or `1.0` otherwise.
+    #[inline]
+    pub(crate) fn uniform_scale_xy(&self) -> f32 {
+        self.cold.get()
+            .and_then(|c| c.affine.as_deref())
+            .and_then(SubtreeTransform::uniform_positive_scale)
+            .unwrap_or(1.0)
+    }
+
+    /// True when any non-identity `El::scale_xy`, `El::skew_xy`, or `El::transform_matrix` is set.
+    #[inline]
+    pub(crate) fn has_affine(&self) -> bool {
+        self.cold.get().is_some_and(|c| c.affine.is_some())
+    }
+
+    /// Cold affine transform when it requires an isolated affine layer (non-uniform/signed/zero
+    /// `scale_xy`, non-zero `skew_xy`, or non-identity `transform_matrix`).
+    #[inline]
+    pub(crate) fn layer_affine(&self) -> Option<&SubtreeTransform> {
+        self.cold.get().and_then(|c| c.affine.as_deref()).filter(|a| a.needs_layer())
+    }
+
+    /// True when this element requires an isolated affine layer (excluding crisp uniform `scale_xy`).
+    #[inline]
+    pub(crate) fn has_layer_affine(&self) -> bool {
+        self.layer_affine().is_some()
     }
 
     /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`,

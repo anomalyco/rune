@@ -17,14 +17,14 @@ impl Primitive {
             fill: p.fill,
             // A layer has no border paint; preserve its signed per-corner rounded-clip radii here,
             // and its turn in `turn`.
-            border: if p.params[1] == 8.0 { rune::render::unpack_clip_radii(p.fade[3]) } else { p.border },
+            border: if p.params[1] == 8.0 && p.params[3] != 3.0 { rune::render::unpack_clip_radii(p.fade[3]) } else { p.border },
             params: p.params,
             uv: p.uv,
             clip: p.clip,
             fade,
             fade_origin: Some(std::array::from_fn(|e| p.clip[e] + offset[e] * fade[e].abs() * if e < 2 { -1.0 } else { 1.0 })),
-            turn: (p.params[1] == 8.0 && p.border[1] != 0.0).then_some([p.border[1], p.border[2], p.border[3]]),
-            clip_radii: (p.params[1] != 8.0 && p.fade[3] != 0).then(|| rune::render::unpack_clip_radii(p.fade[3])),
+            turn: (p.params[1] == 8.0 && p.params[3] != 3.0 && p.border[1] != 0.0).then_some([p.border[1], p.border[2], p.border[3]]),
+            clip_radii: ((p.params[1] != 8.0 || p.params[3] == 3.0) && p.fade[3] != 0).then(|| rune::render::unpack_clip_radii(p.fade[3])),
         }
     }
 }
@@ -38,7 +38,7 @@ impl From<&Primitive> for Instance {
             // `outline_glyph`, `lcd_mask`, or secondary atlas pages.
             radii: if p.params[1] == 2.0 { [0.0; 4] } else { p.radii },
             fill: p.fill,
-            border: if p.params[1] == 8.0 {
+            border: if p.params[1] == 8.0 && p.params[3] != 3.0 {
                 let [a, x, y] = p.turn.unwrap_or([0.0; 3]);
                 [0.0, a, x, y]
             } else {
@@ -49,8 +49,10 @@ impl From<&Primitive> for Instance {
             clip: p.clip,
             fade: rune::render::pack_fade(p.fade, p.fade_origin.unwrap_or(p.clip), p.clip),
         };
-        if p.params[1] == 8.0 {
+        if p.params[1] == 8.0 && p.params[3] != 3.0 {
             instance.fade[3] = rune::render::pack_clip_radii(p.clip, p.clip_radii.unwrap_or(p.border));
+        } else if p.params[1] == 8.0 {
+            instance.fade[3] = rune::render::pack_clip_radii(p.clip, p.clip_radii.unwrap_or([0.0; 4]));
         } else if let Some(radii) = p.clip_radii {
             instance.fade[3] = rune::render::pack_clip_radii(p.clip, radii);
         }

@@ -58,11 +58,11 @@ impl Layers {
                     let grow = (3.0 * layer.blur).ceil();
                     edges = [edges[0] - grow, edges[1] - grow, edges[2] + grow, edges[3] + grow];
                 }
-                if let Some((angle, pivot)) = layer.turn {
-                    if !angle.is_finite() || !pivot[0].is_finite() || !pivot[1].is_finite() {
+                if let Some(lt) = layer.turn {
+                    if !lt.is_finite() {
                         return None;
                     }
-                    edges = turned_bounds(edges, angle, pivot);
+                    edges = lt.forward_bounds(edges);
                 }
                 if !edges.iter().all(|v| v.is_finite()) {
                     return None;
@@ -100,11 +100,9 @@ impl Layers {
                     return None;
                 }
                 let turn = match l.turn {
-                    Some((a, p)) if a.is_finite() && p[0].is_finite() && p[1].is_finite() => {
-                        [1, f32_bits(a), f32_bits(p[0]), f32_bits(p[1])]
-                    }
+                    Some(lt) if lt.is_finite() => lt.hash_bits(),
                     Some(_) => return None,
-                    None => [0; 4],
+                    None => [0; 7],
                 };
                 let words = [
                     1,
@@ -114,7 +112,7 @@ impl Layers {
                     f32_bits(l.opacity),
                     f32_bits(l.blur),
                     u32::from(l.blend == Blend::PlusLighter),
-                    turn[0], turn[1], turn[2], turn[3],
+                    turn[0], turn[1], turn[2], turn[3], turn[4], turn[5], turn[6],
                     l.fade[0], l.fade[1], l.fade[2], l.fade[3],
                     f32_bits(l.hole[0]), f32_bits(l.hole[1]), f32_bits(l.hole[2]), f32_bits(l.hole[3]),
                 ];
@@ -239,7 +237,7 @@ impl Layers {
                 opacity_bits: f32_bits(l.opacity),
                 blur_bits: f32_bits(l.blur),
                 blend: u8::from(l.blend == Blend::PlusLighter),
-                turn_bits: l.turn.map(|(a, p)| [f32_bits(a), f32_bits(p[0]), f32_bits(p[1])]),
+                turn_bits: l.turn.map(LayerTransform::hash_bits),
                 free: l.free,
                 fade: l.fade,
                 hole_bits: f32x4_bits(l.hole),
@@ -308,6 +306,7 @@ impl Renderer {
     /// frame will draw into again.
     pub(in crate::render) fn drop_layer_pipelines(&mut self, targets: bool) {
         self.layers.pipelines.clear();
+        self.layers.affine = None;
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();

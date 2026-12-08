@@ -57,7 +57,7 @@ impl Instance {
             // keeps its pivot in `border.zw`.
             Kind::Layer => Points {
                 radii_xy: self.params[3] != 1.0 && self.radii[3] > 0.0,
-                border_zw: self.border[1] != 0.0,
+                border_zw: !self.is_affine_layer() && self.border[1] != 0.0,
                 ..none
             },
             // Everything else they place is relative to `rect`.
@@ -88,6 +88,11 @@ impl Instance {
         if p.border_xy { pair(&mut self.border, 0); }
         if p.border_zw { pair(&mut self.border, 2); }
         if p.uv_xy { pair(&mut self.uv, 0); }
+        if self.kind() == Some(Kind::Layer) && self.is_affine_layer() && (dx != 0.0 || dy != 0.0) {
+            let [a, b, c, d] = self.border;
+            nudge(&mut self.uv[0], dx - (a * dx + b * dy));
+            nudge(&mut self.uv[1], dy - (c * dx + d * dy));
+        }
     }
 
     /// Moves every point this instance places by `(dx, dy)` device pixels, its clip's closed
@@ -124,7 +129,16 @@ impl Instance {
         field(h, self.fill, false, false);
         field(h, self.border, p.border_xy, p.border_zw);
         field(h, self.params, false, false);
-        field(h, self.uv, p.uv_xy, false);
+        if self.kind() == Some(Kind::Layer) && self.is_affine_layer() {
+            let [a, b, c, d] = self.border;
+            let [ox, oy] = origin;
+            h.write_i64(q(self.uv[0] + (a * ox + b * oy - ox)));
+            h.write_i64(q(self.uv[1] + (c * ox + d * oy - oy)));
+            h.write_u32(self.uv[2].to_bits());
+            h.write_u32(self.uv[3].to_bits());
+        } else {
+            field(h, self.uv, p.uv_xy, false);
+        }
         for (k, edge) in self.clip.into_iter().enumerate() {
             if edge.abs() < OPEN_EDGE {
                 h.write_i64(q(edge - origin[k & 1]));
