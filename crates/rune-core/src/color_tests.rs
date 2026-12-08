@@ -467,3 +467,20 @@ fn gamut_map_delta_e_ok_stays_within_jnd_across_sweep() {
         }
     }
 }
+
+#[test]
+fn linear_bt2020_to_srgb_preserves_white_black_and_extended_primaries() {
+    assert_eq!(linear_bt2020_to_srgb([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+    assert_eq!(linear_bt2020_to_srgb([1.0, 1.0, 1.0]), [1.0, 1.0, 1.0]);
+    let red = linear_bt2020_to_srgb([1.0, 0.0, 0.0]);
+    assert!((red[0] - 1.660_491).abs() < 1e-6 && red[1] < -0.12 && red[2] < -0.01, "{red:?}");
+    let green = linear_bt2020_to_srgb([0.0, 1.0, 0.0]);
+    assert!(green[0] < -0.58 && (green[1] - 1.132_899_9).abs() < 1e-6 && green[2] < -0.10, "{green:?}");
+    let blue = linear_bt2020_to_srgb([0.0, 0.0, 1.0]);
+    assert!(blue[0] < -0.07 && blue[1] < -0.008 && (blue[2] - 1.118_729_7).abs() < 1e-6, "{blue:?}");
+    // Matrix is linear in scaling.
+    let half_red = linear_bt2020_to_srgb([0.5, 0.0, 0.0]);
+    for c in 0..3 {
+        assert!((half_red[c] - red[c] * 0.5).abs() < 1e-6);
+    }
+}

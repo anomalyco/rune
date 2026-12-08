@@ -498,6 +498,7 @@ pub fn png_rgba8(bytes: &[u8]) -> image::ImageResult<image::RgbaImage> {
     let mut rgba = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
     match cicp {
         Some(ColorGamut::DisplayP3) => mips::convert_straight_p3_to_srgb(&mut rgba),
+        Some(ColorGamut::Bt2020) => mips::convert_straight_bt2020_to_srgb(&mut rgba),
         Some(ColorGamut::Srgb) => {}
         None => icc::convert_rgba_to_srgb(icc.as_deref(), &mut rgba),
     }

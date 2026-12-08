@@ -131,6 +131,11 @@ fn straight_srgb_cow(rgba: &[u8], gamut: ColorGamut) -> std::borrow::Cow<'_, [u8
             crate::mips::convert_straight_p3_to_srgb(&mut out);
             std::borrow::Cow::Owned(out)
         }
+        ColorGamut::Bt2020 => {
+            let mut out = rgba.to_vec();
+            crate::mips::convert_straight_bt2020_to_srgb(&mut out);
+            std::borrow::Cow::Owned(out)
+        }
     }
 }
 

@@ -15,7 +15,7 @@ struct Uniforms {
     radii: [f32; 4],
     clip: [f32; 4],
     fade: [u32; 4],
-    // format (0 RGB single-plane [BGRA/Rgba16Float], 1 video NV12, 2 full NV12), matrix+gamut (bit 0: 0 BT.601 / 1 BT.709; bit 1: 0 sRGB / 2 Display P3), transfer (0 sRGB->lin, 1 BT.709->lin, 2 passthrough / sRGB blend + sRGB src, 3 sRGB blend + BT.709 src), alpha
+    // format (0 RGB single-plane [BGRA/Rgba16Float], 1 video YCbCr [NV12/P010], 2 full YCbCr [NV12/P010]), matrix+gamut (bit 0: 0 BT.601 / 1 BT.709|BT.2020 fallback; bit 1: 0 sRGB|BT.2020 fallback / 2 Display P3), transfer (0 sRGB->lin, 1 BT.709->lin, 2 passthrough / sRGB blend + sRGB src, 3 sRGB blend + BT.709 src), alpha
     color: [f32; 4],
     // Exact mapping flag, source dimensions, horizontal mirror flag.
     sampling: [f32; 4],
@@ -39,14 +39,22 @@ const _: () = {
 pub(super) const UNIFORM_BYTES: usize = std::mem::size_of::<Uniforms>();
 
 pub(super) fn color_uniform(format: Format, color: ColorInfo, srgb_blend: bool, opacity: f32) -> [f32; 4] {
+    // `video.wgsl` is intentionally left untouched here (zero `.wgsl` edits; adding exact
+    // 10-bit P010 range constants, BT.2020 matrix/gamut coefficients, unclamped HDR / PQ / HLG
+    // shading, and regenerating precompiled DXBC is tracked together with #4627).
     [
         match format {
             Format::Bgra | Format::Rgba16Float => 0.0,
-            Format::Nv12Video => 1.0,
-            Format::Nv12Full => 2.0,
+            Format::Nv12Video | Format::P010Video => 1.0,
+            Format::Nv12Full | Format::P010Full => 2.0,
         },
-        (if color.matrix == Matrix::Bt709 { 1.0 } else { 0.0 })
-            + (if color.gamut == ColorGamut::DisplayP3 { 2.0 } else { 0.0 }),
+        match color.matrix {
+            Matrix::Bt601 => 0.0,
+            Matrix::Bt709 | Matrix::Bt2020 => 1.0,
+        } + match color.gamut {
+            ColorGamut::DisplayP3 => 2.0,
+            _ => 0.0,
+        },
         match (srgb_blend, color.transfer) {
             (false, Transfer::Srgb) => 0.0,
             (false, Transfer::Bt709) => 1.0,

@@ -56,25 +56,32 @@ impl ImportedSurface {
     /// - [`Format::Rgba16Float`]: 1 half-float RGBA plane (`Rgba16Float`).
     /// - [`Format::Nv12Video`] / [`Format::Nv12Full`]: 2 planes: plane 0 is luma (`R8Unorm`,
     ///   `size()`) and plane 1 is interleaved chroma (`Rg8Unorm`, half width and height).
+    /// - [`Format::P010Video`] / [`Format::P010Full`]: 2 planes: plane 0 is 10-bit left-aligned
+    ///   luma (`R16Unorm`, `size()`) and plane 1 is interleaved chroma (`Rg16Unorm`, half width
+    ///   and height).
     pub fn planes(&self) -> &[wgpu::Texture] {
         match self.imported.frame.format {
             Format::Bgra | Format::Rgba16Float => &self.imported.textures[..1],
-            Format::Nv12Video | Format::Nv12Full => &self.imported.textures[..2],
+            Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
+                &self.imported.textures[..2]
+            }
         }
     }
 
-    /// Plane 0: the sole RGB texture for [`Format::Bgra`] / [`Format::Rgba16Float`], or the
-    /// `R8Unorm` luma (Y) plane for NV12 formats.
+    /// Plane 0: the sole RGB texture for [`Format::Bgra`] / [`Format::Rgba16Float`], the
+    /// `R8Unorm` luma (Y) plane for NV12 formats, or the `R16Unorm` luma plane for P010 formats.
     pub fn texture(&self) -> &wgpu::Texture {
         &self.imported.textures[0]
     }
 
-    /// Plane 1: the `Rg8Unorm` interleaved chroma (CbCr) plane for NV12 formats, or `None` for
-    /// single-plane RGB formats ([`Format::Bgra`], [`Format::Rgba16Float`]).
+    /// Plane 1: the interleaved chroma (CbCr) plane (`Rg8Unorm` for NV12, `Rg16Unorm` for P010),
+    /// or `None` for single-plane RGB formats ([`Format::Bgra`], [`Format::Rgba16Float`]).
     pub fn chroma(&self) -> Option<&wgpu::Texture> {
         match self.imported.frame.format {
             Format::Bgra | Format::Rgba16Float => None,
-            Format::Nv12Video | Format::Nv12Full => Some(&self.imported.textures[1]),
+            Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
+                Some(&self.imported.textures[1])
+            }
         }
     }
 
@@ -578,6 +585,17 @@ impl SurfaceImporter {
                     let c = upload(device, queue, b.width / 2, b.height / 2, wgpu::TextureFormat::Rg8Unorm, &b.planes[1]);
                     ([a, c], false, None)
                 }
+                Format::P010Video | Format::P010Full => {
+                    if !supports_16bit_unorm(device) {
+                        return Err(
+                            "10-bit P010 upload requires wgpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices"
+                                .into(),
+                        );
+                    }
+                    let a = upload(device, queue, b.width, b.height, wgpu::TextureFormat::R16Unorm, &b.planes[0]);
+                    let c = upload(device, queue, b.width / 2, b.height / 2, wgpu::TextureFormat::Rg16Unorm, &b.planes[1]);
+                    ([a, c], false, None)
+                }
             },
             #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
             Source::WebVideo(wv) => {
@@ -680,6 +698,20 @@ fn needs_submit_tracking(imported: &Imported) -> bool {
     }
     #[cfg(target_os = "linux")]
     if matches!(imported.frame.source, Source::Dmabuf(..)) {
+        return true;
+    }
+    false
+}
+
+/// Whether `device` can allocate `R16Unorm` / `Rg16Unorm` textures for 10-bit P010 planes.
+/// On Rune's native Apple Metal backend both formats are mapped directly without gating on
+/// `TEXTURE_FORMAT_16BIT_NORM`; on `wgpu` devices the feature must be enabled.
+fn supports_16bit_unorm(device: &wgpu::Device) -> bool {
+    if device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+        return true;
+    }
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    if rune_gpu::metal::raw_device(device).is_some() {
         return true;
     }
     false

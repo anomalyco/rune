@@ -160,9 +160,9 @@ pub(crate) const fn layer_input_space(
 ) -> LayerColorSpace {
     use crate::native_surface::{Format, Matrix};
     match (matrix, format) {
-        (Matrix::Bt709, Format::Nv12Full) => LayerColorSpace::FullG22Bt709,
-        (Matrix::Bt709, _) => LayerColorSpace::StudioG22Bt709,
-        (Matrix::Bt601, Format::Nv12Full) => LayerColorSpace::FullG22Bt601,
+        (Matrix::Bt709 | Matrix::Bt2020, Format::Nv12Full | Format::P010Full) => LayerColorSpace::FullG22Bt709,
+        (Matrix::Bt709 | Matrix::Bt2020, _) => LayerColorSpace::StudioG22Bt709,
+        (Matrix::Bt601, Format::Nv12Full | Format::P010Full) => LayerColorSpace::FullG22Bt601,
         (Matrix::Bt601, _) => LayerColorSpace::StudioG22Bt601,
     }
 }

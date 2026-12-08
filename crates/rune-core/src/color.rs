@@ -84,6 +84,17 @@ pub fn linear_p3_to_srgb([r, g, b]: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// ITU-R BT.2020 / CSS Color 4 linear Rec. 2020 to extended-range linear sRGB (D65 white point).
+/// Out-of-sRGB-gamut BT.2020 colours produce channels outside `[0, 1]`.
+#[inline]
+pub fn linear_bt2020_to_srgb([r, g, b]: [f32; 3]) -> [f32; 3] {
+    [
+        1.660_491 * r - 0.587_641_1 * g - 0.072_849_86 * b,
+        -0.124_550_48 * r + 1.132_899_9 * g - 0.008_349_422 * b,
+        -0.018_150_764 * r - 0.100_578_9 * g + 1.118_729_7 * b,
+    ]
+}
+
 /// CSS Color 4 extended-range linear sRGB to linear Display P3 (D65 white point; shared blue
 /// primary), the inverse of [`linear_p3_to_srgb`].
 #[inline]

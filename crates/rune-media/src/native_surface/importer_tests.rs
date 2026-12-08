@@ -344,10 +344,15 @@ fn rgba16f_frame(width: u32, height: u32, rgba: [u16; 4], transfer: Transfer) ->
     }
 }
 
-/// Samples a single `Rgba16Float` texture with a linear sampler into an `Rgba16Float` target
-/// without clamping, and returns the decoded `[r, g, b, a]` values at pixel `(0, 0)`.
+/// Samples a single filterable float/unorm texture with a linear sampler into an `Rgba16Float`
+/// target without clamping, returning `[r, g, b, a]` at pixel `(0, 0)`.
 pub(super) fn sample_rgba16f(gpu: &Gpu, texture: &wgpu::Texture) -> [f32; 4] {
-    let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    sample_rgba16f_on(&gpu.device, &gpu.queue, texture)
+}
+
+/// Device/queue variant of [`sample_rgba16f`] for tests requesting optional `wgpu::Features`.
+pub(super) fn sample_rgba16f_on(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> [f32; 4] {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("sample-rgba16f-test"),
         source: wgpu::ShaderSource::Wgsl(
             r#"
@@ -368,7 +373,7 @@ fn fs() -> @location(0) vec4<f32> {
             .into(),
         ),
     });
-    let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("sample-rgba16f-test"),
         layout: None,
         vertex: wgpu::VertexState {
@@ -394,12 +399,12 @@ fn fs() -> @location(0) vec4<f32> {
         cache: None,
     });
     let view = texture.create_view(&Default::default());
-    let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
-    let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sample-rgba16f-test"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
@@ -407,7 +412,7 @@ fn fs() -> @location(0) vec4<f32> {
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
         ],
     });
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sample-rgba16f-target"),
         size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         mip_level_count: 1,
@@ -419,13 +424,13 @@ fn fs() -> @location(0) vec4<f32> {
     });
     let target_view = target.create_view(&Default::default());
     let padded_row = (4u32 * 8).div_ceil(256) * 256;
-    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sample-rgba16f-readback"),
         size: (padded_row * 4) as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sample-rgba16f-test"),
@@ -457,10 +462,10 @@ fn fs() -> @location(0) vec4<f32> {
         },
         wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
     );
-    gpu.queue.submit([encoder.finish()]);
+    queue.submit([encoder.finish()]);
     let slice = readback.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
     let out = {
         let data = slice.get_mapped_range().expect("mapped range");
         super::transfer_tests::pixel_f16(&data, 4, 0, 0)
@@ -547,4 +552,160 @@ fn rgba16float_byte_frame_import_preserves_hdr_values() {
 fn rgba16float_byte_frame_import_preserves_hdr_values_on_metal() {
     let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
     assert_rgba16float_byte_import_hdr(gpu);
+}
+
+fn p010_solid_frame(width: u32, height: u32, y_code: u16, cb_code: u16, cr_code: u16, format: Format, color: ColorInfo) -> ByteFrame {
+    let n = width as usize * height as usize;
+    let y_bytes = (y_code << 6).to_le_bytes();
+    let cb_bytes = (cb_code << 6).to_le_bytes();
+    let cr_bytes = (cr_code << 6).to_le_bytes();
+    let mut y_plane = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        y_plane.extend_from_slice(&y_bytes);
+    }
+    let mut uv_plane = Vec::with_capacity(n);
+    for _ in 0..(n / 4) {
+        uv_plane.extend_from_slice(&cb_bytes);
+        uv_plane.extend_from_slice(&cr_bytes);
+    }
+    ByteFrame { width, height, format, color, planes: [y_plane, uv_plane] }
+}
+
+/// Returns a headless wgpu `(device, queue)` with `TEXTURE_FORMAT_16BIT_NORM` enabled, or `None`
+/// when no GPU is available or the adapter does not advertise that feature.
+pub(super) fn headless_wgpu_with_16bit_norm() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    #[cfg(target_os = "windows")]
+    {
+        desc.backends = wgpu::Backends::DX12;
+    }
+    desc.flags &= !wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+    let instance = wgpu::Instance::new(desc);
+    let pick = rune_gpu::pick::pick(&instance, None, false).ok()?;
+    if !pick.adapter.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+        return None;
+    }
+    let required_features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+        | (pick.adapter.features() & rune_gpu::backend::free_features(&pick.adapter));
+    let adapter_limits = pick.adapter.limits();
+    let required_limits = if adapter_limits.max_inter_stage_shader_variables
+        < wgpu::Limits::default().max_inter_stage_shader_variables
+        || adapter_limits.max_color_attachments < wgpu::Limits::default().max_color_attachments
+        || adapter_limits.max_compute_workgroup_storage_size
+            < wgpu::Limits::default().max_compute_workgroup_storage_size
+    {
+        wgpu::Limits::downlevel_defaults()
+            .using_resolution(adapter_limits.clone())
+            .using_alignment(adapter_limits)
+    } else {
+        wgpu::Limits::default()
+            .using_resolution(adapter_limits.clone())
+            .using_alignment(adapter_limits)
+    };
+    pollster::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("rune-media-p010-test"),
+        required_features,
+        required_limits,
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    }))
+    .ok()
+}
+
+#[test]
+fn p010_byte_frame_validation_and_format_helpers() {
+    assert_eq!(Format::P010Video.packed_bpp(), None);
+    assert_eq!(Format::P010Full.packed_bpp(), None);
+    assert_eq!(Format::Bgra.biplanar_bpc(), None);
+    assert_eq!(Format::Rgba16Float.biplanar_bpc(), None);
+    assert_eq!(Format::Nv12Video.biplanar_bpc(), Some(1));
+    assert_eq!(Format::Nv12Full.biplanar_bpc(), Some(1));
+    assert_eq!(Format::P010Video.biplanar_bpc(), Some(2));
+    assert_eq!(Format::P010Full.biplanar_bpc(), Some(2));
+    assert_eq!(Format::P010Video.plane_byte_sizes(8, 6), [96, 48]);
+    assert_eq!(Format::P010Full.plane_byte_sizes(8, 6), [96, 48]);
+
+    let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
+    let surface = NativeSurface::new();
+    for format in [Format::P010Video, Format::P010Full] {
+        surface.push_bytes(p010_solid_frame(8, 6, 294, 387, 960, format, bt2020), 1).unwrap();
+        let latest = surface.latest().unwrap();
+        assert_eq!((latest.size, latest.format, latest.color), ([8, 6], format, bt2020));
+
+        // Odd width or height must fail for 4:2:0 P010.
+        for (w, h) in [(3u32, 4u32), (4, 3), (3, 3)] {
+            let bad = ByteFrame {
+                width: w,
+                height: h,
+                format,
+                color: bt2020,
+                planes: [vec![0u8; w as usize * h as usize * 2], vec![0u8; w as usize * h as usize]],
+            };
+            assert!(surface.push_bytes(bad, 2).is_err(), "{format:?} accepted odd {w}x{h}");
+        }
+
+        // 8-bit NV12 byte lengths or off-by-one plane sizes must be rejected.
+        for (p0, p1) in [(48, 24), (95, 48), (97, 48), (96, 47), (96, 49), (96, 0)] {
+            let bad = ByteFrame { width: 8, height: 6, format, color: bt2020, planes: [vec![0u8; p0], vec![0u8; p1]] };
+            assert!(surface.push_bytes(bad, 3).is_err(), "{format:?} accepted planes ({p0}, {p1})");
+        }
+    }
+}
+
+#[test]
+fn p010_byte_frame_import_errors_cleanly_without_16bit_norm_feature() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    if gpu.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+        return;
+    }
+    let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
+    let surface = NativeSurface::new();
+    surface.push_bytes(p010_solid_frame(4, 4, 294, 387, 960, Format::P010Video, bt2020), 1).unwrap();
+    let mut importer = SurfaceImporter::new(&gpu.device);
+    let err = importer.import(&gpu.queue, &surface).unwrap_err();
+    assert!(err.contains("TEXTURE_FORMAT_16BIT_NORM"), "unexpected error: {err}");
+}
+
+fn assert_p010_byte_import(device: &wgpu::Device, queue: &wgpu::Queue) {
+    let mut importer = SurfaceImporter::new(device);
+    let surface = NativeSurface::new();
+    let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
+    for (id, format, codes) in [
+        (31u64, Format::P010Video, [294u16, 387, 960]),
+        (32u64, Format::P010Full, [269u16, 369, 1023]),
+    ] {
+        surface.push_bytes(p010_solid_frame(8, 6, codes[0], codes[1], codes[2], format, bt2020), id).unwrap();
+        let imported = importer.import(queue, &surface).unwrap().expect("P010 frame imported");
+        assert_eq!(imported.format(), format);
+        assert_eq!(imported.color(), bt2020);
+        assert_eq!(imported.size(), [8, 6]);
+        assert_eq!(imported.planes().len(), 2);
+        assert_eq!(imported.texture().format(), wgpu::TextureFormat::R16Unorm);
+        assert_eq!((imported.texture().width(), imported.texture().height()), (8, 6));
+        let chroma = imported.chroma().expect("P010 chroma plane");
+        assert_eq!(chroma.format(), wgpu::TextureFormat::Rg16Unorm);
+        assert_eq!((chroma.width(), chroma.height()), (4, 3));
+
+        let y_sample = sample_rgba16f_on(device, queue, imported.texture())[0];
+        let uv_sample = sample_rgba16f_on(device, queue, chroma);
+        let want_y = (codes[0] << 6) as f32 / 65_535.0;
+        let want_cb = (codes[1] << 6) as f32 / 65_535.0;
+        let want_cr = (codes[2] << 6) as f32 / 65_535.0;
+        assert!((y_sample - want_y).abs() < 5e-4, "{format:?} Y: got {y_sample}, want {want_y}");
+        assert!((uv_sample[0] - want_cb).abs() < 5e-4, "{format:?} Cb: got {}, want {want_cb}", uv_sample[0]);
+        assert!((uv_sample[1] - want_cr).abs() < 5e-4, "{format:?} Cr: got {}, want {want_cr}", uv_sample[1]);
+    }
+}
+
+#[test]
+fn p010_byte_frame_import_preserves_10bit_planes_wgpu() {
+    let Some((device, queue)) = headless_wgpu_with_16bit_norm() else { return };
+    assert_p010_byte_import(&device, &queue);
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[test]
+fn p010_byte_frame_import_preserves_10bit_planes_native_metal() {
+    let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
+    assert_p010_byte_import(&gpu.device, &gpu.queue);
 }

@@ -56,6 +56,8 @@ fn next_revision() -> u64 {
 pub enum Matrix {
     Bt601,
     Bt709,
+    /// ITU-R BT.2020 non-constant luminance (`Kr = 0.2627`, `Kb = 0.0593`).
+    Bt2020,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transfer {
@@ -69,13 +71,39 @@ pub enum Format {
     Rgba16Float,
     Nv12Video,
     Nv12Full,
+    /// 10-bit 4:2:0 biplanar video range (CoreVideo `'x420'`, P010 left-aligned in `u16` high 10 bits).
+    P010Video,
+    /// 10-bit 4:2:0 biplanar full range (CoreVideo `'xf20'`, P010 left-aligned in `u16` high 10 bits).
+    P010Full,
 }
 impl Format {
     pub(crate) const fn packed_bpp(self) -> Option<usize> {
         match self {
             Self::Bgra => Some(4),
             Self::Rgba16Float => Some(8),
-            Self::Nv12Video | Self::Nv12Full => None,
+            Self::Nv12Video | Self::Nv12Full | Self::P010Video | Self::P010Full => None,
+        }
+    }
+
+    /// Bytes per sample component for 4:2:0 biplanar formats (`1` for NV12, `2` for P010), or
+    /// `None` for single-plane packed formats.
+    pub(crate) const fn biplanar_bpc(self) -> Option<usize> {
+        match self {
+            Self::Bgra | Self::Rgba16Float => None,
+            Self::Nv12Video | Self::Nv12Full => Some(1),
+            Self::P010Video | Self::P010Full => Some(2),
+        }
+    }
+
+    /// Expected packed byte lengths `[plane0, plane1]` for a `width x height` frame (even dims for 4:2:0).
+    pub(crate) const fn plane_byte_sizes(self, width: usize, height: usize) -> [usize; 2] {
+        let n = width * height;
+        if let Some(bpp) = self.packed_bpp() {
+            [n * bpp, 0]
+        } else if let Some(bpc) = self.biplanar_bpc() {
+            [n * bpc, (n / 2) * bpc]
+        } else {
+            [0, 0]
         }
     }
 }
@@ -91,7 +119,7 @@ impl Default for ColorInfo {
     }
 }
 
-/// Immutable packed planes. NV12 plane 0 is Y, plane 1 is interleaved CbCr.
+/// Immutable packed planes. Biplanar 4:2:0 (NV12/P010) plane 0 is Y, plane 1 is interleaved CbCr.
 pub struct ByteFrame {
     pub width: u32,
     pub height: u32,
@@ -340,16 +368,10 @@ impl NativeSurface {
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err("video size must be 1..16384".into());
         }
-        let n = w as usize * h as usize;
-        let sizes = match frame.format.packed_bpp() {
-            Some(bpp) => [n * bpp, 0],
-            None => {
-                if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
-                    return Err("NV12 requires even dimensions".into());
-                }
-                [n, n / 2]
-            }
-        };
+        if frame.format.biplanar_bpc().is_some() && (!w.is_multiple_of(2) || !h.is_multiple_of(2)) {
+            return Err("NV12/P010 requires even dimensions".into());
+        }
+        let sizes = frame.format.plane_byte_sizes(w as usize, h as usize);
         if frame.planes[0].len() != sizes[0] || frame.planes[1].len() != sizes[1] {
             return Err("video plane length does not match dimensions".into());
         }
@@ -583,26 +605,56 @@ impl SurfaceDraw {
     }
 }
 
-/// Independent scalar colour oracle: encoded YCbCr -> extended-range linear sRGB.
+/// Non-constant-luminance `(Kr, Kb)` weights for `matrix`.
+pub(crate) const fn matrix_kr_kb(matrix: Matrix) -> (f32, f32) {
+    match matrix {
+        Matrix::Bt601 => (0.299, 0.114),
+        Matrix::Bt709 => (0.2126, 0.0722),
+        Matrix::Bt2020 => (0.2627, 0.0593),
+    }
+}
+
+/// Converts linear-light RGB from `gamut` to extended-range linear sRGB (D65).
+pub(crate) fn gamut_to_linear_srgb(lin: [f32; 3], gamut: ColorGamut) -> [f32; 3] {
+    match gamut {
+        ColorGamut::DisplayP3 => rune_core::color::linear_p3_to_srgb(lin),
+        ColorGamut::Bt2020 => rune_core::color::linear_bt2020_to_srgb(lin),
+        _ => lin,
+    }
+}
+
+fn ycbcr_to_linear_srgb(y: f32, u: f32, v: f32, color: ColorInfo) -> [f32; 3] {
+    let (kr, kb) = matrix_kr_kb(color.matrix);
+    let r = y + 2.0 * (1.0 - kr) * v;
+    let b = y + 2.0 * (1.0 - kb) * u;
+    let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
+    let lin = [r, g, b].map(|x| linear(x.clamp(0.0, 1.0), color.transfer));
+    gamut_to_linear_srgb(lin, color.gamut)
+}
+
+/// Independent scalar colour oracle: encoded 8-bit NV12 YCbCr -> extended-range linear sRGB.
 pub fn nv12_reference(y: u8, cb: u8, cr: u8, format: Format, color: ColorInfo) -> [f32; 3] {
     let (y, u, v) = if format == Format::Nv12Video {
         ((y as f32 - 16.0) / 219.0, (cb as f32 - 128.0) / 224.0, (cr as f32 - 128.0) / 224.0)
     } else {
         (y as f32 / 255.0, (cb as f32 - 128.0) / 255.0, (cr as f32 - 128.0) / 255.0)
     };
-    let (kr, kb) = match color.matrix {
-        Matrix::Bt601 => (0.299, 0.114),
-        Matrix::Bt709 => (0.2126, 0.0722),
-    };
-    let r = y + 2.0 * (1.0 - kr) * v;
-    let b = y + 2.0 * (1.0 - kb) * u;
-    let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
-    let lin = [r, g, b].map(|x| linear(x.clamp(0.0, 1.0), color.transfer));
-    if color.gamut == ColorGamut::DisplayP3 {
-        rune_core::color::linear_p3_to_srgb(lin)
+    ycbcr_to_linear_srgb(y, u, v, color)
+}
+
+/// Independent scalar colour oracle: encoded 10-bit left-aligned P010 YCbCr (`code10 << 6`,
+/// matching CoreVideo `'x420'`/`'xf20'` and `R16Unorm`/`Rg16Unorm`) -> extended-range linear sRGB.
+///
+/// Video-range (`Format::P010Video`) uses 10-bit nominal offsets `64..=940` (`4096..=60160`,
+/// span `876 << 6 = 56064`) for luma and `512 ± 448` (`32768`, span `896 << 6 = 57344`) for
+/// chroma. Full-range (`Format::P010Full`) scales against `1023 << 6 = 65472` (not `65535`).
+pub fn p010_reference(y: u16, cb: u16, cr: u16, format: Format, color: ColorInfo) -> [f32; 3] {
+    let (y, u, v) = if format == Format::P010Video {
+        ((y as f32 - 4096.0) / 56_064.0, (cb as f32 - 32_768.0) / 57_344.0, (cr as f32 - 32_768.0) / 57_344.0)
     } else {
-        lin
-    }
+        (y as f32 / 65_472.0, (cb as f32 - 32_768.0) / 65_472.0, (cr as f32 - 32_768.0) / 65_472.0)
+    };
+    ycbcr_to_linear_srgb(y, u, v, color)
 }
 pub fn linear(x: f32, transfer: Transfer) -> f32 {
     match transfer {
@@ -690,18 +742,42 @@ mod tests {
     }
     #[test]
     fn range_endpoints_and_neutral_chroma() {
-        for gamut in [ColorGamut::Srgb, ColorGamut::DisplayP3] {
-            for matrix in [Matrix::Bt601, Matrix::Bt709] {
-                for transfer in [Transfer::Srgb, Transfer::Bt709] {
+        for gamut in [ColorGamut::Srgb, ColorGamut::DisplayP3, ColorGamut::Bt2020] {
+            for matrix in [Matrix::Bt601, Matrix::Bt709, Matrix::Bt2020] {
+                for transfer in [Transfer::Srgb, Transfer::Bt709, Transfer::Linear] {
                     let c = ColorInfo { matrix, transfer, gamut };
                     assert_eq!(nv12_reference(16, 128, 128, Format::Nv12Video, c), [0.0; 3]);
+                    assert_eq!(p010_reference(64 << 6, 512 << 6, 512 << 6, Format::P010Video, c), [0.0; 3]);
                     for v in nv12_reference(235, 128, 128, Format::Nv12Video, c) {
-                        assert!((v - 1.0).abs() < 1e-6, "{c:?}: white={v}");
+                        assert!((v - 1.0).abs() < 1e-6, "{c:?}: nv12 white={v}");
+                    }
+                    for v in p010_reference(940 << 6, 512 << 6, 512 << 6, Format::P010Video, c) {
+                        assert!((v - 1.0).abs() < 1e-6, "{c:?}: p010 video white={v}");
                     }
                     assert_eq!(nv12_reference(0, 128, 128, Format::Nv12Full, c), [0.0; 3]);
+                    assert_eq!(p010_reference(0, 512 << 6, 512 << 6, Format::P010Full, c), [0.0; 3]);
+                    for v in p010_reference(1023 << 6, 512 << 6, 512 << 6, Format::P010Full, c) {
+                        assert!((v - 1.0).abs() < 1e-6, "{c:?}: p010 full white={v}");
+                    }
                 }
             }
         }
+        // Pure BT.2020 primaries in 10-bit P010 video range produce extended linear sRGB within 1/1023.
+        let bt2020_lin = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Linear, gamut: ColorGamut::Bt2020 };
+        let tol = 1.0 / 1023.0;
+        for (codes, primary) in [
+            ([294u16, 387, 960], [1.0f32, 0.0, 0.0]),
+            ([658, 189, 100], [0.0, 1.0, 0.0]),
+            ([116, 960, 476], [0.0, 0.0, 1.0]),
+        ] {
+            let got = p010_reference(codes[0] << 6, codes[1] << 6, codes[2] << 6, Format::P010Video, bt2020_lin);
+            let want = rune_core::color::linear_bt2020_to_srgb(primary);
+            for ch in 0..3 {
+                assert!((got[ch] - want[ch]).abs() < tol, "primary {primary:?} ch {ch}: got={got:?}, want={want:?}");
+            }
+        }
+        let bt2020_red = p010_reference(294 << 6, 387 << 6, 960 << 6, Format::P010Video, bt2020_lin);
+        assert!(bt2020_red[0] > 1.65 && bt2020_red[1] < -0.12 && bt2020_red[2] < -0.01, "{bt2020_red:?}");
         // Display P3 primary red in NV12 full-range produces extended linear sRGB matching Color::p3.
         let srgb_red = nv12_reference(
             54,

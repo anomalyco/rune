@@ -30,7 +30,7 @@ impl PixelBuffer {
     /// Wrap an IOSurface without copying. The new CVPixelBuffer retains the surface.
     ///
     /// # Safety
-    /// `raw` must be a live IOSurfaceRef containing complete BGRA/64RGBAHalf/420v/420f pixels. It must
+    /// `raw` must be a live IOSurfaceRef containing complete BGRA/64RGBAHalf/420v/420f/x420/xf20 pixels. It must
     /// remain immutable through all GPU uses, including through aliases in other processes.
     pub unsafe fn from_iosurface(raw: *mut std::ffi::c_void, color: ColorInfo) -> Result<Self, String> {
         if raw.is_null() {
@@ -56,6 +56,7 @@ impl PixelBuffer {
                 match color.matrix {
                     Matrix::Bt601 => kCVImageBufferYCbCrMatrix_ITU_R_601_4,
                     Matrix::Bt709 => kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                    Matrix::Bt2020 => kCVImageBufferYCbCrMatrix_ITU_R_2020,
                 }
                 .as_ref(),
                 CVAttachmentMode::ShouldPropagate,
@@ -72,10 +73,10 @@ impl PixelBuffer {
             );
             self.0.set_attachment(
                 kCVImageBufferColorPrimariesKey,
-                if color.gamut == ColorGamut::DisplayP3 {
-                    kCVImageBufferColorPrimaries_P3_D65
-                } else {
-                    kCVImageBufferColorPrimaries_ITU_R_709_2
+                match color.gamut {
+                    ColorGamut::DisplayP3 => kCVImageBufferColorPrimaries_P3_D65,
+                    ColorGamut::Bt2020 => kCVImageBufferColorPrimaries_ITU_R_2020,
+                    _ => kCVImageBufferColorPrimaries_ITU_R_709_2,
                 }
                 .as_ref(),
                 CVAttachmentMode::ShouldPropagate,
@@ -90,19 +91,25 @@ impl PixelBuffer {
             kCVPixelFormatType_64RGBAHalf => Format::Rgba16Float,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => Format::Nv12Video,
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => Format::Nv12Full,
-            other => return Err(format!("unsupported CVPixelBuffer format {other:#x}; use BGRA, RGhA, 420v or 420f")),
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange => Format::P010Video,
+            kCVPixelFormatType_420YpCbCr10BiPlanarFullRange => Format::P010Full,
+            other => {
+                return Err(format!(
+                    "unsupported CVPixelBuffer format {other:#x}; use BGRA, RGhA, 420v, 420f, x420 or xf20"
+                ));
+            }
         };
         let size = [CVPixelBufferGetWidth(b) as u32, CVPixelBufferGetHeight(b) as u32];
         if size.contains(&0) || size.iter().any(|v| *v > 16384) {
             return Err("invalid video dimensions".into());
         }
-        if format.packed_bpp().is_none()
+        if format.biplanar_bpc().is_some()
             && (!size[0].is_multiple_of(2) || !size[1].is_multiple_of(2) || CVPixelBufferGetPlaneCount(b) != 2)
         {
-            return Err("NV12 requires two planes and even dimensions".into());
+            return Err("NV12/P010 requires two planes and even dimensions".into());
         }
         // An absent matrix follows the common SD/HD convention; explicit unsupported colour
-        // metadata is rejected instead of silently treating HDR/2020 as SDR/709.
+        // metadata is rejected instead of silently treating unknown tags as SDR/709.
         // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferYCbCrMatrixKey` is a static `CFString` constant.
         let matrix = unsafe { b.attachment(kCVImageBufferYCbCrMatrixKey, null_mut()) };
         let matrix = match matrix {
@@ -117,18 +124,22 @@ impl PixelBuffer {
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferYCbCrMatrix_ITU_R_601_4) } => Matrix::Bt601,
             // SAFETY: `kCVImageBufferYCbCrMatrix_ITU_R_709_2` is an immutable static `CFString` constant.
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferYCbCrMatrix_ITU_R_709_2) } => Matrix::Bt709,
+            // SAFETY: `kCVImageBufferYCbCrMatrix_ITU_R_2020` is an immutable static `CFString` constant.
+            Some(v) if unsafe { cf_equal(&v, kCVImageBufferYCbCrMatrix_ITU_R_2020) } => Matrix::Bt2020,
             // ITU-T H.264 Table E-5 and ITU-T H.273 Table 4 define matrix_coefficients 5
             // (BT.470BG / BT.601-7 625) as functionally the same as 6 (SMPTE 170M /
             // BT.601-7 525), both using Kr = 0.299 and Kb = 0.114 (BT.601). CoreVideo has no
             // named constant for code 5 and attaches "YCbCrMatrix#5" (and "YCbCrMatrix#6" if
-            // code 6 is not normalised to `kCVImageBufferYCbCrMatrix_ITU_R_601_4`).
+            // code 6 is not normalised to `kCVImageBufferYCbCrMatrix_ITU_R_601_4`). Code 9 is
+            // BT.2020 non-constant luminance (code 10 constant luminance stays rejected).
             Some(v)
                 if cf_equal(&v, &CFString::from_str("YCbCrMatrix#5"))
                     || cf_equal(&v, &CFString::from_str("YCbCrMatrix#6")) =>
             {
                 Matrix::Bt601
             }
-            _ => return Err("unsupported YCbCr matrix; use BT.601 or BT.709".into()),
+            Some(v) if cf_equal(&v, &CFString::from_str("YCbCrMatrix#9")) => Matrix::Bt2020,
+            _ => return Err("unsupported YCbCr matrix; use BT.601, BT.709 or BT.2020".into()),
         };
         // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferTransferFunctionKey` is a static `CFString` constant.
         let transfer = unsafe { b.attachment(kCVImageBufferTransferFunctionKey, null_mut()) };
@@ -136,15 +147,23 @@ impl PixelBuffer {
             None => match format {
                 Format::Bgra => Transfer::Srgb,
                 Format::Rgba16Float => Transfer::Linear,
-                Format::Nv12Video | Format::Nv12Full => Transfer::Bt709,
+                Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => Transfer::Bt709,
             },
             // SAFETY: `kCVImageBufferTransferFunction_sRGB` is an immutable static `CFString` constant.
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_sRGB) } => Transfer::Srgb,
-            // SAFETY: `kCVImageBufferTransferFunction_ITU_R_709_2` is an immutable static `CFString` constant.
-            Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_709_2) } => Transfer::Bt709,
+            // ITU-R BT.2020-2 Table 4 / H.273 transfer code 14 shares the BT.709 10-bit SDR OETF.
+            // SAFETY: these `kCVImageBufferTransferFunction_*` statics are immutable `CFString` constants.
+            Some(v)
+                if unsafe {
+                    cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_709_2)
+                        || cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_2020)
+                } =>
+            {
+                Transfer::Bt709
+            }
             // SAFETY: `kCVImageBufferTransferFunction_Linear` is an immutable static `CFString` constant.
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_Linear) } => Transfer::Linear,
-            _ => return Err("unsupported transfer function; use sRGB, BT.709 or Linear (HDR is not supported)".into()),
+            _ => return Err("unsupported transfer function; use sRGB, BT.709, BT.2020 or Linear (HDR is not supported)".into()),
         };
         // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferColorPrimariesKey` is a static `CFString` constant.
         let primaries = unsafe { b.attachment(kCVImageBufferColorPrimariesKey, null_mut()) };
@@ -152,6 +171,8 @@ impl PixelBuffer {
             None => ColorGamut::Srgb,
             // SAFETY: `kCVImageBufferColorPrimaries_P3_D65` is an immutable static `CFString` constant.
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferColorPrimaries_P3_D65) } => ColorGamut::DisplayP3,
+            // SAFETY: `kCVImageBufferColorPrimaries_ITU_R_2020` is an immutable static `CFString` constant.
+            Some(v) if unsafe { cf_equal(&v, kCVImageBufferColorPrimaries_ITU_R_2020) } => ColorGamut::Bt2020,
             // SAFETY: these `kCVImageBufferColorPrimaries_*` statics are immutable `CFString` constants.
             Some(v)
                 if unsafe {
@@ -164,7 +185,7 @@ impl PixelBuffer {
             }
             _ => {
                 return Err(
-                    "unsupported color primaries; use BT.709, SMPTE-C, EBU-3213 or Display P3 (HDR is not supported)"
+                    "unsupported color primaries; use BT.709, SMPTE-C, EBU-3213, Display P3 or BT.2020"
                         .into(),
                 );
             }
@@ -181,13 +202,13 @@ impl PixelBuffer {
             return Err("invalid dimensions".into());
         }
         let packed_bpp = frame.format.packed_bpp();
-        let nv12 = packed_bpp.is_none();
-        if nv12 && (!w.is_multiple_of(2) || !h.is_multiple_of(2)) {
-            return Err("odd NV12 dimensions".into());
+        let biplanar_bpc = frame.format.biplanar_bpc();
+        let biplanar = biplanar_bpc.is_some();
+        if biplanar && (!w.is_multiple_of(2) || !h.is_multiple_of(2)) {
+            return Err("odd NV12/P010 dimensions".into());
         }
-        if frame.planes[0].len() != w * h * packed_bpp.unwrap_or(1)
-            || frame.planes[1].len() != if nv12 { w * h / 2 } else { 0 }
-        {
+        let expected = frame.format.plane_byte_sizes(w, h);
+        if frame.planes[0].len() != expected[0] || frame.planes[1].len() != expected[1] {
             return Err("invalid plane length".into());
         }
         let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
@@ -203,6 +224,8 @@ impl PixelBuffer {
             Format::Rgba16Float => kCVPixelFormatType_64RGBAHalf,
             Format::Nv12Video => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             Format::Nv12Full => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            Format::P010Video => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            Format::P010Full => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
         };
         let mut raw = null_mut();
         // SAFETY: `w`, `h`, and `attrs` are valid, and `raw` is a valid aligned out-pointer.
@@ -215,8 +238,8 @@ impl PixelBuffer {
         unsafe {
             check(CVPixelBufferLockBaseAddress(&buffer.0, CVPixelBufferLockFlags(0)), "lock synthetic buffer")?;
             let mut copy_err = None;
-            for plane in 0..if nv12 { 2 } else { 1 } {
-                let (ptr, stride) = if nv12 {
+            for plane in 0..if biplanar { 2 } else { 1 } {
+                let (ptr, stride) = if biplanar {
                     (
                         CVPixelBufferGetBaseAddressOfPlane(&buffer.0, plane),
                         CVPixelBufferGetBytesPerRowOfPlane(&buffer.0, plane),
@@ -224,7 +247,9 @@ impl PixelBuffer {
                 } else {
                     (CVPixelBufferGetBaseAddress(&buffer.0), CVPixelBufferGetBytesPerRow(&buffer.0))
                 };
-                let row_bytes = w * packed_bpp.unwrap_or(1);
+                // For 4:2:0 biplanar formats both planes share row width `w * bpc`:
+                // plane 0 is `w` luma samples of `bpc` bytes; plane 1 is `w / 2` CbCr pairs of `2 * bpc` bytes.
+                let row_bytes = w * packed_bpp.or(biplanar_bpc).unwrap_or(1);
                 if ptr.is_null() || stride < row_bytes {
                     copy_err = Some("invalid CVPixelBuffer plane mapping".to_string());
                     break;
@@ -380,6 +405,17 @@ impl Importer {
                 plane(0, size[0], size[1], MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm)?,
                 plane(1, size[0] / 2, size[1] / 2, MTLPixelFormat::RG8Unorm, wgpu::TextureFormat::Rg8Unorm)?,
             ]),
+            Format::P010Video | Format::P010Full => {
+                if !self.native && !self.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+                    return Err(
+                        "10-bit P010 import requires wgpu::Features::TEXTURE_FORMAT_16BIT_NORM on wgpu devices".into(),
+                    );
+                }
+                Ok([
+                    plane(0, size[0], size[1], MTLPixelFormat::R16Unorm, wgpu::TextureFormat::R16Unorm)?,
+                    plane(1, size[0] / 2, size[1] / 2, MTLPixelFormat::RG16Unorm, wgpu::TextureFormat::Rg16Unorm)?,
+                ])
+            }
         }
     }
 }
