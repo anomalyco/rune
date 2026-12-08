@@ -62,6 +62,13 @@ wgpu = { workspace = true, features = ["webgpu"] }
 # nor `naga/msl-out`.
 wgpu = { workspace = true, features = ["metal"] }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+# Duplex voice audio (`voice`): `AVAudioSession` voice-chat mode, `NSBundle` preflight, and
+# `NSNotificationCenter` observers. All crates are already in `Cargo.lock`.
+block2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true, features = ["std", "NSError", "NSObject", "NSString", "NSValue"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
 objc2 = { workspace = true }
