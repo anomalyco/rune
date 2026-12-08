@@ -2,14 +2,19 @@
 
 use std::borrow::Cow;
 
+use std::ops::Range;
+
 use rune::{
-    El, KeyHandler, MotionIntent, ScrollSpec, Span, Spring, TextEdit, TextHighlight, col, el, row,
+    El, KeyHandler, MotionIntent, ScrollPos, ScrollSpec, Span, Spring, TextEdit, TextHighlight,
+    col, el, row,
 };
+use super::anchor::{CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot};
 use super::brackets::find_matching_bracket;
 use super::edit::{EditOptions, handle_code_key};
+use super::fold::{FoldMap, resolve_line_starts};
 use super::gutter::{
     GutterOptions, GutterPlan, active_line_bg, build_gutter, cached_wrap_width,
-    resolve_gutter_width, update_wrap_width,
+    resolve_gutter_width_with_folds, update_wrap_width,
 };
 use super::highlight::resolve_spans;
 use super::{CodeEditor, EditorScrollBar, PAD_X, PAD_Y};
@@ -63,49 +68,145 @@ impl CodeEditor {
         ));
         let runtime_id = rune::current_runtime_id();
         let show_active_line = self.highlight_active_line && !disabled;
-        let plan = if self.line_numbers || show_active_line {
-            let (display_text, display_caret) = display_text_and_caret(&edit);
-            let bytes = display_text.as_bytes();
-            let caret_clamped = display_caret.min(bytes.len());
-            let active_line = bytes[..caret_clamped].iter().filter(|&&b| b == b'\n').count();
-            let tail_newlines = bytes[caret_clamped..].iter().filter(|&&b| b == b'\n').count();
-            let line_count = active_line + tail_newlines + 1;
-            let wrap_width = if self.wrap {
-                cached_wrap_width(runtime_id, site_key).or_else(|| {
-                    let estimated_gutter = if self.line_numbers {
-                        resolve_gutter_width(
-                            self.first_line,
-                            line_count,
-                            style,
-                            self.gutter_digits,
-                            self.gutter_width,
-                        )
-                    } else {
-                        0.0
-                    };
-                    self.width.map(|w| (w - estimated_gutter - 2.0 * PAD_X).max(1.0))
-                })
+        let need_source_meta = !self.folds.is_empty() || self.layout_handle.is_some();
+        let source_starts = need_source_meta.then(|| resolve_line_starts(&edit.text, None));
+        let source_line_count = source_starts.as_ref().map_or(0, Vec::len);
+        let fold_map = if !self.folds.is_empty() && !edit.is_secure() {
+            FoldMap::new(source_line_count, &self.folds)
+        } else {
+            FoldMap::empty(source_line_count)
+        };
+        let has_folds = fold_map.has_folds();
+        let fold_conceal: Vec<Range<usize>> = if fold_map.has_collapsed() {
+            let starts = source_starts.as_deref().unwrap_or(&[]);
+            let ranges = fold_map.concealed_byte_ranges_with_starts(&edit.text, starts);
+            if edit.has_concealed() {
+                let mut merged = Vec::with_capacity(edit.concealed().len() + ranges.len());
+                merged.extend_from_slice(edit.concealed());
+                merged.extend(ranges);
+                merged
             } else {
-                None
-            };
-            GutterPlan::build_with(
-                &display_text,
-                line_count,
-                style,
-                GutterOptions {
-                    first_line: self.first_line,
-                    min_digits: self.gutter_digits,
-                    explicit_width: self.gutter_width,
-                    active_line: Some(active_line),
-                    wrap_width,
-                    wrap_anywhere: self.wrap_anywhere,
-                    line_starts: None,
-                    format_numbers: self.line_numbers,
-                },
-            )
+                ranges
+            }
+        } else {
+            Vec::new()
+        };
+
+        let cached_w = self.wrap.then(|| cached_wrap_width(runtime_id, site_key)).flatten();
+        let resolve_wrap = |lc: usize| -> Option<f32> {
+            if !self.wrap {
+                return None;
+            }
+            cached_w.or_else(|| {
+                let estimated_gutter = if self.line_numbers {
+                    resolve_gutter_width_with_folds(
+                        self.first_line,
+                        lc,
+                        style,
+                        self.gutter_digits,
+                        self.gutter_width,
+                        has_folds,
+                    )
+                } else {
+                    0.0
+                };
+                self.width.map(|w| (w - estimated_gutter - 2.0 * PAD_X).max(1.0))
+            })
+        };
+
+        let mut plan_wrap_width = None;
+        let plan = if self.line_numbers || show_active_line {
+            if has_folds {
+                let focus_clamped = edit.focus.min(edit.text.len());
+                let active_src = edit.text.as_bytes()[..focus_clamped]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                let display_text = if !edit.has_display_transforms()
+                    && edit.preedit().is_none()
+                    && !edit.is_masked()
+                {
+                    fold_map.display_text(&edit.text, None)
+                } else {
+                    let mut tmp = edit.clone();
+                    if !fold_conceal.is_empty() {
+                        tmp.set_concealed(fold_conceal.iter().cloned());
+                    }
+                    Cow::Owned(display_text_and_caret(&tmp).0.into_owned())
+                };
+                let wrap_width = resolve_wrap(source_line_count);
+                plan_wrap_width = wrap_width;
+                GutterPlan::build_with_folds(
+                    &edit.text,
+                    &display_text,
+                    source_line_count,
+                    style,
+                    GutterOptions {
+                        first_line: self.first_line,
+                        min_digits: self.gutter_digits,
+                        explicit_width: self.gutter_width,
+                        active_line: Some(active_src),
+                        wrap_width,
+                        wrap_anywhere: self.wrap_anywhere,
+                        line_starts: None,
+                        format_numbers: self.line_numbers,
+                    },
+                    Some(&fold_map),
+                )
+            } else {
+                let (display_text, display_caret) = display_text_and_caret(&edit);
+                let bytes = display_text.as_bytes();
+                let caret_clamped = display_caret.min(bytes.len());
+                let active_line = bytes[..caret_clamped].iter().filter(|&&b| b == b'\n').count();
+                let tail_newlines = bytes[caret_clamped..].iter().filter(|&&b| b == b'\n').count();
+                let line_count = active_line + tail_newlines + 1;
+                let wrap_width = resolve_wrap(line_count);
+                plan_wrap_width = wrap_width;
+                GutterPlan::build_with_folds(
+                    &display_text,
+                    &display_text,
+                    line_count,
+                    style,
+                    GutterOptions {
+                        first_line: self.first_line,
+                        min_digits: self.gutter_digits,
+                        explicit_width: self.gutter_width,
+                        active_line: Some(active_line),
+                        wrap_width,
+                        wrap_anywhere: self.wrap_anywhere,
+                        line_starts: None,
+                        format_numbers: self.line_numbers,
+                    },
+                    None,
+                )
+            }
         } else {
             GutterPlan::default()
         };
+
+        if let Some(handle) = &self.layout_handle {
+            let starts = source_starts.unwrap_or_else(|| resolve_line_starts(&edit.text, None));
+            let wrap_width = if self.line_numbers || show_active_line {
+                plan_wrap_width
+            } else {
+                resolve_wrap(starts.len())
+            };
+            let wrap_settled = !self.wrap || cached_w.is_some();
+            let snapshot = CodeLayoutSnapshot::build_with_folds(
+                &edit.text,
+                starts,
+                fold_map,
+                CodeLayoutOptions {
+                    style,
+                    first_line: self.first_line,
+                    pad_y: PAD_Y,
+                    wrap_width,
+                    wrap_anywhere: self.wrap_anywhere,
+                    line_starts: None,
+                },
+            );
+            handle.publish_snapshot(snapshot, wrap_settled);
+        }
 
         // Syntax highlighting spans (cached per revision) + user spans.
         let theme = self.syntax_theme.unwrap_or_else(|| SyntaxTheme::from_kit(k));
@@ -147,18 +248,32 @@ impl CodeEditor {
         );
         if !self.wrap {
             field = field.nowrap();
+            if let Some(h) = self.layout_handle.clone() {
+                field = field.on_layout_any(move |rect, tx| {
+                    h.record_text_rect(rect, true);
+                    tx.live_only();
+                });
+            }
         } else {
             if self.wrap_anywhere {
                 field = field.wrap_anywhere();
             }
+            let h = self.layout_handle.clone();
             field = field.on_layout_any(move |rect, tx| {
-                if !update_wrap_width(runtime_id, site_key, rect[2]) {
+                let changed = update_wrap_width(runtime_id, site_key, rect[2]);
+                if let Some(handle) = &h {
+                    handle.record_text_rect(rect, !changed);
+                }
+                if !changed {
                     tx.live_only();
                 }
             });
         }
         if !spans.is_empty() {
             field = field.spans(spans);
+        }
+        if !fold_conceal.is_empty() {
+            field = field.conceal(fold_conceal);
         }
         if !self.line_fills.is_empty() {
             field = field.line_fills(self.line_fills);
@@ -326,7 +441,16 @@ impl CodeEditor {
 
         let mut body = row().key("body").w_full().items_start();
         if self.line_numbers {
-            body = body.child(build_gutter(k, &plan, style, PAD_Y, min_inner, active_bg));
+            body = body.child(build_gutter(
+                k,
+                &plan,
+                style,
+                PAD_Y,
+                min_inner,
+                active_bg,
+                self.on_fold_toggle.as_ref(),
+                disabled,
+            ));
         }
         body = body.child(code_slot);
 
@@ -338,6 +462,7 @@ impl CodeEditor {
             line_px,
             PAD_Y,
             bar_style,
+            self.layout_handle.as_ref(),
         );
 
         let mut root = col().role("textbox").child(content);
@@ -354,6 +479,7 @@ impl CodeEditor {
 
 /// Wraps `body` in a vertical scroll viewport (with optional scroll bar) when `height` or
 /// `max_height` is specified; otherwise sets its minimum height directly.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn wrap_scroll_content(
     body: El,
     height: Option<f32>,
@@ -362,15 +488,28 @@ pub(super) fn wrap_scroll_content(
     line_px: f32,
     pad_y: f32,
     bar_style: Option<ScrollBarStyle>,
+    layout_handle: Option<&CodeLayoutHandle>,
 ) -> El {
+    let attach_scroll = |vp: El| -> El {
+        if let Some(handle) = layout_handle {
+            let h = handle.clone();
+            vp.chain_scroll_offset(move |pos: ScrollPos| {
+                h.set_scroll_offset(pos.offset);
+            })
+        } else {
+            vp
+        }
+    };
     if let Some(h) = height {
         let vp_h = h.max(line_px + 2.0 * pad_y);
-        let vp = col()
-            .key("scroll")
-            .w_full()
-            .h(vp_h)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(body);
+        let vp = attach_scroll(
+            col()
+                .key("scroll")
+                .w_full()
+                .h(vp_h)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(body),
+        );
         match bar_style {
             Some(s) => ScrollBar::scroll_bar_styled(vp, s),
             None => vp,
@@ -378,14 +517,16 @@ pub(super) fn wrap_scroll_content(
     } else if let Some(h) = max_height {
         let max_h = h.max(line_px + 2.0 * pad_y);
         let min_h = (min_inner + 2.0 * pad_y).min(max_h);
-        let vp = col()
-            .key("scroll")
-            .w_full()
-            .shrink()
-            .min_h(min_h)
-            .max_h(max_h)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(body);
+        let vp = attach_scroll(
+            col()
+                .key("scroll")
+                .w_full()
+                .shrink()
+                .min_h(min_h)
+                .max_h(max_h)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(body),
+        );
         match bar_style {
             Some(s) => ScrollBar::scroll_bar_styled(vp, s),
             None => vp,
