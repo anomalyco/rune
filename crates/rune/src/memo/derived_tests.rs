@@ -225,7 +225,7 @@ fn region_invalidates_when_dropped_tracked_slot_is_reused() {
         assert_eq!(cache.builds, 1);
 
         // Drop and immediately allocate a replacement on the same thread -> reuses `old_slot`.
-        cell = None;
+        drop(cell.take());
         let replacement = Tracked::new(10u32);
         assert_eq!(Tracked::id(&replacement), old_slot);
         assert_ne!(Tracked::token(&replacement), old_tok);

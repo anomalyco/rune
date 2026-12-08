@@ -321,7 +321,7 @@ fn tracked_create_drop_10k_cycles_bounds_tls_versions_and_reuses_slots() {
             let mut batch: Vec<_> = (0..16).map(|j| Tracked::new(round * 16 + j)).collect();
             for cell in &mut batch {
                 batch_slots.insert(Tracked::id(cell));
-                *cell += 1;
+                **cell += 1;
             }
         }
         assert_eq!(batch_slots.len(), 16, "16-cell batch churn reuses the same 16 slots");
