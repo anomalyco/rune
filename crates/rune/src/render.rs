@@ -521,12 +521,17 @@ impl Renderer {
 
     /// Texture format used for isolated layer targets (`El::opacity`, `El::blur`, `El::cache`,
     /// `El::shader`, rounded clips, transforms) and `BackdropBlur` pyramids for the renderer's
-    /// current surface format and blend mode: `Rgba16Float` on floating-point HDR/wide-color
-    /// surfaces, `Rgba8Unorm` on SDR surfaces when `srgb_blend()` is true, and `Rgba8UnormSrgb` on
-    /// SDR surfaces when `srgb_blend()` is false.
+    /// current surface format and blend mode: `Rgba8Unorm` on 8-bit SDR surfaces when
+    /// `srgb_blend()` is true, `Rgba8UnormSrgb` on 8-bit SDR surfaces when `srgb_blend()` is false,
+    /// and `Rgba16Float` on HDR, wide-color, 10-bit (`Rgb10a2Unorm`), or whenever a non-8-bit
+    /// secondary format was registered via [`Self::add_format`].
     #[inline]
     pub fn layer_format(&self) -> wgpu::TextureFormat {
-        layers::format_for(self.format, self.srgb_blend)
+        if self.layers.secondary_hdr {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            layers::format_for(self.format, self.srgb_blend)
+        }
     }
 
     pub fn set_fade_stops(&mut self, stops: [f32; 2]) {

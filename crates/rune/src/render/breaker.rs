@@ -250,7 +250,7 @@ impl Renderer {
                         .as_ref()
                         .and_then(|c| c.get_uber_pipeline(key))
                         .unwrap_or_else(|| Self::pipeline(device, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver));
-                    if layer_fmt != self.format {
+                    if !refused && layer_fmt != self.format && !self.extra.iter().any(|(f, _)| *f == layer_fmt) {
                         self.extra.push((layer_fmt, pipeline));
                     }
                 }

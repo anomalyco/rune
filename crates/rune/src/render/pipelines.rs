@@ -400,6 +400,9 @@ impl Renderer {
             && vh > 0
         {
             self.ensure_backdrop(device, format, origin, size);
+            if let Some(blur) = &mut self.backdrop_blur {
+                blur.ensure_composite(device, format);
+            }
         }
         if let Some(s) = &mut self.surfaces { s.add_format(device, format); }
     }
@@ -421,15 +424,26 @@ impl Renderer {
     }
 
     /// Builds the pipeline for another target format (e.g. a secondary offscreen target), once.
+    /// Registering a non-8-bit (HDR / 10-bit) format promotes [`Self::layer_format`] to
+    /// `Rgba16Float` and invalidates any existing SDR layer targets (call `prepare` before drawing).
     pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        let old_layer_fmt = self.layer_format();
         self.layers.note_explicit_format(format);
+        if !super::layers::is_sdr_8bit(format) {
+            self.layers.secondary_hdr = true;
+        }
+        if self.layer_format() != old_layer_fmt {
+            self.invalidate_layer_format(old_layer_fmt);
+        }
         self.ensure_extra_pipeline(device, format);
         self.register_dependent_format(device, format, true);
     }
 
     /// Switches the frame pass's target format (setting `srgb_blend` from `format`: `true` for
     /// `Rgba8Unorm` / `Bgra8Unorm`, `false` for `*Srgb` and floating-point targets), keeping the
-    /// glyph and image atlases, offscreen layer targets and `extra` pipelines.
+    /// glyph and image atlases and `extra` pipelines. Offscreen layer targets stay warm when
+    /// [`Self::layer_format`] is unchanged; otherwise they are dropped and a new `prepare` is
+    /// required before the next draw.
     pub fn set_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         self.try_set_format(device, format).unwrap_or_else(|error| panic!("{error}"));
     }

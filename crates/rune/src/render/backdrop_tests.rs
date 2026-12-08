@@ -568,11 +568,24 @@ fn explicit_add_format_rgba16float_keeps_main_pass_backdrop() {
     let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
     slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
     renderer.prepare(device, queue, &mut text.atlas, &[slot], size);
+    assert_eq!(renderer.layer_format(), hdr_fmt, "secondary HDR format promotes layer_format");
     assert!(
         renderer.backdrops.iter().any(|b| b.format == hdr_fmt),
         "explicit add_format(Rgba16Float) must keep an Rgba16Float backdrop for main-pass effects",
     );
     assert!(renderer.backdrops.iter().any(|b| b.format == OFFSCREEN_FORMAT));
+
+    // Also exercise explicit add_format matching an SDR layer_format (Bgra8Unorm -> Rgba8Unorm).
+    let mut sdr = Renderer::new(device, wgpu::TextureFormat::Bgra8Unorm);
+    let sdr_layer = sdr.layer_format();
+    assert_eq!(sdr_layer, wgpu::TextureFormat::Rgba8Unorm);
+    sdr.add_format(device, sdr_layer);
+    sdr.prepare(device, queue, &mut text.atlas, &[slot], size);
+    assert!(
+        sdr.backdrops.iter().any(|b| b.format == sdr_layer),
+        "explicit add_format(layer_format) must keep a main-pass backdrop copy on SDR",
+    );
+    assert!(sdr.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8Unorm));
 }
 
 #[test]

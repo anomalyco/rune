@@ -12,11 +12,11 @@ const WARM_SPARE_BYTES: u64 = 4 * 1024 * 1024;
 const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
 
 impl Layers {
-    /// Kept textures get the budget left after this frame's visible caches.
+    /// Kept textures get the budget left after this frame's visible caches (and at most `MAX_RETAINED_TARGETS`).
     pub(super) fn trim_retained(&mut self, active_bytes: u64) {
         let available = self.cache_budget.saturating_sub(active_bytes);
         let mut bytes: u64 = self.retained.iter().map(Renderer::target_bytes).sum();
-        while bytes > available {
+        while bytes > available || self.retained.len() > MAX_RETAINED_TARGETS {
             let oldest = self.retained.iter().enumerate().min_by_key(|(_, t)| t.last_used).unwrap().0;
             let evicted = self.retained.swap_remove(oldest);
             bytes -= Renderer::target_bytes(&evicted);
@@ -265,7 +265,7 @@ impl Layers {
     pub(super) fn trim_spare(&mut self, limit: u64) {
         self.spare.retain(|t| Renderer::target_bytes(t) <= limit);
         let mut bytes: u64 = self.spare.iter().map(Renderer::target_bytes).sum();
-        while bytes > limit {
+        while bytes > limit || self.spare.len() > MAX_SPARE_TARGETS {
             let oldest = self.spare.iter().enumerate().min_by_key(|(_, t)| t.last_used).unwrap().0;
             bytes -= Renderer::target_bytes(&self.spare.swap_remove(oldest));
         }
@@ -335,6 +335,7 @@ impl Renderer {
     /// surface-format or `srgb_blend` switch changed `self.layer_format()` from `old_layer_fmt`.
     pub(in crate::render) fn invalidate_layer_format(&mut self, old_layer_fmt: wgpu::TextureFormat) {
         self.layers.plan.clear();
+        self.layers.planner.dispositions.clear();
         self.layers.targets.clear();
         self.layers.retained.clear();
         self.layers.spare.clear();
@@ -346,7 +347,11 @@ impl Renderer {
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         if !self.layers.is_explicit_format(old_layer_fmt) {
             self.extra.retain(|(f, _)| *f != old_layer_fmt);
+            if old_layer_fmt != self.format {
+                self.backdrops.retain(|bd| bd.format != old_layer_fmt);
+            }
         }
+        self.invalidate_damage();
         self.backdrop_blur = None;
         self.effect_warm.shader_changed();
         self.breakers.reset_all();

@@ -170,7 +170,7 @@ fn dissolve_keeps_opaque_coverage_and_isolates_each_state() {
         let want = [((1.0-t)*255.0).round() as u8, 0, (t*255.0).round() as u8, 255];
         for x in [6, 16, 26] {
             near(&out[(8*32+x)*4..(8*32+x+1)*4], want);
-            // On 8-bit SDR Rgba8Unorm layers, complementary One/One additive draws (e.g. t = 0.5)
+            // On 8-bit SDR Rgba8Unorm* layers, complementary One/One additive draws (e.g. t = 0.5)
             // can round each half down by 0.5 LSB (127 + 127 = 254 instead of 255).
             assert!(out[(8*32+x)*4+3] >= 254, "opaque coverage at t={t}: got {}", out[(8*32+x)*4+3]);
         }
