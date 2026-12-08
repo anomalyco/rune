@@ -205,6 +205,7 @@ impl Host {
             on_power: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_services: Default::default(),
             on_geometry: None,
             on_placement,
             turn_scope,

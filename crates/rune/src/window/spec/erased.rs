@@ -119,6 +119,12 @@ impl AnyWindowSpec {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn collect_service_messages(&self, out: &mut Vec<String>) {
+        self.0.collect_service_messages(out);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn start(self, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         self.0.start(inherited, cx)
     }
@@ -165,6 +171,8 @@ trait ErasedWindow {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn has_dev_state(&self) -> bool;
     #[cfg(not(target_arch = "wasm32"))]
+    fn collect_service_messages(&self, _out: &mut Vec<String>) {}
+    #[cfg(not(target_arch = "wasm32"))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
     #[cfg(any(target_os = "android", test))]
     fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool;
@@ -191,6 +199,13 @@ impl<S: 'static> ErasedWindow for Erased<S> {
         }
         self.spec.app.shared.set_window_error(Some(reason));
         self.spec.app.shared.close_host();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn collect_service_messages(&self, out: &mut Vec<String>) {
+        self.spec.app.on_services.collect_messages(out);
+        for win in &self.spec.app.windows {
+            win.collect_service_messages(out);
+        }
     }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> { Err(self) }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { std::mem::take(&mut self.spec.app.windows) }

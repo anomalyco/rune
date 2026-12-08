@@ -26,6 +26,7 @@ pub(super) trait HeadlessApp {
     fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse;
     fn run_open_url(&mut self, url: &str);
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]);
+    fn run_service(&mut self, message: &str, input: &crate::ServiceInput);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard);
     fn has_updates(&self) -> bool;
     fn has_pending_shared_windows(&self) -> bool;
@@ -99,6 +100,7 @@ pub(super) struct TypedHeadlessApp<S: 'static> {
     pub(super) on_power: Option<crate::power::OnPower<S>>,
     pub(super) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(super) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
+    pub(super) on_services: crate::app::service::ServiceHandlers<S>,
     #[allow(clippy::type_complexity)]
     pub(super) settle_ready: Option<(std::time::Duration, Box<dyn FnMut(&S) -> bool>)>,
 }
@@ -174,6 +176,11 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]) {
         if paths.is_empty() { return; }
         if let Some(f) = self.on_open_files { self.rt.update(|s, tx| f(s, paths, tx)); }
+    }
+    fn run_service(&mut self, message: &str, input: &crate::ServiceInput) {
+        if !self.on_services.has(message) { return; }
+        let on_services = &mut self.on_services;
+        self.rt.update(|s, tx| on_services.dispatch(message, s, input, tx));
     }
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) {
         for f in self.shared.take_updates() {

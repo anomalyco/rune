@@ -101,6 +101,7 @@ impl HostedWindow {
             on_power: None,
             on_open_url: None,
             on_open_files: None,
+            on_services: Default::default(),
             settle_ready: None,
         });
         typed.rt_mut().headless_chrome(spec.chrome, spec.titlebar, spec.options.borderless);

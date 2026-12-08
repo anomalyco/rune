@@ -259,6 +259,7 @@ pub(crate) struct Listeners {
     _files: Option<Listening<Vec<PathBuf>>>,
     _args: Option<Listening<super::instance::LaunchArgs>>,
     _spotlight: Option<Listening<String>>,
+    _services: Option<crate::app::service::ServiceListening>,
 }
 
 static INBOX: Inbox<String> = Inbox::new();
@@ -403,6 +404,7 @@ pub(crate) fn listen<S: 'static>(app: &App<S>) -> Listeners {
         _files: FILES_INBOX.listen_files(app, &NativeFiles),
         _args: ARGS_INBOX.listen_args(app, &NativeArgs),
         _spotlight: SPOTLIGHT_INBOX.listen_spotlight(app, &NativeSpotlight),
+        _services: crate::app::service::listen(app),
     }
 }
 
@@ -412,6 +414,7 @@ pub(crate) fn settle() {
     FILES_INBOX.settle(&NativeFiles);
     ARGS_INBOX.settle(&NativeArgs);
     SPOTLIGHT_INBOX.settle(&NativeSpotlight);
+    crate::app::service::settle();
 }
 
 #[cfg(target_os = "macos")]
