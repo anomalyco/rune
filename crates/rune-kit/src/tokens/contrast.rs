@@ -1,11 +1,36 @@
-//! Derives a higher-contrast [`Kit`] for [`rune::Cx::system_increased_contrast`].
+//! Derives a higher-contrast [`Kit`] for [`rune::Cx::system_increased_contrast`] and holds text
+//! tokens and [`TextRole`] colours to WCAG contrast floors across multiple surfaces at once.
 
-use super::kit::Kit;
+use rune::Color;
+
+use super::kit::{Kit, TextRole};
+use super::legible::{legible_on_all, worst_contrast};
 
 /// Fraction muted and faint text/icons move toward their base ink.
 const INK_MIX: f32 = 0.5;
 /// Fraction borders move toward `text_base` (which also raises translucent border alpha).
 const BORDER_MIX: f32 = 1.0 / 3.0;
+
+/// Default WCAG AA contrast floors `(body, faint)`.
+const DEFAULT_FLOORS: (f32, f32) = (4.5, 3.0);
+/// Elevated contrast floors `(body, faint)` used on [`Kit::increased_contrast`] kits.
+const INCREASED_FLOORS: (f32, f32) = (7.0, 4.5);
+
+/// A text colour on a [`Kit`] that reads under its contrast floor on one of the evaluated
+/// surfaces, returned by [`Kit::text_short_of_floor`] and [`Kit::text_short_of_floor_on`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextShortfall {
+    /// The token (`"text_strong"`, `"text_base"`, `"text_weak"`, `"text_muted"`, `"text_accent"`,
+    /// `"text_faint"`) or [`TextRole::name`].
+    pub name: &'static str,
+    /// Its colour.
+    pub color: Color,
+    /// Its lowest WCAG contrast ratio across the evaluated surfaces.
+    pub lowest: f32,
+    /// The contrast floor it is held to (`4.5`/`3.0`, or `7.0`/`4.5` after
+    /// [`Kit::increased_contrast`]).
+    pub floor: f32,
+}
 
 impl Kit {
     /// Returns a kit adapted for systems requesting higher contrast (macOS and iOS Increase
@@ -19,6 +44,9 @@ impl Kit {
     ///   way toward `text_base`, which also makes translucent borders more opaque.
     /// - `text_base`, `icon_base`, backgrounds, accents, and other `roles` overrides stay
     ///   unchanged.
+    /// - Marks the returned kit as increased-contrast so [`Kit::legible_text`],
+    ///   [`Kit::text_short_of_floor`], and [`crate::syntax::SyntaxTheme::from_kit`] hold text to
+    ///   `7.0:1` (`4.5:1` for `text_faint`) instead of `4.5:1` (`3.0:1`).
     ///
     /// Apps opt in explicitly (for example,
     /// `if cx.system_increased_contrast() { kit.increased_contrast() } else { kit }`) so existing
@@ -35,6 +63,7 @@ impl Kit {
     /// ```
     pub fn increased_contrast(&self) -> Kit {
         let mut k = self.clone();
+        k.metrics.increased_contrast = true;
         let c = &mut k.c;
         c.text_muted = c.text_muted.mix(c.text_base, INK_MIX);
         c.text_faint = c.text_faint.mix(c.text_base, INK_MIX);
@@ -48,6 +77,139 @@ impl Kit {
             k.roles.meta = Some(meta.mix(k.c.text_base, INK_MIX));
         }
         k
+    }
+
+    /// The primary surfaces body and secondary text sit on: `[bg_base, bg_deep, layer_01]`.
+    pub fn text_surfaces(&self) -> [Color; 3] {
+        [self.c.bg_base, self.c.bg_deep, self.c.layer_01]
+    }
+
+    /// Returns a copy of `self` whose text colours are held to the kit's WCAG contrast floor on
+    /// [`Self::text_surfaces`] (`bg_base`, `bg_deep`, and `layer_01`) at once: `text_strong`,
+    /// `text_base`, `text_weak`, `text_muted`, `text_accent`, and every [`TextRole`] at `4.5:1`,
+    /// and `text_faint` at `3.0:1` (`7.0:1` and `4.5:1` on a kit returned by
+    /// [`Self::increased_contrast`]).
+    ///
+    /// A colour that already reads at its floor on every surface is left untouched. One that falls
+    /// short becomes opaque and moves in OKLab along its hue toward black or white
+    /// ([`legible_on_all`](crate::legible_on_all)). When surfaces mix light and dark too far apart
+    /// for any colour to reach the floor everywhere, the colour gets the highest worst-case
+    /// contrast reachable and [`Self::text_short_of_floor`] names it. Unset `meta`, `link`, and
+    /// `code` role overrides stay `None` so they continue inheriting from `text_muted`,
+    /// `text_accent`, and `text_base` (and inline code inherits surrounding text); unset `added`,
+    /// `removed`, and `error` overrides are populated only when their fallback status token falls
+    /// short. Icons, borders, fills, and ink drawn on dedicated fills (`text_inverse`,
+    /// `text_contrast`) are left alone.
+    ///
+    /// Call it after overriding colours, and after [`Self::increased_contrast`].
+    ///
+    /// ```
+    /// use rune::color::hex;
+    /// use rune_kit::Kit;
+    ///
+    /// let mut kit = Kit::neutral(false);
+    /// kit.c.text_base = hex("#9a9a9a").unwrap();
+    /// kit.roles.link = Some(hex("#7aa7ff").unwrap());
+    /// let held = kit.legible_text();
+    /// assert_ne!(held.c.text_base, hex("#9a9a9a").unwrap());
+    /// assert!(held.text_short_of_floor().is_empty());
+    /// ```
+    pub fn legible_text(&self) -> Kit {
+        self.legible_text_on(&self.text_surfaces())
+    }
+
+    /// [`Self::legible_text`] evaluated against an explicit slice of surfaces (for example,
+    /// including elevated `layer_02`–`layer_04` fills or a custom sidebar surface). Translucent
+    /// surfaces after `fills[0]` are composited over `fills[0]`. An empty slice returns a clone
+    /// unchanged.
+    pub fn legible_text_on(&self, fills: &[Color]) -> Kit {
+        let mut k = self.clone();
+        if fills.is_empty() {
+            return k;
+        }
+        let (body, faint) = k.text_floors();
+        let c = &mut k.c;
+        for token in [
+            &mut c.text_strong,
+            &mut c.text_base,
+            &mut c.text_weak,
+            &mut c.text_muted,
+            &mut c.text_accent,
+        ] {
+            *token = legible_on_all(*token, fills, body);
+        }
+        c.text_faint = legible_on_all(c.text_faint, fills, faint);
+        for role in TextRole::ALL {
+            match k.roles.get(role) {
+                Some(color) => {
+                    k.roles = k.roles.with(role, legible_on_all(color, fills, body));
+                }
+                None if matches!(role, TextRole::Added | TextRole::Removed | TextRole::Error) => {
+                    let resolved = k.role_color(role);
+                    let held = legible_on_all(resolved, fills, body);
+                    if held != resolved {
+                        k.roles = k.roles.with(role, held);
+                    }
+                }
+                None => {}
+            }
+        }
+        k
+    }
+
+    /// Lists the text colours held by [`Self::legible_text`] that currently read under their floor
+    /// on `bg_base`, `bg_deep`, or `layer_01`, in deterministic token-then-role order. After
+    /// `legible_text()`, an entry remains only when no single colour can reach the floor on all
+    /// surfaces simultaneously.
+    ///
+    /// ```
+    /// use rune::color::hex;
+    /// use rune_kit::Kit;
+    ///
+    /// let mut kit = Kit::neutral(true);
+    /// kit.c.bg_base = hex("#1e1e1e").unwrap();
+    /// kit.c.layer_01 = hex("#f0f0f0").unwrap();
+    /// let short = kit.legible_text().text_short_of_floor();
+    /// assert!(short.iter().any(|s| s.name == "text_base" && s.lowest < s.floor));
+    /// ```
+    pub fn text_short_of_floor(&self) -> Vec<TextShortfall> {
+        self.text_short_of_floor_on(&self.text_surfaces())
+    }
+
+    /// [`Self::text_short_of_floor`] evaluated against an explicit slice of surfaces. Translucent
+    /// surfaces after `fills[0]` are composited over `fills[0]`. An empty slice yields an empty
+    /// list.
+    pub fn text_short_of_floor_on(&self, fills: &[Color]) -> Vec<TextShortfall> {
+        if fills.is_empty() {
+            return Vec::new();
+        }
+        let (body, faint) = self.text_floors();
+        let c = &self.c;
+        let tokens = [
+            ("text_strong", c.text_strong, body),
+            ("text_base", c.text_base, body),
+            ("text_weak", c.text_weak, body),
+            ("text_muted", c.text_muted, body),
+            ("text_accent", c.text_accent, body),
+            ("text_faint", c.text_faint, faint),
+        ];
+        let roles = TextRole::ALL.map(|role| (role.name(), self.role_color(role), body));
+        tokens
+            .into_iter()
+            .chain(roles)
+            .filter_map(|(name, color, floor)| {
+                let lowest = worst_contrast(color, fills);
+                (lowest < floor).then_some(TextShortfall { name, color, lowest, floor })
+            })
+            .collect()
+    }
+
+    pub(crate) fn text_floors(&self) -> (f32, f32) {
+        if self.metrics.increased_contrast { INCREASED_FLOORS } else { DEFAULT_FLOORS }
+    }
+
+    pub(crate) fn text_floor(&self) -> f32 {
+        self.text_floors().0
     }
 }
 

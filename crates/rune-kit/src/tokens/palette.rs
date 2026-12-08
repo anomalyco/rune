@@ -2,6 +2,7 @@
 
 use rune::{Color, oklch};
 
+use super::legible::legible_on_all;
 use crate::{Kit, Palette, StateColors};
 
 /// Three opaque theme colours from which [`Kit::from_palette`] derives its semantic tokens.
@@ -13,7 +14,7 @@ pub struct PaletteSeed {
     pub accent: Color,
 }
 
-fn contrast(a: Color, b: Color) -> f32 {
+pub(crate) fn contrast(a: Color, b: Color) -> f32 {
     let (a, b) = (a.luminance(), b.luminance());
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -33,32 +34,16 @@ pub enum PaletteFocus {
     Custom(Color),
 }
 
-/// Perceptual dimming along OKLab lightness at the palette's tint (`[a, b]`), bounded by a
-/// contrast floor when the supplied foreground supports it.
-fn secondary(bg: Color, fg: Color, tint: [f32; 2], amount: f32, minimum: f32) -> Color {
+/// Perceptual dimming along OKLab lightness at the palette's tint (`[a, b]`), held to `minimum`
+/// contrast across every surface in `surfaces` simultaneously via [`legible_on_all`].
+fn secondary(bg: Color, fg: Color, tint: [f32; 2], amount: f32, surfaces: &[Color], minimum: f32) -> Color {
     let (lb, lf) = (bg.to_oklab()[0], fg.to_oklab()[0]);
-    let mix = |t: f32| Color::from_oklab([lb + (lf - lb) * t, tint[0], tint[1], 1.0]);
-    let candidate = mix(amount);
-    if contrast(bg, candidate) >= minimum {
-        return candidate;
-    }
-    if contrast(bg, fg) < minimum {
-        return fg;
-    }
-    let (mut low, mut high) = (amount, 1.0);
-    for _ in 0..24 {
-        let mid = (low + high) * 0.5;
-        if contrast(bg, mix(mid)) >= minimum {
-            high = mid;
-        } else {
-            low = mid;
-        }
-    }
-    mix(high)
+    let candidate = Color::from_oklab([lb + (lf - lb) * amount, tint[0], tint[1], 1.0]);
+    legible_on_all(candidate, surfaces, minimum)
 }
 
 /// `t` of the way from `a` to `b` in OKLab.
-fn mix_oklab(a: Color, b: Color, t: f32) -> Color {
+pub(crate) fn mix_oklab(a: Color, b: Color, t: f32) -> Color {
     let (a, b) = (a.to_oklab(), b.to_oklab());
     Color::from_oklab(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t))
 }
@@ -91,8 +76,9 @@ impl Kit {
     ///   as a browser blends it: authored for sRGB blending, and solved over `bg`
     ///   (`blend_over`) when the kit is built in a window that blends in linear light.
     ///   Opaque `std_border`/`border_*` tokens are lightness steps.
-    /// - Secondary text mixes towards `fg` in OKLab, with contrast floors of 4.5:1 (muted) and
-    ///   3:1 (faint) when `fg` supports them.
+    /// - Secondary text mixes towards `fg` in OKLab, held to contrast floors of 4.5:1 (muted) and
+    ///   3:1 (faint) across `bg_base`, `bg_deep`, and `layer_01` via
+    ///   [`legible_on_all`](crate::legible_on_all).
     /// - Focus rings are a neutral blue, not `accent`; [`Kit::from_palette_focus`] picks
     ///   accent, ink or a custom colour instead.
     /// - Elevation rings are `c.border_base`, and re-resolve when painted (`Kit::ring`), so
@@ -135,8 +121,9 @@ impl Kit {
         let [l1, l2, l3, l4] = if dark { DARK_LAYERS } else { LIGHT_LAYERS }.map(lift);
         let surface = lift(0.0);
         let ink = |a: f32| rune::theme::for_blend(fg.alpha(a), bg);
-        let muted = secondary(bg, fg, tint, if dark { 0.72 } else { 0.57 }, 4.5);
-        let faint = secondary(bg, fg, tint, if dark { 0.54 } else { 0.36 }, 3.0);
+        let text_surfaces = [bg, bg, l1];
+        let muted = secondary(bg, fg, tint, if dark { 0.72 } else { 0.57 }, &text_surfaces, 4.5);
+        let faint = secondary(bg, fg, tint, if dark { 0.54 } else { 0.36 }, &text_surfaces, 3.0);
         let border = ink(if dark { 0.11 } else { 0.10 });
         let solid_border = lift(if dark { 0.20 } else { 0.18 });
         let hover = ink(if dark { 0.06 } else { 0.05 });
