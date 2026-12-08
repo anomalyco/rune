@@ -172,6 +172,7 @@ impl RuntimeCore {
             }
             (self.paint.srgb_blend, self.text.smoothing, self.text.families(), crate::text::icon::swap_id(), self.host.system_reduced_transparency).hash(&mut h);
             h.write_u32(s.to_bits());
+            h.write_u64(self.frame.live_layout_gen);
             sel_ranges.hash(&mut h);
             self.caret_browse_focus_in(&self.tree.nodes)
                 .map(|(fi, b, aff)| (fi, b, matches!(aff, parley::Affinity::Upstream)))

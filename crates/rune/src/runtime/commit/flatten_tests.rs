@@ -64,6 +64,8 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, La
         path_ids: &mut path_ids,
         next_id: &mut next_id,
         foreground,
+        live_clock: None,
+        lands: false,
         missed_virtual_memo: false,
     };
     let at = Place { parent: None, index: 0, motion: crate::tok::motion::DEFAULT, in_row: RowLayout::Free, parent_row: true, parent_sx: None };

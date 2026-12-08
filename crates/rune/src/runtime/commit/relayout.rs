@@ -307,7 +307,7 @@ impl Measurement<'_> {
 
     /// Anchors each virtual list's reader to the first row in view, as a commit's window pass
     /// does, so rows above it that rewrap leave it in place.
-    fn anchor_virtuals(&mut self) {
+    pub(super) fn anchor_virtuals(&mut self) {
         for v in self.virtuals.values_mut() {
             let scroll = self.path_ids.get(&v.scroll_path).and_then(|id| self.scrolls.get(id));
             let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
@@ -333,7 +333,7 @@ impl Measurement<'_> {
 
     /// Whether a virtual list's viewport came near the edge of its mounted rows, or its rows grew
     /// a viewport past the overscan; the view then mounts the window again.
-    fn windows_move(&self) -> bool {
+    pub(super) fn windows_move(&self) -> bool {
         self.virtuals.values().any(|v| {
             self.path_ids.get(&v.scroll_path).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
                 let (offset, pinned) = if v.horizontal { v.at(s.x.offset as f32, false) } else { v.at(s.offset as f32, s.pinned()) };

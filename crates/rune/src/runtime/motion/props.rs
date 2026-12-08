@@ -85,6 +85,10 @@ pub(in crate::runtime) const P_BRIGHTNESS: Prop<f32> = Prop::custom(100, PropCla
 pub(in crate::runtime) const P_W_FRAC: Prop<f32> = Prop::custom(101, PropClass::Scale);
 /// `El::live_h_frac`'s presented height fraction (clamped `>= 0.0`, default `1.0`).
 pub(in crate::runtime) const P_H_FRAC: Prop<f32> = Prop::custom(102, PropClass::Scale);
+/// `El::live_width`'s smoothed layout width in logical points (used only when smoothed).
+pub(in crate::runtime) const P_LIVE_W: Prop<f32> = Prop::custom(103, PropClass::Shape);
+/// `El::live_height`'s smoothed layout height in logical points (used only when smoothed).
+pub(in crate::runtime) const P_LIVE_H: Prop<f32> = Prop::custom(104, PropClass::Shape);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),

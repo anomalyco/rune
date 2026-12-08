@@ -95,7 +95,9 @@ impl Scene {
             self.rebuild_order();
         }
         self.out.clear();
+        self.paint_changed.clear();
         // Written first, so this frame's own values for the same nodes win.
+        self.paint_changed.extend(self.late.iter().map(|p| p.node));
         self.out.append(&mut self.late);
         self.present_dirty();
         for k in 0..self.to_remove.len() {
@@ -121,6 +123,13 @@ impl Scene {
     /// What [`frame`](Self::frame) and any [`present`](Self::present) since presented.
     pub fn changed(&self) -> &[Presented] {
         &self.out
+    }
+
+    /// Nodes from [`changed`](Self::changed) whose own state was marked dirty or whose
+    /// paint-visible presented pose / exact rect / rest state actually changed. Pure ancestor
+    /// resize cascades where a child's root-space rect and visuals are bit-identical are omitted.
+    pub fn paint_changed(&self) -> &[NodeId] {
+        &self.paint_changed
     }
 
     /// Presents what was set or animated since [`frame`](Self::frame), without stepping time,
@@ -202,9 +211,7 @@ impl Scene {
                 n.dirty = false;
                 n.paint_dirty = false;
                 if own || parent_dirty {
-                    let p = self.compute(i, scale, reduced, own, parent_dirty);
-                    self.nodes[i].last = Some(p);
-                    self.out.push(p);
+                    self.present_node(i, scale, reduced, own, parent_dirty);
                 }
             }
             self.dirty_slots.clear();
@@ -227,13 +234,30 @@ impl Scene {
             n.dirty = false;
             n.paint_dirty = false;
             if own || parent_dirty {
-                let p = self.compute(i, scale, reduced, own, parent_dirty);
-                self.nodes[i].last = Some(p);
-                self.out.push(p);
+                self.present_node(i, scale, reduced, own, parent_dirty);
             }
         }
         for &slot in &self.order {
             self.nodes[slot as usize].cascades = false;
+        }
+    }
+
+    #[inline]
+    fn present_node(&mut self, i: usize, scale: f32, reduced: bool, own: bool, parent_dirty: bool) {
+        let prev = if own {
+            None
+        } else {
+            let n = &self.nodes[i];
+            n.last.map(|last| (last, n.world, n.origin, self.rests[i]))
+        };
+        let p = self.compute(i, scale, reduced, own, parent_dirty);
+        self.nodes[i].last = Some(p);
+        self.out.push(p);
+        let unchanged = prev.is_some_and(|(last, pw, po, pr)| {
+            same_paint_pose(&last, &p, pw, self.nodes[i].world, po, self.nodes[i].origin, pr, self.rests[i])
+        });
+        if !unchanged {
+            self.paint_changed.push(p.node);
         }
     }
 
@@ -420,6 +444,68 @@ impl Scene {
         self.rests[i] = Rest { rect: rest, origin: Vec2::new(rest.x, rest.y), moving: rest != shown };
         out
     }
+}
+
+#[inline]
+fn rect_bits_eq(a: Rect, b: Rect) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+        && a.h.to_bits() == b.h.to_bits()
+}
+
+#[inline]
+fn vec2_bits_eq(a: Vec2, b: Vec2) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+}
+
+#[inline]
+fn arr4_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+        && a[3].to_bits() == b[3].to_bits()
+}
+
+/// Bit-exact equivalence of every `Scene` field read by paint for a child only visited through an
+/// ancestor cascade (`!own`). Ignores transient `flags` except `ANIMATED | ANCESTOR_ANIMATED` when
+/// `rest.moving` is true (the only flag gate paint checks before reading `Scene::rest`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn same_paint_pose(
+    prev: &Presented,
+    cur: &Presented,
+    pw: Rect,
+    cw: Rect,
+    po: Vec2,
+    co: Vec2,
+    pr: Rest,
+    cr: Rest,
+) -> bool {
+    const ANIM_MASK: u32 = flags::ANIMATED | flags::ANCESTOR_ANIMATED;
+    rect_bits_eq(prev.rect, cur.rect)
+        && rect_bits_eq(pw, cw)
+        && vec2_bits_eq(po, co)
+        && pr.moving == cr.moving
+        && (!cr.moving
+            || (rect_bits_eq(pr.rect, cr.rect)
+                && (prev.flags & ANIM_MASK != 0) == (cur.flags & ANIM_MASK != 0)))
+        && prev.opacity.to_bits() == cur.opacity.to_bits()
+        && vec2_bits_eq(prev.transform.translate, cur.transform.translate)
+        && vec2_bits_eq(prev.transform.scale, cur.transform.scale)
+        && prev.transform.rotate.to_bits() == cur.transform.rotate.to_bits()
+        && vec2_bits_eq(prev.anchor, cur.anchor)
+        && prev.blur.to_bits() == cur.blur.to_bits()
+        && arr4_bits_eq(prev.radius.0, cur.radius.0)
+        && prev.fill.r.to_bits() == cur.fill.r.to_bits()
+        && prev.fill.g.to_bits() == cur.fill.g.to_bits()
+        && prev.fill.b.to_bits() == cur.fill.b.to_bits()
+        && prev.fill.a.to_bits() == cur.fill.a.to_bits()
+        && arr4_bits_eq(prev.mask.inset.0, cur.mask.inset.0)
+        && arr4_bits_eq(prev.mask.feather.0, cur.mask.feather.0)
+        && prev.phase == cur.phase
+        && prev.in_flow == cur.in_flow
+        && prev.draw.to_bits() == cur.draw.to_bits()
 }
 
 #[cfg(test)]

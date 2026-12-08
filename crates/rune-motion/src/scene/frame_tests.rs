@@ -237,3 +237,42 @@ fn exact_rect_preserves_unquantized_shown_rect() {
         assert_eq!(scene.exact_rect(child), None, "scale {scale}: None after unmount");
     }
 }
+
+#[test]
+fn paint_changed_omits_unmoved_children_on_parent_size_only_resize() {
+    let mut scene = Scene::new();
+    let parent = NodeId(1);
+    let fixed = NodeId(2);
+    let grand = NodeId(3);
+    let trailing = NodeId(4);
+    scene.insert(parent, NodeSpec::new(Rect::new(0.0, 0.0, 300.0, 200.0)), Mount::Initial);
+    scene.insert(fixed, NodeSpec::new(Rect::new(10.0, 10.0, 50.0, 20.0)).parent(parent), Mount::Initial);
+    scene.insert(grand, NodeSpec::new(Rect::new(2.0, 2.0, 12.0, 12.0)).parent(fixed), Mount::Initial);
+    scene.insert(trailing, NodeSpec::new(Rect::new(260.0, 10.0, 30.0, 20.0)).parent(parent), Mount::Initial);
+    scene.set_ride_trailing(trailing, true);
+    scene.frame_at(0.0);
+
+    // Width-only resize at same origin (0, 0): `fixed` and `grand` keep bit-identical presented
+    // pose, exact rect, and rest state, so `paint_changed` skips them while `changed` keeps all.
+    scene.land_frame(parent, Rect::new(0.0, 0.0, 301.0, 200.0));
+    scene.frame_at(1.0 / 165.0);
+    assert!(scene.paint_changed().contains(&parent));
+    assert!(!scene.paint_changed().contains(&fixed), "unmoved child omitted from paint_changed");
+    assert!(!scene.paint_changed().contains(&grand), "unmoved grandchild omitted from paint_changed");
+
+    // Child with its own paint-only change IS still reported.
+    scene.land_frame(parent, Rect::new(0.0, 0.0, 302.0, 200.0));
+    scene.set(fixed, prop::FILL, Color::rgba(1.0, 0.0, 0.0, 1.0));
+    scene.frame_at(2.0 / 165.0);
+    assert!(scene.paint_changed().contains(&parent));
+    assert!(scene.paint_changed().contains(&fixed), "own paint_dirty child included");
+    assert!(!scene.paint_changed().contains(&grand), "unchanged grandchild still omitted");
+
+    // Origin shift moves descendants' root-space rects: all children ARE reported.
+    scene.land_frame(parent, Rect::new(1.0, 0.0, 302.0, 200.0));
+    scene.frame_at(3.0 / 165.0);
+    assert!(scene.paint_changed().contains(&parent));
+    assert!(scene.paint_changed().contains(&fixed));
+    assert!(scene.paint_changed().contains(&grand));
+    assert!(scene.paint_changed().contains(&trailing));
+}

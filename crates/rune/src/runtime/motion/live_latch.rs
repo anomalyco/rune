@@ -499,6 +499,36 @@ impl timer_wake::FrameState {
                             text_changed |= scene.contains(node.id);
                         }
                     }
+                    Property::Width | Property::Height => {
+                        let is_height = bound.property == Property::Height;
+                        let sanitize = super::super::commit::live_size::sanitize_live_size;
+                        if enter.is_none() {
+                            let bits = match op {
+                                LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
+                            };
+                            if let Some(v) = sanitize(f32::decode(bits)) {
+                                self.live_size_patches.push(super::super::commit::live_size::LiveSizePatch { id: node.id, is_height, value: v });
+                            }
+                        } else {
+                            let prop = if is_height { P_LIVE_H } else { P_LIVE_W };
+                            let fallback = scene.get(node.id, prop).unwrap_or(if is_height { node.local.h } else { node.local.w });
+                            let valid = match op {
+                                LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } => sanitize(f32::decode(b)).is_some(),
+                                LatchOp::Pulse { active: a, rest: r, .. } => sanitize(f32::decode(a)).is_some() && sanitize(f32::decode(r)).is_some(),
+                            };
+                            if valid {
+                                apply(
+                                    scene, node.id, prop, enter, leave,
+                                    |b| sanitize(f32::decode(b)).unwrap_or(fallback), op,
+                                    |cur, to| cur.is_some_and(|c| to < c),
+                                );
+                                self.live_size_springs = true;
+                                if let Some(v) = scene.get(node.id, prop).and_then(sanitize) {
+                                    self.live_size_patches.push(super::super::commit::live_size::LiveSizePatch { id: node.id, is_height, value: v });
+                                }
+                            }
+                        }
+                    }
                     Property::Rect => {
                         let frame_of = |b| {
                             let [x, y, w, h] = <[f32; 4]>::decode(b);

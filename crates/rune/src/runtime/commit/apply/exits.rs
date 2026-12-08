@@ -421,7 +421,9 @@ pub(super) fn carry_live_bindings(
             if let Some(cold) = nodes[i].cold.get_mut_if_some() {
                 for bound in &mut cold.live {
                     if let Some(previous) = old.live.iter().find(|b| b.property == bound.property && Arc::ptr_eq(&b.source, &bound.source)) {
-                        bound.seen = if tx.commit.lands() { None } else { previous.seen };
+                        // Tweens on layout size clear `seen` so even unseeded contexts (e.g. fitted roots)
+                        // re-apply the current or finished tween value on the upcoming latch pass.
+                        bound.seen = if tx.commit.lands() || (bound.property.is_layout_size() && bound.is_tween()) { None } else { previous.seen };
                         kept.add(bound.property);
                         kept_range |= bound.property == crate::live::Property::RangeValue;
                     }
@@ -446,6 +448,8 @@ pub(super) fn carry_live_bindings(
                         crate::live::Property::IconProgress => { scene.store_mut().remove(old.id, P_ICON_PROGRESS); }
                         crate::live::Property::WidthFrac => { scene.store_mut().remove(old.id, P_W_FRAC); }
                         crate::live::Property::HeightFrac => { scene.store_mut().remove(old.id, P_H_FRAC); }
+                        crate::live::Property::Width => { scene.store_mut().remove(old.id, P_LIVE_W); }
+                        crate::live::Property::Height => { scene.store_mut().remove(old.id, P_LIVE_H); }
                         _ => {}
                     }
                 }

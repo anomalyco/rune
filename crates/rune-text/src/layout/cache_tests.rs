@@ -319,3 +319,58 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
         text.elisions.total_bytes(),
     );
 }
+
+#[test]
+fn single_line_start_ltr_layout_reuses_rc_and_id_across_wider_widths_and_rebreaks_when_needed() {
+    use std::rc::Rc;
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let s = "Short status label";
+    let base = ts.layout_rich(s, &[], style, 1.25, Some(500.0));
+    let base_id = ts.layout_id(&base).expect("layout_id stamped");
+    let adv = base.full_width();
+    assert_eq!(base.len(), 1);
+    assert_eq!(ts.cached_layout_count(), 1);
+
+    let (shaped0, rebroken0) = (ts.shaped, ts.rebroken);
+    for w in [499.0, 450.0, 320.0, adv + 1.0, 700.0] {
+        let got = ts.layout_rich(s, &[], style, 1.25, Some(w));
+        assert!(Rc::ptr_eq(&got, &base), "width {w} should reuse exact Rc<Layout>");
+        assert_eq!(ts.layout_id(&got), Some(base_id), "width {w} should preserve LayoutId");
+        assert_eq!((ts.shaped, ts.rebroken), (shaped0, rebroken0), "width {w} must neither shape nor rebreak");
+    }
+    let unbounded = ts.layout_rich(s, &[], style, 1.25, None);
+    assert!(Rc::ptr_eq(&unbounded, &base), "unbounded None should also reuse single-line layout");
+    assert_eq!(ts.cached_layout_count(), 1, "reusing single-line layout must not grow cache");
+
+    // Narrowing below advance must re-break into multiple lines!
+    let wrapped = ts.layout_rich(s, &[], style, 1.25, Some((adv * 0.5).max(10.0)));
+    assert!(!Rc::ptr_eq(&wrapped, &base));
+    assert!(wrapped.len() > 1, "narrow width must wrap");
+    assert_eq!(ts.rebroken, rebroken0 + 1);
+
+    // Center alignment depends on max_width, so it must NOT reuse across widths.
+    let mut ts_align = TextSystem::default();
+    let c1 = ts_align.layout_aligned(s, &[], style, 1.0, Some(400.0), parley::Alignment::Center);
+    let r0 = ts_align.rebroken;
+    let c2 = ts_align.layout_aligned(s, &[], style, 1.0, Some(300.0), parley::Alignment::Center);
+    assert!(!Rc::ptr_eq(&c1, &c2), "centered text must re-align when max_width changes");
+    assert_eq!(ts_align.rebroken, r0 + 1);
+
+    // RTL start-aligned text anchors to right edge of max_width, so it must NOT reuse across widths.
+    let mut ts_rtl = TextSystem::default();
+    let rtl_text = "مرحبا بالعالم";
+    let r1 = ts_rtl.layout_rich(rtl_text, &[], style, 1.0, Some(400.0));
+    let rr0 = ts_rtl.rebroken;
+    let r2 = ts_rtl.layout_rich(rtl_text, &[], style, 1.0, Some(300.0));
+    assert!(!Rc::ptr_eq(&r1, &r2), "RTL text must re-align when max_width changes");
+    assert_eq!(ts_rtl.rebroken, rr0 + 1);
+
+    // Multi-line text with hard newline does not take the single-line fast path.
+    let mut ts_nl = TextSystem::default();
+    let nl1 = ts_nl.layout_rich("a\nb", &[], style, 1.0, Some(400.0));
+    let nr0 = ts_nl.rebroken;
+    let nl2 = ts_nl.layout_rich("a\nb", &[], style, 1.0, Some(350.0));
+    assert!(!Rc::ptr_eq(&nl1, &nl2));
+    assert_eq!(ts_nl.rebroken, nr0 + 1);
+}

@@ -147,8 +147,6 @@ pub(in crate::runtime) struct InhBaseKey {
     hit_opacity: u32,
     scale: u32,
     group: u32,
-    clip: [u32; 4],
-    paint_clip: [u32; 4],
     mark: u32,
     turn: u32,
     scale_motion: u8,
@@ -165,8 +163,6 @@ impl InhBaseKey {
             hit_opacity: p.hit_opacity.to_bits(),
             scale: p.scale.to_bits(),
             group: p.group.to_bits(),
-            clip: p.clip.map(f32::to_bits),
-            paint_clip: p.paint_clip.map(f32::to_bits),
             mark: p.mark,
             turn: p.turn,
             scale_motion: p.scale_motion as u8,
@@ -222,7 +218,7 @@ pub(super) fn cached_inh_keys(
     } else {
         raw_base
     };
-    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], pcold.group_rect);
+    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], pcold.group_rect, p.clip, p.paint_clip);
     #[cfg(test)]
     debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, i, p, pcold, is_default));
     (full, inh_base)

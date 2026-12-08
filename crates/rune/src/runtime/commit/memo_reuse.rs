@@ -217,6 +217,10 @@ pub(in crate::runtime) struct MemoFlattenCtx<'a> {
     pub(in crate::runtime) next_id: &'a mut u64,
     /// What text, icons and text fields without their own colour draw in (`Cx::foreground`).
     pub(in crate::runtime) foreground: Option<Color>,
+    /// Runtime live clock and frame time for sampling `&Tween<f32>` live size bindings during flatten.
+    pub(in crate::runtime) live_clock: Option<(&'a Arc<()>, f64)>,
+    /// True when the commit lands running motion (`tx.commit.lands()`), so smoothed live sizes snap to target.
+    pub(in crate::runtime) lands: bool,
     /// Set when flattening falls through on an unexpanded `HAS_VIRTUAL` memo placeholder whose
     /// virtual lists `keeps_windows` skipped populating.
     pub(in crate::runtime) missed_virtual_memo: bool,

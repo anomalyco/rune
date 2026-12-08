@@ -316,8 +316,6 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
     use std::hash::Hasher;
     let mut h = rune_motion::Fx::default();
     hash_f32s(&mut h, &[p.opacity, p.paint_opacity, p.hit_opacity, p.scale, p.group]);
-    hash_f32s(&mut h, &p.clip);
-    hash_f32s(&mut h, &p.paint_clip);
     h.write_u32(p.mark);
     h.write_u32(p.turn);
     h.write_u8(p.scale_motion as u8);
@@ -364,7 +362,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         }
     }
     let base = h.finish();
-    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect);
+    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip);
     (full, base)
 }
 
