@@ -102,3 +102,62 @@ fn default_scene_delegate_assigned_only_for_unconfigured_application_window_scen
     ));
     assert!(!should_assign_default_scene_delegate(false, None));
 }
+
+#[test]
+fn ios_auto_prewarm_gate_respects_cpu_only_env_override_and_custom_gpu() {
+    use super::host::should_auto_prewarm;
+    use crate::CpuFirst;
+
+    let cases = [
+        (CpuFirst::Auto, None, false, true),
+        (CpuFirst::Off, None, false, true),
+        (CpuFirst::Only, None, false, false),
+        (CpuFirst::Auto, Some("only"), false, false),
+        (CpuFirst::Off, Some("ONLY"), false, false),
+        (CpuFirst::Only, Some("auto"), false, true),
+        (CpuFirst::Only, Some("off"), false, true),
+        (CpuFirst::Only, Some("0"), false, true),
+        (CpuFirst::Only, Some("bogus"), false, false),
+        (CpuFirst::Auto, Some("bogus"), false, true),
+        (CpuFirst::Auto, None, true, false),
+        (CpuFirst::Off, Some("0"), true, false),
+        (CpuFirst::Only, Some("auto"), true, false),
+    ];
+    for (mode, env, has_gpu, expected) in cases {
+        assert_eq!(
+            should_auto_prewarm(mode, env, has_gpu),
+            expected,
+            "mode={mode:?} env={env:?} has_gpu={has_gpu}"
+        );
+    }
+}
+
+#[test]
+fn ios_auto_prewarm_is_idempotent_after_explicit_prewarm_and_skips_when_cpu_only() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::host::should_auto_prewarm;
+    use crate::CpuFirst;
+
+    let started = OnceLock::new();
+    let count = AtomicUsize::new(0);
+    let trigger = || {
+        started.get_or_init(|| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+    };
+
+    // CPU-only launch never triggers prewarm.
+    if should_auto_prewarm(CpuFirst::Only, None, false) {
+        trigger();
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    // Explicit prewarm followed by App::run auto-prewarm invokes startup once.
+    trigger();
+    if should_auto_prewarm(CpuFirst::Auto, None, false) {
+        trigger();
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}

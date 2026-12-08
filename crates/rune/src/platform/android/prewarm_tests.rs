@@ -295,3 +295,116 @@ fn select_android_prewarm_gpu_rejects_invalid_masks_and_falls_back_to_gl() {
     assert_eq!(picked, Some("gl-ok"));
     assert_eq!(probed, vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]);
 }
+
+#[test]
+fn prewarm_slot_concurrent_begin_start_wins_exactly_once() {
+    let threads = 8;
+    let slot = Arc::new(PrewarmSlot::<Arc<u32>, u32>::new());
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    let wins = Arc::new(AtomicUsize::new(0));
+
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let slot = Arc::clone(&slot);
+            let barrier = Arc::clone(&barrier);
+            let wins = Arc::clone(&wins);
+            std::thread::spawn(move || {
+                barrier.wait();
+                if slot.begin_start() {
+                    wins.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("join starter thread");
+    }
+
+    assert_eq!(wins.load(Ordering::SeqCst), 1, "only one concurrent prewarm call may win");
+    assert!(!slot.begin_start(), "subsequent fast-path call must remain a no-op");
+}
+
+#[test]
+fn prewarm_slot_discard_before_start_prevents_future_begin_start() {
+    let slot: PrewarmSlot<Arc<u32>, u32> = PrewarmSlot::new();
+    slot.discard();
+    assert!(!slot.begin_start(), "discarded idle slot must never start");
+    assert!(!slot.begin_start(), "repeat call after discard must stay false");
+}
+
+#[test]
+fn android_auto_prewarm_gate_respects_cpu_only_env_and_custom_gpu() {
+    use super::prewarm::should_auto_prewarm;
+    use crate::CpuFirst;
+
+    let cases = [
+        (CpuFirst::Auto, None, false, true),
+        (CpuFirst::Off, None, false, true),
+        (CpuFirst::Only, None, false, false),
+        (CpuFirst::Auto, Some("only"), false, false),
+        (CpuFirst::Off, Some("ONLY"), false, false),
+        (CpuFirst::Only, Some("auto"), false, true),
+        (CpuFirst::Only, Some("off"), false, true),
+        (CpuFirst::Only, Some("0"), false, true),
+        (CpuFirst::Only, Some("unrecognized"), false, false),
+        (CpuFirst::Auto, Some("unrecognized"), false, true),
+        (CpuFirst::Auto, None, true, false),
+        (CpuFirst::Off, Some("0"), true, false),
+        (CpuFirst::Only, Some("auto"), true, false),
+    ];
+    for (mode, env, has_gpu, expected) in cases {
+        assert_eq!(
+            should_auto_prewarm(mode, env, has_gpu),
+            expected,
+            "mode={mode:?} env={env:?} has_gpu={has_gpu}"
+        );
+    }
+
+    // Calling `embed::prewarm()` manually before `App::run` keeps worker startup one-shot.
+    let slot: PrewarmSlot<Arc<u32>, u32> = PrewarmSlot::new();
+    let mut started = 0usize;
+    if slot.begin_start() {
+        started += 1;
+    }
+    if should_auto_prewarm(CpuFirst::Auto, None, false) && slot.begin_start() {
+        started += 1;
+    }
+    assert_eq!(started, 1, "App::run auto-prewarm after explicit prewarm must not spawn twice");
+}
+
+#[test]
+fn android_auto_prewarm_specs_gate_handles_empty_cpu_only_mixed_and_env_override() {
+    use super::prewarm::should_auto_prewarm_specs;
+    use crate::windows::{AnyWindowSpec, WindowSpec};
+    use crate::{App, AppSpec, CpuFirst, el};
+
+    let make_spec = || AppSpec::new("Test", (360.0, 640.0), || (), |_, _| el());
+    let win = |key: &str, mode: CpuFirst| -> AnyWindowSpec {
+        WindowSpec::new(key, make_spec()).cpu_first(mode).into()
+    };
+
+    assert!(!should_auto_prewarm_specs(&[], None), "empty specs must skip prewarm");
+    assert!(should_auto_prewarm_specs(&[win("main", CpuFirst::Auto)], None));
+    assert!(should_auto_prewarm_specs(&[win("main", CpuFirst::Off)], None));
+    assert!(!should_auto_prewarm_specs(&[win("main", CpuFirst::Only)], None));
+    assert!(!should_auto_prewarm_specs(
+        &[win("a", CpuFirst::Only), win("b", CpuFirst::Only)],
+        None,
+    ));
+    assert!(should_auto_prewarm_specs(
+        &[win("a", CpuFirst::Only), win("b", CpuFirst::Auto)],
+        None,
+    ));
+    assert!(!should_auto_prewarm_specs(
+        &[win("a", CpuFirst::Auto), win("b", CpuFirst::Off)],
+        Some("only"),
+    ));
+    assert!(should_auto_prewarm_specs(
+        &[win("a", CpuFirst::Only)],
+        Some("0"),
+    ));
+
+    let from_app_only: AnyWindowSpec =
+        WindowSpec::from_app("main", App::new(make_spec()).cpu_first(CpuFirst::Only)).into();
+    assert!(!should_auto_prewarm_specs(&[from_app_only], None));
+}
