@@ -11,7 +11,24 @@
 //!
 //! macOS shows the badge on the Dock icon, for the app as a whole: the sum of its windows'
 //! counts (`NSDockTile.badgeLabel`); the Dock has no progress bar, so progress shows nothing there.
-//! Linux's counterpart, Unity's `LauncherEntry` over D-Bus, isn't built: the calls do nothing.
+//!
+//! Linux emits `com.canonical.Unity.LauncherEntry` `Update(app_uri, properties)` signals on the
+//! session D-Bus (when the `dbus` feature is enabled), supported by GNOME Dash-to-Dock / Ubuntu
+//! Dock, KDE Plasma Task Manager, Cinnamon, and Plank. Counts are summed per resolved
+//! `application://<desktop-id>.desktop` URI, progress selects the highest active priority
+//! (`None < Busy < Paused < Error`, with `Error` also setting `urgent = true`), closing a window
+//! subtracts its contribution, and closing the last window publishes cleared visibility flags.
+//! Call [`set_linux_desktop_id`] to override the desktop entry ID when it differs from
+//! [`crate::set_app_id`], and [`set_linux_multiprocess_aggregation`] to opt into queued-name
+//! cross-process aggregation across separate processes sharing one `.desktop` entry. Without the
+//! `dbus` feature, a desktop ID, or a reachable session bus, Linux calls degrade safely to a no-op.
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+mod dbus;
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod linux;
+#[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
+mod peer;
 
 /// The bar under a window's taskbar button.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,4 +69,47 @@ impl Taskbar {
 
     pub fn count(&self) -> u32 { self.badge.0 }
     pub fn shown_progress(&self) -> TaskbarProgress { self.progress }
+}
+
+/// Overrides the process-wide Linux `.desktop` entry ID used for `com.canonical.Unity.LauncherEntry`
+/// updates (`application://<desktop-id>.desktop`). Accepts bare IDs or names ending in `.desktop`.
+/// Passing an empty or whitespace-only string clears the override so windows fall back to
+/// [`crate::set_app_id`]. Explicit per-window overrides (`App::app_id` / `WindowSpec::app_id`) take
+/// precedence over this value.
+///
+/// No-op on non-Linux platforms or when Rune is built without the `dbus` feature.
+pub fn set_linux_desktop_id(id: impl Into<String>) {
+    let id = id.into();
+    #[cfg(target_os = "linux")]
+    linux::set_desktop_id(&id);
+    #[cfg(not(target_os = "linux"))]
+    let _ = id;
+}
+
+/// Enables (`true`) or disables (`false`, the default) cross-process D-Bus badge aggregation on
+/// Linux for separate processes sharing one `.desktop` entry.
+///
+/// When enabled, processes queue for a deterministic session-bus coordinator name scoped to the
+/// normalized desktop ID. The primary owner aggregates its local windows with remote peers'
+/// reported counts, progress, and urgency, and publishes the combined `LauncherEntry.Update`
+/// signal. If the owner exits or crashes, D-Bus promotes the next queued process automatically and
+/// surviving peers re-report their contributions.
+///
+/// No-op on non-Linux platforms or when Rune is built without the `dbus` feature.
+pub fn set_linux_multiprocess_aggregation(enabled: bool) {
+    #[cfg(target_os = "linux")]
+    linux::set_multiprocess_aggregation(enabled);
+    #[cfg(not(target_os = "linux"))]
+    let _ = enabled;
+}
+
+/// Dispatches `WindowHandle::set_taskbar` to the active desktop platform backend.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub(crate) fn apply_to_window(window: &winit::window::Window, state: Taskbar) {
+    #[cfg(target_os = "windows")]
+    crate::platform::win32::taskbar::set(window, state);
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::dock_badge(window, state.count());
+    #[cfg(target_os = "linux")]
+    linux::set(u64::from(window.id()), state);
 }

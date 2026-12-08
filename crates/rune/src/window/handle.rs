@@ -352,15 +352,13 @@ impl WindowHandle {
             None
         }
     }
-    /// Shows `state` on the window's taskbar button: a progress bar and a count badge (see
-    /// [`crate::Taskbar`]). macOS shows the count on the Dock icon, summed over the app's windows
-    /// (the Dock has no progress bar of its own). Call it on the UI thread.
+    /// Shows `state` on the window's taskbar button or launcher icon (see [`crate::Taskbar`]):
+    /// Windows draws progress and badge per window, macOS sums counts on the Dock icon, and Linux
+    /// aggregates counts, progress, and urgency via `com.canonical.Unity.LauncherEntry`. UI thread.
     pub fn set_taskbar(&self, state: crate::Taskbar) {
-        #[cfg(target_os = "windows")]
-        if let Ok(window) = self.window() { crate::platform::win32::taskbar::set(&window, state); }
-        #[cfg(target_os = "macos")]
-        if let Ok(window) = self.window() { crate::platform::macos::dock_badge(&window, state.count()); }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        if let Ok(window) = self.window() { crate::taskbar::apply_to_window(&window, state); }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let _ = state;
     }
     /// Requests (`true`) or clears (`false`) non-focus-stealing user attention without raising or

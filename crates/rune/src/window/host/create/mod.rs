@@ -403,6 +403,10 @@ impl Host {
         self.idle = true;
         self.app.set_live_visible(visible);
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
+        #[cfg(target_os = "linux")]
+        if let Some(app_id) = self.app_id.as_deref() {
+            crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
+        }
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         self.native_handle.native.concealed.store(false, Ordering::Release);
         #[cfg(target_os = "macos")]
