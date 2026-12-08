@@ -79,6 +79,7 @@ pub(crate) struct HostedWindow {
     pub(super) on_top: bool,
     pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
     pub(super) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
+    pub(super) gpu_frame_sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
     pub(super) on_ready: Option<crate::app::OnWindow>,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) observability: crate::frame::stage::HostObservability,
@@ -160,7 +161,7 @@ impl HostedWindow {
         let (chrome, titlebar, fit_height, resize_anchor, color_scheme) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor, app.color_scheme);
         let (open, keep_running) = (app.open, app.keep_running || secondary);
         let initial_gpu = app.gpu.take().map(Arc::new);
-        let frame_sink = app.frame_sink.take();
+        let (frame_sink, gpu_frame_sink) = (app.frame_sink.take(), app.gpu_frame_sink.take());
         let comp = app.compositor.take();
         let (on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_url, on_open_files) = (
             app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_open_url, app.on_open_files,
@@ -251,6 +252,7 @@ impl HostedWindow {
             on_top,
             initial_gpu,
             frame_sink,
+            gpu_frame_sink,
             on_ready,
             on_frame_encoded,
             observability,
@@ -571,10 +573,8 @@ impl WindowPool {
         self.windows.iter_mut().find_map(|w| w.initial_gpu.take())
     }
 
-    pub(super) fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> {
-        self.capture.and_then(|c| self.windows[c].frame_sink.take())
-            .or_else(|| self.windows.iter_mut().find_map(|w| w.frame_sink.take()))
-    }
+    pub(super) fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> { self.capture.and_then(|c| self.windows[c].frame_sink.take()).or_else(|| self.windows.iter_mut().find_map(|w| w.frame_sink.take())) }
+    pub(super) fn take_gpu_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::GpuFrameSink>> { self.capture.and_then(|c| self.windows[c].gpu_frame_sink.take()).or_else(|| self.windows.iter_mut().find_map(|w| w.gpu_frame_sink.take())) }
 
     pub(super) fn bring_to_front(&mut self, i: usize) {
         self.z.retain(|&j| j != i);

@@ -75,7 +75,7 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
         let mut encoder = state.gpu.device.create_command_encoder(&Default::default());
         state.target.copy(&mut encoder);
         state.gpu.queue.submit([encoder.finish()]);
-        let mut px = state.target.read(&state.gpu.device);
+        let mut px = crate::tooling::record::decode_readback_to_srgb_rgba8(state.target.read(&state.gpu.device), state.target_format, state.alpha.is_none());
         if state.args.chrome_overlay
             && let Some(lights) = rt.headless_chrome_current().traffic_light_rects_in(state.size.0, crate::labels::rtl())
         {

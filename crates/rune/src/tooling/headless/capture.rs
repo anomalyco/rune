@@ -1,7 +1,6 @@
 //! Offscreen readback sink, dynamic capture-target rebinding, and end-of-run summaries for
 //! non-`--desktop` headless runs.
 
-use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
 use crate::tooling::{Args, Ev, Trace};
 
 use super::frame::{FrameShot, HeadlessLoop};
@@ -140,13 +139,18 @@ pub(super) fn resize_capture_target(
     if (new_wp, new_hp) == (state.wp, state.hp) {
         return Ok(());
     }
-    for (shot, px) in state.readback.try_finish(&state.gpu.device)? {
-        sink.deliver(shot, px)?;
+    if let Some(rb) = state.readback.as_mut() {
+        for (shot, px) in rb.try_finish(&state.gpu.device)? {
+            sink.deliver(shot, px)?;
+        }
+    }
+    if let Some(driver) = state.gpu_sink.as_mut() {
+        driver.finish_in_flight(&state.gpu.device)?;
     }
     state.wp = new_wp;
     state.hp = new_hp;
-    state.target = Offscreen::with_format(&state.gpu.device, new_wp, new_hp, state.target_format);
-    state.readback = crate::tooling::record::Readback::new(&state.gpu.device, &state.target, crate::tooling::record::DEPTH);
+    state.target = state.new_target(new_wp, new_hp);
+    state.readback = None;
     state.alpha = win.transparent.then(|| {
         crate::render::surface_alpha::AlphaSurface::new(&state.gpu.device, state.target_format, (new_wp, new_hp))
     });
@@ -167,11 +171,18 @@ pub(super) fn rebind_capture_target(
     fps: f64,
     gate_out: Option<&std::path::PathBuf>,
 ) -> Result<(), String> {
-    for (shot, px) in state.readback.try_finish(&state.gpu.device)? { sink.deliver(shot, px)?; }
+    if let Some(rb) = state.readback.as_mut() {
+        for (shot, px) in rb.try_finish(&state.gpu.device)? { sink.deliver(shot, px)?; }
+    }
+    if let Some(driver) = state.gpu_sink.as_mut() {
+        driver.finish_in_flight(&state.gpu.device)?;
+    } else if let Some(gs) = win.gpu_frame_sink.take() {
+        state.gpu_sink = Some(super::gpu_sink::GpuSinkDriver::try_new(gs, crate::tooling::record::DEPTH)?);
+    }
     let max_dim = state.gpu.device.limits().max_texture_dimension_2d;
     let (new_wp, new_hp) = clamped_dims_px(win.size, scale, max_dim);
-    let new_srgb = win.app.rt().srgb_blend();
-    let new_format = if new_srgb { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
+    let (new_format, new_srgb) = super::gpu_sink::resolve_capture_format(state.requested_gpu_format(), win.app.rt().srgb_blend());
+    win.app.rt_mut().set_srgb_blend(new_srgb);
     state.size = win.size;
     state.wp = new_wp;
     state.hp = new_hp;
@@ -194,8 +205,9 @@ pub(super) fn rebind_capture_target(
     } else {
         state.renderer.attach_text(&mut win.app.rt_mut().text.atlas);
     }
-    state.target = Offscreen::with_format(&state.gpu.device, new_wp, new_hp, new_format);
-    state.readback = crate::tooling::record::Readback::new(&state.gpu.device, &state.target, crate::tooling::record::DEPTH);
+    state.renderer.set_srgb_blend(new_srgb);
+    state.target = state.new_target(new_wp, new_hp);
+    state.readback = None;
     state.alpha = win.transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(&state.gpu.device, new_format, (new_wp, new_hp)));
     if let Some((ov, ui)) = state.overlay.as_mut() {
         *ov = crate::input::keycaps::Overlay::try_new(win.size, scale, args.keys, args.keys_theme, args.pointer)?;
