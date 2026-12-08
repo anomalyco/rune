@@ -94,6 +94,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use wgpu::custom::*;
 
+pub use crate::surface_hdr::EdrMetadata;
 pub(crate) use device::{MetalDevice, Shared};
 
 pub type Obj<P> = Retained<ProtocolObject<P>>;
@@ -201,6 +202,22 @@ fn write_texture_rect_in_place(texture: &wgpu::Texture, x: u32, y: u32, width: u
     let Some(shared) = &tex.shared else { return false };
     if !tex.raw.is_idle(shared) { return false }
     encode::replace_texture_rect(&tex.raw, x, y, width, height, data)
+}
+
+/// Whether Core Animation's `CAEDRMetadata` system tone-mapping metadata is available on this OS
+/// and device (`CAEDRMetadata.isAvailable`).
+pub fn edr_metadata_available() -> bool {
+    surface::edr_metadata_available()
+}
+
+/// Attaches or clears `CAMetalLayer.EDRMetadata` on `surface` for opt-in system tone mapping of
+/// PQ (`Bt2100Pq`) and HLG (`Bt2100Hlg`) frames.
+///
+/// Works on both Rune's native Metal backend and `wgpu`'s Metal backend. Returns `true` when the
+/// metadata was applied or cleared, and `false` when `surface` is not a Metal surface, `metadata`
+/// fails [`EdrMetadata::validate`], or `CAEDRMetadata` is unavailable on the host OS/device.
+pub fn set_edr_metadata(surface: &wgpu::Surface<'_>, metadata: Option<EdrMetadata>) -> bool {
+    surface::set_edr_metadata(surface, metadata.as_ref())
 }
 
 /// The CAMetalLayer a surface of this backend presents into.

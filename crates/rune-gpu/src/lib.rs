@@ -33,6 +33,8 @@ pub mod power;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
 pub mod springs;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod surface_hdr;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
