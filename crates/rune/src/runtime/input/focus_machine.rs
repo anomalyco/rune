@@ -328,6 +328,8 @@ pub(crate) struct KeyboardState {
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
     pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
+    /// Whether an app/window `on_key_up_capture` hook is installed on the matching `RuntimeHooks`.
+    pub(super) has_on_key_up_capture: bool,
     /// The open modals and where focus returns as each closes (`modal_focus`).
     pub(super) modal_focus: crate::runtime::modal_focus::ModalFocus,
     /// Focus when the running commit began, before a new view's focus request applied: what a
@@ -388,6 +390,7 @@ impl KeyboardState {
             held_mods: Default::default(),
             key_modifier_state: Default::default(),
             key_releases: Default::default(),
+            has_on_key_up_capture: false,
             keys_lost: false,
             focus_lost_sent: false,
             focus_lost_dirty: false,
