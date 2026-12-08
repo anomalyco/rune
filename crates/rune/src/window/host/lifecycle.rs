@@ -21,7 +21,7 @@ use crate::window::state::minimize::{HiddenPoll, shell_take_core};
 use super::stepping::FrameMove;
 use crate::window::state::{
     Cover, Found, FrameHoldEffect, FrameHoldEvent, HoldFacts, Life, MinimizeEvent, RestEffect,
-    RestEvent, Reveal, RevealEffect, WakeFacts, WakeWork, hold, rest,
+    RestEvent, Reveal, RevealEffect, WakeFacts, WakeWork, found_for_window, hold, rest,
 };
 use crate::window::surface::{BackoffEvent, Win};
 #[cfg(target_os = "windows")]
