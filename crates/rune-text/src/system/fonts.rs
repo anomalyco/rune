@@ -187,6 +187,7 @@ impl TextSystem {
             fallbacks: system_fonts::Fallbacks::default(),
             system_faces: Default::default(),
             family_aliases: Default::default(),
+            family_stacks: Default::default(),
             installed: Default::default(),
             installed_lists: Default::default(),
             #[cfg(test)]

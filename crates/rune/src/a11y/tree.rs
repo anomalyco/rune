@@ -123,6 +123,7 @@ pub(crate) struct A11yTree {
     changed_scratch: Vec<bool>,
     kept_boxes_scratch: Vec<AkId>,
     sub_stack: Vec<u64>,
+    gauge: cache::A11yGauge,
     #[cfg(test)]
     last_stats: cache::A11yWalkStats,
 }
@@ -156,6 +157,26 @@ impl A11yTree {
         self.changed_scratch.clear(); if self.changed_scratch.capacity() > ch { self.changed_scratch.shrink_to(ch); }
         self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
         self.sub_stack.clear(); if self.sub_stack.capacity() > 32 { self.sub_stack.shrink_to(32); }
+        self.sync_gauge();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
+
+    pub(super) fn sync_gauge(&mut self) {
+        if !procwatch::gauges_enabled() { return; }
+        let sent_table = self.sent.capacity() * std::mem::size_of::<(u64, Sent)>();
+        let sent_nodes: usize = self.sent.values().map(|s| cache::node_heap_bytes(&s.node)).sum();
+        let own = self.scrollers.capacity() * std::mem::size_of::<(usize, Walk)>()
+            + self.sticky_nodes.capacity() * std::mem::size_of::<(usize, [f32; 2])>()
+            + self.long_fields.capacity() * std::mem::size_of::<usize>()
+            + self.stamp_nodes.capacity() * std::mem::size_of::<usize>()
+            + self.live_modal.capacity() * std::mem::size_of::<(u64, ModalLive)>()
+            + self.changed_scratch.capacity()
+            + self.kept_boxes_scratch.capacity() * std::mem::size_of::<AkId>()
+            + self.sub_stack.capacity() * std::mem::size_of::<u64>()
+            + self.name.capacity();
+        self.gauge.set(sent_table + sent_nodes + own + self.cache.heap_bytes());
     }
 
     pub(super) fn is_live_muted(&self, id: AkId) -> bool {
@@ -582,6 +603,7 @@ impl RuntimeCore {
             tree.sub_stack = sub_stack;
             TreeUpdate { nodes: out, tree: full.then(|| self.a11y_info()), tree_id: TreeId::ROOT, focus }
         };
+        if !focus_only && let Some(tree) = self.host.a11y_mut() { tree.sync_gauge(); }
         #[cfg(test)]
         self.a11y_check_sent();
         Some(update)

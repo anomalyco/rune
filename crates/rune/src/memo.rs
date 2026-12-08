@@ -154,6 +154,7 @@ pub(crate) struct MemoCache {
     keep_epoch: u64,
     pub(crate) hits: u64,
     pub(crate) misses: u64,
+    gauges: retention::MemoGauges,
     #[cfg(test)]
     pub(crate) builds: usize,
 }
@@ -165,6 +166,7 @@ impl MemoCache {
         self.flattened_lists.clear();
         self.present_len = 0;
         self.last_since = 0;
+        self.gauges.clear();
     }
 
     pub(crate) fn has_pixels(&self) -> bool {
@@ -196,6 +198,7 @@ impl MemoCache {
         if self.entries.len() < before {
             self.prune_flattened();
             self.flattened_lists.clear();
+            self.sync_gauges();
         }
     }
 }
@@ -552,7 +555,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         let virtual_row = s.virtual_row;
         let entry_id = id.clone();
         let provided = s.provided.clone();
-        s.cache.entries.insert(id, Entry { id: entry_id, version, provided, built, key, reads, nested, pass, cold_since: 0, virtual_row });
+        s.cache.insert_entry(id, Entry { id: entry_id, version, provided, built, key, reads, nested, pass, cold_since: 0, virtual_row });
         el
     })
 }
@@ -727,7 +730,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         let virtual_row = s.virtual_row;
         let entry_id = id.clone();
         let provided = s.provided.clone();
-        s.cache.entries.insert(id, Entry { id: entry_id, version, provided, built, key, reads, nested, pass, cold_since: 0, virtual_row });
+        s.cache.insert_entry(id, Entry { id: entry_id, version, provided, built, key, reads, nested, pass, cold_since: 0, virtual_row });
         el
     })
 }

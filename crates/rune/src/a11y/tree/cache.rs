@@ -5,7 +5,45 @@
 
 use std::hash::{Hash, Hasher};
 
-use accesskit::{NodeId as AkId, Role};
+use accesskit::{Node as AkNode, NodeId as AkId, Role};
+
+pub(super) static A11Y_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.a11y");
+
+/// Per-`A11yTree` lease feeding `rune.runtime.a11y`, defaulting to zero so inactive runtimes stay
+/// uncounted and `A11yTree` retains `#[derive(Default)]`.
+pub(super) struct A11yGauge(procwatch::Lease);
+
+impl Default for A11yGauge {
+    fn default() -> Self {
+        Self(procwatch::Lease::empty(&A11Y_GAUGE))
+    }
+}
+
+impl A11yGauge {
+    #[inline]
+    pub(super) fn set(&mut self, bytes: usize) {
+        self.0.set(bytes);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+}
+
+/// Approximate heap bytes owned by one retained `accesskit::Node`.
+#[inline]
+pub(super) fn node_heap_bytes(node: &AkNode) -> usize {
+    node.children().len().saturating_mul(std::mem::size_of::<AkId>())
+        .saturating_add(node.label().map_or(0, str::len))
+        .saturating_add(node.value().map_or(0, str::len))
+        .saturating_add(node.description().map_or(0, str::len))
+        .saturating_add(node.placeholder().map_or(0, str::len))
+        .saturating_add(node.character_lengths().len())
+        .saturating_add(node.character_positions().map_or(0, |s| s.len() * std::mem::size_of::<f32>()))
+        .saturating_add(node.character_widths().map_or(0, |s| s.len() * std::mem::size_of::<f32>()))
+}
 use rune_motion::NodeId;
 use rustc_hash::{FxHashMap, FxHasher};
 
@@ -225,6 +263,40 @@ impl WalkCache {
             scrollers: &self.prev.scrollers, sticky_nodes: &self.prev.sticky,
             long_fields: &self.long_fields, modal_hidden_live: &self.prev.modal_live,
         }
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        fn vb<T>(v: &[T], cap: usize) -> usize { let _ = v; cap.saturating_mul(std::mem::size_of::<T>()) }
+        fn wb(b: &WalkBuf) -> usize {
+            vb(&b.nodes, b.nodes.capacity())
+                + vb(&b.slots, b.slots.capacity())
+                + vb(&b.kids, b.kids.capacity())
+                + vb(&b.scrollers, b.scrollers.capacity())
+                + vb(&b.sticky, b.sticky.capacity())
+                + vb(&b.modal_live, b.modal_live.capacity())
+        }
+        wb(&self.prev)
+            + wb(&self.next)
+            + vb(&self.long_fields, self.long_fields.capacity())
+            + vb(&self.old, self.old.capacity())
+            + vb(&self.end, self.end.capacity())
+            + vb(&self.own_clean, self.own_clean.capacity())
+            + vb(&self.content_clean, self.content_clean.capacity())
+            + vb(&self.walk_clean, self.walk_clean.capacity())
+            + vb(&self.tail_anc, self.tail_anc.capacity())
+            + vb(&self.geom_hashes, self.geom_hashes.capacity())
+            + vb(&self.node_flags, self.node_flags.capacity())
+            + vb(&self.open, self.open.capacity())
+            + self.by_id.capacity() * std::mem::size_of::<(NodeId, u32)>()
+            + vb(&self.content, self.content.capacity())
+            + vb(&self.own_content, self.own_content.capacity())
+            + vb(&self.content_stack, self.content_stack.capacity())
+            + vb(&self.kids_tmp, self.kids_tmp.capacity())
+            + vb(&self.child_inh, self.child_inh.capacity())
+            + vb(&self.kid_prints, self.kid_prints.capacity())
+            + vb(&self.slot_is_new, self.slot_is_new.capacity())
+            + self.spoken.capacity() * std::mem::size_of::<(usize, Option<String>)>()
+            + self.spoken.values().flatten().map(String::capacity).sum::<usize>()
     }
 
     pub(super) fn rest(&mut self) {

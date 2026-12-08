@@ -45,6 +45,7 @@ fn mask_as_color(m: AtlasGlyph) -> ColorGlyph {
 pub struct GlyphCache {
     entries: HashMap<Key, Entry, std::hash::BuildHasherDefault<rune_motion::Fx>>,
     bytes: usize,
+    gauge: crate::layout::cache::CacheLease,
     frame: u64,
     /// The buffers of an entry whose layout went this frame, for the next new entry to grow
     /// into. A streamed text's new layout replaces its last each commit, and its lines come
@@ -145,6 +146,15 @@ impl Entry {
 }
 
 impl GlyphCache {
+    #[inline]
+    fn sync_gauge(&mut self) {
+        let spare = self.spare.as_ref().map_or(0, Entry::size);
+        self.gauge.set(self.bytes.saturating_add(spare));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
+
     /// Drops `layout`'s entries, so a layout re-broken in place stays at its address
     /// (`Rc::make_mut` moves a value that weak references still point to).
     pub(crate) fn forget(&mut self, layout: &Rc<Layout<Ink>>) {
@@ -156,6 +166,7 @@ impl GlyphCache {
             retire(&mut self.spare, e);
         }
         self.bytes = self.entries.values().map(Entry::size).sum();
+        self.sync_gauge();
     }
 
     /// Drops every entry, for layouts shaped in fonts that no longer apply.
@@ -163,6 +174,7 @@ impl GlyphCache {
         self.entries.clear();
         self.spare = None;
         self.bytes = 0;
+        self.sync_gauge();
     }
 
     /// Drops every entry and frees the cache table and spare buffers (`TextSystem::release_masks`).
@@ -170,6 +182,7 @@ impl GlyphCache {
         self.entries = Default::default();
         self.spare = None;
         self.bytes = 0;
+        self.sync_gauge();
     }
 
     /// Drops the entries whose layout is gone, and the spare one (`TextSystem::rest`).
@@ -181,6 +194,7 @@ impl GlyphCache {
         if self.entries.capacity() > cap {
             self.entries.shrink_to(cap);
         }
+        self.sync_gauge();
     }
 
     /// Drops entries whose layout is gone, then the least recently painted while over budget.
@@ -194,19 +208,19 @@ impl GlyphCache {
         if self.entries.len() != before {
             self.bytes = self.entries.values().map(Entry::size).sum();
         }
-        if self.bytes <= MAX_BYTES && self.entries.len() <= MAX_ENTRIES {
-            return;
-        }
-        let mut order: Vec<(u64, Key)> = self.entries.iter().map(|(k, e)| (e.used, *k)).collect();
-        order.sort_unstable_by_key(|e| e.0);
-        for (_, key) in order {
-            if self.bytes <= MAX_BYTES * 3 / 4 && self.entries.len() <= MAX_ENTRIES * 3 / 4 {
-                break;
+        if self.bytes > MAX_BYTES || self.entries.len() > MAX_ENTRIES {
+            let mut order: Vec<(u64, Key)> = self.entries.iter().map(|(k, e)| (e.used, *k)).collect();
+            order.sort_unstable_by_key(|e| e.0);
+            for (_, key) in order {
+                if self.bytes <= MAX_BYTES * 3 / 4 && self.entries.len() <= MAX_ENTRIES * 3 / 4 {
+                    break;
+                }
+                if let Some(e) = self.entries.remove(&key) {
+                    self.bytes -= e.size();
+                }
             }
-            if let Some(e) = self.entries.remove(&key) {
-                self.bytes -= e.size();
-            }
         }
+        self.sync_gauge();
     }
 
     #[doc(hidden)]
@@ -314,6 +328,7 @@ impl TextSystem {
         self.cluster_scratch = table;
         self.coords_scratch = coords;
         cache.bytes = (cache.bytes + entry.size()).saturating_sub(before);
+        cache.sync_gauge();
         self.glyph_cache = cache;
     }
 

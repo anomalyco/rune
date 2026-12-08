@@ -108,7 +108,7 @@ fn stale_cache_retains_over_three_mib_across_commits_and_trims_on_rest() {
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(440);
     // 120 entries * (451 * 64 + 2048) = 3,709,440 B (~3.54 MiB): exceeds the former 3 MiB cap
-    // while fitting comfortably inside the 4 MiB STALE_BYTES budget.
+    // while fitting comfortably inside the 8 MiB STALE_BYTES budget.
     let entries: Vec<String> = (0..120).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
@@ -292,11 +292,11 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     use super::{STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 4 << 20);
-    assert_eq!(STALE_PARAGRAPH_BYTES, 1 << 20);
-    assert_eq!(STALE_ELISION_BYTES, 512 << 10);
-    assert_eq!(STALE_RUN_BYTES, 512 << 10);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 6 << 20);
+    assert_eq!(STALE_BYTES, 8 << 20);
+    assert_eq!(STALE_PARAGRAPH_BYTES, 2 << 20);
+    assert_eq!(STALE_ELISION_BYTES, 1 << 20);
+    assert_eq!(STALE_RUN_BYTES, 1 << 20);
+    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 12 << 20);
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
@@ -404,4 +404,75 @@ fn layouts_gauge_tracks_active_and_rest_bytes_precisely() {
     if procwatch::gauges_enabled() {
         assert!(super::LAYOUTS_GAUGE.get() >= after_rest as i64);
     }
+}
+
+#[test]
+fn family_stack_cache_reuses_across_misses_and_invalidates_on_change() {
+    use rune_core::tok::Family;
+
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let _ = text.layout_rich("cold sans one", &[], style, 1.0, None);
+    let after_first = text.family_stacks.builds;
+    assert_eq!(after_first, 1);
+
+    // Distinct texts with the same family reuse the cached stack without rebuilding.
+    let _ = text.layout_rich("cold sans two", &[], style, 1.0, None);
+    let _ = text.layout_rich("cold sans three", &[], style, 1.0, None);
+    assert_eq!(text.family_stacks.builds, after_first);
+
+    // First mono miss builds the mono stack once; subsequent mono misses reuse it.
+    let mono_style = style.family(Family::Mono);
+    let _ = text.layout_rich("cold mono one", &[], mono_style, 1.0, None);
+    let after_mono = text.family_stacks.builds;
+    assert_eq!(after_mono, after_first + 1);
+    let _ = text.layout_rich("cold mono two", &[], mono_style, 1.0, None);
+    assert_eq!(text.family_stacks.builds, after_mono);
+
+    // Mutating symbol_families invalidates and rebuilds on the next miss.
+    text.symbol_families.push("TestSymbolFallback");
+    let _ = text.layout_rich("cold sans four", &[], style, 1.0, None);
+    assert_eq!(text.family_stacks.builds, after_mono + 1);
+
+    // rest() drops cached stacks so idle rest holds zero extra bytes.
+    let before_rest = text.family_stacks.builds;
+    text.rest();
+    let _ = text.layout_rich("cold sans five", &[], style, 1.0, None);
+    assert_eq!(text.family_stacks.builds, before_rest + 1);
+}
+
+#[test]
+fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_slots() {
+    static ANIM_ICON: crate::Icon = crate::Icon {
+        name: "test-spin",
+        view: 24.0,
+        body: r#"<rect x="4" y="4" width="16" height="16"><animate attributeName="opacity" values="0.2;1;0.2" dur="1s" repeatCount="indefinite"/></rect>"#,
+    };
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    assert_eq!(text.glyph_cache.gauge_bytes(), 0);
+    assert_eq!(text.tabular.gauge_bytes(), 0);
+    assert_eq!(text.color_icons.gauge_bytes(), 0);
+    assert_eq!(text.animated_icons.gauge_bytes(), 0);
+
+    let layout = text.layout_rich("cached glyph replay", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(text.glyph_cache.gauge_bytes() > 0);
+    if procwatch::gauges_enabled() {
+        assert!(super::CACHES_GAUGE.get() >= text.glyph_cache.gauge_bytes() as i64);
+    }
+
+    // Place an animated icon slot and verify rest() trims it once unused on the next frame.
+    let _ = text.icon_kind(&ANIM_ICON);
+    let _ = text.animated_icon_quad(&ANIM_ICON, (24, 24.0), [0.0, 0.0], crate::Facing::Upright, 0.0, 0.0, 1);
+    assert_eq!(text.animated_icons.slot_count(), 1);
+    let anim_before = text.animated_icons.gauge_bytes();
+    assert!(anim_before > 0);
+
+    text.begin_frame();
+    text.rest();
+    assert_eq!(text.animated_icons.slot_count(), 0, "rest() drops unused animated icon slots");
+    assert!(text.animated_icons.gauge_bytes() < anim_before, "animated icon gauge shrinks after rest()");
+    assert!(text.has_animated_icons(), "compiled plan stays cached for IconKind classification");
 }

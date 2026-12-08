@@ -111,37 +111,52 @@ pub(crate) struct AnimatedIcons {
     scratch_overrides: Vec<NodeOverrides>,
     scratch_scopes: Vec<RenderScope>,
     has_any: bool,
+    gauge: crate::layout::cache::CacheLease,
     #[cfg(test)]
     rasterizations: usize,
 }
 
 impl AnimatedIcons {
     #[inline]
-    pub(crate) fn has_any(&self) -> bool {
-        self.has_any
+    fn sync_gauge(&mut self) {
+        let scratch = self.scratch_cov.capacity() + self.scratch_probe_cov.capacity() + self.scratch_buf.capacity() + self.scratch_layers.bytes();
+        self.gauge.set(self.plan_bytes.saturating_add(self.cov_bytes).saturating_add(scratch));
     }
 
-    /// Frees cached double-buffered atlas slots and coverage buffers while keeping compiled
-    /// animation plans so icons are classified and compiled only once.
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
+
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize { self.slots.len() }
+
+    #[inline]
+    pub(crate) fn has_any(&self) -> bool { self.has_any }
+
+    /// Frees cached double-buffered atlas slots and coverage buffers while keeping compiled plans.
     pub(crate) fn release_slots(&mut self) {
-        self.slots = FxMap::default();
-        self.cov_bytes = 0;
-        self.scratch_cov = Vec::new();
-        self.scratch_probe_cov = Vec::new();
-        self.scratch_buf = Vec::new();
+        (self.slots, self.cov_bytes) = (FxMap::default(), 0);
+        (self.scratch_cov, self.scratch_probe_cov, self.scratch_buf) = (Vec::new(), Vec::new(), Vec::new());
+        self.scratch_layers.trim();
+        self.sync_gauge();
+    }
+
+    /// Evicts unused slots (and speculative probed frames at full rest) and drops peak scratch.
+    pub(crate) fn trim(&mut self, keep_held: bool) {
+        self.cov_bytes = slot::trim_slots(&mut self.slots, keep_held);
+        (self.scratch_cov, self.scratch_probe_cov, self.scratch_buf) = (Vec::new(), Vec::new(), Vec::new());
+        self.scratch_layers.trim();
+        (self.scratch_overrides, self.scratch_scopes) = (Vec::new(), Vec::new());
+        self.sync_gauge();
     }
 
     pub(crate) fn begin_frame(&mut self) {
-        if !self.has_any {
-            return;
-        }
+        if !self.has_any { return; }
         if self.cov_bytes > COVERAGE_BUDGET || self.slots.len() > MAX_SLOTS {
             self.slots.retain(|_, e| e.used);
             self.cov_bytes = self.slots.values().map(SlotEntry::decoded_bytes).sum();
+            self.sync_gauge();
         }
-        for e in self.slots.values_mut() {
-            e.used = false;
-        }
+        for e in self.slots.values_mut() { e.used = false; }
     }
 
     /// Registers a compiled monochrome animation for `icon_ptr`, returning `true` if accepted
@@ -158,6 +173,7 @@ impl AnimatedIcons {
         self.plan_bytes = self.plan_bytes.saturating_sub(old_bytes) + new_bytes;
         self.plans.insert(icon_ptr, plan);
         self.has_any = true;
+        self.sync_gauge();
         true
     }
 
@@ -278,6 +294,7 @@ impl AnimatedIcons {
                 }
             }
         }
+        self.sync_gauge();
         self.slots.len() + extra_entries <= MAX_SLOTS && self.cov_bytes + extra_bytes <= COVERAGE_BUDGET
     }
 
@@ -329,6 +346,7 @@ impl AnimatedIcons {
                 }
             }
         }
+        self.sync_gauge();
     }
 
     /// Evaluates `icon_ptr`'s compiled AST at `(t, sample_t, hold_end)` into `self.scratch_cov`,
@@ -794,6 +812,7 @@ impl AnimatedIcons {
             entry.last_cov.resize(self.scratch_cov.len(), 0);
         }
         entry.last_cov.copy_from_slice(&self.scratch_cov);
+        self.sync_gauge();
         Some(())
     }
 }

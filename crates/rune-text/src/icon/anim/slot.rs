@@ -110,6 +110,25 @@ impl SlotEntry {
     }
 }
 
+/// Drops animated icon slots unused in the last frame, drops speculative probed `next` frames
+/// at full rest (`!keep_held`), shrinks the slot table, and returns the updated `cov_bytes` total.
+pub(super) fn trim_slots<S: std::hash::BuildHasher>(
+    slots: &mut std::collections::HashMap<SlotKey, SlotEntry, S>,
+    keep_held: bool,
+) -> usize {
+    slots.retain(|_, e| e.used);
+    if !keep_held {
+        for e in slots.values_mut() {
+            e.next = None;
+        }
+    }
+    let cap = slots.len().saturating_mul(2).max(16);
+    if slots.capacity() > cap {
+        slots.shrink_to(cap);
+    }
+    slots.values().map(SlotEntry::decoded_bytes).sum()
+}
+
 pub(super) fn touch_entry_slots(atlas: &mut Atlas, slots: &[Option<(AtlasGlyph, u64)>; 2]) {
     for &(slot, epoch) in slots.iter().flatten() {
         if atlas.page_gen(slot.page) == epoch {

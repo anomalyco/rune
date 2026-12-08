@@ -59,11 +59,16 @@ impl FamilyAliases {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    /// Number of recorded aliases; strictly monotonic because aliases are insert-only.
+    pub(crate) fn len(&self) -> usize {
         match &self.inner {
-            FamilyAliasesInner::Private(map) => map.is_empty(),
-            FamilyAliasesInner::Shared(shared) => shared.count.load(Ordering::Acquire) == 0,
+            FamilyAliasesInner::Private(map) => map.len(),
+            FamilyAliasesInner::Shared(shared) => shared.count.load(Ordering::Acquire),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     #[cfg(test)]

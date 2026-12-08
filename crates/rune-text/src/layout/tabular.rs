@@ -243,12 +243,14 @@ pub(crate) struct TabularCache {
     entries: HashMap<TabularKey, CacheEntry>,
     bytes: usize,
     tick: u64,
+    gauge: crate::layout::cache::CacheLease,
 }
 
 impl TabularCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
+        self.gauge.set(0);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -257,6 +259,11 @@ impl TabularCache {
 
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
     }
 
     fn bump_tick(&mut self) -> u64 {
@@ -272,6 +279,7 @@ impl TabularCache {
         }
         self.bytes = self.bytes.saturating_add(added);
         self.evict_if_over();
+        self.gauge.set(self.bytes);
     }
 
     fn evict_if_over(&mut self) {

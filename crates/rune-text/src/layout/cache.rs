@@ -7,6 +7,30 @@ use rune_core::HashMap;
 use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
 
 static LAYOUTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.layouts");
+pub(crate) static CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.caches");
+
+/// Per-cache lease feeding `rune.text.caches`, defaulting to zero bytes so owners can keep
+/// `#[derive(Default)]` and sum across multiple `TextSystem` instances without overwriting.
+pub(crate) struct CacheLease(procwatch::Lease);
+
+impl Default for CacheLease {
+    fn default() -> Self {
+        Self(procwatch::Lease::empty(&CACHES_GAUGE))
+    }
+}
+
+impl CacheLease {
+    #[inline]
+    pub(crate) fn set(&mut self, bytes: usize) {
+        self.0.set(bytes);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+}
 
 /// Shaped text by hash, tracking the running sum of [`Entry::cost`] across every mutation so
 /// [`evict_to`] can skip scanning buckets while the whole cache fits inside its byte budget.
@@ -220,16 +244,18 @@ const LAYOUT_BASE: usize = 2048;
 
 /// Heap bytes of `layouts` kept after the commits that used them, so a view shown again after a
 /// while (an inactive tab or a list returned to from a grid someone browsed) doesn't reshape:
-/// about 1,500 short labels or 130 long paragraphs. Live entries used in the current and previous
-/// commits are never evicted regardless of budget; `TextSystem::rest` trims stale layouts when the
-/// window idles.
-pub(crate) const STALE_BYTES: usize = 4 << 20;
+/// a single dense active tab can hold ~4.5 MiB of shaped layouts, which exceeded the previous
+/// 4 MiB cap and triggered full reshape thrash on tab switches. 8 MiB (12 MiB combined across all
+/// four active stale caches) keeps recent views warm while active; live entries used in the
+/// current and previous commits are never evicted regardless of budget, and `TextSystem::rest`
+/// still evicts every stale entry to 0 when the window idles.
+pub(crate) const STALE_BYTES: usize = 8 << 20;
 /// Stale byte budget for by-paragraph editor layouts (`TextSystem::paragraphs`).
-pub(crate) const STALE_PARAGRAPH_BYTES: usize = 1 << 20;
+pub(crate) const STALE_PARAGRAPH_BYTES: usize = 2 << 20;
 /// Stale byte budget for middle/tail-elided single-line labels (`TextSystem::elisions`).
-pub(crate) const STALE_ELISION_BYTES: usize = 512 << 10;
+pub(crate) const STALE_ELISION_BYTES: usize = 1 << 20;
 /// Stale byte budget for inline `RunLayout` entries (`TextSystem::runs`).
-pub(crate) const STALE_RUN_BYTES: usize = 512 << 10;
+pub(crate) const STALE_RUN_BYTES: usize = 1 << 20;
 
 /// Drops what `cache` hasn't used in the last two commits once it outgrows `budget` bytes,
 /// least recently used first. A view's layouts all share the commit it was last shown in, so
@@ -392,7 +418,9 @@ impl TextSystem {
         shrink_map(&mut self.color_glyphs, 16);
         shrink_vec(&mut self.color_pixels, 16);
         shrink_vec(&mut self.color_used, 16);
+        self.family_stacks.clear();
         self.color_icons.trim();
+        self.animated_icons.trim(keep_held);
         self.glyph_cache.drop_orphans();
         crate::measure::rest();
     }

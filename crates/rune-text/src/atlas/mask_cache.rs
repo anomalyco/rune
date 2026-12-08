@@ -111,6 +111,7 @@ pub struct MaskCache {
     data: Vec<u8>,
     /// It holds colour glyphs, so a colour font's lookups are worth naming it.
     color: bool,
+    _gauge: crate::layout::cache::CacheLease,
 }
 
 impl MaskCache {
@@ -157,7 +158,14 @@ fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
         at = at.checked_add(entry.len())?;
     }
     let color = entries.values().any(|e| e.color);
-    (at == data.len()).then_some(MaskCache { entries, data, color })
+    if at != data.len() {
+        return None;
+    }
+    let mut gauge = crate::layout::cache::CacheLease::default();
+    let held = entries.capacity().saturating_mul(std::mem::size_of::<(StableKey, Entry)>())
+        .saturating_add(data.capacity());
+    gauge.set(held);
+    Some(MaskCache { entries, data, color, _gauge: gauge })
 }
 
 /// The masks offered for the text systems made from now on, and those already running.

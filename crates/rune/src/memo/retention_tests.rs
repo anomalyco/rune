@@ -487,3 +487,66 @@ fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
     assert!(!cache.entries.contains_key("tip-heavy"), "memo with oversized TextCold tooltip dropped");
     assert!(tip_weak.upgrade().is_none(), "oversized TextCold memo actually released");
 }
+
+#[test]
+fn memo_live_and_cold_gauges_track_lifecycle() {
+    use super::retention::{MEMO_COLD_GAUGE, MEMO_LIVE_GAUGE};
+    let enter_cache = |cache: MemoCache| {
+        enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            None,
+            LayoutRects::default(),
+        )
+    };
+    let mut cache = MemoCache::default();
+    assert_eq!(cache.gauges.live_bytes(), 0);
+    assert_eq!(cache.gauges.cold_bytes(), 0);
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("tab-a", 0u32, || text("hello memo gauge")));
+    cache = g.finish().0;
+    assert!(cache.gauges.live_bytes() > 0);
+    assert_eq!(cache.gauges.cold_bytes(), 0);
+
+    cache.keep_since(since);
+    let live_a = cache.gauges.live_bytes();
+    assert!(live_a > 0);
+    assert_eq!(cache.gauges.cold_bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert!(MEMO_LIVE_GAUGE.get() >= live_a as i64);
+    }
+
+    // Switch to tab-b: tab-a moves from live to cold.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("tab-b", 0u32, || text("active tab")));
+    cache = g.finish().0;
+    cache.keep_since(since);
+    assert!(cache.gauges.live_bytes() > 0);
+    assert_eq!(cache.gauges.cold_bytes(), live_a);
+    assert_eq!(cache.cold_bytes() as usize, cache.gauges.cold_bytes());
+    if procwatch::gauges_enabled() {
+        assert!(MEMO_COLD_GAUGE.get() >= live_a as i64);
+    }
+
+    // rest() flushes cold entries to 0 while keeping live entries counted.
+    let live_b = cache.gauges.live_bytes();
+    cache.rest();
+    assert_eq!(cache.gauges.live_bytes(), live_b);
+    assert_eq!(cache.gauges.cold_bytes(), 0);
+
+    // clear() zeroes both gauges.
+    cache.clear();
+    assert_eq!(cache.gauges.live_bytes(), 0);
+    assert_eq!(cache.gauges.cold_bytes(), 0);
+}
