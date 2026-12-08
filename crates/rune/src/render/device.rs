@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod policy;
 pub use policy::{
-    prewarm_gpu, prewarm_gpu_on, set_gpu_limits, set_gpu_memory_policy, set_gpu_power_preference,
+    prewarm_gpu, prewarm_gpu_on, set_gpu_experimental_features, set_gpu_limits,
+    set_gpu_memory_policy, set_gpu_power_preference,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use policy::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
@@ -364,14 +365,14 @@ impl Gpu {
         let optional_features = optional_features | wgpu::Features::PASSTHROUGH_SHADERS;
         #[cfg(any(target_os = "android", target_os = "linux"))]
         let optional_features = optional_features | wgpu::Features::PIPELINE_CACHE;
-        let required_features = adapter.features() & optional_features;
+        let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), optional_features);
         let adapter_limits = adapter.limits();
         let required_limits = Self::required_device_limits_for(&adapter_limits, required_features);
         let made = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rune"),
             required_features,
             required_limits,
-            experimental_features: Default::default(),
+            experimental_features,
             // Defaults to `MemoryUsage` (4..16 MiB device, 4..8 MiB host blocks via `Manual`,
             // tighter than wgpu's 8..64 MiB / 4..32 MiB preset and `Performance`'s 128..256 MiB /
             // 64..128 MiB blocks). Callers can override at startup via `App::gpu_memory_policy`

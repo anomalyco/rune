@@ -10,6 +10,7 @@ pub mod configure;
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod dx12_compiler;
+pub mod experimental;
 pub mod fallback;
 pub mod health;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]

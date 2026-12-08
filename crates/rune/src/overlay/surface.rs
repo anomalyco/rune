@@ -276,7 +276,7 @@ impl OverlayCore {
             self.gpu_pool.borrow().upgrade()
                 .filter(|gpu| !gpu.is_lost())
                 .or_else(crate::render::live_surface_gpu)
-                .filter(|gpu| gpu.device.features().contains(features & gpu.adapter.features()))
+                .filter(|gpu| gpu.device.features().contains(crate::gpu::experimental::filter(features) & gpu.adapter.features()))
                 .map(|gpu| (gpu, true))
         });
         let reused = pooled.and_then(|(gpu, translucent)| make(&gpu.instance).filter(|s| crate::render::translucency::serves(&gpu, s, features, translucent)).map(|s| (gpu, s)));

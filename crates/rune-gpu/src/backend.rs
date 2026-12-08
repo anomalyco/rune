@@ -209,14 +209,25 @@ pub fn free_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
 static MISSING: std::sync::Mutex<wgpu::Features> = std::sync::Mutex::new(wgpu::Features::empty());
 
+/// Requested features absent from `native`, ignoring experimental bits unless opted in.
+#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+fn missing_for_native(
+    wanted: wgpu::Features,
+    native: wgpu::Features,
+    experimental: wgpu::ExperimentalFeatures,
+) -> wgpu::Features {
+    crate::experimental::filter_with(wanted, experimental) - native
+}
+
 /// Whether a GPU for a compositor that wants `wanted` draws with wgpu instead of the native
 /// backend: only when the native backend is the default, neither the app nor the environment
-/// asked for it, and it lacks one of `wanted`'s features. Says so once.
+/// asked for it, and it lacks one of `wanted`'s effective (experimental-filtered) features.
+/// Says so once.
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
 pub fn wgpu_for(wanted: wgpu::Features) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
-        let missing = wanted - crate::metal::FEATURES;
+        let missing = missing_for_native(wanted, crate::metal::FEATURES, crate::experimental::current());
         if !missing.is_empty() && DEFAULT == GpuBackend::Metal && defaulted(env().as_deref(), chosen()) {
             *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -511,5 +522,21 @@ mod tests {
             assert_eq!(item.1, DiagnosticSeverity::Degraded);
             assert_eq!(item.3, None);
         }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn missing_for_native_ignores_experimental_bits_unless_opted_in() {
+        let native = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::IMMEDIATES;
+        let ray = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        let line = wgpu::Features::POLYGON_MODE_LINE;
+        let disabled = wgpu::ExperimentalFeatures::disabled();
+        // SAFETY: Pure bitmask test; no GPU device or experimental operation is invoked.
+        let enabled = unsafe { wgpu::ExperimentalFeatures::enabled() };
+
+        assert_eq!(super::missing_for_native(ray, native, disabled), wgpu::Features::empty());
+        assert_eq!(super::missing_for_native(ray | line, native, disabled), line);
+        assert_eq!(super::missing_for_native(ray, native, enabled), ray);
+        assert_eq!(super::missing_for_native(ray | line, native, enabled), ray | line);
     }
 }
