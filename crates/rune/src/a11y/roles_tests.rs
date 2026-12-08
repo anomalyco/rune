@@ -161,3 +161,141 @@ fn canonical_table_preserves_web_and_warning_projections() {
     assert_eq!(focus_role(Role::Image), "img");
     assert_eq!(focus_role(Role::List), "group");
 }
+
+#[test]
+fn separator_role_mapping_keeps_interactive_labelled_or_keyed_and_omits_bare() {
+    for role_name in ["separator", "sidebar-grip"] {
+        assert_eq!(map(role_name, &cx()), None, "bare {role_name} is decorative");
+        assert_eq!(map(role_name, &RoleCtx { labelled: true, ..cx() }), Some(Role::Splitter));
+        assert_eq!(map(role_name, &RoleCtx { keyed: true, ..cx() }), Some(Role::Splitter));
+        assert_eq!(map(role_name, &RoleCtx { pressable: true, ..cx() }), Some(Role::Splitter));
+        assert_eq!(map(role_name, &RoleCtx { focusable: true, ..cx() }), Some(Role::Splitter));
+        assert_eq!(
+            map(role_name, &RoleCtx { pressable: true, focusable: true, labelled: true, keyed: true, ..cx() }),
+            Some(Role::Splitter),
+        );
+    }
+    assert!(!ordered_set_item_in(Role::Splitter, Role::List));
+}
+
+#[test]
+fn separator_nodes_in_accesskit_tree_cover_static_interactive_and_excluded_cases() {
+    use accesskit::{Action as Ak, Orientation as AkOrientation};
+    use crate::{Cx, El, Env, Orientation, Runtime, col, el, text};
+    use super::super::tests_support::{actions, ak_node, find};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(320.0, 260.0)
+            // Non-pressable labelled + keyed static separator (repro from #4351).
+            .child(el().key("unread-divider").role("separator").label("New messages").size(300.0, 1.0))
+            // Non-pressable labelled unkeyed static separator with explicit horizontal orientation.
+            .child(el().role("separator").label("Yesterday").orientation(Orientation::Horizontal).size(300.0, 1.0))
+            // Non-pressable unlabelled keyed static separator with explicit vertical orientation.
+            .child(el().key("rail-divider").role("separator").orientation(Orientation::Vertical).size(1.0, 40.0))
+            // Purely decorative unlabelled unkeyed hairlines (must stay omitted).
+            .child(el().role("separator").size(300.0, 1.0))
+            .child(el().role("separator").label("   ").size(300.0, 1.0))
+            // Explicitly hidden labelled + keyed separator (must stay omitted).
+            .child(el().key("hidden-divider").role("separator").label("Hidden").a11y_hidden().size(300.0, 1.0))
+            // Interactive pressable + focusable splitter (unchanged behavior).
+            .child(
+                el().key("pane-splitter")
+                    .role("separator")
+                    .label("Resize panes")
+                    .orientation(Orientation::Vertical)
+                    .range_value(240.0, 120.0, 480.0)
+                    .range_step(8.0)
+                    .focusable(true)
+                    .on_press(|_: &mut ()| {})
+                    .on_step(|_: &mut (), _, _| {})
+                    .size(6.0, 120.0),
+            )
+            // Keyboard-only focusable separator without key, label, or press handler.
+            .child(el().role("separator").focusable(true).size(6.0, 40.0))
+            // Static separator inside an ordered list does not affect sibling item numbering.
+            .child(
+                col()
+                    .key("messages")
+                    .role("list")
+                    .size(300.0, 80.0)
+                    .child(el().key("msg-1").role("listitem").size(300.0, 20.0).child(text("First")))
+                    .child(el().key("msg-sep").role("separator").label("Today").size(300.0, 1.0))
+                    .child(el().key("msg-2").role("listitem").size(300.0, 20.0).child(text("Second"))),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_tree();
+    let splitters: Vec<_> = tree.nodes.iter().map(|(_, n)| n).filter(|n| n.role() == Role::Splitter).collect();
+    assert_eq!(splitters.len(), 6, "bare hairlines and a11y_hidden separator must be omitted");
+
+    let (_, unread) = ak_node(&tree, "unread-divider");
+    assert_eq!(unread.role(), Role::Splitter);
+    assert_eq!(unread.label(), Some("New messages"));
+    assert_eq!(unread.orientation(), None);
+    assert!(!unread.supports_action(Ak::Focus));
+    assert!(!unread.supports_action(Ak::Click));
+
+    let unkeyed_labelled = splitters
+        .iter()
+        .find(|n| n.author_id().is_none() && n.label() == Some("Yesterday"))
+        .expect("unkeyed labelled separator present");
+    assert_eq!(unkeyed_labelled.orientation(), Some(AkOrientation::Horizontal));
+    assert!(!unkeyed_labelled.supports_action(Ak::Focus));
+    assert!(!unkeyed_labelled.supports_action(Ak::Click));
+
+    let (_, rail) = ak_node(&tree, "rail-divider");
+    assert_eq!(rail.role(), Role::Splitter);
+    assert_eq!(rail.label(), None);
+    assert_eq!(rail.orientation(), Some(AkOrientation::Vertical));
+    assert!(!rail.supports_action(Ak::Focus));
+    assert!(!rail.supports_action(Ak::Click));
+
+    assert!(tree.nodes.iter().all(|(_, n)| n.author_id() != Some("hidden-divider")));
+
+    let (_, interactive) = ak_node(&tree, "pane-splitter");
+    assert_eq!(interactive.role(), Role::Splitter);
+    assert_eq!(interactive.label(), Some("Resize panes"));
+    assert_eq!(interactive.orientation(), Some(AkOrientation::Vertical));
+    assert_eq!(interactive.numeric_value(), Some(240.0));
+    assert_eq!(interactive.min_numeric_value(), Some(120.0));
+    assert_eq!(interactive.max_numeric_value(), Some(480.0));
+    assert_eq!(interactive.numeric_value_step(), Some(8.0));
+    assert!(interactive.supports_action(Ak::Focus));
+    assert!(interactive.supports_action(Ak::Click));
+    assert!(interactive.supports_action(Ak::Increment));
+    assert!(interactive.supports_action(Ak::Decrement));
+    assert!(interactive.supports_action(Ak::SetValue));
+
+    let focus_only = splitters
+        .iter()
+        .find(|n| n.author_id().is_none() && n.label().is_none())
+        .expect("bare focusable separator stays Role::Splitter instead of Role::Group");
+    assert!(focus_only.supports_action(Ak::Focus));
+    assert!(!focus_only.supports_action(Ak::Click));
+
+    let (_, msg_sep) = ak_node(&tree, "msg-sep");
+    assert_eq!(msg_sep.role(), Role::Splitter);
+    assert_eq!(msg_sep.label(), Some("Today"));
+    assert_eq!(msg_sep.position_in_set(), None);
+    assert_eq!(ak_node(&tree, "messages").1.children().len(), 3);
+    assert!(!ordered_set_item_in(msg_sep.role(), ak_node(&tree, "messages").1.role()));
+
+    let dump = rt.accessibility_json();
+    let unread_json = find(&dump, "unread-divider").expect("unread-divider in JSON");
+    assert_eq!(unread_json["role"], "splitter");
+    assert_eq!(unread_json["name"], "New messages");
+    assert!(actions(unread_json).is_empty());
+
+    let rail_json = find(&dump, "rail-divider").expect("rail-divider in JSON");
+    assert_eq!(rail_json["role"], "splitter");
+    assert!(rail_json["name"].is_null());
+    assert_eq!(rail_json["orientation"], "vertical");
+    assert!(actions(rail_json).is_empty());
+
+    assert!(find(&dump, "hidden-divider").is_none());
+}
