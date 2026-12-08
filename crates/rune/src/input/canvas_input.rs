@@ -5,6 +5,16 @@ use std::rc::Rc;
 
 use crate::{El, KeyEvent, Mods, Tx};
 
+/// Per-call wheel routing override requested inside an [`El::on_wheel`] handler via
+/// [`Tx::forward_wheel_to`] or [`Tx::release_wheel_owner`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WheelRoute {
+    /// Hand the current wheel event and gesture ownership to the nearest-scope viewport named here.
+    ForwardTo(String),
+    /// Drop `WheelOwner::Handler` and re-dispatch against the live hit chain under the pointer.
+    Release,
+}
+
 /// Where a wheel or trackpad gesture is. A mouse wheel, which reports no phases, is always
 /// `Moved`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -278,7 +288,9 @@ impl El {
     /// first, bubbling through every ancestor past scroll views as a DOM `wheel` event does.
     /// Once a handler takes a gesture's delta it gets the rest of that gesture, its momentum
     /// included, wherever the pointer goes, until it declines or the gesture ends (or modifiers
-    /// change on an unphased wheel).
+    /// change on an unphased wheel). Call [`Tx::forward_wheel_to`] to hand the event and gesture
+    /// ownership to a named scroll viewport, or [`Tx::release_wheel_owner`] to drop ownership and
+    /// re-dispatch against the live hit chain under the pointer (including siblings and overlays).
     ///
     /// A canvas pans with plain deltas and zooms with ⌘ (`mods.cmd`) or pinch
     /// ([`El::on_magnify`]). Touchpad pinches arrive as phased magnify events on macOS and
