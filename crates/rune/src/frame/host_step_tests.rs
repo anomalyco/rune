@@ -594,7 +594,7 @@ fn post_step_surface_usage_upgrade_presents_even_after_other_reacquires() {
     assert_eq!(run(&mut host), Outcome::Presented);
     let log = host.events();
     assert!(log.iter().any(|e| e == "prepare_reacquire:SurfaceUsage:true"));
-    assert!(log.iter().any(|e| e == "submit_and_present"));
+    assert!(log.iter().any(|e| e == "submit_and_present:5"));
     assert_eq!(log.iter().filter(|e| e.starts_with("drop_drawable:")).count(), 4);
 }
 
