@@ -200,3 +200,323 @@ fn pair_and_combine_phase_keep_matching_wrap_branch() {
     let expected_q = (f64::from(a.0) - a.1) + (f64::from(b.0) - b.1);
     assert!(((f64::from(cr) - ce) - expected_q).abs() <= 1.0 / 128.0 + 1e-9);
 }
+
+/// Exact `1.8×` tail-identity reproduction from anomalyco/rune#4516 (reported by `@wanwanhhh`).
+#[test]
+fn pinned_reflow_preserves_glyphs_when_the_tail_changes() {
+    const REFLOW: f32 = 8.375;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Tail { Same, Replaced, Appended, GrownInPlace }
+
+    struct TailState {
+        open: bool,
+        tail: Tail,
+        scroll: Rc<Cell<Option<ScrollPos>>>,
+    }
+
+    fn tail_view(s: &TailState, _: &mut Cx<TailState>) -> El {
+        let scroll = s.scroll.clone();
+        let mut rows = col().w_full().pb(43.90625)
+            .growth(GrowthSpec::default()).instant_changes()
+            .child(el().key("spacer").h(if s.open { 300.0 + REFLOW } else { 300.0 }))
+            .child(col().key("title").w_full().h(28.0)
+                .child(text("Fixed title").absolute(0.0, 3.90625)))
+            .child(el().key(if matches!(s.tail, Tail::Replaced) { "new-footer" } else { "footer" })
+                .h(if matches!(s.tail, Tail::GrownInPlace) { 29.25 } else { 18.0 }));
+        if matches!(s.tail, Tail::Appended) {
+            rows = rows.child(el().key("appended").h(11.25));
+        }
+        col().size(300.0, 420.0).pt(40.25).child(
+            col().key("viewport").size(300.0, 310.0)
+                .scroll(ScrollSpec::stick_bottom())
+                .on_scroll_offset(move |p| scroll.set(Some(p)))
+                .child(rows),
+        )
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            TailState { open: false, tail: Tail::Same, scroll: Rc::default() },
+            tail_view, (300.0, 420.0), Env::new(true, 1.8),
+        );
+        rt.frame(0.0);
+        rt
+    };
+    let sample = |rt: &Runtime<TailState>| -> (f32, f32, Vec<f32>) {
+        assert_eq!(rt.scroll_pinned("viewport"), Some(true));
+        let p = rt.state.scroll.get().unwrap();
+        assert!(p.max[1] > 0.0 && (p.offset[1] - p.max[1]).abs() < 0.001);
+        let title = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("title")).unwrap();
+        assert!(title.visible[3] > 27.0);
+        let glyph_y: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH)
+            .map(|q| q.rect[1]).collect();
+        assert_eq!(glyph_y.len(), 10);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        (p.offset[1], title.rect[1], glyph_y)
+    };
+
+    let mut failures = Vec::new();
+    for tail in [Tail::Same, Tail::Replaced, Tail::Appended, Tail::GrownInPlace] {
+        let (mut control, mut reflow) = (make(), make());
+        let before = sample(&control);
+        assert_eq!(before.2, sample(&reflow).2);
+        control.update(move |s, _| s.tail = tail);
+        reflow.update(move |s, _| { s.tail = tail; s.open = true; });
+        control.frame(0.0);
+        reflow.frame(0.0);
+        let (a, b) = (sample(&control), sample(&reflow));
+        let expected_tail_delta = match tail {
+            Tail::Same | Tail::Replaced => 0.0,
+            Tail::Appended | Tail::GrownInPlace => 11.25,
+        };
+        assert!((a.0 - before.0 - expected_tail_delta).abs() < 0.001);
+        assert!((b.0 - a.0 - REFLOW).abs() < 0.001);
+        assert!((b.1 - a.1).abs() < 0.01);
+        assert_eq!(a.2 != before.2, expected_tail_delta != 0.0);
+        let dy: Vec<_> = b.2.iter().zip(&a.2).map(|(b, a)| b - a).collect();
+        if a.2 != b.2 { failures.push((tail, a.2[0], b.2[0], dy)); }
+    }
+    assert!(failures.is_empty(), "old reflow added device-pixel glyph motion: {failures:?}");
+}
+
+/// Sweeps fractional scales across tail replacement (same height, taller, shorter, exact-cancel
+/// net zero scroll delta, multi-row replace), single/multi append, removal, grown-in-place +
+/// append, multi-step open/close cycles, and tail row reorder (no false absorption).
+#[test]
+fn pinned_tail_mutations_preserve_glyphs_across_scales_and_cycles() {
+    #[derive(Clone, Copy, Debug)]
+    enum Mut {
+        ReplaceSame,
+        ReplaceTaller,
+        ReplaceShorter,
+        ReplaceCancelsReflow,
+        ReplaceTwoRows,
+        AppendOne,
+        AppendThree,
+        RemoveFooter,
+        GrowAndAppend,
+        SwapLastTwo,
+        PlainColReplace,
+    }
+
+    struct St {
+        open: bool,
+        rev: u32,
+        mut_kind: Mut,
+        use_growth: bool,
+    }
+
+    fn view(s: &St, _: &mut Cx<St>) -> El {
+        let mut rows = col().w_full().pb(43.90625).instant_changes();
+        if s.use_growth {
+            rows = rows.growth(GrowthSpec::default());
+        }
+        rows = rows
+            .child(el().key("spacer").h(if s.open { 300.0 + 8.375 } else { 300.0 }))
+            .child(
+                col().key("title").w_full().h(28.0).child(text("Fixed title").absolute(0.0, 3.90625)),
+            );
+        if s.rev == 0 {
+            rows = rows.child(el().key("f0").h(18.0));
+            if matches!(s.mut_kind, Mut::ReplaceTwoRows | Mut::SwapLastTwo) {
+                rows = rows.child(el().key("f1").h(12.375));
+            }
+        } else {
+            let r = s.rev;
+            match s.mut_kind {
+                Mut::ReplaceSame | Mut::PlainColReplace => {
+                    rows = rows.child(el().key(format!("f-same-{r}")).h(18.0));
+                }
+                Mut::ReplaceTaller => {
+                    rows = rows.child(el().key(format!("f-tall-{r}")).h(29.25));
+                }
+                Mut::ReplaceShorter => {
+                    rows = rows.child(el().key(format!("f-short-{r}")).h(6.75));
+                }
+                Mut::ReplaceCancelsReflow => {
+                    rows = rows.child(el().key(format!("f-cancel-{r}")).h(18.0 - 8.375));
+                }
+                Mut::ReplaceTwoRows => {
+                    rows = rows
+                        .child(el().key(format!("f0-{r}")).h(18.0))
+                        .child(el().key(format!("f1-{r}")).h(12.375));
+                }
+                Mut::AppendOne => {
+                    rows = rows
+                        .child(el().key("f0").h(18.0))
+                        .child(el().key(format!("a-{r}")).h(11.25));
+                }
+                Mut::AppendThree => {
+                    rows = rows
+                        .child(el().key("f0").h(18.0))
+                        .child(el().key(format!("a1-{r}")).h(4.25))
+                        .child(el().key(format!("a2-{r}")).h(3.5))
+                        .child(el().key(format!("a3-{r}")).h(6.125));
+                }
+                Mut::RemoveFooter => {}
+                Mut::GrowAndAppend => {
+                    rows = rows
+                        .child(el().key("f0").h(24.0))
+                        .child(el().key(format!("ga-{r}")).h(11.25));
+                }
+                Mut::SwapLastTwo => {
+                    if r % 2 == 1 {
+                        rows = rows.child(el().key("f1").h(12.375)).child(el().key("f0").h(18.0));
+                    } else {
+                        rows = rows.child(el().key("f0").h(18.0)).child(el().key("f1").h(12.375));
+                    }
+                }
+            }
+        }
+        col().size(300.0, 420.0).pt(40.25).child(
+            col().key("viewport").size(300.0, 310.0).scroll(ScrollSpec::stick_bottom()).child(rows),
+        )
+    }
+
+    let glyph_y = |rt: &Runtime<St>| -> Vec<f32> {
+        assert_eq!(rt.scroll_pinned("viewport"), Some(true));
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        let ys: Vec<f32> =
+            rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).map(|q| q.rect[1]).collect();
+        assert_eq!(ys.len(), 10);
+        ys
+    };
+
+    let kinds = [
+        Mut::ReplaceSame,
+        Mut::ReplaceTaller,
+        Mut::ReplaceShorter,
+        Mut::ReplaceCancelsReflow,
+        Mut::ReplaceTwoRows,
+        Mut::AppendOne,
+        Mut::AppendThree,
+        Mut::RemoveFooter,
+        Mut::GrowAndAppend,
+        Mut::SwapLastTwo,
+        Mut::PlainColReplace,
+    ];
+    for scale in [1.25f32, 1.5, 1.6, 1.75, 1.8, 1.98, 2.25] {
+        for kind in kinds {
+            let use_growth = !matches!(kind, Mut::PlainColReplace);
+            let mut ctrl = Runtime::new(
+                St { open: false, rev: 0, mut_kind: kind, use_growth },
+                view, (300.0, 420.0), Env::new(true, scale),
+            );
+            let mut refl = Runtime::new(
+                St { open: false, rev: 0, mut_kind: kind, use_growth },
+                view, (300.0, 420.0), Env::new(true, scale),
+            );
+            ctrl.frame(0.0);
+            refl.frame(0.0);
+            let base = glyph_y(&ctrl);
+            assert_eq!(base, glyph_y(&refl));
+            for (rev, open) in [(1, true), (2, false), (3, true), (4, true), (5, false)] {
+                ctrl.update(move |s, _| s.rev = rev);
+                refl.update(move |s, _| {
+                    s.rev = rev;
+                    s.open = open;
+                });
+                ctrl.frame(0.0);
+                refl.frame(0.0);
+                let (cg, rg) = (glyph_y(&ctrl), glyph_y(&refl));
+                if matches!(kind, Mut::ReplaceSame | Mut::ReplaceTwoRows | Mut::SwapLastTwo | Mut::PlainColReplace) {
+                    assert_eq!(cg, base, "scale={scale} kind={kind:?} rev={rev}: control shifted on same-height tail change");
+                }
+                assert_eq!(rg, cg, "scale={scale} kind={kind:?} rev={rev} open={open}: reflow shifted glyphs");
+            }
+        }
+    }
+}
+
+/// Ensures shrinking above by the exact amount the last row grows in place (`de == 0`, Case W)
+/// stays anchored to the tail's bottom edge instead of falling back to an earlier rigid row.
+#[test]
+fn pinned_tail_grow_cancelled_by_shrink_above_matches_control() {
+    struct St { shrink: bool, grow: bool }
+
+    fn view(s: &St, _: &mut Cx<St>) -> El {
+        let rows = col().w_full().pb(43.90625).growth(GrowthSpec::default()).instant_changes()
+            .child(el().key("spacer").h(if s.shrink { 300.0 - 11.25 } else { 300.0 }))
+            .child(col().key("title").w_full().h(28.0).child(text("Fixed title").absolute(0.0, 3.90625)))
+            .child(el().key("footer").h(if s.grow { 18.0 + 11.25 } else { 18.0 }));
+        col().size(300.0, 420.0).pt(40.25).child(
+            col().key("viewport").size(300.0, 310.0).scroll(ScrollSpec::stick_bottom()).child(rows),
+        )
+    }
+
+    for scale in [1.25f32, 1.6, 1.8, 1.98] {
+        let mut ctrl = Runtime::new(St { shrink: false, grow: false }, view, (300.0, 420.0), Env::new(true, scale));
+        let mut refl = Runtime::new(St { shrink: false, grow: false }, view, (300.0, 420.0), Env::new(true, scale));
+        ctrl.frame(0.0);
+        refl.frame(0.0);
+        ctrl.update(|s, _| s.grow = true);
+        refl.update(|s, _| { s.grow = true; s.shrink = true; });
+        ctrl.frame(0.0);
+        refl.frame(0.0);
+        let ys = |rt: &Runtime<St>| -> Vec<f32> {
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).map(|q| q.rect[1]).collect()
+        };
+        assert_eq!(ys(&refl), ys(&ctrl), "scale={scale}: exact shrink/grow cancellation drifted");
+    }
+}
+
+/// Verifies bottom-pinned virtual growth lists preserve glyph Y across tail replacement and append.
+#[test]
+fn pinned_virtual_tail_replace_and_append_preserve_glyphs() {
+    #[derive(Clone, Copy, Debug)]
+    enum VTail { Same, Replaced, Appended }
+
+    struct St { open: bool, tail: VTail }
+
+    fn view(s: &St, _: &mut Cx<St>) -> El {
+        let count = if matches!(s.tail, VTail::Appended) { 38 } else { 37 };
+        let version = (u64::from(s.open) << 8) | (s.tail as u64);
+        let rows = col().key("rows").w_full()
+            .growth(GrowthSpec::default()).virtual_rows_append_only().instant_changes()
+            .virtual_rows_version(version)
+            .virtual_rows(
+                count,
+                44.0,
+                |s: &St, i| {
+                    if i == 36 && matches!(s.tail, VTail::Replaced) {
+                        "item-36-replaced".into()
+                    } else {
+                        format!("item-{i}").into()
+                    }
+                },
+                |s: &St, i| match i {
+                    0..=33 => el().h(44.0),
+                    34 => el().h(if s.open { 44.0 + 8.375 } else { 44.0 }),
+                    35 => col().key("title").w_full().h(28.0).child(text("Fixed title").absolute(0.0, 3.90625)),
+                    36 => el().h(18.0),
+                    _ => el().h(11.25),
+                },
+            );
+        col().size(300.0, 420.0).pt(40.25).child(
+            col().key("viewport").size(300.0, 310.0).scroll(ScrollSpec::stick_bottom()).child(rows),
+        )
+    }
+
+    for tail in [VTail::Same, VTail::Replaced, VTail::Appended] {
+        let make = || {
+            let mut rt = Runtime::new(St { open: false, tail: VTail::Same }, view, (300.0, 420.0), Env::new(true, 1.8));
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.scroll_to_bottom_instant("viewport"));
+            for _ in 0..4 { rt.frame(1.0 / 120.0); }
+            rt
+        };
+        let (mut ctrl, mut refl) = (make(), make());
+        ctrl.update(move |s, _| s.tail = tail);
+        refl.update(move |s, _| { s.tail = tail; s.open = true; });
+        ctrl.frame(0.0);
+        refl.frame(0.0);
+        let ys = |rt: &Runtime<St>| -> Vec<f32> {
+            assert_eq!(rt.scroll_pinned("viewport"), Some(true));
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).map(|q| q.rect[1]).collect()
+        };
+        assert_eq!(ys(&refl), ys(&ctrl), "virtual tail={tail:?}: reflow shifted glyphs");
+    }
+}

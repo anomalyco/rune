@@ -77,7 +77,6 @@ pub(super) struct ScrollStep {
     next_drawn_y: f32,
     next_hold: PixelHold,
     next_drawn_x: f32,
-    next_snap_phase: SnapPhase,
     next_held: bool,
     moved_hand: bool,
     source_y: Option<crate::ScrollSource>,
@@ -450,9 +449,8 @@ impl RuntimeCore {
             let s = sl.s;
             let (next_drawn_y, next_hold) = if axes_y { st.drawn.draw(next_offset, next_offset, false, s) } else { (st.drawn.y(), st.drawn) };
             let next_drawn_x = if axes_x { grid(next_x.shift() as f32, s) } else { st.drawn_x };
-            let mut next_snap_phase = st.snap_phase;
-            if next_snap_phase.needs_sample(commit_gen, false, s) { return Err("motion: a scroll"); }
-            let phase_px = next_snap_phase.step(SnapEvent::Still { drawn: next_drawn_y, exact: next_offset });
+            if st.snap_phase.needs_sample(commit_gen, false, s) { return Err("motion: a scroll"); }
+            let phase_px = st.snap_phase.current_phase();
             if crate::runtime::scroll::drawn::wrap_phase_px(f64::from(sl.parent_phase) + f64::from(phase_px)).to_bits() != sl.snap_phase.to_bits() {
                 return Err("motion: a scroll");
             }
@@ -489,7 +487,7 @@ impl RuntimeCore {
                 || (sl.off_min_hi[0].is_finite() && sl.off_min_hi[0] + tdpx <= sl.vis_vp[2] + SAFE_PAD)) { return Err("motion: a scroll"); }
             steps.push(ScrollStep {
                 slot_idx, next_offset, next_mode, next_x, next_drawn_y, next_hold, next_drawn_x,
-                next_snap_phase, next_held, moved_hand, source_y, source_x, ddx, ddy, total_ddx, total_ddy,
+                next_held, moved_hand, source_y, source_x, ddx, ddy, total_ddx, total_ddy,
                 step_x: target_snap[0] - sl.applied_snap[0], step_y: target_snap[1] - sl.applied_snap[1], target_snap,
             });
         }
@@ -524,10 +522,11 @@ impl RuntimeCore {
                     sl.viewport_paint_clip, sl.flags, sl.s, inval, sl.painted_base.take())
             };
             if let Some(st) = self.scroll.scrolls.get_mut(&node_id) {
-                (st.offset, st.mode, st.x, st.held, st.drawn, st.drawn_x, st.snap_phase) = (
+                (st.offset, st.mode, st.x, st.held, st.drawn, st.drawn_x) = (
                     step.next_offset, step.next_mode, step.next_x, step.next_held,
-                    step.next_hold, step.next_drawn_x, step.next_snap_phase,
+                    step.next_hold, step.next_drawn_x,
                 );
+                st.snap_phase.note_still(step.next_drawn_y, step.next_offset);
                 if step.moved_hand { st.moved(); }
                 if let Some(src) = step.source_x { st.note_source(src); }
                 if let Some(src) = step.source_y { st.note_source(src); }
