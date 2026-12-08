@@ -46,6 +46,7 @@ fn make_app<S: 'static>(
         on_power,
         on_open_url,
         on_open_files,
+        on_services: Default::default(),
         settle_ready: None,
     };
     (typed, handle, menus)

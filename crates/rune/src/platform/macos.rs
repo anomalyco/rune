@@ -27,6 +27,7 @@ mod pointer;
 pub(crate) mod presence;
 mod presentation;
 pub(crate) mod restorable_state;
+pub(crate) mod services;
 mod surface;
 pub(crate) mod tabbing;
 pub(crate) mod traffic_lights;

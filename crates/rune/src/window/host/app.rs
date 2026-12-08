@@ -176,6 +176,7 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         on_power: None,
         on_open_args: None,
         on_spotlight_open: None,
+        on_services: Default::default(),
         on_geometry: None,
         on_placement: None,
         turn_scope: None,
@@ -207,6 +208,7 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) on_power: Option<crate::power::OnPower<S>>,
     pub(super) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
     pub(super) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    pub(super) on_services: crate::app::service::ServiceHandlers<S>,
     pub(super) on_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
     pub(super) on_placement: Option<crate::window::placement::OnPlacement<S>>,
     pub(super) turn_scope: Option<TurnScope<S>>,
@@ -240,6 +242,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_power: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_services: Default::default(),
             on_geometry: None,
             on_placement: None,
             turn_scope: None,
@@ -298,6 +301,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_power: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_services: Default::default(),
             on_geometry: None,
             on_placement: spec.placement.on_placement,
             turn_scope,
@@ -316,6 +320,7 @@ impl<S: 'static> TypedWindowApp<S> {
         );
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
+        let on_services = std::mem::take(&mut app.on_services);
         let on_geometry = app.on_window_geometry;
         let on_placement = app.placement.on_placement;
         let comp = app.compositor.take();
@@ -334,7 +339,7 @@ impl<S: 'static> TypedWindowApp<S> {
         };
         let turn_scope = rt.take_turn_scope();
         Self {
-            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_args, on_spotlight_open, on_services, on_geometry, on_placement, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -585,6 +590,16 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
                 menus.drain();
             }
         }
+        if !self.on_services.is_empty() {
+            let _receiving = shortcuts.receiving();
+            for req in self.shared.core.take_services() {
+                if self.on_services.has(&req.message) {
+                    let on_services = &mut self.on_services;
+                    self.rt.update(|s, tx| on_services.dispatch(&req.message, s, &req.input, tx));
+                    menus.drain();
+                }
+            }
+        }
     }
 
     fn drain_window(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool) {
@@ -592,7 +607,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         menus.drain();
         let (mut had_updates, mut updated) = (false, false);
         let _receiving = shortcuts.receiving();
-        let requests = self.shared.drain_window_with_args(&mut self.rt, self.on_open_args.as_ref(), self.on_spotlight_open.as_ref(), |changed| {
+        let requests = self.shared.drain_window_with_services(&mut self.rt, self.on_open_args.as_ref(), self.on_spotlight_open.as_ref(), Some(&mut self.on_services), |changed| {
             had_updates = true;
             updated |= changed;
             menus.drain();

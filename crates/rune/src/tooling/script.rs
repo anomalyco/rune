@@ -135,6 +135,11 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
             out.push(Ev { t, kind: Kind::OpenFiles(paths), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if let Some(svc) = e.get("service") {
+            let (message, input) = parse_service(svc)?;
+            out.push(Ev { t, kind: Kind::Service { message, input }, pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if let Some(chord) = e["physical"].as_str() {
             let chord: crate::Shortcut = chord.parse().map_err(|e: crate::ShortcutError| e.to_string())?;
             let repeat = e["repeat"].as_bool().unwrap_or(false);
@@ -506,6 +511,44 @@ fn script_secs(v: &Value, key: &str, default: f64) -> Result<f64, String> {
         return Err(format!("a script's \"{key}\" must be between 0 and {MAX_SCRIPT_SECS} seconds: {secs}"));
     }
     Ok(secs)
+}
+
+fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput), String> {
+    let obj = spec.as_object().ok_or_else(|| "service must be a JSON object with "message"".to_owned())?;
+    let message = obj.get("message").and_then(Value::as_str).filter(|s| !s.is_empty())
+        .ok_or_else(|| "service needs a non-empty "message" string".to_owned())?.to_owned();
+    let opt_str = |key: &str| -> Result<Option<String>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("service.{key} must be a string")),
+        }
+    };
+    let opt_str_vec = |key: &str| -> Result<Vec<String>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(arr)) => arr.iter()
+                .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| format!("service.{key} entries must be strings")))
+                .collect(),
+            Some(_) => Err(format!("service.{key} must be an array of strings")),
+        }
+    };
+    let image = match obj.get("image") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => Some(arr.iter().map(|v| {
+            v.as_u64().and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| "service.image entries must be byte integers 0..=255".to_owned())
+        }).collect::<Result<Vec<u8>, _>>()?),
+        Some(_) => return Err("service.image must be an array of byte integers".to_owned()),
+    };
+    let input = crate::ServiceInput {
+        text: opt_str("text")?,
+        urls: opt_str_vec("urls")?,
+        files: opt_str_vec("files")?.into_iter().map(std::path::PathBuf::from).collect(),
+        image,
+        user_data: opt_str("user_data")?,
+    };
+    Ok((message, input))
 }
 
 fn parse_wait_s(v: Option<&Value>) -> Result<Option<f64>, String> {

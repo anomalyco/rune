@@ -545,6 +545,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 self.session_lock.release_wayland();
                 app_events::finish_wayland_teardown(event_loop, has_display_error);
                 crate::marks::mark("windows.dropped");
+                crate::app::service::shutdown();
                 crate::clipboard::shutdown();
             },
             crate::relaunch::spawn,

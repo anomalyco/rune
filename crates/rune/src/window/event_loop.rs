@@ -14,7 +14,7 @@ use super::{WakeEvent, Windows};
 use super::Factory;
 
 /// Process-level settings extracted from `App` or `RunOptions` before building the event loop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct LaunchConfig {
     accessory: bool,
@@ -23,29 +23,34 @@ struct LaunchConfig {
     prewarm: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     cpu_first: crate::CpuFirst,
+    #[cfg(not(target_arch = "wasm32"))]
+    service_messages: Vec<String>,
 }
 
 impl LaunchConfig {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
-    fn for_app<S>(app: &App<S>) -> Self {
+    fn for_app<S: 'static>(app: &App<S>) -> Self {
         Self {
             accessory: app.accessory,
             open_inactive: app.open_inactive,
             single_instance_dbus: app.single_instance_dbus,
             prewarm: app.gpu.is_none(),
             cpu_first: app.cpu_first,
+            service_messages: app.collect_service_messages(),
         }
     }
 
     #[cfg(not(target_os = "android"))]
-    const fn for_windows(options: crate::RunOptions) -> Self {
+    fn for_windows(options: crate::RunOptions) -> Self {
         Self {
             accessory: options.accessory,
             open_inactive: false,
             single_instance_dbus: true,
             prewarm: true,
             cpu_first: crate::CpuFirst::Auto,
+            #[cfg(not(target_arch = "wasm32"))]
+            service_messages: Vec::new(),
         }
     }
 }
@@ -340,6 +345,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         inspect,
     };
     crate::open_url::incoming::prepare();
+    crate::app::service::prepare(&config.service_messages);
     crate::open_url::instance::start_dbus(config.single_instance_dbus);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let wayland_display_ptr = winit::raw_window_handle::HasDisplayHandle::display_handle(&event_loop)
@@ -377,6 +383,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         crate::platform::wayland::presentation::shutdown();
         crate::platform::wayland::serial::wire::shutdown();
     }
+    crate::app::service::shutdown();
     crate::clipboard::shutdown(); // Also cover an event-loop error before `exiting`.
     crate::platform::ready_signal::clear();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
