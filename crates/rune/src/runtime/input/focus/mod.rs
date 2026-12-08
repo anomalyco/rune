@@ -524,6 +524,9 @@ mod keyboard_only_tests;
 mod no_rescue_tests;
 
 #[cfg(test)]
+mod group_ring_tests;
+
+#[cfg(test)]
 mod ring_tests;
 
 #[cfg(test)]

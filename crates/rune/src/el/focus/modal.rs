@@ -1,0 +1,158 @@
+//! Modal, escape and key-layer builders on [`El`].
+
+use std::rc::Rc;
+
+use super::ModalSpec;
+use crate::el::{El, Tx};
+use crate::states::downcast;
+
+impl El {
+    /// Trap focus and make the background inert while mounted. Escape requests dismissal.
+    ///
+    /// Accessibility follows WAI-ARIA 1.2 and Chromium: only `dialog` and `alertdialog` modals
+    /// (including a plain `group` box, which resolves to `dialog` when modal) report the `modal`
+    /// state and hide everything outside them from assistive technology. An anchored modal whose
+    /// role is a popup role (`menu`, `listbox`, `tree`, `grid`, or `treegrid`) omits the
+    /// `modal` state and keeps its anchor trigger (and any enclosing outer modal holding that
+    /// trigger) in the accessibility tree and web mirror—readable with its `expanded`,
+    /// `has_popup`, and `controls` states, and inert to assistive actions—while pointer and
+    /// keyboard input stay blocked outside the modal.
+    pub fn modal<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, scope: None,
+            dismiss: Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))) });
+        self
+    }
+    /// [`El::modal`] whose dismissal gets the change's [`Tx`]: a dialog that closes at once
+    /// (`tx.instant()`), say.
+    pub fn modal_tx<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, scope: None,
+            dismiss: Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))) });
+        self
+    }
+    /// Trap focus and make the background inert while mounted, with no Escape or outside-click
+    /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
+    pub fn modal_trap(mut self) -> Self {
+        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, scope: None, dismiss: None });
+        self
+    }
+    /// Escape closes this open surface, wherever focus is, as a web popover's light dismiss:
+    /// `f` runs for an unmodified Escape, once per press, that the focused element's own key
+    /// handlers (`on_key_preview`, `on_key`, `on_input_key`) passed on, before a focused field's
+    /// blur, a modal's dismissal or the window's `on_key`, unless an input method is composing.
+    /// The topmost such surface hears it; one behind an open modal doesn't (the modal's Escape
+    /// comes first), one inside it does. Focus inside goes back to the trigger
+    /// ([`El::focus_return`]). rune-kit's `Popover` gives its content one from its close callback.
+    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.handlers.on_escape = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+        self
+    }
+    /// Like [`El::on_escape`], but preserves any previously installed escape handler on this
+    /// element instead of overwriting it.
+    ///
+    /// When no handler is installed yet, behaves identically to [`El::on_escape`] with zero extra
+    /// `Rc` indirection. When a handler is already installed, runs the previously installed handler
+    /// first and `f` second, reborrowing state across both layers and meeting [`Tx::live_only`] /
+    /// [`Tx::local_only`] flags.
+    pub fn chain_on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        h.on_escape = Some(match h.on_escape.take() {
+            Some(prev) => Rc::new(move |mut s, tx| {
+                prev(s.reborrow(), tx);
+                let flags = crate::el::handlers::take_chain_flags(tx);
+                f(downcast::<S>(s), tx);
+                crate::el::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
+        });
+        self
+    }
+    /// Keyboard layer for an open popup while another element keeps focus.
+    ///
+    /// At most one key layer is active: the last mounted, non-exiting, input-reachable element in
+    /// tree order (layers inside an [`El::inert`] subtree or behind an active modal are inactive).
+    /// When focus is outside the active layer, key-down events route to `f` first (before
+    /// [`El::on_key_preview`], [`El::on_key`], text editing, button Space/Return, Tab and scroll):
+    /// returning `true` consumes the key, while `false` falls through to normal focused routing.
+    /// When focus is inside the layer, normal focused routing runs inside the layer with `f` at
+    /// the layer boundary. Does not make this element focusable or a Tab stop.
+    pub fn key_layer<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.handlers.key_layer = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
+        self
+    }
+    /// Key-up counterpart to [`El::key_layer`]: receives key releases first when focus is outside
+    /// the active key layer, or at the layer boundary after handlers inside the layer when focus
+    /// is inside it. Returning `true` consumes the release; `false` falls through.
+    pub fn key_layer_up<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.handlers.key_layer_up = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
+        self
+    }
+    pub fn modal_click_outside(mut self, enabled: bool) -> Self {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.outside = enabled; }
+        self
+    }
+    /// Dismiss this modal on a non-momentum wheel event outside its scope and route that wheel
+    /// to what lies beneath once the modal closes (as AppKit's `NSPopoverBehaviorTransient` and
+    /// GTK's `GtkPopover` do).
+    ///
+    /// Off by default: outside wheels are swallowed while the modal is open. Only applies to a
+    /// dismissible modal ([`El::modal`] or [`El::modal_tx`]); ignored on [`El::modal_trap`] and
+    /// non-modals. If the dismissal callback leaves the modal open or replaces it with another
+    /// modal, the reposted wheel is dropped.
+    ///
+    /// ```
+    /// use rune::{El, col};
+    ///
+    /// struct App { open: bool }
+    /// let _popover: El = col()
+    ///     .role("dialog")
+    ///     .label("Options")
+    ///     .modal(true, |s: &mut App| s.open = false)
+    ///     .modal_wheel_outside(true);
+    /// ```
+    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.wheel_outside = enabled; }
+        self
+    }
+    /// Override whether a secondary press (right-click) outside this dismissible modal reposts
+    /// to what lies beneath once the modal closes.
+    ///
+    /// When unset (the default), Rune follows Chrome's per-OS policy: menu modals (`role("menu")`
+    /// on the modal or a direct child) dismiss and repost on Windows, and dismiss and swallow on
+    /// macOS, Linux and web; non-menu modals dismiss and swallow everywhere. Setting `true` opts
+    /// into dismiss-and-repost on every platform (for single-click context-menu retargeting on
+    /// Linux, macOS and web); setting `false` suppresses reposting even on Windows.
+    ///
+    /// Only applies when outside clicks can dismiss the modal ([`El::modal`] or [`El::modal_tx`]
+    /// with `click_outside == true`); ignored on [`El::modal_trap`], `click_outside == false` and
+    /// non-modals. If the dismissal callback leaves the modal open or replaces it with another
+    /// modal, the reposted press is dropped.
+    ///
+    /// ```
+    /// use rune::{El, col};
+    ///
+    /// struct App { open: bool }
+    /// let _menu: El = col()
+    ///     .role("menu")
+    ///     .modal(true, |s: &mut App| s.open = false)
+    ///     .modal_secondary_repost(true);
+    /// ```
+    pub fn modal_secondary_repost(mut self, repost: bool) -> Self {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+            m.secondary_repost = Some(repost);
+        }
+        self
+    }
+    /// Scope this modal's isolation to the container keyed `host` (nearest enclosing ancestor of
+    /// the modal or its anchor first, then any live match). Only content inside `host` outside
+    /// this modal becomes inert (pointer, hover, keyboard, `key_layer`, and accessibility);
+    /// controls outside `host` stay live, while Tab traps inside the modal once focus is in it.
+    /// An enclosing whole-window modal still takes precedence. Empty or unresolved `host` falls
+    /// back to whole-window isolation. Ignored on non-modals.
+    pub fn modal_scope(mut self, host: impl Into<String>) -> Self {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+            let key = host.into();
+            m.scope = (!key.is_empty()).then_some(key);
+        }
+        self
+    }
+}

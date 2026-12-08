@@ -105,10 +105,11 @@ pub(super) fn mark_focus_dirty(
         }
     }
     let (old_kb, new_kb) = (k.prev_focus_flags.0, cur_flags.0);
-    if (old_kb || new_kb) && (path_changed || old_kb != new_kb) {
+    if path_changed || old_kb != new_kb {
         let old_focus = k.prev_focus.as_deref();
         let old_seg = old_focus.and_then(|p| p.rsplit('/').next());
         let new_seg = cur_focus.and_then(|p| p.rsplit('/').next());
+        let check_group = old_kb || new_kb;
         for (i, node) in tree.nodes.iter().enumerate() {
             if k.moved_at[i] {
                 continue;
@@ -117,14 +118,14 @@ pub(super) fn mark_focus_dirty(
                 && fc.ring.is_some()
                 && let Some(key) = fc.ring_for.as_deref()
             {
-                let was = old_kb && old_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
-                let now = new_kb && new_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
+                let was = (fc.ring_always || old_kb) && old_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
+                let now = (fc.ring_always || new_kb) && new_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
                 if was != now {
                     k.moved_at[i] = true;
                     continue;
                 }
             }
-            if let Some(vc) = node.vis.cold.get()
+            if check_group && let Some(vc) = node.vis.cold.get()
                 && vc.group_focus.is_some()
                 && vc.group_motion.is_none()
                 && (node.group_fade() || vc.group_opacity.is_some() || vc.group_fill.is_some() || vc.group_border.is_some())
