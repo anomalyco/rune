@@ -328,3 +328,246 @@ fn an_impossible_canvas_is_unplaced_not_an_overflow() {
     let mut text = TextSystem::default();
     assert!(text.icon_quad(&ICON, u32::MAX, [0.0, 0.0]).is_none());
 }
+
+#[test]
+fn mono_icon_skips_text_nodes_doctype_comments_pis_and_cdata() {
+    static PLAIN: Icon = Icon::svg(
+        "plain",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="currentColor"/></svg>"#,
+    );
+    let expected = icon_coverage(&PLAIN, 16);
+    assert_eq!(expected.iter().filter(|&&c| c > 128).count(), 256);
+
+    let full_square_cases = [
+        // Exact #4501 reproducer cases:
+        (
+            "title",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><title>Logo</title><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        (
+            "desc",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><desc>Logo</desc><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        (
+            "empty-title",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><title></title><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        (
+            "title-last",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="currentColor"/><title>Logo</title></svg>"#,
+        ),
+        (
+            "doctype-public",
+            r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        // Simple, SYSTEM, quoted delimiters, empty subset, and internal-subset DOCTYPE variants:
+        (
+            "doctype-simple",
+            r#"<!DOCTYPE svg><svg viewBox="0 0 16 16"><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        (
+            "doctype-system",
+            r#"<!DOCTYPE svg SYSTEM "svg11.dtd"><svg viewBox="0 0 16 16"><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        (
+            "doctype-quoted-delims",
+            r#"<!DOCTYPE svg PUBLIC "a>b[c" 'd>e]f'><svg viewBox="0 0 16 16"><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        (
+            "doctype-empty-subset",
+            r#"<!DOCTYPE svg []><svg viewBox="0 0 16 16"><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        (
+            "doctype-internal-subset",
+            concat!(
+                "<?xml version=\"1.0\"?>\n",
+                "<!-- lead > comment -->\n",
+                "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\" [\n",
+                "  <!ENTITY ns_svg \"http://www.w3.org/2000/svg\">\n",
+                "  <!ENTITY tricky \"a > b ] <rect/> 日本語\">\n",
+                "  <!-- ]> comment inside subset -->\n",
+                "  <?pi ]> target?>\n",
+                "  <!ATTLIST svg data-k CDATA \"x>y\">\n",
+                "] >\n",
+                "<svg viewBox=\"0 0 16 16\"><title>Logo</title><rect width=\"16\" height=\"16\" fill=\"currentColor\"/></svg>",
+            ),
+        ),
+        // UTF-8 BOM + prolog + non-ASCII text and attributes:
+        (
+            "bom-and-utf8",
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE svg><svg viewBox=\"0 0 16 16\"><title>日本語ロゴ 🎨 — café</title><desc>résumé</desc><rect aria-label=\"héllo > 世界\" width=\"16\" height=\"16\" fill=\"currentColor\"/></svg>",
+        ),
+        // Text nodes before, between, and after shapes:
+        (
+            "text-between-shapes",
+            r#"<svg viewBox="0 0 16 16">lead<rect width="8" height="16" fill="currentColor"/>between<rect x="8" width="8" height="16" fill="currentColor"/>tail</svg>"#,
+        ),
+        // Raw `>` inside text nodes and `<style>`:
+        (
+            "raw-gt-in-text",
+            r#"<svg viewBox="0 0 16 16"><title>A > B</title><style>g > rect { fill: none; }</style><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        // Self-closing `<title/>`, inherited `<g>` paint, and `<title>` child inside a shape:
+        (
+            "title-in-group-and-shape",
+            r#"<svg viewBox="0 0 16 16"><title/><g fill="currentColor"><title>Group</title><rect width="8" height="16"><title>Left</title></rect><rect x="8" width="8" height="16"/></g></svg>"#,
+        ),
+        // Comments (empty and containing `>`/`<rect/>`), PIs containing `>`, and CDATA containing `</svg>`:
+        (
+            "comments-pi-cdata",
+            r#"<!----><!-- a > b <rect/> --><?pi x="1>2"?><svg viewBox="0 0 16 16"><style><![CDATA[g > path { fill: currentColor; } /* </svg> */]]></style><title><![CDATA[]]><![CDATA[<b>Logo</b>]]></title><rect width="16" height="16" fill="currentColor"/></svg><!-- tail > -->"#,
+        ),
+        // `>` and `/>` inside single- and double-quoted attributes:
+        (
+            "gt-in-quoted-attrs",
+            r#"<svg viewBox="0 0 16 16"><g data-a="x > y />" data-b='m > n'><rect aria-label="1>0" width="16" height="16" fill="currentColor"/></g></svg>"#,
+        ),
+        // Non-rendering `<metadata>`, `<script>`, and `<foreignObject>` before shape:
+        (
+            "non-rendering-metadata",
+            r#"<svg viewBox="0 0 16 16"><metadata><rdf:RDF><dc:title>My Icon</dc:title></rdf:RDF></metadata><script>if (a > b) {}</script><foreignObject><div>txt</div></foreignObject><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        // Non-ASCII element name skipped cleanly without panicking on UTF-8 boundaries:
+        (
+            "utf8-tag-name",
+            r#"<svg viewBox="0 0 16 16"><日本語>テキスト</日本語><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+        // Stray unescaped `< ` in `<title>` text does not swallow `</title>`:
+        (
+            "stray-lt-in-title",
+            r#"<svg viewBox="0 0 16 16"><title>a < b</title><rect width="16" height="16" fill="currentColor"/></svg>"#,
+        ),
+    ];
+
+    for (name, body) in full_square_cases {
+        let icon = Icon::svg(name, body);
+        assert_eq!(icon.view_box(), Some([0.0, 0.0, 16.0, 16.0]), "view_box failed for {name}");
+        assert_eq!(icon_coverage(&icon, 16), expected, "coverage mismatch for {name}");
+    }
+
+    // Shapes nested inside `<metadata>`, `<script>`, `<foreignObject>`, comments, or CDATA must NOT paint.
+    let blank_cases = [
+        r#"<svg viewBox="0 0 16 16"><metadata><rect width="16" height="16" fill="currentColor"/></metadata></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><script><rect width="16" height="16" fill="currentColor"/></script></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><foreignObject><rect width="16" height="16" fill="currentColor"/></foreignObject></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><!-- <rect width="16" height="16" fill="currentColor"/> --></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><title><![CDATA[<rect width="16" height="16" fill="currentColor"/>]]></title></svg>"#,
+    ];
+    for body in blank_cases {
+        let icon = Icon::svg("blank", body);
+        assert_eq!(icon.view_box(), Some([0.0, 0.0, 16.0, 16.0]), "view_box failed for {body}");
+        assert!(icon_coverage(&icon, 16).iter().all(|&c| c == 0), "unexpected ink for {body}");
+    }
+
+    // Duplicate DOCTYPE in prolog and DOCTYPE in epilog are rejected as invalid single-root SVG.
+    for bad_doctype in [
+        r#"<!DOCTYPE svg><!DOCTYPE svg><svg viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#,
+        r#"<svg viewBox="0 0 16 16"><rect width="16" height="16"/></svg><!DOCTYPE svg>"#,
+        r#"<!DOCTYPEsvg><svg viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#,
+        r#"<!DOCTYPE ><svg viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#,
+        r#"<![CDATA[x]]><svg viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#,
+    ] {
+        assert_eq!(Icon::svg("bad-dtd", bad_doctype).view_box(), None, "expected None for {bad_doctype}");
+    }
+}
+
+#[test]
+fn clip_path_and_group_bbox_handle_text_comments_and_doctype() {
+    static CLIPPED: Icon = Icon::svg(
+        "clipped-title",
+        r#"<!DOCTYPE svg [<!ENTITY x "a > b">]><svg viewBox="0 0 16 16"><defs><clipPath id="half" clipPathUnits="objectBoundingBox"><title>Left > Right</title><!-- c > d --><rect width="0.5" height="1"/></clipPath></defs><g clip-path="url(#half)"><desc>Group > desc</desc><rect width="16" height="16" fill="currentColor"/></g></svg>"#,
+    );
+    let cov = icon_coverage(&CLIPPED, 16);
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let expected = if x < 8 { 255 } else { 0 };
+            assert_eq!(cov[(y * 16 + x) as usize], expected, "clipped ({x},{y})");
+        }
+    }
+}
+
+#[test]
+fn malformed_and_unclosed_xml_tokens_terminate_without_panic() {
+    let hostile = [
+        "",
+        "<",
+        "</",
+        "</>",
+        "<<<<<<<",
+        "日本語<",
+        "<!--",
+        "<!-->",
+        "<!--->",
+        "<!-- unclosed 日本語",
+        "<?",
+        "<?>",
+        "<?xml unclosed",
+        "<![CDATA[",
+        "<![CDATA[]>",
+        "<![CDATA[unclosed 日本語",
+        "<!",
+        "<!ENTITY unclosed",
+        "<!DOCTYPE",
+        "<!DOCTYPEsvg>",
+        "<!DOCTYPE >",
+        "<!DOCTYPE svg",
+        "<!DOCTYPE svg \"unclosed",
+        "<!DOCTYPE svg 'unclosed",
+        "<!DOCTYPE svg [",
+        "<!DOCTYPE svg [<!ENTITY a \"unclosed",
+        "<!DOCTYPE svg [<!-- unclosed",
+        "<!DOCTYPE svg [<? unclosed",
+        "<!DOCTYPE svg [<!ELEMENT svg",
+        "<!DOCTYPE svg []",
+        "<!DOCTYPE svg [] junk>",
+        "<!DOCTYPE svg [[[]]]>",
+        "<!DOCTYPE svg<svg viewBox=\"0 0 16 16\"/>",
+        "<svg viewBox=\"0 0 16 16\"><rect width=\"16\"",
+        "<svg viewBox=\"0 0 16 16\"><rect width=\"16",
+        "<svg viewBox=\"0 0 16 16\"><title>unclosed</title",
+        "<svg viewBox=\"0 0 16 16\"><![CDATA[unclosed</svg>",
+        "<svg viewBox=\"0 0 16 16\"><日本語 attr=\"unclosed",
+    ];
+    for body in hostile {
+        let wrapped = Icon::svg("hostile-svg", body);
+        assert_eq!(wrapped.view_box(), None, "expected None view_box for {body:?}");
+        let cov = icon_coverage(&wrapped, 8);
+        assert_eq!(cov.len(), 64, "wrapped len for {body:?}");
+
+        let frag = Icon { name: "hostile-frag", view: 16.0, body };
+        let fcov = icon_coverage(&frag, 8);
+        assert_eq!(fcov.len(), 64, "frag len for {body:?}");
+    }
+
+    // Valid shape before trailing unclosed comment or CDATA still paints cleanly.
+    for trailing in [
+        r#"<rect width="16" height="16" fill="currentColor"/><!-- unclosed"#,
+        r#"<rect width="16" height="16" fill="currentColor"/><![CDATA[unclosed"#,
+        r#"<rect width="16" height="16" fill="currentColor"/><?unclosed"#,
+        r#"<rect width="16" height="16" fill="currentColor"/><!DOCTYPE svg ["#,
+    ] {
+        let icon = Icon { name: "trailing", view: 16.0, body: trailing };
+        let cov = icon_coverage(&icon, 8);
+        assert_eq!(cov.iter().filter(|&&c| c == 255).count(), 64, "expected full fill for {trailing}");
+    }
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn color_icon_and_stroke_scale_preserve_doctype_internal_subset() {
+    use rune_core::color::Color;
+
+    static COLOR_DTD: Icon = Icon::svg(
+        "color-dtd",
+        r##"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [<!ENTITY unused "<rect stroke-width='2'/>">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><title>Badge</title><rect width="16" height="16" fill="#ff0000"/></svg>"##,
+    );
+    assert_eq!(COLOR_DTD.view_box(), Some([0.0, 0.0, 16.0, 16.0]));
+    let mut text = TextSystem::default();
+    let px = text.color_icon(&COLOR_DTD, 16, Color::WHITE, false).expect("color icon with DOCTYPE");
+    assert_eq!(px.size(), (16, 16));
+    let lit = px.with_rgba(|_, _, b| b.as_chunks::<4>().0.iter().filter(|p| p[3] > 128).count()).unwrap();
+    assert_eq!(lit, 256);
+
+    let scaled = stroke_scale::scale_svg_strokes(COLOR_DTD.body, 2.0);
+    assert!(scaled.contains(r#"<!ENTITY unused "<rect stroke-width='2'/>">"#), "DOCTYPE entity altered: {scaled}");
+}

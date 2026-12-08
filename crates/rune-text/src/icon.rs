@@ -387,11 +387,7 @@ fn icon_coverage_at(icon: &Icon, px: u32, size: f32, origin: Point, stroke_scale
     let mut scopes: Vec<Scope> = Vec::new();
     let mut elements = 0usize;
     let mut rest = icon.body;
-    while let Some(raw) = clip::next_tag(&mut rest) {
-        let el = raw.trim();
-        if el.is_empty() || el.starts_with("<!") || el.starts_with("<?") {
-            continue;
-        }
+    while let Some(el) = clip::next_tag(&mut rest) {
         if el.starts_with("</") {
             if scopes.pop().is_some_and(|sc| sc.layer) {
                 pop_layer(&mut layers, &mut acc);
@@ -525,9 +521,9 @@ fn icon_coverage_at(icon: &Icon, px: u32, size: f32, origin: Point, stroke_scale
 }
 
 /// Elements whose contents are referenced, not drawn where they stand.
-const NON_RENDERING: [&str; 12] = [
+const NON_RENDERING: [&str; 15] = [
     "defs", "clipPath", "mask", "symbol", "linearGradient", "radialGradient", "pattern", "marker", "filter", "title",
-    "desc", "style",
+    "desc", "metadata", "style", "script", "foreignObject",
 ];
 
 /// Coverage `top` at `alpha` over `acc`, as overlapping ink adds up.

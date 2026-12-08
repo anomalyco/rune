@@ -153,10 +153,111 @@ pub(super) fn parse_view_box_attr(raw: &str) -> Option<[f32; 4]> {
     Some([vx, vy, vw, vh])
 }
 
-/// Advances past ASCII whitespace, XML comments (`<!--...-->`), and processing instructions
-/// (`<?...?>`). Returns `None` on an unclosed comment/PI or a `<!` declaration (DTD/CDATA).
-fn skip_misc(src: &str, mut pos: usize) -> Option<usize> {
+/// Given `bytes[start]` is `b'"'` or `b'\''`, returns the byte offset immediately after the
+/// matching closing quote (always a UTF-8 char boundary), or `None` if unclosed.
+pub(super) fn skip_quoted(bytes: &[u8], start: usize) -> Option<usize> {
+    let quote = *bytes.get(start)?;
+    debug_assert!(quote == b'"' || quote == b'\'');
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Starting immediately after `<!`, skips a single `<!...>` markup declaration (respecting quoted
+/// strings and rejecting unexpected unquoted `<`) and returns the byte offset immediately after
+/// `>` (always a UTF-8 char boundary), or `None` if unclosed or malformed.
+pub(super) fn skip_markup_decl(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_quoted(bytes, i)?,
+            b'>' => return Some(i + 1),
+            b'<' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Advances past a well-bracketed `<!DOCTYPE ...>` declaration starting at `start`, including
+/// quoted strings and an optional `[...]` internal subset containing XML comments, processing
+/// instructions, and `<!...>` markup declarations.
+///
+/// Returns the byte offset immediately after the closing `>` (always a UTF-8 char boundary), or
+/// `None` if unclosed or malformed. Never expands XML entities or performs external lookups.
+pub(super) fn skip_doctype(src: &str, start: usize) -> Option<usize> {
     let bytes = src.as_bytes();
+    if !bytes.get(start..)?.starts_with(b"<!DOCTYPE") {
+        return None;
+    }
+    let mut i = start + 9;
+    if !bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        return None;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if matches!(bytes.get(i), None | Some(b'>' | b'[' | b']' | b'<' | b'"' | b'\'')) {
+        return None;
+    }
+    let mut in_subset = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_quoted(bytes, i)?,
+            b'[' => {
+                in_subset = true;
+                i += 1;
+                break;
+            }
+            b'>' => return Some(i + 1),
+            b'<' => return None,
+            _ => i += 1,
+        }
+    }
+    if !in_subset {
+        return None;
+    }
+    while i < bytes.len() {
+        match bytes[i] {
+            b']' => {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                return (bytes.get(i) == Some(&b'>')).then_some(i + 1);
+            }
+            b'<' => {
+                // `bytes[i] == b'<'` is ASCII, so `i` and ASCII prefix lengths are char boundaries.
+                let rem = &src[i..];
+                if let Some(after) = rem.strip_prefix("<!--") {
+                    let end = after.find("-->")?;
+                    i += 4 + end + 3;
+                } else if let Some(after) = rem.strip_prefix("<?") {
+                    let end = after.find("?>")?;
+                    i += 2 + end + 2;
+                } else if rem.starts_with("<!") {
+                    i = skip_markup_decl(bytes, i + 2)?;
+                } else {
+                    return None;
+                }
+            }
+            b'"' | b'\'' => i = skip_quoted(bytes, i)?,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Advances past ASCII whitespace, XML comments (`<!--...-->`), processing instructions
+/// (`<?...?>`), and — when `allow_doctype` is true — at most one `<!DOCTYPE ...>` declaration.
+/// Returns `None` on an unclosed/malformed construct or any other `<!` declaration.
+fn skip_misc(src: &str, mut pos: usize, allow_doctype: bool) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut seen_doctype = false;
     loop {
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
@@ -172,6 +273,11 @@ fn skip_misc(src: &str, mut pos: usize) -> Option<usize> {
             pos += 2 + end + 2;
             continue;
         }
+        if allow_doctype && !seen_doctype && rem.starts_with("<!DOCTYPE") {
+            pos = skip_doctype(src, pos)?;
+            seen_doctype = true;
+            continue;
+        }
         if rem.starts_with("<!") {
             return None;
         }
@@ -180,9 +286,11 @@ fn skip_misc(src: &str, mut pos: usize) -> Option<usize> {
 }
 
 /// Parses the opening tag of `body` if and only if `body` consists of a single root `<svg ...>`
-/// element (with optional surrounding whitespace, XML declarations, and comments).
+/// element (with optional UTF-8 BOM, surrounding whitespace, XML declarations, comments, and a
+/// prolog `<!DOCTYPE ...>`).
 pub(super) fn parse_root_svg(body: &str) -> Option<RootSvg<'_>> {
-    let tag_start = skip_misc(body, 0)?;
+    let start = if body.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+    let tag_start = skip_misc(body, start, true)?;
     let bytes = body.as_bytes();
     if !body[tag_start..].starts_with("<svg") {
         return None;
@@ -228,17 +336,13 @@ pub(super) fn parse_root_svg(body: &str) -> Option<RootSvg<'_>> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        let &quote = bytes.get(i).filter(|&&b| b == b'"' || b == b'\'')?;
-        i += 1;
-        let val_start = i;
-        while i < bytes.len() && bytes[i] != quote {
-            i += 1;
-        }
-        if i >= bytes.len() {
+        if !matches!(bytes.get(i), Some(b'"' | b'\'')) {
             return None;
         }
-        let value = &body[val_start..i];
-        i += 1;
+        let val_start = i + 1;
+        let after_q = skip_quoted(bytes, i)?;
+        let value = &body[val_start..after_q - 1];
+        i = after_q;
         if attrs.len() >= MAX_ROOT_ATTRS {
             return None;
         }
@@ -247,7 +351,7 @@ pub(super) fn parse_root_svg(body: &str) -> Option<RootSvg<'_>> {
 
     // Confirm no sibling elements follow this root <svg>: walk nested <svg> tags if not self-closing.
     let after_root = if self_closing { tag_end } else { find_matching_svg_close(body, tag_end)? };
-    let tail = skip_misc(body, after_root)?;
+    let tail = skip_misc(body, after_root, false)?;
     if tail != body.len() {
         return None;
     }
@@ -256,8 +360,8 @@ pub(super) fn parse_root_svg(body: &str) -> Option<RootSvg<'_>> {
 }
 
 /// Starting immediately after an opening `<svg ...>`, finds the byte offset immediately after its
-/// matching `</svg>`, respecting XML comments, processing instructions, quoted attribute values,
-/// and nested `<svg>` elements.
+/// matching `</svg>`, respecting XML comments, CDATA sections, processing instructions, quoted
+/// attribute values, and nested `<svg>` elements.
 fn find_matching_svg_close(body: &str, mut pos: usize) -> Option<usize> {
     let bytes = body.as_bytes();
     let mut depth = 1usize;
@@ -268,6 +372,11 @@ fn find_matching_svg_close(body: &str, mut pos: usize) -> Option<usize> {
         if let Some(after) = rem.strip_prefix("<!--") {
             let end = after.find("-->")?;
             pos += 4 + end + 3;
+            continue;
+        }
+        if let Some(after) = rem.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>")?;
+            pos += 9 + end + 3;
             continue;
         }
         if let Some(after) = rem.strip_prefix("<?") {
@@ -300,17 +409,7 @@ fn find_matching_svg_close(body: &str, mut pos: usize) -> Option<usize> {
         let mut self_closing = false;
         while i < bytes.len() {
             match bytes[i] {
-                b'"' | b'\'' => {
-                    let q = bytes[i];
-                    i += 1;
-                    while i < bytes.len() && bytes[i] != q {
-                        i += 1;
-                    }
-                    if i >= bytes.len() {
-                        return None;
-                    }
-                    i += 1;
-                }
+                b'"' | b'\'' => i = skip_quoted(bytes, i)?,
                 b'/' if bytes.get(i + 1) == Some(&b'>') => {
                     self_closing = true;
                     i += 2;
