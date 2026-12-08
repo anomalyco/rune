@@ -35,6 +35,7 @@ pub(crate) struct StackEnv {
     pub(crate) safe_area: [f32; 4],
     pub(crate) keyboard_inset: f32,
     pub(crate) display_features: Option<Rc<[crate::DisplayFeature]>>,
+    pub(crate) touch_controls: bool,
     pub(crate) touch_long_press: Option<f64>,
     pub(crate) accent: crate::SystemAccent,
     pub(crate) reduced_transparency: bool,
@@ -49,6 +50,7 @@ impl Default for StackEnv {
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             display_features: None,
+            touch_controls: true,
             touch_long_press: None,
             accent: crate::SystemAccent::DEFAULT,
             reduced_transparency: false,
@@ -150,6 +152,7 @@ impl PageEntry {
             damage: EmbedDamage::default(),
             #[cfg(target_os = "android")]
             renderer_generation: 0,
+            env_touch_controls: true,
             focused: false,
             _incoming: incoming,
             ready_notified: false,
@@ -214,6 +217,7 @@ impl PageEntry {
             damage: EmbedDamage::default(),
             #[cfg(target_os = "android")]
             renderer_generation: 0,
+            env_touch_controls: true,
             focused: false,
             _incoming: crate::open_url::incoming::Listeners::default(),
             ready_notified: false,
@@ -270,6 +274,7 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) damage: EmbedDamage,
     #[cfg(target_os = "android")]
     pub(super) renderer_generation: u64,
+    env_touch_controls: bool,
     focused: bool,
     _incoming: crate::open_url::incoming::Listeners,
     ready_notified: bool,
@@ -366,7 +371,8 @@ impl<S: 'static> TypedPage<S> {
         core.set_window_key(Some(&self.key));
         core.transparent = self.transparent;
         core.host.set_color_scheme(self.color_scheme);
-        core.set_touch_controls(true);
+        self.env_touch_controls = env.touch_controls;
+        core.set_touch_controls(env.touch_controls);
         core.set_os_drag(false);
         core.set_pointer_lock_supported(false);
         #[cfg(target_os = "android")]
@@ -410,6 +416,10 @@ impl<S: 'static> TypedPage<S> {
             core.set_safe_area(env.safe_area);
             core.set_keyboard_inset(env.keyboard_inset);
             core.set_display_features(env.display_features.as_deref().unwrap_or(&[]).iter().copied());
+            if self.env_touch_controls != env.touch_controls {
+                self.env_touch_controls = env.touch_controls;
+                core.set_touch_controls(env.touch_controls);
+            }
             core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
             core.set_system_accent(env.accent);
             core.set_system_reduced_transparency(env.reduced_transparency);

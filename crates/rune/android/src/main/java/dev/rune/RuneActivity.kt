@@ -78,6 +78,7 @@ open class RuneActivity : Activity() {
             launchUserPresence(requestId, reason, cancelLabel, allowDeviceCredential)
         }
         setContentView(runeView)
+        runeView.requestFocus()
         actionBar?.hide()
         if (savedInstanceState == null) {
             dispatchViewIntent(intent)

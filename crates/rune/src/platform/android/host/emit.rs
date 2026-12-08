@@ -263,6 +263,7 @@ pub(super) fn dispatch(
                 Effect::SetReducedTransparency(reduced) => host.stack.set_reduced_transparency(reduced),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
+                Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
                 Effect::SetTouchLongPress(secs) => host.stack.set_touch_long_press(secs),
                 Effect::Touch { id, phase, x, y, time_secs } => {
                     host.stack.touch(id, phase, x, y, time_secs);

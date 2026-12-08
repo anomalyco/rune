@@ -65,6 +65,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeStop", c"()V", native_stop as *const () as *mut c_void),
             jni_method(c"nativeBack", c"()Z", native_back as *const () as *mut c_void),
             jni_method(c"nativeTouch", c"(IIIFFJ)V", native_touch as *const () as *mut c_void),
+            jni_method(c"nativeTouchControls", c"(Z)V", native_touch_controls as *const () as *mut c_void),
             jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
             jni_method(c"nativeWake", c"()V", native_wake as *const () as *mut c_void),
             jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
@@ -443,6 +444,12 @@ unsafe extern "system" fn native_touch(
 ) {
     jni_guard((), || {
         let _ = dispatch(env, this, Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms }, ptr::null_mut());
+    })
+}
+
+unsafe extern "system" fn native_touch_controls(env: *mut JNIEnv, this: jobject, touch: jboolean) {
+    jni_guard((), || {
+        let _ = dispatch(env, this, Event::TouchControlsChanged(touch != JNI_FALSE), ptr::null_mut());
     })
 }
 

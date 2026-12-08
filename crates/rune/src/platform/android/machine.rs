@@ -39,6 +39,8 @@ pub(crate) struct State {
     pub(crate) keyboard_inset: f32,
     /// Foldable display creases/hinges in logical window dp from `androidx.window.extensions`.
     pub(crate) display_features: Vec<crate::DisplayFeature>,
+    /// Whether the device exposes a primary touchscreen (`false` on Android TV / non-touch hosts).
+    pub(crate) touch_controls: bool,
     /// System long-press delay in seconds from `ViewConfiguration.getLongPressTimeout()`,
     /// when positive (`None` keeps Rune's 0.5 s default).
     pub(crate) long_press_secs: Option<f64>,
@@ -62,6 +64,7 @@ impl Default for State {
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             display_features: Vec::new(),
+            touch_controls: true,
             long_press_secs: None,
             accent: None,
             reduced_transparency: false,
@@ -136,6 +139,8 @@ pub(crate) enum Event {
     BackDone {
         consumed: bool,
     },
+    /// Whether the device reports primary touch controls (`false` on Android TV / non-touch).
+    TouchControlsChanged(bool),
     /// System touch long-press timeout in milliseconds (`ViewConfiguration.getLongPressTimeout`).
     LongPressTimeoutChanged(i32),
     /// One Android `MotionEvent` touch sample (including batched historical samples).
@@ -173,6 +178,8 @@ pub(crate) enum Effect {
     SetVisible(bool),
     /// Synchronize top-page window focus (`App::on_focus` and `El::on_window_focus`).
     SetActive(bool),
+    /// Update `Runtime::set_touch_controls` from the Android device configuration.
+    SetTouchControls(bool),
     /// Update `Runtime::set_touch_long_press` (`None` restores Rune's 0.5 s default).
     SetTouchLongPress(Option<f64>),
     /// Deliver one touch sample in logical dp and seconds to `Runtime::touch`.
@@ -344,6 +351,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             effects.push(Effect::SetKeyboardInset(state.keyboard_inset));
             if !state.display_features.is_empty() {
                 effects.push(Effect::SetDisplayFeatures(state.display_features.clone()));
+            }
+            if !state.touch_controls {
+                effects.push(Effect::SetTouchControls(false));
             }
             if state.long_press_secs.is_some() {
                 effects.push(Effect::SetTouchLongPress(state.long_press_secs));
@@ -553,6 +563,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         Event::BackDone { consumed } => {
             if consumed {
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::TouchControlsChanged(touch) => {
+            if state.touch_controls != touch {
+                state.touch_controls = touch;
+                effects.push(Effect::SetTouchControls(touch));
                 request_frame(state, &mut effects);
             }
         }

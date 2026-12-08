@@ -407,6 +407,13 @@ impl El {
     /// this scope, preferring candidates overlapping along the perpendicular band and staying put
     /// without wrapping when no candidate exists in that direction.
     ///
+    /// When nothing currently has focus, an unhandled unmodified arrow key enters the nearest
+    /// reachable `directional_focus` scope (preferring an `El::autofocus` descendant, else the
+    /// first focusable descendant on `Down`/`Right` or the last on `Up`/`Left`), enabling
+    /// cold-launch D-pad and TV remote navigation. Pair with
+    /// [`Cx::press_on_return`](crate::Cx::press_on_return) or [`El::press_on_return`] so remote
+    /// Select / `Enter` activates focused controls.
+    ///
     /// Nested `directional_focus` containers search the innermost scope first and fall through to
     /// an enclosing `directional_focus` container at an edge, stopping at modal and inert
     /// boundaries.

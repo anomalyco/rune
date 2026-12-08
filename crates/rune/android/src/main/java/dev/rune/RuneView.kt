@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -156,6 +157,7 @@ open class RuneView(
             dispatchInsets(insets)
         }
         nativeInit()
+        syncTouchControls()
         syncLongPressTimeout()
         syncSystemAppearance()
     }
@@ -176,6 +178,7 @@ open class RuneView(
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        syncTouchControls(newConfig)
         syncSystemAppearance()
     }
 
@@ -607,6 +610,17 @@ open class RuneView(
     private fun isDarkMode(): Boolean {
         val mask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         return mask == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    private fun hasTouchControls(config: Configuration = resources.configuration): Boolean {
+        val isTv = (config.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
+        if (isTv) return false
+        return context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+            || config.touchscreen != Configuration.TOUCHSCREEN_NOTOUCH
+    }
+
+    private fun syncTouchControls(config: Configuration = resources.configuration) {
+        nativeTouchControls(hasTouchControls(config))
     }
 
     private fun syncLongPressTimeout() {
@@ -1247,6 +1261,7 @@ open class RuneView(
         yPx: Float,
         timeMs: Long,
     )
+    private external fun nativeTouchControls(touch: Boolean)
     private external fun nativeLongPressTimeout(timeoutMs: Int)
     private external fun nativeWake()
     private external fun nativeDestroy()
