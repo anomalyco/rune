@@ -329,7 +329,7 @@ impl Measurement<'_> {
             let Some(&list) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) else { continue };
             for n in nodes.iter_mut().skip(list + 1).take_while(|n| n.parent >= Some(list)).filter(|n| n.parent == Some(list)) {
                 let q = n.key.as_deref().and_then(|k| v.index_of(k)).is_some_and(|row| v.mounts_quietly(row, self.commits));
-                    n.set_virtual_mount(q);
+                n.set_virtual_mount(q);
             }
         }
     }

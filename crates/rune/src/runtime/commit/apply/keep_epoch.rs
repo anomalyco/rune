@@ -464,7 +464,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
 
 fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCold>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.live.is_empty() && a.live_placeholder.is_none();
+        return a.input.is_none() && a.live.is_empty() && a.live_placeholder.is_none();
     }
     let NodeCold {
         elided, input, focus, static_scale, time_scale,

@@ -15,15 +15,15 @@ pub(crate) const COLD_MAX_ENTRIES: usize = 512;
 
 /// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
 /// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
-pub(crate) const COLD_MAX_BYTES: usize = 8 << 20;
+pub(crate) const COLD_MAX_BYTES: u64 = 8 << 20;
 
 #[inline]
-fn entry_cold_bytes(e: &super::Entry) -> usize {
-    e.built.own_bytes
-        .saturating_add(std::mem::size_of::<super::Entry>())
-        .saturating_add(e.id.len())
-        .saturating_add(e.key.as_ref().map_or(0, String::capacity))
-        .saturating_add(e.nested.capacity().saturating_mul(std::mem::size_of::<std::rc::Rc<str>>()))
+fn entry_cold_bytes(e: &super::Entry) -> u64 {
+    (e.built.own_bytes as u64)
+        .saturating_add(std::mem::size_of::<super::Entry>() as u64)
+        .saturating_add(e.id.len() as u64)
+        .saturating_add(e.key.as_ref().map_or(0, String::capacity) as u64)
+        .saturating_add((e.nested.capacity() as u64).saturating_mul(std::mem::size_of::<std::rc::Rc<str>>() as u64))
 }
 
 fn own_has_secure(el: &El) -> bool {
@@ -88,7 +88,7 @@ impl MemoCache {
         since: u64,
         grace: u64,
         max_cold: usize,
-        max_cold_bytes: usize,
+        max_cold_bytes: u64,
     ) {
         // A commit that didn't build the view used no memos, and drops none.
         if self.pass < since {
@@ -99,7 +99,8 @@ impl MemoCache {
         let epoch = self.keep_epoch;
         let before = self.entries.len();
         let mut cold_count = 0usize;
-        let mut cold_bytes = 0usize;
+        let mut cold_bytes = 0u64;
+        let mut oversized_ids: Option<std::collections::HashSet<std::rc::Rc<str>>> = None;
         self.entries.retain(|_, e| {
             if e.pass >= since {
                 e.cold_since = 0;
@@ -109,7 +110,8 @@ impl MemoCache {
                 return false;
             }
             let bytes = entry_cold_bytes(e);
-            if bytes > max_cold_bytes {
+            if bytes > max_cold_bytes || (e.built.max_subtree_bytes as u64) > max_cold_bytes {
+                oversized_ids.get_or_insert_with(Default::default).insert(e.id.clone());
                 return false;
             }
             if e.cold_since == 0 {
@@ -125,6 +127,31 @@ impl MemoCache {
             cold_bytes = cold_bytes.saturating_add(bytes);
             true
         });
+        // Cascade-evict any cold parent whose `nested` references a dropped oversized entry
+        // (covers exact-boundary cases where a child's `Entry` overhead pushed it over cap
+        // while `Built::max_subtree_bytes` alone was `<= max_cold_bytes`).
+        if let Some(mut dropped) = oversized_ids {
+            loop {
+                self.cold_evict_scratch.clear();
+                self.cold_evict_scratch.extend(
+                    self.entries
+                        .values()
+                        .filter(|e| e.cold_since != 0 && e.nested.iter().any(|nid| dropped.contains(nid)))
+                        .map(|e| (e.cold_since, e.pass, e.id.clone())),
+                );
+                if self.cold_evict_scratch.is_empty() {
+                    break;
+                }
+                for (_, _, id) in self.cold_evict_scratch.drain(..) {
+                    if let Some(removed) = self.entries.remove(&id) {
+                        cold_count -= 1;
+                        cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
+                        dropped.insert(id);
+                    }
+                }
+            }
+            self.cold_evict_scratch.clear();
+        }
         if cold_count > max_cold || cold_bytes > max_cold_bytes {
             self.cold_evict_scratch.clear();
             self.cold_evict_scratch.extend(
@@ -223,7 +250,7 @@ impl MemoCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn cold_bytes(&self) -> usize {
+    pub(crate) fn cold_bytes(&self) -> u64 {
         self.entries.values().filter(|e| e.cold_since != 0).map(entry_cold_bytes).sum()
     }
 }

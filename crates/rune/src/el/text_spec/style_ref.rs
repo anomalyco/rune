@@ -21,24 +21,34 @@ pub struct StyleBox {
 static BODY_BOX: StyleBox = StyleBox { style: crate::tok::type_::BODY };
 
 const CACHE_SLOTS: usize = 128;
+const PROBE_LEN: usize = 4;
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 thread_local! {
-    /// Bounded direct-mapped weak interner: drops transient styles (e.g. animated font sizes)
-    /// as soon as their last `TextSpec` drops, capping per-thread overhead to 128 weak pointers.
+    /// Bounded 4-way linear-probing weak interner: drops transient styles (e.g. animated font
+    /// sizes) as soon as their last `TextSpec` drops, capping per-thread overhead to 128 weak
+    /// pointers while avoiding direct-mapped pair collisions (e.g. 14pt regular vs semibold).
     static STYLE_CACHE: RefCell<[Option<Weak<StyleBox>>; CACHE_SLOTS]> =
         const { RefCell::new([const { None }; CACHE_SLOTS]) };
 }
 
-#[derive(Default)]
 struct BitHasher(u64);
+
+impl BitHasher {
+    #[inline]
+    const fn new() -> Self {
+        Self(FNV_OFFSET_BASIS)
+    }
+}
 
 impl Hasher for BitHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        let mut h = self.0;
         for &b in bytes {
             h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            h = h.wrapping_mul(FNV_PRIME);
         }
         self.0 = h;
     }
@@ -60,25 +70,60 @@ fn optical_bits_eq(a: OpticalSize, b: OpticalSize) -> bool {
 
 #[inline]
 pub(super) fn style_bits_eq(a: TextStyle, b: TextStyle) -> bool {
-    a.size.to_bits() == b.size.to_bits()
-        && a.weight.to_bits() == b.weight.to_bits()
-        && a.line_height.to_bits() == b.line_height.to_bits()
-        && a.tracking.to_bits() == b.tracking.to_bits()
-        && a.italic == b.italic
-        && optical_bits_eq(a.optical_size, b.optical_size)
-        && a.family == b.family
-        && a.variations == b.variations
-        && a.features == b.features
+    // Exhaustive destructuring so adding a field to `TextStyle` fails to compile here instead of
+    // silently aliasing distinct styles in the interner.
+    let TextStyle {
+        size: a_size,
+        weight: a_weight,
+        family: a_family,
+        line_height: a_line_height,
+        tracking: a_tracking,
+        variations: a_variations,
+        features: a_features,
+        optical_size: a_optical_size,
+        italic: a_italic,
+    } = a;
+    let TextStyle {
+        size: b_size,
+        weight: b_weight,
+        family: b_family,
+        line_height: b_line_height,
+        tracking: b_tracking,
+        variations: b_variations,
+        features: b_features,
+        optical_size: b_optical_size,
+        italic: b_italic,
+    } = b;
+    a_size.to_bits() == b_size.to_bits()
+        && a_weight.to_bits() == b_weight.to_bits()
+        && a_line_height.to_bits() == b_line_height.to_bits()
+        && a_tracking.to_bits() == b_tracking.to_bits()
+        && a_italic == b_italic
+        && optical_bits_eq(a_optical_size, b_optical_size)
+        && a_family == b_family
+        && a_variations == b_variations
+        && a_features == b_features
 }
 
 fn hash_style_bits(s: TextStyle) -> usize {
-    let mut h = BitHasher::default();
-    s.size.to_bits().hash(&mut h);
-    s.weight.to_bits().hash(&mut h);
-    s.line_height.to_bits().hash(&mut h);
-    s.tracking.to_bits().hash(&mut h);
-    s.italic.hash(&mut h);
-    match s.optical_size {
+    let TextStyle {
+        size,
+        weight,
+        family,
+        line_height,
+        tracking,
+        variations,
+        features,
+        optical_size,
+        italic,
+    } = s;
+    let mut h = BitHasher::new();
+    size.to_bits().hash(&mut h);
+    weight.to_bits().hash(&mut h);
+    line_height.to_bits().hash(&mut h);
+    tracking.to_bits().hash(&mut h);
+    italic.hash(&mut h);
+    match optical_size {
         OpticalSize::Auto => 0u8.hash(&mut h),
         OpticalSize::FontDefault => 1u8.hash(&mut h),
         OpticalSize::Fixed(v) => {
@@ -86,7 +131,7 @@ fn hash_style_bits(s: TextStyle) -> usize {
             v.to_bits().hash(&mut h);
         }
     }
-    match s.family {
+    match family {
         Family::Sans => 0u8.hash(&mut h),
         Family::Mono => 1u8.hash(&mut h),
         Family::SystemMono => 2u8.hash(&mut h),
@@ -95,8 +140,8 @@ fn hash_style_bits(s: TextStyle) -> usize {
             name.hash(&mut h);
         }
     }
-    s.variations.hash(&mut h);
-    s.features.hash(&mut h);
+    variations.hash(&mut h);
+    features.hash(&mut h);
     let x = h.finish();
     ((x ^ (x >> 32)) as usize) & (CACHE_SLOTS - 1)
 }
@@ -132,17 +177,26 @@ impl StyleRef {
 
     #[inline(never)]
     fn intern_slow(style: TextStyle) -> Self {
-        let idx = hash_style_bits(style);
+        let base = hash_style_bits(style);
         let rc = STYLE_CACHE
             .try_with(|cache| {
                 let mut slots = cache.borrow_mut();
-                if let Some(existing) = slots[idx].as_ref().and_then(Weak::upgrade)
-                    && style_bits_eq(existing.style, style)
-                {
-                    return existing;
+                let mut free_slot = None;
+                for step in 0..PROBE_LEN {
+                    let idx = (base + step) & (CACHE_SLOTS - 1);
+                    match slots[idx].as_ref().and_then(Weak::upgrade) {
+                        Some(existing) if style_bits_eq(existing.style, style) => return existing,
+                        Some(_) => {}
+                        None => {
+                            if free_slot.is_none() {
+                                free_slot = Some(idx);
+                            }
+                        }
+                    }
                 }
                 let fresh = Rc::new(StyleBox { style });
-                slots[idx] = Some(Rc::downgrade(&fresh));
+                let dst = free_slot.unwrap_or(base);
+                slots[dst] = Some(Rc::downgrade(&fresh));
                 fresh
             })
             .unwrap_or_else(|_| Rc::new(StyleBox { style }));
@@ -152,3 +206,26 @@ impl StyleRef {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<StyleRef>() == 8);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_way_probe_keeps_colliding_regular_and_semibold_shared() {
+        let reg = TextStyle::new(14.0, 400.0);
+        let semi = TextStyle::new(14.0, 600.0);
+        let r1 = StyleRef::from_style(reg);
+        let s1 = StyleRef::from_style(semi);
+        let r2 = StyleRef::from_style(reg);
+        let s2 = StyleRef::from_style(semi);
+        assert!(StyleRef::ptr_eq(&r1, &r2), "14pt regular reused despite hash collision with 14pt semibold");
+        assert!(StyleRef::ptr_eq(&s1, &s2), "14pt semibold reused despite hash collision with 14pt regular");
+        assert!(StyleRef::from_style(crate::tok::type_::BODY).0.is_none(), "BODY stays unallocated None");
+        let unique = TextStyle::new(37.25, 456.0);
+        let u = StyleRef::from_style(unique);
+        let weak = Rc::downgrade(u.0.as_ref().unwrap());
+        drop(u);
+        assert!(weak.upgrade().is_none(), "transient style drops when last StyleRef drops");
+    }
+}

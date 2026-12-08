@@ -22,6 +22,7 @@ fn test_inherited() -> InheritedFlatten {
 fn stub_node(id: u64) -> Node {
     let mut flags = types::NodeFlags::default();
     flags.set(types::NodeFlags::IN_FLOW, true);
+    flags.set(types::NodeFlags::MOVED_STUB, true);
     Node {
         id: NodeId(id),
         path: String::new(),

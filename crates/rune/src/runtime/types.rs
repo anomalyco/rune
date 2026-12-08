@@ -251,9 +251,6 @@ impl Node {
         }
     }
 
-    /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
-    /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
-    /// identity, parent index, geometry and track flags that `apply` and retry restoration read.
     #[inline]
     pub(super) fn set_elided(&mut self, elided: Option<Elision>) {
         if elided.is_some() || self.cold.get().is_some_and(|c| c.elided.is_some()) {
@@ -298,6 +295,9 @@ impl Node {
     #[inline(always)] pub(super) const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
     #[inline(always)] pub(super) fn set_collapsing(&mut self, on: bool) { self.flags.set(NodeFlags::COLLAPSING, on); }
 
+    /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
+    /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
+    /// identity, parent index, geometry and track flags that `apply` and retry restoration read.
     pub(super) fn moved_stub(old: &Self) -> Self {
         Node {
             id: old.id,
