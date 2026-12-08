@@ -214,12 +214,22 @@ impl PageStack {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64) {
-        let env = self.env.clone();
-        let wake = self.waker.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.touch(id, phase, x, y, time_secs, env, &wake);
-        }
+        self.touch_with_telemetry(id, phase, x, y, time_secs, crate::el::PointerTelemetry::touch(id, None));
+    }
+    pub(crate) fn touch_with_telemetry(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.touch(id, phase, x, y, time_secs, telemetry, env, &wake); }
+    }
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    pub(crate) fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.pointer_hover(x, y, telemetry, env, &wake); }
+    }
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+    pub(crate) fn pointer_leave(&mut self) {
+        if let Some(top) = self.top_page_mut() { top.pointer_leave(); }
     }
 
     #[cfg(target_os = "android")]

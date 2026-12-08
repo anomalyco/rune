@@ -298,6 +298,7 @@ fn destroy_closes_wake_gate_before_touch_cancel_and_detach_callbacks() {
             x: 10.0,
             y: 20.0,
             time_secs: 1.0,
+            telemetry: Default::default(),
         },
     );
 

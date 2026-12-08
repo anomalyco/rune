@@ -87,6 +87,7 @@ fn background_stops_display_link_cancels_touches_trims_memory_and_foreground_res
             x: 100.0,
             y: 200.0,
             time_secs: 1.5,
+            telemetry: Default::default(),
         },
     );
 
@@ -101,6 +102,7 @@ fn background_stops_display_link_cancels_touches_trims_memory_and_foreground_res
                 x: 0.0,
                 y: 0.0,
                 time_secs: 0.0,
+                telemetry: crate::el::PointerTelemetry::touch(7, None),
             },
             Effect::StopDisplayLink,
             Effect::SetActive(false),
@@ -478,6 +480,7 @@ fn touch_forwarding_skips_stationary_and_wakes_idle_link() {
                 x: 50.0,
                 y: 60.0,
                 time_secs: 1.0,
+                telemetry: Default::default(),
             }
         )
         .is_empty()
@@ -494,6 +497,7 @@ fn touch_forwarding_skips_stationary_and_wakes_idle_link() {
                 x: 50.0,
                 y: 60.0,
                 time_secs: 1.0,
+                telemetry: Default::default(),
             }
         ),
         vec![
@@ -503,6 +507,7 @@ fn touch_forwarding_skips_stationary_and_wakes_idle_link() {
                 x: 50.0,
                 y: 60.0,
                 time_secs: 1.0,
+                telemetry: crate::el::PointerTelemetry::touch(42, None),
             },
             Effect::StartDisplayLink,
         ]
@@ -516,6 +521,7 @@ fn touch_forwarding_skips_stationary_and_wakes_idle_link() {
                 x: 55.0,
                 y: 80.0,
                 time_secs: 1.016,
+                telemetry: Default::default(),
             }
         ),
         vec![Effect::Touch {
@@ -524,6 +530,7 @@ fn touch_forwarding_skips_stationary_and_wakes_idle_link() {
             x: 55.0,
             y: 80.0,
             time_secs: 1.016,
+            telemetry: crate::el::PointerTelemetry::touch(42, None),
         }]
     );
     assert_eq!(
@@ -535,6 +542,7 @@ fn touch_forwarding_skips_stationary_and_wakes_idle_link() {
                 x: 55.0,
                 y: 80.0,
                 time_secs: 1.032,
+                telemetry: Default::default(),
             }
         ),
         vec![Effect::Touch {
@@ -543,6 +551,7 @@ fn touch_forwarding_skips_stationary_and_wakes_idle_link() {
             x: 55.0,
             y: 80.0,
             time_secs: 1.032,
+            telemetry: crate::el::PointerTelemetry::touch(42, None),
         }]
     );
 }

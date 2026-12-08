@@ -33,6 +33,7 @@ impl RuntimeCore {
             press_mods: self.kbd.held_mods,
             velocity: [0.0; 2],
             time: self.event_time_for(touch),
+            telemetry: self.pointer.current_telemetry_with_touch(touch),
         }
     }
 
@@ -440,7 +441,7 @@ impl RuntimeCore {
                 self.frame.queue.push_press(
                     Action::Drag(
                         path,
-                        Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity: self.sample_drag_velocity(&vel), time: self.sample_drag_time(&vel), ..d },
+                        Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity: self.sample_drag_velocity(&vel), time: self.sample_drag_time(&vel), telemetry: self.pointer.drag_telemetry(d.telemetry), ..d },
                         button,
                     ),
                     activation,
@@ -464,7 +465,7 @@ impl RuntimeCore {
         if has_drag {
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
-            self.frame.queue.push_press(Action::Drag(path.clone(), Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity: self.sample_drag_velocity(&vel), time: self.sample_drag_time(&vel), ..d }, button), activation);
+            self.frame.queue.push_press(Action::Drag(path.clone(), Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity: self.sample_drag_velocity(&vel), time: self.sample_drag_time(&vel), telemetry: self.pointer.drag_telemetry(d.telemetry), ..d }, button), activation);
         }
         // A press that travelled past `CLICK_SLOP` (mouse) or `TOUCH_SLOP` (touch) latched
         // `moved = true` in `move_pointer`: even if it returns before release, it is a drag.

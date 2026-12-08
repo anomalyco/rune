@@ -279,7 +279,6 @@ impl Touch {
         self.state.single()
     }
 
-    #[cfg(test)]
     #[inline]
     pub(super) fn state(&self) -> TouchState {
         self.state

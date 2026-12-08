@@ -137,7 +137,7 @@ impl RuntimeCore {
             (Ak::Click, Some(k)) if enabled => self.queue_a11y_link(path, k),
             (Ak::ShowContextMenu, Some(k)) if enabled => {
                 let Some((_, r)) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next() else { return false };
-                let ev = self.pointer_event(i, r[0], r[3]).with_touch(false);
+                let ev = self.pointer_event(i, r[0], r[3]).with_mouse();
                 self.queue_a11y_link_secondary(path, k, ev);
             }
             (Ak::Focus, Some(k)) if focusable => self.queue_a11y(path, A11yAct::Focus(Some(k))),
@@ -153,7 +153,7 @@ impl RuntimeCore {
             }
             (Ak::ShowContextMenu, None) if secondary => {
                 let r = self.drawn_box(i);
-                let ev = self.pointer_event(i, r[0], r[3]).with_touch(false);
+                let ev = self.pointer_event(i, r[0], r[3]).with_mouse();
                 self.queue_a11y_secondary_press(path, ev);
             }
             (Ak::CustomAction, None) if enabled => {

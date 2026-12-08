@@ -400,8 +400,9 @@ pub(super) unsafe fn route_touch(
                     );
                     let (w, _) = apply_field_touch_effects(inner, ft_effs, &mut pending);
                     wake |= w;
-                    for tid in inner.state.touches.cancel_all() {
-                        inner.app.touch(tid, TouchPhase::Cancelled, 0.0, 0.0, time_secs);
+                    for (tid, kind) in inner.state.touches.cancel_all_with_kind() {
+                        let telemetry = crate::el::PointerTelemetry { kind, id: tid, metrics: None };
+                        inner.app.touch(tid, TouchPhase::Cancelled, 0.0, 0.0, time_secs, telemetry);
                         wake = true;
                     }
                 }

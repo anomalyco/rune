@@ -14,13 +14,20 @@ mod handles_tests;
 mod erased_tests;
 #[cfg(test)]
 mod erased_extra_tests;
+#[cfg(test)]
+mod pointer_tests;
 
 pub(crate) use keymap::ActionFn;
 pub use keymap::ActionHandler;
 pub use handles::{A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler};
 pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
 pub use observers::{AnyPressHandler, ButtonHandler, DragEndHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler};
-pub use pointer::{PointerEvent, PointerPress};
+pub use pointer::{PointerEvent, PointerKind, PointerMetrics, PointerPress};
+pub(crate) use pointer::PointerTelemetry;
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) use pointer::altitude_azimuth_to_tilt;
+#[cfg(any(test, target_os = "android"))]
+pub(crate) use pointer::android_tilt_orientation_to_tilt;
 pub use text::{FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler, PasteHandler, PillPressHandler};
 
 use super::*;
@@ -402,6 +409,7 @@ pub struct Drag {
     pub(crate) velocity: [f32; 2],
     /// Event timestamp in seconds on the gesture's steady clock.
     pub(crate) time: f64,
+    pub(crate) telemetry: PointerTelemetry,
 }
 
 impl Drag {

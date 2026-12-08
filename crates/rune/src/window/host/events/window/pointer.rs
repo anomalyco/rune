@@ -75,6 +75,10 @@ impl Host {
                 crate::platform::wayland::serial::wire::drain_window(&l.window);
             }
         }
+        #[cfg(target_os = "windows")]
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
+            crate::platform::win32::touch_input::current_promoted_telemetry(),
+        );
         let (redraw, drag_out) = cursor_moved_physical_core(
             app,
             &mut l.timer_frame,
@@ -82,6 +86,8 @@ impl Host {
             position.x,
             position.y,
         );
+        #[cfg(target_os = "windows")]
+        let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         // Deferred mouse drags on Linux cross the drag threshold during motion while the
         // original press serial is still current on Wayland.
         if let Some(action) = app.rt_mut().take_titlebar_action() {
@@ -187,6 +193,10 @@ impl Host {
         }
         let _activation = (state == ElementState::Pressed)
             .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
+        #[cfg(target_os = "windows")]
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
+            crate::platform::win32::touch_input::current_promoted_telemetry(),
+        );
         let pressed = state == ElementState::Pressed;
         let mut dispatched = false;
         match button_at(app, &l.window, pressed) {
@@ -232,6 +242,8 @@ impl Host {
             }
             ButtonTarget::OffPlane => {}
         }
+        #[cfg(target_os = "windows")]
+        let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         if state == ElementState::Released { self.control_click = false; }
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();
@@ -248,6 +260,10 @@ impl Host {
         }
         let _activation = (state == ElementState::Pressed)
             .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
+        #[cfg(target_os = "windows")]
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
+            crate::platform::win32::touch_input::current_promoted_telemetry(),
+        );
         let pressed = state == ElementState::Pressed;
         let mut dispatched = false;
         match button_at(app, &l.window, pressed) {
@@ -273,6 +289,8 @@ impl Host {
             }
             ButtonTarget::OffPlane => {}
         }
+        #[cfg(target_os = "windows")]
+        let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }
@@ -289,6 +307,10 @@ impl Host {
         let _activation = (state == ElementState::Pressed)
             .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
         let pressed = state == ElementState::Pressed;
+        #[cfg(target_os = "windows")]
+        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
+            crate::platform::win32::touch_input::current_promoted_telemetry(),
+        );
         let mapped_button = pointer_button(button);
         let mut dispatched = false;
         match button_at(app, &l.window, pressed) {
@@ -310,6 +332,8 @@ impl Host {
             }
             ButtonTarget::OffPlane => {}
         }
+        #[cfg(target_os = "windows")]
+        let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }

@@ -117,7 +117,7 @@ pub struct Tx {
     /// `Tx::drag_id`.
     pub(crate) drag_id: Option<FileDragId>,
     /// `Tx::drop_point`.
-    pub(crate) drop_point: Option<PointerEvent>,
+    pub(crate) drop_point: Option<Box<PointerEvent>>,
     /// `Tx::drag_paths`.
     pub(crate) drag_paths: Option<Rc<[std::path::PathBuf]>>,
     /// `Tx::drag_mods`.
@@ -134,7 +134,7 @@ pub struct Tx {
     /// [`Tx::press_activation`].
     pub(crate) press_activation: Option<PressActivation>,
     /// `Tx::press_point`.
-    pub(crate) press_point: Option<PointerEvent>,
+    pub(crate) press_point: Option<Box<PointerEvent>>,
     /// Modifier keys held as the handler runs.
     pub(crate) mods: crate::Mods,
     /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).

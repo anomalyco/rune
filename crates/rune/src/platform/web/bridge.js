@@ -394,7 +394,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         fullScreen: false,
-        touchTimestamps: [], touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
+        touchTimestamps: [], pointerMoveTelemetry: [], lastPointerTelemetry: null, touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
@@ -448,14 +448,64 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // gets real event times for pan velocity, fling hold, and long-press delay compensation
     // without patching vendored winit.
     const MAX_TOUCH_TIMESTAMPS = 64;
+    const packPointerTelemetry = (item, fallback) => {
+        const pt = item.pointerType || fallback.pointerType || 'mouse';
+        const kind = pt === 'touch' ? 1 : pt === 'pen' ? 2 : 0;
+        const rawId = typeof item.pointerId === 'number' ? item.pointerId : fallback.pointerId;
+        const id = typeof rawId === 'number' && Number.isFinite(rawId) && rawId >= 0 ? rawId : 0;
+        if (kind === 0) {
+            return [0, id, Number.NaN, 0, 0, 0, Number.NaN, Number.NaN, Number.NaN, 0];
+        }
+        const rawP = typeof item.pressure === 'number' ? item.pressure : fallback.pressure;
+        const pressure = typeof rawP === 'number' && Number.isFinite(rawP) ? rawP : Number.NaN;
+        const rawTx = typeof item.tiltX === 'number' ? item.tiltX : fallback.tiltX;
+        const rawTy = typeof item.tiltY === 'number' ? item.tiltY : fallback.tiltY;
+        const rawTw = typeof item.twist === 'number' ? item.twist : fallback.twist;
+        const rawW = typeof item.width === 'number' ? item.width : fallback.width;
+        const rawH = typeof item.height === 'number' ? item.height : fallback.height;
+        const rawTp = typeof item.tangentialPressure === 'number' ? item.tangentialPressure : fallback.tangentialPressure;
+        const btn = typeof item.button === 'number' ? item.button : fallback.button;
+        const btns = typeof item.buttons === 'number' ? item.buttons : (typeof fallback.buttons === 'number' ? fallback.buttons : 0);
+        const eraser = btn === 5 || (btns & 32) !== 0;
+        const barrel = kind === 2 && (btn === 2 || (btns & 2) !== 0);
+        const flags = (eraser ? 1 : 0) | (barrel ? 2 : 0);
+        return [
+            kind,
+            id,
+            pressure,
+            typeof rawTx === 'number' && Number.isFinite(rawTx) ? rawTx : 0,
+            typeof rawTy === 'number' && Number.isFinite(rawTy) ? rawTy : 0,
+            typeof rawTw === 'number' && Number.isFinite(rawTw) ? rawTw : 0,
+            typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : Number.NaN,
+            typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0 ? rawH : Number.NaN,
+            kind === 2 && typeof rawTp === 'number' && Number.isFinite(rawTp) && rawTp !== 0 ? rawTp : Number.NaN,
+            flags,
+        ];
+    };
     const recordTouchTimestamp = (isMove, event) => {
-        if (event.target !== canvas || event.pointerType !== 'touch') return;
+        if (event.target !== canvas) return;
+        if (event.pointerType !== 'touch') {
+            if (isMove) {
+                const coalesced = typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : null;
+                const items = coalesced && coalesced.length > 0 ? coalesced : [event];
+                for (const item of items) {
+                    const packed = packPointerTelemetry(item, event);
+                    h.pointerMoveTelemetry.push(packed);
+                    if (h.pointerMoveTelemetry.length > MAX_TOUCH_TIMESTAMPS) h.pointerMoveTelemetry.shift();
+                    h.lastPointerTelemetry = packed;
+                }
+            } else {
+                h.pointerMoveTelemetry.length = 0;
+                h.lastPointerTelemetry = packPointerTelemetry(event, event);
+            }
+            return;
+        }
         // winit routes chorded pointermove (button !== -1) as a button press, not a touch move.
         if (isMove && typeof event.button === 'number' && event.button !== -1) return;
         const coalesced = isMove && typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : null;
         const items = coalesced && coalesced.length > 0 ? coalesced : [event];
         for (const item of items) {
-            h.touchTimestamps.push({ id: event.pointerId, ts: item.timeStamp });
+            h.touchTimestamps.push({ id: event.pointerId, ts: item.timeStamp, tel: packPointerTelemetry(item, event) });
             if (h.touchTimestamps.length > MAX_TOUCH_TIMESTAMPS) h.touchTimestamps.shift();
         }
     };
@@ -3527,15 +3577,46 @@ export function announceA11y(h, text, assertive) {
     requestAnimationFrame(() => { if (!h.disposed) el.textContent = text; });
 }
 
+const writeTelemetryOut = (tel, out) => {
+    if (!out || out.length < 10) return;
+    if (!tel) {
+        out[0] = Number.NaN;
+        return;
+    }
+    for (let i = 0; i < 10; i++) out[i] = tel[i];
+};
+
 // Pops the oldest captured PointerEvent.timeStamp (ms since timeOrigin) for touch pointer `id`,
 // clamped to performance.now(), or NaN when absent, non-finite, or non-positive.
 export function takeTouchTimestamp(h, id) {
+    return takeTouchTelemetry(h, id, null);
+}
+
+// Pops the oldest captured touch sample for `id`, writing its 10-lane W3C Pointer Events Level 3
+// telemetry vector into `out` (when provided) and returning the clamped timestamp (or NaN).
+export function takeTouchTelemetry(h, id, out) {
     const idx = h.touchTimestamps.findIndex(entry => entry.id === id);
-    if (idx < 0) return Number.NaN;
-    const [{ ts }] = h.touchTimestamps.splice(idx, 1);
+    if (idx < 0) {
+        writeTelemetryOut(null, out);
+        return Number.NaN;
+    }
+    const [entry] = h.touchTimestamps.splice(idx, 1);
+    writeTelemetryOut(entry.tel || null, out);
+    const ts = entry.ts;
     if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return Number.NaN;
     const now = performance.now();
     return Number.isFinite(now) && now > 0 ? Math.min(ts, now) : ts;
+}
+
+// Reads the latest captured 10-lane W3C Pointer Events Level 3 telemetry vector for non-touch
+// (`mouse` / `pen`) input into `out`. For `isMove`, drains coalesced `pointermove` samples in FIFO
+// order and falls back to `lastPointerTelemetry`. Returns `true` when telemetry was written.
+export function takePointerTelemetry(h, isMove, out) {
+    const tel = isMove && h.pointerMoveTelemetry.length > 0
+        ? h.pointerMoveTelemetry.shift()
+        : h.lastPointerTelemetry;
+    writeTelemetryOut(tel, out);
+    return tel !== null;
 }
 
 export function performanceNow() {
@@ -4312,6 +4393,8 @@ export function destroy(h) {
     h.pendingLinkDrag = null;
     h.a11yTouchId = null;
     h.touchTimestamps.length = 0;
+    h.pointerMoveTelemetry.length = 0;
+    h.lastPointerTelemetry = null;
     h.activeTouchId = null;
     cancelA11y(h);
     for (const remove of h.listeners) remove();

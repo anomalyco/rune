@@ -236,6 +236,8 @@ pub(crate) use helpers::{backing_scale, is_wayland, screen_origin, sync_screen_o
 pub(crate) use helpers::pointer_button;
 #[cfg(any(target_arch = "wasm32", all(test, target_os = "windows")))]
 pub(crate) use helpers::touch_core_at;
+#[cfg(test)]
+pub(crate) use helpers::winit_force_to_pressure;
 pub(in crate::window) use startup::Factory;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use startup::{Windows, start_all};

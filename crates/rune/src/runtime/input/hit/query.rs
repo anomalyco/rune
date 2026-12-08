@@ -41,7 +41,7 @@ impl RuntimeCore {
             window_x: x,
             window_y: y,
             pressing: self.pointer.any_button_down(),
-            touch: self.pointer.is_touch_input(),
+            telemetry: self.pointer.current_telemetry(),
         }
     }
 

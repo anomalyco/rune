@@ -478,7 +478,7 @@ fn touch_events_scale_to_dp_deduplicate_frames_and_replay_long_press_timeout() {
     assert_eq!(s.long_press_secs, Some(0.4));
     // Touch arriving while detached is ignored cleanly.
     assert!(run(&mut s, Event::Touch {
-        action: ACTION_DOWN, flags: 0, pointer_id: 0, x_px: 300.0, y_px: 600.0, time_ms: 100,
+        action: ACTION_DOWN, flags: 0, pointer_id: 0, x_px: 300.0, y_px: 600.0, time_ms: 100, telemetry: Default::default(),
     }).is_empty());
 
     let _ = run(&mut s, Event::Resumed);
@@ -488,32 +488,33 @@ fn touch_events_scale_to_dp_deduplicate_frames_and_replay_long_press_timeout() {
     let _ = run(&mut s, frame_done(false, None));
 
     // Batched touch sequence schedules exactly one Choreographer frame across multiple samples.
+    let t2 = crate::el::PointerTelemetry::touch(2, None);
     let down = run(&mut s, Event::Touch {
-        action: ACTION_DOWN, flags: 0, pointer_id: 2, x_px: 300.0, y_px: 600.0, time_ms: 1_000,
+        action: ACTION_DOWN, flags: 0, pointer_id: 2, x_px: 300.0, y_px: 600.0, time_ms: 1_000, telemetry: Default::default(),
     });
     assert_eq!(down, [
-        Effect::Touch { id: 2, phase: TouchPhase::Started, x: 100.0, y: 200.0, time_secs: 1.0 },
+        Effect::Touch { id: 2, phase: TouchPhase::Started, x: 100.0, y: 200.0, time_secs: 1.0, telemetry: t2 },
         Effect::ScheduleFrame,
     ]);
     let mv = run(&mut s, Event::Touch {
-        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_008,
+        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_008, telemetry: Default::default(),
     });
     assert_eq!(mv, [
-        Effect::Touch { id: 2, phase: TouchPhase::Moved, x: 110.0, y: 190.0, time_secs: 1.008 },
+        Effect::Touch { id: 2, phase: TouchPhase::Moved, x: 110.0, y: 190.0, time_secs: 1.008, telemetry: t2 },
     ]);
-    // Non-touch actions and non-finite coordinates emit nothing.
+    // Finger hover and non-finite coordinates emit nothing.
     assert!(run(&mut s, Event::Touch {
-        action: ACTION_HOVER_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_010,
+        action: ACTION_HOVER_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_010, telemetry: Default::default(),
     }).is_empty());
     assert!(run(&mut s, Event::Touch {
-        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: f32::NAN, y_px: 570.0, time_ms: 1_012,
+        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: f32::NAN, y_px: 570.0, time_ms: 1_012, telemetry: Default::default(),
     }).is_empty());
     // FLAG_CANCELED maps ACTION_UP to TouchPhase::Cancelled.
     let up = run(&mut s, Event::Touch {
-        action: ACTION_UP, flags: FLAG_CANCELED, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_016,
+        action: ACTION_UP, flags: FLAG_CANCELED, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_016, telemetry: Default::default(),
     });
     assert_eq!(up, [
-        Effect::Touch { id: 2, phase: TouchPhase::Cancelled, x: 110.0, y: 190.0, time_secs: 1.016 },
+        Effect::Touch { id: 2, phase: TouchPhase::Cancelled, x: 110.0, y: 190.0, time_secs: 1.016, telemetry: t2 },
     ]);
 
     // Accessibility setting updated on resume forwards immediately; invalid timeout restores default.

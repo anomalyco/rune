@@ -86,9 +86,12 @@ pub(super) trait AndroidPage {
         x: f32,
         y: f32,
         time_secs: f64,
+        telemetry: crate::el::PointerTelemetry,
         env: StackEnv,
         wake: &Waker,
     );
+    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker);
+    fn pointer_leave(&mut self);
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic>;
     #[cfg(target_os = "android")]
@@ -321,14 +324,30 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         x: f32,
         y: f32,
         time_secs: f64,
+        telemetry: crate::el::PointerTelemetry,
         env: StackEnv,
         wake: &Waker,
     ) {
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
-                core.touch(app, id, phase, x, y, time_secs);
+                core.dispatch_platform_pointer(app, id, phase, x, y, time_secs, telemetry);
             });
+        }
+    }
+
+    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker) {
+        self.ensure_runtime(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                let _ = core.dispatch_platform_hover(app, x, y, telemetry);
+            });
+        }
+    }
+
+    fn pointer_leave(&mut self) {
+        if let Some(rt) = &mut self.rt {
+            rt.core_mut().pointer_leave();
         }
     }
 

@@ -64,7 +64,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
             jni_method(c"nativeStop", c"()V", native_stop as *const () as *mut c_void),
             jni_method(c"nativeBack", c"()Z", native_back as *const () as *mut c_void),
-            jni_method(c"nativeTouch", c"(IIIFFJ)V", native_touch as *const () as *mut c_void),
+            jni_method(c"nativeTouch", c"(IIIIIFFFFFFFJ)V", native_touch as *const () as *mut c_void),
             jni_method(c"nativeTouchControls", c"(Z)V", native_touch_controls as *const () as *mut c_void),
             jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
             jni_method(c"nativeWake", c"()V", native_wake as *const () as *mut c_void),
@@ -439,11 +439,40 @@ unsafe extern "system" fn native_back(env: *mut JNIEnv, this: jobject) -> jboole
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn native_touch(
-    env: *mut JNIEnv, this: jobject, action: jint, flags: jint, pointer_id: jint, x_px: jfloat, y_px: jfloat, time_ms: jlong,
+    env: *mut JNIEnv,
+    this: jobject,
+    action: jint,
+    flags: jint,
+    pointer_id: jint,
+    tool_type: jint,
+    button_state: jint,
+    x_px: jfloat,
+    y_px: jfloat,
+    pressure: jfloat,
+    tilt_rad: jfloat,
+    orientation_rad: jfloat,
+    touch_major_px: jfloat,
+    touch_minor_px: jfloat,
+    time_ms: jlong,
 ) {
     jni_guard((), || {
-        let _ = dispatch(env, this, Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms }, ptr::null_mut());
+        let telemetry = crate::platform::android::touch::RawAndroidTouchTelemetry {
+            tool_type,
+            button_state,
+            pressure,
+            tilt_rad,
+            orientation_rad,
+            touch_major_px,
+            touch_minor_px,
+        };
+        let _ = dispatch(
+            env,
+            this,
+            Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms, telemetry },
+            ptr::null_mut(),
+        );
     })
 }
 

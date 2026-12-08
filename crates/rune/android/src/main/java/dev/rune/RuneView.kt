@@ -714,6 +714,58 @@ open class RuneView(
         return true
     }
 
+    private fun emitPointerSample(
+        action: Int,
+        flags: Int,
+        event: MotionEvent,
+        pointerIndex: Int,
+        x: Float,
+        y: Float,
+        timeMs: Long,
+        historyIndex: Int = -1,
+    ) {
+        val pressure = if (historyIndex >= 0) {
+            event.getHistoricalPressure(pointerIndex, historyIndex)
+        } else {
+            event.getPressure(pointerIndex)
+        }
+        val tilt = if (historyIndex >= 0) {
+            event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, historyIndex)
+        } else {
+            event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex)
+        }
+        val orientation = if (historyIndex >= 0) {
+            event.getHistoricalOrientation(pointerIndex, historyIndex)
+        } else {
+            event.getOrientation(pointerIndex)
+        }
+        val major = if (historyIndex >= 0) {
+            event.getHistoricalTouchMajor(pointerIndex, historyIndex)
+        } else {
+            event.getTouchMajor(pointerIndex)
+        }
+        val minor = if (historyIndex >= 0) {
+            event.getHistoricalTouchMinor(pointerIndex, historyIndex)
+        } else {
+            event.getTouchMinor(pointerIndex)
+        }
+        nativeTouch(
+            action,
+            flags,
+            event.getPointerId(pointerIndex),
+            event.getToolType(pointerIndex),
+            event.buttonState,
+            x,
+            y,
+            pressure,
+            tilt,
+            orientation,
+            major,
+            minor,
+            timeMs,
+        )
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
         val flags = event.flags
@@ -721,27 +773,13 @@ open class RuneView(
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 if (count <= 0) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(0),
-                    event.getX(0),
-                    event.getY(0),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 val idx = event.actionIndex
                 if (idx !in 0 until count) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(idx),
-                    event.getX(idx),
-                    event.getY(idx),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, idx, event.getX(idx), event.getY(idx), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
@@ -749,52 +787,33 @@ open class RuneView(
                 for (h in 0 until history) {
                     val t = event.getHistoricalEventTime(h)
                     for (p in 0 until count) {
-                        nativeTouch(
+                        emitPointerSample(
                             MotionEvent.ACTION_MOVE,
                             flags,
-                            event.getPointerId(p),
+                            event,
+                            p,
                             event.getHistoricalX(p, h),
                             event.getHistoricalY(p, h),
                             t,
+                            h,
                         )
                     }
                 }
                 val t = event.eventTime
                 for (p in 0 until count) {
-                    nativeTouch(
-                        MotionEvent.ACTION_MOVE,
-                        flags,
-                        event.getPointerId(p),
-                        event.getX(p),
-                        event.getY(p),
-                        t,
-                    )
+                    emitPointerSample(MotionEvent.ACTION_MOVE, flags, event, p, event.getX(p), event.getY(p), t)
                 }
                 return true
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
                 if (idx !in 0 until count) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(idx),
-                    event.getX(idx),
-                    event.getY(idx),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, idx, event.getX(idx), event.getY(idx), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_UP -> {
                 if (count <= 0) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(0),
-                    event.getX(0),
-                    event.getY(0),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
                 if ((flags and FLAG_CANCELED) == 0) {
                     performClick()
                 }
@@ -803,18 +822,32 @@ open class RuneView(
             MotionEvent.ACTION_CANCEL -> {
                 val t = event.eventTime
                 for (p in 0 until count) {
-                    nativeTouch(
-                        MotionEvent.ACTION_CANCEL,
-                        flags,
-                        event.getPointerId(p),
-                        event.getX(p),
-                        event.getY(p),
-                        t,
-                    )
+                    emitPointerSample(MotionEvent.ACTION_CANCEL, flags, event, p, event.getX(p), event.getY(p), t)
                 }
                 return true
             }
             else -> return super.onTouchEvent(event)
+        }
+    }
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (event.pointerCount <= 0) return super.onHoverEvent(event)
+        val tool = event.getToolType(0)
+        if (tool != MotionEvent.TOOL_TYPE_STYLUS &&
+            tool != MotionEvent.TOOL_TYPE_ERASER &&
+            tool != MotionEvent.TOOL_TYPE_MOUSE
+        ) {
+            return super.onHoverEvent(event)
+        }
+        return when (action) {
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                emitPointerSample(action, event.flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
+                true
+            }
+            else -> super.onHoverEvent(event)
         }
     }
 
@@ -1257,8 +1290,15 @@ open class RuneView(
         action: Int,
         flags: Int,
         pointerId: Int,
+        toolType: Int,
+        buttonState: Int,
         xPx: Float,
         yPx: Float,
+        pressure: Float,
+        tiltRad: Float,
+        orientationRad: Float,
+        touchMajorPx: Float,
+        touchMinorPx: Float,
         timeMs: Long,
     )
     private external fun nativeTouchControls(touch: Boolean)

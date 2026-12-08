@@ -377,7 +377,7 @@ impl RuntimeCore {
                 log_event!(self, "press {path}");
                 one.button = button;
                 one.touch_tap = touch;
-                one.press_point = point;
+                one.press_point = point.map(Box::new);
                 f(app.states(), one);
                 true
             }
@@ -385,7 +385,7 @@ impl RuntimeCore {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_double_press.clone()) else { return false };
                 log_event!(self, "double press {path}");
                 one.touch_tap = touch;
-                one.press_point = point;
+                one.press_point = point.map(Box::new);
                 f(app.states(), one);
                 true
             }
@@ -393,7 +393,7 @@ impl RuntimeCore {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_middle_press.clone()) else { return false };
                 log_event!(self, "middle press {path}");
                 one.button = crate::PointerButton::Middle;
-                one.press_point = point;
+                one.press_point = point.map(Box::new);
                 f(app.states(), one);
                 true
             }
