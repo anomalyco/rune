@@ -65,6 +65,18 @@ App-side rules live in "Launching fast" in `crates/rune/README.md` and the "Laun
 - No background rewrite churn: diagnostics and logs (`rune-perf`, traces) keep one open handle and write a summary on an incident or at shutdown, never on a repeating timer while idle.
 - Keep persistence APIs free of `std::fs` and `PathBuf` so `wasm32` targets can back them with browser storage.
 
+## Memory
+
+- Lock hot per-node and per-text struct sizes with `#[cfg(target_pointer_width = "64")] const _: () = assert!(size_of::<T>() <= ...)` (e.g. `Node`, `TextSpec`, cold sub-structs, cached glyph quads). Move rare `Vec`s, strings and closures behind `Cold<T>` instead of adding inline fields.
+- Never trigger `Cold<T>` `DerefMut` when resetting to defaults, redacting or inside `Drop`: guard with `get_mut_if_some()` so clearing an absent rare block does not allocate only to free it.
+- Do not allocate `Rc<Handlers>` on plain or selectable elements solely to show a cursor. Synthesize implicit cursors from compact flags, and keep input-skip fast paths (such as `slide_fits` and `marquee_fits`) checking `!t.selectable`.
+- Reuse shaping and upload buffers (`parley` `build_into`, single `Instance` upload shadow) instead of keeping duplicate full-frame `Vec<Instance>` copies. Shrink idle swap buffers on true rest without causing periodic active-trim regrowth loops.
+- Report every engine cache that lives on the Rust heap with `procwatch::Gauge::heap` and `procwatch::Lease` (never `Gauge::new`, which counts as external and skews `Snapshot::unaccounted()`). Gate gauge traversal behind `procwatch::gauges_enabled()`, count shared `Arc` caches once, keep scroll-only and focus-only paths `O(1)`, and gate global gauge assertions in tests on `procwatch::gauges_enabled()`.
+- **Metal (Apple Silicon):** avoid opening `MTLBlitCommandEncoder` during normal frames; it reserves an unmapped AGX blit pool (~42–135 MiB in `phys_footprint`). Route texture restores and copies through render passes (`textureLoad`) where supported, keep `CAMetalLayer.framebufferOnly = true` (AFBC lossless compression) unless a surface genuinely needs `COPY_SRC`, and scale default SDR (4 B/px) vs HDR (8 B/px) layer cache and spare budgets by bytes-per-pixel.
+- **DX12 (Windows):** keep host-visible buffers (`CpuToGpu`/`GpuToCpu`) off general suballocator burst blocks (committed allocations avoid `gpu-allocator` reverse-scan pinning and excess WDDM shadow commit), avoid opening unused `ID3D12GraphicsCommandList`s (NVIDIA charges ~192 KiB per `Reset()` even on empty lists), and keep command-allocator recreation disabled on NVIDIA (`0x10DE`, where recreation raises peak commit). Never read untouched GPU or non-heap spans with `ReadProcessMemory` during live Windows scans (it faults demand-zero WDDM shadow pages into `Private WS`).
+- **Vulkan (Linux/Android):** avoid pinning 4–8 MiB host burst blocks in `gpu-allocator` (its reverse scan pins slabs behind tiny allocations; thresholded dedicated allocations require Vulkan 1.1+ or `VK_KHR_dedicated_allocation` and must stay well below `maxMemoryAllocationCount`). Trim or recreate bloated transient command pools, and drop unused `vk::PipelineCache` handles after flushing to disk.
+- **Pre-merge memory check** (when touching nodes, text, caches, staging, surfaces or GPU backends): confirm 64-bit `size_of` asserts still hold, `Gauge::heap` updates on insert/overwrite/evict/drop/rest, `rest()` and `trim_unused()` shrink transient peaks without stalling steady frames, and `scripts/file-size.sh` + `cargo check-wasm` pass.
+
 ## This repo is public
 
 Everything pushed stays public in history. Before committing, run `git diff --cached | rg -n '/Users/|/private/var/|\.ts\.net|ses_[A-Za-z0-9]{20}'` and keep these out:
