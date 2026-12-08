@@ -27,7 +27,7 @@ fn blur_inst(rect: [f32; 4], sigma: f32) -> Instance {
 }
 
 fn mode_ok() -> FrameRenderMode {
-    FrameRenderMode { viewport_matches: true, dst_copy_src: true, srgb_blend: true, fade_stops: [0; 2], prefix: Vec::new() }
+    FrameRenderMode { viewport_matches: true, dst_copy_src: true, srgb_blend: true, fade_stops: [0; 2] }
 }
 
 fn sample_blur(bounds: [i32; 4], sigma: f32) -> BlurHazard {
