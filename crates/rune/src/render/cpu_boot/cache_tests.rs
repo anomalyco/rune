@@ -806,6 +806,27 @@ fn layer_with_inner_backdrop_blur_or_degraded_modifiers_is_not_cached() {
     painter.sync_resident_caches(&mut resident);
     assert_eq!(painter.layer_cache_stats().entries, 0, "degraded turned layer must not be cached");
     assert!(resident.is_empty());
+
+    // 4. Inner `El::shader` (`params[3] == LAYER_SHADER_PARAM`) in degraded mode must NOT be cached.
+    let mut inner_shader = Instance::begin_layer([8.0, 8.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
+    inner_shader.params[3] = crate::render::LAYER_SHADER_PARAM;
+    let with_shader = cache_scope(
+        64,
+        1,
+        [8.0, 8.0, 32.0, 32.0],
+        NO_CLIP,
+        LayerSpec::default(),
+        &[
+            inner_shader,
+            rect_inst([8.0, 8.0, 32.0, 32.0], [0.8, 0.4, 0.1, 1.0], NO_CLIP),
+            Instance::end_layer(),
+        ],
+    );
+    let s4 = Scene::new(&with_shader, &text.atlas, &images, (64, 64), clear).degraded(true);
+    painter.paint(&s4, &mut Target::new(&mut buf, 64, 64)).unwrap();
+    painter.sync_resident_caches(&mut resident);
+    assert_eq!(painter.layer_cache_stats().entries, 0, "inner El::shader must not be cached");
+    assert!(resident.is_empty());
 }
 
 #[test]

@@ -264,6 +264,7 @@ fn needs_gpu_classification_covers_every_degradable_and_non_degradable_variant()
         NeedsGpu::LinearBlend,
         NeedsGpu::NativeSurface,
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,

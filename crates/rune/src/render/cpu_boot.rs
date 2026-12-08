@@ -208,8 +208,9 @@ impl<'a> Scene<'a> {
     }
 
     /// Allows painting degradable GPU-only features live without their GPU-only modifier
-    /// (`LayerBlur` unblurred, `TurnedLayer` unrotated, nested `BackdropBlur` unblurred, `Effect`
-    /// and `NativeSurface` blank, `LinearBlend` in sRGB) instead of refusing the frame.
+    /// (`LayerBlur` unblurred, `ElementShader` unshaded, `TurnedLayer` unrotated, nested
+    /// `BackdropBlur` unblurred, `Effect` and `NativeSurface` blank, `LinearBlend` in sRGB)
+    /// instead of refusing the frame.
     ///
     /// Non-degradable reasons (`NeedsGpu::SlugText`, `NeedsGpu::OutlineGlyph`,
     /// `NeedsGpu::UnknownKind`, `NeedsGpu::Target`) still fail so the caller keeps the previous
@@ -277,6 +278,7 @@ impl<'a> Scene<'a> {
         let mut depth = 0u32;
         self.instances.iter().find_map(|i| match i.kind() {
             Some(Kind::Layer) if i.params[2] != 0.0 => Some(NeedsGpu::LayerBlur),
+            Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => Some(NeedsGpu::ElementShader),
             // A quarter turn paints (`bin::quarter`); any other needs the GPU's resampling.
             Some(Kind::Layer) if i.border[1] != 0.0 && bin::quarter(i).is_none() => Some(NeedsGpu::TurnedLayer),
             Some(Kind::Layer) => { depth += 1; None }
@@ -329,6 +331,8 @@ pub enum NeedsGpu {
     SlugText,
     /// A layer blurred as a whole (`El::blur`).
     LayerBlur,
+    /// A layer shaded with a custom WGSL fragment shader (`El::shader`).
+    ElementShader,
     /// A layer turned as a whole (`Instance::turned`) by anything but a multiple of 90°, or a
     /// turned layer that is cached or plus-lighter.
     TurnedLayer,
@@ -349,15 +353,16 @@ impl NeedsGpu {
     /// mid-session GPU handover builds off the UI thread.
     ///
     /// Degradable reasons paint without their GPU-only modifier (`LayerBlur` unblurred,
-    /// `TurnedLayer` unrotated, nested `BackdropBlur` unblurred, `Effect` via its optional
-    /// `El::effect_fallback` / `El::effect_fallback_border` or blank, `NativeSurface` blank,
-    /// `LinearBlend` in sRGB). Non-degradable reasons (`SlugText`, `OutlineGlyph`,
-    /// `UnknownKind`, `Target`) keep the previous frame until the GPU takes over.
+    /// `ElementShader` unshaded, `TurnedLayer` unrotated, nested `BackdropBlur` unblurred,
+    /// `Effect` via its optional `El::effect_fallback` / `El::effect_fallback_border` or blank,
+    /// `NativeSurface` blank, `LinearBlend` in sRGB). Non-degradable reasons (`SlugText`,
+    /// `OutlineGlyph`, `UnknownKind`, `Target`) keep the previous frame until the GPU takes over.
     ///
     /// ```
     /// use rune::render::cpu_boot::NeedsGpu;
     ///
     /// assert!(NeedsGpu::LayerBlur.is_degradable());
+    /// assert!(NeedsGpu::ElementShader.is_degradable());
     /// assert!(NeedsGpu::TurnedLayer.is_degradable());
     /// assert!(!NeedsGpu::SlugText.is_degradable());
     /// ```
@@ -368,6 +373,7 @@ impl NeedsGpu {
             Self::LinearBlend
                 | Self::NativeSurface
                 | Self::LayerBlur
+                | Self::ElementShader
                 | Self::TurnedLayer
                 | Self::BackdropBlur
                 | Self::Effect

@@ -75,6 +75,7 @@ impl NeedsGpuLogMask {
             NeedsGpu::NativeSurface => 1 << 1,
             NeedsGpu::SlugText => 1 << 2,
             NeedsGpu::LayerBlur => 1 << 3,
+            NeedsGpu::ElementShader => 1 << 10,
             NeedsGpu::TurnedLayer => 1 << 4,
             NeedsGpu::BackdropBlur => 1 << 5,
             NeedsGpu::Effect => 1 << 6,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::color::srgb_decode;
-use crate::render::cpu_boot::{CpuPainter, Scene as CpuScene, Target as CpuTarget};
+use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use crate::runtime::AnimSource;
 use crate::window::damage::{Damage, GlyphAtlas, Plan};
@@ -216,7 +216,7 @@ fn damage_plan_tracks_shader_uniform_changes_within_bounds() {
 }
 
 #[test]
-fn cpu_painter_falls_back_to_unshaded_element() {
+fn cpu_painter_requests_gpu_handover_and_degraded_falls_back_unshaded() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         el().size(64.0, 64.0).padding(8.0).child(
             el().size(32.0, 32.0)
@@ -229,13 +229,57 @@ fn cpu_painter_falls_back_to_unshaded_element() {
     let mut painter = CpuPainter::new(1);
     let mut bgra = vec![0u8; 64 * 64 * 4];
     let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
-    let mut target = CpuTarget::new(&mut bgra, 64, 64);
-    painter.paint(&scene, &mut target).expect("CpuPainter paints shaded element unshaded");
+    assert!(NeedsGpu::ElementShader.is_degradable());
+    assert_eq!(scene.needs_gpu(), Some(NeedsGpu::ElementShader));
+    assert_eq!(
+        painter.paint(&scene, &mut CpuTarget::new(&mut bgra, 64, 64)).unwrap_err(),
+        NeedsGpu::ElementShader,
+        "exact CpuPainter paint must report NeedsGpu::ElementShader so CpuFirst hands over to GPU",
+    );
+    painter
+        .paint(&scene.degraded(true), &mut CpuTarget::new(&mut bgra, 64, 64))
+        .expect("degraded CpuPainter paints shaded element unshaded");
     // CpuPainter outputs BGRA: inside [8..40, 8..40] must be unshaded red (B=0, G=0, R=255, A=255).
     let inside = pixel_at(&bgra, 64, 20, 20);
-    assert_eq!(inside, [0, 0, 255, 255], "CpuPainter must render shaded element unshaded");
+    assert_eq!(inside, [0, 0, 255, 255], "degraded CpuPainter must render shaded element unshaded");
     let outside = pixel_at(&bgra, 64, 2, 2);
     assert_eq!(outside, [0, 0, 0, 255], "background outside element must stay clear black");
+
+    // A quarter-turned shader layer still requests GPU handover for the shader.
+    let mut rt_quarter = Runtime::new(
+        (),
+        |_, _| {
+            el().size(64.0, 64.0).padding(16.0).child(
+                el().size(32.0, 32.0)
+                    .fill(srgb_color(1.0, 0.0, 0.0))
+                    .rotate(std::f32::consts::FRAC_PI_2)
+                    .shader(ElementShader::new(INVERT_WGSL)),
+            )
+        },
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt_quarter.frame(0.0);
+    let quarter_scene = CpuScene::new(&rt_quarter.instances, &rt_quarter.text.atlas, &rt_quarter.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(quarter_scene.needs_gpu(), Some(NeedsGpu::ElementShader));
+
+    // A zero-opacity shader element emits no shader marker and stays CPU-paintable.
+    let mut rt_hidden = Runtime::new(
+        (),
+        |_, _| {
+            el().size(64.0, 64.0).padding(8.0).child(
+                el().size(32.0, 32.0)
+                    .fill(srgb_color(1.0, 0.0, 0.0))
+                    .opacity(0.0)
+                    .shader(ElementShader::new(INVERT_WGSL)),
+            )
+        },
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt_hidden.frame(0.0);
+    let hidden_scene = CpuScene::new(&rt_hidden.instances, &rt_hidden.text.atlas, &rt_hidden.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(hidden_scene.needs_gpu(), None);
 }
 
 #[test]
@@ -427,4 +471,76 @@ fn gpu_pipeline_cache_reuses_content_hash_and_bounds_entries() {
         assert!(cache.prepare_pipeline(&gpu.device, &spec).is_some());
     }
     assert_eq!(cache.len(), MAX_SHADER_PIPELINES, "pipeline cache stays bounded");
+}
+
+#[test]
+fn gpu_partial_damage_rejects_active_element_shader_and_updates_neighbor_pixels() {
+    const SHIFT_RIGHT_WGSL: &str = r#"
+@fragment
+fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+    let src = vec2<f32>(in.uv.x - 0.5, in.uv.y);
+    let c = rune_sample(clamp(src, vec2<f32>(0.0), vec2<f32>(1.0)));
+    return select(vec4<f32>(0.0), c, src.x >= 0.0);
+}
+"#;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    fn view(green: &bool, _: &mut Cx<bool>) -> El {
+        let color = if *green { srgb_color(0.0, 1.0, 0.0) } else { srgb_color(1.0, 0.0, 0.0) };
+        el().size(128.0, 64.0).padding(8.0).child(
+            el().size(64.0, 32.0)
+                .shader(ElementShader::new(SHIFT_RIGHT_WGSL))
+                .child(el().size(16.0, 16.0).fill(color)),
+        )
+    }
+    let size = (128u32, 64u32);
+    let mut rt = Runtime::new(false, view, (128.0, 64.0), Env::new(true, 1.0));
+    rt.transparent = true;
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, size.0, size.1);
+    let mut damage = Damage::default();
+    let clear = rt.clear_color();
+
+    // Frame 1: left child is red, so the shifted right half at (48, 16) renders red.
+    rt.frame(0.0);
+    assert!(matches!(
+        damage.plan_with(&rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false),
+        Plan::All(_),
+    ));
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    assert!(!renderer.layers.in_place(), "active El::shader layer must not report in_place");
+    assert_eq!(renderer.redraws_in_place(false), Err("layer"));
+    assert_rgba_near(
+        pixel_at(&target.read(&gpu.device), size.0, 48, 16),
+        [255, 0, 0, 255],
+        2,
+        "frame 1 shifted neighbor must be red",
+    );
+
+    // Frame 2: only the 16x16 left child flips red -> green; Damage::plan emits only that rect.
+    rt.state = true;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let Plan::Part { draw, .. } =
+        damage.plan_with(&rt.instances, size, clear, 1, GlyphAtlas::of(&rt.text.atlas), true, false)
+    else {
+        panic!("expected Damage::plan to isolate the small child update");
+    };
+    assert!(
+        draw.iter().all(|r| r[0] + r[2] < 48),
+        "child dirty rect {draw:?} should not cover shifted pixel x=48",
+    );
+
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, clear, size, OFFSCREEN_FORMAT, false);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    assert_eq!(
+        renderer.damage_drawn(),
+        Err("layer"),
+        "partial damage must fall back to whole draw when an El::shader layer is active",
+    );
+    assert_rgba_near(
+        pixel_at(&target.read(&gpu.device), size.0, 48, 16),
+        [0, 255, 0, 255],
+        2,
+        "frame 2 shifted neighbor outside child dirty rect must update to green",
+    );
 }

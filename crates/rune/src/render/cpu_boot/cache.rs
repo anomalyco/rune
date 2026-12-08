@@ -492,13 +492,18 @@ fn target_size(edges: [i32; 4]) -> Option<(u32, u32)> {
 /// inside `scene.part` and blur the layer's own transparent buffer instead of being skipped, and a
 /// degraded blur/turn would freeze an unblurred/unrotated raster).
 fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> bool {
-    if !scene.srgb_blend || begin.params[2] != 0.0 || begin.border[1] != 0.0 {
+    if !scene.srgb_blend
+        || begin.params[2] != 0.0
+        || begin.params[3] == super::super::LAYER_SHADER_PARAM
+        || begin.border[1] != 0.0
+    {
         return true;
     }
     inner.iter().any(|inst| match inst.kind() {
         Some(Kind::BackdropBlur) => true,
         Some(Kind::Layer) => {
             inst.params[2] != 0.0
+                || inst.params[3] == super::super::LAYER_SHADER_PARAM
                 || (inst.border[1] != 0.0 && super::bin::quarter(inst).is_none())
         }
         Some(Kind::Effect) => scene.compositor,
