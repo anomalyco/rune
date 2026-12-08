@@ -171,7 +171,7 @@ fn on_edit_opt_edits_normally_when_some() {
     rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
     rt.ime(Ime::Commit("か".into()));
     rt.key(k(Key::Backspace));
-    rt.key(k(Key::Return));
+    rt.key(k(Key::Enter));
     rt.frame(0.0);
 
     let row = &rt.state.dialog.as_ref().unwrap().rows[0];
@@ -204,7 +204,7 @@ fn on_edit_opt_drops_same_turn_events_when_dialog_closes() {
     rt.key(cmd('a'));
     rt.key(cmd('c'));
     rt.key(cmd('x'));
-    rt.key(k(Key::Return));
+    rt.key(k(Key::Enter));
     rt.paste("dropped");
     rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
     rt.ime(Ime::Commit("か".into()));
