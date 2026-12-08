@@ -30,6 +30,7 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=build/consts.rs");
     x11_cfg();
+    desktop_embed_cfg();
     println!("cargo::rerun-if-changed=src/render/wgsl_minify.rs");
     // Paths are from the package's folder, where cargo runs this.
     let read = |path: &str| {
@@ -368,6 +369,19 @@ fn require_location(path: &str, locs: &[(String, u32)], field: &str) -> u32 {
     found[0]
 }
 
+
+/// `cfg(desktop_embed)`: Windows, Linux and the BSDs, where `embed::LayerHost` draws into a
+/// native window by its raw handle (Apple and Android have their own layer and window paths).
+fn desktop_embed_cfg() {
+    println!("cargo::rustc-check-cfg=cfg(desktop_embed)");
+    let os = std::env::var_os("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let arch = std::env::var_os("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let unix = std::env::var_os("CARGO_CFG_UNIX").is_some();
+    let apple_or_android = ["macos", "ios", "android"].iter().any(|o| os == *o);
+    if arch != "wasm32" && (os == "windows" || (unix && !apple_or_android)) {
+        println!("cargo::rustc-cfg=desktop_embed");
+    }
+}
 
 /// `cfg(x11)`: a Linux or BSD build with the `x11` feature, where X11 windows, overlays,
 /// shortcuts, pointer queries and arboard's clipboard are compiled in. `cfg(wayland_only)`: the

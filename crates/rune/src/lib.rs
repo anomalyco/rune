@@ -421,7 +421,7 @@ pub use platform::app_icon::set_app_icon_resource;
 pub use platform::desktop_settings::DesktopSetting;
 pub use platform::desktop_settings::DesktopSettingWatch;
 pub use platform::desktop_settings::desktop_setting;
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 pub use platform::embed;
 pub use platform::idle_inhibit::{KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported};
 #[cfg(target_os = "ios")]

@@ -181,6 +181,12 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_in_window_popup_menus(&mut self, enabled: bool) { self.core_mut().set_in_window_popup_menus(enabled); }
 
+    /// Sets [`App::on_popup_menu`](crate::App::on_popup_menu) on this runtime, for hosts that build
+    /// it without an `App` (such as an embedded `LayerHost` drawing pop-up menus in its own layer
+    /// when [`Self::set_in_window_popup_menus`] is enabled).
+    #[inline(always)]
+    pub fn set_on_popup_menu(&mut self, f: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>) { self.hooks.on_popup_menu = f; }
+
     #[inline(always)]
     pub fn set_system_contrast(&mut self, contrast: Option<crate::SystemContrast>) { self.core_mut().set_system_contrast(contrast); }
 
