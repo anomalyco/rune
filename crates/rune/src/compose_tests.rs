@@ -794,3 +794,103 @@ fn frame_request_redraw_schedules_one_follow_up_frame_then_returns_to_idle() {
     assert!(!rt.core().frame.compositor_redraw_requested());
     assert_eq!(comp.renders, 2);
 }
+
+#[test]
+fn compositor_sees_playground_stage_appearance_override() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 640, 240);
+
+    #[derive(Default)]
+    struct Stage {
+        view_dark: std::cell::Cell<Option<bool>>,
+    }
+
+    fn stage_view(s: &Stage, cx: &mut Cx<Stage>) -> El {
+        s.view_dark.set(Some(cx.system_dark()));
+        el().key("dot").size(20.0, 20.0).mark(1)
+    }
+
+    let playground = crate::Playground::<()>::new()
+        .enabled(true)
+        .story(crate::Story::new("Cards/Dot", Stage::default, stage_view));
+    let mut rt = App::new(AppSpec::new("pg-compose-dark", (640.0, 240.0), || (), plain_view))
+        .playground(playground)
+        .headless_runtime((640.0, 240.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    #[derive(Default)]
+    struct DarkProbe {
+        window_dark: Vec<bool>,
+        stage_env: Vec<Option<(bool, f32)>>,
+    }
+
+    impl Compositor<()> for DarkProbe {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            self.window_dark.push(f.rt.env.system_dark);
+            self.stage_env.push(f.rt.playground_env().map(|env| (env.system_dark, env.scale)));
+            f.draw_ui();
+        }
+    }
+
+    let mut comp = DarkProbe::default();
+    let render_once = |comp: &mut DarkProbe, rt: &mut Runtime<()>, renderer: &mut Renderer| {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        assert!(!crate::frame::compositor::render(
+            Some(comp),
+            rt,
+            crate::frame::compositor::CompositorArgs {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                encoder: &mut encoder,
+                target: &target.view,
+                format: OFFSCREEN_FORMAT,
+                size: (640, 240),
+                dt: 0.0,
+                update_ms: 0.0,
+                ui: renderer,
+            },
+        ));
+        drop(renderer.submit(&gpu.queue, encoder));
+    };
+
+    let click_theme = |rt: &mut Runtime<()>| {
+        let r = rt.elements().into_iter()
+            .find(|e| e.key.as_deref() == Some("playground-theme") && !e.exiting)
+            .expect("playground-theme button")
+            .rect;
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    };
+
+    // Closed playground: compositor receives None and the light host window.
+    render_once(&mut comp, &mut rt, &mut renderer);
+
+    // Open story in a light window: stage starts light, matching the story view.
+    rt.open_playground("Cards/Dot", None);
+    assert_eq!(rt.playground_state::<Stage>().and_then(|s| s.view_dark.get()), Some(false));
+    render_once(&mut comp, &mut rt, &mut renderer);
+
+    // Click playground-theme to switch the stage dark while the host window stays light.
+    click_theme(&mut rt);
+    assert_eq!(rt.playground_state::<Stage>().and_then(|s| s.view_dark.get()), Some(true));
+    render_once(&mut comp, &mut rt, &mut renderer);
+
+    // Click playground-theme again to switch the stage back to light.
+    click_theme(&mut rt);
+    assert_eq!(rt.playground_state::<Stage>().and_then(|s| s.view_dark.get()), Some(false));
+    render_once(&mut comp, &mut rt, &mut renderer);
+
+    // Closing the playground returns playground_env() to None.
+    rt.update(|_, tx| tx.close_playground());
+    rt.frame(1.0 / 60.0);
+    render_once(&mut comp, &mut rt, &mut renderer);
+
+    assert_eq!(comp.window_dark, vec![false, false, false, false, false]);
+    assert_eq!(
+        comp.stage_env,
+        vec![None, Some((false, 1.0)), Some((true, 1.0)), Some((false, 1.0)), None],
+    );
+}
