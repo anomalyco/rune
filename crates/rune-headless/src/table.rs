@@ -2,6 +2,19 @@
 //! helpers, column resize/reorder math, treegrid horizontal expand/collapse key decoding, and
 //! WAI-ARIA `table` / `grid` / `treegrid` / `row` / `columnheader` / `gridcell` / `cell` wiring.
 
+mod builder;
+mod state;
+
+#[cfg(test)]
+#[path = "table/tests.rs"]
+mod builder_tests;
+
+pub use builder::{
+    Table, TableHeaderRender, TableHeaderRenderState, TableRowIdFn, TableRowNestingFn,
+    TableRowRender, TableRowRenderState, TableSortHandler, TableStateRef,
+};
+pub use state::{TableColumnSpec, TableState};
+
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
