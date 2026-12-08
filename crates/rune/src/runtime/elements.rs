@@ -598,6 +598,9 @@ impl RuntimeCore {
                 crate::el::PickRead::Presented { key, f } => {
                     if let Some(f) = f.take() { let drawn = this.presented(&key); f(app.states(), drawn, out); this.commit.dirty = true; }
                 }
+                crate::el::PickRead::Anchor { key, f } => {
+                    if let Some(f) = f.take() { let anchor = this.virtual_anchor(&key); f(app.states(), anchor, out); this.commit.dirty = true; }
+                }
             });
             let stayed_local = tx.stays_local();
             tx.live_only = outer_live;
