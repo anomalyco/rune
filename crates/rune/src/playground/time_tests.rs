@@ -280,15 +280,17 @@ fn reset_and_speed_button_work_across_popup_menu_modes() {
             assert!(menu.find(id).is_some(), "missing menu item {id:?}");
         }
         // Pick ¼×: speed updates while staying paused.
-        rt.update(|_, tx| tx.resolve_popup_menu(Some("2")));
+        rt.resolve_popup(Some("2")).expect("pick ¼× speed preset");
         rt.frame(0.0);
+        assert!(rt.popup_menu().is_none());
         assert_eq!(shows(&rt, "playground-time-scale-label"), "¼×");
         assert_eq!(rt.time_scale, 0.0);
 
         // Pick reset: restores 1× and unpauses.
         tap(&mut rt, "playground-time-scale");
-        rt.update(|_, tx| tx.resolve_popup_menu(Some("reset")));
+        rt.resolve_popup(Some("reset")).expect("pick reset speed item");
         rt.frame(0.0);
+        assert!(rt.popup_menu().is_none());
     } else {
         // Without native pop-up menus, pressing cycles ⅒× -> 1×.
         assert_eq!(shows(&rt, "playground-time-scale-label"), "1×");
