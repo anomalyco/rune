@@ -602,10 +602,10 @@ mod visual_viewport_and_keyboard_inset {
         rt.scroll.scrolls[&id].offset
     }
 
-    fn list_rt(top_pad: f32, vp_h: f32, window: (f32, f32)) -> Runtime<()> {
+    fn list_rt(top_pad: f32, vp_h: f32, window: (f32, f32)) -> Runtime<(f32, f32)> {
         let mut rt = Runtime::new(
-            (),
-            move |_: &(), _: &mut Cx<()>| {
+            (top_pad, vp_h),
+            |&(top_pad, vp_h): &(f32, f32), _: &mut Cx<(f32, f32)>| {
                 let rows = (0..30).map(|i| {
                     el().key(format!("r{i}"))
                         .w_full()
