@@ -287,8 +287,10 @@ fn single_run_other_unknown_and_empty_spans_route_correctly() {
     let kinds = [RunKind::Rect, RunKind::Shadow];
     assert_eq!(collect_draws(&kinds, 0..0, Some([true, true, true]), true, false), (false, vec![]));
     assert_eq!(collect_draws(&kinds, 2..2, Some([true, true, true]), true, false), (false, vec![]));
-    assert_eq!(collect_draws(&kinds, 2..1, Some([true, true, true]), true, false), (false, vec![]));
-    assert_eq!(pipeline_runs(&kinds, 2..1, [true, true, true], true).count(), 0);
+    #[allow(clippy::reversed_empty_ranges, reason = "intentionally tests inverted empty span handling")]
+    let inverted = 2..1;
+    assert_eq!(collect_draws(&kinds, inverted.clone(), Some([true, true, true]), true, false), (false, vec![]));
+    assert_eq!(pipeline_runs(&kinds, inverted, [true, true, true], true).count(), 0);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
