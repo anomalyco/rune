@@ -189,7 +189,7 @@ impl RuntimeCore {
             if !do_sync {
                 return false;
             }
-            let did = sync_input_focus(input, app.states(), focused, select_now);
+            let Some(did) = sync_input_focus(input, app.states(), focused, select_now) else { return false; };
             if input.access.is_some() {
                 if let Some((last, seen_gen)) = synced_inputs.get_mut(p) {
                     *last = desired;

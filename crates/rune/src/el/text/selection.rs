@@ -587,6 +587,20 @@ impl El {
     /// a closure in [`edit_access`] so its returned borrow is tied to the state.
     pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.access = Some(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s))))));
+        }
+        self
+    }
+    /// Binds the field to a `TextEdit` that may no longer exist when an event arrives (for example
+    /// inside an `Option<Dialog>` closed earlier in the same turn, or a removed `Vec` row).
+    /// Returning `None` drops the event and skips focus/selection sync for this field as if it
+    /// were disabled, without needing a spare `TextEdit`. Wrap a capturing closure in
+    /// [`edit_access_opt`] if Rust needs help tying the returned borrow to the state.
+    pub fn on_edit_opt<S: 'static>(
+        mut self,
+        f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static,
+    ) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.access = Some(Rc::new(edit_fn(move |s| f(downcast::<S>(s)))));
         }
         self
@@ -606,4 +620,11 @@ impl El {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) { i.animate_layout = true; }
         self
     }
+}
+
+/// Pins a fallible edit-access closure to the signature [`El::on_edit_opt`] and
+/// [`EditLens::new_opt`] need, so Rust ties the returned borrow to the state:
+/// `.on_edit_opt(edit_access_opt(move |s: &mut App| s.rows.get_mut(i)))`.
+pub fn edit_access_opt<S, F: for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit>>(f: F) -> F {
+    f
 }

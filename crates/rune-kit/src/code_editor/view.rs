@@ -222,20 +222,23 @@ impl CodeEditor {
                     if let Some(hook) = &user_key && hook.call(s.reborrow(), ev, tx) {
                         return true;
                     }
-                    let (before_len, before_text_hash, before_sel) = {
-                        let e = lens.call(s.reborrow());
-                        (e.text.len(), hash_of(&e.text), (e.anchor, e.focus))
+                    let Some((before_len, before_text_hash, before_sel, handled)) =
+                        lens.try_call(s.reborrow()).map(|e| {
+                            let before = (e.text.len(), hash_of(&e.text), (e.anchor, e.focus));
+                            let handled = handle_code_key(e, ev, edit_opts);
+                            (before.0, before.1, before.2, handled)
+                        })
+                    else {
+                        return false;
                     };
-                    let handled = handle_code_key(lens.call(s.reborrow()), ev, edit_opts);
                     if !handled {
                         return false;
                     }
-                    let (text_changed, sel_changed) = {
-                        let e = lens.call(s.reborrow());
+                    let (text_changed, sel_changed) = lens.try_call(s.reborrow()).map_or((false, false), |e| {
                         let tc = e.text.len() != before_len || hash_of(&e.text) != before_text_hash;
                         let sc = (e.anchor, e.focus) != before_sel;
                         (tc, sc)
-                    };
+                    });
                     if text_changed && let Some(f) = &change_for_key {
                         f.call(s.reborrow(), tx);
                     }

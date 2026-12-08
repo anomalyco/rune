@@ -110,10 +110,15 @@ impl InputKeyHandlers {
             }
             return true;
         }
-        let composing = self
-            .lens
-            .as_ref()
-            .map_or(self.snapshot_composing, |lens| lens.call(s.reborrow()).preedit().is_some());
+        let composing = match &self.lens {
+            Some(lens) => {
+                let Some(edit) = lens.try_call(s.reborrow()) else {
+                    return false;
+                };
+                edit.preedit().is_some()
+            }
+            None => self.snapshot_composing,
+        };
         if composing {
             return false;
         }
@@ -341,6 +346,12 @@ impl FindBar {
     /// Mutable lens to the caller's query [`TextEdit`].
     pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
         self.hooks.lens = Some(EditLens::new(f));
+        self
+    }
+    /// Fallible [`Self::on_edit`]: returning `None` drops events and focus sync when the query
+    /// [`TextEdit`] is gone.
+    pub fn on_edit_opt<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static) -> Self {
+        self.hooks.lens = Some(EditLens::new_opt(f));
         self
     }
     /// Called after an edit changes the query text.

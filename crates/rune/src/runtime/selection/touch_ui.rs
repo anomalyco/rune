@@ -583,7 +583,10 @@ impl RuntimeCore {
         };
         let s = self.env.scale;
         let changed = {
-            let e = access(app.states());
+            let Some(e) = access(app.states()) else {
+                self.touch_handle_release();
+                return false;
+            };
             e.set_single_line(single);
             if e.preedit().is_some() {
                 return false;

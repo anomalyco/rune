@@ -47,6 +47,14 @@ impl EditActs {
         self.handlers.push(Box::new(move |e: El| e.on_edit(f)));
     }
 
+    /// Queues [`El::on_edit_opt`].
+    pub fn edit_opt<S: 'static>(
+        &mut self,
+        f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static,
+    ) {
+        self.handlers.push(Box::new(move |e: El| e.on_edit_opt(f)));
+    }
+
     /// Queues [`El::on_edit_handler`].
     pub fn edit_lens(&mut self, lens: EditLens) {
         self.handlers.push(Box::new(move |e: El| e.on_edit_handler(lens)));
@@ -512,6 +520,16 @@ impl TextField {
         f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
     ) -> Self {
         self.edits.edit(f);
+        self
+    }
+
+    /// Connects a fallible [`TextEdit`] lens ([`El::on_edit_opt`], skipped when disabled).
+    /// Returning `None` drops events and focus sync when the [`TextEdit`] is gone.
+    pub fn on_edit_opt<S: 'static>(
+        mut self,
+        f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static,
+    ) -> Self {
+        self.edits.edit_opt(f);
         self
     }
 

@@ -669,3 +669,56 @@ fn edit_acts_pill_field_menu_and_secondary_press_handlers_respect_disabled() {
         ["pill:on:tag:rust", "pill_sec:on:tag:rust", "menu:on:custom-op", "sec:on"]
     );
 }
+
+#[test]
+fn text_field_on_edit_opt_edits_some_and_drops_none() {
+    struct State {
+        field: Option<TextEdit>,
+        acts: Option<TextEdit>,
+        fallback: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut acts = EditActs::new();
+        acts.edit_opt(|s: &mut State| s.acts.as_mut());
+        col()
+            .size(260.0, 120.0)
+            .child(
+                TextField::input(s.field.as_ref().unwrap_or(&s.fallback), style())
+                    .key("f")
+                    .on_edit_opt(|s: &mut State| s.field.as_mut())
+                    .build()
+                    .size(220.0, 32.0),
+            )
+            .child(
+                TextField::input(s.acts.as_ref().unwrap_or(&s.fallback), style())
+                    .key("a")
+                    .with_edits(acts)
+                    .build()
+                    .size(220.0, 32.0),
+            )
+    }
+    let mut f = TextEdit::new("hi");
+    f.focused = true;
+    f.set_caret(2);
+    let mut rt = Runtime::new(
+        State { field: Some(f), acts: Some(TextEdit::new("yo")), fallback: TextEdit::new("snap") },
+        view,
+        (260.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Text("!".into()), mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.field.as_ref().unwrap().text, "hi!");
+
+    rt.state.field = None;
+    rt.state.acts = None;
+    rt.key(KeyEvent { key: Key::Text("?".into()), mods: Mods::default() });
+    rt.paste("dropped");
+    let a = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("a")).unwrap().rect;
+    rt.pointer_down(a[0] + 8.0, a[1] + a[3] * 0.5);
+    rt.pointer_up(a[0] + 8.0, a[1] + a[3] * 0.5);
+    rt.frame(0.0);
+    assert_eq!(rt.state.fallback.text, "snap");
+    assert!(!rt.state.fallback.focused);
+}

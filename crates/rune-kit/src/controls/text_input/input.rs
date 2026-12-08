@@ -282,6 +282,12 @@ impl TextInput {
         self.edits.edit(f);
         self
     }
+    /// Fallible [`Self::on_edit`] ([`El::on_edit_opt`](rune::El::on_edit_opt)): returning `None`
+    /// drops events and focus sync for this field when its [`TextEdit`] is gone.
+    pub fn on_edit_opt<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static) -> Self {
+        self.edits.edit_opt(f);
+        self
+    }
     pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.edits.submit(f);
         self
