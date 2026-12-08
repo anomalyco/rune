@@ -151,7 +151,8 @@ fn scroll_clip_keeps_full_child_size_and_shifts_inner_origin_on_main(_mtm: MainT
             col().size(200.0, 100.0).scroll(ScrollSpec::default()).child(
                 col().w_full()
                     .child(el().size(120.0, 40.0))
-                    .child(el().size(120.0, 100.0).native_view(s)),
+                    .child(el().size(120.0, 100.0).native_view(s))
+                    .child(el().size(120.0, 80.0)),
             )
         },
         (200.0, 100.0),

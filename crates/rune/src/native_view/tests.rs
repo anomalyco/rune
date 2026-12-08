@@ -199,7 +199,7 @@ fn ancestor_clip_window_bounds_collapse_and_unmount_hide_view() {
         clip_w: f32,
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        let mut root = el().size(200.0, 150.0);
+        let mut root = el().size(200.0, 150.0).instant_changes();
         if s.shown {
             root = root.child(
                 el().key("clip")
@@ -402,10 +402,13 @@ fn tab_order_includes_occupied_host_and_skips_empty_inert_modal_disabled_and_neg
     tab(&mut rt);
     assert_eq!(focused_key(&rt).as_deref(), Some("after"));
 
-    // Also admitted when tab_visits_controls is false (macOS text-boxes-and-lists mode).
+    // Also admitted when both full_keyboard_access and tab_visits_controls are false
+    // (macOS text-boxes-and-lists mode).
+    rt.set_full_keyboard_access(false);
     rt.set_tab_visits_controls(false);
     tab(&mut rt);
     assert_eq!(focused_key(&rt).as_deref(), Some("host"));
+    rt.set_full_keyboard_access(true);
     rt.set_tab_visits_controls(true);
 
     // Skipped inside El::inert.

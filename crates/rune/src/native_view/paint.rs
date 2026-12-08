@@ -29,9 +29,9 @@ impl RuntimeCore {
         let Some(nv) = self.tree.nodes[i].native_view.as_ref() else {
             return;
         };
-        // A native subview composites above CAMetalLayer, so while a modal covers this node hide
-        // the hosted view by omitting its draw.
-        if !self.modal_member(i) {
+        // A native subview composites above CAMetalLayer, so omit draws for unmounting/exiting
+        // subtrees (including dismissed modals) and nodes covered by an active modal.
+        if self.subtree_exiting(i) || !self.modal_member(i) {
             return;
         }
         let n = &self.tree.nodes[i];
