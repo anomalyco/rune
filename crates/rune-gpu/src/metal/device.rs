@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicU32;
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLEvent;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2_metal::{MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
 use parking_lot::Mutex;
 use wgpu::custom::*;
@@ -314,10 +314,44 @@ pub(crate) struct MetalDevice {
     limits: wgpu::Limits,
 }
 
+fn device_class_responds_to(device: &ProtocolObject<dyn MTLDevice>, sel: Sel) -> bool {
+    AnyObject::class(device.as_ref()).responds_to(sel)
+}
+
+/// Queries `-[MTLDevice supports32BitFloatFiltering]` when the OS and device class expose it.
+pub(super) fn probe_float32_filtering(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
+    (objc2::available!(macos = 11.0, ios = 14.0, tvos = 16.0, visionos = 1.0)
+        && device_class_responds_to(raw, objc2::sel!(supports32BitFloatFiltering)))
+        .then(|| raw.supports32BitFloatFiltering())
+}
+
+/// Probes the hardware and MSL capabilities of `device` and maps them to `wgpu::Features`.
+pub(super) fn features(device: &Obj<dyn MTLDevice>) -> wgpu::Features {
+    let raw = &**device;
+    let float32_filtering = probe_float32_filtering(raw);
+    crate::features::metal_features(crate::features::MetalCapabilities {
+        timestamp_query: super::query::supported(device),
+        apple1: raw.supportsFamily(MTLGPUFamily::Apple1),
+        apple3: raw.supportsFamily(MTLGPUFamily::Apple3),
+        apple9: raw.supportsFamily(MTLGPUFamily::Apple9),
+        mac2: raw.supportsFamily(MTLGPUFamily::Mac2),
+        metal3: raw.supportsFamily(MTLGPUFamily::Metal3),
+        float32_filtering,
+        msl_version: msl_version(raw).0,
+    })
+}
+
 pub(super) fn new(
     device: Obj<dyn MTLDevice>,
+    supported_features: wgpu::Features,
     desc: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<(MetalDevice, MetalQueue), wgpu::RequestDeviceError> {
+    let unsupported = desc.required_features - supported_features;
+    if !unsupported.is_empty() {
+        return Err(wgpu::RequestDeviceError::from_message(format!(
+            "Metal device does not support required features: {unsupported:?}",
+        )));
+    }
     let queue = device.newCommandQueue().ok_or_else(|| {
         wgpu::RequestDeviceError::from_message("Metal device could not create a command queue".into())
     })?;

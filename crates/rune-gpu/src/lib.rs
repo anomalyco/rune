@@ -12,6 +12,8 @@ pub mod d3d11_interop;
 pub mod dx12_compiler;
 pub mod experimental;
 pub mod fallback;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod features;
 pub mod health;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod indirect;

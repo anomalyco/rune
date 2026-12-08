@@ -68,6 +68,7 @@ fn vertex_format(format: wgpu::VertexFormat) -> MTLVertexFormat {
         V::Sint32x2 => M::Int2,
         V::Sint32x3 => M::Int3,
         V::Sint32x4 => M::Int4,
+        V::Float16 => M::Half,
         V::Float16x2 => M::Half2,
         V::Float16x4 => M::Half4,
         V::Unorm8x2 => M::UChar2Normalized,
