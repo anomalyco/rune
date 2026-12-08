@@ -563,9 +563,9 @@ struct VOut {
     out.color = vec4<f16>(0.5h, 0.25h, 0.75h, 1.0h);
     return out;
 }
-@fragment fn fs(in: VOut) -> @location(0) vec4<f16> {
+@fragment fn fs(in: VOut) -> @location(0) vec4<f32> {
     let tint = vec4<f16>(0.5h, 1.0h, 0.5h, 1.0h);
-    return in.color * tint;
+    return vec4<f32>(in.color * tint);
 }
 "#;
 
