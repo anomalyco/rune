@@ -272,7 +272,9 @@ impl RuntimeCore {
             let point = self.pointer_event(ti, x, y).with_touch(false);
             self.frame.queue.push_press(Action::Press(path.clone(), crate::PointerButton::Primary, false, Some(point)), activation);
         }
+        let click_slop = n.handlers.click_slop.filter(|_| !touch);
         let mut held = capture::Held::new(path.clone(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(touch));
+        held.click_slop = click_slop;
         held.touch = touch;
         self.pointer.hold_press(held);
         if !touch && prev_pos.is_some_and(|p| p != (x, y)) {
@@ -339,7 +341,7 @@ impl RuntimeCore {
             return;
         }
         let held = self.pointer.press.held().filter(|h| h.button == crate::PointerButton::Primary)
-            .map(|h| (h.left, h.moved || !press_run::within_drag_slop(h.at, (x, y), h.touch)));
+            .map(|h| (h.left, h.moved || !h.within_slop((x, y))));
         if let Some((left, moved)) = held && self.cancel_drag_at(Some((x, y))) {
             // As a normal release: a press that dragged ends the run of clicks.
             if moved { self.pointer.clear_press_clicks(); }
@@ -376,7 +378,7 @@ impl RuntimeCore {
         self.leave_after_release(left);
     }
 
-    /// Releases the held press at (x, y), returning whether the press travelled past `CLICK_SLOP` (mouse) or `TOUCH_SLOP` (touch).
+    /// Releases the held press at (x, y), returning whether the press travelled past its click slop (`El::click_slop`, else `CLICK_SLOP`) for mouse/pen or `TOUCH_SLOP` for touch.
     pub(in crate::runtime) fn release(&mut self, app: &dyn ViewDriver, x: f32, y: f32) -> bool {
         self.release_inner(app, x, y, true)
     }

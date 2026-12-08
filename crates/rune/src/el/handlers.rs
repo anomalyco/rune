@@ -282,6 +282,28 @@ impl El {
         self.handlers.drag_threshold = Some(points.max(0.0));
         self
     }
+    /// How far (points, along each axis) a mouse or pen press on this element may travel from
+    /// where it went down and still count as a click, instead of the default 4 points.
+    ///
+    /// While a single primary press stays within `points` on both axes, selectable text under
+    /// this element waits to start selecting (matching inline links), [`El::on_press`] still
+    /// runs alongside [`El::on_drag`], [`El::on_double_press`] stays eligible, and mouse
+    /// [`El::on_long_press`] / [`El::on_long_press_drag`] stays armed. Past `points`, the press
+    /// latches as a drag: text selection starts from the original press point and suppresses
+    /// [`El::on_press`], `on_drag` suppresses [`El::on_press`], and mouse long press cancels.
+    /// Touch keeps its 8-point Euclidean touch slop, and multi-click pairing keeps 4 points.
+    /// Negative and non-finite (`NaN`, `±∞`) values clamp to `0.0`.
+    ///
+    /// ```
+    /// # use rune::{el, text};
+    /// # struct App { picked: bool }
+    /// el().on_press(|s: &mut App| s.picked = true).click_slop(10.0).child(text("word").selectable(true));
+    /// ```
+    pub fn click_slop(mut self, points: f32) -> Self {
+        let slop = if points.is_finite() && points > 0.0 { points } else { 0.0 };
+        self.handlers.click_slop = Some(slop);
+        self
+    }
     /// Called when a [`El::drag_out`] drag starts, after the drag image was taken, so the app
     /// can style the source while it's dragged. Every start is followed by exactly one
     /// [`El::on_drag_end`], also when the system couldn't start the session.

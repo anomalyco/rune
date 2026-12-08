@@ -286,6 +286,7 @@ impl RuntimeCore {
             .drag_handler(drag_handler)
             .activation(activation)
             .velocity(self.start_drag_velocity(touch));
+        held.click_slop = self.tree.nodes[di].handlers.click_slop.filter(|_| !touch);
         held.touch = touch;
         self.pointer.hold_press(held);
         true

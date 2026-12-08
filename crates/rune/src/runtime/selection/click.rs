@@ -409,8 +409,10 @@ impl RuntimeCore {
         // rest layout.
         let jn = &self.tree.nodes[ji];
         let path = jn.path.clone();
+        let click_slop = jn.handlers.click_slop.filter(|_| !touch);
         let d = self.down_drag(ji, x, y, clicks, touch);
         let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link).activation(activation).velocity(self.start_drag_velocity(touch));
+        held.click_slop = click_slop;
         held.touch = touch;
         self.pointer.hold_press(held);
     }
@@ -430,7 +432,7 @@ impl RuntimeCore {
             return;
         }
         let Some(path) = self.edit.input_click.dragging_path().map(str::to_owned) else { return };
-        if self.pointer.press_held().is_some_and(|h| !press_run::within_drag_slop(h.at, (x, y), h.touch)) {
+        if self.pointer.press_held().is_some_and(|h| !h.within_slop((x, y))) {
             self.edit.input_click.presses.clear();
         }
         if self.tree.find_path(&path, |i| !self.subtree_exiting(i) && self.tree.nodes[i].input.is_some()).is_none() {

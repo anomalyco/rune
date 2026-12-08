@@ -76,8 +76,10 @@ pub(crate) struct Held {
     pub(crate) at: (f32, f32),
     pub(crate) down_at: f64,
     pub(crate) hit: Hit,
-    /// It travelled past the click slop: it isn't a click of a double press, nor a press on an element that drags.
+    /// It travelled past its click slop: it isn't a click of a double press, nor a press on an element that drags.
     pub(crate) moved: bool,
+    /// Its element's `El::click_slop` under a mouse/pen (`None` keeps `CLICK_SLOP`; unused for touch).
+    pub(crate) click_slop: Option<f32>,
     /// It's on a `drag_out` element and hasn't crossed this threshold (points) yet.
     pub(crate) drag_out: Option<f32>,
     /// The pointer left the window while it held; the leave lands on release.
@@ -109,6 +111,7 @@ impl std::fmt::Debug for Held {
             .field("down_at", &self.down_at)
             .field("hit", &self.hit)
             .field("moved", &self.moved)
+            .field("click_slop", &self.click_slop)
             .field("drag_out", &self.drag_out)
             .field("left", &self.left)
             .field("link", &self.link)
@@ -125,23 +128,19 @@ impl std::fmt::Debug for Held {
 impl Held {
     /// A press that just went down at `at`, inside its element and still.
     pub(crate) fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
-        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default(), activation: None, vel: super::pointer::velocity::DragVelocity::new(down_at, down_at, false) }
+        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default(), activation: None, vel: super::pointer::velocity::DragVelocity::new(down_at, down_at, false) }
     }
-
     pub(crate) fn inside(&self) -> bool { self.hit.inside() && !self.left }
-
+    /// `point` is within this press's movement drift slop (`TOUCH_SLOP` for touch, else `click_slop` or `CLICK_SLOP`).
+    pub(crate) fn within_slop(&self, point: (f32, f32)) -> bool { super::press_run::within_drag_slop_of(self.at, point, self.touch, self.click_slop) }
     /// Began on link `link` of its text.
     pub(crate) fn on_link(self, link: Option<usize>) -> Self { Self { link, ..self } }
-
     /// Ran its element's `on_press` as it went down.
     pub(crate) fn pressed_on_down(self, pressed_on_down: bool) -> Self { Self { pressed_on_down, ..self } }
-
     /// Started an `on_drag` gesture on `drag_handler`.
     pub(crate) fn drag_handler(self, drag_handler: Option<crate::el::DragFn>) -> Self { Self { drag_handler, ..self } }
-
     /// Records whether the mouse press that started this gesture activated the window.
     pub(crate) fn activation(self, activation: Option<crate::PressActivation>) -> Self { Self { activation, ..self } }
-
     /// Anchors the drag velocity tracker on the active input clock.
     pub(crate) fn velocity(self, vel: super::pointer::velocity::DragVelocity) -> Self { Self { vel, ..self } }
 }
