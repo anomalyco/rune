@@ -609,7 +609,7 @@ fn relations_inherited_flags_set_size_and_exiting_tail_parity() {
         if s.read_only { host = host.read_only(true); }
         if s.sec_press { host = host.on_secondary_press(|_: &mut S, _, _| {}); }
         if s.in_group { host = host.focus_group(); }
-        if s.delegated { host = host.on_a11y_action(|_: &mut S, _, _, _| {}); }
+        if s.delegated { host = host.on_a11y_action(|_: &mut S, _, _, _| true); }
         if s.hidden { host = host.a11y_hidden(); }
         if s.secure { host = host.secure(); }
         host = host.child(memo("inh-child", 1u64, || {

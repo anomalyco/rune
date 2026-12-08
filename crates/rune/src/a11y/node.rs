@@ -7,7 +7,7 @@ use accesskit::{Action as Ak, Affine, Live, Node as AkNode, Role, Toggled};
 
 use super::key_index::Relations;
 use super::roles::{self, RoleCtx};
-use super::tree::{Walk, element_id, hash_str, mix, rect};
+use super::tree::{Walk, element_id, mix, rect};
 use crate::el::Checked;
 use crate::runtime::RuntimeCore;
 
