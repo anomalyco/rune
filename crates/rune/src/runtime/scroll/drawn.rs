@@ -7,6 +7,14 @@
 //! holds the pixel it drew; a step one way rounds as ever.
 use super::*;
 
+/// Rounds `v` points to the 1/64 device-pixel grid in `f64` so `v * (64 * s)` keeps full
+/// precision near half-quanta while returning the exact `f32` representative of `grid(_, s)`.
+#[inline]
+fn grid_f64(v: f64, s: f32) -> f32 {
+    let k = (v * (64.0 * f64::from(s))).round();
+    if k.abs() < 16_777_216.0 { (k as f32) / (64.0 * s) } else { grid(v as f32, s) }
+}
+
 /// Where a scroll viewport drew its content's vertical offset last frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum PixelHold {
@@ -30,10 +38,11 @@ impl PixelHold {
 
     /// The offset to draw this frame's `exact` content offset at, and the hold after it.
     /// `offset` is the viewport's layout offset, which a held step never draws away from.
-    pub(in crate::runtime) fn draw(self, exact: f32, offset: f32, pinned: bool, s: f32) -> (f32, PixelHold) {
-        // `grid` rounds to 1/64 of a device pixel, so a hold spanning under one quantum only
-        // absorbs rounding noise. Real travel always lands at the layout offset.
-        let rounded = grid(exact, s);
+    pub(in crate::runtime) fn draw(self, exact: f64, offset: f64, pinned: bool, s: f32) -> (f32, PixelHold) {
+        // Round to 1/64 of a device pixel in `f64` (avoiding `f32` `v * (64 * s)` mantissa loss
+        // near half-quanta) while dividing in `f32` so `grid(rounded, s) == rounded` holds for
+        // `PaintKeep` scroll-shift eligibility.
+        let rounded = grid_f64(exact, s);
         let (drawn, dir, stepped_pinned) = match self {
             PixelHold::Unseen => (0.0, 0, false),
             PixelHold::Stepping { drawn, dir, pinned } => (drawn, dir, pinned),
@@ -45,9 +54,9 @@ impl PixelHold {
         // step after the end pins.
         let back = pinned
             && stepped_pinned
-            && rounded != grid(offset, s)
+            && rounded != grid_f64(offset, s)
             && step == -dir
-            && ((exact - drawn) * s).abs() < 1.0 / 64.0;
+            && ((exact - f64::from(drawn)) * f64::from(s)).abs() < 1.0 / 64.0;
         if back {
             return (drawn, PixelHold::Holding { drawn, dir });
         }
@@ -209,7 +218,43 @@ pub(in crate::runtime) fn wrap_phase_px(px: f64) -> f32 {
     let q = (px * 64.0).round() as i64;
     let r = q.rem_euclid(64);
     let centered = if r >= 32 { r - 64 } else { r };
-    centered as f32 / 64.0
+    centered as f32 / 64.0 + 0.0
+}
+
+/// Wraps an unquantized device-pixel phase into `[-0.5, 0.5)`, snapping sub-1e-9
+/// floating-point cancellation noise back to `0.0`.
+#[inline]
+pub(in crate::runtime) fn center_phase_px(px: f64) -> f64 {
+    if !px.is_finite() {
+        return 0.0;
+    }
+    let r = px.rem_euclid(1.0);
+    let centered = if r >= 0.5 { r - 1.0 } else { r };
+    if centered.abs() < 1e-9 { 0.0 } else { centered }
+}
+
+/// Pairs a 1/64-px rigid-scroll phase in `[-0.5, 0.5)` with its exact unquantized layout-reflow
+/// phase on the **same** integer wrap branch so `u = exact_y * s - exact` and
+/// `v = -drawn * s + rigid` never disagree by 1 device pixel across the `±0.5` seam.
+#[inline]
+pub(in crate::runtime) fn pair_phase_px(phase_px: f64, quant_px: f64) -> (f32, f64) {
+    let exact = center_phase_px(phase_px);
+    let quant = if quant_px.is_finite() { quant_px } else { 0.0 };
+    let q = ((exact + quant) * 64.0).round() as i64;
+    let r = q.rem_euclid(64);
+    let centered_q = if r >= 32 { r - 64 } else { r };
+    let shift_int = (q - centered_q) / 64;
+    let paired_exact = exact - shift_int as f64;
+    (centered_q as f32 / 64.0 + 0.0, if paired_exact == 0.0 { 0.0 } else { paired_exact })
+}
+
+/// Composes two `(rigid_px, exact_px)` phase pairs from nested scroll viewports while keeping
+/// both components on the same integer wrap branch.
+#[inline]
+pub(in crate::runtime) fn combine_phase_px(a: (f32, f64), b: (f32, f64)) -> (f32, f64) {
+    let exact_sum = a.1 + b.1;
+    let quant_sum = (f64::from(a.0) - a.1) + (f64::from(b.0) - b.1);
+    pair_phase_px(exact_sum, quant_sum)
 }
 
 impl SnapPhase {
@@ -226,12 +271,18 @@ impl SnapPhase {
         }
     }
 
-    /// Advances the state machine and returns the current vertical device-pixel phase.
+    /// Advances the state machine and returns the current quantized vertical rigid-scroll phase.
     pub(in crate::runtime) fn step(&mut self, event: SnapEvent) -> f32 {
+        self.step_pair(event).0
+    }
+
+    /// Advances the state machine and returns `(rigid_phase_px, exact_phase_px)` paired on the
+    /// same integer wrap branch.
+    pub(in crate::runtime) fn step_pair(&mut self, event: SnapEvent) -> (f32, f64) {
         match event {
             SnapEvent::Concealed => {
                 *self = SnapPhase::Unseen;
-                0.0
+                (0.0, 0.0)
             }
             SnapEvent::AnchorShift(delta) => {
                 if let SnapPhase::Active { phase_px, quant_px, pending_shift, anchor, .. } = self {
@@ -248,9 +299,9 @@ impl SnapPhase {
                             }
                         }
                     }
-                    wrap_phase_px(*phase_px + *quant_px)
+                    pair_phase_px(*phase_px, *quant_px)
                 } else {
-                    0.0
+                    (0.0, 0.0)
                 }
             }
             SnapEvent::Still { drawn, exact } => match self {
@@ -260,14 +311,14 @@ impl SnapPhase {
                         a.drawn = drawn64;
                         a.exact = if exact.is_finite() { exact } else { drawn64 };
                     }
-                    wrap_phase_px(*phase_px + *quant_px)
+                    pair_phase_px(*phase_px, *quant_px)
                 }
-                SnapPhase::Unseen => 0.0,
+                SnapPhase::Unseen => (0.0, 0.0),
             },
             SnapEvent::Paint { commit_gen, drawn, exact, pinned, tail, tail_settled, virtual_before, scale } => {
                 if !scale.is_finite() || scale <= 0.0 {
                     *self = SnapPhase::Unseen;
-                    return 0.0;
+                    return (0.0, 0.0);
                 }
                 let drawn64 = f64::from(drawn);
                 let exact64 = if exact.is_finite() { exact } else { drawn64 };
@@ -297,7 +348,7 @@ impl SnapPhase {
                             pending_shift: 0.0,
                             anchor: next_anchor_from(None),
                         };
-                        0.0
+                        (0.0, 0.0)
                     }
                     SnapPhase::Active { scale: old_scale, .. } if old_scale != scale => {
                         // DPI or `Cx::zoom` change re-rasterizes the whole viewport; drop old phase.
@@ -308,11 +359,12 @@ impl SnapPhase {
                             pending_shift: 0.0,
                             anchor: next_anchor_from(None),
                         };
-                        0.0
+                        (0.0, 0.0)
                     }
                     SnapPhase::Active { scale: _, mut phase_px, mut quant_px, pending_shift, anchor } => {
                         let s64 = f64::from(scale);
                         let mut delta_px = pending_shift * s64;
+                        let mut mixed_rigid = false;
                         if let Some(prev) = anchor {
                             let mut prev_drawn = prev.drawn;
                             if pending_shift != 0.0 {
@@ -354,7 +406,7 @@ impl SnapPhase {
                                         }
                                         PinnedReflow::MixedRigid { exact } => {
                                             delta_px += exact * s64;
-                                            quant_px = 0.0;
+                                            mixed_rigid = true;
                                         }
                                     }
                                 }
@@ -362,6 +414,23 @@ impl SnapPhase {
                         }
                         if delta_px != 0.0 {
                             phase_px = (phase_px + delta_px).rem_euclid(1.0);
+                            if center_phase_px(phase_px) == 0.0 {
+                                phase_px = 0.0;
+                            }
+                        }
+                        if mixed_rigid {
+                            let centered = center_phase_px(phase_px);
+                            if centered == 0.0 {
+                                quant_px = 0.0;
+                            } else {
+                                // Match the 1/64 px rounding of an unreflowed control at
+                                // `exact - absorbed` so mixed tail updates never flip `round(rigid)`
+                                // across a half-pixel boundary.
+                                let drawn_px = (drawn64 * s64 * 64.0).round() / 64.0;
+                                let ctrl_px = ((exact64 * s64 - centered) * 64.0).round() / 64.0;
+                                let q = (drawn_px - ctrl_px) - centered;
+                                quant_px = if q.abs() <= 1.0 / 32.0 + 1e-3 { q } else { 0.0 };
+                            }
                         }
                         *self = SnapPhase::Active {
                             scale,
@@ -370,7 +439,7 @@ impl SnapPhase {
                             pending_shift: 0.0,
                             anchor: next_anchor_from(anchor),
                         };
-                        wrap_phase_px(phase_px + quant_px)
+                        pair_phase_px(phase_px, quant_px)
                     }
                 }
             }
@@ -443,6 +512,10 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "snap_phase_tests.rs"]
 mod snap_phase_tests;
+
+#[cfg(test)]
+#[path = "snap_phase_glyph_tests.rs"]
+mod snap_phase_glyph_tests;
 
 #[cfg(test)]
 mod tests {

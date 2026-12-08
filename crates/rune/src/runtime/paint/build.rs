@@ -470,30 +470,22 @@ impl RuntimeCore {
                 }
                 self.paint.offset_snap_now[i] = Some(off_d_now);
             }
-            let r_paint_exact = if off_d_rest == [0.0; 2] || snap_disabled {
-                r_exact
-            } else if unscaled && !is_flight && let Some(exact) = self.scene.exact_rect(n.id) {
-                let mut edges = exact.edges();
-                edges[0] += pinh.dx;
-                edges[2] += pinh.dx;
-                edges[1] += pinh.dy;
-                edges[3] += pinh.dy;
-                if self.paint.row_h[i] >= 0.0 {
-                    edges[3] = edges[1] + self.paint.row_h[i];
-                }
-                edges = pose::apply_size_frac(edges, n.vis.origin, size_frac);
-                pixel_snap::offset_snap_rect(edges, off_d_rest, [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)], s)
-            } else {
-                [
-                    r_exact[0] + off_d_rest[0],
-                    r_exact[1] + off_d_rest[1],
-                    r_exact[2] + off_d_rest[0],
-                    r_exact[3] + off_d_rest[1],
-                ]
-            };
             // A node the visibility test below culls paints nothing, and any clip it hands down is
             // off screen too, so it keeps its exact edges.
             let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), pixel_snap::quantize_px(pinh.rigid[1] * s + pcold.snap_phase)];
+            let exact_snap = !snap_disabled && (off_d_rest != [0.0; 2] || pcold.in_scroll);
+            let r_paint_exact = if !exact_snap {
+                r_exact
+            } else if unscaled && !is_flight && let Some(exact) = self.scene.exact_rect(n.id) {
+                let sz = [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)];
+                pose::paint_exact_rect(
+                    exact, Some([r_exact[0], r_exact[2]]), [pinh.dx, pinh.dy], self.paint.row_h[i],
+                    n.vis.origin, size_frac, sz, off_d_rest, pinh.rigid[1], rigid[1],
+                    pcold.in_scroll, pcold.snap_phase_exact, s,
+                )
+            } else {
+                [r_exact[0] + off_d_rest[0], r_exact[1] + off_d_rest[1], r_exact[2] + off_d_rest[0], r_exact[3] + off_d_rest[1]]
+            };
             let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));
             let snap_layer = if can_snap && opens_snap_layer {
                 self.paint.pixel_snap.layer(n.id, (r_paint_exact, raw_edges.map(snap_px)), rigid, pinh.in_cache() || n.vis_flags.cache())
@@ -507,21 +499,27 @@ impl RuntimeCore {
             } else {
                 let growth_row = self.paint.row_h[i] >= 0.0;
                 let mut frac_applied = false;
-                let motion = if off_d_rest != [0.0; 2]
+                let motion = if exact_snap
                     && unscaled
                     && !is_flight
                     && n.above.is_none()
                     && let (Some(rest_key), Some(exact_rest)) = (rest, self.scene.exact_rest(n.id))
                 {
-                    let mut rest_edges = exact_rest.edges();
-                    rest_edges[0] += pinh.dx;
-                    rest_edges[2] += pinh.dx;
-                    rest_edges[1] += pinh.dy;
-                    rest_edges[3] += pinh.dy;
                     let rf = pose::rest_size_frac(&self.scene, n, size_frac);
-                    rest_edges = pose::apply_size_frac(rest_edges, n.vis.origin, rf);
+                    let rsz = [exact_rest.w * rf[0].unwrap_or(1.0), exact_rest.h * rf[1].unwrap_or(1.0)];
+                    let rest_x = (off_d_rest[0] == 0.0).then(|| {
+                        let rx = pose::apply_size_frac(rest_key.edges(), n.vis.origin, rf);
+                        let x0 = rx[0] + pinh.dx;
+                        let mut x1 = rx[2] + pinh.dx;
+                        let tx = grid(rsz[0], s);
+                        if ((x1 - x0) - tx).abs() * s < 1.0 / 32.0 { x1 = x0 + tx; }
+                        [snap_px(x0), snap_px(x1)]
+                    });
                     frac_applied = true;
-                    let r_rest_paint = pixel_snap::offset_snap_rect(rest_edges, off_d_rest, [exact_rest.w * rf[0].unwrap_or(1.0), exact_rest.h * rf[1].unwrap_or(1.0)], s);
+                    let r_rest_paint = pose::paint_exact_rect(
+                        exact_rest, rest_x, [pinh.dx, pinh.dy], -1.0, n.vis.origin, rf, rsz,
+                        off_d_rest, pinh.rigid[1], rigid[1], pcold.in_scroll, pcold.snap_phase_exact, s,
+                    );
                     Some(pixel_snap::motion_from_px(r_paint_exact, r_rest_paint, rest_key, growth_row))
                 } else {
                     pixel_snap::motion(&p, rest, s, n.above.is_some(), growth_row)

@@ -448,7 +448,7 @@ impl RuntimeCore {
             }
             if !x_moving && !y_moving { return Err("motion: a scroll"); }
             let s = sl.s;
-            let (next_drawn_y, next_hold) = if axes_y { st.drawn.draw(next_offset as f32, next_offset as f32, false, s) } else { (st.drawn.y(), st.drawn) };
+            let (next_drawn_y, next_hold) = if axes_y { st.drawn.draw(next_offset, next_offset, false, s) } else { (st.drawn.y(), st.drawn) };
             let next_drawn_x = if axes_x { grid(next_x.shift() as f32, s) } else { st.drawn_x };
             let mut next_snap_phase = st.snap_phase;
             if next_snap_phase.needs_sample(commit_gen, false, s) { return Err("motion: a scroll"); }
