@@ -376,6 +376,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     }
     const h = { instanceId, canvas, form, textarea, input, password, a11y, canvasObserver: null, addedRole: false, addedAriaLabel: false, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', autofill: '', peerKey: '', peerSecure: false,
+        appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, composition: '', shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
@@ -709,8 +710,38 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             anchor: backward ? selEnd : selStart,
             focus: backward ? selStart : selEnd });
     }
+    const isAppImeField = field => !h.key && h.appIme && field === textarea && h.field === textarea;
+    const setAppImeEnabled = enabled => {
+        const next = !!enabled;
+        if (h.appImeEnabled === next) return;
+        h.appImeEnabled = next;
+        send({ kind: 'ime', phase: next ? 'enabled' : 'disabled' });
+    };
+    h.setAppImeEnabled = setAppImeEnabled;
+    const emitAppImePreedit = (text, start, end) => {
+        const t = text ?? '';
+        if (t === '') {
+            if (h.appImePreedit === null) return;
+            h.appImePreedit = null;
+            send({ kind: 'ime', phase: 'preedit', text: '' });
+            return;
+        }
+        const sig = `${t}\0${start}\0${end}`;
+        if (h.appImePreedit === sig) return;
+        h.appImePreedit = sig;
+        send({ kind: 'ime', phase: 'preedit', text: t, start, end });
+    };
+    const readAppImePreedit = (field, text) => {
+        const len = text.length;
+        const hasRange = field.value === text
+            && typeof field.selectionStart === 'number'
+            && typeof field.selectionEnd === 'number';
+        const rawStart = hasRange ? Math.max(0, Math.min(len, field.selectionStart)) : len;
+        const rawEnd = hasRange ? Math.max(0, Math.min(len, field.selectionEnd)) : len;
+        return { text, start: Math.min(rawStart, rawEnd), end: Math.max(rawStart, rawEnd) };
+    };
     const releaseProxyFocus = field => {
-        if (h.disposed || h.key || document.activeElement !== field || typeof h.menu?.done === 'function') return;
+        if (h.disposed || h.key || h.appIme || document.activeElement !== field || typeof h.menu?.done === 'function') return;
         if (!h.page) h.canvas.focus({ preventScroll: true });
         if (document.activeElement === field) field.blur?.();
     };
@@ -724,19 +755,70 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 if (h.peerKey && !h.peerSecure) send({ kind: 'autofill', key: h.peerKey, text, secure: false });
                 return;
             }
+            if (isAppImeField(textField)) {
+                if (h.composing || event.isComposing) {
+                    h.appImePending = false;
+                    const p = readAppImePreedit(textField, textField.value);
+                    emitAppImePreedit(p.text, p.start, p.end);
+                    return;
+                }
+                const val = textField.value;
+                textField.value = '';
+                if (h.appImeJustEnded && event.inputType === 'insertFromComposition') return;
+                const type = event.inputType;
+                if (!type || type === 'insertText' || type === 'insertReplacementText' || type === 'insertFromComposition') {
+                    const text = typeof event.data === 'string' && event.data.length > 0 ? event.data : val;
+                    if (text) send({ kind: 'ime', phase: 'commit', text });
+                }
+                return;
+            }
             // No Rune field has the keyboard: nothing to edit, so the field stays empty.
             if (!h.key || h.field !== textField) { textField.value = ''; return; }
             changed(textField, h.composing || event.isComposing);
         });
         listen(textField, 'compositionstart', () => {
-            if (h.key && h.field === textField) { h.composing = true; h.composition = ''; }
+            if ((h.key && h.field === textField) || isAppImeField(textField)) {
+                h.composing = true;
+                h.composition = '';
+                h.appImePending = false;
+                h.appImeJustEnded = false;
+            }
         });
         listen(textField, 'compositionupdate', event => {
+            if (isAppImeField(textField)) {
+                h.composing = true;
+                h.composition = event.data ?? '';
+                h.appImePending = true;
+                queueMicrotask(() => {
+                    if (!h.disposed && h.composing && h.appImePending && isAppImeField(textField)) {
+                        h.appImePending = false;
+                        const p = readAppImePreedit(textField, h.composition);
+                        emitAppImePreedit(p.text, p.start, p.end);
+                    }
+                });
+                return;
+            }
             if (!h.key || h.field !== textField) return;
             h.composition = event.data ?? '';
             queueMicrotask(() => { if (!h.disposed && h.composing && h.key && h.field === textField) changed(textField, true); });
         });
-        listen(textField, 'compositionend', () => {
+        listen(textField, 'compositionend', event => {
+            if (isAppImeField(textField)) {
+                const committed = typeof event?.data === 'string' ? event.data : textField.value;
+                h.composing = false;
+                h.composition = '';
+                h.appImePending = false;
+                textField.value = '';
+                h.appImeJustEnded = true;
+                queueMicrotask(() => { h.appImeJustEnded = false; });
+                if (committed) {
+                    h.appImePreedit = null;
+                    send({ kind: 'ime', phase: 'commit', text: committed });
+                } else {
+                    emitAppImePreedit('', 0, 0);
+                }
+                return;
+            }
             if (!h.key || h.field !== textField) {
                 if (h.field === textField) { h.composing = false; h.composition = ''; }
                 if (!h.key) textField.value = '';
@@ -747,7 +829,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             send({ kind: 'sync' });
         });
         listen(textField, 'select', () => {
-            if (h.syncing || h.composing || !h.key || h.field !== textField || document.activeElement !== textField) return;
+            if (h.syncing || h.field !== textField || document.activeElement !== textField) return;
+            if (isAppImeField(textField) && h.composing && textField.value) {
+                const p = readAppImePreedit(textField, textField.value);
+                emitAppImePreedit(p.text, p.start, p.end);
+                return;
+            }
+            if (h.composing || !h.key) return;
             if (typeof textField.selectionStart !== 'number' || typeof textField.selectionEnd !== 'number') return;
             const backward = textField.selectionDirection === 'backward';
             const selStart = domToRaw(textField.selectionStart, h.crlfs);
@@ -769,8 +857,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     for (const field of [textarea, input, password]) {
         const isSecure = field === password;
         listen(field, 'paste', event => {
-            // Only a paste into a Rune field is Rune's; the browser keeps the rest.
-            if (!h.key || field !== h.field) return;
+            // Only a paste into a Rune field or active app-IME proxy is Rune's; the browser keeps the rest.
+            if ((!h.key && !isAppImeField(field)) || field !== h.field) return;
             event.preventDefault();
             const data = event.clipboardData;
             h.image = !isSecure ? findClipboardImageFile(data?.items, data?.files) : undefined;
@@ -785,7 +873,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         });
         listen(field, 'beforeinput', event => {
             if (h.key && field !== h.field) return;
-            const after = !h.key ? () => releaseProxyFocus(field) : undefined;
+            const appImeField = isAppImeField(field);
+            const after = !h.key && !appImeField ? () => releaseProxyFocus(field) : undefined;
             if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') {
                 event.preventDefault();
                 if (!h.composing && !event.isComposing) key('Enter', { shiftKey: h.shift, code: 'Enter' }, after);
@@ -799,7 +888,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 const forward = event.inputType.endsWith('Forward');
                 key(forward ? 'Delete' : 'Backspace',
                     { altKey: event.inputType.includes('Word'), code: forward ? 'Delete' : 'Backspace' }, after);
-            } else if (!h.key && !h.composing && !event.isComposing && event.inputType === 'insertText' && event.data === ' ') {
+            } else if (appImeField && !h.composing && !event.isComposing
+                && (event.inputType === 'insertText' || event.inputType === 'insertReplacementText')
+                && typeof event.data === 'string' && event.data.length > 0 && event.cancelable !== false) {
+                event.preventDefault();
+                send({ kind: 'ime', phase: 'commit', text: event.data });
+            } else if (!h.key && !appImeField && !h.composing && !event.isComposing && event.inputType === 'insertText' && event.data === ' ') {
                 event.preventDefault();
                 key(' ', { shiftKey: h.shift, code: 'Space' }, after);
             } else if (!isSecure && !h.composing && !event.isComposing && event.inputType.startsWith('delete')) {
@@ -851,23 +945,41 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             const browser = browserShortcut(event, inField);
             if (!browser) event.preventDefault();
             h.keyUsed = false;
-            key(event.key, event, !inField ? () => releaseProxyFocus(field) : undefined);
+            key(event.key, event, !inField && !isAppImeField(field) ? () => releaseProxyFocus(field) : undefined);
             const used = h.keyUsed;
             h.keyUsed = false;
             if (browser && shouldPreventKeydown(event, inField, used, h.copyText)) event.preventDefault();
         });
         listen(field, 'keyup', event => { h.shift = event.shiftKey; });
         listen(field, 'focus', () => {
-            if (!h.disposed && h.key && field === h.field) {
+            if (!h.disposed && field === h.field && (h.key || isAppImeField(field))) {
                 h.focusGen += 1;
                 h.domFocused = true;
                 h.pendingFieldBlur = false;
                 cancelReconcile();
+                if (isAppImeField(field)) setAppImeEnabled(true);
             }
         });
         const isTempClipboard = event => !!event?.relatedTarget?.hasAttribute?.('data-rune-clipboard');
         const onFieldLostFocus = event => {
-            if (h.disposed || h.syncing || !h.key || field !== h.field || isTempClipboard(event)) return;
+            if (h.disposed || h.syncing || field !== h.field || isTempClipboard(event)) return;
+            if (!h.key) {
+                if (isAppImeField(field) && h.domFocused) {
+                    const gen = h.focusGen;
+                    queueMicrotask(() => {
+                        if (h.disposed || h.syncing || !isAppImeField(field) || h.focusGen !== gen) return;
+                        if (document.activeElement === textarea) return;
+                        h.domFocused = false;
+                        h.composing = false;
+                        h.composition = '';
+                        h.appImePending = false;
+                        h.appImePreedit = null;
+                        textarea.value = '';
+                        setAppImeEnabled(false);
+                    });
+                }
+                return;
+            }
             h.pendingFieldBlur = true;
             queueMicrotask(checkFieldBlur);
         };
@@ -879,6 +991,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (event.target?.hasAttribute?.('data-rune-clipboard')) return;
         const active = document.activeElement;
         const ownsCopy = active === canvas
+            || (h.appIme && active === textarea)
             || (active instanceof Node && a11y.contains(active))
             || (!embedded && active === document.body);
         if (!h.key && h.copyText && event.clipboardData && ownsCopy) {
@@ -1054,7 +1167,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (shouldPreventKeydown(event, false, used, h.copyText)) event.preventDefault();
     });
     if (embedded && !page) {
-        listen(window, 'scroll', () => { if (!h.disposed && h.key && h.caret && !h.fieldArmed) placeCaretFields(h); }, { passive: true });
+        listen(window, 'scroll', () => { if (!h.disposed && (h.key || h.appIme) && h.caret && !h.fieldArmed) placeCaretFields(h); }, { passive: true });
         listen(window, 'resize', () => { if (!h.disposed) syncEmbeddedMirrorBox(h); }, { passive: true });
         if (typeof globalThis.ResizeObserver === 'function' && canvas.parentElement) {
             h.canvasObserver = new globalThis.ResizeObserver(() => {
@@ -1067,7 +1180,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     if (page) {
         const scrolled = () => {
             h.lastScrollAt = performance.now();
-            if (h.key && h.caret && !h.fieldArmed) placeCaretFields(h);
+            if ((h.key || h.appIme) && h.caret && !h.fieldArmed) placeCaretFields(h);
             send({ kind: 'scroll', y: window.scrollY });
         };
         listen(window, 'scroll', scrolled, { passive: true });
@@ -1379,7 +1492,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     });
     queueMicrotask(() => {
         if (!h.disposed && !embedded && !page && document.activeElement === document.body) {
-            if (h.key) focusInput(h);
+            if (h.key || h.appIme) focusInput(h);
             else canvas.focus({ preventScroll: true });
         }
     });
@@ -1447,7 +1560,10 @@ function focusInput(h, force = false) {
     field.removeAttribute('aria-hidden');
     field.inputMode = h.inputMode || 'text';
     if (force || document.activeElement !== field) field.focus({ preventScroll: true });
-    if (document.activeElement === field) h.domFocused = true;
+    if (document.activeElement === field) {
+        h.domFocused = true;
+        if (!h.key && h.appIme && field === h.textarea) h.setAppImeEnabled?.(true);
+    }
     reselect(h);
 }
 
@@ -1455,28 +1571,34 @@ export function sync(
     h, key, text, base, anchor, focus, secure,
     singleLine = false, inputMode = 'text', autofill = '',
     peerKey = '', peerSecure = false, peerAutofill = '', peerType = '', testId = '',
+    appIme = false,
 ) {
-    if (h.composing && key && key === h.key) return;
+    const wantAppIme = !key && !!appIme;
+    if (h.composing && ((key && key === h.key) || (wantAppIme && h.appIme))) return;
     h.composing = false;
     h.composition = '';
+    h.appImePending = false;
+    h.appImePreedit = null;
+    h.appImeJustEnded = false;
     h.syncing = true;
     const active = document.activeElement;
     const editing = active === h.textarea || active === h.input || active === h.password || !!(active?._autoTextbox && h.a11y.contains(active));
     const { dom, crlfs } = key && !secure ? normalizeTextarea(text) : { dom: '', crlfs: null };
-    const mode = inputMode || 'text';
-    const af = autofill || '';
-    const useInput = !secure && !!singleLine && (mode !== 'text' || af !== '');
-    h.key = key; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs;
+    const mode = wantAppIme ? 'text' : (inputMode || 'text');
+    const af = wantAppIme ? '' : (autofill || '');
+    const useInput = !secure && !wantAppIme && !!singleLine && (mode !== 'text' || af !== '');
+    h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs;
     h.inputMode = mode; h.autofill = af;
     h.peerKey = key ? (peerKey || '') : '';
     h.peerSecure = key ? !!peerSecure : false;
     h.password.value = '';
     h.field = secure ? h.password : (useInput ? h.input : h.textarea);
-    if (!key) {
+    if (!key && !wantAppIme) {
         h.focusGen += 1;
         h.pendingFieldBlur = false;
         h.domFocused = false;
         h.cancelReconcile?.();
+        h.setAppImeEnabled?.(false);
         h.selection = null;
         h.textarea.value = '';
         h.input.value = '';
@@ -1490,7 +1612,36 @@ export function sync(
             f.removeAttribute(h.testIdAttr);
             f.inputMode = coarse() ? 'none' : 'text';
         }
+    } else if (wantAppIme) {
+        h.selection = null;
+        h.textarea.inert = false;
+        h.textarea.removeAttribute('aria-hidden');
+        if (h.textarea.getAttribute(h.testIdAttr) !== null) h.textarea.removeAttribute(h.testIdAttr);
+        h.textarea.inputMode = 'text';
+        h.textarea.setAttribute('autocapitalize', 'off');
+        h.textarea.setAttribute('autocorrect', 'off');
+        h.textarea.autocomplete = 'off';
+        h.textarea.setAttribute('autocomplete', 'off');
+        h.textarea.spellcheck = false;
+        h.textarea.removeAttribute('enterkeyhint');
+        if (h.textarea.value !== '') h.textarea.value = '';
+        h.input.value = '';
+        for (const f of [h.input, h.password]) {
+            f.inert = true;
+            f.removeAttribute('aria-hidden');
+            if (f.getAttribute(h.testIdAttr) !== null) f.removeAttribute(h.testIdAttr);
+        }
+        if (editing && active !== h.textarea) activate(h);
+        else if (active === h.canvas && !h.pendingFieldBlur) focusInput(h);
+        else if (active === h.textarea) {
+            h.focusGen += 1;
+            h.pendingFieldBlur = false;
+            h.cancelReconcile?.();
+            h.domFocused = true;
+            h.setAppImeEnabled?.(true);
+        }
     } else if (activeAutoTextbox(h, key)) {
+        h.setAppImeEnabled?.(false);
         const mirrorField = activeAutoTextbox(h, key);
         parkHiddenFields(h);
         h.selection = null;
@@ -1499,6 +1650,7 @@ export function sync(
         }
         if (document.activeElement === mirrorField) h.domFocused = true;
     } else {
+        h.setAppImeEnabled?.(false);
         h.field.inert = false;
         h.field.removeAttribute('aria-hidden');
         if (testId) {
@@ -1572,6 +1724,10 @@ export function sync(
 export function cancelIme(h) {
     h.composing = false;
     h.composition = '';
+    h.appImePending = false;
+    h.appImePreedit = null;
+    h.appImeJustEnded = false;
+    if (h.appIme && !h.key) h.textarea.value = '';
 }
 
 export function syncCopy(h, text) {
@@ -2043,7 +2199,7 @@ export function syncDropClaimed(h, claimed) {
 // when the on-screen keyboard shrinks only the visual viewport (iOS Safari, Android Chrome default
 // `resizes-visual`) and no enclosing Rune scroll container could bring the caret above it.
 function keyboardShift(h) {
-    if (h.embedded || h.page || !h.key || !h.caret || !h.visualViewport) return 0;
+    if (h.embedded || h.page || (!h.key && !h.appIme) || !h.caret || !h.visualViewport) return 0;
     const { top: visTop, bottom: visBottom, layoutH } = h.visualViewport;
     const coveredBottom = Math.max(0, layoutH - visBottom);
     if (coveredBottom <= 1) return 0;
@@ -3673,8 +3829,8 @@ export function activate(h) {
     if (typeof h.menu?.done === 'function') return;
     // A page's canvas is `tabindex="-1"`: focusing it on a tap would only drop the reader's text
     // selection or a link's focus. An input that took the keyboard still gets it.
-    if (h.page && !h.key) return;
-    if (h.key) focusInput(h, true);
+    if (h.page && !h.key && !h.appIme) return;
+    if (h.key || h.appIme) focusInput(h, true);
     else if (document.activeElement !== h.canvas) h.canvas.focus({ preventScroll: true });
 }
 

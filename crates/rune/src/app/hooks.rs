@@ -184,7 +184,8 @@ impl<S: 'static> App<S> {
     /// Typing reaches the editor once: a plain character arrives as a key, `Key::Text` in
     /// `on_key`, and `Ime::Commit` carries only what an input method composed (⌥E E's `é`, a
     /// CJK conversion, the emoji picker, dictation), as for `text_input`. While a composition
-    /// is open, Return and Escape go to the input method, not `on_key`. Native windows only.
+    /// is open, Return and Escape go to the input method, not `on_key`. Supported on native
+    /// windows, mobile, and Web (through the hidden textarea proxy while `El::ime_cursor` is drawn).
     pub fn on_ime(mut self, f: fn(&mut S, &crate::Ime, &mut Tx) -> bool) -> Self {
         self.runtime.on_ime = Some(f);
         self

@@ -8,7 +8,7 @@ extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
     fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool) -> JsValue;
-    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str);
+    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool);
     #[wasm_bindgen(js_name = syncCopy)]
     fn sync_copy(handle: &JsValue, text: &str);
     #[wasm_bindgen(js_name = syncA11y)]
@@ -159,7 +159,7 @@ impl Bridge {
     fn sync_mirror(&self) {
         let m = &self.mirror;
         let (pk, ps, pa, pt) = m.peer.as_ref().map_or(("", false, "", ""), |p| (p.key.as_str(), p.secure, p.autofill, p.html_type));
-        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id);
+        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime);
     }
 }
 impl Drop for Bridge {
@@ -196,6 +196,12 @@ impl Running {
         if reset {
             cancel_ime(&self.input.handle);
         }
+        // The page's text field sits at the caret in window points, so an input method's
+        // candidates open beside it at any zoom (placed before `sync_mirror` focuses it).
+        if self.input.caret != caret {
+            self.input.caret = caret;
+            if let Some([x, y, w, h]) = self.input.caret { sync_caret(&self.input.handle, x, y, w, h); }
+        }
         // While a finger is still down, wait for the touch release (`TouchPhase::Ended`, which
         // calls `sync_input(true)` inside the `touchend` gesture) instead of focusing the hidden
         // input prematurely from a mid-tap `requestAnimationFrame` outside any user gesture.
@@ -213,12 +219,6 @@ impl Running {
         if self.input.media_keys != media_keys {
             self.input.media_keys = media_keys;
             sync_media_keys(&self.input.handle, media_keys);
-        }
-        // The page's text field sits at the caret in window points, so an input method's
-        // candidates open beside it at any zoom.
-        if self.input.caret != caret {
-            self.input.caret = caret;
-            if let Some([x, y, w, h]) = self.input.caret { sync_caret(&self.input.handle, x, y, w, h); }
         }
         if self.input.visual_viewport != self.input.visual_viewport_sent {
             self.input.visual_viewport_sent = self.input.visual_viewport;
@@ -324,7 +324,7 @@ impl Running {
         let insets_moved = INSETS.replace(insets) != insets;
         if !insets_moved && !moved {
             if !visual_moved { return false; }
-            if self.app.rt().web_has_editable_focus() {
+            if self.app.rt().web_has_text_proxy_focus() {
                 if visual_y.is_some() { self.app.rt_mut().request_caret_follow(); }
                 return true;
             }
@@ -563,6 +563,7 @@ impl Running {
                     self.app.web_autofill(event["key"].as_str().unwrap_or_default(), text, event["secure"].as_bool() == Some(true));
                 }
             }
+            Some("ime") => if !self.app.web_ime(event) { return false; },
             Some("key") => { self.app.rt_mut().take_key_consumed(); activate = self.app.web_key(event); }
             Some("a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value") => {
                 let _ = self.app.rt_mut().web_a11y_action(event);
@@ -629,7 +630,7 @@ impl Running {
         self.app.frame(0.0);
         if is_key { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
         self.commit_requests(window);
-        let activate = (activate || (a11y_press && self.app.rt().web_has_editable_focus()))
+        let activate = (activate || (a11y_press && self.app.rt().web_has_text_proxy_focus()))
             && self.app.rt().popup_menu().is_none();
         self.sync_input(activate);
         if flush_a11y {
@@ -781,7 +782,7 @@ impl Running {
             self.app.frame(0.0);
             if is_key_down { sync_key(&self.input.handle, self.app.rt_mut().take_key_consumed()); }
             self.commit_requests(window);
-            let focus = activate.should_activate(self.app.rt());
+            let focus = crate::runtime::web_runtime::should_activate_web(activate, self.app.rt());
             self.sync_input(focus);
             let rt = self.app.rt();
             if !rt.pointer_locked() {

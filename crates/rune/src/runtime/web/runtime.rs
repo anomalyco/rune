@@ -13,10 +13,112 @@ pub(crate) struct CredentialPeer {
     pub html_type: &'static str,
 }
 
+/// Which hidden browser text proxy mode the web bridge should activate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebImeTarget {
+    /// No editable text field or app-drawn `El::ime_cursor` is active; park hidden proxies.
+    None,
+    /// A built-in editable `text_input` has keyboard focus (`mirror.key` carries its path).
+    Field,
+    /// An app-drawn editor owns an active `El::ime_cursor` with no `text_input` focused.
+    AppCursor,
+}
+
+/// Chooses the active web text-proxy target from runtime focus and IME area flags.
+///
+/// A focused built-in `text_input` always takes precedence (even when read-only, disabled, or
+/// secure), preventing an unrelated `El::ime_cursor` from claiming the hidden textarea.
+pub(crate) fn classify_web_ime_target(
+    has_focused_input: bool,
+    has_editable_focus: bool,
+    has_ime_area: bool,
+    has_secure_focus: bool,
+) -> WebImeTarget {
+    if has_editable_focus {
+        WebImeTarget::Field
+    } else if !has_focused_input && !has_secure_focus && has_ime_area {
+        WebImeTarget::AppCursor
+    } else {
+        WebImeTarget::None
+    }
+}
+
+/// Parses a browser `{ kind: "ime", phase, ... }` event from the hidden app-IME textarea proxy
+/// into a Rune [`Ime`](crate::Ime), converting UTF-16 preedit selection offsets into validated
+/// UTF-8 byte offsets (falling back to the end of `text` if an offset is out of range or splits
+/// a surrogate pair).
+pub(crate) fn parse_web_ime_event(event: &serde_json::Value) -> Option<crate::Ime> {
+    match event["phase"].as_str()? {
+        "enabled" => Some(crate::Ime::Enabled),
+        "disabled" => Some(crate::Ime::Disabled),
+        "preedit" => {
+            let text = event["text"].as_str().unwrap_or_default().to_owned();
+            if text.is_empty() {
+                return Some(crate::Ime::Preedit(String::new(), None, Vec::new()));
+            }
+            let utf16 = |k: &str| event[k].as_u64().and_then(|n| usize::try_from(n).ok());
+            let cursor = match utf16("start").zip(utf16("end")) {
+                Some((s, e)) => match byte_at(&text, s).zip(byte_at(&text, e)) {
+                    Some((a, b)) => Some((a.min(b), a.max(b))),
+                    None => Some((text.len(), text.len())),
+                },
+                None => Some((text.len(), text.len())),
+            };
+            Some(crate::Ime::Preedit(text, cursor, Vec::new()))
+        }
+        "commit" => {
+            let text = event["text"].as_str().filter(|s| !s.is_empty())?.to_owned();
+            Some(crate::Ime::Commit(text))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a parsed browser app-IME event should be queued into `RuntimeCore::ime`.
+///
+/// In-flight app compositions may still finish (`Commit`, empty `Preedit`, or `Disabled`) after
+/// focus moves to a built-in `text_input`, matching native `run_ime`; stale non-empty preedits,
+/// commits without an open composition, and late `Enabled` notifications are dropped so they
+/// never leak into a focused `text_input`.
+pub(crate) fn should_accept_web_ime(
+    ime: &crate::Ime,
+    target: WebImeTarget,
+    app_composing: bool,
+) -> bool {
+    match ime {
+        crate::Ime::Enabled => target == WebImeTarget::AppCursor,
+        crate::Ime::Disabled => true,
+        crate::Ime::Preedit(text, ..) => {
+            target == WebImeTarget::AppCursor || (text.is_empty() && app_composing)
+        }
+        crate::Ime::Commit(_) => target == WebImeTarget::AppCursor || app_composing,
+        crate::Ime::Select(_) => false,
+    }
+}
+
+/// Resolves whether `sync_input` should invoke `activate()` for the post-frame runtime state,
+/// treating an active app-drawn `El::ime_cursor` like an editable field for `IfFieldFocused`
+/// while never stealing focus from an open pop-up menu.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn should_activate_web(
+    activate: crate::input::host_events::WebActivate,
+    rt: &RuntimeCore,
+) -> bool {
+    if rt.popup_menu().is_some() {
+        return false;
+    }
+    match activate {
+        crate::input::host_events::WebActivate::Never => false,
+        crate::input::host_events::WebActivate::Always => true,
+        crate::input::host_events::WebActivate::IfFieldFocused => rt.web_has_text_proxy_focus(),
+    }
+}
+
 /// The last context sent to the DOM. Secure text never enters this cache.
 #[derive(Default)]
 pub(crate) struct Mirror {
     pub key: String,
+    pub app_ime: bool,
     pub text: String,
     /// UTF-8 byte offset in the model; DOM offsets are UTF-16 relative to this window.
     pub base: usize,
@@ -90,7 +192,7 @@ impl Mirror {
 
     #[cfg(test)]
     fn update(&mut self, key: &str, edit: Option<&crate::TextEdit>) -> bool {
-        self.update_with(key, edit, false, crate::InputMode::Text, None, None, "")
+        self.update_with(key, edit, false, crate::InputMode::Text, None, None, "", false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -103,11 +205,13 @@ impl Mirror {
         autofill: Option<crate::Autofill>,
         peer: Option<CredentialPeer>,
         test_id: &str,
+        app_ime: bool,
     ) -> bool {
         let secure = edit.is_some_and(|e| e.is_secure());
         let (base, text, anchor, focus) = edit.filter(|_| !secure).map(|e| whole_lines(e, context_window(e))).unwrap_or((0, "", 0, 0));
         if !self.stale
             && self.key == key
+            && self.app_ime == app_ime
             && self.base == base
             && self.text == text
             && self.anchor == anchor
@@ -123,6 +227,7 @@ impl Mirror {
         }
         self.stale = false;
         self.key.clear(); self.key.push_str(key);
+        self.app_ime = app_ime;
         self.text.clear(); self.text.push_str(text);
         self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
         self.single_line = single_line; self.input_mode = input_mode; self.autofill = autofill;
@@ -199,7 +304,7 @@ impl RuntimeCore {
         let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
         let test_id = self.focused_input_test_id();
         let key = self.kbd.focus.path()?;
-        Some(mirror.update_with(key, Some(access(app.states())), single_line, input_mode, autofill, peer, test_id))
+        Some(mirror.update_with(key, Some(access(app.states())), single_line, input_mode, autofill, peer, test_id, false))
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
@@ -292,6 +397,28 @@ impl RuntimeCore {
             .unwrap_or("")
     }
 
+    /// Classifies which hidden browser text proxy mode should be active for the current frame.
+    pub(crate) fn web_ime_target(&self) -> WebImeTarget {
+        classify_web_ime_target(
+            self.focused_input().is_some(),
+            self.web_has_editable_focus(),
+            self.ime_area.is_some(),
+            self.has_secure_focus(),
+        )
+    }
+
+    /// Whether an app-drawn [`El::ime_cursor`](crate::El::ime_cursor) owns the web IME proxy
+    /// (drawn `ime_area` present with no built-in `text_input` focused).
+    pub(crate) fn web_has_app_ime(&self) -> bool {
+        self.web_ime_target() == WebImeTarget::AppCursor
+    }
+
+    /// Whether either a built-in editable `text_input` or an app-drawn `El::ime_cursor` wants DOM
+    /// focus on the hidden browser text proxy.
+    pub(crate) fn web_has_text_proxy_focus(&self) -> bool {
+        self.web_ime_target() != WebImeTarget::None
+    }
+
     pub(crate) fn web_context(&self, mirror: &mut Mirror) -> bool {
         match self.focused_input().filter(|i| i.access.is_some() && !self.focused_input_read_only() && !self.focused_input_disabled()) {
             Some(input) => {
@@ -304,10 +431,22 @@ impl RuntimeCore {
                     input.autofill,
                     peer,
                     self.focused_input_test_id(),
+                    false,
                 )
             }
-            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, ""),
+            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, "", self.web_has_app_ime()),
         }
+    }
+
+    /// Queues a browser `{ kind: "ime", phase, ... }` event for an app-drawn `El::ime_cursor`
+    /// editor when accepted by [`should_accept_web_ime`]. Returns whether an event was queued.
+    pub(crate) fn web_ime(&mut self, app: &dyn AppDriver, event: &serde_json::Value) -> bool {
+        let Some(ime) = parse_web_ime_event(event) else { return false };
+        if !should_accept_web_ime(&ime, self.web_ime_target(), self.app_ime_composing(app)) {
+            return false;
+        }
+        self.ime(ime);
+        true
     }
 
     /// Blurs the focused editable field when the browser's hidden input lost DOM focus externally
@@ -351,7 +490,7 @@ impl RuntimeCore {
         };
         let base = crate::window::web_key_base_str(name, mods);
         let event_key = crate::KeyEvent { key, mods };
-        let activate = event_key.key == crate::Key::Tab || !self.web_has_editable_focus();
+        let activate = event_key.key == crate::Key::Tab || !self.web_has_text_proxy_focus();
         let repeat = flag("repeat");
         if let Some(key) = code {
             // Only Space or stray non-editing keys reach here as text (ordinary field typing
@@ -507,3 +646,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "ime_tests.rs"]
+mod ime_tests;

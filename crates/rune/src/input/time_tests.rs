@@ -223,7 +223,7 @@ fn touch_tap_via_arrived_stamps_input_time_while_headless_stays_none() {
 #[test]
 fn web_dom_input_classification_covers_every_user_input_kind() {
     for kind in [
-        "edit", "preedit", "selection", "secure", "secure_replace",
+        "edit", "preedit", "selection", "ime", "secure", "secure_replace",
         "key", "paste", "a11y_press", "a11y_link", "a11y_custom", "a11y_value", "leave", "wheel_page", "hover",
         "file_drag_over", "file_drag_leave", "file_drop",
     ] {
