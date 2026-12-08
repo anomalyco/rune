@@ -354,7 +354,8 @@ fn wayland_and_x11_offer_promised_files_lazily_without_invoking_writers() {
     let multi = DragItem::new()
         .promise_bytes("a.txt", || Ok(b"a".to_vec()))
         .promise_bytes("b.txt", || Ok(b"b".to_vec()));
-    let x11_multi: Vec<&str> = x11_offers_from_item(&multi).iter().map(|o| o.mime.as_str()).collect();
+    let x11_multi_offers = x11_offers_from_item(&multi);
+    let x11_multi: Vec<&str> = x11_multi_offers.iter().map(|o| o.mime.as_str()).collect();
     assert_eq!(x11_multi, [MIME_URI_LIST]);
 
     // Explicit custom text/uri-list takes precedence over the built-in lazy offer.

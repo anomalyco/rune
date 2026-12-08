@@ -236,10 +236,9 @@ impl PromisedFile {
 
         if let Err(ref err) = result
             && let Some(cb) = on_error
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(err))).is_err()
         {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(err))).is_err() {
-                eprintln!("rune: promised file error callback panicked");
-            }
+            eprintln!("rune: promised file error callback panicked");
         }
 
         let mut guard = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
