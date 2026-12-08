@@ -590,3 +590,287 @@ mod stick_bottom_and_highlight {
     }
 }
 
+mod visual_viewport_and_keyboard_inset {
+    use crate::el::{col, el};
+    use crate::{Cx, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec};
+
+    const DT: f64 = 1.0 / 60.0;
+
+    fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
+        let i = rt.tree.nodes.iter().position(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
+        let id = rt.tree.nodes[i].id;
+        rt.scroll.scrolls[&id].offset
+    }
+
+    fn list_rt(top_pad: f32, vp_h: f32, window: (f32, f32)) -> Runtime<(f32, f32)> {
+        let mut rt = Runtime::new(
+            (top_pad, vp_h),
+            |&(top_pad, vp_h): &(f32, f32), _: &mut Cx<(f32, f32)>| {
+                let rows = (0..30).map(|i| {
+                    el().key(format!("r{i}"))
+                        .w_full()
+                        .h(40.0)
+                        .focusable(true)
+                        .role("button")
+                        .label(format!("Row {i}"))
+                });
+                let mut root = col().w_full().h_full();
+                if top_pad > 0.0 {
+                    root = root.child(el().w_full().h(top_pad));
+                }
+                root.child(col().key("vp").w_full().h(vp_h).scroll(ScrollSpec::default()).children(rows))
+            },
+            window,
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn keyboard_inset_reveals_occluded_row_across_scroll_focus_a11y_and_glide() {
+        let mut rt = list_rt(0.0, 600.0, (300.0, 600.0));
+        rt.set_keyboard_inset(300.0);
+        rt.frame(DT);
+
+        // 1. Tx::scroll_into_view: r10 sits at 400..440 (inside layout 0..600, behind keyboard 300..600).
+        rt.update_if(|_, tx| { tx.scroll_into_view("r10"); false });
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "vp") - 140.0).abs() < 0.5, "scroll_into_view places r10 flush above keyboard");
+
+        // 2. scroll_center_unless_visible treats keyboard-occluded r10 as hidden and centres in [0, 300].
+        rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+        rt.frame(DT);
+        rt.update_if(|_, tx| { tx.scroll_center_unless_visible_in_instant("vp", "r10"); false });
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "vp") - 270.0).abs() < 0.5, "unless_visible centres r10 in [0, 300]");
+
+        // 3. Animated scroll_center glide stays aimed at [0, 300] midpoint (follow_keeps matches reveal_row_once).
+        rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+        rt.frame(DT);
+        rt.update_if(|_, tx| { tx.scroll_center_in("vp", "r10"); false });
+        for _ in 0..240 {
+            if !rt.frame(DT) {
+                break;
+            }
+        }
+        assert!((scroll_offset(&rt, "vp") - 270.0).abs() < 1.0, "animated glide settles above keyboard: {}", scroll_offset(&rt, "vp"));
+
+        // 4. focus_and_reveal (Tab from r6 at 240..280 to r7 at 280..320) lifts r7 above y=300.
+        rt.update(|_, tx| {
+            tx.scroll_to_y("vp", 0.0);
+            tx.focus("r6", true);
+        });
+        rt.frame(DT);
+        assert_eq!(scroll_offset(&rt, "vp"), 0.0);
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "vp") - 20.0).abs() < 0.5, "Tab focus_and_reveal scrolls r7 clear of keyboard: {}", scroll_offset(&rt, "vp"));
+
+        // 5. A11y ScrollIntoView on keyboard-occluded r10 scrolls it above y=300.
+        rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+        rt.frame(DT);
+        assert!(rt.accessibility_action("r10", accesskit::Action::ScrollIntoView, None));
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "vp") - 140.0).abs() < 0.5, "A11y ScrollIntoView scrolls r10 above keyboard");
+
+        // 6. Scroll viewport starting below a 100pt header intersects [100, 600] with [0, 350] => height 250.
+        let mut offset_rt = list_rt(100.0, 500.0, (300.0, 600.0));
+        offset_rt.set_keyboard_inset(250.0);
+        offset_rt.frame(DT);
+        offset_rt.update_if(|_, tx| { tx.scroll_into_view("r8"); false });
+        offset_rt.frame(DT);
+        // r8 is 320..360 inside vp; 360 - 250 = 110 puts screen bottom at 100 + 360 - 110 = 350.
+        assert!((scroll_offset(&offset_rt, "vp") - 110.0).abs() < 0.5, "offset viewport clipped to [100, 350]");
+    }
+
+    #[test]
+    fn visual_viewport_y_scrolls_row_down_from_above_and_respects_sticky_cover() {
+        let mut rt = list_rt(0.0, 600.0, (300.0, 600.0));
+        rt.update(|_, tx| tx.scroll_to_y("vp", 200.0));
+        rt.frame(DT);
+        rt.core_mut().set_visual_viewport_y(Some((160.0, 460.0)));
+
+        // r6 (240..280) sits at local 40..80 (above visual_viewport_y top 160): scrolls down to offset 80.
+        rt.update_if(|_, tx| { tx.scroll_into_view("r6"); false });
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "vp") - 80.0).abs() < 0.5, "row above visual_viewport_y scrolls down to 160");
+
+        // r12 (480..520) sits at local 400..440 (inside [160, 460]): stays put.
+        rt.update_if(|_, tx| { tx.scroll_into_view("r12"); false });
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "vp") - 80.0).abs() < 0.5, "row inside visual_viewport_y stays put");
+
+        // r15 (600..640) sits at local 520..560 (below visual_viewport_y bottom 460): scrolls up to 180.
+        rt.update_if(|_, tx| { tx.scroll_into_view("r15"); false });
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "vp") - 180.0).abs() < 0.5, "row below visual_viewport_y scrolls up to 460");
+
+        // unless_visible centres r11 (440..480) in [160, 460] (midpoint 310) when shifted above 160.
+        rt.update(|_, tx| tx.scroll_to_y("vp", 400.0));
+        rt.frame(DT);
+        rt.update_if(|_, tx| { tx.scroll_center_unless_visible_in_instant("vp", "r11"); false });
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "vp") - 150.0).abs() < 0.5, "unless_visible centres r11 at midpoint 310");
+
+        // Sticky 40pt header must not double-shift when already above visual_viewport_y.0,
+        // and still clears when protruding below visual_viewport_y.0.
+        let mut sticky_rt = Runtime::new(
+            (),
+            |_: &(), _: &mut Cx<()>| {
+                let section = col().w_full().children(
+                    std::iter::once(el().key("hdr").w_full().h(40.0).sticky_top(0.0))
+                        .chain((0..30).map(|i| el().key(format!("r{i}")).w_full().h(40.0))),
+                );
+                col().w_full().h_full().child(col().key("vp").w_full().h(600.0).scroll(ScrollSpec::default()).child(section))
+            },
+            (300.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        sticky_rt.frame(0.0);
+        // r10 is at 40 + 400 = 440..480. At offset 420, hdr sticks at 0..40 and r10 is at 20..60.
+        sticky_rt.update(|_, tx| tx.scroll_to_y("vp", 420.0));
+        sticky_rt.frame(DT);
+        sticky_rt.core_mut().set_visual_viewport_y(Some((100.0, 500.0)));
+        sticky_rt.update_if(|_, tx| { tx.scroll_into_view("r10"); false });
+        sticky_rt.frame(DT);
+        assert!((scroll_offset(&sticky_rt, "vp") - 340.0).abs() < 0.5, "vis_top > sticky cover lands at y=100, not 140");
+
+        sticky_rt.update(|_, tx| tx.scroll_to_y("vp", 420.0));
+        sticky_rt.frame(DT);
+        sticky_rt.core_mut().set_visual_viewport_y(Some((20.0, 500.0)));
+        sticky_rt.update_if(|_, tx| { tx.scroll_into_view("r10"); false });
+        sticky_rt.frame(DT);
+        assert!((scroll_offset(&sticky_rt, "vp") - 400.0).abs() < 0.5, "vis_top < sticky cover clears 40pt sticky header");
+    }
+
+    #[test]
+    fn zero_keyboard_inset_and_no_visual_viewport_match_prior_behavior() {
+        let mut rt = list_rt(0.0, 600.0, (300.0, 600.0));
+        assert_eq!(rt.core().clip_visible_y(123.5, 456.25), (123.5, 456.25));
+        assert_eq!(rt.core().visible_viewport_band(0.0, 600.0), (0.0, 600.0));
+
+        rt.update_if(|_, tx| { tx.scroll_into_view("r10"); false });
+        rt.frame(DT);
+        assert_eq!(scroll_offset(&rt, "vp"), 0.0);
+
+        rt.update_if(|_, tx| { tx.scroll_center_unless_visible_in_instant("vp", "r10"); false });
+        rt.frame(DT);
+        assert_eq!(scroll_offset(&rt, "vp"), 0.0);
+
+        rt.update_if(|_, tx| { tx.scroll_into_view("r20"); false });
+        rt.frame(DT);
+        assert_eq!(scroll_offset(&rt, "vp"), 240.0);
+
+        // Raising and clearing keyboard_inset / visual_viewport_y restores identical behavior.
+        rt.set_keyboard_inset(300.0);
+        rt.core_mut().set_visual_viewport_y(Some((160.0, 460.0)));
+        rt.frame(DT);
+        rt.set_keyboard_inset(0.0);
+        rt.core_mut().set_visual_viewport_y(None);
+        rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+        rt.frame(DT);
+
+        rt.update_if(|_, tx| { tx.scroll_into_view("r10"); false });
+        rt.frame(DT);
+        assert_eq!(scroll_offset(&rt, "vp"), 0.0);
+        rt.update_if(|_, tx| { tx.scroll_into_view("r20"); false });
+        rt.frame(DT);
+        assert_eq!(scroll_offset(&rt, "vp"), 240.0);
+    }
+
+    #[test]
+    fn degenerate_keyboard_and_visual_viewport_never_panic_nan_or_oscillate() {
+        let mut rt = list_rt(0.0, 600.0, (300.0, 600.0));
+
+        // Keyboard equal to and larger than viewport falls back to unclipped band without oscillation.
+        for kb in [600.0, 900.0] {
+            rt.set_keyboard_inset(kb);
+            rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+            rt.frame(DT);
+            assert_eq!(rt.core().visible_viewport_band(0.0, 600.0), (0.0, 600.0));
+            for _ in 0..4 {
+                rt.update_if(|_, tx| { tx.scroll_into_view("r10"); false });
+                rt.frame(DT);
+                let off = scroll_offset(&rt, "vp");
+                assert!(off.is_finite() && off == 0.0, "kb={kb}: r10 stays stable at 0.0, got {off}");
+            }
+            for _ in 0..4 {
+                rt.update_if(|_, tx| { tx.scroll_into_view("r20"); false });
+                rt.frame(DT);
+                let off = scroll_offset(&rt, "vp");
+                assert!(off.is_finite() && off == 240.0, "kb={kb}: r20 stays stable at 240.0, got {off}");
+            }
+        }
+        rt.set_keyboard_inset(0.0);
+
+        // Zero-height, inverted, and non-finite visual_viewport_y bands fall back safely.
+        for bad in [(200.0, 200.0), (400.0, 200.0), (f32::NAN, 300.0), (0.0, f32::INFINITY)] {
+            rt.core_mut().set_visual_viewport_y(Some(bad));
+            assert_eq!(rt.core().clip_visible_y(0.0, 600.0), (0.0, 600.0));
+            rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+            rt.frame(DT);
+            rt.update_if(|_, tx| { tx.scroll_into_view("r10"); false });
+            rt.frame(DT);
+            let off = scroll_offset(&rt, "vp");
+            assert!(off.is_finite() && off == 0.0, "bad band {bad:?}: got {off}");
+        }
+        rt.core_mut().set_visual_viewport_y(None);
+
+        // Bottom-docked scroll viewport completely covered by keyboard stays finite and steady.
+        let mut bottom_rt = list_rt(400.0, 200.0, (300.0, 600.0));
+        bottom_rt.set_keyboard_inset(300.0);
+        bottom_rt.frame(DT);
+        assert_eq!(bottom_rt.core().clip_visible_y(400.0, 600.0), (400.0, 600.0));
+        for _ in 0..4 {
+            bottom_rt.update_if(|_, tx| { tx.scroll_into_view("r10"); false });
+            bottom_rt.frame(DT);
+            let off = scroll_offset(&bottom_rt, "vp");
+            assert!(off.is_finite() && (off - 240.0).abs() < 0.5, "bottom viewport stable at 240.0, got {off}");
+        }
+
+        // Tiny positive remaining band (12pt < 40pt row height) lands once and does not oscillate.
+        rt.set_keyboard_inset(588.0);
+        rt.update(|_, tx| tx.scroll_to_y("vp", 0.0));
+        rt.frame(DT);
+        for _ in 0..4 {
+            rt.update_if(|_, tx| { tx.scroll_into_view("r10"); false });
+            rt.frame(DT);
+            let off = scroll_offset(&rt, "vp");
+            assert!(off.is_finite() && (off - 428.0).abs() < 0.5, "tiny band stable at 428.0, got {off}");
+        }
+    }
+
+    #[test]
+    fn keyboard_inset_and_visual_viewport_y_scale_once_by_zoom() {
+        let mut rt = Runtime::new(
+            (),
+            |_: &(), cx: &mut Cx<()>| {
+                cx.zoom(2.0);
+                let rows = (0..30).map(|i| el().key(format!("r{i}")).w_full().h(40.0));
+                col().w_full().h_full().child(col().key("vp").w_full().h_full().scroll(ScrollSpec::default()).children(rows))
+            },
+            (600.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(DT);
+
+        // Window 800pt / zoom 2.0 = 400pt view height; keyboard 300pt / zoom 2.0 = 150pt => visible [0, 250].
+        rt.set_keyboard_inset(300.0);
+        rt.frame(DT);
+        rt.update_if(|_, tx| { tx.scroll_into_view("r7"); false });
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "vp") - 70.0).abs() < 0.5, "r7 (280..320) lands flush at view y=250: {}", scroll_offset(&rt, "vp"));
+
+        // visual_viewport_y (120, 500) window pt => (60, 250) view pt.
+        rt.set_keyboard_inset(0.0);
+        rt.update(|_, tx| tx.scroll_to_y("vp", 200.0));
+        rt.frame(DT);
+        rt.core_mut().set_visual_viewport_y(Some((120.0, 500.0)));
+        rt.update_if(|_, tx| { tx.scroll_into_view("r5"); false });
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "vp") - 140.0).abs() < 0.5, "r5 (200..240) lands flush at view y=60: {}", scroll_offset(&rt, "vp"));
+    }
+}
+

@@ -403,18 +403,10 @@ impl RuntimeCore {
                 let a = usize::from(!horizontal);
                 let mut start = scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, v).fold(self.tree.nodes[v].target[a], |p, o| p - o[a]);
                 let mut end = start + (self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
-                let visible_y = self.host.visual_viewport_y.or_else(|| {
-                    let kb = self.host.keyboard_inset();
-                    (kb > 0.0).then(|| (0.0, (self.viewport.1 - kb).max(0.0)))
-                });
-                if !horizontal && let Some((vis_top, vis_bottom)) = visible_y {
-                    let zoom = self.host.zoom().max(1e-3);
-                    let clipped_start = start.max(vis_top / zoom);
-                    let clipped_end = end.min(vis_bottom / zoom);
-                    if clipped_end > clipped_start {
-                        start = clipped_start;
-                        end = clipped_end;
-                    }
+                if !horizontal {
+                    let (clipped_start, clipped_end) = self.clip_visible_y(f64::from(start), f64::from(end));
+                    start = clipped_start as f32;
+                    end = clipped_end as f32;
                 }
                 let view = f64::from(end - start);
                 let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
@@ -447,8 +439,8 @@ impl RuntimeCore {
     }
 
     /// Updates the visible vertical band of the host's visual viewport in window points (or `None`
-    /// when the full layout viewport is visible) so `follow_caret` reveals focused fields above an
-    /// on-screen keyboard without resizing the layout viewport.
+    /// when the full layout viewport is visible) so `follow_caret` and scroll reveals keep targets
+    /// clear of an on-screen keyboard without resizing the layout viewport.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn set_visual_viewport_y(&mut self, band: Option<(f32, f32)>) {
         self.host.visual_viewport_y = band;

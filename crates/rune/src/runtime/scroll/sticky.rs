@@ -591,10 +591,17 @@ impl RuntimeCore {
             let scale = self.paint.drawn_scale[s];
             if scale <= 1e-4 { continue; }
             let Some(cover) = self.stuck_cover_for(&r.viewport, r.scope.as_deref(), &r.key, r.highlight.as_deref()) else { continue };
-            let cover = cover / f64::from(scale);
-            let rel_top = f64::from((drawn_top - self.paint.drawn[s][1]) / scale) - cover;
-            let height = f64::from(drawn_h / scale) + cover;
-            let viewport = f64::from(self.paint.drawn[s][3] / scale);
+            let scale_f64 = f64::from(scale);
+            let cover = cover / scale_f64;
+            let (top_inset, vis_h) = self.visible_viewport_band(
+                f64::from(self.paint.drawn[s][1]),
+                f64::from(self.paint.drawn[s][3]),
+            );
+            let top_inset = top_inset / scale_f64;
+            let vis_cover = (cover - top_inset).max(0.0);
+            let rel_top = f64::from((drawn_top - self.paint.drawn[s][1]) / scale) - (top_inset + vis_cover);
+            let height = f64::from(drawn_h / scale) + vis_cover;
+            let viewport = vis_h / scale_f64;
             let margin = f64::from(self.tree.nodes[s].scroll_edges.margin);
             let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
             let growing = self.viewport_growing(s);
