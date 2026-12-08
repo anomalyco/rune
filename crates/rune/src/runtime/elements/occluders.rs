@@ -519,8 +519,12 @@ impl RuntimeCore {
     /// leaves, icons, borders, outlines, and shadows.
     fn resolve_node_surface(&self, i: usize, n: &Node, o: f32) -> Option<(f32, Option<Color>, bool)> {
         let store = self.scene.store();
+        #[cfg(any(test, target_os = "macos"))]
+        let native_materials_on = self.paint.native_materials();
+        #[cfg(not(any(test, target_os = "macos")))]
+        let native_materials_on = false;
         let is_native_material =
-            n.material.is_some() && self.paint.native_materials() && !self.paint.material_fallback(n.id);
+            n.material.is_some() && native_materials_on && !self.paint.material_fallback(n.id);
         let focus_flat = n.focus.flat_within && self.focus_within(i);
         let hov_v = if !focus_flat && (n.vis.tracks_hover_paint() || store.is_animating(n.id, P_HOVER_C)) {
             self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
