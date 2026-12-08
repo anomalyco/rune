@@ -1,0 +1,1 @@
+- `rune-core`: record reactive dependencies in `Tracked<T>`'s `PartialEq<Tracked<T>>` (both sides via `**self == **other`) and `serde::Serialize` (`(**self).serialize(s)`), matching `PartialEq<T>`, `Hash`, and `IntoIterator` so comparisons and serialization inside `memo::region` and `Derived` invalidate on mutation (reported by `@Marat`, #4375).
