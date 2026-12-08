@@ -26,31 +26,29 @@ struct Edges {
     shown: [Live<f32>; 2],
 }
 
-thread_local! {
-    static EDGES: RefCell<HashMap<(u64, String), Rc<Edges>>> = RefCell::new(HashMap::new());
-}
+#[derive(Default)]
+struct EdgeMap(HashMap<String, Rc<Edges>>);
 
 fn kept(path: &str) -> Rc<Edges> {
-    let id = (rune::current_runtime_id(), path.to_owned());
-    EDGES.with(|edges| {
-        let mut edges = edges.borrow_mut();
-        if edges.len() >= KEPT && !edges.contains_key(&id) {
-            edges.retain(|_, e| Rc::strong_count(e) > 1);
-            if edges.len() >= KEPT {
-                edges.clear();
-            }
+    let slot = rune::runtime_slot(EdgeMap::default, None);
+    let mut guard = slot.borrow_mut();
+    let edges = &mut guard.0;
+    if edges.len() >= KEPT && !edges.contains_key(path) {
+        edges.retain(|_, e| Rc::strong_count(e) > 1);
+        if edges.len() >= KEPT {
+            edges.clear();
         }
-        edges
-            .entry(id)
-            .or_insert_with(|| {
-                Rc::new(Edges {
-                    pos: Cell::new(ScrollPos::default()),
-                    aim: Cell::new(None),
-                    shown: [Live::new(0.0), Live::new(0.0)],
-                })
+    }
+    edges
+        .entry(path.to_owned())
+        .or_insert_with(|| {
+            Rc::new(Edges {
+                pos: Cell::new(ScrollPos::default()),
+                aim: Cell::new(None),
+                shown: [Live::new(0.0), Live::new(0.0)],
             })
-            .clone()
-    })
+        })
+        .clone()
 }
 
 impl Edges {

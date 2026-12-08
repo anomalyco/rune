@@ -496,3 +496,7 @@ pub fn over(top: Color, bottom: Color) -> Color {
 #[cfg(test)]
 #[path = "headless_parity_tests.rs"]
 mod headless_parity_tests;
+
+#[cfg(test)]
+#[path = "runtime_isolation_tests.rs"]
+mod runtime_isolation_tests;

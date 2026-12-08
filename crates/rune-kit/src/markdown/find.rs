@@ -263,8 +263,7 @@ fn rest_supported() {
 
 #[cfg(feature = "mermaid")]
 thread_local! {
-    /// The last answers to whether a fence draws, by its source. Search runs again on every
-    /// keystroke, and parsing a diagram is the expensive half of asking.
+    // Pure font-independent Mermaid support memo shared across windows and keystroke search; rested when all runtimes rest.
     static SUPPORTED: RefCell<SupportedMemo> = RefCell::new(SupportedMemo::new());
 }
 

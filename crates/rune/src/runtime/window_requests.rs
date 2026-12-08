@@ -35,6 +35,7 @@ pub(crate) struct HostState {
     /// What [`Cx::system_reduced_transparency`] reports.
     pub(in crate::runtime) system_reduced_transparency: bool,
     pub(in crate::runtime) scroll_bars: system_settings::ScrollBarHost,
+    pub(in crate::runtime) companion: rest::CompanionStore,
     /// Preferred languages set via `Runtime::set_languages`, browser `languagechange`, or Windows `WM_SETTINGCHANGE` (`None`: lazy OS query).
     pub(in crate::runtime) system_languages: Option<Rc<[String]>>,
     /// True when `Runtime::set_languages` explicitly overrode OS language detection.
@@ -249,6 +250,8 @@ impl HostState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new(viewport: (f32, f32), env: &Env) -> Self {
+        let scroll_bars = system_settings::ScrollBarHost::default();
+        let companion = rest::CompanionStore::new(scroll_bars.runtime_id);
         Self {
             zoom: zoom::Zoom { k: 1.0, window: viewport, window_scale: env.scale },
             titlebar: Default::default(),
@@ -266,7 +269,8 @@ impl HostState {
             system_increased_contrast: false,
             system_text_scale: crate::platform::text_scale::DEFAULT,
             system_reduced_transparency: false,
-            scroll_bars: Default::default(),
+            scroll_bars,
+            companion,
             system_languages: None,
             system_languages_override: false,
             languages_gen: 0,

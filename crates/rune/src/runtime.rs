@@ -99,7 +99,7 @@ mod pick;
 mod playground;
 mod rect;
 mod rest;
-pub use rest::register_thread_rest_hook;
+pub use rest::{is_live_commit, register_thread_rest_hook, runtime_commit_generation, runtime_slot};
 mod scroll;
 pub(crate) mod selection;
 pub(crate) mod shared_state;

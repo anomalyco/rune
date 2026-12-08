@@ -93,20 +93,18 @@ impl LiveSlide {
     }
 }
 
-thread_local! {
-    static STACKS: RefCell<HashMap<(u64, String), Rc<LiveSlide>>> = RefCell::new(HashMap::new());
-}
+#[derive(Default)]
+struct StackMap(HashMap<String, Rc<LiveSlide>>);
 
-fn live_slot(rt_id: u64, key: &str) -> Rc<LiveSlide> {
-    let entry_key = (rt_id, key.to_owned());
-    STACKS.with(|map| {
-        let mut map = map.borrow_mut();
-        if map.len() >= KEPT_STACKS && !map.contains_key(&entry_key) {
-            map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
-            if map.len() >= KEPT_STACKS { map.retain(|_, v| v.drag_active.get()); }
-        }
-        Rc::clone(map.entry(entry_key).or_insert_with(|| Rc::new(LiveSlide::new())))
-    })
+fn live_slot(key: &str) -> Rc<LiveSlide> {
+    let slot = rune::runtime_slot(StackMap::default, None);
+    let mut guard = slot.borrow_mut();
+    let map = &mut guard.0;
+    if map.len() >= KEPT_STACKS && !map.contains_key(key) {
+        map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
+        if map.len() >= KEPT_STACKS { map.retain(|_, v| v.drag_active.get()); }
+    }
+    Rc::clone(map.entry(key.to_owned()).or_insert_with(|| Rc::new(LiveSlide::new())))
 }
 
 /// Content and bar configuration for one page rendered inside a [`NavigationStack`].
@@ -256,7 +254,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         let cfg = self.state.swipe_config();
         let slide_anim: Anim = if reduced { Anim::INSTANT } else { self.motion.unwrap_or(k.motion.disclosure).into() };
         let can_pop = self.state.can_pop();
-        let slot = live_slot(rune::current_runtime_id(), &self.key);
+        let slot = live_slot(&self.key);
         let measured_w = slot.width.get();
 
         self.sync_live(&slot, measured_w, cfg, rtl, reduced);

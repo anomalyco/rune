@@ -171,22 +171,21 @@ impl<Id: PartialEq> DockRuntime<Id> {
     }
 }
 
-thread_local! {
-    static DOCKS: RefCell<HashMap<(u64, String, TypeId), Rc<dyn Any>>> = RefCell::new(HashMap::new());
-}
+#[derive(Default)]
+struct DockMap(HashMap<(String, TypeId), Rc<dyn Any>>);
 
-fn kept_runtime<Id: PartialEq + 'static>(rt_id: u64, key: &str) -> Rc<DockRuntime<Id>> {
-    if rt_id == 0 { return Rc::new(DockRuntime::new()); }
-    let map_key = (rt_id, key.to_owned(), TypeId::of::<Id>());
-    DOCKS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if map.len() >= KEPT_DOCKS && !map.contains_key(&map_key) {
-            map.retain(|_, v| Rc::strong_count(v) > 1);
-            if map.len() >= KEPT_DOCKS { map.clear(); }
-        }
-        let entry = map.entry(map_key).or_insert_with(|| Rc::new(DockRuntime::<Id>::new()) as Rc<dyn Any>);
-        Rc::clone(entry).downcast::<DockRuntime<Id>>().unwrap_or_else(|_| Rc::new(DockRuntime::new()))
-    })
+fn kept_runtime<Id: PartialEq + 'static>(key: &str) -> Rc<DockRuntime<Id>> {
+    if rune::current_runtime_id() == 0 { return Rc::new(DockRuntime::new()); }
+    let map_key = (key.to_owned(), TypeId::of::<Id>());
+    let slot = rune::runtime_slot(DockMap::default, None);
+    let mut guard = slot.borrow_mut();
+    let map = &mut guard.0;
+    if map.len() >= KEPT_DOCKS && !map.contains_key(&map_key) {
+        map.retain(|_, v| Rc::strong_count(v) > 1);
+        if map.len() >= KEPT_DOCKS { map.clear(); }
+    }
+    let entry = map.entry(map_key).or_insert_with(|| Rc::new(DockRuntime::<Id>::new()) as Rc<dyn Any>);
+    Rc::clone(entry).downcast::<DockRuntime<Id>>().unwrap_or_else(|_| Rc::new(DockRuntime::new()))
 }
 
 fn resolve_pointer_target<Id: Clone + PartialEq>(
@@ -511,7 +510,7 @@ impl<'a, Id: Clone + PartialEq + 'static> Dock<'a, Id> {
     pub fn build(mut self, k: &Kit) -> El {
         let container_key = self.key.take().unwrap_or_else(|| DEFAULT_DOCK_KEY.to_owned());
         let wire_dnd = self.on_drop.is_some() || self.on_hover.is_some();
-        let rt = kept_runtime::<Id>(rune::current_runtime_id(), &container_key);
+        let rt = kept_runtime::<Id>(&container_key);
         rt.prune_for_layout(self.layout);
         if let Some(explicit) = self.explicit_hover {
             *rt.hovered.borrow_mut() = explicit.cloned();

@@ -160,6 +160,7 @@ pub(crate) fn blur_envelope(rows: f32, duration: f32, full: f32) -> [f32; 49] {
 pub(crate) fn blur_beats(rows: u64, duration: f32) -> (Option<&'static [Beat]>, Option<&'static [Beat]>) {
     type Beats = (Option<&'static [Beat]>, Option<&'static [Beat]>);
     thread_local! {
+        // Pure font- and runtime-independent mathematical blur-beat table bounded at 256 entries.
         static CACHE: RefCell<HashMap<(u64, u32), Beats>> = RefCell::new(HashMap::new());
     }
     let rows = rows.min(12);

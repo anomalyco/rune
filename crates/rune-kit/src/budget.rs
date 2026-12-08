@@ -30,12 +30,13 @@ pub(crate) struct Budget<K, V> {
     limit: usize,
     clock: u64,
     last_sweep: u64,
+    per_runtime: bool,
     gauge: Option<procwatch::Lease>,
 }
 
 impl<K: Hash + Eq, V> Budget<K, V> {
     pub(crate) fn new(limit: usize) -> Self {
-        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0, gauge: None }
+        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0, per_runtime: false, gauge: None }
     }
 
     pub(crate) fn with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
@@ -45,7 +46,31 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             limit,
             clock: 0,
             last_sweep: 0,
+            per_runtime: false,
             gauge: Some(procwatch::Lease::empty(gauge)),
+        }
+    }
+
+    /// Creates a gauge-tracked budget stamped with the active runtime's own commit generation
+    /// (`rune::runtime_commit_generation`) for caches stored inside `rune::runtime_slot`.
+    pub(crate) fn per_runtime_with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
+        Budget {
+            map: HashMap::new(),
+            bytes: 0,
+            limit,
+            clock: 0,
+            last_sweep: 0,
+            per_runtime: true,
+            gauge: Some(procwatch::Lease::empty(gauge)),
+        }
+    }
+
+    #[inline]
+    fn current_commit(&self) -> u64 {
+        if self.per_runtime {
+            rune::runtime_commit_generation()
+        } else {
+            rune::commit_generation()
         }
     }
 
@@ -60,10 +85,11 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     where
         K: Borrow<Q>,
     {
+        let now = self.current_commit();
         let slot = self.map.get_mut(key)?;
         self.clock += 1;
         slot.used = self.clock;
-        slot.commit = rune::commit_generation();
+        slot.commit = now;
         Some(&slot.value)
     }
 
@@ -91,7 +117,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     where
         K: Borrow<Q>,
     {
-        let now = rune::commit_generation();
+        let now = self.current_commit();
         now > 0 && self.map.get(key).is_some_and(|s| s.commit == now)
     }
 
@@ -111,11 +137,26 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.map.keys()
     }
 
-    /// Drops entries not used in the last commit and shrinks sparse bucket capacity at rest.
+    /// Drops entries not used in any live runtime's last commit and shrinks sparse capacity at rest.
     pub(crate) fn rest(&mut self) {
+        if self.per_runtime {
+            self.rest_at(rune::runtime_commit_generation());
+            return;
+        }
         let now = rune::commit_generation();
         self.last_sweep = now;
+        self.map.retain(|_, s| rune::is_live_commit(s.commit));
+        self.finish_rest();
+    }
+
+    /// Drops entries not used in `now` (this runtime's last commit) and shrinks sparse capacity.
+    pub(crate) fn rest_at(&mut self, now: u64) {
+        self.last_sweep = now;
         self.map.retain(|_, s| now > 0 && s.commit == now);
+        self.finish_rest();
+    }
+
+    fn finish_rest(&mut self) {
         self.bytes = self.map.values().map(|s| s.bytes).sum();
         let cap = (self.map.len().saturating_mul(2)).max(8);
         if self.map.capacity() > cap {
@@ -127,7 +168,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     /// Inserts `key`, returning `true` if active TTL sweeping or budget eviction removed at least
     /// one entry.
     pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) -> bool {
-        let now = rune::commit_generation();
+        let now = self.current_commit();
         let mut evicted = false;
         if now > 0 && self.bytes > self.limit / 2 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL {
             evicted |= self.sweep_stale(now);

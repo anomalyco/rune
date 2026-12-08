@@ -702,7 +702,9 @@ impl RuntimeCore {
         let budget = crate::tooling::perf_warn::budget::Commit::start();
         self.apply_playground(app);
         let _history = crate::memo::snapshot::enter();
-        COMMITS.set(COMMITS.get() + 1);
+        let global_commit = COMMITS.get() + 1;
+        COMMITS.set(global_commit);
+        self.host.companion.note_commit(global_commit);
         #[cfg(debug_assertions)]
         { self.commit.last_commit_clock = self.clock; }
         self.commit.memo_since = self.commit.memo.next_pass();

@@ -58,39 +58,41 @@ pub(crate) struct SortableMeasure {
     virtual_state: VirtualMeasure,
 }
 
-thread_local! {
-    static MEASURES: RefCell<HashMap<(u64, String), Rc<SortableMeasure>>> = RefCell::new(HashMap::new());
+#[derive(Default)]
+struct MeasureMap(HashMap<String, Rc<SortableMeasure>>);
+
+fn measure_map() -> Rc<RefCell<MeasureMap>> {
+    rune::runtime_slot(MeasureMap::default, None)
 }
 
 /// Returns the live measurement handle for the sortable list keyed `list_key` in the current
 /// runtime.
 pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
-    let id = (rune::current_runtime_id(), list_key.to_owned());
-    MEASURES.with(|map| {
-        let mut map = map.borrow_mut();
-        if map.len() >= KEPT && !map.contains_key(&id) {
-            map.retain(|_, measure| Rc::strong_count(measure) > 1);
-            if map.len() >= KEPT {
-                map.clear();
-            }
+    let slot = measure_map();
+    let mut guard = slot.borrow_mut();
+    let map = &mut guard.0;
+    if map.len() >= KEPT && !map.contains_key(list_key) {
+        map.retain(|_, measure| Rc::strong_count(measure) > 1);
+        if map.len() >= KEPT {
+            map.clear();
         }
-        map.entry(id)
-            .or_insert_with(|| {
-                Rc::new(SortableMeasure {
-                    viewport_rect: Live::new([0.0; 4]),
-                    host_rect: Live::new([0.0; 4]),
-                    ghost_offset: Live::new([0.0; 2]),
-                    scroll_pos: Cell::new(ScrollPos::default()),
-                    painted_scroll: Cell::new([0.0; 2]),
-                    has_viewport: Cell::new(false),
-                    host_is_scrolled: Cell::new(false),
-                    groups: RefCell::new(Vec::new()),
-                    cache: RefCell::new(SnapshotCache::default()),
-                    virtual_state: VirtualMeasure::new(),
-                })
+    }
+    map.entry(list_key.to_owned())
+        .or_insert_with(|| {
+            Rc::new(SortableMeasure {
+                viewport_rect: Live::new([0.0; 4]),
+                host_rect: Live::new([0.0; 4]),
+                ghost_offset: Live::new([0.0; 2]),
+                scroll_pos: Cell::new(ScrollPos::default()),
+                painted_scroll: Cell::new([0.0; 2]),
+                has_viewport: Cell::new(false),
+                host_is_scrolled: Cell::new(false),
+                groups: RefCell::new(Vec::new()),
+                cache: RefCell::new(SnapshotCache::default()),
+                virtual_state: VirtualMeasure::new(),
             })
-            .clone()
-    })
+        })
+        .clone()
 }
 
 /// Wires an external scroll viewport `scroll` so a [`SortableList`](super::SortableList) with key
@@ -358,7 +360,8 @@ mod tests {
 
     #[test]
     fn measures_retains_live_handles_before_falling_back_to_clear() {
-        MEASURES.with(|m| m.borrow_mut().clear());
+        let map = measure_map();
+        map.borrow_mut().0.clear();
         let live = for_list("live-list");
         for i in 0..KEPT {
             let stale = for_list(&format!("stale-{i}"));
@@ -369,15 +372,15 @@ mod tests {
             "live watched SortableMeasure handle must survive stale eviction"
         );
         assert!(
-            MEASURES.with(|m| m.borrow().len()) < KEPT,
+            map.borrow().0.len() < KEPT,
             "stale unreferenced entries should be pruned"
         );
 
         // When KEPT live handles are held simultaneously, fall back to clear() to stay bounded.
-        MEASURES.with(|m| m.borrow_mut().clear());
+        map.borrow_mut().0.clear();
         let held: Vec<Rc<SortableMeasure>> = (0..KEPT).map(|i| for_list(&format!("held-{i}"))).collect();
         let overflow = for_list("overflow-list");
-        assert_eq!(MEASURES.with(|m| m.borrow().len()), 1);
+        assert_eq!(map.borrow().0.len(), 1);
         assert!(Rc::ptr_eq(&for_list("overflow-list"), &overflow));
         assert!(!Rc::ptr_eq(&for_list("held-0"), &held[0]));
         drop(held);

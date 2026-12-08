@@ -18,20 +18,16 @@ struct PadStyle {
     letter_spacing: Option<f32>,
 }
 
-fn rest_pad_styles() {
-    PAD_STYLES.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.clear();
-            if c.capacity() > 32 { c.shrink_to(0); }
-        }
-    }).ok();
+#[derive(Default)]
+struct PadStyles(std::collections::HashMap<u64, PadStyle>);
+
+fn rest_pad_styles(c: &mut PadStyles, _commit_gen: u64) {
+    c.0.clear();
+    if c.0.capacity() > 32 { c.0.shrink_to(0); }
 }
 
-thread_local! {
-    static PAD_STYLES: RefCell<std::collections::HashMap<u64, PadStyle>> = {
-        rune::register_thread_rest_hook(rest_pad_styles);
-        RefCell::new(std::collections::HashMap::new())
-    };
+fn pad_styles_slot() -> Rc<RefCell<PadStyles>> {
+    rune::runtime_slot(PadStyles::default, Some(rest_pad_styles))
 }
 
 /// Computes the font size (always `<= font.size`) and per-atom letter spacing that set `PAD`
@@ -46,7 +42,8 @@ fn pad_style(font: TextStyle, pad: f32) -> PadStyle {
         };
     }
     let key = hash_of((font, pad.to_bits(), rune::text::font_epoch()));
-    if let Some(cached) = PAD_STYLES.with_borrow(|m| m.get(&key).copied()) {
+    let styles = pad_styles_slot();
+    if let Some(cached) = styles.borrow().0.get(&key).copied() {
         return cached;
     }
     // Measure with `tracking: 0.0` so `letter_spacing` (which replaces `style.tracking` while
@@ -80,12 +77,11 @@ fn pad_style(font: TextStyle, pad: f32) -> PadStyle {
             }
         }
     };
-    PAD_STYLES.with_borrow_mut(|m| {
-        if m.len() >= 64 {
-            m.clear();
-        }
-        m.insert(key, style);
-    });
+    let mut guard = styles.borrow_mut();
+    if guard.0.len() >= 64 {
+        guard.0.clear();
+    }
+    guard.0.insert(key, style);
     style
 }
 

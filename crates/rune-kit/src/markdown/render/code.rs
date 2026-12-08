@@ -41,48 +41,39 @@ impl OverflowCache {
     }
 }
 
-fn rest_code_caches() {
-    ASCII_METRICS.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.clear();
-            if c.capacity() > 32 { c.shrink_to(0); }
-        }
-    }).ok();
-    OVERFLOW_CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.map.clear();
-            c.order.clear();
-            if c.map.capacity() > 32 { c.map.shrink_to(0); }
-            if c.order.capacity() > 32 { c.order.shrink_to(0); }
-        }
-    }).ok();
+#[derive(Default)]
+struct CodeMetricCaches {
+    ascii: HashMap<u64, AsciiMetrics>,
+    overflow: OverflowCache,
 }
 
-thread_local! {
-    static ASCII_METRICS: RefCell<HashMap<u64, AsciiMetrics>> = {
-        rune::register_thread_rest_hook(rest_code_caches);
-        RefCell::new(HashMap::new())
-    };
-    static OVERFLOW_CACHE: RefCell<OverflowCache> = {
-        rune::register_thread_rest_hook(rest_code_caches);
-        RefCell::new(OverflowCache::default())
-    };
+fn rest_code_caches(c: &mut CodeMetricCaches, _commit_gen: u64) {
+    c.ascii.clear();
+    if c.ascii.capacity() > 32 { c.ascii.shrink_to(0); }
+    c.overflow.map.clear();
+    c.overflow.order.clear();
+    if c.overflow.map.capacity() > 32 { c.overflow.map.shrink_to(0); }
+    if c.overflow.order.capacity() > 32 { c.overflow.order.shrink_to(0); }
+}
+
+fn code_caches_slot() -> Rc<RefCell<CodeMetricCaches>> {
+    rune::runtime_slot(CodeMetricCaches::default, Some(rest_code_caches))
 }
 
 /// Cached printable-ASCII advances, widest advance, and `fixed_pitch` for `(font, font_epoch)`,
-/// sourced from `TextSystem::ascii_line` (no global mutex on hit).
+/// scoped per runtime and sourced from `TextSystem::ascii_line` (no global mutex on hit).
 fn ascii_metrics_cached(font: TextStyle, epoch: u64) -> AsciiMetrics {
     let key = hash_of((font, epoch));
-    if let Some(m) = ASCII_METRICS.with_borrow(|c| c.get(&key).copied()) {
+    let slot = code_caches_slot();
+    if let Some(m) = slot.borrow().ascii.get(&key).copied() {
         return m;
     }
     let m = rune::text::ascii_metrics(font);
-    ASCII_METRICS.with_borrow_mut(|c| {
-        if c.len() >= 64 {
-            c.clear();
-        }
-        c.insert(key, m);
-    });
+    let mut guard = slot.borrow_mut();
+    if guard.ascii.len() >= 64 {
+        guard.ascii.clear();
+    }
+    guard.ascii.insert(key, m);
     m
 }
 
@@ -228,7 +219,8 @@ pub(in crate::markdown) fn code_overflows_at(
         h.finish128()
     });
     let key = OverflowKey { digest, len: code.len(), font: hash_of(font), avail: avail.to_bits(), epoch };
-    if let Some(hit) = OVERFLOW_CACHE.with_borrow(|c| c.get(&key)) {
+    let caches = code_caches_slot();
+    if let Some(hit) = caches.borrow().overflow.get(&key) {
         return hit;
     }
     let ascii = ascii_metrics_cached(font, epoch);
@@ -244,7 +236,7 @@ pub(in crate::markdown) fn code_overflows_at(
             }
         }
     }
-    OVERFLOW_CACHE.with_borrow_mut(|c| c.insert(key, overflows));
+    caches.borrow_mut().overflow.insert(key, overflows);
     overflows
 }
 
