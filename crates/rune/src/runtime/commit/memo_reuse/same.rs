@@ -351,6 +351,7 @@ fn same_handlers(
         on_screen_layout,
         on_drawn_layout,
         on_visible,
+        on_intersection,
         on_mount,
         drawn_rect,
         on_scroll_offset,
@@ -436,6 +437,11 @@ fn same_handlers(
         && opt_rc_eq(&a.on_screen_layout, on_screen_layout)
         && opt_rc_eq(&a.on_drawn_layout, on_drawn_layout)
         && opt_rc_eq(&a.on_visible, on_visible)
+        && match (&a.on_intersection, on_intersection) {
+            (None, None) => true,
+            (Some(ia), Some(ib)) => ia.same(ib),
+            _ => false,
+        }
         && opt_rc_eq(&a.on_mount, on_mount)
         && match (&a.drawn_rect, drawn_rect) {
             (None, None) => true,

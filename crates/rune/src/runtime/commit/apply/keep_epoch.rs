@@ -371,7 +371,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         gestures, on_drag, drag_out, drag_threshold, touch_at_once, touch_drag_axis, claims_drag_axis,
         edge_drags, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom,
         on_growth_settled, on_far_from_bottom, on_visible_rows, on_layout, on_screen_layout,
-        on_drawn_layout, on_visible, on_mount, drawn_rect, on_scroll_offset, selection_copy,
+        on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, on_scroll_offset, selection_copy,
         selection_copy_html, virtual_document_copy, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
         #[cfg(debug_assertions)]
         sites: _,
@@ -441,6 +441,11 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_screen_layout.is_some() == on_screen_layout.is_some()
         && a.on_drawn_layout.is_some() == on_drawn_layout.is_some()
         && a.on_visible.is_some() == on_visible.is_some()
+        && match (&a.on_intersection, on_intersection) {
+            (None, None) => true,
+            (Some(ia), Some(ib)) => ia.same_spec(ib),
+            _ => false,
+        }
         && a.on_mount.is_some() == on_mount.is_some()
         && match (&a.drawn_rect, drawn_rect) {
             (None, None) => true,

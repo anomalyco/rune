@@ -197,7 +197,7 @@ pub(crate) struct CommitState {
     /// (Drawn rect, laid-out rect, display scale bits) last sent to each element's `El::on_drawn_layout`.
     drawn_fired: Fired<([f32; 4], [f32; 4], u32)>,
     /// Whether each element with `El::on_visible` was last on screen.
-    visible_fired: Fired<bool>,
+    visible_fired: Fired<visible::VisibleState>,
     /// Owners of custom focus rings for [`RuntimeCore::forced_default_ring`], rebuilt per commit.
     pub(in crate::runtime) ring_owners: std::cell::RefCell<RingOwners>,
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
@@ -483,13 +483,13 @@ impl CommitState {
 
     /// Whether each `on_visible` element was last on screen, and an empty map to fill now.
     #[inline]
-    pub(in crate::runtime) fn take_visible_fired(&mut self) -> (HashMap<NodeId, bool>, HashMap<NodeId, bool>) {
+    pub(in crate::runtime) fn take_visible_fired(&mut self) -> (HashMap<NodeId, visible::VisibleState>, HashMap<NodeId, visible::VisibleState>) {
         self.visible_fired.take()
     }
 
     /// Keeps `seen` as what was last on screen, and `last`, emptied, for the next frame to fill.
     #[inline]
-    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, bool>, last: HashMap<NodeId, bool>) {
+    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, visible::VisibleState>, last: HashMap<NodeId, visible::VisibleState>) {
         self.visible_fired.set(seen, last)
     }
 
