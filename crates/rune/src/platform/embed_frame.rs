@@ -407,10 +407,131 @@ pub(crate) fn wake_after_secs(rt: &RuntimeCore) -> Option<f64> {
     })
 }
 
+/// Target metadata used by [`EmbedDamage::prepare`] to plan and arm retained partial redraw.
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EmbedDamageTarget {
+    pub(crate) size: (u32, u32),
+    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) usage: wgpu::TextureUsages,
+    pub(crate) swap: u64,
+    pub(crate) has_compositor: bool,
+    pub(crate) has_alpha: bool,
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+impl EmbedDamageTarget {
+    /// Builds target metadata directly from an attached swapchain `surface` and `config`.
+    #[inline]
+    pub(crate) fn for_surface(
+        surface: &wgpu::Surface<'_>,
+        config: &wgpu::SurfaceConfiguration,
+        has_compositor: bool,
+        has_alpha: bool,
+    ) -> Self {
+        Self {
+            size: (config.width, config.height),
+            format: config.format,
+            usage: config.usage,
+            swap: crate::window::surface_generation(surface),
+            has_compositor,
+            has_alpha,
+        }
+    }
+}
+
+/// Per-renderer partial-damage tracker shared by embedded [`super::embed::LayerHost`] surfaces
+/// (iOS, macOS, Android embedders) and stacked Android `AndroidSurface` pages.
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android"))]
+#[derive(Default)]
+pub(crate) struct EmbedDamage {
+    damage: crate::window::damage::Damage,
+    armed: bool,
+    #[cfg(test)]
+    last_drawn: Option<Result<crate::render::KeptDraw, &'static str>>,
+}
+
+#[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple", target_os = "android"))]
+impl EmbedDamage {
+    /// Drops the tracked baseline so the next frame draws whole.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.damage.reset();
+        self.armed = false;
+    }
+
+    /// Samples dirty image pages before GPU upload clears them, prepares GPU resources, and plans
+    /// and arms culled retained partial redraw for `target`.
+    ///
+    /// Restores via `copy_texture_to_texture` when `damage_restore_via_copy` allows it and via
+    /// the fullscreen exact-texel `Blit` render pass otherwise (preserving `framebufferOnly = YES`
+    /// / AFBC on Metal when no drawable `COPY_SRC` is needed). Falls back to a whole frame on
+    /// frame 1, resize/scale/swap-chain change, glyph atlas reset or refill, dirty image pages,
+    /// active `AlphaSurface`, or custom compositor.
+    pub(crate) fn prepare(
+        &mut self,
+        renderer: &mut crate::render::Renderer,
+        gpu: &crate::render::Gpu,
+        rt: &mut RuntimeCore,
+        target: EmbedDamageTarget,
+    ) {
+        let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
+        host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
+        renderer.next_instances(rt.paint_count(), None);
+        renderer.arm_for_compositor(false);
+        let in_place = !target.has_alpha && !images_changed && !target.has_compositor;
+        let clear = rt.clear_color();
+        let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
+        let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());
+        self.armed = match self.damage.plan(&rt.instances, target.size, clear, target.swap, atlas, in_place) {
+            crate::window::damage::Plan::All(_) => false,
+            crate::window::damage::Plan::Part { draw, .. } => {
+                renderer.arm_damage_culled(
+                    &gpu.device,
+                    &gpu.queue,
+                    &rt.instances,
+                    &draw,
+                    clear,
+                    target.size,
+                    target.format,
+                    copy_dst,
+                );
+                true
+            }
+        };
+    }
+
+    /// Consumes `renderer.damage_drawn()` after every rendered frame (including custom compositor
+    /// frames) so an unarmed or whole-drawn frame leaves the kept texture behind, and any hazard
+    /// abort while armed resets `Damage`.
+    pub(crate) fn finish(&mut self, renderer: &crate::render::Renderer) {
+        let was_armed = std::mem::replace(&mut self.armed, false);
+        let drawn = renderer.damage_drawn();
+        if was_armed && drawn.is_err() {
+            self.damage.reset();
+        }
+        #[cfg(test)]
+        {
+            self.last_drawn = Some(drawn);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_drawn(&self) -> Option<Result<crate::render::KeptDraw, &'static str>> {
+        self.last_drawn
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 pub(super) fn sync_embed_copy_src(
     gpu: &crate::render::Gpu,
     attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    damage: &mut EmbedDamage,
     instances: &[crate::render::Instance],
     has_compositor: bool,
 ) -> bool {
@@ -424,7 +545,12 @@ pub(super) fn sync_embed_copy_src(
         || crate::window::frame_needs_drawable_copy_src(instances, size, has_compositor, false, false),
         None,
     ) {
-        Ok(_) => true,
+        Ok(reconfigured) => {
+            if reconfigured {
+                damage.reset();
+            }
+            true
+        }
         Err(error) => {
             eprintln!("rune: embedded layer surface refused COPY_SRC reconfiguration: {error}");
             false
@@ -455,10 +581,16 @@ pub(super) fn embed_needs_copy_src_upgrade(
 pub(super) fn upgrade_embed_copy_src(
     gpu: &crate::render::Gpu,
     attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
+    damage: &mut EmbedDamage,
 ) -> bool {
     let Some((surface, config, copy_src)) = attached else { return false };
     match crate::window::upgrade_metal_copy_src(surface, gpu, config, copy_src, None) {
-        Ok(_) => true,
+        Ok(reconfigured) => {
+            if reconfigured {
+                damage.reset();
+            }
+            true
+        }
         Err(error) => {
             eprintln!("rune: embedded layer surface refused COPY_SRC upgrade: {error}");
             false

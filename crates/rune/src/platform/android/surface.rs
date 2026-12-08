@@ -19,7 +19,7 @@ use crate::frame::host_step::Acquire;
 #[cfg(target_os = "android")]
 use crate::platform::embed::{EmbedFrame, android_gpu_and_surface, create_android_surface};
 #[cfg(target_os = "android")]
-use crate::platform::embed_frame::{self, EmbedSurface};
+use crate::platform::embed_frame::{self, EmbedDamage, EmbedDamageTarget, EmbedSurface};
 use crate::platform::embed_frame::{EmbedSurfaceEvent, EmbedSurfaceHealth};
 #[cfg(target_os = "android")]
 use crate::render::{Gpu, Renderer};
@@ -454,11 +454,12 @@ impl AndroidSurface {
     pub(crate) fn draw_page<S: 'static>(
         &mut self,
         renderer: &mut Renderer,
+        damage: &mut EmbedDamage,
         clock: &mut FrameClock,
         compositor: &mut Option<Box<dyn Compositor<S>>>,
         rt: &mut Runtime<S>,
     ) -> EmbedFrame {
-        let mut draw = PageDraw { surface: self, renderer, clock, compositor, rt };
+        let mut draw = PageDraw { surface: self, renderer, damage, clock, compositor, rt };
         embed_frame::run_embed_frame_at(&mut draw, None).into()
     }
 
@@ -500,7 +501,14 @@ impl AndroidSurface {
         ok
     }
 
-    fn prepare_draw(&self, renderer: &mut Renderer, rt: &mut RuntimeCore, frame: wgpu::SurfaceTexture) -> PreparedPageFrame {
+    fn prepare_draw(
+        &self,
+        renderer: &mut Renderer,
+        damage: &mut EmbedDamage,
+        rt: &mut RuntimeCore,
+        frame: wgpu::SurfaceTexture,
+        has_compositor: bool,
+    ) -> PreparedPageFrame {
         let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
         let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor {
@@ -508,7 +516,8 @@ impl AndroidSurface {
             ..Default::default()
         });
         let size = (attached.config.width, attached.config.height);
-        host_step::prepare_gpu_resources(renderer, &self.gpu, rt, size, true);
+        let dmg_target = EmbedDamageTarget::for_surface(&attached.surface, &attached.config, has_compositor, self.alpha.is_some());
+        damage.prepare(renderer, &self.gpu, rt, dmg_target);
         let encoder = self.gpu.device.create_command_encoder(&Default::default());
         PreparedPageFrame { frame, target, encoder, size, format: target_format }
     }
@@ -529,6 +538,7 @@ impl AndroidSurface {
 struct PageDraw<'a, S: 'static> {
     surface: &'a mut AndroidSurface,
     renderer: &'a mut Renderer,
+    damage: &'a mut EmbedDamage,
     clock: &'a mut FrameClock,
     compositor: &'a mut Option<Box<dyn Compositor<S>>>,
     rt: &'a mut Runtime<S>,
@@ -550,10 +560,14 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
         }
     }
     fn rt_srgb_blend(&self) -> bool { self.rt.core().srgb_blend() }
-    fn reblend(&mut self) -> bool { self.surface.reblend(self.renderer, self.rt.core_mut()) }
+    fn reblend(&mut self) -> bool {
+        let ok = self.surface.reblend(self.renderer, self.rt.core_mut());
+        if ok { self.damage.reset(); }
+        ok
+    }
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> { self.surface.acquire() }
     fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedPageFrame {
-        self.surface.prepare_draw(self.renderer, self.rt.core_mut(), drawable)
+        self.surface.prepare_draw(self.renderer, self.damage, self.rt.core_mut(), drawable, self.compositor.is_some())
     }
     fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.core().frame.compositor_redraw_requested() }
 
@@ -588,6 +602,7 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
             );
             false
         };
+        self.damage.finish(self.renderer);
         if let Some(alpha) = &self.surface.alpha {
             alpha.draw(&mut prepared.encoder, &prepared.target);
         }
