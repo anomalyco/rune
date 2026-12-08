@@ -26,7 +26,7 @@
 //! Compute passes (including indirect dispatches), timestamps at pass boundaries
 //! (`TIMESTAMP_QUERY`), immediates (`IMMEDIATES`, set as inline vertex and fragment bytes,
 //! up to Metal's 4 KB), and per-device capability-gated `FLOAT32_FILTERABLE`,
-//! `RG11B10UFLOAT_RENDERABLE`, and `SHADER_F16` (`crate::features`) are as wgpu-hal's. New textures read as zero, as wgpu promises. A
+//! `RG11B10UFLOAT_RENDERABLE`, `SHADER_F16`, and BC/ETC2/ASTC compressed textures (`crate::features`, `format`) are as wgpu-hal's. New textures read as zero, as wgpu promises. A
 //! pipeline without a layout derives one from its shaders, as wgpu-core does (`derive`).
 //! Depth/stencil attachments and multisampled color and depth passes with resolve targets are
 //! supported. Other queries, render bundles, and indirect draws are not implemented. A command
@@ -43,6 +43,8 @@ mod cache;
 #[cfg(test)]
 mod cache_tests;
 mod compute;
+#[cfg(all(test, target_os = "macos"))]
+mod compressed_tests;
 #[cfg(test)]
 mod compute_tests;
 mod derive;
@@ -58,6 +60,7 @@ mod encode_tests;
 mod errors_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod feature_tests;
+mod format;
 mod layout;
 mod pass;
 mod pipeline;

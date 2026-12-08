@@ -1,12 +1,22 @@
 use super::{
-    METAL_FEATURES, MetalCapabilities, SHADER_F16_MIN_MSL, SampleCounts, metal_features,
-    supports_float32_filterable, supports_rg11b10ufloat_renderable, supports_shader_f16,
-    texture_format_features,
+    COMPRESSED_TEXTURE_USAGES, METAL_FEATURES, MetalCapabilities, SHADER_F16_MIN_MSL, SampleCounts,
+    clamp_copy_size_to_mip_virtual, metal_features, pack_block_rows, supports_float32_filterable,
+    supports_rg11b10ufloat_renderable, supports_shader_f16, supports_texture_compression_astc,
+    supports_texture_compression_astc_hdr, supports_texture_compression_astc_sliced_3d,
+    supports_texture_compression_bc, supports_texture_compression_etc2, texture_format_features,
+    validate_compressed_texture,
 };
 
 const ALL_THREE: wgpu::Features = wgpu::Features::FLOAT32_FILTERABLE
     .union(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
     .union(wgpu::Features::SHADER_F16);
+
+const ALL_COMPRESSION: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
+    .union(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
+    .union(wgpu::Features::TEXTURE_COMPRESSION_ETC2)
+    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
+    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR)
+    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D);
 
 const BASELINE: wgpu::Features = wgpu::Features::IMMEDIATES
     .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
@@ -19,24 +29,113 @@ const ALL_SAMPLES: SampleCounts = SampleCounts {
     x8: true,
 };
 
+const BC_FORMATS: [wgpu::TextureFormat; 14] = [
+    wgpu::TextureFormat::Bc1RgbaUnorm,
+    wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+    wgpu::TextureFormat::Bc2RgbaUnorm,
+    wgpu::TextureFormat::Bc2RgbaUnormSrgb,
+    wgpu::TextureFormat::Bc3RgbaUnorm,
+    wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+    wgpu::TextureFormat::Bc4RUnorm,
+    wgpu::TextureFormat::Bc4RSnorm,
+    wgpu::TextureFormat::Bc5RgUnorm,
+    wgpu::TextureFormat::Bc5RgSnorm,
+    wgpu::TextureFormat::Bc6hRgbUfloat,
+    wgpu::TextureFormat::Bc6hRgbFloat,
+    wgpu::TextureFormat::Bc7RgbaUnorm,
+    wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+];
+
+const ETC2_EAC_FORMATS: [wgpu::TextureFormat; 10] = [
+    wgpu::TextureFormat::Etc2Rgb8Unorm,
+    wgpu::TextureFormat::Etc2Rgb8UnormSrgb,
+    wgpu::TextureFormat::Etc2Rgb8A1Unorm,
+    wgpu::TextureFormat::Etc2Rgb8A1UnormSrgb,
+    wgpu::TextureFormat::Etc2Rgba8Unorm,
+    wgpu::TextureFormat::Etc2Rgba8UnormSrgb,
+    wgpu::TextureFormat::EacR11Unorm,
+    wgpu::TextureFormat::EacR11Snorm,
+    wgpu::TextureFormat::EacRg11Unorm,
+    wgpu::TextureFormat::EacRg11Snorm,
+];
+
+const ASTC_BLOCKS: [wgpu::AstcBlock; 14] = [
+    wgpu::AstcBlock::B4x4,
+    wgpu::AstcBlock::B5x4,
+    wgpu::AstcBlock::B5x5,
+    wgpu::AstcBlock::B6x5,
+    wgpu::AstcBlock::B6x6,
+    wgpu::AstcBlock::B8x5,
+    wgpu::AstcBlock::B8x6,
+    wgpu::AstcBlock::B8x8,
+    wgpu::AstcBlock::B10x5,
+    wgpu::AstcBlock::B10x6,
+    wgpu::AstcBlock::B10x8,
+    wgpu::AstcBlock::B10x10,
+    wgpu::AstcBlock::B12x10,
+    wgpu::AstcBlock::B12x12,
+];
+
+fn all_compressed_formats() -> Vec<wgpu::TextureFormat> {
+    let mut out = Vec::with_capacity(66);
+    out.extend_from_slice(&BC_FORMATS);
+    out.extend_from_slice(&ETC2_EAC_FORMATS);
+    for block in ASTC_BLOCKS {
+        for channel in [
+            wgpu::AstcChannel::Unorm,
+            wgpu::AstcChannel::UnormSrgb,
+            wgpu::AstcChannel::Hdr,
+        ] {
+            out.push(wgpu::TextureFormat::Astc { block, channel });
+        }
+    }
+    out
+}
+
+fn desc_2d(
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    usage: wgpu::TextureUsages,
+) -> wgpu::TextureDescriptor<'static> {
+    wgpu::TextureDescriptor {
+        label: Some("test-compressed"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    }
+}
+
 #[test]
-fn metal_features_constant_includes_baseline_and_three_optional_features() {
+fn metal_features_constant_includes_baseline_float_f16_and_compression_features() {
     assert!(METAL_FEATURES.contains(BASELINE));
     assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY));
     assert!(METAL_FEATURES.contains(ALL_THREE));
+    assert!(METAL_FEATURES.contains(ALL_COMPRESSION));
     assert_eq!(SHADER_F16_MIN_MSL, (2, 3));
 }
 
 #[test]
-fn apple_silicon_m3_and_m4_macos_offer_all_three_features() {
+fn apple_silicon_m3_and_m4_macos_offer_all_features_including_compression() {
     let m3_max = MetalCapabilities {
         timestamp_query: true,
         apple1: true,
+        apple2: true,
         apple3: true,
+        apple6: true,
         apple9: true,
         mac2: true,
         metal3: true,
         float32_filtering: Some(true),
+        bc_texture_compression: Some(true),
         msl_version: (4, 0),
     };
     let offered = metal_features(m3_max);
@@ -44,142 +143,221 @@ fn apple_silicon_m3_and_m4_macos_offer_all_three_features() {
     assert!(supports_float32_filterable(m3_max));
     assert!(supports_rg11b10ufloat_renderable(m3_max));
     assert!(supports_shader_f16(m3_max));
+    assert!(supports_texture_compression_bc(m3_max));
+    assert!(supports_texture_compression_etc2(m3_max));
+    assert!(supports_texture_compression_astc(m3_max));
+    assert!(supports_texture_compression_astc_hdr(m3_max));
+    assert!(supports_texture_compression_astc_sliced_3d(m3_max));
 }
 
 #[test]
-fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_three() {
+fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_features() {
     let m1 = MetalCapabilities {
         timestamp_query: true,
         apple1: true,
+        apple2: true,
         apple3: true,
+        apple6: true,
         apple9: false,
         mac2: true,
         metal3: true,
         float32_filtering: Some(true),
+        bc_texture_compression: Some(true),
         msl_version: (3, 2),
     };
-    assert!(metal_features(m1).contains(ALL_THREE));
+    assert_eq!(metal_features(m1), METAL_FEATURES);
 
-    // Under CaptureMTLDevice the class may not declare `supports32BitFloatFiltering`; `Mac2`
-    // guarantees 32-bit float filtering per Metal Feature Set Tables.
+    // Under CaptureMTLDevice the proxy may not declare `supports32BitFloatFiltering` or
+    // `supportsBCTextureCompression`; `Mac2` guarantees both per Metal Feature Set Tables.
     let capture_proxy = MetalCapabilities {
         float32_filtering: None,
+        bc_texture_compression: None,
         ..m1
     };
-    assert!(metal_features(capture_proxy).contains(ALL_THREE));
+    assert_eq!(metal_features(capture_proxy), METAL_FEATURES);
 }
 
 #[test]
-fn ios_apple_gpu_families_gate_float32_and_rg11b10_accurately() {
-    // A17 Pro / A18 (Apple9) without Mac2: supports all three (both via runtime query and fallback).
+fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
+    use wgpu::Features as F;
+
+    // A17 Pro / A18 (Apple9) without Mac2 or BC: offers ETC2, ASTC, ASTC HDR, ASTC 3D, not BC.
     let a17 = MetalCapabilities {
         timestamp_query: true,
         apple1: true,
+        apple2: true,
         apple3: true,
+        apple6: true,
         apple9: true,
         mac2: false,
         metal3: true,
         float32_filtering: None,
+        bc_texture_compression: Some(false),
         msl_version: (3, 2),
     };
-    assert!(metal_features(a17).contains(ALL_THREE));
+    let a17_features = metal_features(a17);
+    assert!(a17_features.contains(ALL_THREE));
+    assert!(!a17_features.intersects(F::TEXTURE_COMPRESSION_BC | F::TEXTURE_COMPRESSION_BC_SLICED_3D));
+    assert!(a17_features.contains(
+        F::TEXTURE_COMPRESSION_ETC2
+            | F::TEXTURE_COMPRESSION_ASTC
+            | F::TEXTURE_COMPRESSION_ASTC_HDR
+            | F::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
+    ));
 
-    // A14-A16 (Apple7/Apple8) on iOS: lacks 32-bit float filtering.
+    // A14-A16 (Apple7/Apple8) on iOS: lacks 32-bit float filtering & BC, has ETC2 + ASTC HDR/3D.
     let a15 = MetalCapabilities {
         timestamp_query: true,
         apple1: true,
+        apple2: true,
         apple3: true,
+        apple6: true,
         apple9: false,
         mac2: false,
         metal3: true,
         float32_filtering: Some(false),
+        bc_texture_compression: Some(false),
         msl_version: (3, 1),
     };
     let a15_features = metal_features(a15);
-    assert!(!a15_features.contains(wgpu::Features::FLOAT32_FILTERABLE));
-    assert!(a15_features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE));
-    assert!(a15_features.contains(wgpu::Features::SHADER_F16));
+    assert!(!a15_features.contains(F::FLOAT32_FILTERABLE));
+    assert!(a15_features.contains(F::RG11B10UFLOAT_RENDERABLE));
+    assert!(a15_features.contains(F::SHADER_F16));
+    assert!(a15_features.contains(F::TEXTURE_COMPRESSION_ASTC_HDR));
+    assert!(!a15_features.contains(F::TEXTURE_COMPRESSION_BC));
 
-    // Pre-A9 (Apple1/Apple2): supports half in shaders, lacks full RG11B10Float & float32 filter.
+    // A12 (Apple5): supports ETC2, ASTC LDR, and ASTC 3D, but lacks ASTC HDR (Apple6+).
+    let a12 = MetalCapabilities {
+        apple6: false,
+        metal3: false,
+        ..a15
+    };
+    let a12_features = metal_features(a12);
+    assert!(a12_features.contains(
+        F::TEXTURE_COMPRESSION_ETC2
+            | F::TEXTURE_COMPRESSION_ASTC
+            | F::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
+    ));
+    assert!(!a12_features.contains(F::TEXTURE_COMPRESSION_ASTC_HDR));
+
+    // A8 (Apple2): supports ETC2 and ASTC LDR, lacks ASTC 3D (Apple3+), ASTC HDR, BC, RG11, f32 filter.
     let a8 = MetalCapabilities {
         timestamp_query: false,
         apple1: true,
+        apple2: true,
         apple3: false,
+        apple6: false,
         apple9: false,
         mac2: false,
         metal3: false,
         float32_filtering: Some(false),
+        bc_texture_compression: Some(false),
         msl_version: (2, 3),
     };
     let a8_features = metal_features(a8);
-    assert!(!a8_features.contains(wgpu::Features::TIMESTAMP_QUERY));
-    assert!(!a8_features.contains(wgpu::Features::FLOAT32_FILTERABLE));
-    assert!(!a8_features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE));
-    assert!(a8_features.contains(wgpu::Features::SHADER_F16));
+    assert!(!a8_features.contains(F::TIMESTAMP_QUERY));
+    assert!(!a8_features.contains(F::FLOAT32_FILTERABLE));
+    assert!(!a8_features.contains(F::RG11B10UFLOAT_RENDERABLE));
+    assert!(a8_features.contains(F::SHADER_F16));
+    assert!(a8_features.contains(F::TEXTURE_COMPRESSION_ETC2 | F::TEXTURE_COMPRESSION_ASTC));
+    assert!(!a8_features.intersects(
+        F::TEXTURE_COMPRESSION_BC
+            | F::TEXTURE_COMPRESSION_BC_SLICED_3D
+            | F::TEXTURE_COMPRESSION_ASTC_HDR
+            | F::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
+    ));
     assert!(a8_features.contains(BASELINE));
+
+    // A7 (Apple1 only): lacks Apple2+, so offers no compressed formats.
+    let a7 = MetalCapabilities { apple2: false, ..a8 };
+    assert!(!metal_features(a7).intersects(ALL_COMPRESSION));
 }
 
 #[test]
 fn intel_amd_and_legacy_mac_gpus_never_falsely_advertise_unsupported_features() {
-    // Modern Intel/AMD Mac2 GPU (Metal 2 capped at MSL 3.1).
+    use wgpu::Features as F;
+
+    // Modern Intel/AMD Mac2 GPU: supports BC (and BC 3D), never ETC2 or ASTC.
     let intel_mac2 = MetalCapabilities {
         timestamp_query: true,
         apple1: false,
+        apple2: false,
         apple3: false,
+        apple6: false,
         apple9: false,
         mac2: true,
         metal3: false,
         float32_filtering: Some(true),
+        bc_texture_compression: Some(true),
         msl_version: (3, 1),
     };
-    assert!(metal_features(intel_mac2).contains(ALL_THREE));
+    let intel_features = metal_features(intel_mac2);
+    assert!(intel_features.contains(ALL_THREE));
+    assert!(intel_features.contains(F::TEXTURE_COMPRESSION_BC | F::TEXTURE_COMPRESSION_BC_SLICED_3D));
+    assert!(!intel_features.intersects(
+        F::TEXTURE_COMPRESSION_ETC2
+            | F::TEXTURE_COMPRESSION_ASTC
+            | F::TEXTURE_COMPRESSION_ASTC_HDR
+            | F::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
+    ));
 
-    // If a driver explicitly reports `supports32BitFloatFiltering == false`, trust it over Mac2.
-    let no_f32_filter = MetalCapabilities {
+    // Explicit runtime `false` from `supports32BitFloatFiltering` / `supportsBCTextureCompression`
+    // overrides the `Mac2` fallback.
+    let no_f32_or_bc = MetalCapabilities {
         float32_filtering: Some(false),
+        bc_texture_compression: Some(false),
         ..intel_mac2
     };
-    assert!(!metal_features(no_f32_filter).contains(wgpu::Features::FLOAT32_FILTERABLE));
-    assert!(metal_features(no_f32_filter).contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE));
-    assert!(metal_features(no_f32_filter).contains(wgpu::Features::SHADER_F16));
+    let restricted = metal_features(no_f32_or_bc);
+    assert!(!restricted.contains(F::FLOAT32_FILTERABLE));
+    assert!(!restricted.intersects(F::TEXTURE_COMPRESSION_BC | F::TEXTURE_COMPRESSION_BC_SLICED_3D));
+    assert!(restricted.contains(F::RG11B10UFLOAT_RENDERABLE | F::SHADER_F16));
 
-    // Legacy pre-Mac2 (e.g. OCLP Intel HD 4000 / unknown GPU): offers none of the three.
+    // Legacy pre-Mac2 (e.g. OCLP Intel HD 4000 / unknown GPU): offers only baseline.
     let legacy = MetalCapabilities {
-        timestamp_query: false,
-        apple1: false,
-        apple3: false,
-        apple9: false,
-        mac2: false,
-        metal3: false,
-        float32_filtering: None,
         msl_version: (2, 3),
+        ..MetalCapabilities::default()
     };
     let legacy_features = metal_features(legacy);
-    assert!(!legacy_features.intersects(ALL_THREE));
+    assert!(!legacy_features.intersects(ALL_THREE | ALL_COMPRESSION));
     assert_eq!(legacy_features, BASELINE);
 }
 
 #[test]
 fn paravirtual_gpu_and_low_msl_version_gating() {
+    use wgpu::Features as F;
+
     let pv_no_filter = MetalCapabilities {
         timestamp_query: false,
         apple1: true,
+        apple2: true,
         apple3: true,
+        apple6: false,
         apple9: false,
         mac2: false,
         metal3: false,
         float32_filtering: Some(false),
+        bc_texture_compression: Some(false),
         msl_version: (3, 1),
     };
-    assert!(!metal_features(pv_no_filter).contains(wgpu::Features::FLOAT32_FILTERABLE));
-    assert!(metal_features(pv_no_filter).contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE));
-    assert!(metal_features(pv_no_filter).contains(wgpu::Features::SHADER_F16));
+    let pv_features = metal_features(pv_no_filter);
+    assert!(!pv_features.contains(F::FLOAT32_FILTERABLE));
+    assert!(!pv_features.contains(F::TEXTURE_COMPRESSION_BC));
+    assert!(!pv_features.contains(F::TEXTURE_COMPRESSION_ASTC_HDR));
+    assert!(pv_features.contains(
+        F::RG11B10UFLOAT_RENDERABLE
+            | F::SHADER_F16
+            | F::TEXTURE_COMPRESSION_ETC2
+            | F::TEXTURE_COMPRESSION_ASTC
+            | F::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
+    ));
 
-    let pv_with_filter = MetalCapabilities {
+    let pv_with_filter_and_bc = MetalCapabilities {
         float32_filtering: Some(true),
+        bc_texture_compression: Some(true),
         ..pv_no_filter
     };
-    assert!(metal_features(pv_with_filter).contains(ALL_THREE));
+    assert!(metal_features(pv_with_filter_and_bc).contains(ALL_THREE | F::TEXTURE_COMPRESSION_BC));
 
     // MSL below 2.3 disables SHADER_F16 even on Apple1/Mac2.
     let old_msl = MetalCapabilities {
@@ -187,12 +365,71 @@ fn paravirtual_gpu_and_low_msl_version_gating() {
         apple3: true,
         mac2: true,
         float32_filtering: Some(true),
+        bc_texture_compression: Some(true),
         msl_version: (2, 2),
         ..MetalCapabilities::default()
     };
-    assert!(!metal_features(old_msl).contains(wgpu::Features::SHADER_F16));
-    assert!(metal_features(old_msl).contains(wgpu::Features::FLOAT32_FILTERABLE));
-    assert!(metal_features(old_msl).contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE));
+    assert!(!metal_features(old_msl).contains(F::SHADER_F16));
+    assert!(metal_features(old_msl).contains(F::FLOAT32_FILTERABLE | F::RG11B10UFLOAT_RENDERABLE));
+}
+
+#[test]
+fn compressed_texture_format_features_are_strictly_sample_filter_copy_only() {
+    use wgpu::{Features as F, TextureFormatFeatureFlags as FF, TextureUsages as U};
+
+    let forbidden_usages =
+        U::RENDER_ATTACHMENT | U::TRANSIENT_ATTACHMENT | U::STORAGE_BINDING | U::STORAGE_ATOMIC;
+    let forbidden_flags = FF::BLENDABLE
+        | FF::MULTISAMPLE_RESOLVE
+        | FF::MULTISAMPLE_X2
+        | FF::MULTISAMPLE_X4
+        | FF::MULTISAMPLE_X8
+        | FF::MULTISAMPLE_X16
+        | FF::STORAGE_READ_ONLY
+        | FF::STORAGE_WRITE_ONLY
+        | FF::STORAGE_READ_WRITE
+        | FF::STORAGE_ATOMIC;
+
+    let all = all_compressed_formats();
+    assert_eq!(all.len(), 66);
+
+    for fmt in all {
+        assert!(fmt.is_compressed(), "{fmt:?} must be compressed");
+        let req = fmt.required_features();
+        assert!(!req.is_empty(), "{fmt:?} must declare a required feature");
+
+        // Enabled when adapter advertises its required feature.
+        let on = texture_format_features(fmt, METAL_FEATURES, ALL_SAMPLES);
+        assert_eq!(on.allowed_usages, COMPRESSED_TEXTURE_USAGES, "{fmt:?} usages");
+        assert!(!on.allowed_usages.intersects(forbidden_usages), "{fmt:?} forbidden usages");
+        assert_eq!(on.flags, FF::FILTERABLE, "{fmt:?} flags");
+        assert!(!on.flags.intersects(forbidden_flags), "{fmt:?} forbidden flags");
+
+        // Empty when adapter lacks its specific required feature (even if all other compression
+        // features are enabled).
+        let off = texture_format_features(fmt, METAL_FEATURES - req, ALL_SAMPLES);
+        assert_eq!(off.allowed_usages, U::empty(), "{fmt:?} must have no usages without {req:?}");
+        assert_eq!(off.flags, FF::empty(), "{fmt:?} must have no flags without {req:?}");
+    }
+
+    // Cross-isolation: ASTC LDR does not unlock ASTC HDR, and vice versa.
+    let astc_ldr = wgpu::TextureFormat::Astc {
+        block: wgpu::AstcBlock::B4x4,
+        channel: wgpu::AstcChannel::UnormSrgb,
+    };
+    let astc_hdr = wgpu::TextureFormat::Astc {
+        block: wgpu::AstcBlock::B4x4,
+        channel: wgpu::AstcChannel::Hdr,
+    };
+    assert_eq!(
+        texture_format_features(astc_hdr, F::TEXTURE_COMPRESSION_ASTC, ALL_SAMPLES).allowed_usages,
+        U::empty(),
+    );
+    assert_eq!(
+        texture_format_features(astc_ldr, F::TEXTURE_COMPRESSION_ASTC_HDR, ALL_SAMPLES)
+            .allowed_usages,
+        U::empty(),
+    );
 }
 
 #[test]
@@ -241,6 +478,147 @@ fn texture_format_features_gate_float32_filtering_and_rg11b10_renderability() {
     assert!(!uint_tex.flags.intersects(F::FILTERABLE | F::BLENDABLE | F::MULTISAMPLE_RESOLVE));
     assert!(uint_tex.flags.contains(F::MULTISAMPLE_X4));
     assert!(!uint_tex.flags.intersects(F::MULTISAMPLE_X2 | F::MULTISAMPLE_X8));
+}
+
+#[test]
+fn validate_compressed_texture_accepts_valid_and_rejects_invalid_descriptors() {
+    use wgpu::{AstcBlock as B, AstcChannel as C, Features as F, TextureDimension as D, TextureFormat as Tf, TextureUsages as U};
+
+    let sample_copy = U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC;
+
+    // Valid 2D BC7 with full mip chain and sRGB view aliasing.
+    let mut valid_bc7 = desc_2d(Tf::Bc7RgbaUnorm, 12, 12, sample_copy);
+    valid_bc7.mip_level_count = 4;
+    valid_bc7.view_formats = &[Tf::Bc7RgbaUnormSrgb];
+    assert!(validate_compressed_texture(&valid_bc7, F::TEXTURE_COMPRESSION_BC).is_ok());
+
+    // Valid non-square ASTC 5x4.
+    let astc_5x4 = Tf::Astc { block: B::B5x4, channel: C::Unorm };
+    assert!(validate_compressed_texture(&desc_2d(astc_5x4, 10, 8, sample_copy), F::TEXTURE_COMPRESSION_ASTC).is_ok());
+
+    // Missing feature.
+    assert!(validate_compressed_texture(&valid_bc7, F::empty()).is_err());
+    let astc_hdr = Tf::Astc { block: B::B4x4, channel: C::Hdr };
+    assert!(validate_compressed_texture(&desc_2d(astc_hdr, 4, 4, sample_copy), F::TEXTURE_COMPRESSION_ASTC).is_err());
+    assert!(validate_compressed_texture(&desc_2d(astc_hdr, 4, 4, sample_copy), F::TEXTURE_COMPRESSION_ASTC_HDR).is_ok());
+
+    // Disallowed usages.
+    for bad in [U::RENDER_ATTACHMENT, U::STORAGE_BINDING, U::TRANSIENT_ATTACHMENT, U::STORAGE_ATOMIC] {
+        let d = desc_2d(Tf::Bc7RgbaUnormSrgb, 8, 8, U::TEXTURE_BINDING | bad);
+        assert!(validate_compressed_texture(&d, METAL_FEATURES).is_err(), "{bad:?} must fail");
+    }
+    assert!(validate_compressed_texture(&desc_2d(Tf::Bc1RgbaUnorm, 4, 4, U::empty()), METAL_FEATURES).is_err());
+
+    // Multisampling rejected.
+    let mut msaa = desc_2d(Tf::Bc7RgbaUnorm, 8, 8, sample_copy);
+    msaa.sample_count = 4;
+    assert!(validate_compressed_texture(&msaa, METAL_FEATURES).is_err());
+
+    // Dimensions: D1 rejected; D3 requires SLICED_3D for BC/ASTC and is never valid for ETC2.
+    let mut d1 = desc_2d(Tf::Bc1RgbaUnorm, 4, 1, sample_copy);
+    d1.dimension = D::D1;
+    assert!(validate_compressed_texture(&d1, METAL_FEATURES).is_err());
+
+    let mut d3_bc = desc_2d(Tf::Bc7RgbaUnorm, 8, 8, sample_copy);
+    d3_bc.dimension = D::D3;
+    d3_bc.size.depth_or_array_layers = 2;
+    assert!(validate_compressed_texture(&d3_bc, F::TEXTURE_COMPRESSION_BC).is_err());
+    assert!(validate_compressed_texture(&d3_bc, F::TEXTURE_COMPRESSION_BC | F::TEXTURE_COMPRESSION_BC_SLICED_3D).is_ok());
+
+    let mut d3_astc = desc_2d(astc_5x4, 10, 8, sample_copy);
+    d3_astc.dimension = D::D3;
+    d3_astc.size.depth_or_array_layers = 2;
+    assert!(validate_compressed_texture(&d3_astc, F::TEXTURE_COMPRESSION_ASTC).is_err());
+    assert!(validate_compressed_texture(&d3_astc, F::TEXTURE_COMPRESSION_ASTC | F::TEXTURE_COMPRESSION_ASTC_SLICED_3D).is_ok());
+
+    let mut d3_etc = desc_2d(Tf::Etc2Rgb8Unorm, 8, 8, sample_copy);
+    d3_etc.dimension = D::D3;
+    assert!(validate_compressed_texture(&d3_etc, METAL_FEATURES).is_err());
+
+    // Zero or misaligned mip-0 dimensions rejected.
+    assert!(validate_compressed_texture(&desc_2d(Tf::Bc7RgbaUnorm, 0, 4, sample_copy), METAL_FEATURES).is_err());
+    assert!(validate_compressed_texture(&desc_2d(Tf::Bc7RgbaUnorm, 6, 8, sample_copy), METAL_FEATURES).is_err());
+    assert!(validate_compressed_texture(&desc_2d(astc_5x4, 8, 8, sample_copy), METAL_FEATURES).is_err());
+    assert!(validate_compressed_texture(&desc_2d(astc_5x4, 10, 6, sample_copy), METAL_FEATURES).is_err());
+
+    // Invalid mip counts rejected.
+    let mut bad_mips = desc_2d(Tf::Bc7RgbaUnorm, 8, 8, sample_copy);
+    bad_mips.mip_level_count = 0;
+    assert!(validate_compressed_texture(&bad_mips, METAL_FEATURES).is_err());
+    bad_mips.mip_level_count = 5; // max for 8x8 is 4
+    assert!(validate_compressed_texture(&bad_mips, METAL_FEATURES).is_err());
+
+    // Incompatible view format rejected.
+    let mut bad_view = desc_2d(Tf::Bc7RgbaUnorm, 8, 8, sample_copy);
+    bad_view.view_formats = &[Tf::Bc1RgbaUnorm];
+    assert!(validate_compressed_texture(&bad_view, METAL_FEATURES).is_err());
+
+    // Uncompressed textures are unaffected.
+    assert!(validate_compressed_texture(&desc_2d(Tf::Rgba8Unorm, 5, 3, U::RENDER_ATTACHMENT), F::empty()).is_ok());
+}
+
+#[test]
+fn clamp_copy_size_to_mip_virtual_handles_small_and_npot_compressed_mips() {
+    let ext = |w, h| wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    let at = |x, y| wgpu::Origin3d { x, y, z: 0 };
+
+    // 8x8 BC7: mip 0 = 8x8, mip 1 = 4x4, mip 2 = 2x2 (physical 4x4), mip 3 = 1x1 (physical 4x4).
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(8, 8), 0, at(0, 0), ext(8, 8)), (8, 8));
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(8, 8), 1, at(0, 0), ext(4, 4)), (4, 4));
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(8, 8), 2, at(0, 0), ext(4, 4)), (2, 2));
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(8, 8), 3, at(0, 0), ext(4, 4)), (1, 1));
+
+    // 12x12 BC7: mip 1 = 6x6 (physical 8x8); full copy and right-edge sub-block at x=4.
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(12, 12), 1, at(0, 0), ext(8, 8)), (6, 6));
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(12, 12), 1, at(4, 0), ext(4, 4)), (2, 4));
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(12, 12), 1, at(4, 4), ext(4, 4)), (2, 2));
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(12, 12), 2, at(0, 0), ext(4, 4)), (3, 3));
+
+    // 10x8 ASTC 5x4: mip 1 = 5x4, mip 2 = 2x2 (physical 5x4), mip 3 = 1x1 (physical 5x4).
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(10, 8), 1, at(0, 0), ext(5, 4)), (5, 4));
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(10, 8), 2, at(0, 0), ext(5, 4)), (2, 2));
+    assert_eq!(clamp_copy_size_to_mip_virtual(ext(10, 8), 3, at(0, 0), ext(5, 4)), (1, 1));
+}
+
+#[test]
+fn pack_block_rows_repacks_only_unaligned_multi_row_or_multi_slice_compressed_writes() {
+    let bc7 = wgpu::TextureFormat::Bc7RgbaUnorm; // 4x4, 16 bytes/block
+    let size_2rows = wgpu::Extent3d { width: 4, height: 8, depth_or_array_layers: 1 };
+
+    // Aligned stride (16 or 256) returns None (zero-copy fast path).
+    assert!(pack_block_rows(&[0u8; 32], bc7, size_2rows, 16, 32).is_none());
+    assert!(pack_block_rows(&[0u8; 272], bc7, size_2rows, 256, 512).is_none());
+
+    // Single row, single slice returns None even with unaligned stride.
+    let size_1x1 = wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+    assert!(pack_block_rows(&[0u8; 16], bc7, size_1x1, 20, 20).is_none());
+
+    // Uncompressed format returns None.
+    assert!(pack_block_rows(&[0u8; 64], wgpu::TextureFormat::Rgba8Unorm, size_2rows, 18, 144).is_none());
+
+    // Unaligned stride (20 bytes) across 2 block rows, 2 layers with rows_per_image = 3 (60 bytes/slice).
+    // Span ends right after the last valid row of slice 1: 60 + 20 + 16 = 96 bytes.
+    let mut src = vec![0xAAu8; 96];
+    let fill = |buf: &mut [u8], at: usize, tag: u8| {
+        for (i, b) in buf[at..at + 16].iter_mut().enumerate() {
+            *b = tag + i as u8;
+        }
+    };
+    fill(&mut src, 0, 0x10);
+    fill(&mut src, 20, 0x20);
+    fill(&mut src, 60, 0x30);
+    fill(&mut src, 80, 0x40);
+
+    let size_2layers = wgpu::Extent3d { width: 4, height: 8, depth_or_array_layers: 2 };
+    let (packed, row_bytes, image_bytes) =
+        pack_block_rows(&src, bc7, size_2layers, 20, 60).expect("must repack unaligned stride");
+    assert_eq!(row_bytes, 16);
+    assert_eq!(image_bytes, 32);
+    assert_eq!(packed.len(), 64);
+    assert_eq!(&packed[0..16], &src[0..16]);
+    assert_eq!(&packed[16..32], &src[20..36]);
+    assert_eq!(&packed[32..48], &src[60..76]);
+    assert_eq!(&packed[48..64], &src[80..96]);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

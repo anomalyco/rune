@@ -13,7 +13,8 @@ use parking_lot::Mutex;
 use raw_window_metal::Layer;
 use wgpu::custom::*;
 
-use super::resource::{MetalTexture, TextureRaw, pixel_format};
+use super::format::try_pixel_format;
+use super::resource::{MetalTexture, TextureRaw};
 use super::{MetalDevice, Obj, Shared, send_sync};
 
 #[derive(Debug)]
@@ -125,6 +126,21 @@ impl SurfaceInterface for MetalSurface {
             );
             return;
         }
+        let mtl_format = if config.format.is_compressed() {
+            device.shared.report(
+                wgpu::ErrorFilter::Validation,
+                format!("compressed texture format {:?} cannot be used as a surface format", config.format),
+            );
+            return;
+        } else if let Some(fmt) = try_pixel_format(config.format) {
+            fmt
+        } else {
+            device.shared.report(
+                wgpu::ErrorFilter::Validation,
+                super::unsupported_message(format_args!("surface format {:?}", config.format)),
+            );
+            return;
+        };
         *self.configured.lock() = Some((device.shared.clone(), config.format));
         let layer = &self.layer;
         layer.setDevice(Some(&device.shared.device));
@@ -134,7 +150,7 @@ impl SurfaceInterface for MetalSurface {
         // `Unmanaged` layer on resize. Extended-range configurations explicitly tag the layer
         // and opt into EDR on macOS so Core Animation keeps wide-gamut values outside [0, 1].
         let colorspace = layer.colorspace();
-        layer.setPixelFormat(pixel_format(config.format));
+        layer.setPixelFormat(mtl_format);
         match config.color_space {
             wgpu::SurfaceColorSpace::Auto | wgpu::SurfaceColorSpace::Srgb => {
                 layer.setColorspace(colorspace.as_deref());

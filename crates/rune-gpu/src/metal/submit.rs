@@ -24,7 +24,7 @@ use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, clear_subresource, is_full_mip, place, replace_texture};
 use super::resource::{BufferRaw, MetalBuffer, MetalTexture, TextureRaw};
 use super::surface::MetalOutput;
-use super::write_check::{BufferSide, check_write, check_write_buffer};
+use super::write_check::{BufferSide, Span, check_write, check_write_buffer};
 use super::{Obj, Shared};
 
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
@@ -643,7 +643,27 @@ impl QueueInterface for MetalQueue {
             return;
         }
         let data = &data[span.bytes()];
-        let span = span.rebased();
+        let mut span = span.rebased();
+        let packed_buf;
+        let data = if texture.format.is_compressed() {
+            let block = texture.format.block_copy_size(None).unwrap_or(1) as usize;
+            let (bw, bh) = texture.format.block_dimensions();
+            if size.height.div_ceil(bh) == 1 && size.depth_or_array_layers == 1 {
+                let row_bytes = size.width.div_ceil(bw) as usize * block;
+                span = Span::packed(data.len(), row_bytes, row_bytes);
+                data
+            } else if let Some((packed, row_bytes, image_bytes)) =
+                crate::features::pack_block_rows(data, texture.format, size, span.row(), span.image())
+            {
+                span = Span::packed(packed.len(), row_bytes, image_bytes);
+                packed_buf = packed;
+                packed_buf.as_slice()
+            } else {
+                data
+            }
+        } else {
+            data
+        };
         if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
             let range = SubresourceRange {
                 base_mip: dst.mip_level,

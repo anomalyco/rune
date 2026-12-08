@@ -325,18 +325,29 @@ pub(super) fn probe_float32_filtering(raw: &ProtocolObject<dyn MTLDevice>) -> Op
         .then(|| raw.supports32BitFloatFiltering())
 }
 
+/// Queries `-[MTLDevice supportsBCTextureCompression]` when the OS and device class expose it.
+pub(super) fn probe_bc_texture_compression(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
+    (objc2::available!(macos = 11.0, ios = 16.4, tvos = 16.4, visionos = 1.0)
+        && device_class_responds_to(raw, objc2::sel!(supportsBCTextureCompression)))
+        .then(|| raw.supportsBCTextureCompression())
+}
+
 /// Probes the hardware and MSL capabilities of `device` and maps them to `wgpu::Features`.
 pub(super) fn features(device: &Obj<dyn MTLDevice>) -> wgpu::Features {
     let raw = &**device;
     let float32_filtering = probe_float32_filtering(raw);
+    let bc_texture_compression = probe_bc_texture_compression(raw);
     crate::features::metal_features(crate::features::MetalCapabilities {
         timestamp_query: super::query::supported(device),
         apple1: raw.supportsFamily(MTLGPUFamily::Apple1),
+        apple2: raw.supportsFamily(MTLGPUFamily::Apple2),
         apple3: raw.supportsFamily(MTLGPUFamily::Apple3),
+        apple6: raw.supportsFamily(MTLGPUFamily::Apple6),
         apple9: raw.supportsFamily(MTLGPUFamily::Apple9),
         mac2: raw.supportsFamily(MTLGPUFamily::Mac2),
         metal3: raw.supportsFamily(MTLGPUFamily::Metal3),
         float32_filtering,
+        bc_texture_compression,
         msl_version: msl_version(raw).0,
     })
 }
@@ -460,7 +471,7 @@ impl DeviceInterface for MetalDevice {
         DispatchBuffer::custom(MetalBuffer::new(&self.shared, desc.size, desc.usage, desc.label))
     }
     fn create_texture(&self, desc: &wgpu::TextureDescriptor<'_>) -> DispatchTexture {
-        let texture = MetalTexture::new(&self.shared, desc);
+        let texture = MetalTexture::new(&self.shared, self.features, desc);
         let raw = texture.raw.clone();
         if !raw.is_valid() {
             return DispatchTexture::custom(texture);
