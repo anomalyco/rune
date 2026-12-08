@@ -197,6 +197,8 @@ tx_cold_fields! {
             /// [`Tx::recheck_held_drag`]: element selectors whose active held drag should hear a
             /// post-layout recheck tick on the next frame.
             recheck_held_drag: Vec<String>,
+            /// `Tx::announce`: screen-reader announcements queued during this handler, in call order.
+            announcements: Vec<(String, crate::LiveRegion)>,
         }
 
         or {
@@ -256,8 +258,6 @@ tx_cold_fields! {
             represented_file: Option<Option<std::path::PathBuf>>,
             /// `Tx::set_document_edited`.
             document_edited: Option<bool>,
-            /// `Tx::announce`: what a screen reader says after this handler.
-            announce: Option<(String, crate::LiveRegion)>,
             font_families: Option<(String, String)>,
             /// `Tx::set_emoji_family`: `Some(Some(name))` sets, `Some(None)` clears to system fallback.
             emoji_family: Option<Option<String>>,

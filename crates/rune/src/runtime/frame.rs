@@ -185,9 +185,11 @@ impl RuntimeCore {
             let step = target - self.clock;
             let old = step.min(catch_up);
             let animating = self.frame_step(app, step, old, step - old);
+            self.host.announcement.seal_frame();
             return self.finish_scene_setup(app, animating);
         }
         let animating = self.frame_step(app, elapsed, catch_up, dt);
+        self.host.announcement.seal_frame();
         self.finish_scene_setup(app, animating)
     }
 

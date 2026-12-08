@@ -294,11 +294,18 @@ impl Tx {
     /// Have a screen reader say `text` after this handler, without moving focus: a reply that
     /// finished, a request that arrived, an item that moved. `Polite` waits for the reader to
     /// finish what it's saying; `Assertive` interrupts it (errors and requests that block
-    /// work). Each window keeps one announcement, a live region of its own that draws nothing;
-    /// the last call in a frame wins, and saying the same words again says them again. With no
-    /// assistive technology listening it costs one string.
+    /// work). Calls with [`LiveRegion::Off`](crate::LiveRegion::Off) or blank text are ignored.
+    ///
+    /// Multiple announcements queued within the same frame or delivery cycle are retained in
+    /// bounded per-politeness queues (oldest dropped per lane on overflow) and flushed with
+    /// `Assertive` strictly ahead of `Polite`, so a later `Polite` update never overwrites or
+    /// downgrades an undelivered `Assertive` alert. Saying the same words again says them again.
+    /// With no assistive technology listening it costs only the queued string.
     pub fn announce(&mut self, text: impl Into<String>, how: crate::LiveRegion) {
-        if how != crate::LiveRegion::Off { self.cold_mut().announce = Some((text.into(), how)); }
+        if how == crate::LiveRegion::Off { return; }
+        let text = text.into();
+        if text.trim().is_empty() { return; }
+        self.cold_mut().announcements.push((text, how));
     }
 
     /// Open `url` in the system's default handler once this handler's frame is done: a browser

@@ -199,7 +199,7 @@ impl RuntimeCore {
     }
 
     /// Sorted, de-duplicated deadlines on the logical clock.
-    pub(in crate::runtime) fn schedule_wakes(&mut self, wakes: impl IntoIterator<Item = std::time::Duration>) {
+    pub(crate) fn schedule_wakes(&mut self, wakes: impl IntoIterator<Item = std::time::Duration>) {
         self.schedule_wakes_from(self.clock, wakes);
     }
 

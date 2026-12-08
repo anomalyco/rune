@@ -1,0 +1,1 @@
+- Accessibility: preserved `LiveRegion::Assertive` priority and queued same-frame `Tx::announce` calls in bounded per-politeness FIFO lanes (`Assertive` before `Polite`) instead of overwriting a single slot, so a later `Polite` announcement never drops or downgrades an undelivered `Assertive` alert across native AccessKit updates and web live regions (reported by @Marat, #4407).
