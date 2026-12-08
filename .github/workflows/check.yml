@@ -33,6 +33,8 @@ jobs:
       - run: cargo check -p rune -p rune-headless -p rune-kit
       - name: Check hot feature
         run: cargo check -p rune --features hot --lib --tests
+      - name: Check test-support feature
+        run: cargo check -p rune --features test-support --lib --tests
       - name: Check Linux Wayland-only (x11 off)
         run: |
           cargo check -p rune --no-default-features --lib --tests

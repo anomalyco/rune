@@ -131,6 +131,8 @@ pub use text_spec::TextStroke;
 pub(crate) use tx::PreparedRequest;
 pub(crate) use tx::{Commit, FocusAsk, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
 pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
+#[cfg(feature = "test-support")]
+pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub(crate) use visual::{PaintContain, PassiveShapeMode, ShapeBuilder, VisualFlags};
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, RadialGradient};

@@ -24,6 +24,8 @@ mod pick;
 mod press;
 mod rects;
 mod scroll;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 mod wake;
 mod window;
 
@@ -40,10 +42,15 @@ pub use scroll::ScrollGlide;
 pub use wake::WakeKey;
 pub(crate) use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub(crate) use window::FullScreenRequest;
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use window::Shell;
 
 #[cfg(test)]
 mod cold_tests;
+
+#[cfg(test)]
+mod test_support_tests;
 
 #[cfg(test)]
 #[path = "tx/wake_tests.rs"]
