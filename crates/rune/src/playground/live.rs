@@ -96,6 +96,7 @@ pub(crate) struct LiveCore {
     pub(super) dark: Option<bool>,
     pub(super) size: usize,
     pub(super) reduce_motion: bool,
+    pub(super) time: StageTime,
     pub(super) pending: Vec<Request>,
     /// Keys the stage's steps pressed with [`Play::press`], until the runtime routes them.
     pub(super) pressed: Vec<KeyEvent>,
@@ -198,6 +199,7 @@ impl LiveCore {
             dark: None,
             size: 0,
             reduce_motion: false,
+            time: StageTime::default(),
             pending: Vec::new(),
             pressed: Vec::new(),
             pressing: false,
@@ -330,6 +332,11 @@ impl LiveCore {
                 Request::Dark(dark) => self.dark = Some(dark),
                 Request::Size(i) => self.size = i,
                 Request::ReduceMotion(on) => self.reduce_motion = on,
+                Request::TimeScale(i) => self.time.set_scale(i),
+                Request::Paused(on) => self.time.set_paused(on),
+                Request::StepFrame if self.time.is_paused() => self.time.step(),
+                Request::StepFrame => {}
+                Request::ResetTime => self.time.reset(),
                 Request::Header(group) => self.header = Some(group),
                 Request::Fold(group, fold) => self.fold(group, fold),
             }
@@ -377,6 +384,7 @@ impl LiveCore {
         self.controls.filter = crate::TextEdit::default();
         self.variant.iter_mut().for_each(|v| *v = 0);
         for own in self.owned.iter_mut().flatten() { own.stage = None; }
+        self.time.clear_steps();
         self.pending_scene_setup = None;
     }
 
@@ -639,7 +647,12 @@ impl<S: 'static> crate::runtime::driver::PlaygroundDriver for Live<S> {
     fn pressing(&self) -> bool { self.core.pressing }
     fn set_pressing(&mut self, pressing: bool) { self.core.pressing = pressing; }
     fn app_time_scale(&self) -> f32 { self.core.app_time_scale }
-    fn set_app_time_scale(&mut self, scale: f32) { self.core.app_time_scale = scale; }
+    fn set_app_time_scale(&mut self, scale: f32) {
+        self.core.app_time_scale = scale;
+        self.core.time.reset_story(scale);
+    }
+    fn reset_story_time_scale(&mut self) { self.core.time.reset_story(self.core.app_time_scale); }
+    fn take_step(&mut self) -> f64 { self.core.time.take_step(self.core.open) }
     fn region(&self) -> Region { self.core.region() }
     fn region_at(&self, x: f32, width: f32) -> Region { self.core.region_at(x, width) }
     fn saw_focus(&self, focus: Option<&str>) -> bool { self.core.saw_focus(focus) }

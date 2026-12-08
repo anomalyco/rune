@@ -124,7 +124,7 @@ pub(crate) struct CxCore {
     pub(super) pointer_locked: bool,
     pub(super) pointer_mode: crate::PointerMode,
     pub(super) reduced_motion: bool,
-    pub(super) time_scale: f32,
+    pub(crate) time_scale: f32,
     /// [`Cx::zoom`], read once the view returns.
     pub(super) zoom: f32,
     pub(super) window_size: (f32, f32),

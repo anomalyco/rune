@@ -164,6 +164,8 @@ pub struct Tx {
     pub(crate) local_only: bool,
     /// `Tx::clock`.
     pub(crate) clock: f64,
+    /// `Tx::t`.
+    pub(crate) t: f64,
     /// `Tx::scale` (0 when unset on `Tx::default()`, which reads as 1.0).
     pub(crate) scale: f32,
     /// Requests few handlers make, boxed the first time one is asked for ([`Tx::cold_mut`]).
@@ -352,6 +354,14 @@ impl Tx {
     /// 0 for a `Tx` no runtime made.
     pub fn clock(&self) -> f64 {
         self.clock
+    }
+
+    /// The window's scaled animation time in seconds (`Runtime::t`) as this handler or `poll`
+    /// runs, slowed or paused by [`Cx::time_scale`](crate::Cx::time_scale) and the playground's
+    /// stage time controls. Use this beside [`Self::clock`] for app-stepped motion so it slows,
+    /// pauses and steps with Rune's tracks and loops. `0.0` for a `Tx` no runtime made.
+    pub fn t(&self) -> f64 {
+        self.t
     }
 
     /// The window's display scale in device pixels per view point (matching

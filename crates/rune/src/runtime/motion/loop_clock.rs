@@ -59,6 +59,12 @@ impl tracks::MotionState {
         self.loop_clock.lead = 0.0;
     }
 
+    /// Re-anchors the loop clock after a manual paused single-frame step so `owed` does not drift.
+    #[inline]
+    pub(in crate::runtime) fn note_loop_clock_step(&mut self, clock: f64, t: f64) {
+        self.loop_clock.last = Some((clock, t));
+    }
+
     /// Runs each of `nodes` from `scales.len()` on at its `El::time_scale` times its parent's,
     /// pushing the products onto `scales`. `exiting` nodes drop their own factor, which the app
     /// can no longer change, and follow their parent's. A node whose clock changes keeps its

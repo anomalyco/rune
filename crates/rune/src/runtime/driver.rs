@@ -30,6 +30,8 @@ pub(crate) trait PlaygroundDriver {
     fn set_pressing(&mut self, pressing: bool);
     fn app_time_scale(&self) -> f32;
     fn set_app_time_scale(&mut self, scale: f32);
+    fn reset_story_time_scale(&mut self);
+    fn take_step(&mut self) -> f64;
     fn region(&self) -> Region;
     fn region_at(&self, x: f32, width: f32) -> Region;
     fn saw_focus(&self, focus: Option<&str>) -> bool;

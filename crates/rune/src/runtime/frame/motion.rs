@@ -89,11 +89,13 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn step_motion(&mut self, app: &mut dyn AppDriver, dt: f64, instant_scroll: bool) -> bool {
         self.motion.loops_stepped();
-        let step = dt * self.time_scale as f64;
+        let manual = app.playground_mut().map_or(0.0, crate::runtime::driver::PlaygroundDriver::take_step);
+        let step = if manual > 0.0 { manual } else { dt * self.time_scale as f64 };
         self.motion.begin_slack_step(step as f32);
         self.frame.set_last_dt(step);
         self.t += step;
         self.scene.set_time(self.t);
+        if manual > 0.0 { self.motion.note_loop_clock_step(self.clock, self.t); }
         if self.scene.tracing() {
             for node in &self.tree.nodes {
                 self.scene.trace_name(node.id, node.trace_name);
@@ -174,7 +176,7 @@ impl RuntimeCore {
         if self.caret_blink_eligible() {
             self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
         }
-        let motion_clean = !out_animating && !exited && !gate_flipped && !pruned
+        let motion_clean = manual == 0.0 && !out_animating && !exited && !gate_flipped && !pruned
             && waits.is_none() && !growth_anim && !scroll_anim && hold_wake.is_none()
             && !reveals && !told_scroll && !filled_text;
         if self.try_skip_idle_build(motion_clean) {

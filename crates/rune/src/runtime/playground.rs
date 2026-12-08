@@ -64,7 +64,12 @@ impl RuntimeCore {
         self.pointer.clear_for_stage();
         self.host.clear_titlebar();
         let Some(playground) = app.playground_mut() else { return };
-        if was_open { self.time_scale = playground.app_time_scale(); } else { playground.set_app_time_scale(self.time_scale); }
+        if was_open {
+            self.time_scale = playground.app_time_scale();
+            playground.reset_story_time_scale();
+        } else {
+            playground.set_app_time_scale(self.time_scale);
+        }
     }
 
     /// Whether node `i` or an ancestor has a key `is` takes.
