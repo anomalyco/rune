@@ -2,7 +2,7 @@
 //! device.
 
 use super::{
-    BatchBind, Instance, Kind, Renderer, backdrop_blur, breaker, dxbc, effect_warm, fill, layers, pass::Backdrop,
+    BatchBind, Instance, Renderer, RunKind, backdrop_blur, breaker, dxbc, effect_warm, fill, layers, pass::Backdrop,
     shader_check, upload, variant,
 };
 
@@ -32,7 +32,7 @@ pub(crate) struct WarmRenderer {
     pub(super) pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
     pub(super) pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
     pub(super) pinned_building: Option<(wgpu::TextureFormat, std::sync::mpsc::Receiver<Vec<Option<wgpu::RenderPipeline>>>)>,
-    pub(super) kinds: Vec<Option<Kind>>,
+    pub(super) kinds: Vec<RunKind>,
     pub(super) lcd_frame: bool,
     pub(super) frame_wake: Option<std::sync::Arc<crate::live::Wake>>,
     pub(super) stand_in: wgpu::Texture,

@@ -235,15 +235,36 @@ impl Renderer {
             return;
         }
         let frame_pipeline = self.draw_pipeline(format, target);
-        pass.set_pipeline(frame_pipeline);
+        let lcd_pipeline = match &self.lcd {
+            variant::Lcd::Built(lcd) => Some(lcd),
+            _ => None,
+        };
+        let is_lcd_pass = lcd_pipeline.is_some_and(|lcd| std::ptr::eq(frame_pipeline, lcd));
         // The pinned pipelines draw the frame pass's runs of one kind (`variant::PINNED`), in paint order:
-        // only where the frame's own pipeline would draw (not a layer target, an additive layer or subpixel text).
-        let pinned = self.pinned.as_deref().filter(|p| p.iter().any(Option::is_some) && std::ptr::eq(frame_pipeline, &self.pipeline) && target.is_none() && format == self.format);
+        // allowed on both the plain and dual-source LCD frame pipelines (never a layer target, an additive
+        // layer or an extra format). Non-LCD runs emit `DualOut(c, vec4(c.a))` under `DUAL_ENTRY`, identical
+        // to `Blend::SourceOver`; only `RunKind::LcdGlyph` (and unrecognised kinds) route to `self.lcd`.
+        let pinned_enabled = can_use_pinned(
+            std::ptr::eq(frame_pipeline, &self.pipeline),
+            is_lcd_pass,
+            target.is_none(),
+            format == self.format,
+        );
+        let pinned = self.pinned.as_deref().and_then(|p| {
+            let ready = pinned_mask(p);
+            (pinned_enabled && ready.iter().any(|&on| on)).then_some((p, ready))
+        });
         // Frame-profile builds: `RUNE_PINNED=off` draws every span with the general shader, `all` splits every span
         // whatever its runs; the screen comparison runs both against the general build.
         #[cfg(feature = "frame-profile")]
         let pinned = pinned.filter(|_| pinned_forced() != Some(false));
-        let mut bound = frame_pipeline;
+        let pinned_slice = pinned.map(|(p, _)| p);
+        let pinned_ready = pinned.map(|(_, ready)| ready);
+        #[cfg(not(feature = "frame-profile"))]
+        let force_split = false;
+        #[cfg(feature = "frame-profile")]
+        let force_split = pinned_forced() == Some(true);
+        let mut bound: Option<&wgpu::RenderPipeline> = None;
         if let Some(properties) = &self.springs { pass.set_bind_group(1, &properties.group, &[]); }
         pass.set_vertex_buffer(0, self.instances.slice(..));
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
@@ -266,29 +287,29 @@ impl Renderer {
             };
             pass.set_bind_group(0, bind, &[]);
             let span = batch.start.max(range.start)..batch.end.min(range.end);
-            // A span whose kinds alternate (a chip behind each token, a terminal's cell backgrounds between its
-            // glyphs) draws in one call with the general shader: a draw and a pipeline switch per run cost more
-            // than the smaller shader saves.
-            #[cfg(not(feature = "frame-profile"))]
-            let split = pinned.filter(|_| few_runs(&self.kinds, span.clone()));
             #[cfg(feature = "frame-profile")]
-            let split = pinned.filter(|_| pinned_forced() == Some(true) || few_runs(&self.kinds, span.clone()));
-            #[cfg(feature = "frame-profile")]
-            PINNED_DRAWN[usize::from(split.is_some())].fetch_add(u64::from(span.end - span.start), std::sync::atomic::Ordering::Relaxed);
-            let Some(pinned) = split else {
-                if !std::ptr::eq(bound, frame_pipeline) { pass.set_pipeline(frame_pipeline); bound = frame_pipeline; }
-                pass.draw(0..4, span);
-                continue;
-            };
-            for run in kind_runs(&self.kinds, span) {
-                let kind = self.kinds[run.start as usize];
-                let pipeline = kind
-                    .and_then(|k| variant::PINNED.iter().position(|&p| p == k.as_u32()))
-                    .and_then(|at| pinned[at].as_ref())
-                    .unwrap_or(&self.pipeline);
-                if !std::ptr::eq(pipeline, bound) { pass.set_pipeline(pipeline); bound = pipeline; }
+            let span_len = span.end - span.start;
+            // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
+            // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
+            // per run cost more than the smaller shader saves.
+            #[cfg_attr(not(feature = "frame-profile"), allow(unused_variables))]
+            let is_split = emit_span_draws(&self.kinds, span, pinned_ready, is_lcd_pass, force_split, |run, slot| {
+                let pipeline = match (pinned_slice, slot) {
+                    (None, _) => frame_pipeline,
+                    (Some(p), RunPipeline::PinnedRect) => p.first().and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                    (Some(p), RunPipeline::PinnedShadow) => p.get(1).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                    (Some(p), RunPipeline::PinnedGlyph) => p.get(2).and_then(Option::as_ref).unwrap_or(&self.pipeline),
+                    (Some(_), RunPipeline::General) => &self.pipeline,
+                    (Some(_), RunPipeline::Lcd) => lcd_pipeline.unwrap_or(frame_pipeline),
+                };
+                if !bound.is_some_and(|b| std::ptr::eq(b, pipeline)) {
+                    pass.set_pipeline(pipeline);
+                    bound = Some(pipeline);
+                }
                 pass.draw(0..4, run);
-            }
+            });
+            #[cfg(feature = "frame-profile")]
+            PINNED_DRAWN[usize::from(is_split)].fetch_add(u64::from(span_len), std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -384,6 +405,198 @@ impl Renderer {
         let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps).with_opaque(load_is_opaque(&load));
         self.draw_layer_range(&mut active, self.format, 0..self.count, None, &mut |_, _| {});
     }
+}
+
+/// Most runs a span is split into (`few_pipeline_runs`), and fewest instances a run has on average.
+pub(super) const MAX_RUNS: usize = 64;
+pub(super) const MIN_RUN: usize = 8;
+
+/// Per-instance pipeline-selection key recorded during batching (`Renderer::batch`).
+///
+/// One byte per instance, matching the prior `Option<Kind>` footprint.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunKind {
+    /// `Kind::Rect` (`variant::PINNED[0]`).
+    Rect,
+    /// `Kind::Shadow` (`variant::PINNED[1]`).
+    Shadow,
+    /// `Kind::Glyph` leaving `lcd_cov.w == 0.0` (grayscale/filtered/rotated atlas masks and
+    /// non-RGB outline glyphs): safe on the single-source pinned glyph pipeline in an LCD frame.
+    GrayGlyph,
+    /// `Kind::Glyph` writing `lcd_cov` (`lcd_mask` or `OUTLINE_MODE_RGB` outline): requires the
+    /// dual-source LCD pipeline when `lcd_frame` is active; uses pinned glyph otherwise.
+    LcdGlyph,
+    /// Any other known non-glyph `Kind` (never writes `lcd_cov`): uses single-source `self.pipeline`.
+    Other,
+    /// Unrecognised / non-integer `params[1]`: conservatively routes to the pass's fallback pipeline
+    /// because `shader.wgsl`'s final `else` branch handles unrecognised kinds.
+    Unknown,
+}
+
+/// Logical pipeline selected for a contiguous draw run in the window frame pass.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunPipeline {
+    PinnedRect,
+    PinnedShadow,
+    PinnedGlyph,
+    General,
+    Lcd,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<RunKind>() == 1);
+    assert!(
+        variant::PINNED[0] == Kind::Rect.as_u32()
+            && variant::PINNED[1] == Kind::Shadow.as_u32()
+            && variant::PINNED[2] == Kind::Glyph.as_u32()
+    );
+};
+
+impl RunKind {
+    /// Classifies an instance for pinned vs dual-source pipeline dispatch.
+    ///
+    /// Every `Kind` variant is matched explicitly with no wildcard arm so adding a new primitive
+    /// kind requires stating whether it can write `lcd_cov`.
+    #[inline]
+    pub(super) fn of(instance: &Instance) -> Self {
+        match instance.kind() {
+            Some(Kind::Rect) => Self::Rect,
+            Some(Kind::Shadow) => Self::Shadow,
+            Some(Kind::Glyph) => {
+                if instance.is_lcd_glyph() { Self::LcdGlyph } else { Self::GrayGlyph }
+            }
+            Some(
+                Kind::Inset
+                | Kind::Gradient
+                | Kind::Segment
+                | Kind::Triangle
+                | Kind::Image
+                | Kind::Layer
+                | Kind::LayerEnd
+                | Kind::Dashed
+                | Kind::Radial
+                | Kind::Effect
+                | Kind::BackdropBlur,
+            ) => Self::Other,
+            None => Self::Unknown,
+        }
+    }
+
+    /// Maps this instance class to its pipeline slot for the active frame pass.
+    #[inline]
+    pub(super) const fn pipeline(self, pinned: [bool; 3], lcd_pass: bool) -> RunPipeline {
+        match self {
+            Self::Rect => if pinned[0] { RunPipeline::PinnedRect } else { RunPipeline::General },
+            Self::Shadow => if pinned[1] { RunPipeline::PinnedShadow } else { RunPipeline::General },
+            Self::GrayGlyph => if pinned[2] { RunPipeline::PinnedGlyph } else { RunPipeline::General },
+            Self::LcdGlyph => {
+                if lcd_pass {
+                    RunPipeline::Lcd
+                } else if pinned[2] {
+                    RunPipeline::PinnedGlyph
+                } else {
+                    RunPipeline::General
+                }
+            }
+            Self::Other => RunPipeline::General,
+            Self::Unknown => fallback_pipeline(lcd_pass),
+        }
+    }
+}
+
+#[inline]
+const fn fallback_pipeline(lcd_pass: bool) -> RunPipeline {
+    if lcd_pass { RunPipeline::Lcd } else { RunPipeline::General }
+}
+
+/// Whether the current pass may split spans across specialized `PINNED` pipelines.
+#[inline]
+pub(super) const fn can_use_pinned(
+    is_plain_frame: bool,
+    is_lcd_frame: bool,
+    is_window_target: bool,
+    same_format: bool,
+) -> bool {
+    (is_plain_frame || is_lcd_frame) && is_window_target && same_format
+}
+
+#[inline]
+fn pinned_mask(pinned: &[Option<wgpu::RenderPipeline>]) -> [bool; 3] {
+    [0, 1, 2].map(|i| pinned.get(i).and_then(Option::as_ref).is_some())
+}
+
+/// Whether `span` splits into few enough pipeline runs to draw them with the pinned pipelines:
+/// one run, or at most `MAX_RUNS` of `MIN_RUN` instances or more on average.
+fn few_pipeline_runs(
+    kinds: &[RunKind],
+    span: std::ops::Range<u32>,
+    pinned: [bool; 3],
+    lcd_pass: bool,
+) -> bool {
+    let len = span.len();
+    let runs = pipeline_runs(kinds, span, pinned, lcd_pass).take(MAX_RUNS + 1).count();
+    runs <= 1 || (runs <= MAX_RUNS && runs * MIN_RUN <= len)
+}
+
+/// Splits `span` into contiguous runs that resolve to the same [`RunPipeline`], preserving exact
+/// painter order. Out-of-bounds indices conservatively map to [`RunKind::Unknown`].
+pub(super) fn pipeline_runs(
+    kinds: &[RunKind],
+    span: std::ops::Range<u32>,
+    pinned: [bool; 3],
+    lcd_pass: bool,
+) -> impl Iterator<Item = (std::ops::Range<u32>, RunPipeline)> + '_ {
+    let mut at = span.start as usize;
+    let end = span.end as usize;
+    let slice = &kinds[..end.min(kinds.len())];
+    let oob = fallback_pipeline(lcd_pass);
+    std::iter::from_fn(move || {
+        if at >= end { return None; }
+        let start = at;
+        let Some(&first_kind) = slice.get(at) else {
+            at = end;
+            return Some((start as u32..end as u32, oob));
+        };
+        let first = first_kind.pipeline(pinned, lcd_pass);
+        let mut cur = at + 1;
+        while let Some(&k) = slice.get(cur) && k.pipeline(pinned, lcd_pass) == first {
+            cur += 1;
+        }
+        if cur == slice.len() && cur < end && first == oob {
+            cur = end;
+        }
+        at = cur;
+        Some((start as u32..cur as u32, first))
+    })
+}
+
+/// Visits the exact `(instance_range, pipeline_slot)` draws for `span` in painter order.
+/// Returns `true` when `span` was split into per-pipeline runs, `false` when drawn unsplit on
+/// the pass's fallback pipeline (or when `span` is empty).
+pub(super) fn emit_span_draws(
+    kinds: &[RunKind],
+    span: std::ops::Range<u32>,
+    pinned: Option<[bool; 3]>,
+    lcd_pass: bool,
+    force_split: bool,
+    mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
+) -> bool {
+    if span.is_empty() {
+        return false;
+    }
+    let Some(ready) = pinned
+        .filter(|r| r.iter().any(|&on| on))
+        .filter(|&r| force_split || few_pipeline_runs(kinds, span.clone(), r, lcd_pass))
+    else {
+        emit(span, fallback_pipeline(lcd_pass));
+        return false;
+    };
+    for (run, slot) in pipeline_runs(kinds, span, ready, lcd_pass) {
+        emit(run, slot);
+    }
+    true
 }
 
 /// Whether `load` initializes every destination pixel with opaque alpha (`>= 1.0`).

@@ -628,7 +628,7 @@ impl Renderer {
     fn batch(&mut self, instances: &[Instance]) {
         self.image_batches.clear();
         self.kinds.clear();
-        self.kinds.extend(instances.iter().map(Instance::kind));
+        self.kinds.extend(instances.iter().map(RunKind::of));
         let (mut start, mut bind) = (0, BatchBind::Image(0));
         let mut has_layers = false;
         self.effects.clear();
@@ -717,7 +717,7 @@ impl Renderer {
             rebatch |= held[start..end].iter().zip(&instances[start..end]).any(|(h, i)| {
                 h.params[1] != i.params[1]
                     || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
-                    || (i.kind() == Some(Kind::Glyph) && h.params[2] != i.params[2])
+                    || (i.kind() == Some(Kind::Glyph) && (h.params[2] != i.params[2] || h.is_lcd_glyph() != i.is_lcd_glyph()))
             });
             held[start..end].copy_from_slice(&instances[start..end]);
             let offset = (start * std::mem::size_of::<Instance>()) as u64;
@@ -748,11 +748,10 @@ impl Renderer {
         }
     }
 
-    /// Writes `span`, and says whether any of its instances' `params`, which pick their batch,
-    /// changed.
+    /// Writes `span`, and says whether any instance's `params` or glyph LCD mode changed.
     fn write_span(buffer: &wgpu::Buffer, held: &mut [Instance], staging: &Staging, instances: &[Instance], span: std::ops::Range<usize>) -> bool {
         let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);
-        let rebatch = held[span.clone()].iter().zip(&instances[span.clone()]).any(|(h, i)| params(h) != params(i));
+        let rebatch = held[span.clone()].iter().zip(&instances[span.clone()]).any(|(h, i)| params(h) != params(i) || h.is_lcd_glyph() != i.is_lcd_glyph());
         held[span.clone()].copy_from_slice(&instances[span.clone()]);
         let offset = (span.start * std::mem::size_of::<Instance>()) as u64;
         staging.write_buffer(buffer, offset, bytemuck::cast_slice(&instances[span]));

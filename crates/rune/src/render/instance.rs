@@ -582,6 +582,24 @@ impl Instance {
         })
     }
 
+    /// Whether this instance is a `Kind::Glyph` that writes `lcd_cov` under Windfoil's dual-source
+    /// subpixel shader (`outline.wgsl` `outline_rgb` / `lcd_mask`, `build.rs` `OUTLINE_BRANCH`).
+    ///
+    /// Non-LCD primitives and grayscale/filtered/rotated glyphs leave `lcd_cov.w == 0.0`, so
+    /// `DUAL_ENTRY` emits `DualOut(c, vec4(c.a))`, identical to `Blend::SourceOver`.
+    #[inline]
+    pub(crate) fn is_lcd_glyph(&self) -> bool {
+        if self.kind() != Some(Kind::Glyph) {
+            return false;
+        }
+        if self.radii[3] > 0.0 {
+            (self.border[3] + 0.5) as u32 == shader_consts::OUTLINE_MODE_RGB
+        } else {
+            let filtered = self.uv[2] > 0.0 || self.params[0] != 0.0;
+            self.radii[0] > shader_consts::FLAG_ON_THRESHOLD && !filtered
+        }
+    }
+
     /// Scales only the colour and opacity fields of this instance by `opacity`, leaving
     /// non-colour payloads (outline glyph records, wrapped-image placement rects, layer pivots,
     /// effect marks, wrap modes, etc.) untouched. Mirrors `crates/rune-gpu/src/springs.wgsl`.
