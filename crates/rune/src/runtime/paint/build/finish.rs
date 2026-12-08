@@ -457,7 +457,10 @@ impl RuntimeCore {
             if matches!(self.paint.node_image, paint_keep::NodeImage::Unkeepable) {
                 self.paint.fast.had_unkeepable_image = true;
             }
-            self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, effective_opacity }));
+            // Do not keep nodes inside an `El::rotate` layer: `Inh::turn` hashes a per-frame
+            // `turn_scratch` index (not its affine matrix), and `keep_copy` does not restore
+            // `unturned_drawn`. Mirrors `!opens_snap_layer && snap_layer == 0`.
+            self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, effective_opacity }));
     }
 
     #[inline(always)]
