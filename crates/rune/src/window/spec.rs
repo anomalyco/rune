@@ -568,8 +568,9 @@ impl<S: 'static> WindowSpec<S> {
         /// .frame_latency(1);
         /// ```
         frame_latency(frames: u32);
-        /// Opt into wide-color extended-range linear sRGB output on macOS (`Rgba16Float` with
-        /// `kCGColorSpaceExtendedLinearSRGB`), like [`App::wide_color`]. Off by default.
+        /// Opt into wide-color extended-range linear sRGB output (`Rgba16Float` with
+        /// `EXTENDED_SRGB_LINEAR` when advertised by the surface), like [`App::wide_color`]. Off
+        /// by default (standard 8-bit sRGB).
         wide_color(enabled: bool);
         /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
         /// `true`), like [`App::vsync`]. Ignored on iOS, Android, and the web.

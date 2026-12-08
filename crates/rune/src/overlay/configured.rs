@@ -417,9 +417,9 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.frame_latency = Some(latency.clamp(1, 2));
         self
     }
-    /// Opt into wide-color extended-range linear sRGB output on macOS (`Rgba16Float` with
-    /// `kCGColorSpaceExtendedLinearSRGB`), like [`App::wide_color`](crate::App::wide_color).
-    /// Off by default (standard 8-bit sRGB).
+    /// Opt into wide-color extended-range linear sRGB output (`Rgba16Float` with
+    /// `EXTENDED_SRGB_LINEAR` when advertised by the surface), like
+    /// [`App::wide_color`](crate::App::wide_color). Off by default (standard 8-bit sRGB).
     pub fn wide_color(mut self, enabled: bool) -> Self {
         self.wide_color = enabled;
         self
