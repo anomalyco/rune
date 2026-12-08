@@ -471,6 +471,26 @@ fn rejects_unclearable_textures_without_render_target() {
         plan_clear_texture(nv12, &ImageSubresourceRange::default()),
         Err(ClearTextureError::NoValidClearMode { .. })
     ));
+    assert!(matches!(
+        plan_clear_texture(
+            nv12,
+            &ImageSubresourceRange {
+                aspect: TextureAspect::Plane0,
+                ..Default::default()
+            }
+        ),
+        Err(ClearTextureError::NoValidClearMode { .. })
+    ));
+    assert!(matches!(
+        plan_clear_texture(
+            nv12,
+            &ImageSubresourceRange {
+                aspect: TextureAspect::Plane2,
+                ..Default::default()
+            }
+        ),
+        Err(ClearTextureError::MissingAspect { .. })
+    ));
 }
 
 #[test]

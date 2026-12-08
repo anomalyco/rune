@@ -160,10 +160,13 @@ impl fmt::Display for ClearTextureError {
 fn check_aspect(format: TextureFormat, aspect: TextureAspect) -> Result<ClearAspect, ClearTextureError> {
     let err = ClearTextureError::MissingAspect { format, aspect };
     if format.is_multi_planar_format() {
-        return format
-            .aspect_specific_format(aspect)
-            .map(|_| ClearAspect::Color)
-            .ok_or(err);
+        return match aspect {
+            TextureAspect::All => Ok(ClearAspect::Color),
+            _ => format
+                .aspect_specific_format(aspect)
+                .map(|_| ClearAspect::Color)
+                .ok_or(err),
+        };
     }
     if format.is_depth_stencil_format() {
         let has_depth = format.has_depth_aspect();
