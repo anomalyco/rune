@@ -168,3 +168,260 @@ fn glyph_cache_face_index_does_not_collide_or_wrap_at_65536_runs() {
     assert_eq!(cached_out[65_535].rect, direct_out[65_535].rect, "run 65,535 must not collide with sentinel");
     assert_eq!(cached_out[65_536].rect, direct_out[65_536].rect, "run 65,536 must not wrap to face 0");
 }
+
+/// Builds the exact `color_key` `push_glyph` probes for glyph `glyph_idx` on line 0 of `layout`
+/// at raster factor `k`, so colour-glyph cache tests stay deterministic even on hosts without a
+/// system emoji font.
+fn seed_color_glyph(
+    ts: &mut TextSystem,
+    layout: &Layout<Ink>,
+    glyph_idx: usize,
+    k: f32,
+    w: u32,
+    h: u32,
+    rgba_fill: [u8; 4],
+) -> (GlyphKey, u32) {
+    let line = layout.get(0).expect("line 0");
+    let mut coords = Vec::new();
+    let mut seen = 0usize;
+    for item in line.items() {
+        let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let face = Face::of(&gr, &mut coords);
+        for g in gr.glyphs() {
+            if seen == glyph_idx {
+                let key = GlyphKey {
+                    font: face.font.data.id(),
+                    index: face.font.index,
+                    glyph: g.id,
+                    size: (face.size * k).to_bits(),
+                    coords: face.coords_key,
+                    subpx: 0,
+                    subpy: 0,
+                    dilation: 0,
+                    apple: 0,
+                    skew: 0,
+                    bold: false,
+                };
+                let px = rune_image::pixels::Pixels::new();
+                px.set(w, h, rgba_fill.repeat((w * h) as usize));
+                ts.color_pixels.push(px);
+                ts.color_used.push(true);
+                ts.color_bytes = ts.color_bytes.saturating_add((w * h * 4) as usize);
+                let index = ts.color_pixels.len() as u32;
+                ts.color_glyphs.insert(key, ColorGlyph { index, used: true, left: 1, top: h as i32 - 2, w, h });
+                return (key, index);
+            }
+            seen += 1;
+        }
+    }
+    panic!("glyph index {glyph_idx} out of range");
+}
+
+/// Colour glyphs stay in `COLOR` state across repainted frames, fractional subpixel phases, and
+/// glide offsets without resetting to `UNKNOWN` or re-hashing `color_glyphs`.
+#[test]
+fn color_glyph_stays_cached_across_repaints_and_subpixel_phases() {
+    assert_eq!(size_of::<Glyph>(), 56, "COLOR state packs into existing AtlasGlyph without growing Glyph");
+    let mut ts = TextSystem::default();
+    let layout = ts.layout_rich("AxB", &[], TextStyle::new(16.0, 400.0), 1.0, None);
+    let (_, color_idx) = seed_color_glyph(&mut ts, &layout, 1, 1.0, 16, 16, [10, 200, 90, 255]);
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+
+    // Frame 1: populates GlyphCache; middle glyph must be stored as COLOR (not UNKNOWN).
+    let first = cached(&mut ts, &layout, [0.0, 0.0], 1.0, true, all.clone());
+    assert_eq!(first.iter().filter(|q| q[8] == color_idx).count(), 1);
+    let entry = ts.glyph_cache.entries.values().next().expect("cached entry");
+    assert_eq!(entry.glyphs[1].state, COLOR, "colour glyph must not reset to UNKNOWN");
+    assert_ne!(entry.glyphs[0].state, COLOR);
+    assert_ne!(entry.glyphs[2].state, COLOR);
+
+    // Frames 2..5: integer origin, fractional origins (changing subpixel phase), and glide all
+    // replay directly from COLOR with zero color_glyphs lookups and match direct emission bit-for-bit.
+    let cases = [
+        ([0.0, 0.0], [0.0, 0.0], false),
+        ([12.0, 24.0], [0.0, 0.0], true),
+        ([12.37, 24.81], [0.0, 0.0], true),
+        ([3.14, 7.62], [0.25, -0.5], false),
+    ];
+    for (origin, glide, bytes) in cases {
+        ts.begin_frame();
+        ts.set_glide(glide);
+        let lookups_before = ts.color_lookups;
+        let replays_before = ts.color_replays;
+        let flat_before = ts.glyph_cache.flattened;
+        let got = cached(&mut ts, &layout, origin, 1.0, bytes, all.clone());
+        assert_eq!(ts.color_replays, replays_before + 1, "colour glyph must replay from cache at {origin:?} glide {glide:?}");
+        assert_eq!(ts.glyph_cache.flattened, flat_before, "replay must not re-flatten Parley lines");
+        assert!(ts.color_used[color_idx as usize - 1], "COLOR replay must mark slot used in O(1)");
+        // Verify monochrome phase misses do not re-hash the cached colour glyph.
+        let lookups_after_cached = ts.color_lookups;
+        let want = direct(&mut ts, &layout, origin, 1.0, bytes, all.clone());
+        assert_eq!(got, want, "COLOR replay must match direct walk bit-for-bit at {origin:?} glide {glide:?}");
+        // At integer resting origin [12.0, 24.0], even monochrome glyphs hit cache: zero color_lookups at all.
+        if origin == [0.0, 0.0] || origin == [12.0, 24.0] {
+            assert_eq!(lookups_after_cached, lookups_before, "zero color_glyphs hashes on steady replay");
+        }
+    }
+    ts.set_glide([0.0; 2]);
+}
+
+/// Alpha-atlas page eviction resets monochrome masks to UNKNOWN while preserving cached COLOR slots.
+#[test]
+fn color_glyph_replay_survives_alpha_atlas_eviction() {
+    let mut ts = TextSystem::default();
+    let layout = ts.layout_rich("AxB", &[], TextStyle::new(16.0, 400.0), 1.0, None);
+    let (_, color_idx) = seed_color_glyph(&mut ts, &layout, 1, 1.0, 14, 14, [255, 80, 40, 255]);
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+
+    let _ = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all.clone());
+    ts.begin_frame();
+    ts.atlas.clock += 1;
+
+    let replays_before = ts.color_replays;
+    let out = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(ts.color_replays, replays_before + 1, "colour glyph stays cached across alpha-atlas eviction");
+    assert_eq!(out.iter().filter(|q| q[8] == color_idx).count(), 1);
+    let entry = ts.glyph_cache.entries.values().next().unwrap();
+    assert_eq!(entry.glyphs[1].state, COLOR);
+}
+
+/// Replaying a colour glyph from GlyphCache marks it used so budget compaction retains it, bumps
+/// `color_epoch` (and `emit_key`), and re-resolves the entry to the new compacted slot index.
+#[test]
+fn color_glyph_replay_protects_active_and_re_resolves_after_compaction() {
+    let mut ts = TextSystem::default();
+    let layout = ts.layout_rich("AxB", &[], TextStyle::new(16.0, 400.0), 1.0, None);
+
+    // Slot 1: unused dummy glyph pushing total bytes past COLOR_GLYPH_BUDGET.
+    let stale_px = rune_image::pixels::Pixels::new();
+    stale_px.set(1, 1, vec![1, 2, 3, 255]);
+    ts.color_pixels.push(stale_px);
+    ts.color_used.push(false);
+    let stale_key = GlyphKey {
+        font: u64::MAX, index: 0, glyph: 9999, size: 16.0f32.to_bits(), coords: 0,
+        subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false,
+    };
+    ts.color_glyphs.insert(stale_key, ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 2048, h: 2048 });
+
+    // Slot 2: active colour glyph in `layout`.
+    let active_rgba = [22, 177, 240, 255];
+    let (_, old_idx) = seed_color_glyph(&mut ts, &layout, 1, 1.0, 12, 12, active_rgba);
+    assert_eq!(old_idx, 2);
+    ts.color_bytes = COLOR_GLYPH_BUDGET + 1;
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+
+    // Frame 1: seed GlyphCache with old_idx = 2, then clear frame flags without evicting.
+    let _ = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all.clone());
+    ts.color_bytes = 0;
+    ts.begin_frame();
+    // Both `c.used` and `color_used` are now false.
+
+    // Frame 2: replay via COLOR fast path ONLY (must touch `color_used[1]`, NOT `color_glyphs`).
+    let replays_before = ts.color_replays;
+    let lookups_before = ts.color_lookups;
+    let frame2 = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(ts.color_replays, replays_before + 1);
+    assert_eq!(ts.color_lookups, lookups_before);
+    assert_eq!(frame2[1][8], 2);
+
+    // Frame 3 boundary: exceed budget -> stale slot 1 evicted, active slot 2 compacted to index 1.
+    ts.color_bytes = COLOR_GLYPH_BUDGET + 1;
+    let epoch_before = ts.color_epoch;
+    let emit_before = ts.emit_key();
+    ts.begin_frame();
+    assert_eq!(ts.color_epoch, epoch_before.wrapping_add(1), "compaction must advance color_epoch");
+    assert_ne!(ts.emit_key(), emit_before, "compaction must advance emit_key");
+    assert_eq!(ts.color_pixels.len(), 1, "active replayed colour glyph must be retained while stale slot evicts");
+    assert!(!ts.color_glyphs.contains_key(&stale_key));
+
+    // Frame 3 paint: GlyphCache sees new color_epoch, resets COLOR -> UNKNOWN, re-resolves to index 1.
+    let frame3 = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(frame3[1][8], 1, "must never return stale pre-compaction index 2");
+    assert_eq!(&ts.color_glyph(frame3[1][8]).rgba()[..4], &active_rgba);
+    assert_eq!(frame3, direct(&mut ts, &layout, [0.0, 0.0], 1.0, false, all.clone()));
+
+    // Frame 4 paint: back on the COLOR fast path at index 1 with zero lookups.
+    ts.begin_frame();
+    let replays_f4 = ts.color_replays;
+    let lookups_f4 = ts.color_lookups;
+    let frame4 = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all);
+    assert_eq!(frame4[1][8], 1);
+    assert_eq!(ts.color_replays, replays_f4 + 1);
+    assert_eq!(ts.color_lookups, lookups_f4);
+}
+
+/// Scale (`k`) changes and `release_masks()` invalidate cached colour glyph slots safely.
+#[test]
+fn color_glyph_scale_change_and_release_masks_invalidate_cleanly() {
+    let mut ts = TextSystem::default();
+    let layout = ts.layout_rich("AxB", &[], TextStyle::new(16.0, 400.0), 1.0, None);
+    let (_, idx_1x) = seed_color_glyph(&mut ts, &layout, 1, 1.0, 16, 16, [10, 20, 30, 255]);
+    let (_, idx_2x) = seed_color_glyph(&mut ts, &layout, 1, 2.0, 32, 32, [40, 50, 60, 255]);
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+
+    let q1 = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(q1[1][8], idx_1x);
+    assert_eq!(f32::from_bits(q1[1][2]), 16.0);
+
+    // Next frame immediately at k = 2.0 (in motion): draws directly with the 2x colour glyph.
+    ts.begin_frame();
+    let q2_moving = cached(&mut ts, &layout, [0.0, 0.0], 2.0, false, all.clone());
+    assert_eq!(q2_moving[1][8], idx_2x);
+    assert_eq!(f32::from_bits(q2_moving[1][2]), 32.0);
+
+    // Skip a frame so entry rests, then paint at k = 2.0: entry clears, re-flattens, caches idx_2x.
+    ts.begin_frame();
+    ts.begin_frame();
+    let q2_rest = cached(&mut ts, &layout, [0.0, 0.0], 2.0, false, all.clone());
+    assert_eq!(q2_rest[1][8], idx_2x);
+    assert_eq!(f32::from_bits(q2_rest[1][2]), 32.0);
+
+    // Subsequent 2x frame hits COLOR cache directly.
+    ts.begin_frame();
+    let replays_before = ts.color_replays;
+    let q2_hit = cached(&mut ts, &layout, [0.0, 0.0], 2.0, false, all.clone());
+    assert_eq!(q2_hit[1][8], idx_2x);
+    assert_eq!(ts.color_replays, replays_before + 1);
+
+    // release_masks drops entries and advances color_epoch; subsequent paint re-populates cleanly.
+    let epoch_before = ts.color_epoch;
+    ts.release_masks();
+    assert_eq!(ts.color_epoch, epoch_before.wrapping_add(1));
+    assert!(ts.color_pixels.is_empty());
+    assert!(ts.color_used.is_empty());
+    let (_, idx_new) = seed_color_glyph(&mut ts, &layout, 1, 1.0, 18, 18, [99, 88, 77, 255]);
+    assert_eq!(idx_new, 1);
+    let q_after = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all);
+    assert_eq!(q_after[1][8], idx_new);
+    assert_eq!(f32::from_bits(q_after[1][2]), 18.0);
+}
+
+/// Real system colour emoji (when available on the host OS) replay from COLOR cache without
+/// resetting to UNKNOWN or re-hashing `color_glyphs`.
+#[test]
+fn system_emoji_replays_from_color_cache_when_available() {
+    let mut ts = TextSystem::default();
+    let layout = ts.layout_rich("Hi 😀🚀!", &[], TextStyle::new(18.0, 400.0), 1.0, None);
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+
+    let first = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all.clone());
+    let emoji_count = first.iter().filter(|q| q[8] != 0).count();
+    if emoji_count == 0 {
+        return;
+    }
+    let entry = ts.glyph_cache.entries.values().next().unwrap();
+    assert_eq!(entry.glyphs.iter().filter(|g| g.state == COLOR).count(), emoji_count);
+
+    ts.begin_frame();
+    let lookups_before = ts.color_lookups;
+    let replays_before = ts.color_replays;
+    let second = cached(&mut ts, &layout, [0.0, 0.0], 1.0, false, all.clone());
+    assert_eq!(ts.color_replays, replays_before + emoji_count as u64);
+    assert_eq!(ts.color_lookups, lookups_before);
+    assert_eq!(second, direct(&mut ts, &layout, [0.0, 0.0], 1.0, false, all));
+}

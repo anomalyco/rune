@@ -285,10 +285,13 @@ impl TextSystem {
                 let _glyph_atlas = crate::profile::TextStageScope::enter(crate::profile::TextStage::GlyphAtlas);
                 // Colour glyphs sit on whole pixels and ignore emboldening and obliques.
                 let color_key = GlyphKey { subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false, ..key };
+                #[cfg(test)]
+                { self.color_lookups += 1; }
                 if let Some(c) = self.color_glyphs.get_mut(&color_key) {
                     c.used = true;
+                    let c = *c;
                     out.push(c.quad(gx, gy, glide, ink, byte));
-                    return Placed::Other;
+                    return Placed::Color(c);
                 }
                 let landed = |placed: Rasterized, out: &mut Vec<GlyphQuad>| match placed {
                     Rasterized::Placed(a) => {
@@ -311,8 +314,9 @@ impl TextSystem {
                 let has_bitmap = has_table(b"CBDT") || has_table(b"sbix");
                 let color_font = has_colr || has_bitmap;
                 if color_font && let Some((pixels, at)) = self.cached_color(&color_key, face) {
-                    out.push(self.add_color_glyph(color_key, face, pixels, at).quad(gx, gy, glide, ink, byte));
-                    return Placed::Other;
+                    let c = self.add_color_glyph(color_key, face, pixels, at);
+                    out.push(c.quad(gx, gy, glide, ink, byte));
+                    return Placed::Color(c);
                 }
                 // COLR v1 / v0 first, then embedded colour bitmaps (`sbix` / `CBDT`), and last
                 // an embedded `sbix` image only the platform's text system decodes (iOS's `emjc`
@@ -327,8 +331,9 @@ impl TextSystem {
                     has_bitmap.then(|| crate::raster::color_glyph::platform(&mut self.color_faces, font, &font_ref, glyph, font_size)).flatten()
                 });
                 if let Some((pixels, at)) = color_image {
-                    out.push(self.add_color_glyph(color_key, face, pixels, at).quad(gx, gy, glide, ink, byte));
-                    return Placed::Other;
+                    let c = self.add_color_glyph(color_key, face, pixels, at);
+                    out.push(c.quad(gx, gy, glide, ink, byte));
+                    return Placed::Color(c);
                 }
                 // Windfoil masks place their own entries (GPU-filled ones are queued, not uploaded).
                 if windfoil {
@@ -397,6 +402,7 @@ impl TextSystem {
         self.note_mask_font(face);
         self.color_bytes = self.color_bytes.saturating_add((at.width as usize) * (at.height as usize) * 4);
         self.color_pixels.push(pixels);
+        self.color_used.push(true);
         self.color_placed += 1;
         let index = self.color_pixels.len() as u32;
         let c = ColorGlyph { index, used: true, left: at.left, top: at.top, w: at.width, h: at.height };
@@ -438,6 +444,7 @@ impl TextSystem {
             let pixels = rune_image::pixels::Pixels::new();
             pixels.set(image.w, image.h, image.data);
             self.color_pixels.push(pixels);
+            self.color_used.push(true);
             self.color_placed += 1;
             let c = ColorGlyph { index: self.color_pixels.len() as u32, used: true, left: image.left, top: image.top, w: image.w, h: image.h };
             self.color_glyphs.insert(key, c);
@@ -487,11 +494,12 @@ pub(crate) fn place(at: [f32; 2], ppem: f32, glide: [f32; 2], skia: bool) -> ([f
     ([fx, fy], [subpx, (y - fy * n) as u8])
 }
 
-/// What [`TextSystem::push_glyph`] drew: an atlas mask or nothing at an x and y phase, which a
-/// later frame can replay at those phases, or a quad it must ask for again.
+/// What [`TextSystem::push_glyph`] drew: an atlas mask or nothing at an x and y phase, a colour
+/// glyph slot valid while `TextSystem::color_epoch` holds, or a quad it must ask for again.
 pub(crate) enum Placed {
     Atlas(AtlasGlyph, [u8; 2]),
     Empty([u8; 2]),
+    Color(ColorGlyph),
     Other,
 }
 

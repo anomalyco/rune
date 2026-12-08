@@ -714,3 +714,149 @@ fn trim_unused_evicts_unshown_keeps_dropped_shown_deferred_and_row_height() {
     assert!(atlas.slots.capacity() < peak_cap, "sparse slot table shrinks");
     drop(unshown);
 }
+
+#[test]
+fn static_rgba_fast_path_skips_frame_lock_and_probes_once() {
+    let mut atlas = ImageAtlas::default();
+    let owned = Pixels::new();
+    owned.set(24, 24, [12, 34, 56, 255].repeat(24 * 24));
+    let shared = Pixels::from_shared(16, 16, std::sync::Arc::from([90, 80, 70, 255].repeat(16 * 16)));
+
+    let first_owned = atlas.place(&owned, [24.0, 24.0]).expect("initial place");
+    let first_shared = atlas.place(&shared, [16.0, 16.0]).expect("initial shared place");
+    assert_eq!(atlas.frame_locks, 2);
+    let copies_after_first = atlas.copies;
+
+    // Repeated draws in the same frame and across end_frame take the unlocked single-probe path,
+    // independent of drawn size (static RGBA has no mip chain).
+    for (frame, drawn) in [[24.0, 24.0], [12.0, 12.0], [48.0, 48.0]].into_iter().enumerate() {
+        if frame > 0 {
+            atlas.end_frame();
+        }
+        let locks = atlas.frame_locks;
+        let probes = atlas.slots.probes();
+        let got = atlas.place(&owned, drawn).expect("fast-path hit");
+        assert_eq!(got, first_owned);
+        assert_eq!(atlas.frame_locks, locks, "fast path must not lock Pixels::frame");
+        assert_eq!(atlas.slots.probes(), probes + 1, "fast path must probe slots once");
+        assert_eq!(atlas.last_lock_hold, std::time::Duration::ZERO);
+        assert_eq!(atlas.copies, copies_after_first, "fast path must not re-copy pixels");
+
+        let probes_s = atlas.slots.probes();
+        let (got_s, next_s, held_s) = atlas
+            .place_at_filtered_held(&shared, [8.0, 8.0], None, ImageFilter::Linear)
+            .expect("shared fast-path hit");
+        assert_eq!(got_s, first_shared);
+        assert_eq!(next_s, None);
+        assert_eq!(atlas.frame_locks, locks, "shared fast path must not lock Pixels::frame");
+        assert_eq!(atlas.slots.probes(), probes_s + 1, "shared fast path must probe slots once");
+        assert!(atlas.can_hold(&held_s.expect("held token")));
+    }
+
+    // Fast path touched both slots this frame, so end_frame + rest retain them.
+    atlas.end_frame();
+    atlas.rest();
+    assert!(atlas.has_slot(&owned, 0), "touched fast-path slot must survive rest()");
+    assert!(atlas.has_slot(&shared, 0), "touched shared fast-path slot must survive rest()");
+}
+
+#[test]
+fn static_rgba_fast_path_invalidates_on_eviction_mutation_resize_gamut_and_relocate() {
+    for backing in [Backing::Cpu, Backing::Gpu] {
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(backing);
+        let px = Pixels::new();
+        px.set(16, 16, [1, 2, 3, 255].repeat(16 * 16));
+
+        let p0 = atlas.place(&px, [16.0, 16.0]).expect("initial");
+        assert_eq!(p0.gamut, crate::ColorGamut::Srgb);
+        assert_eq!(atlas.frame_locks, 1);
+
+        // Drain initial uploads and confirm fast-path replay queues no new writes in Gpu mode.
+        let mut drained = 0usize;
+        atlas.drain_page_uploads(p0.page, false, |_, _, _, _, _| drained += 1);
+        assert!(drained > 0);
+        atlas.end_frame();
+        let p0_hit = atlas.place(&px, [16.0, 16.0]).expect("hit");
+        assert_eq!(p0_hit, p0);
+        assert_eq!(atlas.frame_locks, 1);
+        let mut replay_uploads = 0usize;
+        atlas.drain_page_uploads(p0.page, false, |_, _, _, _, _| replay_uploads += 1);
+        assert_eq!(replay_uploads, 0, "backing {backing:?}: fast-path hit must queue zero uploads");
+
+        // 1. Same-size Pixels::set bumps generation -> locks once, re-uploads, then resumes fast path.
+        let copies = atlas.copies;
+        px.set(16, 16, [9, 8, 7, 255].repeat(16 * 16));
+        let p1 = atlas.place(&px, [16.0, 16.0]).expect("after set");
+        assert_eq!(atlas.frame_locks, 2);
+        assert_eq!(atlas.copies, copies + 1);
+        assert_eq!(atlas.place(&px, [16.0, 16.0]).unwrap(), p1);
+        assert_eq!(atlas.frame_locks, 2);
+
+        // 2. Partial update_rects bumps generation -> locks once and re-uploads dirty rect.
+        let copies = atlas.copies;
+        px.update_rects(16, 16, &[4, 5, 6, 255].repeat(16 * 16), &[[0, 0, 4, 4]]);
+        let p2 = atlas.place(&px, [16.0, 16.0]).expect("after update_rects");
+        assert_eq!(atlas.frame_locks, 3);
+        assert_eq!(atlas.copies, copies + 1);
+        assert_eq!(atlas.place(&px, [16.0, 16.0]).unwrap(), p2);
+        assert_eq!(atlas.frame_locks, 3);
+
+        // 3. Gamut change bumps generation -> updates stored gamut and fast path returns DisplayP3.
+        px.set_gamut(16, 16, [7, 7, 7, 255].repeat(16 * 16), crate::ColorGamut::DisplayP3);
+        let p3 = atlas.place(&px, [16.0, 16.0]).expect("after gamut change");
+        assert_eq!(p3.gamut, crate::ColorGamut::DisplayP3);
+        assert_eq!(atlas.frame_locks, 4);
+        let p3_hit = atlas.place(&px, [16.0, 16.0]).expect("gamut fast-path hit");
+        assert_eq!(p3_hit.gamut, crate::ColorGamut::DisplayP3);
+        assert_eq!(atlas.frame_locks, 4);
+
+        // 4. Resize bumps generation -> allocates new dimensions and never returns stale 16x16 rect.
+        px.set(32, 20, [5, 5, 5, 255].repeat(32 * 20));
+        let p4 = atlas.place(&px, [32.0, 20.0]).expect("after resize");
+        assert_eq!([p4.rect[2], p4.rect[3]], [32, 20]);
+        assert_eq!(p4.gamut, crate::ColorGamut::Srgb);
+        assert_eq!(atlas.frame_locks, 5);
+        assert_eq!(atlas.place(&px, [32.0, 20.0]).unwrap(), p4);
+        assert_eq!(atlas.frame_locks, 5);
+
+        // 5. Pending overflow relocation bypasses fast path so slot can move/clear flag.
+        atlas.end_frame();
+        atlas.slots.get_mut(&(px.id, 0)).unwrap().relocate = true;
+        let _ = atlas.place(&px, [32.0, 20.0]).expect("after relocate");
+        assert_eq!(atlas.frame_locks, 6);
+        assert!(!atlas.slots.get(&(px.id, 0)).unwrap().relocate);
+
+        // 6. Eviction via rest() after an unshown frame forces clean re-upload.
+        atlas.end_frame();
+        atlas.end_frame();
+        atlas.rest();
+        assert!(!atlas.has_slot(&px, 0));
+        let copies = atlas.copies;
+        let _ = atlas.place(&px, [32.0, 20.0]).expect("after eviction");
+        assert_eq!(atlas.frame_locks, 7);
+        assert_eq!(atlas.copies, copies + 1);
+
+        // 7. Atlas clear() forces clean re-upload.
+        atlas.clear();
+        let copies = atlas.copies;
+        let _ = atlas.place(&px, [32.0, 20.0]).expect("after clear");
+        assert_eq!(atlas.frame_locks, 8);
+        assert_eq!(atlas.copies, copies + 1);
+
+        // 8. Transitioning Rgba -> Mips bumps generation and disables static_rgba fast path.
+        let mips = crate::mip_chain(32, 32, &[11, 22, 33, 255].repeat(32 * 32)).unwrap().mips;
+        px.store_mips(Arc::new(crate::Decoded { mips, motion: None, intrinsic: None, gamut: crate::ColorGamut::Srgb }));
+        let p_mip = atlas.place(&px, [32.0, 32.0]).expect("after store_mips");
+        assert!(p_mip.premultiplied, "Mips placement must report premultiplied=true");
+        assert_eq!(atlas.frame_locks, 9);
+        let p_mip_small = atlas.place(&px, [8.0, 8.0]).expect("downsampled mip");
+        assert_eq!([p_mip_small.rect[2], p_mip_small.rect[3]], [8, 8], "Mips must still select downsampled mip level");
+        assert_eq!(atlas.frame_locks, 10);
+
+        // 9. Clearing Pixels to empty bumps generation -> returns None (never stale rect).
+        px.set(0, 0, Vec::new());
+        assert_eq!(atlas.place(&px, [32.0, 32.0]), None);
+        assert_eq!(atlas.frame_locks, 11);
+    }
+}

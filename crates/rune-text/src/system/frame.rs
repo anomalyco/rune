@@ -29,6 +29,8 @@ impl TextSystem {
         self.color_glyphs = GlyphMap::default();
         self.color_faces = Default::default();
         self.color_pixels = Vec::new();
+        self.color_used = Vec::new();
+        self.color_epoch = self.color_epoch.wrapping_add(1);
         self.color_bytes = 0;
         self.color_icons.release_images();
         self.animated_icons.release_slots();
@@ -51,7 +53,10 @@ impl TextSystem {
         self.glyph_effect = None;
         if self.color_bytes > COLOR_GLYPH_BUDGET {
             let before = self.color_glyphs.len();
-            self.color_glyphs.retain(|_, c| c.used);
+            let used = &self.color_used;
+            self.color_glyphs.retain(|_, c| {
+                c.used || (c.index as usize).checked_sub(1).and_then(|i| used.get(i).copied()).unwrap_or(false)
+            });
             if self.color_glyphs.len() != before {
                 // Only retire scales unused in the last frame. Clearing active emoji
                 // would rerasterize the entire visible working set every frame once
@@ -63,9 +68,13 @@ impl TextSystem {
                     c.index = self.color_pixels.len() as u32;
                     self.color_bytes += c.w as usize * c.h as usize * 4;
                 }
+                self.color_used.clear();
+                self.color_used.resize(self.color_pixels.len(), false);
+                self.color_epoch = self.color_epoch.wrapping_add(1);
             }
         }
         for c in self.color_glyphs.values_mut() { c.used = false; }
+        self.color_used.fill(false);
         self.color_icons.begin_frame();
         self.animated_icons.begin_frame();
         wake

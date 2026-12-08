@@ -374,6 +374,7 @@ impl TextSystem {
         self.apple.trim();
         shrink_map(&mut self.color_glyphs, 16);
         shrink_vec(&mut self.color_pixels, 16);
+        shrink_vec(&mut self.color_used, 16);
         self.color_icons.trim();
         self.glyph_cache.drop_orphans();
         crate::measure::rest();
