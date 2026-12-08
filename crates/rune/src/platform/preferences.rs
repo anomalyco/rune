@@ -543,11 +543,15 @@ pub(crate) fn read_increased_contrast_fallback() -> bool {
 }
 
 #[cfg(target_os = "ios")]
+#[link(name = "UIKit", kind = "framework")]
+unsafe extern "C" {
+    fn UIAccessibilityIsReduceMotionEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityDarkerSystemColorsEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityIsReduceTransparencyEnabled() -> objc2::runtime::Bool;
+}
+
+#[cfg(target_os = "ios")]
 pub(crate) fn reduced_motion() -> bool {
-    #[link(name = "UIKit", kind = "framework")]
-    unsafe extern "C" {
-        fn UIAccessibilityIsReduceMotionEnabled() -> objc2::runtime::Bool;
-    }
     // SAFETY: `UIAccessibilityIsReduceMotionEnabled` is a standard UIKit C function taking no arguments.
     unsafe { UIAccessibilityIsReduceMotionEnabled().as_bool() }
 }
@@ -560,12 +564,12 @@ pub(crate) fn increased_contrast_preset() -> bool {
     std::env::var_os("RUNE_INCREASE_CONTRAST").is_some_and(|v| v == "1")
 }
 
-/// Whether the system asks apps for more contrast: macOS's Increase Contrast (Accessibility >
+/// Whether the system asks apps for more contrast: macOS/iOS Increase Contrast (Accessibility >
 /// Display), a Windows contrast theme, or Linux's XDG desktop portal `org.freedesktop.appearance`
 /// `contrast` setting (falling back to GNOME's `high-contrast` GSettings key when the portal
 /// does not answer). `RUNE_INCREASE_CONTRAST=1` reports it on, for captures and checks, without
-/// turning it on for the whole machine. Read as [`reduced_motion`] is, on macOS again when the
-/// display options change (`a11y/macos.rs`), and on Linux on redraws requested by the portal.
+/// turning it on for the whole machine. Read as [`reduced_motion`] is, on macOS/iOS again when
+/// display options change (`a11y/macos.rs`, `ios/view/lifecycle.rs`), and on Linux portal redraws.
 ///
 /// Reuses an already-sampled `contrast().is_some()` on Windows so callers that read both avoid
 /// querying `SPI_GETHIGHCONTRAST` twice and always see a consistent pair.
@@ -602,7 +606,13 @@ pub(crate) fn increased_contrast_with(has_contrast: bool) -> bool {
             redraw_fallback_windows,
         )
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = has_contrast;
+        // SAFETY: `UIAccessibilityDarkerSystemColorsEnabled` is a standard UIKit C function taking no arguments.
+        unsafe { UIAccessibilityDarkerSystemColorsEnabled().as_bool() }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
     {
         let _ = has_contrast;
         false
@@ -635,12 +645,12 @@ fn read_windows_reduced_transparency() -> bool {
     windows_enable_transparency_is_reduced(val)
 }
 
-/// Whether the system asks apps to reduce transparency: macOS's Reduce Transparency
+/// Whether the system asks apps to reduce transparency: macOS/iOS Reduce Transparency
 /// (Accessibility > Display), or Windows' Transparency effects turned off (Personalization >
 /// Colors / Accessibility > Visual effects). `RUNE_REDUCE_TRANSPARENCY=1` reports it on, for
 /// captures and checks, without turning it on for the whole machine. Read at window/overlay
-/// creation, on focus changes, and on live system-setting notifications (`a11y/macos.rs`,
-/// `a11y/windows.rs`, and Windows' material policy watcher).
+/// creation, on focus/foreground changes, and on live notifications (`a11y/macos.rs`,
+/// `ios/view/lifecycle.rs`, `a11y/windows.rs`, and Windows' material policy watcher).
 pub(crate) fn reduced_transparency() -> bool {
     #[cfg(test)]
     if let Some(v) = test_overrides::reduced_transparency() { return v; }
@@ -658,7 +668,12 @@ pub(crate) fn reduced_transparency() -> bool {
     }
     #[cfg(target_os = "windows")]
     { read_windows_reduced_transparency() }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `UIAccessibilityIsReduceTransparencyEnabled` is a standard UIKit C function taking no arguments.
+        unsafe { UIAccessibilityIsReduceTransparencyEnabled().as_bool() }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
     { false }
 }
 

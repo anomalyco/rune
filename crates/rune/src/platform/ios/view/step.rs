@@ -332,6 +332,8 @@ unsafe fn run_event(
                 Effect::SetDark(dark) => inner.app.set_dark(dark),
                 Effect::SetAccent(accent) => inner.app.set_accent(accent),
                 Effect::SetReduceMotion(reduced) => inner.app.set_reduced_motion(reduced),
+                Effect::SetIncreasedContrast(on) => inner.app.set_increased_contrast(on),
+                Effect::SetReducedTransparency(reduced) => inner.app.set_reduced_transparency(reduced),
                 Effect::SetTextScale(scale) => inner.app.set_text_scale(scale),
                 Effect::SetSafeArea(insets) => inner.app.set_safe_area(insets),
                 Effect::SetKeyboardInset(points) => inner.app.set_keyboard_inset(points),

@@ -456,6 +456,8 @@ impl<S: 'static> LayerHost<S> {
             core.last_system_text_scale = text_scale;
             rt.set_system_text_scale(text_scale);
             rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+            rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
+            rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
             rt.set_system_accent(crate::system_accent());
             crate::platform::text_scale::follow_waker(text_scale_wake);
         }
