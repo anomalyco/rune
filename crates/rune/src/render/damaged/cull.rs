@@ -376,6 +376,17 @@ pub(super) fn rect_to_u32(r: &[i32; 4]) -> [u32; 4] {
     [r[0] as u32, r[1] as u32, (r[2] - r[0]) as u32, (r[3] - r[1]) as u32]
 }
 
+/// Converts `[x, y, width, height]` (`u32`) to half-open `[x0, y0, x1, y1)` (`i32`) without overflow.
+#[inline]
+pub(super) fn u32_rect_to_i32([x, y, w, h]: [u32; 4]) -> [i32; 4] {
+    [
+        x.min(i32::MAX as u32) as i32,
+        y.min(i32::MAX as u32) as i32,
+        x.saturating_add(w).min(i32::MAX as u32) as i32,
+        y.saturating_add(h).min(i32::MAX as u32) as i32,
+    ]
+}
+
 /// Populates `runs` (one inner `Vec` per rectangle in `rects`, recycling excess inner buffers in
 /// `spare`) with the unit ranges reaching each rectangle, a pixel wider still, plus any unit
 /// holding one of `always` (ascending). Returns whether any emitted run contains a `Kind::Layer`.
@@ -399,17 +410,23 @@ pub(super) fn cull_runs_into(
     }
     for (r, rect_runs) in rects.iter().zip(runs.iter_mut()) {
         rect_runs.clear();
+        let mut gap_barrier = false;
         for (unit, b) in units {
             let reaches = !rect_empty(b) && b[0] - 1 < r[2] && r[0] < b[2] + 1 && b[1] - 1 < r[3] && r[1] < b[3] + 1;
             if !reaches && !holds(unit) {
+                if matches!(instances[unit.start as usize].kind(), Some(Kind::Layer | Kind::BackdropBlur | Kind::Effect)) {
+                    gap_barrier = true;
+                }
                 continue;
             }
-            // A short gap is drawn through: what's in it doesn't reach the rectangle, and one
-            // draw costs less than two.
+            // A short gap of plain instances is drawn through: what's in it doesn't reach the
+            // rectangle, and one draw costs less than two. Never bridge across a skipped layer,
+            // backdrop blur, or effect slot (which would force `layers_reached` / pass splits).
             match rect_runs.last_mut() {
-                Some(run) if unit.start - run.end <= 16 => run.end = unit.end,
+                Some(run) if !gap_barrier && unit.start - run.end <= 16 => run.end = unit.end,
                 _ => rect_runs.push(unit.clone()),
             }
+            gap_barrier = false;
         }
     }
     units

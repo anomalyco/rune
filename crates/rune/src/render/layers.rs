@@ -64,7 +64,7 @@ pub(super) struct Layers {
     pub blur: Option<layer_blur::Pipeline>,
     pub(super) element_shaders: Option<element_shader::Cache>,
     pub(super) pending_shaders: Vec<element_shader::ElementShaderDraw>,
-    viewport: (u32, u32),
+    pub(super) viewport: (u32, u32),
     page_bindings: PageBindings,
     allocations: u64,
     /// The atlas and outline texture generation: every target's base bind group names the
@@ -79,6 +79,8 @@ pub(super) struct Layers {
     /// True once a caller explicitly registers `FORMAT` (`Rgba16Float`) via `add_format` or
     /// `set_format` (distinct from internal isolated-layer pipeline registration).
     pub(super) explicit_layer_format_target: bool,
+    /// Prepared non-in-place layer hazards for spatial GPU partial-damage checks.
+    pub(super) hazards: super::damaged::LayerHazards,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
     #[cfg(test)]
     peak: u64,
@@ -177,6 +179,7 @@ impl Default for Layers {
             frame_stamp: 0,
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
             explicit_layer_format_target: false,
+            hazards: super::damaged::LayerHazards::default(),
             #[cfg(test)]
             peak: 0,
             #[cfg(test)]
@@ -450,6 +453,7 @@ impl Renderer {
         });
         self.layers.cache_render_pending.store(pending_cache, std::sync::atomic::Ordering::Relaxed);
         self.layers.record_pages(instances);
+        self.layers.record_hazards(instances);
         self.refresh_layer_bindings(device);
         if before > 0 || !self.layers.plan.is_empty() { self.position_layer_surfaces(queue); }
     }
