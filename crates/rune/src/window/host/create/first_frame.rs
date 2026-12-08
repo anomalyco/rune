@@ -25,6 +25,11 @@ impl Host {
                     pacing.set_focused(focused);
                 }
             }
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            {
+                self.pacing_config.focused = focused;
+                w.set_frame_cap(self.pacing_config.frame_cap());
+            }
             if focused {
                 self.app.window_focus(true);
             }

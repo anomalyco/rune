@@ -111,7 +111,7 @@ pub(in crate::window) struct Host {
     pub(in crate::window) frame_presented: crate::frame::presented::FramePresentReports,
     pub(in crate::window) after_presented: crate::frame::after_presented::AfterPresentedTracker,
     pub(in crate::window) wake: Waker,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     pub(in crate::window) pacing_config: PacingConfig,
     /// Shown, hidden or closed for good; `win` holds the window while it has one.
     pub(in crate::window) life: Life,
@@ -249,20 +249,74 @@ impl Host {
         {
             pacing.note_input(at);
         }
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        if let Some(w) = &mut self.win {
+            w.note_frame_cap_input(at);
+        }
         self.frame_reports.note_input_dispatch(at);
     }
 
-    /// Calls [`Self::note_input`] with `crate::time::now()` only when macOS display pacing or an
+    /// Calls [`Self::note_input`] with `crate::time::now()` only when desktop display pacing or an
     /// active frame-report consumer needs the timestamp (avoiding extra clock reads when off).
     pub(in crate::window) fn note_input_now(&mut self) {
         #[cfg(target_os = "macos")]
         let needs_pacing = self.win.as_ref().is_some_and(|w| w.native.pacing.is_some());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let needs_pacing = self.win.as_ref().is_some_and(Win::frame_cap_enabled);
+        #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let needs_pacing = false;
         if needs_pacing || self.frame_reports.wants_input_clock() {
             self.note_input(crate::time::now());
         } else {
             self.frame_reports.clear_input();
+        }
+    }
+
+    /// Next wake deadline for a Windows/Linux redraw deferred by `ambient_fps` or `unfocused_fps`,
+    /// or `None` while hidden, covered, minimized, or uncapped.
+    pub(in crate::window) fn frame_cap_deadline(&self, now: Instant) -> Option<Instant> {
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        return self
+            .shown_win()
+            .filter(|w| self.life.uncovered() && !w.minimized())
+            .and_then(|w| w.frame_cap_deadline(now));
+        #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+        { let _ = now; None }
+    }
+
+    /// Submits any Windows/Linux redraw whose `ambient_fps` / `unfocused_fps` deadline elapsed.
+    pub(in crate::window) fn flush_due_frame_cap(&mut self, now: Instant) {
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        if self.life.shown() && self.life.uncovered() && let Some(w) = self.win.as_mut() && !w.minimized() {
+            w.flush_due_frame_cap(now);
+        }
+        #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+        let _ = now;
+    }
+
+    /// Records a presented visible frame for Windows/Linux `FrameCap` pacing.
+    pub(in crate::window) fn note_desktop_frame_presented(&self, frame_start: Instant, submitted: Instant) {
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        if let Some(w) = &self.win { w.note_desktop_frame_presented(frame_start, submitted); }
+        #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+        let _ = (frame_start, submitted);
+    }
+
+    /// Updates focus state on Windows/Linux `FrameCap`, waking any deferred redraw on focus gain.
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    pub(in crate::window) fn set_desktop_frame_cap_focused(&mut self, focused: bool) {
+        self.pacing_config.focused = focused;
+        if let Some(w) = &mut self.win {
+            w.set_frame_cap_focused(focused);
+        }
+    }
+
+    /// Arms one-shot bypass of Windows/Linux `FrameCap` on queued user input.
+    pub(in crate::window) fn request_queued_input_redraw(&self) {
+        if let Some(w) = self.shown_win() {
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            w.arm_frame_cap_urgent();
+            w.request_redraw();
         }
     }
 
@@ -349,13 +403,20 @@ impl Host {
     }
 }
 
-/// Per-window macOS `DisplayLink` pacing configuration carried across link creation and retry.
-#[cfg(target_os = "macos")]
+/// Per-window desktop pacing configuration carried across window/link creation and retry.
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::window) struct PacingConfig {
     pub(in crate::window) ambient_period: Option<std::time::Duration>,
     pub(in crate::window) unfocused_period: Option<std::time::Duration>,
     pub(in crate::window) focused: bool,
+}
+
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+impl PacingConfig {
+    pub(in crate::window) fn frame_cap(self) -> crate::window::frame_cap::FrameCap {
+        crate::window::frame_cap::FrameCap::new(self.ambient_period, self.unfocused_period, self.focused)
+    }
 }
 
 #[cfg(target_os = "macos")]

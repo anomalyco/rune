@@ -11,6 +11,8 @@ pub(in crate::window) mod configure;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod corners;
 pub(crate) mod damage;
+#[cfg(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
+pub(crate) mod frame_cap;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod hidden_drawable;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]

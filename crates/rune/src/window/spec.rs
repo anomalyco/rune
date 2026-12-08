@@ -518,8 +518,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Cap frame pacing (Hz) for motion no recent user input is steering in this window
         /// (`0.0`, default = uncapped display rate), like [`App::ambient_fps`].
         ///
-        /// Enforced on macOS `DisplayLink` windows today; ignored on Windows, Linux, web,
-        /// overlays, and headless runs.
+        /// Enforced on macOS (`DisplayLink`), Windows, and Linux/BSD windows; ignored on web,
+        /// overlays, mobile, and headless runs.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, text};
@@ -537,7 +537,7 @@ impl<S: 'static> WindowSpec<S> {
         ///
         /// Keeps streaming transcripts live on a secondary display without pausing them; live
         /// input over the unfocused window still lifts the cap immediately. Enforced on macOS
-        /// `DisplayLink` windows today.
+        /// (`DisplayLink`), Windows, and Linux/BSD windows.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, text};

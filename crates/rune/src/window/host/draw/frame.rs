@@ -653,6 +653,7 @@ impl FrameHost for WindowFrame<'_> {
         }
         crate::haptics::flush_live(self.host.app.rt_mut(), !self.state.hidden);
         self.host.meter.presented();
+        if !self.state.hidden { self.host.note_desktop_frame_presented(now, submitted); }
         #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_mut() {
             l.redraw_step(RedrawEvent::DrewOutsidePaint);

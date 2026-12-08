@@ -300,8 +300,8 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// finite values clamp to `>= 1.0` Hz, and zero, negative, or non-finite values override an
     /// inherited cap back to the uncapped display rate).
     ///
-    /// Enforced on macOS `DisplayLink` windows today; ignored on Windows, Linux, web,
-    /// overlays, and headless runs.
+    /// Enforced on macOS (`DisplayLink`), Windows, and Linux/BSD windows; ignored on web,
+    /// overlays, mobile, and headless runs.
     pub fn ambient_fps(mut self, fps: f32) -> Self {
         self.ambient_period = Some(crate::app::ambient_period_from_fps(fps));
         self
@@ -315,7 +315,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Keeps streaming updates live on secondary displays without pausing them; live input over
     /// the unfocused window lifts the cap immediately. Composes monotonically with `ambient_fps`,
     /// macOS Low Power Mode, and thermal pressure (lowest rate wins). Enforced on macOS
-    /// `DisplayLink` windows today.
+    /// (`DisplayLink`), Windows, and Linux/BSD windows.
     pub fn unfocused_fps(mut self, fps: f32) -> Self {
         self.unfocused_period = Some(crate::app::ambient_period_from_fps(fps));
         self

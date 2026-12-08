@@ -39,6 +39,7 @@ mod handle;
 mod hooks;
 mod observability;
 mod options;
+mod pacing;
 mod quit_request;
 pub(crate) mod remote_notification;
 #[cfg(test)]

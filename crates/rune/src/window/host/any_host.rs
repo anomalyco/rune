@@ -144,6 +144,7 @@ impl AnyHost for Host {
             .chain(win.and_then(|w| w.first_frame.deadline().map(|(retry, _)| retry)))
             .chain(win.and_then(|w| w.first_frame.ready_deadline()))
             .chain(win.and_then(Win::cloak_deadline))
+            .chain(self.frame_cap_deadline(now))
             .chain(win.and_then(|w| w.backoff.deadline()))
             .chain(win.filter(|_| shown.is_none()).and_then(|w| w.hidden_pace.deadline()))
             .chain(look_deadline(win, self.life))
@@ -317,7 +318,7 @@ impl Host {
         self.paint_wayland_recovery_if_due(event_loop, now);
         let Some(w) = &self.win else { return };
         let paints = cfg!(target_os = "windows") && self.life.uncovered() && !w.minimized();
-        let (next, effect) = w.redraw.get().step(RedrawEvent::TurnEnds { now, paints });
+        let (next, effect) = w.advance_redraw(RedrawEvent::TurnEnds { now, paints });
         w.redraw.set(next);
         match effect {
             RedrawEffect::None => {}
@@ -339,7 +340,7 @@ impl Host {
                 w.redraw.get(),
             )
         {
-            w.request_redraw();
+            self.request_queued_input_redraw();
         }
         #[cfg(any(
             target_os = "windows",
@@ -395,7 +396,7 @@ impl Host {
             all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
         ))]
         if let Some(w) = &self.win {
-            return w.native.poll_pace.deadline_for(self.app.rt(), self.poll_pace_active());
+            return w.paced_poll_deadline(self.app.rt(), self.poll_pace_active(), crate::time::now());
         }
         timer_deadline_core(self.app.rt())
     }
@@ -550,6 +551,7 @@ impl Host {
         let now = crate::time::now();
         self.rest_step(RestEvent::Woke { now });
         self.retire_due(now);
+        self.flush_due_frame_cap(now);
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {
             w.request_redraw();
         }

@@ -66,6 +66,8 @@ impl Host {
                 pacing.set_focused(focused);
             }
         }
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        self.set_desktop_frame_cap_focused(focused);
         self.observability.report_focus(focused);
         // Deliver independently of drawable availability, including hide/occlusion.
         self.app.window_focus(focused);
