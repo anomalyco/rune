@@ -331,6 +331,27 @@ impl Renderer {
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare) { t.blur = None; }
     }
 
+    /// Drops pooled layer targets, blur pyramids, and format-dependent effect pipelines after a
+    /// surface-format or `srgb_blend` switch changed `self.layer_format()` from `old_layer_fmt`.
+    pub(in crate::render) fn invalidate_layer_format(&mut self, old_layer_fmt: wgpu::TextureFormat) {
+        self.layers.plan.clear();
+        self.layers.targets.clear();
+        self.layers.retained.clear();
+        self.layers.spare.clear();
+        self.layers.hazards.clear();
+        self.layers.pipelines.clear();
+        self.layers.additive = None;
+        self.layers.blur = None;
+        self.layers.element_shaders = None;
+        self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        if !self.layers.is_explicit_format(old_layer_fmt) {
+            self.extra.retain(|(f, _)| *f != old_layer_fmt);
+        }
+        self.backdrop_blur = None;
+        self.effect_warm.shader_changed();
+        self.breakers.reset_all();
+    }
+
     /// With `alloc-sites` (a measuring build), the heap dump's `rune-gpu` section lists what this
     /// renderer's pools hold after its latest frame or rest, as `<pool> <count> <bytes>`.
     #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
@@ -407,12 +428,12 @@ impl Renderer {
 
     /// Ensures pooled backdrop copies exist only for target formats that have an active, visible
     /// backdrop-reading effect this frame (`effect_target` skips effects inside hidden or cached
-    /// layers, and off-viewport `BackdropBlur` records are ignored). `layers::FORMAT`
-    /// (`Rgba16Float`, 8 B/px) is pooled only when an effect renders inside an isolated layer, when
-    /// `self.format == layers::FORMAT`, or when a caller explicitly registered `layers::FORMAT` via
-    /// `add_format` / `set_format` — not merely because an isolated layer ran earlier and left
-    /// `layers::FORMAT` in `self.extra`. Unused copies age out via [`pass::BackdropRetention`],
-    /// unbinding their `BackdropBlur` source bind groups so `wgpu` releases the GPU textures.
+    /// layers, and off-viewport `BackdropBlur` records are ignored). The isolated layer format
+    /// (`Renderer::layer_format`) is pooled separately only when an effect renders inside an
+    /// isolated layer, when `self.format == layer_format`, or when a caller explicitly registered
+    /// it via `add_format` / `set_format` — not merely because an isolated layer ran earlier and
+    /// left it in `self.extra`. Unused copies age out via [`pass::BackdropRetention`], unbinding
+    /// their `BackdropBlur` source bind groups so `wgpu` releases the GPU textures.
     pub(in crate::render) fn prepare_backdrops(&mut self, device: &wgpu::Device, viewport: (u32, u32)) {
         let mut main_used = false;
         let mut layer_used = false;
@@ -432,7 +453,8 @@ impl Renderer {
         }
         self.backdrop_used = main_used || layer_used;
         let main_format = self.format;
-        let explicit_layer_target = self.layers.explicit_layer_format_target;
+        let layer_fmt = self.layer_format();
+        let explicit_layer_target = self.layers.is_explicit_format(layer_fmt);
         if self.backdrop_used {
             // Every active pooled copy holds the same part of the window, so a backdrop reads the
             // same texels whichever format its pass draws in.
@@ -441,22 +463,22 @@ impl Renderer {
                 self.ensure_backdrop(device, main_format, origin, size);
                 for index in 0..self.extra.len() {
                     let fmt = self.extra[index].0;
-                    if fmt != layers::FORMAT || explicit_layer_target {
+                    if fmt != layer_fmt || explicit_layer_target {
                         self.ensure_backdrop(device, fmt, origin, size);
                     }
                 }
             }
             if layer_used {
-                self.ensure_backdrop(device, layers::FORMAT, origin, size);
+                self.ensure_backdrop(device, layer_fmt, origin, size);
             }
         }
         let extra = &self.extra;
         let blur = &mut self.backdrop_blur;
         self.backdrops.retain_mut(|bd| {
-            let is_main_extra = (bd.format != layers::FORMAT || explicit_layer_target)
+            let is_main_extra = (bd.format != layer_fmt || explicit_layer_target)
                 && extra.iter().any(|(f, _)| *f == bd.format);
             let needed = (main_used && (bd.format == main_format || is_main_extra))
-                || (layer_used && bd.format == layers::FORMAT);
+                || (layer_used && bd.format == layer_fmt);
             if needed {
                 return true;
             }

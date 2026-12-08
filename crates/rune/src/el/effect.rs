@@ -99,7 +99,7 @@ impl El {
     /// slot in an isolated layer.
     ///
     /// Default is `false`: a slot whose own opacity is below `1.0` (including an enter or exit
-    /// fade or `El::dim`) is isolated in its own `Rgba16Float` layer so Rune applies the opacity
+    /// fade or `El::dim`) is isolated in its own offscreen layer (`Renderer::layer_format`) so Rune applies the opacity
     /// automatically (`EffectSite::opacity` stays `1.0`). When `true`, the slot's own opacity
     /// fade skips that isolation and passes the opacity on `EffectSite::opacity` and
     /// `compose::EffectSlot::opacity`. Combined with [`El::effect_backdrop(true)`](Self::effect_backdrop),

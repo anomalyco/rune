@@ -250,11 +250,6 @@ fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool 
             <= 2 * u64::from(width.max(BUCKET)) * u64::from(height.max(BUCKET)))
 }
 
-/// What a texel of a layer target costs.
-fn bpp() -> u64 {
-    u64::from(FORMAT.block_copy_size(None).unwrap())
-}
-
 /// Where a target the plan has placed is before the frame's moves: in a layer's slot, at a place
 /// in a pool, or not yet made. The plan reads its [`Held`] there, in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +270,7 @@ pub(super) struct Pools<'a, T> {
     pub(super) slots: &'a [Option<T>],
     pub(super) retained: &'a [T],
     pub(super) spare: &'a [T],
+    pub(super) bpp: u64,
 }
 
 impl<T: Describe> Pools<'_, T> {
@@ -283,7 +279,7 @@ impl<T: Describe> Pools<'_, T> {
             Source::Slot(index) => self.slots[index].as_ref().expect("the plan places only targets that exist").held(),
             Source::Retained(at) => self.retained[at].held(),
             Source::Spare(at) => self.spare[at].held(),
-            Source::New(size) => Held::new(size, bpp()),
+            Source::New(size) => Held::new(size, self.bpp),
         }
     }
 }
@@ -412,7 +408,7 @@ impl Planner {
     /// frames drives it. A cache's target is at most `max_dim` a side; any target at most
     /// `max_target`, the device's limit, past which a layer draws straight into its parent.
     pub(super) fn decide<T: Describe>(&mut self, plan: &[Layer], pools: &Pools<'_, T>, budget: u64, isolate: bool, max_dim: u32, max_target: u32) {
-        let bpp = bpp();
+        let bpp = pools.bpp;
         self.dispositions.clear();
         self.dispositions.resize(plan.len(), Disposition::Skip);
         self.slots.clear();

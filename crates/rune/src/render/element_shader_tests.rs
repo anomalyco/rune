@@ -456,7 +456,7 @@ fn gpu_invalid_wgsl_falls_back_gracefully_to_unshaded() {
 #[test]
 fn gpu_pipeline_cache_reuses_content_hash_and_bounds_entries() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut cache = Cache::new(&gpu.device);
+    let mut cache = Cache::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
     let a = ShaderSpec::new(INVERT_WGSL);
     let b = ShaderSpec::new(INVERT_WGSL.to_string());
     assert!(cache.prepare_pipeline(&gpu.device, &a).is_some());

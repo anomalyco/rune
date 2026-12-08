@@ -310,15 +310,16 @@ pub struct EffectSite<'a> {
     pub in_layer: bool,
     /// Whether colours are sRGB-encoded for blending (`Renderer::srgb_blend`). Choose a
     /// pipeline's encoding from this: encode the shader's output when it's true, write linear
-    /// values when it's false. Don't use `format.is_srgb()`: an isolated layer's `Rgba16Float`
-    /// target is neither, and holds whichever encoding the frame uses.
+    /// values when it's false. Don't use `format.is_srgb()`: an HDR isolated layer's `Rgba16Float`
+    /// target is non-sRGB regardless of `srgb_blend`, and holds whichever encoding the frame uses.
     pub srgb_blend: bool,
     /// Viewport-sized copy of the pass's target up to this slot when the slot asked for a
     /// backdrop (`El::effect_backdrop(true)`, `instance.params[0] != 0.0`) and the pass was run
     /// with a command encoder (`Renderer::draw_with`, `Renderer::draw_with_backdrop`,
     /// `Renderer::draw_target_range_with`, or `Renderer::encode_layers_with`). Has the same
-    /// `format` as the pass (`*Srgb` / `Rgba16Float` in linear frames, non-sRGB / `Rgba16Float`
-    /// holding sRGB-encoded premultiplied values when `srgb_blend` is true; pass it directly to
+    /// `format` as the pass (`Rgba8UnormSrgb` / `*Srgb` / `Rgba16Float` in linear frames,
+    /// `Rgba8Unorm` / `Bgra8Unorm` / `Rgba16Float` holding sRGB-encoded premultiplied values when
+    /// `srgb_blend` is true; pass it directly to
     /// `FxRenderer::blur_backdrop` or `FxRenderer::set_layer_backdrop`). Inside an isolated layer
     /// (`in_layer: true`), holds that layer's offscreen target copied at `origin` in window
     /// coordinates. Includes `wgpu::TextureUsages::COPY_SRC` so a compositor can copy regions out
@@ -508,10 +509,24 @@ impl Renderer {
     /// assert!(!renderer.srgb_blend());
     /// ```
     pub fn set_srgb_blend(&mut self, enabled: bool) {
+        let old_layer_fmt = self.layer_format();
         self.srgb_blend = enabled;
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(enabled);
         }
+        if self.layer_format() != old_layer_fmt {
+            self.invalidate_layer_format(old_layer_fmt);
+        }
+    }
+
+    /// Texture format used for isolated layer targets (`El::opacity`, `El::blur`, `El::cache`,
+    /// `El::shader`, rounded clips, transforms) and `BackdropBlur` pyramids for the renderer's
+    /// current surface format and blend mode: `Rgba16Float` on floating-point HDR/wide-color
+    /// surfaces, `Rgba8Unorm` on SDR surfaces when `srgb_blend()` is true, and `Rgba8UnormSrgb` on
+    /// SDR surfaces when `srgb_blend()` is false.
+    #[inline]
+    pub fn layer_format(&self) -> wgpu::TextureFormat {
+        layers::format_for(self.format, self.srgb_blend)
     }
 
     pub fn set_fade_stops(&mut self, stops: [f32; 2]) {

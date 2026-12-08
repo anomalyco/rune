@@ -255,7 +255,7 @@ impl Old {
 
     /// Dev's `prepare_layers`: the claim pass, the settle pass and the allocate pass as they were.
     fn passes(&mut self, plan: &mut [OldLayer], isolate: bool, max_dim: u32, budget: u64, stamp: u64) {
-        let bpp = u64::from(FORMAT.block_copy_size(None).unwrap());
+        let bpp = 8u64;
         let mut active_cache_bytes = 0u64;
         // First claim resident cache hits so existing on-screen caches never thrash under a tight budget.
         for (index, l) in plan.iter_mut().enumerate() {
@@ -442,7 +442,7 @@ fn frame(planner: &mut Planner, pools: &Old, old_pools: &mut Old, scene: &[Spec]
         // A layerless frame plans nothing: dev's only work is the trim its passes end with.
         before.trim_retained(0, budget);
     } else {
-        let pools = Pools { slots: &before.slots, retained: &before.retained, spare: &before.spare };
+        let pools = Pools { slots: &before.slots, retained: &before.retained, spare: &before.spare, bpp: 8 };
         planner.decide(&layers, &pools, budget, isolate, 4096, 16384);
         for (index, old) in plan.iter().enumerate() {
             let got = planner.dispositions[index];
@@ -588,7 +588,7 @@ fn step_plan(planner: &mut Planner, pools: &mut Old, scene: &[Spec], stamp: u64)
         pools.trim_retained(0, DEFAULT_CACHE_BUDGET);
         return Vec::new();
     }
-    let view = Pools { slots: &pools.slots, retained: &pools.retained, spare: &pools.spare };
+    let view = Pools { slots: &pools.slots, retained: &pools.retained, spare: &pools.spare, bpp: 8 };
     planner.decide(&layers, &view, DEFAULT_CACHE_BUDGET, true, 4096, 16384);
     let moves = planner.moves.clone();
     apply(pools, &moves);
@@ -713,7 +713,7 @@ fn handed_off_blurred_target_unblurs_before_earlier_slot_creates() {
 fn decided(scene: &[Spec], max_target: u32) -> (Vec<Disposition>, Vec<Move>) {
     let mut planner = Planner::default();
     let pools = Old { slots: vec![None; scene.len()], ..Old::default() };
-    let view = Pools { slots: &pools.slots, retained: &pools.retained, spare: &pools.spare };
+    let view = Pools { slots: &pools.slots, retained: &pools.retained, spare: &pools.spare, bpp: 8 };
     planner.decide(&plan_of(scene, &[]), &view, DEFAULT_CACHE_BUDGET, true, 4096, max_target);
     (planner.dispositions.clone(), planner.moves.clone())
 }

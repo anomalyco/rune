@@ -5,7 +5,7 @@ use bytemuck::Zeroable;
 use super::{BoundedList, DeviceId, MAX_PIPELINES_PER_FAMILY, for_device, is_registered, without_cache};
 use crate::render::{
     Blend, Gpu, Instance, KIND_BACKDROP_BLUR, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
-    OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, backdrop_blur, layer_blur, layers,
+    OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, backdrop_blur, layer_blur,
     surface_alpha::AlphaSurface,
 };
 
@@ -135,11 +135,11 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
     let _ = render_one(&gpu, &mut r1, &target, &scene);
 
     // Trigger LayerBlur, AlphaSurface, CsdCorners, and BackdropBlur directly too.
-    let lb1 = layer_blur::Pipeline::new(&gpu.device, layers::FORMAT);
+    let lb1 = layer_blur::Pipeline::new(&gpu.device, r1.layer_format());
     let alpha1 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (8, 8));
     #[cfg(not(target_arch = "wasm32"))]
     let csd1 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
-    let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key);
+    let mut bb1 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r1.bind_layout, r1.uber_key, r1.layer_format());
     bb1.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
 
     #[cfg(feature = "test-gpu-counters")]
@@ -147,11 +147,11 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
 
     // Second renderer and second pass instances on the same device must hit the cache.
     let _ = render_one(&gpu, &mut r2, &target, &scene);
-    let lb2 = layer_blur::Pipeline::new(&gpu.device, layers::FORMAT);
+    let lb2 = layer_blur::Pipeline::new(&gpu.device, r2.layer_format());
     let alpha2 = AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (8, 8));
     #[cfg(not(target_arch = "wasm32"))]
     let csd2 = CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
-    let mut bb2 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r2.bind_layout, r2.uber_key);
+    let mut bb2 = backdrop_blur::WarmedBackdropBlur::new(&gpu.device, &r2.bind_layout, r2.uber_key, r2.layer_format());
     bb2.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
 
     #[cfg(feature = "test-gpu-counters")]

@@ -138,7 +138,7 @@ impl Renderer {
             first = false;
             pass.set_viewport(0.0, 0.0, rect[2], rect[3], 0.0, 1.0);
             let mut active = ActivePass::owned(pass, encoder, draw_view);
-            self.draw_layer_range(&mut active, FORMAT, l.begin + 1..l.end, Some(index), hook);
+            self.draw_layer_range(&mut active, self.layer_format(), l.begin + 1..l.end, Some(index), hook);
             drop(active);
             if let Some(shader) = target.shader.as_ref().filter(|s| s.active()) {
                 self.layers.element_shaders.as_ref().unwrap().encode(encoder, shader, &target.view);

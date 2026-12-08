@@ -14,9 +14,20 @@ pub(super) use plan::is_scissor_clip;
 pub(crate) use plan::isolated_surfaces;
 use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools, hide_unclosed};
 
-// Linear premultiplied intermediates preserve HDR colours and avoid accumulating 8-bit
-// quantization through nested layers. The destination format is applied only at composition.
-pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Offscreen texture format for isolated layers and blur intermediates:
+/// - HDR / wide-color (`Rgba16Float`, `Rgba32Float`): `Rgba16Float` (8 B/px).
+/// - SDR with `srgb_blend == true` (`Bgra8Unorm` / `Rgba8Unorm`): `Rgba8Unorm` (4 B/px, -50%; shader already sRGB-encodes).
+/// - SDR with `srgb_blend == false` (`*Srgb` linear light): `Rgba8UnormSrgb` (4 B/px, -50%; hardware sRGB↔linear).
+#[inline]
+pub(super) const fn format_for(surface_format: wgpu::TextureFormat, srgb_blend: bool) -> wgpu::TextureFormat {
+    if matches!(surface_format, wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float) {
+        wgpu::TextureFormat::Rgba16Float
+    } else if srgb_blend {
+        wgpu::TextureFormat::Rgba8Unorm
+    } else {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    }
+}
 /// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (32 MiB).
 pub const DEFAULT_CACHE_BUDGET: u64 = 32 * 1024 * 1024;
 /// What spare layer targets may hold (Layers::spare): several menus/dialogs or 512 small targets.
@@ -76,9 +87,9 @@ pub(super) struct Layers {
     /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
     /// and cleared once `encode_layers_timed` populates it.
     cache_render_pending: std::sync::atomic::AtomicBool,
-    /// True once a caller explicitly registers `FORMAT` (`Rgba16Float`) via `add_format` or
-    /// `set_format` (distinct from internal isolated-layer pipeline registration).
-    pub(super) explicit_layer_format_target: bool,
+    /// Formats explicitly registered via `add_format` or `set_format` (distinct from internal
+    /// isolated-layer pipeline registration).
+    pub(super) explicit_formats: Vec<wgpu::TextureFormat>,
     /// Prepared non-in-place layer hazards for spatial GPU partial-damage checks.
     pub(super) hazards: super::damaged::LayerHazards,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
@@ -102,6 +113,10 @@ impl Layers {
     pub(super) fn binding_generation(&self) -> u64 {
         self.bindings
     }
+
+    pub(super) fn note_explicit_format(&mut self, f: wgpu::TextureFormat) { if !self.explicit_formats.contains(&f) { self.explicit_formats.push(f); } }
+    #[inline]
+    pub(super) fn is_explicit_format(&self, f: wgpu::TextureFormat) -> bool { self.explicit_formats.contains(&f) }
 
     /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
     /// `El::cache` targets in `retained` still age out during sustained animation while live
@@ -134,9 +149,6 @@ impl Layers {
     pub(super) fn has_pending_cache_renders(&self) -> bool {
         self.cache_render_pending.load(std::sync::atomic::Ordering::Relaxed)
     }
-
-
-
 
     /// Test-only: notes the peak of the bytes this frame holds live, targets and blur scratches
     /// alike, so a test can pin it against the peak dev held.
@@ -178,7 +190,7 @@ impl Default for Layers {
             cache_budget: DEFAULT_CACHE_BUDGET,
             frame_stamp: 0,
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
-            explicit_layer_format_target: false,
+            explicit_formats: Vec::new(),
             hazards: super::damaged::LayerHazards::default(),
             #[cfg(test)]
             peak: 0,
@@ -257,7 +269,7 @@ fn union(a: &mut [f32; 4], b: [f32; 4]) {
 impl Renderer {
     fn target_bytes(t: &Target) -> u64 {
         let mut bytes = u64::from(t.texture.width()) * u64::from(t.texture.height())
-            * u64::from(FORMAT.block_copy_size(None).unwrap());
+            * u64::from(t.texture.format().block_copy_size(None).unwrap());
         if let Some(blur) = &t.blur {
             bytes += blur.bytes();
         }
@@ -407,8 +419,9 @@ impl Renderer {
         } else {
             // One disposition per layer, and every change to the target pools it needs, decided on
             // the pools as they are: `commit` then carries the moves out and `paint_layers` draws them.
+            let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
             let layers = &mut self.layers;
-            let pools = Pools { slots: &layers.targets, retained: &layers.retained, spare: &layers.spare };
+            let pools = Pools { slots: &layers.targets, retained: &layers.retained, spare: &layers.spare, bpp };
             layers.planner.decide(&layers.plan, &pools, layers.cache_budget, isolate, max_dim, self.max_texture_dim);
             self.commit(device);
             self.paint_layers(device, &staging);
@@ -436,13 +449,14 @@ impl Renderer {
             t.composite = composite;
             t.composite_parent = parent_identity;
         }
+        let layer_fmt = self.layer_format();
         if self.layers.targets.iter().any(Option::is_some) {
-            self.add_layer_target_format(device, FORMAT);
+            self.add_layer_target_format(device, layer_fmt);
             self.add_layer_format(device, self.format);
             for index in 0..self.extra.len() { self.add_layer_format(device, self.extra[index].0); }
         }
         if self.layers.plan.iter().any(|l| l.blend == Blend::PlusLighter) && let Some(s) = &mut self.surfaces {
-            s.add_plus_lighter(device, FORMAT);
+            s.add_plus_lighter(device, layer_fmt);
         }
         debug_assert!(self.layers.planner.dispositions.iter().zip(&self.layers.targets)
             .all(|(d, t)| t.is_some() == matches!(d, Disposition::Render { .. } | Disposition::Cached { .. })),
@@ -503,7 +517,7 @@ impl Renderer {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("isolated group"), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            format: self.layer_format(), usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -610,7 +624,8 @@ impl Renderer {
         if has_shaders {
             #[cfg(target_arch = "wasm32")]
             let wake = self.uber_check_wake.clone();
-            let cache = self.layers.element_shaders.get_or_insert_with(|| element_shader::Cache::new(device));
+            let layer_fmt = self.layer_format();
+            let cache = self.layers.element_shaders.get_or_insert_with(|| element_shader::Cache::new(device, layer_fmt));
             for l in &mut self.layers.plan {
                 if l.planned == Planned::Hidden { continue; }
                 let Some(idx) = l.shader else { continue };

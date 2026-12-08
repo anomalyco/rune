@@ -24,7 +24,7 @@ pub struct PrewarmEffects(u8);
 impl PrewarmEffects {
     /// Nothing: each effect compiles on the frame that first draws it.
     pub const NONE: Self = Self(0);
-    /// Isolated layers (group opacity, masks and other `Rgba16Float` layer targets).
+    /// Isolated layers (group opacity, masks and other offscreen layer targets).
     pub const ISOLATION: Self = Self(1);
     /// `Blend::PlusLighter` layers (`El::plus_lighter`).
     pub const PLUS_LIGHTER: Self = Self(1 << 1);

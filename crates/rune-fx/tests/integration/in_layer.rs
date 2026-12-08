@@ -11,7 +11,7 @@ use rune_fx::*;
 
 struct Dusk {
     fx: Option<FxRenderer>,
-    formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>,
+    formats: Arc<Mutex<Vec<(wgpu::TextureFormat, bool)>>>,
     effect: fn(u32) -> Fx,
 }
 
@@ -40,7 +40,7 @@ impl Compositor<()> for Dusk {
             }).collect();
         let fx = self.fx.get_or_insert_with(|| FxRenderer::new(device, f.format, FxOptions::default()));
         fx.set_srgb_blend(f.srgb_blend());
-        fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
+        fx.add_format(device, f.ui.layer_format());
         let placements: Vec<_> = slots.iter().map(|(_, i, _)| FxSlot::default().scale(i.params[3]).clip(i.clip, i.fade)).collect();
         fx.prepare_with_slots(device, queue, &FxFrame { viewport: [size.0, size.1], scale: 1.0, layers: &layers, backdrop: None, sources: &[] }, &placements);
         let clear = f.rt.clear_color();
@@ -54,7 +54,8 @@ impl Compositor<()> for Dusk {
             }
             EffectPhase::Draw(pass) => {
                 let mut seen = formats.lock().unwrap();
-                if !seen.contains(&s.format) { seen.push(s.format); }
+                let entry = (s.format, s.in_layer);
+                if !seen.contains(&entry) { seen.push(entry); }
                 if let Some(k) = slots.iter().position(|(at, _, _)| *at == s.index) {
                     assert_eq!(s.scale, slots[k].1.params[3]);
                     fx.draw_layer_in(pass, s.format, s.origin, k);
@@ -64,15 +65,15 @@ impl Compositor<()> for Dusk {
     }
 }
 
-fn snap(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>) -> (u32, Vec<u8>) {
+fn snap(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(wgpu::TextureFormat, bool)>>>) -> (u32, Vec<u8>) {
     snap_with(name, view, srgb, formats, 1, dusk)
 }
 
-fn snap_at(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>, scale: u32) -> (u32, Vec<u8>) {
+fn snap_at(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(wgpu::TextureFormat, bool)>>>, scale: u32) -> (u32, Vec<u8>) {
     snap_with(name, view, srgb, formats, scale, dusk)
 }
 
-fn snap_with(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>, scale: u32, effect: fn() -> Fx) -> (u32, Vec<u8>) {
+fn snap_with(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(wgpu::TextureFormat, bool)>>>, scale: u32, effect: fn() -> Fx) -> (u32, Vec<u8>) {
     let dir = std::env::temp_dir().join(format!("rune-fx-layer-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("snap.png");
@@ -133,7 +134,8 @@ fn fill_in_a_faded_rounded_layer_matches_the_plain_fill_faded() {
         }
         let corner = px(&layered, w, 17, 17);
         assert!(corner.iter().all(|c| c.abs_diff(32) <= 2), "corner is clipped away: {corner:?}");
-        assert_eq!(formats.lock().unwrap().as_slice(), [wgpu::TextureFormat::Rgba16Float]);
+        let want_fmt = if srgb { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb };
+        assert_eq!(formats.lock().unwrap().as_slice(), [(want_fmt, true)]);
     }
 }
 
@@ -251,7 +253,7 @@ fn fill_under_a_rounded_scroll_container_clips_without_a_layer() {
         let (w, plain_img) = snap("scroll-plain", plain, srgb, Arc::default());
         let (_, clipped) = snap("scroll-clipped", rounded_scroll, srgb, Arc::clone(&formats));
         let seen = formats.lock().unwrap().clone();
-        assert!(!seen.contains(&wgpu::TextureFormat::Rgba16Float), "must not allocate an isolated layer: {seen:?}");
+        assert!(seen.iter().all(|(_, in_layer)| !in_layer), "must not allocate an isolated layer: {seen:?}");
         // Rounded top-left corner at (17, 17) is outside the 24px radius and cut to the #202020 background.
         let corner = px(&clipped, w, 17, 17);
         assert!(corner.iter().all(|c| c.abs_diff(32) <= 2), "srgb {srgb} corner is clipped away: {corner:?}");
@@ -269,7 +271,7 @@ fn fill_under_a_rounded_scroll_container_clips_without_a_layer() {
     }
 }
 
-fn snap_by_mark(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<wgpu::TextureFormat>>>, effect: fn(u32) -> Fx) -> (u32, Vec<u8>) {
+fn snap_by_mark(name: &'static str, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, formats: Arc<Mutex<Vec<(wgpu::TextureFormat, bool)>>>, effect: fn(u32) -> Fx) -> (u32, Vec<u8>) {
     let dir = std::env::temp_dir().join(format!("rune-fx-layer-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("snap.png");
@@ -401,7 +403,7 @@ fn backdrop_slot_in_an_isolated_layer_reads_and_blurs_that_layers_target() {
     let formats = Arc::default();
     let (w, img) = snap_by_mark("layer-glass", layered_glass_scene, false, Arc::clone(&formats), frosted_glass_fx);
     let seen = formats.lock().unwrap().clone();
-    assert!(seen.contains(&wgpu::TextureFormat::Rgba16Float), "isolated layer uses Rgba16Float: {seen:?}");
+    assert!(seen.contains(&(wgpu::TextureFormat::Rgba8UnormSrgb, true)), "isolated linear layer uses Rgba8UnormSrgb: {seen:?}");
     // Inside the isolated layer, the cyan stripe covers x = 16..48. At (52, 48) (right half of the
     // layer, where nothing was drawn before the slot), the frosted lens blurs the layer's cyan stripe
     // into the right half, and the layer composites at 0.5 opacity over #202020.
@@ -817,8 +819,8 @@ fn self_fading_frosted_glass_samples_real_backdrop_while_fading_ancestor_stays_b
     let self_formats = Arc::default();
     let (w, self_faded) = snap_by_mark("self-fade-glass", self_fading_glass_scene, false, Arc::clone(&self_formats), frosted_glass_fx);
     assert!(
-        !self_formats.lock().unwrap().contains(&wgpu::TextureFormat::Rgba16Float),
-        "self-fading glass lens must draw in the frame pass, not an Rgba16Float layer: {:?}",
+        self_formats.lock().unwrap().iter().all(|(_, in_layer)| !in_layer),
+        "self-fading glass lens must draw in the frame pass, not an isolated layer: {:?}",
         self_formats.lock().unwrap()
     );
     // At (54, 48), 6 px right of the x=48 cyan seam, the frosted glass blurs real cyan into the dark half.
@@ -829,8 +831,8 @@ fn self_fading_frosted_glass_samples_real_backdrop_while_fading_ancestor_stays_b
     let anc_formats = Arc::default();
     let (_, anc_faded) = snap_by_mark("anc-fade-glass", ancestor_fading_glass_scene, false, Arc::clone(&anc_formats), frosted_glass_fx);
     assert!(
-        anc_formats.lock().unwrap().contains(&wgpu::TextureFormat::Rgba16Float),
-        "fading ancestor must keep an Rgba16Float Backdrop Root layer: {:?}",
+        anc_formats.lock().unwrap().contains(&(wgpu::TextureFormat::Rgba8UnormSrgb, true)),
+        "fading ancestor must keep an isolated Backdrop Root layer: {:?}",
         anc_formats.lock().unwrap()
     );
     let isolated = px(&anc_faded, w, 54, 48);

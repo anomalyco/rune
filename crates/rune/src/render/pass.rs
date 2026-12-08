@@ -429,7 +429,7 @@ impl Renderer {
             let (x0, y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
             let (x1, y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
             if x1 <= x0 || y1 <= y0 { continue; }
-            let format = if target.is_some() { layers::FORMAT } else { self.format };
+            let format = if target.is_some() { self.layer_format() } else { self.format };
             out.push(EffectSite {
                 index: *at,
                 instance,

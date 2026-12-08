@@ -318,7 +318,7 @@ struct Store {
     #[cfg(target_os = "windows")]
     pinned: BoundedList<(wgpu::TextureFormat, bool), Vec<Option<wgpu::RenderPipeline>>>,
     layer_blur: BoundedList<(wgpu::TextureFormat, bool), layer_blur::Pipeline>,
-    backdrop_blur_base: BoundedList<bool, BackdropBlurBase>,
+    backdrop_blur_base: BoundedList<(wgpu::TextureFormat, bool), BackdropBlurBase>,
     backdrop_composite_base: BoundedList<(UberKey, bool), BackdropCompositeBase>,
     backdrop_composite_pipelines: BoundedList<(UberKey, wgpu::TextureFormat, bool), BackdropCompositePipelines>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -408,7 +408,7 @@ cached_pipelines! {
     #[cfg(target_os = "windows")]
     pinned: get_pinned / put_pinned (format: wgpu::TextureFormat, precompiled: bool) -> Vec<Option<wgpu::RenderPipeline>>;
     layer_blur: get_layer_blur / put_layer_blur (format: wgpu::TextureFormat, precompiled: bool) -> layer_blur::Pipeline;
-    backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (precompiled: bool) -> BackdropBlurBase;
+    backdrop_blur_base: get_backdrop_blur_base / put_backdrop_blur_base (format: wgpu::TextureFormat, precompiled: bool) -> BackdropBlurBase;
     backdrop_composite_base: get_backdrop_composite_base / put_backdrop_composite_base (uber: UberKey, precompiled: bool) -> BackdropCompositeBase;
     backdrop_composite_pipelines: get_backdrop_composite_pipeline / put_backdrop_composite_pipeline (uber: UberKey, format: wgpu::TextureFormat, precompiled: bool) -> BackdropCompositePipelines;
     #[cfg(not(target_arch = "wasm32"))]

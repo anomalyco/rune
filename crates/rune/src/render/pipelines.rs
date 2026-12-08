@@ -412,7 +412,7 @@ impl Renderer {
         }
     }
 
-    /// Like `add_format`, without eagerly allocating a backdrop texture or marking `layers::FORMAT`
+    /// Like `add_format`, without eagerly allocating a backdrop texture or marking the format
     /// as an explicit main-pass target: used by `prepare_layers` immediately before
     /// `prepare_backdrops` decides whether any active backdrop effect renders inside a layer.
     pub(super) fn add_layer_target_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -420,11 +420,9 @@ impl Renderer {
         self.register_dependent_format(device, format, false);
     }
 
-    /// Builds the pipeline for another target format (e.g. an `Rgba16Float` layer), once.
+    /// Builds the pipeline for another target format (e.g. a secondary offscreen target), once.
     pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if format == super::layers::FORMAT {
-            self.layers.explicit_layer_format_target = true;
-        }
+        self.layers.note_explicit_format(format);
         self.ensure_extra_pipeline(device, format);
         self.register_dependent_format(device, format, true);
     }
@@ -472,9 +470,9 @@ impl Renderer {
                 }
             }
         };
-        if self.format == super::layers::FORMAT || format == super::layers::FORMAT {
-            self.layers.explicit_layer_format_target = true;
-        }
+        let old_layer_fmt = self.layer_format();
+        self.layers.note_explicit_format(self.format);
+        self.layers.note_explicit_format(format);
         let old = std::mem::replace(&mut self.pipeline, next);
         self.extra.push((self.format, old));
         // The pinned pipelines go with the frame pipeline: kept for the old format, made on their thread for a new one.
@@ -489,6 +487,9 @@ impl Renderer {
         self.srgb_blend = default_srgb_blend(format);
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
+        }
+        if self.layer_format() != old_layer_fmt {
+            self.invalidate_layer_format(old_layer_fmt);
         }
         self.register_dependent_format(device, format, true);
         Ok(())

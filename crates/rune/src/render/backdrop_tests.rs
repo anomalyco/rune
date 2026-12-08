@@ -228,7 +228,7 @@ fn effect_sites_match_draw_with_for_main_and_isolated_layer_slots() {
     assert_eq!(pre[1].4, 1.0);
     assert!(pre[1].8, "slot 22 is inside an isolated opacity layer");
     assert!(pre[1].6[0] > 0.0 && pre[1].6[1] > 0.0, "isolated layer has non-zero window origin: {:?}", pre[1].6);
-    assert_eq!(pre[1].5, wgpu::TextureFormat::Rgba16Float);
+    assert_eq!(pre[1].5, renderer.layer_format());
 
     let target = Offscreen::with_format(device, 200, 200, OFFSCREEN_FORMAT);
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -317,7 +317,7 @@ fn effect_backdrop_has_copy_src_and_allows_copy_texture_to_texture() {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: layers::FORMAT,
+        format: renderer.layer_format(),
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
@@ -459,34 +459,37 @@ fn an_effect_slot_inside_an_inline_scope_is_scissored_by_the_scope_too() {
 fn main_pass_backdrop_skips_rgba16float_after_isolated_layer_runs() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
-    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let main_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = Renderer::new(device, main_fmt);
+    let layer_fmt = renderer.layer_format();
+    assert_eq!(layer_fmt, wgpu::TextureFormat::Rgba8Unorm);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let size = (256, 128);
 
-    // Frame 1: an isolated opacity layer populates `renderer.extra` with `layers::FORMAT` (`Rgba16Float`).
+    // Frame 1: an isolated opacity layer populates `renderer.extra` with `layer_fmt` (`Rgba8Unorm`).
     let iso = [
         Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
         rect([0.0, 0.0, 64.0, 64.0], [1.0, 0.0, 0.0, 1.0]),
         Instance::end_layer(),
     ];
     renderer.prepare(device, queue, &mut text.atlas, &iso, size);
-    assert!(renderer.extra.iter().any(|(f, _)| *f == layers::FORMAT));
+    assert!(renderer.extra.iter().any(|(f, _)| *f == layer_fmt));
     assert!(renderer.backdrops.is_empty());
 
     // Frame 2: root-pass backdrop blur alongside a sibling isolated layer (no blur inside the layer).
-    // Must allocate only `OFFSCREEN_FORMAT`, never an unused `Rgba16Float` backdrop copy.
+    // Must allocate only `main_fmt`, never an unused layer-format backdrop copy.
     let mut mixed = iso.to_vec();
     mixed.push(blur([100.0, 20.0, 64.0, 32.0], 8.0));
     renderer.prepare(device, queue, &mut text.atlas, &mixed, size);
     assert_eq!(renderer.backdrops.len(), 1);
-    assert_eq!(renderer.backdrops[0].format, OFFSCREEN_FORMAT);
+    assert_eq!(renderer.backdrops[0].format, main_fmt);
 
-    // Frame 3: root-pass `effect_backdrop(true)` with zero active layers (but `Rgba16Float` still in `extra`).
+    // Frame 3: root-pass `effect_backdrop(true)` with zero active layers (but `layer_fmt` still in `extra`).
     let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
     slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
     renderer.prepare(device, queue, &mut text.atlas, &[slot], size);
     assert_eq!(renderer.backdrops.len(), 1);
-    assert_eq!(renderer.backdrops[0].format, OFFSCREEN_FORMAT);
+    assert_eq!(renderer.backdrops[0].format, main_fmt);
 
     // Frame 4: a backdrop blur inside a hidden (`opacity == 0`) layer allocates nothing on a fresh renderer.
     let mut fresh = Renderer::new(device, OFFSCREEN_FORMAT);
@@ -505,13 +508,15 @@ fn main_pass_backdrop_skips_rgba16float_after_isolated_layer_runs() {
 fn layer_backdrop_and_pyramid_shrink_and_release_when_unused() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
-    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let main_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = Renderer::new(device, main_fmt);
+    let layer_fmt = renderer.layer_format();
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let images = crate::pixels::ImageAtlas::default();
     let size = (1024, 768);
 
     // Full-window backdrop blur inside an isolated layer (e.g. a faded dropzone):
-    // only `layers::FORMAT` is pooled (no unused root-format copy).
+    // only `layer_fmt` is pooled (no unused root-format copy).
     let layer_blur = [
         Instance::begin_layer([0.0, 0.0, 1024.0, 768.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() }),
         rect([0.0, 0.0, 1024.0, 768.0], [0.2, 0.3, 0.4, 1.0]),
@@ -520,7 +525,7 @@ fn layer_backdrop_and_pyramid_shrink_and_release_when_unused() {
     ];
     renderer.prepare(device, queue, &mut text.atlas, &layer_blur, size);
     assert_eq!(renderer.backdrops.len(), 1);
-    assert_eq!(renderer.backdrops[0].format, layers::FORMAT);
+    assert_eq!(renderer.backdrops[0].format, layer_fmt);
     let large_pyr = renderer.backdrop_blur.as_ref().unwrap().pyramid_size().unwrap();
     assert!(large_pyr[0] >= 512 && large_pyr[1] >= 384, "expected large pyramid, got {large_pyr:?}");
 
@@ -534,11 +539,11 @@ fn layer_backdrop_and_pyramid_shrink_and_release_when_unused() {
     let small_pyr = renderer.backdrop_blur.as_ref().unwrap().pyramid_size().unwrap();
     assert_eq!(small_pyr, [backdrop_blur::STEP, backdrop_blur::STEP], "pyramid shrinks to pill size");
 
-    // `trim_unused()` drops the now-inactive `Rgba16Float` backdrop and unbinds it from `BackdropBlur`.
+    // `trim_unused()` drops the now-inactive layer-format backdrop and unbinds it from `BackdropBlur`.
     renderer.trim_unused(&mut text.atlas.resident_caches, &images);
     assert_eq!(renderer.backdrops.len(), 1);
-    assert_eq!(renderer.backdrops[0].format, OFFSCREEN_FORMAT);
-    assert!(!renderer.backdrop_blur.as_ref().unwrap().has_backdrop_binding(layers::FORMAT));
+    assert_eq!(renderer.backdrops[0].format, main_fmt);
+    assert!(!renderer.backdrop_blur.as_ref().unwrap().has_backdrop_binding(layer_fmt));
 
     // After `BACKDROP_IDLE_FRAMES` blur-free frames, both the remaining backdrop and pyramid release.
     let plain = [rect([0.0, 0.0, 1024.0, 768.0], [0.2, 0.3, 0.4, 1.0])];
@@ -558,12 +563,13 @@ fn explicit_add_format_rgba16float_keeps_main_pass_backdrop() {
     let size = (256, 128);
 
     // Caller explicitly registers `Rgba16Float` as a compositor target format.
-    renderer.add_format(device, layers::FORMAT);
+    let hdr_fmt = wgpu::TextureFormat::Rgba16Float;
+    renderer.add_format(device, hdr_fmt);
     let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
     slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
     renderer.prepare(device, queue, &mut text.atlas, &[slot], size);
     assert!(
-        renderer.backdrops.iter().any(|b| b.format == layers::FORMAT),
+        renderer.backdrops.iter().any(|b| b.format == hdr_fmt),
         "explicit add_format(Rgba16Float) must keep an Rgba16Float backdrop for main-pass effects",
     );
     assert!(renderer.backdrops.iter().any(|b| b.format == OFFSCREEN_FORMAT));
@@ -573,26 +579,28 @@ fn explicit_add_format_rgba16float_keeps_main_pass_backdrop() {
 fn format_change_seeds_active_backdrop_and_ignores_idle_cooldown() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
-    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let main_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = Renderer::new(device, main_fmt);
+    let layer_fmt = renderer.layer_format();
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let size = (1024, 768);
 
-    // Frame 1: full-window root-pass `effect_backdrop` -> OFFSCREEN_FORMAT copy is 1024x768.
+    // Frame 1: full-window root-pass `effect_backdrop` -> main_fmt copy is 1024x768.
     let mut slot = rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0]);
     slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
     renderer.prepare(device, queue, &mut text.atlas, &[slot], size);
     assert_eq!(renderer.backdrops.len(), 1);
     assert_eq!((renderer.backdrops[0].texture.width(), renderer.backdrops[0].texture.height()), size);
 
-    // Frame 2: only a tiny layer-scoped blur -> OFFSCREEN_FORMAT enters IdleCounting at 1024x768,
-    // while `layers::FORMAT` is Active at a small region around (480, 700).
+    // Frame 2: only a tiny layer-scoped blur -> main_fmt enters IdleCounting at 1024x768,
+    // while `layer_fmt` (`Rgba8Unorm`) is Active at a small region around (480, 700).
     let tiny_layer_blur = [
         Instance::begin_layer([460.0, 680.0, 100.0, 60.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() }),
         blur([480.0, 700.0, 32.0, 16.0], 2.0),
         Instance::end_layer(),
     ];
     renderer.prepare(device, queue, &mut text.atlas, &tiny_layer_blur, size);
-    let active_layer = renderer.backdrops.iter().find(|b| b.format == layers::FORMAT).unwrap();
+    let active_layer = renderer.backdrops.iter().find(|b| b.format == layer_fmt).unwrap();
     let expected = (active_layer.origin, active_layer.texture.width(), active_layer.texture.height());
     assert!(expected.1 < size.0 && expected.2 < size.1, "layer backdrop is region-sized: {expected:?}");
 
@@ -606,7 +614,7 @@ fn format_change_seeds_active_backdrop_and_ignores_idle_cooldown() {
     let plain = [rect([0.0, 0.0, 64.0, 64.0], [1.0; 4])];
     renderer.prepare(device, queue, &mut text.atlas, &plain, size);
     let count_before = renderer.backdrops.len();
-    renderer.add_format(device, wgpu::TextureFormat::Bgra8Unorm);
+    renderer.add_format(device, wgpu::TextureFormat::Bgra8UnormSrgb);
     assert_eq!(renderer.backdrops.len(), count_before, "idle cooldown must not seed new backdrop formats");
-    assert!(!renderer.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8Unorm));
+    assert!(!renderer.backdrops.iter().any(|b| b.format == wgpu::TextureFormat::Bgra8UnormSrgb));
 }

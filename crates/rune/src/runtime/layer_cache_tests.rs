@@ -229,7 +229,7 @@ fn cache_rerasterizes_at_new_resolution_after_ancestor_scale_settles() {
     rt.frame(0.0);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (200, 200));
     assert_eq!(renderer.layer_stats().extra_passes, 1);
-    assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 8);
+    assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 4);
     let _ = pixels(&gpu, &renderer, &target);
 
     // Frame 2: during scale gesture to 2.0x (dt = 0.016 < STATIC_SCALE_SETTLE), composites scaled without re-rasterizing.
@@ -237,13 +237,13 @@ fn cache_rerasterizes_at_new_resolution_after_ancestor_scale_settles() {
     rt.frame(0.016);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (200, 200));
     assert_eq!(renderer.layer_stats().extra_passes, 0, "composite existing texture during scale gesture");
-    assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 8, "still 1x texture before settle");
+    assert_eq!(renderer.layer_stats().bytes, 64 * 64 * 4, "still 1x texture before settle");
 
     // Frame 3: after scale settles (dt = 0.15 >= STATIC_SCALE_SETTLE), re-rasterizes at 2.0x (96x96 -> 128x128 bucket).
     rt.frame(0.15);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (200, 200));
     assert_eq!(renderer.layer_stats().extra_passes, 1, "re-rasterize at new resolution once settled");
-    assert_eq!(renderer.layer_stats().bytes, 128 * 128 * 8, "upgraded to 2x texture bucket");
+    assert_eq!(renderer.layer_stats().bytes, 128 * 128 * 4, "upgraded to 2x texture bucket");
     let out = pixels(&gpu, &renderer, &target);
     assert_eq!(out[(100 * 200 + 100) * 4 + 3], 255);
 
@@ -274,7 +274,7 @@ fn cache_lru_eviction_under_small_budget_evicts_oldest_and_recaches_cleanly() {
     }
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let one_bucket = 64 * 64 * 8;
+    let one_bucket = 64 * 64 * 4;
     // Budget fits at most 2 cached 64x64 textures.
     renderer.set_cache_budget(one_bucket * 2);
     assert_eq!(renderer.cache_budget(), one_bucket * 2);
@@ -677,7 +677,7 @@ fn over_budget_cache_falls_back_to_a_viewport_sized_target() {
     let target = Offscreen::new(&gpu.device, 32, 32);
     let mut want = None;
     // In budget it caches a 320 px bucket; the fallback draws the same group through the 32 px it shows.
-    for budget in [DEFAULT_CACHE_BUDGET, 64 * 64 * 8] {
+    for budget in [DEFAULT_CACHE_BUDGET, 64 * 64 * 4] {
         let mut rt = Runtime::new((), view, (32.0, 32.0), Env { scale: 1.0, system_dark: true });
         let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         renderer.set_cache_budget(budget);
@@ -690,7 +690,7 @@ fn over_budget_cache_falls_back_to_a_viewport_sized_target() {
         match &want {
             None => want = Some(out),
             Some(w) => {
-                assert!(renderer.layer_stats().bytes <= 64 * 64 * 8, "over-budget fallback stays viewport-sized: {:?}", renderer.layer_stats());
+                assert!(renderer.layer_stats().bytes <= 64 * 64 * 4, "over-budget fallback stays viewport-sized: {:?}", renderer.layer_stats());
                 assert!(out.iter().zip(w).all(|(a, b)| a.abs_diff(*b) <= 1), "fallback draws like the cache");
             }
         }
