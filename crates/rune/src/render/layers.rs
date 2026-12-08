@@ -76,6 +76,9 @@ pub(super) struct Layers {
     /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
     /// and cleared once `encode_layers_timed` populates it.
     cache_render_pending: std::sync::atomic::AtomicBool,
+    /// True once a caller explicitly registers `FORMAT` (`Rgba16Float`) via `add_format` or
+    /// `set_format` (distinct from internal isolated-layer pipeline registration).
+    pub(super) explicit_layer_format_target: bool,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
     #[cfg(test)]
     peak: u64,
@@ -171,6 +174,7 @@ impl Default for Layers {
             cache_budget: DEFAULT_CACHE_BUDGET,
             frame_stamp: 0,
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
+            explicit_layer_format_target: false,
             #[cfg(test)]
             peak: 0,
             #[cfg(test)]
@@ -428,7 +432,7 @@ impl Renderer {
             t.composite_parent = parent_identity;
         }
         if self.layers.targets.iter().any(Option::is_some) {
-            self.add_format(device, FORMAT);
+            self.add_layer_target_format(device, FORMAT);
             self.add_layer_format(device, self.format);
             for index in 0..self.extra.len() { self.add_layer_format(device, self.extra[index].0); }
         }
@@ -556,13 +560,12 @@ impl Renderer {
                     if l.blur > 0.0 {
                         let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
                         if t.blur.is_none() {
-                            t.blur = Some(pipeline.scratch(device, &t.texture));
+                            t.blur = Some(pipeline.scratch(device, &t.texture, [rect[2], rect[3]], l.blur));
                             self.layers.allocations += 1;
                         }
-                        if t.blur.as_mut().unwrap().prepare(device, pipeline, staging,
-                            [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter) {
-                            self.layers.allocations += 1;
-                        }
+                        self.layers.allocations += u64::from(t.blur.as_mut().unwrap().prepare(
+                            device, pipeline, staging, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
+                        ));
                     }
                     staging.write_buffer(&t.projection, 0, bytemuck::cast_slice(&rect));
                     let mut quad = Instance::begin_layer(rect, l.clip, LayerSpec {

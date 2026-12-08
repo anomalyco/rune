@@ -35,3 +35,45 @@ fn target_capacity_handles_large_buffer_limits_without_overflow_or_over_allocati
     // Tiny buffer limits never shrink below current capacity.
     assert_eq!(target_capacity(MAX_BACKDROP_BLURS, 10, 4096), MAX_BACKDROP_BLURS);
 }
+
+#[test]
+fn pyramid_target_size_shrinks_past_four_times_area_and_keeps_hysteresis() {
+    use super::pyramid_target_size;
+    let cap = [1472, 832];
+    assert_eq!(pyramid_target_size(None, [128, 64], cap), [128, 64]);
+    // Within 4× area: keep existing dimensions to avoid reallocation jitter.
+    assert_eq!(pyramid_target_size(Some([192, 64]), [128, 64], cap), [192, 64]);
+    assert_eq!(pyramid_target_size(Some([128, 128]), [128, 64], cap), [128, 128]);
+    // Orientation shift within 4× area: grow monotonically up to cap.
+    assert_eq!(pyramid_target_size(Some([128, 128]), [192, 64], cap), [192, 128]);
+    // Full-window dropzone blur closed, leaving only a small button blur: shrink immediately.
+    assert_eq!(pyramid_target_size(Some([1408, 768]), [64, 64], cap), [64, 64]);
+    // Mild window shrink within 4× area clamps to the new cap.
+    assert_eq!(pyramid_target_size(Some([1408, 768]), [960, 576], [1024, 640]), [1024, 640]);
+    // Orientation flip whose union would overshoot 4× area switches directly to `need`.
+    assert_eq!(pyramid_target_size(Some([64, 512]), [256, 64], cap), [256, 64]);
+    // Degenerate zero `need` clamps to `STEP`.
+    assert_eq!(pyramid_target_size(None, [0, 0], cap), [super::STEP, super::STEP]);
+}
+
+#[test]
+fn backdrop_retention_releases_after_idle_frames_and_resets_on_use() {
+    use crate::render::pass::{
+        BACKDROP_IDLE_FRAMES, BackdropRetention, BackdropRetentionEffect, BackdropRetentionEvent,
+    };
+    let mut state = BackdropRetention::default();
+    assert_eq!(state, BackdropRetention::Active);
+    for frame in 1..BACKDROP_IDLE_FRAMES {
+        assert_eq!(state.step(BackdropRetentionEvent::Unused), BackdropRetentionEffect::Keep);
+        assert_eq!(state, BackdropRetention::IdleCounting { idle_frames: frame });
+    }
+    // A single active frame resets the idle counter back to Active.
+    assert_eq!(state.step(BackdropRetentionEvent::Used), BackdropRetentionEffect::Keep);
+    assert_eq!(state, BackdropRetention::Active);
+    // Reaching BACKDROP_IDLE_FRAMES consecutive unused frames emits Release.
+    for _ in 1..BACKDROP_IDLE_FRAMES {
+        assert_eq!(state.step(BackdropRetentionEvent::Unused), BackdropRetentionEffect::Keep);
+    }
+    assert_eq!(state.step(BackdropRetentionEvent::Unused), BackdropRetentionEffect::Release);
+    assert_eq!(state, BackdropRetention::Active);
+}

@@ -141,15 +141,20 @@ impl Renderer {
     /// 2560x1440 window keeps kilobytes where two copies of the window were 43 MB.)
     pub(in crate::render) fn backdrop_frame(&self, (vw, vh): (u32, u32)) -> ([u32; 2], [u32; 2]) {
         let mut reads: Option<[u32; 4]> = None;
-        for (_, i) in &self.effects {
-            let rect = if i.kind() == Some(Kind::BackdropBlur) {
+        for (at, i) in &self.effects {
+            let is_blur = i.kind() == Some(Kind::BackdropBlur);
+            if !is_blur && i.params[0] == 0.0 {
+                continue;
+            }
+            if self.effect_target(*at).is_none() {
+                continue;
+            }
+            let rect = if is_blur {
                 let Some(plan) = backdrop_blur::plan_region(i, (vw, vh)) else { continue };
                 let r = plan.region;
                 [r[0].floor().max(0.0) as u32, r[1].floor().max(0.0) as u32, (r[2].ceil().max(0.0) as u32).min(vw), (r[3].ceil().max(0.0) as u32).min(vh)]
-            } else if i.params[0] != 0.0 {
-                return ([0, 0], [vw.max(1), vh.max(1)]);
             } else {
-                continue;
+                return ([0, 0], [vw.max(1), vh.max(1)]);
             };
             reads = Some(match reads {
                 Some(b) => [b[0].min(rect[0]), b[1].min(rect[1]), b[2].max(rect[2]), b[3].max(rect[3])],
@@ -159,11 +164,110 @@ impl Renderer {
         let b = reads.unwrap_or([0, 0, 1, 1]);
         let need = [b[2].saturating_sub(b[0]), b[3].saturating_sub(b[1])].map(|v| v.max(1).next_multiple_of(pass::BACKDROP_STEP));
         let area = |s: [u32; 2]| s[0] as u64 * s[1] as u64;
-        let size = match self.backdrops.iter().find(|bd| bd.format == self.format).map(|bd| [bd.texture.width(), bd.texture.height()]) {
-            Some(have) if have[0] >= need[0] && have[1] >= need[1] && area(have) <= 4 * area(need) => have,
+        let existing = self
+            .backdrops
+            .iter()
+            .find(|bd| bd.format == self.format && bd.retention == pass::BackdropRetention::Active)
+            .or_else(|| self.backdrops.iter().find(|bd| bd.retention == pass::BackdropRetention::Active))
+            .or_else(|| self.backdrops.iter().find(|bd| bd.format == self.format))
+            .or_else(|| self.backdrops.first())
+            .map(|bd| [bd.texture.width(), bd.texture.height()]);
+        let size = match existing {
+            Some(have) if have[0] >= need[0] && have[1] >= need[1] && area(have) <= area(need).saturating_mul(4) => have,
             _ => need,
         };
         ([b[0], b[1]], size)
+    }
+
+    /// Ensures pooled backdrop copies exist only for target formats that have an active, visible
+    /// backdrop-reading effect this frame (`effect_target` skips effects inside hidden or cached
+    /// layers, and off-viewport `BackdropBlur` records are ignored). `layers::FORMAT`
+    /// (`Rgba16Float`, 8 B/px) is pooled only when an effect renders inside an isolated layer, when
+    /// `self.format == layers::FORMAT`, or when a caller explicitly registered `layers::FORMAT` via
+    /// `add_format` / `set_format` — not merely because an isolated layer ran earlier and left
+    /// `layers::FORMAT` in `self.extra`. Unused copies age out via [`pass::BackdropRetention`],
+    /// unbinding their `BackdropBlur` source bind groups so `wgpu` releases the GPU textures.
+    pub(in crate::render) fn prepare_backdrops(&mut self, device: &wgpu::Device, viewport: (u32, u32)) {
+        let mut main_used = false;
+        let mut layer_used = false;
+        for &(at, ref i) in &self.effects {
+            let is_blur = i.kind() == Some(Kind::BackdropBlur);
+            if !is_blur && i.params[0] == 0.0 {
+                continue;
+            }
+            if is_blur && backdrop_blur::plan_region(i, viewport).is_none() {
+                continue;
+            }
+            match self.effect_target(at) {
+                Some((Some(_), _)) => layer_used = true,
+                Some((None, _)) => main_used = true,
+                None => {}
+            }
+        }
+        self.backdrop_used = main_used || layer_used;
+        let main_format = self.format;
+        let explicit_layer_target = self.layers.explicit_layer_format_target;
+        if self.backdrop_used {
+            // Every active pooled copy holds the same part of the window, so a backdrop reads the
+            // same texels whichever format its pass draws in.
+            let (origin, size) = self.backdrop_frame(viewport);
+            if main_used {
+                self.ensure_backdrop(device, main_format, origin, size);
+                for index in 0..self.extra.len() {
+                    let fmt = self.extra[index].0;
+                    if fmt != layers::FORMAT || explicit_layer_target {
+                        self.ensure_backdrop(device, fmt, origin, size);
+                    }
+                }
+            }
+            if layer_used {
+                self.ensure_backdrop(device, layers::FORMAT, origin, size);
+            }
+        }
+        let extra = &self.extra;
+        let blur = &mut self.backdrop_blur;
+        self.backdrops.retain_mut(|bd| {
+            let is_main_extra = (bd.format != layers::FORMAT || explicit_layer_target)
+                && extra.iter().any(|(f, _)| *f == bd.format);
+            let needed = (main_used && (bd.format == main_format || is_main_extra))
+                || (layer_used && bd.format == layers::FORMAT);
+            if needed {
+                return true;
+            }
+            let keep = bd.retention.step(pass::BackdropRetentionEvent::Unused)
+                == pass::BackdropRetentionEffect::Keep;
+            if !keep && let Some(b) = blur.as_mut() {
+                b.unbind_backdrop(bd.format);
+            }
+            keep
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drop_inactive_backdrops(&mut self) {
+        let blur = &mut self.backdrop_blur;
+        self.backdrops.retain(|bd| {
+            let keep = bd.retention == pass::BackdropRetention::Active;
+            if !keep && let Some(b) = blur.as_mut() {
+                b.unbind_backdrop(bd.format);
+            }
+            keep
+        });
+        if !self.has_backdrop_blur() && let Some(blur) = &mut self.backdrop_blur {
+            blur.drop_pyramid();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drop_cached_hit_scratches(&mut self) {
+        for (index, slot) in self.layers.targets.iter_mut().enumerate() {
+            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Cached { .. }))
+                && let Some(t) = slot.as_mut()
+            {
+                t.blur = None;
+                t.shader = None;
+            }
+        }
     }
 
     /// What a window at rest gives back (`window::rest`): every spare target (the first menu,
@@ -194,12 +298,16 @@ impl Renderer {
         } else {
             self.prune_images(images);
         }
-        // The backdrop copies (one full-window texture per target format) and the blur pyramid:
-        // out of sight, or when the last frame read none (a session's jump button had blurred
-        // what was under it, and Home doesn't).
+        self.drop_cached_hit_scratches();
+        // The backdrop copies and the blur pyramid: out of sight, or when the last frame read
+        // none (a session's jump button had blurred what was under it, and Home doesn't). When
+        // only a subset of formats stayed active (for example a layer-scoped blur closed while a
+        // root blur remained), drop the inactive format copies and any unused blur pyramid.
         if all || !self.backdrop_used {
             self.backdrops.clear();
             if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
+        } else {
+            self.drop_inactive_backdrops();
         }
         if !all {
             self.uploads.trim_oversized();
@@ -210,10 +318,11 @@ impl Renderer {
 
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
     /// unshown `El::cache` textures untouched for at least [`RETAINED_TRIM_GRACE_FRAMES`] frames
-    /// (removing evicted nodes from `resident`), trims spare layer targets down to
-    /// [`WARM_SPARE_BYTES`] (4 MiB instead of draining to 0 mid-animation), prunes GPU textures
-    /// for image atlas pages emptied by `ImageAtlas::trim_unused`, clears backdrop copies and
-    /// the blur pyramid when the last frame read none, and trims oversized staging chunks.
+    /// (removing evicted nodes from `resident`), releases dead blur/shader scratches on retained,
+    /// cached-hit, and parked targets, trims spare layer targets down to [`WARM_SPARE_BYTES`]
+    /// (4 MiB instead of draining to 0 mid-animation), prunes GPU textures for image atlas pages
+    /// emptied by `ImageAtlas::trim_unused`, clears inactive backdrop copies and any unused blur
+    /// pyramid, and trims oversized staging chunks.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         let stamp = self.layers.frame_stamp;
@@ -222,11 +331,18 @@ impl Renderer {
             if !keep && let Some((node, _)) = t.cache { resident.remove(&node); }
             keep
         });
+        for t in self.layers.retained.iter_mut().chain(&mut self.layers.spare) {
+            t.blur = None;
+            t.shader = None;
+        }
+        self.drop_cached_hit_scratches();
         self.layers.trim_spare(WARM_SPARE_BYTES);
         self.prune_images(images);
         if !self.backdrop_used {
             self.backdrops.clear();
             if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
+        } else {
+            self.drop_inactive_backdrops();
         }
         self.uploads.trim_oversized();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]

@@ -32,13 +32,63 @@ pub(super) struct Pipeline {
     sampler: wgpu::Sampler,
 }
 
+/// Bucket granularity for layer-blur intermediate textures (matches `layers::plan::BUCKET`).
+const WORK_BUCKET: u32 = 64;
+
+/// Computes bucketed dimensions (in `WORK_BUCKET` steps, clamped to `cap`) for a layer-blur
+/// intermediate texture covering `target`. On initial allocation or when `have` exceeds four times
+/// `need`'s area, chooses the tight bucket so static wide blurs use minimal VRAM. When an existing
+/// texture must grow (for example while `sigma` animates down toward 3 px), doubles the
+/// overflowing axis so reallocations stay logarithmic across the sweep.
+pub(super) fn work_target_size(have: Option<[u32; 2]>, target: [f32; 2], cap: [u32; 2]) -> [u32; 2] {
+    let cap = [cap[0].max(1), cap[1].max(1)];
+    let need = [0, 1].map(|k| {
+        let px = (target[k].ceil().max(1.0) as u32).min(cap[k]);
+        px.checked_next_multiple_of(WORK_BUCKET).unwrap_or(cap[k]).min(cap[k])
+    });
+    let area = |s: [u32; 2]| u64::from(s[0]) * u64::from(s[1]);
+    let limit = area(need).saturating_mul(4);
+    match have {
+        Some(h)
+            if h[0] >= need[0]
+                && h[1] >= need[1]
+                && h[0] <= cap[0]
+                && h[1] <= cap[1]
+                && area(h) <= limit =>
+        {
+            h
+        }
+        Some(h) if area(h) <= limit => {
+            let grown = [0, 1].map(|k| {
+                if h[k] < need[k] {
+                    h[k].saturating_mul(2).max(need[k]).min(cap[k])
+                } else {
+                    h[k].min(cap[k])
+                }
+            });
+            if area(grown) <= limit { grown } else { need }
+        }
+        _ => need,
+    }
+}
+
+fn reduced_extent(size: [f32; 2], sigma: f32) -> [f32; 2] {
+    let reduction = (sigma.clamp(0.001, MAX_SIGMA) / 3.0).clamp(1.0, 8.0);
+    size.map(|v| (v / reduction).ceil())
+}
+
 pub(super) struct Scratch {
+    /// Owning layer texture bucket dimensions (`[width, height]`).
+    source_size: [u32; 2],
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    /// The reduced work target, allocated the first time a blur needs one and kept after.
+    /// Secondary reduced-resolution work target; allocated only in `Mode::Reduced` and dropped on
+    /// return to `Mode::Direct`.
     work: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
     uniforms: [wgpu::Buffer; 4],
-    bindings: [wgpu::BindGroup; 4],
+    /// `[0]` reads the owning layer `source` (pass 0); `[1]` reads `self.view` (pass 1); `[2]`
+    /// reads `self.view` for reduced reconstruction (pass 3).
+    bindings: [wgpu::BindGroup; 3],
     additive: bool,
     mode: Mode,
     /// Set by `forget_uniforms`: the next `prepare` writes even when nothing changed.
@@ -144,27 +194,48 @@ impl Pipeline {
         Self { pipelines, layout, sampler }
     }
 
-    pub fn scratch(&self, device: &wgpu::Device, source: &wgpu::Texture) -> Scratch {
+    fn make_texture(device: &wgpu::Device, label: &'static str, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("layer gaussian scratch"), size: source.size(), mip_level_count: 1, sample_count: 1,
-            dimension: wgpu::TextureDimension::D2, format: super::layers::FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+            label: Some(label),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: super::layers::FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
+        (texture, view)
+    }
+
+    fn bind_input(&self, device: &wgpu::Device, label: &'static str, view: &wgpu::TextureView, uniform: &wgpu::Buffer) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+            ],
+        })
+    }
+
+    pub fn scratch(&self, device: &wgpu::Device, source: &wgpu::Texture, size: [f32; 2], sigma: f32) -> Scratch {
+        let source_size = [source.width(), source.height()];
+        let initial = work_target_size(None, reduced_extent(size, sigma), source_size);
+        let (texture, view) = Self::make_texture(device, "layer gaussian scratch", initial);
         let input = source.create_view(&Default::default());
         let uniforms = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gaussian taps"), size: std::mem::size_of::<Uniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         }));
-        let bindings = std::array::from_fn(|axis| device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gaussian input"), layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(if axis == 0 { &input } else { &view }) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: uniforms[axis].as_entire_binding() },
-            ],
-        }));
-        Scratch { texture, view, uniforms, bindings, work: None, additive: false, mode: Mode::Unprepared,
+        let bindings = [
+            self.bind_input(device, "gaussian input", &input, &uniforms[0]),
+            self.bind_input(device, "gaussian input", &view, &uniforms[1]),
+            self.bind_input(device, "gaussian input", &view, &uniforms[3]),
+        ];
+        Scratch { source_size, texture, view, uniforms, bindings, work: None, additive: false, mode: Mode::Unprepared,
             stale: false, #[cfg(test)] uniform_writes: 0 }
     }
 
@@ -181,7 +252,7 @@ impl Pipeline {
                     0 => (&scratch.view, &scratch.bindings[0], reduced),
                     1 => (work, &scratch.bindings[1], reduced),
                     2 => (&scratch.view, bind, reduced),
-                    _ => (destination, &scratch.bindings[3], size),
+                    _ => (destination, &scratch.bindings[2], size),
                 },
                 _ => (if axis == 0 { &scratch.view } else { destination }, &scratch.bindings[axis], size),
             };
@@ -214,37 +285,44 @@ impl Scratch {
     /// Makes the next `prepare` write the uniforms again.
     pub fn forget_uniforms(&mut self) { self.stale = true; }
 
-    pub fn prepare(&mut self, device: &wgpu::Device, pipeline: &Pipeline, staging: &rune_staging::Staging, size: [f32; 2], sigma: f32, additive: bool) -> bool {
+    pub fn prepare(&mut self, device: &wgpu::Device, pipeline: &Pipeline, staging: &rune_staging::Staging, size: [f32; 2], sigma: f32, additive: bool) -> u32 {
         let sigma = sigma.clamp(0.001, MAX_SIGMA);
-        if !self.stale && self.additive == additive && self.mode.matches(size, sigma) { return false; }
-        let reduction = (sigma / 3.0).clamp(1.0, 8.0);
-        let reduced = size.map(|v| (v / reduction).ceil());
+        if !self.stale && self.additive == additive && self.mode.matches(size, sigma) { return 0; }
+        let reduced = reduced_extent(size, sigma);
         let next = if reduced != size {
             Mode::Reduced { size, reduced, sigma }
         } else {
             Mode::Direct { size, sigma }
         };
-        let allocated = matches!(next, Mode::Reduced { .. }) && self.work.is_none();
+        let mut allocations = 0u32;
+        let primary_have = [self.texture.width(), self.texture.height()];
+        let primary_want = work_target_size(Some(primary_have), reduced, self.source_size);
+        if primary_want != primary_have {
+            let (texture, view) = Pipeline::make_texture(device, "layer gaussian scratch", primary_want);
+            self.bindings[1] = pipeline.bind_input(device, "gaussian input", &view, &self.uniforms[1]);
+            self.bindings[2] = pipeline.bind_input(device, "gaussian input", &view, &self.uniforms[3]);
+            self.texture = texture;
+            self.view = view;
+            allocations += 1;
+        }
+        match next {
+            Mode::Reduced { reduced, .. } => {
+                let work_have = self.work.as_ref().map(|(t, _, _)| [t.width(), t.height()]);
+                let work_want = work_target_size(work_have, reduced, self.source_size);
+                if work_have != Some(work_want) {
+                    let (texture, view) = Pipeline::make_texture(device, "gaussian reduced work", work_want);
+                    let bind = pipeline.bind_input(device, "gaussian reduced input", &view, &self.uniforms[2]);
+                    self.work = Some((texture, view, bind));
+                    allocations += 1;
+                }
+            }
+            Mode::Direct { .. } | Mode::Unprepared => {
+                self.work = None;
+            }
+        }
         self.mode = next;
         self.additive = additive;
         self.stale = false;
-        if allocated {
-            // Allocate against the stable primary bucket, not each animated reduced size.
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("gaussian reduced work"), size: self.texture.size(), mip_level_count: 1, sample_count: 1,
-                dimension: wgpu::TextureDimension::D2, format: super::layers::FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-            });
-            let view = texture.create_view(&Default::default());
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gaussian reduced input"), layout: &pipeline.layout, entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&pipeline.sampler) },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.uniforms[2].as_entire_binding() },
-                ],
-            });
-            self.work = Some((texture, view, bind));
-        }
         let (passes, reduced) = match self.mode {
             Mode::Reduced { reduced, .. } => (4, reduced),
             _ => (2, size),
@@ -270,7 +348,7 @@ impl Scratch {
             staging.write_buffer(&self.uniforms[pass], 0, bytemuck::bytes_of(&u));
             #[cfg(test)] { self.uniform_writes += 1; }
         }
-        allocated
+        allocations
     }
 }
 
