@@ -143,6 +143,42 @@ impl AnimationStore {
         Some(T::read_lanes(&self.l_vel[l0..l0 + T::LANES]))
     }
 
+    /// Samples `prop` on `node` at future store time `store_now` (on the track's own clock)
+    /// without mutating the store, returning `None` when absent, inactive, frozen, waiting on a
+    /// delayed segment, due for a delayed segment at or before `next_now`, or settling at or
+    /// before `next_now`. Matches `tick`'s exact lane-summation order bit-for-bit.
+    pub fn sample_if_moving_at<T: Animatable>(&self, node: NodeId, prop: Prop<T>, store_now: f64) -> Option<T> {
+        let t = *self.index.get(&(node.0, prop.id.0))? as usize;
+        if self.t_slot[t] == NONE || self.frozen(t) { return None; }
+        let c = self.t_clock[t];
+        let next_now = if c == 0 { store_now } else { self.time_of(t) + (store_now - self.now) * f64::from(self.clock_scale(c)) };
+        if !next_now.is_finite() || self.t_next_due[t] <= next_now || next_now >= self.t_settle_at[t] {
+            return None;
+        }
+        let mut out = [0.0; MAX_LANES];
+        let l0 = self.t_lane0[t] as usize;
+        for (i, slot) in out.iter_mut().enumerate().take(T::LANES) {
+            let l = l0 + i;
+            let mut val = self.l_target[l] + self.l_layer[l].sample(next_now).0;
+            let mut m = self.l_more[l];
+            if m != NONE {
+                let mut o2 = 0.0f32;
+                while m != NONE {
+                    let e = &self.extra[m as usize];
+                    if next_now < e.layer.end { o2 += e.layer.sample(next_now).0; }
+                    m = e.next;
+                }
+                val += o2;
+            }
+            *slot = val;
+        }
+        Some(T::read_lanes(&out[..T::LANES]))
+    }
+
+    /// True when `set` touched at least one track that the next `tick` has not yet drained.
+    #[inline]
+    pub fn has_pending_sets(&self) -> bool { !self.set_touched.is_empty() }
+
     /// The exact value at the current `now()` (may be between ticks).
     pub fn sample<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;

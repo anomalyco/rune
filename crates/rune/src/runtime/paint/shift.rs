@@ -9,13 +9,19 @@ use crate::render::{KIND_LAYER, KIND_LAYER_END};
 use super::*;
 use crate::runtime::rect::{inset_edge, union};
 
-pub(super) const ANY_SEEN: u8 = 1 << 0;
-pub(super) const SHIFT_VIS: u8 = 1 << 1;
-pub(super) const SHIFT_OFF: u8 = 1 << 2;
-pub(super) const INNER_CLIP: u8 = 1 << 3;
-pub(super) const INNER_HOVER: u8 = 1 << 4;
-pub(super) const CLIP_HIT: u8 = 1 << 5;
-pub(super) const HAS_HIT: u8 = 1 << 6;
+#[path = "shift/layers.rs"]
+pub(super) mod layers;
+
+pub(super) const ANY_SEEN: u16 = 1 << 0;
+pub(super) const SHIFT_VIS: u16 = 1 << 1;
+pub(super) const SHIFT_OFF: u16 = 1 << 2;
+pub(super) const INNER_CLIP: u16 = 1 << 3;
+pub(super) const INNER_HOVER: u16 = 1 << 4;
+pub(super) const CLIP_HIT: u16 = 1 << 5;
+pub(super) const HAS_HIT: u16 = 1 << 6;
+pub(super) const HAS_LAYER: u16 = 1 << 7;
+pub(super) const INNER_ROUND: u16 = 1 << 8;
+pub(super) const HAS_TEXT_FADE: u16 = 1 << 9;
 
 const EMPTY_BOUNDS: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 
@@ -32,8 +38,10 @@ pub(super) struct ShiftRec {
     /// Tighter device-pixel bounds of `screen_r ± m` across this subtree (matching `build`'s
     /// visibility and pixel-snap cull tests, used to keep an offscreen subtree wholly offscreen).
     pub(super) cull: [f32; 4],
-    pub(super) flags: u8,
+    pub(super) flags: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<ShiftRec>() == 64);
 
 impl Default for ShiftRec {
     fn default() -> Self {
@@ -87,7 +95,7 @@ pub(super) struct ShiftPlan {
     pub(super) group_rect_moved: bool,
     pub(super) inh_base: u64,
     pub(super) inh_full: u64,
-    pub(super) flags: u8,
+    pub(super) flags: u16,
 }
 
 #[inline(always)]
@@ -127,24 +135,24 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
     );
     bounds = union_bounds(bounds, info.rect_pt.map(|v| v * s));
 
-    let common_ok = !info.isolate
-        && n.vis.cutouts.is_empty()
-        && n.vis.clip_radius.is_none()
-        && n.vis.clip_corners.is_none()
+    let has_round = n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some();
+    let common_ok = n.vis.cutouts.is_empty()
         && info.unmasked
         && !n.collapsing
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none());
 
+    let snapped_whole = info.r.iter().all(|v| v.fract() == 0.0);
     let mut shift_vis = common_ok
         && info.can_snap
         && !info.gliding
+        && (!info.isolate || info.visible)
+        && (!has_round || (info.visible && snapped_whole))
         && n.vis.grid.is_none()
         && !n.cold.get().is_some_and(|c| c.help_open)
-        && !matches!(n.text_layout.as_ref(), Some(TextLayout::Paragraphs(p)) if p.waiting())
-        && !n.vis_flags.hit();
-    let shift_off = common_ok;
+        && !matches!(n.text_layout.as_ref(), Some(TextLayout::Paragraphs(p)) if p.waiting());
+    let shift_off = common_ok && !info.isolate && !has_round;
 
     if info.visible
         && let (Some(spec), Some(laid)) = (&n.text, &n.text_layout)
@@ -164,25 +172,39 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         bounds = union_bounds(bounds, tb);
     }
 
+    let mut has_layer = info.isolate;
     let start = rt.paint.keep.recs[i].inst[0] as usize;
     for q in &rt.instances[start..] {
         let kind = q.params[1];
-        if kind == KIND_LAYER || kind == KIND_LAYER_END {
-            shift_vis = false;
+        if kind == KIND_LAYER_END {
+            continue;
+        }
+        if kind == KIND_LAYER {
+            if layers::shift_layer_ok(q) {
+                has_layer = true;
+            } else {
+                shift_vis = false;
+            }
         }
         bounds = union_bounds(bounds, reach(q));
     }
 
+    let has_text_fade = n.text.as_ref().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
     let inner_clip = n.vis.clip.is_some()
         || n.scroll.is_some()
+        || has_round
         || n.elided.is_some()
-        || n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade || t.cold.live.is_some());
-    let mut flags = 0u8;
+        || has_text_fade
+        || n.text.as_ref().is_some_and(|t| t.truncate);
+    let mut flags = 0u16;
     if info.visible { flags |= ANY_SEEN; }
     if shift_vis { flags |= SHIFT_VIS; }
     if shift_off { flags |= SHIFT_OFF; }
     if inner_clip { flags |= INNER_CLIP; }
     if info.hover_owner { flags |= INNER_HOVER; }
+    if has_layer { flags |= HAS_LAYER; }
+    if has_round { flags |= INNER_ROUND; }
+    if has_text_fade { flags |= HAS_TEXT_FADE; }
 
     let sr = &mut rt.paint.keep.shift[i];
     sr.bounds = bounds;
@@ -193,7 +215,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
 /// Where instance `q` can draw: its rect padded 2 px (a shadow by its blur), and whatever its
 /// softness, an effect's bleed or a turned glyph reach past that (`Instance::damage_quad_bounds`).
 pub(super) fn reach(q: &Instance) -> [f32; 4] {
-    let pad = if q.params[1] == KIND_SHADOW { q.params[2] * 3.0 + 2.0 } else { 2.0 };
+    let pad = if q.params[1] == KIND_SHADOW || (q.params[1] == KIND_LAYER && q.params[2] > 0.0) { q.params[2] * 3.0 + 2.0 } else { 2.0 };
     let padded = inset_edge([q.rect[0], q.rect[1], q.rect[0] + q.rect[2], q.rect[1] + q.rect[3]], [-pad; 4]);
     q.damage_quad_bounds().map_or(padded, |(x0, y0, x1, y1)| union_bounds(padded, [x0, y0, x1, y1]))
 }
@@ -202,6 +224,7 @@ pub(super) fn reach(q: &Instance) -> [f32; 4] {
 pub(super) fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: PaintRec, r: usize, p: usize) {
     let own_hit = rec.hits[1] > rec.hits[0]
         || rec.wheel[1] > rec.wheel[0]
+        || rec.overlay[1] > rec.overlay[0]
         || rec.help[1] > rec.help[0]
         || rec.drop[1] > rec.drop[0];
     if own_hit {
@@ -211,8 +234,12 @@ pub(super) fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: Pain
     let parent = &mut shift[p];
     parent.bounds = union_bounds(parent.bounds, child.bounds);
     parent.cull = union_bounds(parent.cull, child.cull);
-    parent.flags |= child.flags & (ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT);
-    if (nodes[p].vis.clip.is_some() || nodes[p].scroll.is_some()) && (child.flags & HAS_HIT) != 0 {
+    parent.flags |= child.flags & (ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE);
+    let p_clips = nodes[p].vis.clip.is_some()
+        || nodes[p].scroll.is_some()
+        || nodes[p].vis.clip_radius.is_some()
+        || nodes[p].vis.clip_corners.is_some();
+    if p_clips && (child.flags & HAS_HIT) != 0 {
         parent.flags |= CLIP_HIT;
     }
     parent.flags &= child.flags | !(SHIFT_VIS | SHIFT_OFF);
@@ -232,7 +259,7 @@ pub(super) fn plan(
     let k = &rt.paint.keep;
     let r = k.prev[o];
     let sr = k.prev_shift[o];
-    if sr.inh_base != inh_base || r.overlay[0] != r.overlay[1] {
+    if sr.inh_base != inh_base {
         return None;
     }
     if pinh.scale != 1.0
@@ -317,6 +344,7 @@ pub(super) fn plan(
             || r.images[0] != r.images[1]
             || r.hits[0] != r.hits[1]
             || r.wheel[0] != r.wheel[1]
+            || r.overlay[0] != r.overlay[1]
             || r.help[0] != r.help[1]
             || r.drop[0] != r.drop[1]
         {
@@ -337,7 +365,11 @@ pub(super) fn plan(
         }
         ShiftMode::Offscreen
     } else {
-        if (sr.flags & SHIFT_VIS) == 0 || (clip_changed && super::reclip::blocked_by_mask_or_fade(pcold, old_outer_clip, pinh.clip, old_outer_paint_clip, vis_clip)) {
+        if (sr.flags & SHIFT_VIS) == 0
+            || ((sr.flags & INNER_ROUND) != 0 && (sr.flags & HAS_TEXT_FADE) != 0)
+            || (clip_changed && (super::reclip::blocked_by_mask_or_fade(pcold, old_outer_clip, pinh.clip, old_outer_paint_clip, vis_clip)
+                || ((sr.flags & (HAS_LAYER | INNER_ROUND)) != 0 && layers::has_open_edge(old_outer_paint_clip))))
+        {
             return None;
         }
         if (sr.flags & INNER_CLIP) != 0 {
@@ -420,28 +452,7 @@ pub(super) fn plan(
 }
 
 #[inline(always)]
-fn shift_instance(q: &mut Instance, plan: &ShiftPlan) {
-    // Every point it places (segment ends, a wrapped image's placement, an outline glyph's
-    // pen); an inner clip moves below, the outer one updates when its ancestor resized.
-    if plan.shift_x != 0.0 || plan.shift_y != 0.0 {
-        q.translate_geometry(plan.shift_x, plan.shift_y);
-    }
-    if plan.clip_changed {
-        super::reclip::patch_instance_clip(q, plan.old_outer_paint_clip, plan.outer_paint_clip, (plan.flags & INNER_CLIP) != 0, plan.shift_x, plan.shift_y);
-    } else if (plan.flags & INNER_CLIP) != 0 {
-        if plan.shift_x != 0.0 {
-            if q.clip[0] != plan.outer_paint_clip[0] { q.clip[0] += plan.shift_x; }
-            if q.clip[2] != plan.outer_paint_clip[2] { q.clip[2] += plan.shift_x; }
-        }
-        if plan.shift_y != 0.0 {
-            if q.clip[1] != plan.outer_paint_clip[1] { q.clip[1] += plan.shift_y; }
-            if q.clip[3] != plan.outer_paint_clip[3] { q.clip[3] += plan.shift_y; }
-        }
-    }
-}
-
-#[inline(always)]
-fn shift_offset(old: f32, delta: f32, s: f32, pow2: bool) -> f32 {
+pub(super) fn shift_offset(old: f32, delta: f32, s: f32, pow2: bool) -> f32 {
     if delta == 0.0 {
         old
     } else if !pow2 && grid(old, s) == old {
@@ -452,7 +463,7 @@ fn shift_offset(old: f32, delta: f32, s: f32, pow2: bool) -> f32 {
 }
 
 #[inline(always)]
-fn shift_drawn(
+pub(super) fn shift_drawn(
     old: [f32; 4],
     h: &Inh,
     plan: &ShiftPlan,
@@ -489,7 +500,7 @@ fn shift_drawn(
 }
 
 #[inline(always)]
-fn shift_hit(rect: [f32; 4], plan: &ShiftPlan) -> [f32; 4] {
+pub(super) fn shift_hit(rect: [f32; 4], plan: &ShiftPlan) -> [f32; 4] {
     [rect[0] + plan.ddx, rect[1] + plan.ddy, rect[2] + plan.ddx, rect[3] + plan.ddy]
 }
 
@@ -508,9 +519,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
 
     if plan.mode == ShiftMode::Visible {
         rt.instances.extend_from_slice(&k.instances[range(r.inst)]);
-        for q in &mut rt.instances[at[0]..] {
-            shift_instance(q, &plan);
-        }
+        layers::shift_instances(&mut rt.instances[at[0]..], &plan);
         let mut copied_mark = false;
         if rt.track_marks {
             rt.marks.resize(at[0], 0);
@@ -525,6 +534,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         }
         rt.hit.hits.extend(k.hits[range(r.hits)].iter().map(|&(id, rect)| (id, shift_hit(rect, &plan))));
         rt.hit.wheel_hits.extend(k.wheel[range(r.wheel)].iter().map(|&(id, rect)| (id, shift_hit(rect, &plan))));
+        rt.hit.overlay_hits.extend(k.overlay[range(r.overlay)].iter().map(|&rect| shift_hit(rect, &plan)));
         let seq = |sq: usize| sq + at[1] - r.hits[0] as usize;
         rt.hit.help_hits.extend(k.help[range(r.help)].iter().map(|&(id, rect, sq, l)| (id, shift_hit(rect, &plan), seq(sq), l)));
         rt.hit.drop_hits.extend(k.drop[range(r.drop)].iter().map(|&(id, rect, sq)| (id, shift_hit(rect, &plan), seq(sq))));
@@ -541,6 +551,8 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
     rt.paint.seen[i..end].copy_from_slice(&k.seen[o..o + len]);
 
     let has_clip = (plan.flags & INNER_CLIP) != 0;
+    let has_layer = (plan.flags & HAS_LAYER) != 0;
+    let has_round = (plan.flags & INNER_ROUND) != 0;
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_sticky = rt.tree.has_sticky;
     let (mut last_old_cold, mut last_new_cold) = (0u32, 0u32);
@@ -560,16 +572,21 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         let new_drawn = shift_drawn(k.drawn[old_idx], &h, &plan, s, pow2, unsnapped);
         rt.paint.drawn[idx] = new_drawn;
         let old_cold = h.cold;
-        if has_hover || plan.group_rect_moved {
+        if has_hover || has_round || plan.group_rect_moved {
             let mut cold = if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] };
             let n = &rt.tree.nodes[idx];
-            if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                cold.group_rect = shift_hit(cold.group_rect, &plan);
-            } else if d == 0 {
-                cold.group_rect = plan.outer_group_rect;
-            } else {
-                let p_cold = rt.paint.inh_scratch[n.parent.unwrap()].cold;
-                cold.group_rect = if p_cold == 0 { inh::DEFAULT_GROUP_RECT } else { rt.paint.inh_cold[p_cold as usize - 1].group_rect };
+            if has_hover || plan.group_rect_moved {
+                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
+                    cold.group_rect = shift_hit(cold.group_rect, &plan);
+                } else if d == 0 {
+                    cold.group_rect = plan.outer_group_rect;
+                } else {
+                    let p_cold = rt.paint.inh_scratch[n.parent.unwrap()].cold;
+                    cold.group_rect = if p_cold == 0 { inh::DEFAULT_GROUP_RECT } else { rt.paint.inh_cold[p_cold as usize - 1].group_rect };
+                }
+            }
+            if has_round {
+                layers::shift_rounded_mask(&mut cold.rounded, plan.shift_x, plan.shift_y);
             }
             let parent_cold = if d == 0 { 0 } else { rt.paint.inh_scratch[n.parent.unwrap()].cold };
             h.cold = if cold == InhCold::DEFAULT {
@@ -598,22 +615,9 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
                 next_idx
             };
         }
-        if has_clip || plan.clip_changed {
-            if plan.mode == ShiftMode::Visible && plan.clip_changed {
-                super::reclip::patch_inh_clips(&mut h.clip, &mut h.paint_clip, plan.old_outer_clip, plan.outer_clip, plan.old_outer_paint_clip, plan.outer_paint_clip, has_clip, plan.shift_x, plan.shift_y);
-            } else if plan.mode == ShiftMode::Visible {
-                if plan.shift_x != 0.0 {
-                    if h.clip[0] != plan.outer_clip[0] { h.clip[0] += plan.shift_x; }
-                    if h.clip[2] != plan.outer_clip[2] { h.clip[2] += plan.shift_x; }
-                    if h.paint_clip[0] != plan.outer_paint_clip[0] { h.paint_clip[0] += plan.shift_x; }
-                    if h.paint_clip[2] != plan.outer_paint_clip[2] { h.paint_clip[2] += plan.shift_x; }
-                }
-                if plan.shift_y != 0.0 {
-                    if h.clip[1] != plan.outer_clip[1] { h.clip[1] += plan.shift_y; }
-                    if h.clip[3] != plan.outer_clip[3] { h.clip[3] += plan.shift_y; }
-                    if h.paint_clip[1] != plan.outer_paint_clip[1] { h.paint_clip[1] += plan.shift_y; }
-                    if h.paint_clip[3] != plan.outer_paint_clip[3] { h.paint_clip[3] += plan.shift_y; }
-                }
+        if has_clip || has_layer || plan.clip_changed {
+            if plan.mode == ShiftMode::Visible {
+                layers::patch_visible_inh_clips(&mut h, &plan, has_clip);
             } else {
                 let n = &rt.tree.nodes[idx];
                 let mut pc = if d == 0 { plan.outer_paint_clip } else { rt.paint.inh_scratch[n.parent.unwrap()].paint_clip };
@@ -651,7 +655,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         let new_inh = if d == 0 {
             ps.inh_base = plan.inh_base;
             plan.inh_full
-        } else if !has_clip && !has_hover && !plan.group_rect_moved {
+        } else if !has_clip && !has_layer && !has_hover && !has_round && !plan.group_rect_moved {
             inh_key_from_base(ps.inh_base, ps.origin, plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip)
         } else {
             let parent_idx = rt.tree.nodes[idx].parent.unwrap();
@@ -702,25 +706,21 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
     let k = &rt.paint.keep;
     let (now, was) = (k.recs[r], k.prev[o]);
     let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-    let bytes = bytemuck::cast_slice::<Instance, u8>;
     let mut differ = Vec::new();
 
     if plan.mode == ShiftMode::Offscreen {
         if now.inst[0] != now.inst[1] { differ.push("instances"); }
         if now.hits[0] != now.hits[1] { differ.push("hits"); }
         if now.wheel[0] != now.wheel[1] { differ.push("wheel hits"); }
+        if now.overlay[0] != now.overlay[1] { differ.push("overlay hits"); }
         if now.help[0] != now.help[1] { differ.push("help hits"); }
         if now.drop[0] != now.drop[1] { differ.push("drop hits"); }
     } else {
         // Each instance against its shifted twin, one at a time: a list of them would be a heap
         // allocation in every scroll frame of a debug build (`tests/alloc.rs`).
-        let (painted, kept) = (&rt.instances[range(now.inst)], &k.instances[range(was.inst)]);
-        let same = painted.len() == kept.len() && painted.iter().zip(kept).all(|(p, q)| {
-            let mut expected = *q;
-            shift_instance(&mut expected, &plan);
-            bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&expected))
-        });
-        if !same { differ.push("instances"); }
+        if !layers::instances_match_shifted(&rt.instances[range(now.inst)], &k.instances[range(was.inst)], &plan) {
+            differ.push("instances");
+        }
         let (ah, bh) = (&rt.hit.hits[range(now.hits)], &k.hits[range(was.hits)]);
         if ah.len() != bh.len() || ah.iter().zip(bh).any(|(&(id1, r1), &(id2, r2))| id1 != id2 || !near_rect(r1, shift_hit(r2, &plan), r2, pow2)) {
             differ.push("hits");
@@ -783,7 +783,8 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
         if sticky_differ { differ.push("sticky frames"); }
     }
     if plan.clip_changed && plan.mode == ShiftMode::Visible && super::reclip::visible_inh_clips_differ(&rt.paint.inh_scratch[r..r + len], &k.inh[o..o + len], plan.old_outer_clip, plan.outer_clip, plan.old_outer_paint_clip, plan.outer_paint_clip, (plan.flags & INNER_CLIP) != 0, plan.shift_x, plan.shift_y) { differ.push("inh clips"); }
-    if rt.hit.overlay_hits[range(now.overlay)] != k.overlay[range(was.overlay)] { differ.push("overlay hits"); }
+    if plan.mode == ShiftMode::Visible && (plan.flags & INNER_ROUND) != 0 && layers::visible_rounded_differ(&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold, &k.inh[o..o + len], &k.inh_cold, plan.shift_x, plan.shift_y) { differ.push("rounded clips"); }
+    if plan.mode == ShiftMode::Visible && layers::overlay_hits_differ(&rt.hit.overlay_hits[range(now.overlay)], &k.overlay[range(was.overlay)], &plan, pow2) { differ.push("overlay hits"); }
     if now.glyphs[1] - now.glyphs[0] != was.glyphs[1] - was.glyphs[0] { differ.push("glyph count"); }
     if k.pages[range(now.pages)] != k.prev_pages[range(was.pages)] { differ.push("atlas pages"); }
     if k.images[range(now.images)] != k.prev_images[range(was.images)] { differ.push("held images"); }
@@ -805,3 +806,6 @@ mod shadow_tests;
 #[cfg(test)]
 #[path = "shift_unsnapped_tests.rs"]
 mod unsnapped_tests;
+#[cfg(test)]
+#[path = "shift_relax_tests.rs"]
+mod relax_tests;

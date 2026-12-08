@@ -22,6 +22,8 @@ pub(in crate::runtime) struct CyclePaint {
     pub(super) slide_glyphs: Vec<([f32; 4], bool)>,
     pub(super) slide_poses: Vec<super::slide::SlidePose>,
     pub(in crate::runtime::paint) icons: Vec<IconSlot>,
+    pub(super) track_slots: Vec<fast::OpacityTrackSlot>,
+    pub(super) scrolls: Vec<scroll::ScrollSlot>,
     mixed: bool,
     /// The node paint last reached, and how many instances it had drawn by then.
     pub(super) opened: (usize, usize),
@@ -29,6 +31,8 @@ pub(in crate::runtime) struct CyclePaint {
     pub(in crate::runtime::paint) open: Option<usize>,
     /// The isolated opacity-cycle subtree whose `KIND_LAYER` is currently open.
     pub(super) open_cycle: Option<OpenCycle>,
+    /// The isolated `prop::OPACITY` track / direct-live subtree whose `KIND_LAYER` is open.
+    pub(super) open_track: Option<fast::OpenTrackLayer>,
     /// Why this paint recorded no window, rotation, or cycle slot for a loop it drew, if it didn't.
     pub(super) missed: Option<&'static str>,
     /// What the last step would have drawn, while `RUNE_LOOP_CHECK=1` runs ordinary frames instead.
@@ -110,6 +114,7 @@ pub(in crate::runtime::paint) struct CycleLayerOpen {
     pub(in crate::runtime::paint) rect: [f32; 4],
     pub(in crate::runtime::paint) base_own: f32,
     pub(in crate::runtime::paint) base_opacity: f32,
+    pub(in crate::runtime::paint) pinh_opacity: f32,
     pub(in crate::runtime::paint) pinh_paint_opacity: f32,
     pub(in crate::runtime::paint) loop_value: Option<f32>,
     pub(in crate::runtime::paint) visible: bool,
@@ -130,7 +135,7 @@ pub(in crate::runtime::paint) struct LeafCycleInfo {
     pub(in crate::runtime::paint) hairline_alpha: f32,
     pub(in crate::runtime::paint) loop_value: Option<f32>,
     pub(in crate::runtime::paint) has_area: bool,
-    pub(in crate::runtime::paint) fill_base_a: f32,
+    pub(in crate::runtime::paint) fill_base: [f32; 4],
     pub(in crate::runtime::paint) border_base_a: f32,
     pub(in crate::runtime::paint) eligible: bool,
 }
@@ -324,6 +329,8 @@ impl CyclePaint {
         shrink_vec(&mut self.slide_glyphs, 256);
         shrink_vec(&mut self.slide_poses, 16);
         shrink_vec(&mut self.icons, 16);
+        shrink_vec(&mut self.track_slots, 16);
+        shrink_vec(&mut self.scrolls, 8);
         shrink_vec(&mut self.anchors, 16);
         shrink_vec(&mut self.next_anchors, 16);
         if let Some(check) = self.check.as_mut() { shrink_vec(check, 64); }
@@ -339,8 +346,11 @@ impl CyclePaint {
         self.slide_glyphs.clear();
         self.slide_poses.clear();
         self.icons.clear();
+        self.track_slots.clear();
+        self.scrolls.clear();
         self.open = None;
         self.open_cycle = None;
+        self.open_track = None;
         self.missed = None;
         self.opened = (usize::MAX, 0);
         self.mixed = false;
@@ -373,45 +383,43 @@ impl CyclePaint {
 
     #[inline]
     pub(in crate::runtime::paint) fn has_open_cycle(&self) -> bool {
-        self.open_cycle.is_some()
+        self.open_cycle.is_some() || self.open_track.is_some()
     }
 
     pub(in crate::runtime::paint) fn disqualify_open(&mut self, why: &'static str) {
-        if let Some(oc) = self.open_cycle.as_mut() {
-            oc.disqualified.get_or_insert(why);
-        }
+        if let Some(oc) = self.open_cycle.as_mut() { oc.disqualified.get_or_insert(why); }
+        if let Some(ot) = self.open_track.as_mut() { ot.disqualified = true; }
     }
 
-    /// Notes a node that finished painting while an isolated opacity-cycle layer is open.
+    /// Notes a node that finished painting while an isolated opacity-cycle or track layer is open.
     pub(in crate::runtime::paint) fn observe_node(&mut self, node: usize, animated_icon: bool) {
-        let Some(oc) = self.open_cycle.as_mut() else { return };
-        if node >= oc.end {
-            oc.disqualified.get_or_insert("a cycle with an exiting child");
-        } else if animated_icon {
-            oc.disqualified.get_or_insert("a cycle with a nested loop");
+        if let Some(oc) = self.open_cycle.as_mut() {
+            if node >= oc.end { oc.disqualified.get_or_insert("a cycle with an exiting child"); }
+            else if animated_icon { oc.disqualified.get_or_insert("a cycle with a nested loop"); }
+        }
+        if let Some(ot) = self.open_track.as_mut() && (node >= ot.end || animated_icon) {
+            ot.disqualified = true;
         }
     }
 
     /// Drops a leaf slot recorded for `node` when post-primitive effects (such as non-unit
     /// brightness) altered its emitted colours after recording.
     pub(in crate::runtime::paint) fn drop_slot_for(&mut self, node: usize) {
-        if self.slots.last().is_some_and(|s| s.node == node) {
-            self.slots.pop();
-        }
+        if self.slots.last().is_some_and(|s| s.node == node) { self.slots.pop(); }
+        if self.track_slots.last().is_some_and(|s| s.node == node) { self.track_slots.pop(); }
     }
 
     /// Updates the just-recorded leaf slot's `hit_scale` when `hit_opacity` differs from
     /// `effective_opacity` (for example under `El::group_opacity`).
     pub(in crate::runtime::paint) fn sync_leaf_hit_scale(&mut self, node: usize, effective_opacity: f32, hit_opacity: f32) {
-        if hit_opacity == effective_opacity {
-            return;
-        }
+        if hit_opacity == effective_opacity { return; }
         if let Some(s) = self.slots.last_mut().filter(|s| s.node == node) {
             let ratio = if effective_opacity > 0.0 { hit_opacity / effective_opacity } else { 1.0 };
             let next = s.opacity_scale * ratio;
-            if next.is_finite() {
-                s.hit_scale = next;
-            }
+            if next.is_finite() { s.hit_scale = next; }
+        }
+        if let Some(s) = self.track_slots.last_mut().filter(|s| s.node == node) {
+            s.sync_hit_scale(effective_opacity, hit_opacity);
         }
     }
 
@@ -443,6 +451,9 @@ impl CyclePaint {
                 _ => {}
             }
         }
+        for slot in self.track_slots.iter_mut().rev() {
+            if slot.layer_folded(start, opacity) { break; }
+        }
         if let Some(slot) = self.rotations.last_mut() && slot.at == start + 1 {
             slot.at = start;
         }
@@ -458,6 +469,7 @@ impl CyclePaint {
             }
         }
         debug_assert!(self.slots.iter().all(|s| !s.has_index(start + 1)));
+        debug_assert!(self.track_slots.iter().all(|s| !s.has_index(start + 1)));
         debug_assert!(self.rotations.iter().all(|s| s.at != start + 1));
         debug_assert!(self.icons.iter().all(|s| s.at != start + 1));
     }
@@ -517,12 +529,15 @@ impl paint_state::PaintState {
         let before = instances.len();
         let opacity = instances[start].fill[3];
         let is_cycle = self.keep.cycles.open_cycle.as_ref().is_some_and(|oc| oc.layer_start == start);
+        let is_track = !is_cycle && self.keep.cycles.open_track.as_ref().is_some_and(|ot| ot.layer_start == start);
         let primitives = before - start - 1;
-        let lone_unscaled = (is_cycle && primitives == 1).then(|| instances[start + 1]);
+        let lone_unscaled = ((is_cycle || is_track) && primitives == 1).then(|| instances[start + 1]);
         crate::render::end_layer(instances, surfaces, marks, start, surface_start);
         let folded = instances.len() < before;
         if is_cycle {
             self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, lone_unscaled);
+        } else if is_track {
+            self.finish_track_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, lone_unscaled);
         } else if folded {
             self.keep.cycles.layer_folded(start, opacity);
         }
@@ -647,8 +662,10 @@ impl RuntimeCore {
     pub(in crate::runtime::paint) fn maybe_open_cycle_layer(&mut self, info: CycleLayerOpen) {
         let n = &self.tree.nodes[info.node];
         let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind) else {
+            self.maybe_open_track_layer(&info);
             return;
         };
+        if let Some(ot) = self.paint.keep.cycles.open_track.as_mut() { ot.disqualified = true; }
         if let Some(oc) = &self.paint.keep.cycles.open_cycle {
             if oc.node != info.node {
                 self.paint.keep.cycles.disqualify_open("a cycle with a nested loop");
@@ -697,8 +714,10 @@ impl RuntimeCore {
     pub(in crate::runtime::paint) fn maybe_record_leaf_cycle(&mut self, info: LeafCycleInfo) {
         let n = &self.tree.nodes[info.node];
         let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind) else {
+            self.maybe_record_leaf_track(&info);
             return;
         };
+        if let Some(ot) = self.paint.keep.cycles.open_track.as_mut() { ot.disqualified = true; }
         if let Some(oc) = &self.paint.keep.cycles.open_cycle {
             if oc.node != info.node {
                 self.paint.keep.cycles.disqualify_open("a cycle with a nested loop");
@@ -730,7 +749,7 @@ impl RuntimeCore {
             return;
         }
         if info.has_area
-            && (!alpha_stable(info.fill_base_a, scale, min_stop, max_stop)
+            && (!alpha_stable(info.fill_base[3], scale, min_stop, max_stop)
                 || !alpha_stable(info.border_base_a, scale, min_stop, max_stop))
         {
             return;
@@ -760,9 +779,16 @@ impl RuntimeCore {
 
 }
 
+#[path = "cycle/fast.rs"]
+mod fast;
+#[path = "cycle/scroll.rs"]
+mod scroll;
 #[path = "cycle/step.rs"]
 mod step;
 
 #[cfg(test)]
 #[path = "cycle_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "cycle_fast_tests.rs"]
+mod fast_tests;

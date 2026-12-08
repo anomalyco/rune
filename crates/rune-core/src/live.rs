@@ -92,6 +92,9 @@ impl LiveText {
         true
     }
     #[doc(hidden)]
+    #[inline]
+    pub fn is_dirty(&self, seen: Option<u128>) -> bool { seen != Some(self.source.value.load(Ordering::Acquire)) }
+    #[doc(hidden)]
     pub fn read(&self, seen: &mut Option<u128>) -> Option<Arc<str>> {
         if *seen == Some(self.source.value.load(Ordering::Acquire)) { return None; }
         let text = lock_unpoisoned(&self.text);
@@ -480,37 +483,45 @@ impl Bound {
     pub fn is_tween(&self) -> bool {
         self.source.linear.is_some()
     }
-    pub fn read(&mut self, clock: &Arc<()>, now: f64) -> (Option<LatchOp>, bool) {
+    /// Read-only twin of [`Self::read`]: checks whether a new op is waiting or a linear tween is
+    /// still active at `now` without starting the tween clock or advancing `self.seen`.
+    pub fn peek_read(&self, clock: &Arc<()>, now: f64) -> (Option<LatchOp>, bool) {
+        let (seq, bits) = self.load_seq_bits();
+        if let Some(linear) = &self.source.linear {
+            let (bits, active) = linear.sample(bits, now - linear.peek_start(clock, now));
+            return ((self.seen != Some((bits, seq))).then_some(LatchOp::Snap(bits)), active);
+        }
+        if self.seen == Some((bits, seq)) { return (None, false); }
+        let op = if self.seen.is_none() { LatchOp::Snap(bits) } else { self.decode_op(seq, bits) };
+        (Some(op), false)
+    }
+    fn load_seq_bits(&self) -> (u64, u128) {
         let mut seq = self.source.seq.load(Ordering::Acquire);
         let mut bits = self.source.value.load(Ordering::Acquire);
         let seq2 = self.source.seq.load(Ordering::Acquire);
-        if seq2 != seq {
-            seq = seq2;
-            bits = self.source.value.load(Ordering::Acquire);
+        if seq2 != seq { seq = seq2; bits = self.source.value.load(Ordering::Acquire); }
+        (seq, bits)
+    }
+    fn decode_op(&self, seq: u64, bits: u128) -> LatchOp {
+        match seq & KIND_MASK {
+            KIND_SNAP => LatchOp::Snap(bits),
+            KIND_SET => LatchOp::Set(bits),
+            KIND_MOVING => LatchOp::Moving { to: bits, velocity: self.source.active.load(Ordering::Acquire) },
+            _ => LatchOp::Pulse { active: self.source.active.load(Ordering::Acquire), rest: bits, hold: self.source.hold_ns.load(Ordering::Acquire) as f64 * 1e-9 },
         }
+    }
+    pub fn read(&mut self, clock: &Arc<()>, now: f64) -> (Option<LatchOp>, bool) {
+        let (seq, bits) = self.load_seq_bits();
         if let Some(linear) = &self.source.linear {
             let (bits, active) = linear.sample(bits, now - linear.start(clock, now));
             if self.seen == Some((bits, seq)) { return (None, active); }
             self.seen = Some((bits, seq));
             return (Some(LatchOp::Snap(bits)), active);
         }
-        let initial = self.seen.is_none();
         if self.seen == Some((bits, seq)) { return (None, false); }
+        let initial = self.seen.is_none();
         self.seen = Some((bits, seq));
-        if initial {
-            return (Some(LatchOp::Snap(bits)), false);
-        }
-        let op = match seq & KIND_MASK {
-            KIND_SNAP => LatchOp::Snap(bits),
-            KIND_SET => LatchOp::Set(bits),
-            KIND_MOVING => LatchOp::Moving { to: bits, velocity: self.source.active.load(Ordering::Acquire) },
-            _ => LatchOp::Pulse {
-                active: self.source.active.load(Ordering::Acquire),
-                rest: bits,
-                hold: self.source.hold_ns.load(Ordering::Acquire) as f64 * 1e-9,
-            },
-        };
-        (Some(op), false)
+        (Some(if initial { LatchOp::Snap(bits) } else { self.decode_op(seq, bits) }), false)
     }
 }
 
