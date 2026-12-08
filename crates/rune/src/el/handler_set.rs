@@ -110,6 +110,8 @@ pub(crate) struct Handlers {
     pub edge_drags: Option<Box<EdgeDrags>>,
     /// `El::on_long_press` / `El::on_long_press_drag` / `El::long_press_delay` (boxed so elements without one pay 8 bytes).
     pub long_press: Option<Box<LongPressSpec>>,
+    /// `El::key_context*` / `El::on_action*` (boxed so elements without keymap data pay 8 bytes).
+    pub keymap: Option<Box<crate::el::handlers::keymap::KeymapElSpec>>,
     /// `El::press_on_down`.
     pub press_on_down: bool,
     /// `El::control_click_presses`: on macOS, keep Ctrl + primary click a primary press.
@@ -305,6 +307,7 @@ impl Empty for Handlers {
         claims_drag_axis: None,
         edge_drags: None,
         long_press: None,
+        keymap: None,
         press_on_down: false,
         control_click_presses: false,
         on_drag_start: None,

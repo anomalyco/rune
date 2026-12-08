@@ -342,6 +342,7 @@ fn same_handlers(
         claims_drag_axis,
         edge_drags,
         long_press,
+        keymap,
         press_on_down,
         control_click_presses,
         on_drag_start,
@@ -428,6 +429,11 @@ fn same_handlers(
         && match (&a.long_press, long_press) {
             (None, None) => true,
             (Some(la), Some(lb)) => la.same(lb),
+            _ => false,
+        }
+        && match (&a.keymap, keymap) {
+            (None, None) => true,
+            (Some(ka), Some(kb)) => ka.same(kb),
             _ => false,
         }
         && a.press_on_down == *press_on_down

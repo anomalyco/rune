@@ -1,7 +1,5 @@
 //! The actions input and layout queue for the next frame's handlers, and how a frame runs them.
-
 use super::*;
-
 mod queue;
 
 #[cfg(debug_assertions)]
@@ -71,6 +69,7 @@ pub(in crate::runtime) enum Action {
     /// `stage`: a playground step pressed it, for the stage (`Play::press`).
     Key { ev: KeyEvent, repeat: bool, stage: bool },
     KeyUp(KeyEvent),
+    Keymap(keymap::KeymapAction),
     /// A wheel delta at window point (x, y) for the `on_wheel` handlers at the pointer,
     /// innermost first, with the gesture's own axis policy: whether the platform reported its
     /// phases (`runtime/input/gesture.rs`).
@@ -513,6 +512,7 @@ impl RuntimeCore {
                 outcome.commits()
             }
             Action::KeyUp(ev) => self.route_key_up(app, &ev, one),
+            Action::Keymap(act) => self.run_keymap_action(app, act, one),
             Action::Wheel { gesture, chain, ev, phased } => self.run_wheel(app, gesture, chain, ev, phased, one),
             Action::WheelRepost(repost) => self.run_wheel_repost(app, repost, one),
             Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, one),

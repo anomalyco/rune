@@ -55,6 +55,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) in_window_popup_menus: bool,
     pub(crate) modifier_keys: bool,
     pub(crate) media_keys: bool,
+    pub(crate) keymap: Option<crate::Keymap>,
     pub(crate) tab_visits_controls: bool,
     pub(crate) srgb_blend: bool,
     pub(crate) font_smoothing: crate::FontSmoothing,
@@ -108,6 +109,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             in_window_popup_menus: self.in_window_popup_menus,
             modifier_keys: self.modifier_keys,
             media_keys: self.media_keys,
+            keymap: self.keymap.clone(),
             tab_visits_controls: self.tab_visits_controls,
             srgb_blend: self.srgb_blend,
             font_smoothing: self.font_smoothing,
@@ -147,6 +149,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             in_window_popup_menus: false,
             modifier_keys: false,
             media_keys: false,
+            keymap: None,
             tab_visits_controls: false,
             srgb_blend: true,
             font_smoothing: crate::FontSmoothing::default(),
@@ -173,6 +176,7 @@ pub(crate) struct CoreConfig {
     pub(crate) in_window_popup_menus: bool,
     pub(crate) modifier_keys: bool,
     pub(crate) media_keys: bool,
+    pub(crate) keymap: Option<crate::Keymap>,
     pub(crate) tab_visits_controls: bool,
     pub(crate) srgb_blend: bool,
     pub(crate) font_smoothing: crate::FontSmoothing,
@@ -196,6 +200,7 @@ impl crate::runtime::RuntimeCore {
             in_window_popup_menus,
             modifier_keys,
             media_keys,
+            keymap,
             tab_visits_controls,
             srgb_blend,
             font_smoothing,
@@ -216,6 +221,7 @@ impl crate::runtime::RuntimeCore {
         self.set_in_window_popup_menus(in_window_popup_menus);
         self.set_modifier_keys(modifier_keys);
         self.set_media_keys(media_keys);
+        if let Some(km) = keymap { self.set_keymap(km); }
         self.set_tab_visits_controls(tab_visits_controls);
         self.set_srgb_blend(srgb_blend);
         self.set_respect_user_font_smoothing(respect_user_font_smoothing);
@@ -265,6 +271,7 @@ impl<S: 'static> Runtime<S> {
             in_window_popup_menus,
             modifier_keys,
             media_keys,
+            keymap,
             tab_visits_controls,
             srgb_blend,
             font_smoothing,
@@ -306,6 +313,7 @@ impl<S: 'static> Runtime<S> {
             in_window_popup_menus,
             modifier_keys,
             media_keys,
+            keymap,
             tab_visits_controls,
             srgb_blend,
             font_smoothing,

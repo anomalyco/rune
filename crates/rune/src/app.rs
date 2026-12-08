@@ -37,6 +37,7 @@ pub(crate) mod dev_state;
 mod frame_sink;
 mod handle;
 mod hooks;
+mod keymap;
 mod observability;
 mod options;
 mod pacing;

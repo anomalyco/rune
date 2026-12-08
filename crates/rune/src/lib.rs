@@ -163,7 +163,7 @@ pub use edit::ParagraphInfo;
 pub use edit::RichStyle;
 pub use edit::TextEdit;
 pub use el::{
-    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, AnyPressHandler, BoolHandler, ButtonHandler, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler,
+    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AnyPressHandler, BoolHandler, ButtonHandler, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler,
     DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler,
     LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, PhysicalInputHandler, PillPressHandler,
     PointerHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, TouchHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
@@ -333,6 +333,7 @@ pub use input::key_table::dom_code;
 pub use input::key_table::dom_key;
 pub use input::key_table::key_from_dom;
 pub use input::key_table::physical_key_from_dom;
+pub use input::keymap::{Action, DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyContext, KeyPredicate, KeySequence, Keymap, KeymapError};
 pub use input::physical_input::KeyFallback;
 pub use input::physical_input::PhysicalInput;
 pub use input::pointer_input::PointerButtonEvent;

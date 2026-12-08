@@ -107,6 +107,7 @@ impl RuntimeCore {
     /// autoscroll, another held button, or a resize edge).
     pub(in crate::runtime) fn press_down(&mut self, app: &mut dyn AppDriver, x: f32, y: f32, touch: bool) -> bool {
         self.kbd.access_keys.disarm_alt_tap();
+        self.cancel_pending_keymap();
         if !touch && !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }

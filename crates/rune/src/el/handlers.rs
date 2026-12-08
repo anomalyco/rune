@@ -2,6 +2,7 @@
 
 mod drag_drop;
 mod handles;
+pub(crate) mod keymap;
 mod long_press;
 mod observers;
 mod pointer;
@@ -14,6 +15,8 @@ mod erased_tests;
 #[cfg(test)]
 mod erased_extra_tests;
 
+pub(crate) use keymap::ActionFn;
+pub use keymap::ActionHandler;
 pub use handles::{A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler};
 pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
 pub use observers::{AnyPressHandler, ButtonHandler, DragEndHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler};

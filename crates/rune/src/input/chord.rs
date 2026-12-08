@@ -185,7 +185,7 @@ impl Chord {
         order.into_iter().filter(|m| bits & m.bit() != 0).collect()
     }
 
-    fn matches_with(
+    pub(crate) fn matches_with(
         &self,
         ev: &KeyEvent,
         base: Option<char>,

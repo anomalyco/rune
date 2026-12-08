@@ -17,6 +17,7 @@ macro_rules! measurement {
             safe_area: $core.safe_area(),
             keyboard_inset: $core.keyboard_inset(), keyboard_cues: $core.kbd.access_keys.show_cues(),
             popup_fallback_open: $core.host.popup_fallback_open.clone(),
+            keymap: $core.kbd.keymap.cx_cell(),
             display_features: $core.host.display_features.clone(),
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,
@@ -587,6 +588,7 @@ pub(super) struct Measurement<'a> {
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
     pub(super) popup_fallback_open: Rc<std::cell::Cell<bool>>,
+    pub(super) keymap: Rc<input::keymap::KeymapCxCell>,
     pub(super) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
@@ -721,6 +723,7 @@ impl RuntimeCore {
         self.note_drawn_rows();
         self.capture_resize_proportions(tx);
         self.commit.apply_scratch.released_layouts.clear();
+        self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
         if self.apply_zoom(measured.zoom) {
@@ -743,10 +746,11 @@ impl RuntimeCore {
             measured = self.settle_layout_reads(app, measured, tx);
         }
         self.finish_resize_proportions();
-        let mut focus_follow_up = self.apply(app, measured, tx);
+        let mut focus_follow_up = self.apply(app, measured, tx) | self.sync_keymap_after_commit();
         for _ in 0..2 {
             if !focus_follow_up { break; }
             let follow_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            self.prepare_keymap_cx();
             let mut next_measured = self.measure_commit(app, &follow_tx);
             next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
             for _ in 0..4 {
@@ -756,7 +760,7 @@ impl RuntimeCore {
                 next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
                 if self.kbd.focus_request.is_none() { break; }
             }
-            focus_follow_up = self.apply(app, next_measured, &follow_tx);
+            focus_follow_up = self.apply(app, next_measured, &follow_tx) | self.sync_keymap_after_commit();
         }
         self.resolve_caret_follow();
         self.scene.keep_flights(false);

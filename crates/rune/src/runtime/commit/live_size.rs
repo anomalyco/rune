@@ -610,6 +610,7 @@ impl RuntimeCore {
             keyboard_inset: 0.0,
             keyboard_cues: false,
             popup_fallback_open: self.host.popup_fallback_open.clone(),
+            keymap: self.kbd.keymap.cx_cell(),
             display_features: None,
             maximized: self.host.maximized,
             full_screen: self.host.full_screen,

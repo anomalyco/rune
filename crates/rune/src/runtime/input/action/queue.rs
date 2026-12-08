@@ -167,6 +167,7 @@ impl Action {
             | Action::AppDrag(_)
             | Action::Key { .. }
             | Action::KeyUp(_)
+            | Action::Keymap(_)
             | Action::Wheel { .. }
             | Action::ScrimWheelDismiss(_)
             | Action::WheelRepost(_)
@@ -282,7 +283,8 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::LongPress(..) => "on_long_press",
         Action::LongPressDrag(..) => "on_long_press_drag",
         Action::EdgeDrag(..) => "on_edge_drag",
-        Action::Key { .. } => "on_key",
+        Action::Key { .. } | Action::Keymap(crate::runtime::input::keymap::KeymapAction::Replay { .. }) => "on_key",
+        Action::Keymap(crate::runtime::input::keymap::KeymapAction::Dispatch(_)) => "on_action",
         Action::KeyUp(_) => "on_key_up",
         Action::Wheel { .. } | Action::WheelRepost(_)
         | Action::Gesture(_, gesture_dispatch::Gesture::TouchWheel(_)) => "on_wheel",
@@ -348,7 +350,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::SelectionChange(..) | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
         | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..) | Action::LinkHover(..)
         | Action::SecondaryPress(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_)
-        | Action::DragEnd(..) | Action::LongPress(..) | Action::LongPressDrag(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_)
+        | Action::DragEnd(..) | Action::LongPress(..) | Action::LongPressDrag(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_)
         | Action::Wheel { .. } | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(..) => "a handler",
     })
 }

@@ -325,6 +325,8 @@ pub(crate) struct KeyboardState {
     pub(super) modifier_keys: crate::runtime::modifier_keys::ModifierKeys,
     /// Menu access-key underline cues, lone-Alt tap tracking, and saved pre-menubar focus.
     pub(in crate::runtime) access_keys: crate::runtime::focus::access_keys::AccessKeyState,
+    /// Opt-in core keymap engine, pending chord machine, and tracked view-read channel.
+    pub(in crate::runtime) keymap: crate::runtime::input::keymap::KeymapRuntime,
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
     pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
@@ -386,6 +388,7 @@ impl KeyboardState {
             held: Default::default(),
             modifier_keys: Default::default(),
             access_keys: Default::default(),
+            keymap: crate::runtime::input::keymap::KeymapRuntime::new(),
             mods_heard: Default::default(),
             held_mods: Default::default(),
             key_modifier_state: Default::default(),

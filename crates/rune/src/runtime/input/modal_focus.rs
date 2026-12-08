@@ -278,6 +278,7 @@ impl RuntimeCore {
     }
 
     fn modal_step(&mut self, app: &mut dyn AppDriver, event: ModalEvent) -> bool {
+        if !matches!(event, ModalEvent::FocusOutside { .. }) { self.cancel_pending_keymap(); }
         let effects = self.kbd.step_modal(event);
         let mut cb_dirty = false;
         for effect in effects {

@@ -7,6 +7,7 @@ use super::*;
 mod a11y;
 mod elements;
 mod frame;
+mod keymap;
 mod motion;
 mod selection;
 mod settings;
