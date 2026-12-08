@@ -462,6 +462,9 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
         })
     } else {
+        if matches!(message, WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
+            crate::platform::accent::on_windows_setting_change();
+        }
         // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }

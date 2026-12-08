@@ -249,7 +249,7 @@ pub(crate) fn enter(
 ) -> Guard {
     cache.pass += 1;
     cache.pure_counts.clear();
-    let accent = [accent.accent(env.system_dark), accent.focus(env.system_dark)].map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits));
+    let accent = [accent.accent(env.system_dark), accent.focus(env.system_dark), accent.selection(env.system_dark)].map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits));
     let scale = env.scale;
     // Theme colours resolve per blend mode (`theme::blends_srgb`), so a switch rebuilds memos.
     // So does a change to what the window's controls take (`Cx::chrome_insets`), to the icon

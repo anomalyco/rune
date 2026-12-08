@@ -42,6 +42,10 @@ pub(crate) struct State {
     /// System long-press delay in seconds from `ViewConfiguration.getLongPressTimeout()`,
     /// when positive (`None` keeps Rune's 0.5 s default).
     pub(crate) long_press_secs: Option<f64>,
+    /// System theme accent and text selection highlight colours pushed from `RuneView`.
+    pub(crate) accent: Option<crate::SystemAccent>,
+    /// System reduced-transparency preference (`!WindowManager.isCrossWindowBlurEnabled`).
+    pub(crate) reduced_transparency: bool,
     /// Currently active `EditorInfo` configuration advertised by `RuneView` (`None` when disabled).
     pub(crate) ime_editor: Option<EditorConfig>,
     pub(crate) destroyed: bool,
@@ -59,6 +63,8 @@ impl Default for State {
             keyboard_inset: 0.0,
             display_features: Vec::new(),
             long_press_secs: None,
+            accent: None,
+            reduced_transparency: false,
             ime_editor: None,
             destroyed: false,
         }
@@ -122,6 +128,8 @@ pub(crate) enum Event {
     /// Foldable display features changed (`WindowLayoutInfo`).
     DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
     DarkModeChanged(bool),
+    AccentChanged(crate::SystemAccent),
+    ReducedTransparencyChanged(bool),
     /// System Back button or gesture pressed.
     BackPressed,
     /// Outcome of [`Effect::DispatchBack`]: whether Rune consumed `Key::Escape`.
@@ -159,6 +167,8 @@ pub(crate) enum Effect {
     SetKeyboardInset(f32),
     SetDisplayFeatures(Vec<crate::DisplayFeature>),
     SetDark(bool),
+    SetAccent(crate::SystemAccent),
+    SetReducedTransparency(bool),
     /// Synchronize top-page visibility (`App::on_visibility` and live wake latch).
     SetVisible(bool),
     /// Synchronize top-page window focus (`App::on_focus` and `El::on_window_focus`).
@@ -338,6 +348,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if state.long_press_secs.is_some() {
                 effects.push(Effect::SetTouchLongPress(state.long_press_secs));
             }
+            if let Some(accent) = state.accent {
+                effects.push(Effect::SetAccent(accent));
+            }
+            if state.reduced_transparency {
+                effects.push(Effect::SetReducedTransparency(true));
+            }
             request_frame(state, &mut effects);
         }
         Event::SurfaceChanged {
@@ -515,6 +531,20 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if dark != state.dark {
                 state.dark = dark;
                 effects.push(Effect::SetDark(dark));
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::AccentChanged(accent) => {
+            if state.accent != Some(accent) {
+                state.accent = Some(accent);
+                effects.push(Effect::SetAccent(accent));
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::ReducedTransparencyChanged(reduced) => {
+            if state.reduced_transparency != reduced {
+                state.reduced_transparency = reduced;
+                effects.push(Effect::SetReducedTransparency(reduced));
                 request_frame(state, &mut effects);
             }
         }

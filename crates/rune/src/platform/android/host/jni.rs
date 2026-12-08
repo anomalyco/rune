@@ -58,6 +58,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
+            jni_method(c"nativeSystemAppearance", c"(ZIZIZZ)V", native_system_appearance as *const () as *mut c_void),
             jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
@@ -368,6 +369,32 @@ unsafe extern "system" fn native_display_features(
 unsafe extern "system" fn native_dark_mode(env: *mut JNIEnv, this: jobject, dark: jboolean) {
     jni_guard((), || {
         let _ = dispatch(env, this, Event::DarkModeChanged(dark != JNI_FALSE), ptr::null_mut());
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn native_system_appearance(
+    env: *mut JNIEnv,
+    this: jobject,
+    has_accent: jboolean,
+    accent_argb: jint,
+    has_selection: jboolean,
+    selection_argb: jint,
+    has_blur_state: jboolean,
+    blur_enabled: jboolean,
+) {
+    jni_guard((), || {
+        let accent = crate::platform::accent::android_accent_from_argb(
+            (has_accent != JNI_FALSE).then_some(accent_argb as u32),
+            (has_selection != JNI_FALSE).then_some(selection_argb as u32),
+        );
+        let blur = (has_blur_state != JNI_FALSE).then_some(blur_enabled != JNI_FALSE);
+        let reduced = crate::platform::preferences::android_cross_window_blur_is_reduced(blur);
+        crate::platform::accent::set_android_accent(accent);
+        crate::platform::preferences::set_android_reduced_transparency(reduced);
+        let effective_reduced = crate::platform::preferences::reduced_transparency();
+        let _ = dispatch(env, this, Event::AccentChanged(accent), ptr::null_mut());
+        let _ = dispatch(env, this, Event::ReducedTransparencyChanged(effective_reduced), ptr::null_mut());
     })
 }
 

@@ -520,6 +520,8 @@ impl<S: 'static> LayerHost<S> {
         rt.set_touch_controls(true);
         rt.core_mut().host.open_urls_natively = true;
         rt.core_mut().host.text_menus = true;
+        rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+        rt.set_system_accent(crate::system_accent());
         core.configure_runtime(rt.core_mut(), now);
         Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
     }

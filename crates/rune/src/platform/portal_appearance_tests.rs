@@ -456,8 +456,10 @@ fn leave_preferences_to_app_skips_portal_start_until_desktop_setting() {
 fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
     let keys = [
         (APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, PortalKey::ColorScheme),
+        (APPEARANCE_NAMESPACE, ACCENT_COLOR_KEY, PortalKey::AccentColor),
         (APPEARANCE_NAMESPACE, CONTRAST_KEY, PortalKey::Contrast),
         (APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY, PortalKey::ReducedMotion),
+        (APPEARANCE_NAMESPACE, REDUCED_TRANSPARENCY_KEY, PortalKey::ReducedTransparency),
         (APPEARANCE_NAMESPACE, BUTTON_PLACEMENT_KEY, PortalKey::ButtonPlacement),
         (GNOME_INTERFACE_NAMESPACE, ENABLE_ANIMATIONS_KEY, PortalKey::EnableAnimations),
         (GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY, PortalKey::TextScalingFactor),
@@ -473,4 +475,94 @@ fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
     }
     assert_eq!(rune_key(GNOME_INTERFACE_NAMESPACE, "font-name", false), None);
     assert_eq!(rune_key(GNOME_INTERFACE_NAMESPACE, "font-name", true), None);
+}
+
+#[test]
+fn portal_reduced_transparency_follows_spec_and_overrides_fallback() {
+    let slot = AtomicU8::new(0);
+    assert!(!has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
+    assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+
+    // Fallback applies while portal has not answered.
+    assert!(record_fallback_reduced_transparency(&slot, true));
+    assert!(!has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
+    assert!(resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+    assert!(!record_fallback_reduced_transparency(&slot, true));
+
+    // Portal 0 (no preference) overrides fallback and becomes authoritative.
+    assert!(record_reduced_transparency(&slot, 0));
+    assert!(has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
+    assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+
+    // Late fallback cannot overwrite an authoritative portal answer.
+    assert!(!record_fallback_reduced_transparency(&slot, true));
+    assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+
+    // Portal 1 enables reduced transparency; repeat is a no-op; unknown disables.
+    assert!(record_reduced_transparency(&slot, 1));
+    assert!(resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+    assert!(!record_reduced_transparency(&slot, 1));
+    assert!(record_reduced_transparency(&slot, 7));
+    assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[test]
+fn parse_portal_accent_unwraps_variants_and_rejects_invalid_structures() {
+    use zbus::zvariant::{StructureBuilder, Value};
+    use crate::platform::accent::parse_portal_accent;
+
+    let make_rgb = |r: f64, g: f64, b: f64| -> Value<'static> {
+        let s = StructureBuilder::new()
+            .append_field(Value::F64(r))
+            .append_field(Value::F64(g))
+            .append_field(Value::F64(b))
+            .build()
+            .unwrap();
+        Value::Structure(s)
+    };
+
+    let direct = make_rgb(0.0, 0.5, 1.0);
+    let expected = parse_portal_accent(&direct).expect("valid (ddd)");
+    let once = Value::Value(Box::new(direct));
+    assert_eq!(parse_portal_accent(&once), Some(expected));
+    let twice = Value::Value(Box::new(once));
+    assert_eq!(parse_portal_accent(&twice), Some(expected));
+
+    // Out-of-range and non-finite components rejected.
+    assert_eq!(parse_portal_accent(&make_rgb(-0.1, 0.5, 0.5)), None);
+    assert_eq!(parse_portal_accent(&make_rgb(0.5, 1.1, 0.5)), None);
+    assert_eq!(parse_portal_accent(&make_rgb(0.5, 0.5, f64::NAN)), None);
+    assert_eq!(parse_portal_accent(&make_rgb(f64::INFINITY, 0.0, 0.0)), None);
+    assert_eq!(parse_portal_accent(&make_rgb(0.0, f64::NEG_INFINITY, 0.0)), None);
+
+    // Wrong D-Bus type, arity, or element type rejected.
+    assert_eq!(parse_portal_accent(&Value::U32(1)), None);
+    let two = Value::Structure(
+        StructureBuilder::new()
+            .append_field(Value::F64(0.2))
+            .append_field(Value::F64(0.4))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(parse_portal_accent(&two), None);
+    let four = Value::Structure(
+        StructureBuilder::new()
+            .append_field(Value::F64(0.2))
+            .append_field(Value::F64(0.4))
+            .append_field(Value::F64(0.6))
+            .append_field(Value::F64(1.0))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(parse_portal_accent(&four), None);
+    let ints = Value::Structure(
+        StructureBuilder::new()
+            .append_field(Value::I32(0))
+            .append_field(Value::I32(1))
+            .append_field(Value::I32(1))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(parse_portal_accent(&ints), None);
 }

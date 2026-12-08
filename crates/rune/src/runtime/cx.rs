@@ -233,6 +233,7 @@ impl CxCore {
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
     pub(crate) fn focus_color(&self) -> Color { self.system_accent.focus(self.env.system_dark) }
+    pub(crate) fn selection_color(&self) -> Color { self.system_accent.selection(self.env.system_dark) }
     pub(crate) fn safe_area(&self) -> [f32; 4] { self.safe_area }
     pub(crate) fn keyboard_inset(&self) -> f32 { self.keyboard_inset }
     pub(crate) fn display_features(&self) -> &[display_features::DisplayFeature] {

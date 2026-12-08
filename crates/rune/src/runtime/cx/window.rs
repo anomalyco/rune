@@ -355,17 +355,25 @@ impl<S> Cx<S> {
     pub fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.core.set_titlebar(titlebar); }
     /// The user's accent colour for this window's appearance: System Settings › Appearance on
     /// macOS, Settings › Personalization › Colors on Windows (`AccentDark1` light, `AccentLight2`
-    /// dark via WinRT `UISettings::GetColorValue`), UIKit `tintColor` on iOS, and
+    /// dark via WinRT `UISettings::GetColorValue`), XDG Settings portal `accent-color` on Linux,
+    /// `android.R.attr.colorAccent` on Android, UIKit `tintColor` on iOS, and
     /// [`SystemAccent::DEFAULT`](crate::SystemAccent::DEFAULT)'s blue elsewhere and headless. The
     /// view re-runs, memos included, when the user picks another accent.
     #[inline(always)]
     pub fn accent(&self) -> Color { self.core.accent() }
     /// The keyboard focus ring colour for this window's appearance: AppKit's
     /// `keyboardFocusIndicatorColor` on macOS, and the accent at 50% alpha elsewhere (including
-    /// Windows, iOS and headless runs). Elements with no ring of their own draw their default focus
-    /// ring in it.
+    /// Windows, Linux, Android, iOS and headless runs). Elements with no ring of their own draw
+    /// their default focus ring in it.
     #[inline(always)]
     pub fn focus_color(&self) -> Color { self.core.focus_color() }
+    /// The standard (non-high-contrast) OS text selection highlight colour for this window's
+    /// appearance: AppKit's `NSColor.selectedTextBackgroundColor` on macOS,
+    /// `GetSysColor(COLOR_HIGHLIGHT)` on Windows, `android.R.attr.textColorHighlight` on Android
+    /// when defined by the theme, and the accent at 30% alpha elsewhere (including Linux, iOS, web,
+    /// and headless runs). The view re-runs, memos included, when it changes.
+    #[inline(always)]
+    pub fn selection_color(&self) -> Color { self.core.selection_color() }
 }
 
 #[cfg(test)]

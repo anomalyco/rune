@@ -4,6 +4,20 @@
 
 #![allow(unsafe_code)]
 
+mod transparency;
+
+pub(crate) use transparency::reduced_transparency_preset;
+#[cfg(any(test, target_os = "android"))]
+pub(crate) use transparency::android_cross_window_blur_is_reduced;
+#[cfg(target_os = "android")]
+pub(crate) use transparency::set_android_reduced_transparency;
+#[cfg(test)]
+pub(crate) use transparency::parse_kwinrc_reduced_transparency;
+#[cfg(all(target_os = "linux", any(feature = "dbus", test)))]
+pub(crate) use transparency::read_reduced_transparency_fallback;
+#[cfg(test)]
+pub(crate) use transparency::windows_enable_transparency_is_reduced;
+
 #[cfg(any(test, target_os = "linux"))]
 static LEAVE_TO_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -97,6 +111,7 @@ pub(crate) fn follow_fallback(window: &std::sync::Arc<winit::window::Window>) {
         || crate::platform::text_scale::linux_fallback_late_changed()
         || crate::platform::caret_blink::linux_fallback_late_changed()
         || crate::titlebar::linux::fallback_late_changed()
+        || transparency::linux_fallback_late_changed()
     {
         window.request_redraw();
     }
@@ -620,38 +635,11 @@ pub(crate) fn increased_contrast_with(has_contrast: bool) -> bool {
     }
 }
 
-/// `RUNE_REDUCE_TRANSPARENCY=1`: [`reduced_transparency`] on, for captures and checks.
-pub(crate) fn reduced_transparency_preset() -> bool {
-    std::env::var_os("RUNE_REDUCE_TRANSPARENCY").is_some_and(|v| v == "1")
-}
-
-/// Decodes Windows' `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
-/// `EnableTransparency` DWORD: `0` means transparency effects are off (reduce transparency);
-/// `1` or a missing value means transparency effects are on.
-#[cfg(any(test, target_os = "windows"))]
-pub(crate) fn windows_enable_transparency_is_reduced(value: Option<u32>) -> bool {
-    value == Some(0)
-}
-
-#[cfg(target_os = "windows")]
-fn read_windows_reduced_transparency() -> bool {
-    #[cfg(feature = "windows-system-material")]
-    if let Some(enabled) = crate::system_material::windows::advanced_effects_if_started() {
-        return !enabled;
-    }
-    let val = windows_registry::CURRENT_USER
-        .open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-        .and_then(|key| key.get_u32("EnableTransparency"))
-        .ok();
-    windows_enable_transparency_is_reduced(val)
-}
-
 /// Whether the system asks apps to reduce transparency: macOS/iOS Reduce Transparency
-/// (Accessibility > Display), or Windows' Transparency effects turned off (Personalization >
-/// Colors / Accessibility > Visual effects). `RUNE_REDUCE_TRANSPARENCY=1` reports it on, for
-/// captures and checks, without turning it on for the whole machine. Read at window/overlay
-/// creation, on focus/foreground changes, and on live notifications (`a11y/macos.rs`,
-/// `ios/view/lifecycle.rs`, `a11y/windows.rs`, and Windows' material policy watcher).
+/// (Accessibility > Display), Windows' Transparency effects turned off, Linux's XDG Settings
+/// portal `org.freedesktop.appearance` `reduced-transparency` (with off-portal KDE `kwinrc`
+/// `[Plugins] blurEnabled=false` fallback), or Android's `WindowManager.isCrossWindowBlurEnabled`
+/// (API 31+). `RUNE_REDUCE_TRANSPARENCY=1` reports it on, for captures and checks.
 pub(crate) fn reduced_transparency() -> bool {
     #[cfg(test)]
     if let Some(v) = test_overrides::reduced_transparency() { return v; }
@@ -668,13 +656,19 @@ pub(crate) fn reduced_transparency() -> bool {
         }
     }
     #[cfg(target_os = "windows")]
-    { read_windows_reduced_transparency() }
+    { transparency::read_windows() }
     #[cfg(target_os = "ios")]
     {
         // SAFETY: `UIAccessibilityIsReduceTransparencyEnabled` is a standard UIKit C function taking no arguments.
         unsafe { UIAccessibilityIsReduceTransparencyEnabled().as_bool() }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    { crate::platform::portal_appearance::reduced_transparency() }
+    #[cfg(all(target_os = "linux", not(feature = "dbus")))]
+    { transparency::read_linux_no_dbus() }
+    #[cfg(target_os = "android")]
+    { transparency::read_android() }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "linux", target_os = "android")))]
     { false }
 }
 

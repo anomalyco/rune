@@ -11,9 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-#[cfg(feature = "windows-system-material")]
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_SYSCOLORCHANGE, WM_THEMECHANGED};
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETTINGCHANGE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED};
 
 /// `PreferredAppMode`: follow the system's app mode, or force one.
 const ALLOW_DARK: i32 = 1;
@@ -424,6 +422,9 @@ unsafe extern "system" fn theme_subclass(
             unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
         })
     } else {
+        if matches!(message, WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
+            crate::platform::accent::on_windows_setting_change();
+        }
         // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }

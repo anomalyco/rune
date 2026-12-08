@@ -1,39 +1,55 @@
-//! The user's accent colour and keyboard focus ring colour. macOS reads `controlAccentColor` and
-//! `keyboardFocusIndicatorColor` and follows `NSSystemColorsDidChangeNotification`; Windows reads
+//! The user's accent colour, keyboard focus ring colour, and text selection highlight colour.
+//! macOS reads `controlAccentColor`, `keyboardFocusIndicatorColor`, and
+//! `selectedTextBackgroundColor` and follows `NSSystemColorsDidChangeNotification`; Windows reads
 //! `Windows.UI.ViewManagement.UISettings::GetColorValue` (`AccentDark1` light, `AccentLight2`
-//! dark) and follows `WM_SETTINGCHANGE` (`"ImmersiveColorSet"`) and `ColorValuesChanged`; iOS
-//! reads the active view's UIKit `tintColor`; other platforms and headless runs use macOS's default
-//! blue.
+//! dark) plus `GetSysColor(COLOR_HIGHLIGHT)` and follows `WM_SETTINGCHANGE`
+//! (`"ImmersiveColorSet"`), `WM_SYSCOLORCHANGE`, `WM_THEMECHANGED`, and `ColorValuesChanged`;
+//! Linux reads `org.freedesktop.appearance` `accent-color` (`(ddd)`) from the XDG Settings
+//! portal; Android reads `android.R.attr.colorAccent` and `android.R.attr.textColorHighlight` via
+//! `RuneView`; iOS reads the active view's UIKit `tintColor`; other platforms and headless runs
+//! use macOS's default blue.
 
 use crate::Color;
 
-/// The user's accent colour and the colour of keyboard focus rings, each for a light and a dark
-/// appearance. Read it with [`system_accent`], or in a view with [`Cx::accent`](crate::Cx::accent)
-/// and [`Cx::focus_color`](crate::Cx::focus_color), which pick the window's appearance and re-run
-/// the view when the user picks another accent.
+/// The user's accent colour, keyboard focus ring colour, and standard text selection highlight
+/// colour, each for a light and a dark appearance. Read it with [`system_accent`], or in a view
+/// with [`Cx::accent`](crate::Cx::accent), [`Cx::focus_color`](crate::Cx::focus_color), and
+/// [`Cx::selection_color`](crate::Cx::selection_color), which pick the window's appearance and
+/// re-run the view (and memos) when any colour changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SystemAccent {
     accent: [Color; 2],
     focus: [Color; 2],
+    selection: [Color; 2],
 }
 
 impl SystemAccent {
-    /// macOS's default blue (`#007AFF` light, `#0A84FF` dark) and its focus ring at 50%: what
-    /// platforms without an accent setting, and headless runs, report.
+    /// macOS's default blue (`#007AFF` light, `#0A84FF` dark), its focus ring at 50%, and its
+    /// text selection highlight at 30%: what platforms without an accent setting, and headless
+    /// runs, report.
     pub const DEFAULT: SystemAccent = SystemAccent::new(
         Color { r: 0.0, g: 0.194_618, b: 1.0, a: 1.0 },
         Color { r: 0.003_035, g: 0.230_74, b: 1.0, a: 1.0 },
     );
 
-    /// An accent in light and dark, with focus rings in the same colour at 50%, as AppKit draws
-    /// them. For tests: `Runtime::set_system_accent(SystemAccent::new(..))`.
+    /// An accent in light and dark, with focus rings at 50% alpha and text selection highlights at
+    /// 30% alpha. For tests: `Runtime::set_system_accent(SystemAccent::new(..))`.
     pub const fn new(light: Color, dark: Color) -> SystemAccent {
-        SystemAccent { accent: [light, dark], focus: [half(light), half(dark)] }
+        SystemAccent {
+            accent: [light, dark],
+            focus: [half(light), half(dark)],
+            selection: [selection_tint(light), selection_tint(dark)],
+        }
     }
 
     /// The same accent with focus rings in these colours.
     pub const fn with_focus(self, light: Color, dark: Color) -> SystemAccent {
         SystemAccent { focus: [light, dark], ..self }
+    }
+
+    /// The same accent with text selection highlights in these colours.
+    pub const fn with_selection(self, light: Color, dark: Color) -> SystemAccent {
+        SystemAccent { selection: [light, dark], ..self }
     }
 
     /// The accent colour for a dark or light appearance.
@@ -43,12 +59,23 @@ impl SystemAccent {
 
     /// The keyboard focus ring colour for a dark or light appearance.
     ///
-    /// macOS reads `NSColor.keyboardFocusIndicatorColor`; Windows, iOS, other platforms and
-    /// headless runs report [`Self::accent`] at 50% alpha (as constructed by
+    /// macOS reads `NSColor.keyboardFocusIndicatorColor`; Windows, Linux, Android, iOS, other
+    /// platforms and headless runs report [`Self::accent`] at 50% alpha (as constructed by
     /// [`SystemAccent::new`]). Apps that want WinUI's primary-text focus stroke can pass an
     /// explicit focus-ring colour on their elements.
     pub fn focus(&self, dark: bool) -> Color {
         self.focus[dark as usize]
+    }
+
+    /// The standard (non-high-contrast) text selection highlight colour for a dark or light
+    /// appearance.
+    ///
+    /// macOS reads `NSColor.selectedTextBackgroundColor`, Windows reads
+    /// `GetSysColor(COLOR_HIGHLIGHT)`, Android reads `android.R.attr.textColorHighlight` when the
+    /// activity theme defines it, and Linux, iOS, web, and headless runs report [`Self::accent`]
+    /// at 30% alpha (as constructed by [`SystemAccent::new`]).
+    pub fn selection(&self, dark: bool) -> Color {
+        self.selection[dark as usize]
     }
 }
 
@@ -56,23 +83,29 @@ const fn half(c: Color) -> Color {
     Color { r: c.r, g: c.g, b: c.b, a: c.a * 0.5 }
 }
 
+const fn selection_tint(c: Color) -> Color {
+    Color { r: c.r, g: c.g, b: c.b, a: c.a * 0.3 }
+}
+
 impl Default for SystemAccent {
     fn default() -> Self { SystemAccent::DEFAULT }
 }
 
-/// The user's accent and focus ring colours.
+/// The user's accent, focus ring, and standard text selection highlight colours.
 ///
-/// - **macOS:** the accent picked in System Settings (`NSColor.controlAccentColor` and
-///   `keyboardFocusIndicatorColor`), read on the main thread and kept up to date while a window is
+/// - **macOS:** `NSColor.controlAccentColor`, `keyboardFocusIndicatorColor`, and
+///   `selectedTextBackgroundColor`, read on the main thread and kept up to date while a window is
 ///   open.
-/// - **Windows:** the accent picked in Settings › Personalization › Colors, read through
-///   `Windows.UI.ViewManagement.UISettings::GetColorValue` with WinUI's contrast mapping
-///   (`UIColorType::AccentDark1` for light, `UIColorType::AccentLight2` for dark) and refreshed on
-///   `WM_SETTINGCHANGE` (`"ImmersiveColorSet"`) and `UISettings.ColorValuesChanged`.
-///   [`SystemAccent::focus`] is the accent at 50% alpha, matching [`SystemAccent::new`]. Falls back
-///   to [`SystemAccent::DEFAULT`] when `UISettings` is unavailable.
-/// - **iOS:** the active view's UIKit `tintColor` resolved for light and dark appearances, with
-///   [`SystemAccent::focus`] at 50% alpha.
+/// - **Windows:** `Windows.UI.ViewManagement.UISettings::GetColorValue` (`AccentDark1` light,
+///   `AccentLight2` dark) plus `GetSysColor(COLOR_HIGHLIGHT)` for selection, refreshed on
+///   `WM_SETTINGCHANGE` (`"ImmersiveColorSet"`), `WM_SYSCOLORCHANGE`, `WM_THEMECHANGED`, and
+///   `UISettings.ColorValuesChanged`. Falls back to [`SystemAccent::DEFAULT`] when `UISettings` is
+///   unavailable.
+/// - **Linux (`dbus` feature):** `org.freedesktop.appearance` `accent-color` (`(ddd)`) from the
+///   XDG Settings portal, falling back to [`SystemAccent::DEFAULT`] when unsupported or invalid.
+/// - **Android:** `android.R.attr.colorAccent` and `android.R.attr.textColorHighlight` bridged
+///   from `dev.rune.RuneView`, falling back to [`SystemAccent::DEFAULT`] before sync.
+/// - **iOS:** the active view's UIKit `tintColor` resolved for light and dark appearances.
 /// - **Elsewhere:** [`SystemAccent::DEFAULT`].
 ///
 /// Headless [`Runtime`](crate::Runtime) runs never query the OS and keep
@@ -85,7 +118,17 @@ pub fn system_accent() -> SystemAccent {
     return ios::current();
     #[cfg(target_os = "windows")]
     return win::current();
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    return crate::platform::portal_appearance::accent().unwrap_or(SystemAccent::DEFAULT);
+    #[cfg(target_os = "android")]
+    return android::current();
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "android",
+        all(target_os = "linux", feature = "dbus"),
+    )))]
     SystemAccent::DEFAULT
 }
 
@@ -118,6 +161,95 @@ mod ios {
 
     pub(super) fn set_current(accent: SystemAccent) {
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(accent);
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn set_android_accent(accent: SystemAccent) {
+    android::set_current(accent);
+}
+
+#[cfg(target_os = "android")]
+mod android {
+    use super::SystemAccent;
+    use std::sync::Mutex;
+
+    static CURRENT: Mutex<Option<SystemAccent>> = Mutex::new(None);
+
+    pub(super) fn current() -> SystemAccent {
+        let guard = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        guard.unwrap_or(SystemAccent::DEFAULT)
+    }
+
+    pub(super) fn set_current(accent: SystemAccent) {
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(accent);
+    }
+}
+
+/// Validates and decodes an XDG Settings portal `org.freedesktop.appearance` `accent-color`
+/// `(ddd)` sRGB triple into an opaque linear sRGB Rune [`Color`].
+///
+/// Per the XDG portal specification, every component must be finite and within `0.0..=1.0`; any
+/// `NaN`, infinity, or out-of-range value returns `None` so callers ignore it and keep the
+/// fallback accent.
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+pub(crate) fn parse_xdg_accent_rgb(r: f64, g: f64, b: f64) -> Option<Color> {
+    let decode = |v: f64| -> Option<f32> {
+        if !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        let clean = if v == 0.0 { 0.0 } else { v as f32 };
+        Some(crate::color::srgb_decode(clean))
+    };
+    Some(Color { r: decode(r)?, g: decode(g)?, b: decode(b)?, a: 1.0 })
+}
+
+/// Unwraps an XDG `org.freedesktop.appearance` `accent-color` portal value (`(ddd)`), recursively
+/// stripping nested `v` variants (`Read` wraps twice, `ReadOne` once).
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+pub(crate) fn parse_portal_accent(value: &zbus::zvariant::Value<'_>) -> Option<Color> {
+    use zbus::zvariant::Value;
+    match value {
+        Value::Structure(structure) => {
+            let [Value::F64(r), Value::F64(g), Value::F64(b)] = structure.fields() else {
+                return None;
+            };
+            parse_xdg_accent_rgb(*r, *g, *b)
+        }
+        Value::Value(inner) => parse_portal_accent(inner),
+        _ => None,
+    }
+}
+
+/// Thread-safe slot for the Linux XDG Settings portal's `accent-color`.
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+pub(crate) struct PortalAccent {
+    current: std::sync::Mutex<Option<SystemAccent>>,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+impl PortalAccent {
+    pub(crate) const fn new() -> Self {
+        Self { current: std::sync::Mutex::new(None) }
+    }
+
+    pub(crate) fn get(&self) -> Option<SystemAccent> {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stores a validated portal accent colour and returns `true` when the effective
+    /// [`SystemAccent`] changed (including the first valid answer leaving `None`).
+    pub(crate) fn record(&self, color: Color) -> bool {
+        let next = SystemAccent::new(color, color);
+        let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.replace(next);
+        prev != Some(next)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_rgb(&self, r: f64, g: f64, b: f64) -> bool {
+        let Some(color) = parse_xdg_accent_rgb(r, g, b) else { return false };
+        self.record(color)
     }
 }
 
@@ -165,9 +297,9 @@ pub(crate) fn is_immersive_color_set_area(area: Option<&[u16]>) -> bool {
     }
 }
 
-/// Converts an sRGB 8-bit RGBA tuple (`windows::UI::Color` channels) into a linear sRGB Rune
-/// [`Color`] with straight alpha, decoding each RGB channel once through `srgb_decode`.
-#[cfg(any(target_os = "windows", test))]
+/// Converts an sRGB 8-bit RGBA tuple into a linear sRGB Rune [`Color`] with straight alpha,
+/// decoding each RGB channel once through `srgb_decode`.
+#[cfg(any(target_os = "windows", target_os = "android", test))]
 pub(crate) fn color_from_srgb_rgba8(r: u8, g: u8, b: u8, a: u8) -> Color {
     let decode = |v: u8| crate::color::srgb_decode(f32::from(v) / 255.0);
     Color {
@@ -176,6 +308,50 @@ pub(crate) fn color_from_srgb_rgba8(r: u8, g: u8, b: u8, a: u8) -> Color {
         b: decode(b),
         a: f32::from(a) / 255.0,
     }
+}
+
+/// Converts an Android packed sRGB `ARGB` integer (`0xAARRGGBB`, from `TypedArray.getColor` /
+/// `android.graphics.Color`) into a linear sRGB Rune [`Color`] with straight alpha.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn color_from_argb(argb: u32) -> Color {
+    let a = ((argb >> 24) & 0xff) as u8;
+    let r = ((argb >> 16) & 0xff) as u8;
+    let g = ((argb >> 8) & 0xff) as u8;
+    let b = (argb & 0xff) as u8;
+    color_from_srgb_rgba8(r, g, b, a)
+}
+
+/// Builds an Android [`SystemAccent`] from optional packed `0xAARRGGBB` theme readings for
+/// `android.R.attr.colorAccent` and `android.R.attr.textColorHighlight`.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn android_accent_from_argb(
+    accent_argb: Option<u32>,
+    selection_argb: Option<u32>,
+) -> SystemAccent {
+    let base = match accent_argb {
+        Some(argb) => {
+            let c = color_from_argb(argb);
+            SystemAccent::new(c, c)
+        }
+        None => SystemAccent::DEFAULT,
+    };
+    match selection_argb {
+        Some(argb) => {
+            let sel = color_from_argb(argb);
+            base.with_selection(sel, sel)
+        }
+        None => base,
+    }
+}
+
+/// Converts a Win32 `COLORREF` (`0x00BBGGRR`, as returned by `GetSysColor`) into an opaque linear
+/// sRGB Rune [`Color`].
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn color_from_colorref(colorref: u32) -> Color {
+    let r = (colorref & 0xff) as u8;
+    let g = ((colorref >> 8) & 0xff) as u8;
+    let b = ((colorref >> 16) & 0xff) as u8;
+    color_from_srgb_rgba8(r, g, b, 0xff)
 }
 
 /// Builds a Windows [`SystemAccent`] from WinUI's light (`UIColorType::AccentDark1`) and dark
@@ -190,6 +366,24 @@ pub(crate) fn try_windows_accent_from_rgba8(
         color_from_srgb_rgba8(lr, lg, lb, la),
         color_from_srgb_rgba8(dr, dg, db, da),
     ))
+}
+
+/// Like [`try_windows_accent_from_rgba8`], also overriding [`SystemAccent::selection`] with a
+/// Win32 `COLOR_HIGHLIGHT` `COLORREF` when provided.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn try_windows_accent_from_rgba8_with_selection(
+    light_accent_dark1: Option<[u8; 4]>,
+    dark_accent_light2: Option<[u8; 4]>,
+    selection_colorref: Option<u32>,
+) -> Option<SystemAccent> {
+    let accent = try_windows_accent_from_rgba8(light_accent_dark1, dark_accent_light2)?;
+    match selection_colorref {
+        Some(cref) => {
+            let sel = color_from_colorref(cref);
+            Some(accent.with_selection(sel, sel))
+        }
+        None => Some(accent),
+    }
 }
 
 /// Like [`try_windows_accent_from_rgba8`], falling back to [`SystemAccent::DEFAULT`] when either
@@ -271,7 +465,7 @@ mod win {
     use std::sync::{Arc, Mutex, OnceLock, Weak};
     use winit::window::Window;
 
-    use super::{AccentCache, SystemAccent, try_windows_accent_from_rgba8};
+    use super::{AccentCache, SystemAccent, try_windows_accent_from_rgba8_with_selection};
 
     static CACHE: AccentCache = AccentCache::new();
     static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
@@ -280,13 +474,22 @@ mod win {
     /// `ColorValuesChanged` subscription stays registered.
     static UI_SETTINGS: OnceLock<windows::UI::ViewManagement::UISettings> = OnceLock::new();
 
+    #[allow(unsafe_code)]
+    fn read_highlight_colorref() -> u32 {
+        use windows_sys::Win32::Graphics::Gdi::GetSysColor;
+        // `COLOR_HIGHLIGHT` (13) is a read-only Win32 system colour index.
+        // SAFETY: `GetSysColor` reads a standard static system colour table entry.
+        unsafe { GetSysColor(13) }
+    }
+
     fn read_from(settings: &windows::UI::ViewManagement::UISettings) -> Option<SystemAccent> {
         use windows::UI::ViewManagement::UIColorType;
         let light = settings.GetColorValue(UIColorType::AccentDark1).ok()?;
         let dark = settings.GetColorValue(UIColorType::AccentLight2).ok()?;
-        try_windows_accent_from_rgba8(
+        try_windows_accent_from_rgba8_with_selection(
             Some([light.R, light.G, light.B, light.A]),
             Some([dark.R, dark.G, dark.B, dark.A]),
+            Some(read_highlight_colorref()),
         )
     }
 
@@ -382,11 +585,18 @@ mod mac {
 
     fn read() -> SystemAccent {
         let resolve = |selector: Sel| ["NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"].map(|name| resolve(selector, name));
-        let ([Some(light), Some(dark)], focus) = (resolve(sel!(controlAccentColor)), resolve(sel!(keyboardFocusIndicatorColor)))
-        else { return SystemAccent::DEFAULT };
+        let ([Some(light), Some(dark)], focus, selection) = (
+            resolve(sel!(controlAccentColor)),
+            resolve(sel!(keyboardFocusIndicatorColor)),
+            resolve(sel!(selectedTextBackgroundColor)),
+        ) else { return SystemAccent::DEFAULT };
         let accent = SystemAccent::new(light, dark);
-        match focus {
+        let accent = match focus {
             [Some(light), Some(dark)] => accent.with_focus(light, dark),
+            _ => accent,
+        };
+        match selection {
+            [Some(light), Some(dark)] => accent.with_selection(light, dark),
             _ => accent,
         }
     }
@@ -475,6 +685,7 @@ mod tests {
         let a = SystemAccent::DEFAULT;
         assert_eq!((a.accent(false).hex(), a.accent(true).hex()), ("#007affff".into(), "#0a84ffff".into()));
         assert_eq!((a.focus(false).hex(), a.focus(true).hex()), ("#007aff80".into(), "#0a84ff80".into()));
+        assert_eq!((a.selection(false).hex(), a.selection(true).hex()), ("#007aff4d".into(), "#0a84ff4d".into()));
     }
 
     #[test]
@@ -650,6 +861,162 @@ mod tests {
         assert_eq!(memo_runs.get(), 3);
     }
 
+    #[test]
+    fn xdg_accent_rgb_validates_bounds_rejects_nan_and_decodes_once() {
+        // Endpoints and -0.0 normalization.
+        assert_eq!(parse_xdg_accent_rgb(0.0, 0.0, 0.0), Some(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
+        let neg_zero = parse_xdg_accent_rgb(-0.0, 0.0, 1.0).expect("-0.0 is within 0..=1");
+        assert!(!neg_zero.r.is_sign_negative() && neg_zero.r == 0.0);
+        assert_eq!(neg_zero.b, 1.0);
+        assert_eq!(parse_xdg_accent_rgb(1.0, 1.0, 1.0), Some(Color::WHITE));
+
+        // Single sRGB decode (GNOME default blue #3584e4).
+        let r = f64::from(0x35u8) / 255.0;
+        let g = f64::from(0x84u8) / 255.0;
+        let b = f64::from(0xe4u8) / 255.0;
+        let gnome_blue = parse_xdg_accent_rgb(r, g, b).expect("valid sRGB triple");
+        assert_eq!(gnome_blue.hex(), "#3584e4ff");
+        assert!(gnome_blue.g < g as f32);
+
+        // Out-of-range, NaN, and infinity rejected in every channel slot.
+        for bad in [-1.0, -0.0001, 1.0001, 2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(parse_xdg_accent_rgb(bad, 0.5, 0.5), None, "r={bad:?} must be rejected");
+            assert_eq!(parse_xdg_accent_rgb(0.5, bad, 0.5), None, "g={bad:?} must be rejected");
+            assert_eq!(parse_xdg_accent_rgb(0.5, 0.5, bad), None, "b={bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn portal_accent_slot_tracks_changes_and_ignores_invalid_updates() {
+        let slot = PortalAccent::new();
+        assert_eq!(slot.get(), None);
+
+        // Invalid initial values leave the slot unanswered (caller falls back to DEFAULT).
+        assert!(!slot.record_rgb(-1.0, -1.0, -1.0));
+        assert!(!slot.record_rgb(f64::NAN, 0.5, 0.5));
+        assert!(!slot.record_rgb(0.5, 1.5, 0.5));
+        assert_eq!(slot.get(), None);
+
+        // First valid value populates slot and signals redraw; duplicate is a no-op.
+        assert!(slot.record_rgb(0.0, 0.5, 1.0));
+        let stored = slot.get().expect("valid accent stored");
+        assert_eq!(stored.accent(false), stored.accent(true));
+        assert!((stored.focus(false).a - 0.5).abs() < 1e-6);
+        assert!((stored.selection(false).a - 0.3).abs() < 1e-6);
+        assert!(!slot.record_rgb(0.0, 0.5, 1.0));
+
+        // Subsequent invalid/NaN readings do not clobber the cached valid accent.
+        assert!(!slot.record_rgb(f64::NAN, 0.0, 0.0));
+        assert!(!slot.record_rgb(1.2, 0.0, 0.0));
+        assert_eq!(slot.get(), Some(stored));
+
+        // A new valid colour updates and signals redraw.
+        assert!(slot.record_rgb(1.0, 0.25, 0.0));
+        assert_ne!(slot.get(), Some(stored));
+    }
+
+    #[test]
+    fn android_argb_conversion_and_selection_override() {
+        // Signed Kotlin Int (`0xFF1A73E8.toInt()`) cast to `u32` preserves alpha & RGB.
+        let kotlin_blue: i32 = 0xff1a_73e8_u32 as i32;
+        assert_eq!(kotlin_blue as u32, 0xff1a_73e8);
+        assert_eq!(color_from_argb(kotlin_blue as u32).hex(), "#1a73e8ff");
+        assert_eq!(color_from_argb(0x0000_0000), Color::TRANSPARENT);
+        assert_eq!(color_from_argb(0xffff_ffff), Color::WHITE);
+
+        // Translucent selection highlight keeps straight linear alpha.
+        let sel = color_from_argb(0x661a_73e8);
+        assert_eq!(sel.hex(), "#1a73e866");
+        assert!((sel.a - f32::from(0x66u8) / 255.0).abs() < 1e-6);
+
+        // Missing accent and selection fall back to SystemAccent::DEFAULT.
+        assert_eq!(android_accent_from_argb(None, None), SystemAccent::DEFAULT);
+
+        // Accent alone derives 50% focus and 30% selection tint.
+        let accent_only = android_accent_from_argb(Some(0xff1a_73e8), None);
+        assert_eq!(accent_only.accent(false).hex(), "#1a73e8ff");
+        assert_eq!(accent_only.accent(true).hex(), "#1a73e8ff");
+        assert!((accent_only.focus(false).a - 0.5).abs() < 1e-6);
+        assert!((accent_only.selection(false).a - 0.3).abs() < 1e-6);
+
+        // Explicit `textColorHighlight` overrides selection without changing accent or focus.
+        let with_sel = android_accent_from_argb(Some(0xff1a_73e8), Some(0x66ff_5500));
+        assert_eq!(with_sel.accent(false).hex(), "#1a73e8ff");
+        assert_eq!(with_sel.selection(false).hex(), "#ff550066");
+        assert_eq!(with_sel.selection(true).hex(), "#ff550066");
+
+        // Selection alone keeps DEFAULT accent while overriding selection.
+        let sel_only = android_accent_from_argb(None, Some(0x8022_aa44));
+        assert_eq!(sel_only.accent(false), SystemAccent::DEFAULT.accent(false));
+        assert_eq!(sel_only.selection(true).hex(), "#22aa4480");
+    }
+
+    #[test]
+    fn windows_colorref_decodes_bgr_and_sets_selection() {
+        // COLORREF is 0x00BBGGRR: #0078D7 -> 0x00_D7_78_00. High byte is ignored.
+        assert_eq!(color_from_colorref(0x00d7_7800).hex(), "#0078d7ff");
+        assert_eq!(color_from_colorref(0xffd7_7800).hex(), "#0078d7ff");
+        assert_eq!(color_from_colorref(0x00ff_ffff), Color::WHITE);
+        assert_eq!(color_from_colorref(0x0000_0000), Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
+
+        let a = try_windows_accent_from_rgba8_with_selection(
+            Some([0x00, 0x5f, 0xb8, 0xff]),
+            Some([0x60, 0xcd, 0xff, 0xff]),
+            Some(0x00d7_7800),
+        )
+        .expect("complete Windows accent + highlight");
+        assert_eq!(a.accent(false).hex(), "#005fb8ff");
+        assert_eq!(a.accent(true).hex(), "#60cdffff");
+        assert_eq!(a.selection(false).hex(), "#0078d7ff");
+        assert_eq!(a.selection(true).hex(), "#0078d7ff");
+    }
+
+    #[test]
+    fn env_defaults_selection_color_memo_invalidation_and_core_sizes() {
+        assert_eq!(std::mem::size_of::<El>(), 192);
+        assert!(std::mem::size_of::<crate::Tx>() <= 400);
+
+        let default_env = Env::default();
+        assert!(default_env.system_dark);
+        assert_eq!(default_env.scale, 1.0);
+
+        let seen_sel = Rc::new(Cell::new(Color::TRANSPARENT));
+        let seen_rt = Rc::new(Cell::new(true));
+        let memo_runs = Rc::new(Cell::new(0u32));
+        type SelProbe = (Rc<Cell<Color>>, Rc<Cell<bool>>, Rc<Cell<u32>>);
+        let mut rt = Runtime::new(
+            (seen_sel.clone(), seen_rt.clone(), memo_runs.clone()),
+            |s: &SelProbe, cx: &mut Cx<SelProbe>| -> El {
+                s.0.set(cx.selection_color());
+                s.1.set(cx.system_reduced_transparency());
+                let mc = s.2.clone();
+                el().child(memo("sel-color", 0u8, move || {
+                    mc.set(mc.get() + 1);
+                    el().size(10.0, 10.0)
+                }))
+            },
+            (100.0, 40.0),
+            default_env,
+        );
+        rt.frame(0.0);
+        assert_eq!(seen_sel.get(), SystemAccent::DEFAULT.selection(true));
+        assert!(!seen_rt.get());
+        assert_eq!(memo_runs.get(), 1);
+
+        // Changing ONLY `selection` rebuilds the view and invalidates memos.
+        let light_sel = color_from_srgb_rgba8(0xb3, 0xd7, 0xff, 0xff);
+        let dark_sel = color_from_srgb_rgba8(0x3f, 0x63, 0x8b, 0xff);
+        rt.set_system_accent(SystemAccent::DEFAULT.with_selection(light_sel, dark_sel));
+        rt.frame(0.1);
+        assert_eq!(seen_sel.get().hex(), "#3f638bff");
+        assert_eq!(memo_runs.get(), 2);
+
+        rt.set_system_dark(false);
+        rt.frame(0.2);
+        assert_eq!(seen_sel.get().hex(), "#b3d7ffff");
+        assert_eq!(memo_runs.get(), 3);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_ui_settings_reads_valid_accent_on_calling_and_worker_thread() {
@@ -661,6 +1028,10 @@ mod tests {
                 }
                 let f = a.focus(dark);
                 assert!((f.a - c.a * 0.5).abs() < 1e-6);
+                let s = a.selection(dark);
+                for ch in [s.r, s.g, s.b, s.a] {
+                    assert!(ch.is_finite() && (0.0..=1.0).contains(&ch), "invalid selection channel {ch} in {s:?}");
+                }
             }
         };
         let direct = win::read();
