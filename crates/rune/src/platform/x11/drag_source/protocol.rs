@@ -313,13 +313,51 @@ pub(crate) const fn point_in_rect(x: i32, y: i32, rect: [i32; 4]) -> bool {
         && y < rect[1].saturating_add(rect[3])
 }
 
+/// X11 Direct Save (XDS v0) target and window property name for single promised files.
+pub(crate) const TARGET_XDS: &str = "XdndDirectSave0";
+
+/// Parses the destination URI written by an XDS receiver onto the source window's
+/// `XdndDirectSave0` property into a local absolute file path.
+///
+/// Rejects empty, non-local, malformed, NUL-containing, or directory-only (trailing `/`) URIs so
+/// the source responds with `'F'` (fallback to `text/uri-list`) rather than writing unsafely.
+pub(crate) fn parse_xds_destination(raw: &[u8]) -> Option<std::path::PathBuf> {
+    if raw.is_empty() || raw.contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    if text.is_empty()
+        || text.ends_with('/')
+        || text.contains(['\n', '\r', '?', '#'])
+    {
+        return None;
+    }
+    let path = crate::clipboard::uri_list::file_path(text.as_bytes())?;
+    let has_parent_dir = path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if has_parent_dir || !path.has_root() || path.file_name().is_none() {
+        return None;
+    }
+    Some(path)
+}
+
 /// Assembles X11 XDND offered MIME/target entries from a [`DragItem`].
 ///
-/// Reuses the shared RFC 2483 `text/uri-list` and custom-MIME-precedence assembly from
-/// `platform::wayland::drag_source::mime`, and appends X11's `UTF8_STRING` target whenever
-/// plain text is offered (unless already supplied explicitly via `DragItem::data`).
+/// Reuses the shared RFC 2483 `text/uri-list` (eager for local files, lazy for promised files)
+/// and custom-MIME-precedence assembly from `platform::wayland::drag_source::mime`, inserts XDS
+/// (`XdndDirectSave0`) ahead of `text/uri-list` when dragging a single promised file with no
+/// local paths, and appends X11's `UTF8_STRING` target whenever plain text is offered (unless
+/// already supplied explicitly via `DragItem::data`).
 pub(crate) fn x11_offers_from_item(item: &DragItem) -> Vec<OfferedMime> {
     let mut offers = offers_from_item(item);
+    if item.promises().len() == 1
+        && item.paths().is_empty()
+        && !offers.iter().any(|o| o.mime == TARGET_XDS)
+    {
+        let insert_at = item.custom_data().len().min(offers.len());
+        offers.insert(insert_at, OfferedMime::eager(TARGET_XDS.to_owned(), std::sync::Arc::from([])));
+    }
     let has_utf8_string = offers.iter().any(|o| o.mime == TARGET_UTF8_STRING);
     if !has_utf8_string
         && let Some(text_bytes) = offers
@@ -327,7 +365,7 @@ pub(crate) fn x11_offers_from_item(item: &DragItem) -> Vec<OfferedMime> {
             .find(|o| o.mime == MIME_TEXT_UTF8 || o.mime == MIME_TEXT_PLAIN)
             .map(|o| o.bytes.clone())
     {
-        offers.push(OfferedMime { mime: TARGET_UTF8_STRING.to_owned(), bytes: text_bytes });
+        offers.push(OfferedMime::eager(TARGET_UTF8_STRING.to_owned(), text_bytes));
     }
     offers
 }

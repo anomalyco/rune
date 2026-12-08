@@ -22,7 +22,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use super::icon::PreparedX11Icon;
 use super::icon::window::DragIconWindow;
 use super::machine::TargetInfo;
-use super::protocol::{XdndAction, XdndAtoms, parse_xdnd_aware_version};
+use super::protocol::{TARGET_XDS, XdndAction, XdndAtoms, parse_xds_destination, parse_xdnd_aware_version};
 use super::setup::{GrabSessionOps, PointerGrabOutcome, SourceWindowSpec, acquire_drag_session};
 use crate::Mods;
 use crate::platform::wayland::pipe::timeout_ms;
@@ -292,12 +292,20 @@ fn read_aware_version(conn: &RustConnection, window: u32, aware_atom: u32) -> Op
     parse_xdnd_aware_version(&vals)
 }
 
+pub(super) struct XdsState {
+    pub(super) xds_atom: u32,
+    pub(super) text_plain_atom: u32,
+    pub(super) promise: crate::drag_out::PromisedFile,
+}
+
 pub(super) struct SessionSetup {
     pub(super) conn: RustConnection,
     pub(super) root: u32,
     pub(super) source_window: u32,
     pub(super) atoms: XdndAtoms,
     pub(super) offers: Vec<(u32, Arc<[u8]>)>,
+    pub(super) lazy_offers: Vec<(u32, crate::platform::wayland::drag_source::mime::LazyPayload)>,
+    pub(super) xds: Option<XdsState>,
     pub(super) timestamp: u32,
     pub(super) max_direct_bytes: usize,
     pub(super) escape_keycode: Option<u8>,
@@ -483,6 +491,7 @@ pub(super) fn setup_session(
     screen_hint: Option<usize>,
     offered_ops: crate::drag_out::DragOperations,
     offers_raw: &[crate::platform::wayland::drag_source::mime::OfferedMime],
+    single_promise: Option<crate::drag_out::PromisedFile>,
     icon: Option<&PreparedX11Icon>,
 ) -> Option<SessionSetup> {
     let (conn, default_screen) = x11rb::connect(None).ok()?;
@@ -492,6 +501,7 @@ pub(super) fn setup_session(
     let root = conn.setup().roots.get(screen_index)?.root;
 
     let atoms = intern_xdnd_atoms(&conn)?;
+    let text_plain_cookie = conn.intern_atom(false, b"text/plain").ok()?;
 
     // Intern all offered MIME/target atoms in one pipelined batch.
     let offer_cookies: Vec<_> = offers_raw
@@ -499,11 +509,20 @@ pub(super) fn setup_session(
         .map(|o| conn.intern_atom(false, o.mime.as_bytes()))
         .collect::<Result<_, _>>()
         .ok()?;
+    let text_plain_atom = text_plain_cookie.reply().ok()?.atom;
     let mut offers = Vec::with_capacity(offers_raw.len());
+    let mut lazy_offers = Vec::new();
+    let mut xds_atom = None;
     for (cookie, offer) in offer_cookies.into_iter().zip(offers_raw.iter()) {
         let atom = cookie.reply().ok()?.atom;
         if atom != 0 && !offers.iter().any(|(a, _)| *a == atom) {
             offers.push((atom, offer.bytes.clone()));
+            if let Some(lazy) = &offer.lazy {
+                lazy_offers.push((atom, lazy.clone()));
+            }
+            if offer.mime == TARGET_XDS {
+                xds_atom = Some(atom);
+            }
         }
     }
     if offers.is_empty() {
@@ -520,6 +539,24 @@ pub(super) fn setup_session(
     };
     let acquired = acquire_drag_session(&mut ops)?;
 
+    let xds = if let (Some(atom), Some(promise)) = (xds_atom, single_promise)
+        && text_plain_atom != 0
+    {
+        // Per XDS v0, initialize the source window's `XdndDirectSave0` property with the sanitized
+        // leaf filename so XDS-capable file managers can rewrite it with the full destination URI.
+        conn.change_property8(
+            PropMode::REPLACE,
+            acquired.source_window,
+            atom,
+            text_plain_atom,
+            promise.name().as_bytes(),
+        )
+        .ok();
+        Some(XdsState { xds_atom: atom, text_plain_atom, promise })
+    } else {
+        None
+    };
+
     let escape_keycode = find_escape_keycode(&conn);
     let (root_x, root_y, _) = acquired.initial_pointer;
     let icon_window = icon.and_then(|img| {
@@ -534,11 +571,64 @@ pub(super) fn setup_session(
         source_window: acquired.source_window,
         atoms,
         offers,
+        lazy_offers,
+        xds,
         timestamp: acquired.timestamp,
         max_direct_bytes,
         escape_keycode,
         icon_window,
         initial_pointer: acquired.initial_pointer,
     })
+}
+
+/// Handles an XDS (`XdndDirectSave0`) `SelectionRequest` off the UI thread.
+///
+/// Returns `true` if `sr` targeted XDS and a reply (`"S"` success, `"E"` error, or `"F"` fallback)
+/// was sent, `false` otherwise.
+pub(super) fn handle_xds_selection(
+    setup: &SessionSetup,
+    sr: &x11rb::protocol::xproto::SelectionRequestEvent,
+) -> bool {
+    let Some(xds) = &setup.xds else { return false };
+    if sr.selection != setup.atoms.selection || sr.target != xds.xds_atom {
+        return false;
+    }
+    let dest_prop = if sr.property == x11rb::NONE { sr.target } else { sr.property };
+    let status: u8 = setup
+        .conn
+        .get_property(false, setup.source_window, xds.xds_atom, AtomEnum::ANY, 0, 1024)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|reply| parse_xds_destination(&reply.value))
+        .map_or(b'F', |dest| match xds.promise.fulfill_to(&dest) {
+            Ok(()) => b'S',
+            Err(_) => b'E',
+        });
+    let write_ok = setup
+        .conn
+        .change_property8(PropMode::REPLACE, sr.requestor, dest_prop, xds.text_plain_atom, &[status])
+        .is_ok();
+    let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
+        response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+        sequence: 0,
+        time: sr.time,
+        requestor: sr.requestor,
+        selection: sr.selection,
+        target: sr.target,
+        property: if write_ok { dest_prop } else { x11rb::NONE },
+    };
+    setup.conn.send_event(false, sr.requestor, EventMask::NO_EVENT, notify).ok();
+    setup.conn.flush().ok();
+    true
+}
+
+/// If `target_atom` corresponds to a lazy promised-file offer, resolves its bytes now and returns
+/// `Some(resolved)`; returns `None` for eager offers.
+pub(super) fn resolve_lazy_offer(
+    setup: &SessionSetup,
+    target_atom: u32,
+) -> Option<Option<Arc<[u8]>>> {
+    let (_, producer) = setup.lazy_offers.iter().find(|(a, _)| *a == target_atom)?;
+    Some(producer.resolve())
 }
 

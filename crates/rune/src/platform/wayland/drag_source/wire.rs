@@ -313,10 +313,10 @@ impl DragSourceWire {
                 let Some(fd) = self.pending_fds.remove(&fd_id) else { return };
                 let done_tx = self.writer_done_tx.clone();
                 let wake_pool = wakers.clone();
-                if let Some(writer) = ActiveWriter::spawn(
+                if let Some(writer) = ActiveWriter::spawn_lazy(
                     "rune-wayland-drag-write",
                     fd,
-                    payload,
+                    move || payload.resolve(),
                     MAX_PIPE_WRITE_BYTES,
                     PIPE_WRITE_TIMEOUT,
                     move || {

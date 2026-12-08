@@ -12,11 +12,92 @@ pub(crate) const DND_ACTION_COPY: u32 = 1;
 pub(crate) const DND_ACTION_MOVE: u32 = 2;
 pub(crate) const DND_ACTION_ASK: u32 = 4;
 
-/// One offered MIME type and its shared immutable byte payload.
+type LazyFn = Arc<dyn Fn() -> Option<Arc<[u8]>> + Send + Sync>;
+
+/// Shared on-demand payload producer used for promised files (`text/uri-list`); compares equal
+/// by pointer identity.
+#[derive(Clone)]
+pub(crate) struct LazyPayload(LazyFn);
+
+impl LazyPayload {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn new(f: impl Fn() -> Option<Arc<[u8]>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// Invokes the lazy producer and returns its encoded bytes, or `None` if production failed.
+    #[cfg_attr(not(any(test, x11, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn resolve(&self) -> Option<Arc<[u8]>> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for LazyPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LazyPayload(..)")
+    }
+}
+
+impl PartialEq for LazyPayload {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LazyPayload {}
+
+/// Payload handed to a Wayland background pipe writer: either eager bytes or a lazy producer
+/// resolved on the writer thread once the drop target actually asks for the MIME type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OfferedPayload {
+    Bytes(Arc<[u8]>),
+    Lazy(LazyPayload),
+}
+
+impl OfferedPayload {
+    /// Returns the eager byte slice when already materialized, or `None` for a lazy offer.
+    #[cfg(test)]
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(b) => Some(b.as_ref()),
+            Self::Lazy(_) => None,
+        }
+    }
+
+    /// Returns the payload bytes, invoking the lazy producer if needed.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn resolve(&self) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Bytes(b) => Some(Arc::clone(b)),
+            Self::Lazy(producer) => producer.resolve(),
+        }
+    }
+}
+
+/// One offered MIME type and its shared immutable byte payload (or lazy promise producer).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OfferedMime {
     pub mime: String,
     pub bytes: Arc<[u8]>,
+    pub lazy: Option<LazyPayload>,
+}
+
+impl OfferedMime {
+    pub(crate) fn eager(mime: String, bytes: Arc<[u8]>) -> Self {
+        Self { mime, bytes, lazy: None }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn lazy(mime: String, producer: LazyPayload) -> Self {
+        Self { mime, bytes: Arc::from([]), lazy: Some(producer) }
+    }
+
+    pub(crate) fn to_payload(&self) -> OfferedPayload {
+        match &self.lazy {
+            Some(producer) => OfferedPayload::Lazy(producer.clone()),
+            None => OfferedPayload::Bytes(Arc::clone(&self.bytes)),
+        }
+    }
 }
 
 /// Maps [`crate::drag_out::DragOperations`] to the Wayland `wl_data_device_manager::dnd_action`
@@ -58,8 +139,9 @@ pub(crate) fn assemble_offers<'a>(
     for (mime, bytes) in custom {
         if let Some(existing) = offers.iter_mut().find(|o| o.mime == mime) {
             existing.bytes = Arc::from(bytes);
+            existing.lazy = None;
         } else {
-            offers.push(OfferedMime { mime: mime.to_owned(), bytes: Arc::from(bytes) });
+            offers.push(OfferedMime::eager(mime.to_owned(), Arc::from(bytes)));
         }
     }
     let has = |offers: &[OfferedMime], mime: &str| offers.iter().any(|o| o.mime == mime);
@@ -67,20 +149,14 @@ pub(crate) fn assemble_offers<'a>(
     if !paths.is_empty() && !has(&offers, MIME_URI_LIST) {
         let uri_list = encode_uri_list(paths);
         if !uri_list.is_empty() {
-            offers.push(OfferedMime {
-                mime: MIME_URI_LIST.to_owned(),
-                bytes: Arc::from(uri_list),
-            });
+            offers.push(OfferedMime::eager(MIME_URI_LIST.to_owned(), Arc::from(uri_list)));
         }
     }
     if let Some(png_bytes) = png
         && !png_bytes.is_empty()
         && !has(&offers, MIME_PNG)
     {
-        offers.push(OfferedMime {
-            mime: MIME_PNG.to_owned(),
-            bytes: Arc::from(png_bytes),
-        });
+        offers.push(OfferedMime::eager(MIME_PNG.to_owned(), Arc::from(png_bytes)));
     }
 
     let fallback_text: Option<String> = if plain_text.is_none() && !paths.is_empty() {
@@ -92,10 +168,10 @@ pub(crate) fn assemble_offers<'a>(
     if let Some(text) = plain_text.or(fallback_text.as_deref()) {
         let shared: Arc<[u8]> = Arc::from(text.as_bytes());
         if !has(&offers, MIME_TEXT_UTF8) {
-            offers.push(OfferedMime { mime: MIME_TEXT_UTF8.to_owned(), bytes: shared.clone() });
+            offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), shared.clone()));
         }
         if !has(&offers, MIME_TEXT_PLAIN) {
-            offers.push(OfferedMime { mime: MIME_TEXT_PLAIN.to_owned(), bytes: shared });
+            offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
         }
     }
 
@@ -106,7 +182,41 @@ pub(crate) fn assemble_offers<'a>(
 ///
 /// Explicit `DragItem::data` entries keep their insertion order and take precedence over colliding
 /// built-in MIME types (`text/uri-list`, `image/png`, `text/plain;charset=utf-8`, `text/plain`),
-/// matching macOS and Windows with zero duplicate offers.
+/// matching macOS and Windows with zero duplicate offers. When promised files are attached,
+/// `text/uri-list` is offered lazily so promise writers run only when a receiver reads the drop.
 pub(crate) fn offers_from_item(item: &crate::drag_out::DragItem) -> Vec<OfferedMime> {
-    assemble_offers(item.custom_data(), item.paths(), item.png_data(), item.plain_text())
+    if item.promises().is_empty() {
+        return assemble_offers(item.custom_data(), item.paths(), item.png_data(), item.plain_text());
+    }
+    let has_custom_uri_list = item.custom_data().any(|(m, _)| m == MIME_URI_LIST);
+    let mut offers = assemble_offers(
+        item.custom_data(),
+        if has_custom_uri_list { item.paths() } else { &[] },
+        item.png_data(),
+        item.plain_text(),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    if !has_custom_uri_list {
+        let existing = item.paths().to_vec();
+        let promises = item.promises().to_vec();
+        let cached: Arc<std::sync::OnceLock<Option<Arc<[u8]>>>> = Arc::new(std::sync::OnceLock::new());
+        let lazy = LazyPayload::new(move || {
+            cached
+                .get_or_init(|| crate::drag_out::promise::stage_for_uri_list(&existing, &promises))
+                .clone()
+        });
+        let insert_at = item.custom_data().len().min(offers.len());
+        offers.insert(insert_at, OfferedMime::lazy(MIME_URI_LIST.to_owned(), lazy));
+    }
+    if item.plain_text().is_none() && !item.paths().is_empty() {
+        let joined: Vec<String> = item.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let shared: Arc<[u8]> = Arc::from(joined.join("\n").as_bytes());
+        if !offers.iter().any(|o| o.mime == MIME_TEXT_UTF8) {
+            offers.push(OfferedMime::eager(MIME_TEXT_UTF8.to_owned(), shared.clone()));
+        }
+        if !offers.iter().any(|o| o.mime == MIME_TEXT_PLAIN) {
+            offers.push(OfferedMime::eager(MIME_TEXT_PLAIN.to_owned(), shared));
+        }
+    }
+    offers
 }

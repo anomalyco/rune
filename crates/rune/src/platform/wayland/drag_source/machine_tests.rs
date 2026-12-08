@@ -156,7 +156,7 @@ fn v3_drag_lifecycle_drop_send_and_finish_delivers_action_outcome() {
 
     // Send after DropPerformed still writes the payload.
     let send_fx = step(&mut state, Event::Send { drag_id: 1, mime: MIME_TEXT_UTF8.into(), fd_id: 10 });
-    assert!(matches!(&send_fx[0], Effect::WritePipe { drag_id: 1, fd_id: 10, payload } if payload.as_ref() == b"hi"));
+    assert!(matches!(&send_fx[0], Effect::WritePipe { drag_id: 1, fd_id: 10, payload } if payload.as_bytes() == Some(b"hi".as_slice())));
 
     // Unknown MIME closes fd immediately.
     let unknown_fx = step(&mut state, Event::Send { drag_id: 1, mime: "application/unknown".into(), fd_id: 11 });
