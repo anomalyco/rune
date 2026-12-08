@@ -327,14 +327,14 @@ pub(crate) fn parse_kwinrc_button_layout(contents: &str) -> Option<ButtonLayout>
     if left.is_none() && right.is_none() {
         return None;
     }
-    let decode = |codes: &str| {
+    fn decode(codes: &str) -> impl Iterator<Item = CaptionButton> + '_ {
         codes.chars().filter_map(|c| match c {
             'I' => Some(CaptionButton::Minimize),
             'A' => Some(CaptionButton::Maximize),
             'X' => Some(CaptionButton::Close),
             _ => None,
         })
-    };
+    }
     Some(ButtonLayout::from_button_sides(
         decode(left.unwrap_or("")),
         decode(right.unwrap_or("HIAX")),
