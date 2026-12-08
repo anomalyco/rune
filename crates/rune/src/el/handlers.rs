@@ -370,6 +370,8 @@ pub struct Drag {
     pub(crate) edge: Option<SwipeEdge>,
     /// The keyboard modifiers held when the press that started this gesture arrived.
     pub(crate) press_mods: crate::Mods,
+    /// Pointer velocity in logical window points per second (`[0.0, 0.0]` on `Phase::Down`).
+    pub(crate) velocity: [f32; 2],
 }
 
 impl Drag {
@@ -497,6 +499,13 @@ impl Drag {
     #[inline]
     pub fn press_mods(&self) -> crate::Mods {
         self.press_mods
+    }
+
+    /// Pointer velocity in logical window points per second (`+x` right, `+y` down).
+    /// Returns `[0.0, 0.0]` on `Phase::Down`, cancelled `Phase::Up`, or after a stationary pause.
+    #[inline]
+    pub fn velocity(&self) -> [f32; 2] {
+        self.velocity
     }
 }
 

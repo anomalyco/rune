@@ -230,6 +230,12 @@ pub(in crate::runtime) struct Touch {
     /// Keyboard modifiers held when the current single-finger touch started (`Drag::press_mods`
     /// for `El::on_edge_drag` swipes activated after crossing `TOUCH_SLOP`).
     pub(in crate::runtime) down_mods: crate::Mods,
+    /// Event timestamp of the active touch callback (`Some` inside `touch_down`/`move`/`up`).
+    pub(in crate::runtime) event_time: Option<f64>,
+    /// Event timestamp when the current single-finger touch started.
+    pub(in crate::runtime) down_time: f64,
+    /// Pre-slop velocity history handed across `CancelPointer` when a touch enters `Mode::Edge`.
+    pub(in crate::runtime) pending_edge_vel: Option<Box<super::pointer::velocity::DragVelocity>>,
     /// Active `El::on_edge_drag` target and fallback handler, kept in lockstep with `Mode::Edge`.
     pub(in crate::runtime) active_edge: Option<edge_drag::ActiveEdge>,
     /// Fallback handlers for cancelled `Action::EdgeDrag` `Phase::Up` events whose element left.
@@ -260,6 +266,7 @@ impl Touch {
 
     pub(in crate::runtime) fn clear_edge_state(&mut self) {
         self.active_edge = None;
+        self.pending_edge_vel = None;
         self.edge_gone.clear();
     }
 
@@ -398,7 +405,9 @@ impl RuntimeCore {
 
     fn touch_down(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
         self.pointer.touch.in_touch = true;
+        self.pointer.touch.event_time = Some(time);
         self.touch_down_inner(app, id, x, y, time);
+        self.pointer.touch.event_time = None;
         self.pointer.touch.in_touch = false;
     }
 
@@ -558,11 +567,20 @@ impl RuntimeCore {
         let hold_effects = step_hold(&mut self.pointer.touch.hold_seq, &mut self.pointer.touch.hold, hold_event);
         let _ = self.apply_hold_effects(hold_effects);
         self.pointer.touch.down_mods = self.kbd.held_mods;
+        self.pointer.touch.down_time = time;
         let effects = step_touch(&mut self.pointer.touch.state, TouchInput::StartSingle { id, pos: (x, y), time, mode });
         self.apply_touch_effects(app, effects);
     }
 
     fn touch_move(&mut self, app: &dyn ViewDriver, id: u64, x: f32, y: f32, time: f64) {
+        let runtime_now = self.input_clock();
+        self.pointer.touch.event_time = Some(time);
+        if self.pointer.touch.state.single().is_some_and(|f| f.id == id)
+            && let Some(held) = self.pointer.press.held_mut().filter(|h| h.touch)
+        {
+            let (dx, dy) = (x - held.at.0, y - held.at.1);
+            held.vel.record(Some(time), runtime_now, dx, dy);
+        }
         let slop = self.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
             let press_drags = self.press_drags();
             let across = horizontal_bias.then(|| self.scroll_at_axis(origin.0, origin.1, true)).flatten();
@@ -575,12 +593,21 @@ impl RuntimeCore {
             }
         });
         let effects = step_touch(&mut self.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
+        if self.pointer.touch.active_edge.is_none()
+            && self.pointer.touch.state.single().is_some_and(|f| matches!(f.mode, Mode::Edge { .. }))
+        {
+            self.pointer.touch.pending_edge_vel = self.pointer.press.held().filter(|h| h.touch).map(|h| Box::new(h.vel));
+        }
         self.apply_touch_effects(app, effects);
+        self.pointer.touch.pending_edge_vel = None;
+        self.pointer.touch.event_time = None;
     }
 
     fn touch_up(&mut self, app: &dyn ViewDriver, id: u64, x: f32, y: f32, time: f64, cancelled: bool) {
         self.pointer.touch.in_touch = true;
+        self.pointer.touch.event_time = Some(time);
         self.touch_up_inner(app, id, x, y, time, cancelled);
+        self.pointer.touch.event_time = None;
         self.pointer.touch.in_touch = false;
     }
 

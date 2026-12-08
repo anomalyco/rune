@@ -56,6 +56,7 @@ fn dummy_drag(phase: Phase, x: f32) -> Drag {
         screen: None,
         edge: None,
         press_mods: Mods::default(),
+        velocity: [0.0; 2],
     }
 }
 
