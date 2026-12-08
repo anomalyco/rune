@@ -1,11 +1,14 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
-use super::pipeline_cache::{
-    CACHE_SUBDIR, CacheKeyInput, CacheRejectReason, HEADER_LEN, MAGIC, MAX_CACHE_BYTES,
-    SaveCoordinator, cache_file_path, cache_filename, compute_cache_key, decode_cache,
-    encode_cache, read_cache_file, validate_cache_dir, write_cache_file_atomic,
+use super::{
+    ANDROID_CACHE_SUBDIR, CacheKeyInput, CacheRejectReason, HEADER_LEN, LINUX_CACHE_APP_DIR,
+    LINUX_CACHE_SUBDIR, LINUX_MAX_CACHE_FILES, MAGIC, MAX_CACHE_BYTES, PrunePolicy,
+    SaveCoordinator, TMP_ORPHAN_AGE, cache_file_path_in_dir, cache_filename, compute_cache_key,
+    decode_cache, encode_cache, is_expired_orphan_tmp, read_cache_file, resolve_linux_cache_dir,
+    validate_cache_dir, write_cache_file_atomic_in_dir,
 };
 
 struct TempDir(PathBuf);
@@ -15,7 +18,7 @@ impl TempDir {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "rune-android-pc-test-{tag}-{}-{id}",
+            "rune-vk-pc-test-{tag}-{}-{id}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create temp test dir");
@@ -35,17 +38,54 @@ impl Drop for TempDir {
 
 fn sample_key_input() -> CacheKeyInput<'static> {
     CacheKeyInput {
-        vendor: 0x13b5,
-        device: 0x92020010,
-        name: "Mali-G710",
-        driver: "Mali",
-        driver_info: "44.0.0",
+        vendor: 0x10de,
+        device: 0x2684,
+        name: "NVIDIA GeForce RTX 4090",
+        driver: "NVIDIA",
+        driver_info: "570.124.04",
         api_version: (1 << 22) | (3 << 12),
-        driver_version: 0x002c_0000,
+        driver_version: 0x8e87_c040,
         pipeline_cache_uuid: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         ptr_width: 8,
         shader_fingerprint: "deadbeef01234567",
     }
+}
+
+#[test]
+fn resolve_linux_cache_dir_prefers_valid_xdg_cache_home_and_falls_back_to_home() {
+    let base = std::env::temp_dir();
+    let xdg = base.join("custom-xdg-cache");
+    let home = base.join("sample-home");
+    let xdg_str = xdg.to_str().expect("utf8 xdg path");
+    let home_str = home.to_str().expect("utf8 home path");
+
+    let expected_xdg = xdg.join(LINUX_CACHE_APP_DIR).join(LINUX_CACHE_SUBDIR);
+    let expected_home = home.join(".cache").join(LINUX_CACHE_APP_DIR).join(LINUX_CACHE_SUBDIR);
+
+    // Valid absolute XDG_CACHE_HOME wins over HOME.
+    assert_eq!(resolve_linux_cache_dir(Some(xdg_str), Some(home_str)), Some(expected_xdg.clone()));
+    assert_eq!(resolve_linux_cache_dir(Some(xdg_str), None), Some(expected_xdg));
+
+    // Unset, empty, relative, or NUL-containing XDG_CACHE_HOME falls back to $HOME/.cache.
+    assert_eq!(resolve_linux_cache_dir(None, Some(home_str)), Some(expected_home.clone()));
+    assert_eq!(resolve_linux_cache_dir(Some(""), Some(home_str)), Some(expected_home.clone()));
+    assert_eq!(
+        resolve_linux_cache_dir(Some("relative/cache"), Some(home_str)),
+        Some(expected_home.clone())
+    );
+    assert_eq!(
+        resolve_linux_cache_dir(Some(".cache"), Some(home_str)),
+        Some(expected_home.clone())
+    );
+    let bad_xdg = format!("{xdg_str}\0tail");
+    assert_eq!(resolve_linux_cache_dir(Some(&bad_xdg), Some(home_str)), Some(expected_home));
+
+    // Both missing or invalid yield None (in-memory cache without disk I/O).
+    assert_eq!(resolve_linux_cache_dir(None, None), None);
+    assert_eq!(resolve_linux_cache_dir(Some(""), Some("")), None);
+    assert_eq!(resolve_linux_cache_dir(Some("rel/xdg"), Some("rel/home")), None);
+    let bad_home = format!("{home_str}\0tail");
+    assert_eq!(resolve_linux_cache_dir(None, Some(&bad_home)), None);
 }
 
 #[test]
@@ -54,13 +94,13 @@ fn cache_key_changes_for_every_identity_field_and_resists_boundary_collisions() 
     let base_key = compute_cache_key(&base);
     assert_eq!(base_key, compute_cache_key(&base), "key must be deterministic");
 
-    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { vendor: 0x5143, ..base }));
-    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { device: 0x0703_0001, ..base }));
-    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { name: "Mali-G715", ..base }));
-    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { driver: "Adreno", ..base }));
-    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { driver_info: "44.0.1", ..base }));
+    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { vendor: 0x1002, ..base }));
+    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { device: 0x744c, ..base }));
+    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { name: "llvmpipe", ..base }));
+    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { driver: "radv", ..base }));
+    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { driver_info: "Mesa 25.0.1", ..base }));
     assert_ne!(base_key, compute_cache_key(&CacheKeyInput { api_version: 1 << 22, ..base }));
-    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { driver_version: 0x002c_0001, ..base }));
+    assert_ne!(base_key, compute_cache_key(&CacheKeyInput { driver_version: 0x8e87_c041, ..base }));
     let mut uuid2 = base.pipeline_cache_uuid;
     uuid2[15] ^= 0x01;
     assert_ne!(base_key, compute_cache_key(&CacheKeyInput { pipeline_cache_uuid: uuid2, ..base }));
@@ -106,19 +146,27 @@ fn encode_decode_round_trip_and_bounds() {
 }
 
 #[test]
-fn decode_rejects_corrupt_truncated_trailing_and_mismatched_headers() {
+fn decode_rejects_version_mismatches_corrupt_truncated_trailing_and_mismatched_headers() {
     let key = compute_cache_key(&sample_key_input());
     let other_key = compute_cache_key(&CacheKeyInput { driver_version: 99, ..sample_key_input() });
     let payload = b"vulkan-driver-cache-blob-1234";
     let valid = encode_cache(&key, payload).expect("encode");
 
+    assert_eq!(decode_cache(&[], &key), Err(CacheRejectReason::TooSmall));
     assert_eq!(decode_cache(&valid[..HEADER_LEN - 1], &key), Err(CacheRejectReason::TooSmall));
+    assert_eq!(decode_cache(&vec![0u8; HEADER_LEN], &key), Err(CacheRejectReason::BadMagic));
 
-    let mut bad_magic = valid.clone();
-    bad_magic[7] = b'2';
-    assert_eq!(decode_cache(&bad_magic, &key), Err(CacheRejectReason::BadMagic));
+    // Older and newer envelope version suffixes must be rejected before touching the driver.
+    for ver in [b'0', b'2', b'9'] {
+        let mut bad_ver = valid.clone();
+        bad_ver[7] = ver;
+        assert_eq!(decode_cache(&bad_ver, &key), Err(CacheRejectReason::BadMagic));
+    }
 
     assert_eq!(decode_cache(&valid, &other_key), Err(CacheRejectReason::KeyMismatch));
+    let mut flipped_key = valid.clone();
+    flipped_key[8] ^= 0x01;
+    assert_eq!(decode_cache(&flipped_key, &key), Err(CacheRejectReason::KeyMismatch));
 
     let mut zero_len = valid.clone();
     zero_len[40..48].copy_from_slice(&0u64.to_le_bytes());
@@ -128,12 +176,17 @@ fn decode_rejects_corrupt_truncated_trailing_and_mismatched_headers() {
     huge_len[40..48].copy_from_slice(&((MAX_CACHE_BYTES as u64) + 1).to_le_bytes());
     assert_eq!(decode_cache(&huge_len, &key), Err(CacheRejectReason::TooLarge));
 
+    assert_eq!(decode_cache(&valid[..HEADER_LEN], &key), Err(CacheRejectReason::LengthMismatch));
     let truncated = &valid[..valid.len() - 1];
     assert_eq!(decode_cache(truncated, &key), Err(CacheRejectReason::LengthMismatch));
 
     let mut trailing = valid.clone();
     trailing.push(0x00);
     assert_eq!(decode_cache(&trailing, &key), Err(CacheRejectReason::LengthMismatch));
+
+    let mut bad_checksum = valid.clone();
+    bad_checksum[48] ^= 0x01;
+    assert_eq!(decode_cache(&bad_checksum, &key), Err(CacheRejectReason::ChecksumMismatch));
 
     let mut bitflip = valid.clone();
     let last = bitflip.len() - 1;
@@ -144,23 +197,25 @@ fn decode_rejects_corrupt_truncated_trailing_and_mismatched_headers() {
 #[test]
 fn atomic_write_and_read_round_trip_replaces_existing_and_leaves_no_temp_files() {
     let tmp = TempDir::new("roundtrip");
+    let cache_dir = tmp.path().join(LINUX_CACHE_APP_DIR).join(LINUX_CACHE_SUBDIR);
     let key = compute_cache_key(&sample_key_input());
+    let policy = PrunePolicy::Shared { max_bins: LINUX_MAX_CACHE_FILES };
 
     let first = b"initial-uber-pipeline-cache";
-    let path1 = write_cache_file_atomic(tmp.path(), &key, first).expect("first write");
-    assert_eq!(path1, cache_file_path(tmp.path(), &key));
+    let path1 = write_cache_file_atomic_in_dir(&cache_dir, &key, first, policy).expect("first write");
+    assert_eq!(path1, cache_file_path_in_dir(&cache_dir, &key));
     let (read1, hash1) = read_cache_file(&path1, &key).expect("first read");
     assert_eq!(read1, first);
     assert_eq!(hash1, *blake3::hash(first).as_bytes());
 
     let second = b"updated-uber-plus-blur-pipeline-cache-longer";
-    let path2 = write_cache_file_atomic(tmp.path(), &key, second).expect("second atomic write");
+    let path2 = write_cache_file_atomic_in_dir(&cache_dir, &key, second, policy).expect("second write");
     assert_eq!(path2, path1);
     let (read2, hash2) = read_cache_file(&path2, &key).expect("second read");
     assert_eq!(read2, second);
     assert_eq!(hash2, *blake3::hash(second).as_bytes());
 
-    let entries: Vec<String> = fs::read_dir(tmp.path().join(CACHE_SUBDIR))
+    let entries: Vec<String> = fs::read_dir(&cache_dir)
         .expect("read cache dir")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .collect();
@@ -170,21 +225,37 @@ fn atomic_write_and_read_round_trip_replaces_existing_and_leaves_no_temp_files()
 #[test]
 fn read_cache_file_gracefully_returns_none_for_invalid_files() {
     let tmp = TempDir::new("invalid");
+    let cache_dir = tmp.path().join(ANDROID_CACHE_SUBDIR);
     let key = compute_cache_key(&sample_key_input());
-    let path = cache_file_path(tmp.path(), &key);
+    let path = cache_file_path_in_dir(&cache_dir, &key);
     assert!(read_cache_file(&path, &key).is_none(), "missing file");
 
-    let dir = tmp.path().join(CACHE_SUBDIR);
-    fs::create_dir_all(&dir).expect("mkdir");
+    fs::create_dir_all(&cache_dir).expect("mkdir");
+
+    // Empty file.
+    fs::write(&path, b"").expect("write empty");
+    assert!(read_cache_file(&path, &key).is_none(), "empty file");
 
     // Corrupt bytes.
     fs::write(&path, b"not-a-valid-cache").expect("write corrupt");
     assert!(read_cache_file(&path, &key).is_none(), "corrupt file");
 
+    // Valid envelope for a different driver version.
+    let old_key = compute_cache_key(&CacheKeyInput { driver_version: 1, ..sample_key_input() });
+    let stale = encode_cache(&old_key, b"stale-driver-blob").expect("encode stale");
+    fs::write(&path, &stale).expect("write stale");
+    assert!(read_cache_file(&path, &key).is_none(), "stale driver key file");
+
     // Truncated valid envelope.
     let valid = encode_cache(&key, b"abcdef").expect("encode");
     fs::write(&path, &valid[..HEADER_LEN + 2]).expect("write truncated");
     assert!(read_cache_file(&path, &key).is_none(), "truncated file");
+
+    // Single-bit payload corruption on disk.
+    let mut corrupt = valid.clone();
+    corrupt[HEADER_LEN] ^= 0x01;
+    fs::write(&path, &corrupt).expect("write bitflip");
+    assert!(read_cache_file(&path, &key).is_none(), "bitflipped payload file");
 
     // Oversized file rejected before allocation exceeds MAX_CACHE_BYTES.
     let oversized_len = (HEADER_LEN + MAX_CACHE_BYTES + 1) as u64;
@@ -199,15 +270,31 @@ fn read_cache_file_gracefully_returns_none_for_invalid_files() {
     assert!(read_cache_file(&path, &key).is_none(), "directory must be rejected");
 }
 
+#[cfg(unix)]
 #[test]
-fn write_cache_file_prunes_stale_vk_bins_and_preserves_unrelated_files() {
-    let tmp = TempDir::new("prune");
+fn read_cache_file_rejects_symlink_on_unix() {
+    let tmp = TempDir::new("symlink");
+    let cache_dir = tmp.path().join(LINUX_CACHE_SUBDIR);
+    let key = compute_cache_key(&sample_key_input());
+    let target = tmp.path().join("real-cache.bin");
+    let valid = encode_cache(&key, b"valid-payload").expect("encode");
+    fs::write(&target, &valid).expect("write target");
+    fs::create_dir_all(&cache_dir).expect("mkdir");
+    let link = cache_file_path_in_dir(&cache_dir, &key);
+    std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+    assert!(read_cache_file(&link, &key).is_none(), "symlinked cache file must be rejected");
+}
+
+#[test]
+fn private_prune_removes_stale_vk_bins_and_other_pid_tmp_and_preserves_unrelated_files() {
+    let tmp = TempDir::new("prune-private");
+    let cache_dir = tmp.path().join(ANDROID_CACHE_SUBDIR);
     let old_key = compute_cache_key(&CacheKeyInput { shader_fingerprint: "old", ..sample_key_input() });
     let new_key = compute_cache_key(&CacheKeyInput { shader_fingerprint: "new", ..sample_key_input() });
     assert_ne!(cache_filename(&old_key), cache_filename(&new_key));
 
-    let old_path = write_cache_file_atomic(tmp.path(), &old_key, b"old-cache").expect("old write");
-    let cache_dir = tmp.path().join(CACHE_SUBDIR);
+    let old_path = write_cache_file_atomic_in_dir(&cache_dir, &old_key, b"old-cache", PrunePolicy::Private)
+        .expect("old write");
     let other_pid = std::process::id().wrapping_add(1).max(1);
     let orphan_tmp = cache_dir.join(format!("vk-0123456789abcdef-{other_pid}-0.tmp"));
     let live_tmp = cache_dir.join(format!("vk-0123456789abcdef-{}-999.tmp", std::process::id()));
@@ -216,7 +303,8 @@ fn write_cache_file_prunes_stale_vk_bins_and_preserves_unrelated_files() {
     fs::write(&live_tmp, b"inflight").expect("write live tmp");
     fs::write(&unrelated, b"keep").expect("write unrelated");
 
-    let new_path = write_cache_file_atomic(tmp.path(), &new_key, b"new-cache").expect("new write");
+    let new_path = write_cache_file_atomic_in_dir(&cache_dir, &new_key, b"new-cache", PrunePolicy::Private)
+        .expect("new write");
     assert!(!old_path.exists(), "stale vk-*.bin must be pruned");
     assert!(!orphan_tmp.exists(), "orphaned vk-*.tmp from another PID must be pruned");
     assert!(live_tmp.exists(), "in-flight vk-*.tmp from current PID must be preserved");
@@ -225,11 +313,58 @@ fn write_cache_file_prunes_stale_vk_bins_and_preserves_unrelated_files() {
 }
 
 #[test]
+fn shared_prune_caps_bin_count_and_preserves_recent_sibling_process_tmp() {
+    let tmp = TempDir::new("prune-shared");
+    let cache_dir = tmp.path().join(LINUX_CACHE_APP_DIR).join(LINUX_CACHE_SUBDIR);
+    let policy = PrunePolicy::Shared { max_bins: 3 };
+    fs::create_dir_all(&cache_dir).expect("mkdir");
+
+    let other_pid = std::process::id().wrapping_add(1).max(1);
+    let fresh_sibling_tmp = cache_dir.join(format!("vk-0123456789abcdef-{other_pid}-0.tmp"));
+    let unrelated = cache_dir.join("notes.txt");
+    fs::write(&fresh_sibling_tmp, b"inflight-sibling").expect("write fresh sibling tmp");
+    fs::write(&unrelated, b"keep").expect("write unrelated");
+
+    let mut last_path = PathBuf::new();
+    for i in 0..5u32 {
+        let key = compute_cache_key(&CacheKeyInput { driver_version: 100 + i, ..sample_key_input() });
+        last_path = write_cache_file_atomic_in_dir(&cache_dir, &key, b"cache-bytes", policy)
+            .expect("write shared cache");
+    }
+
+    let bins: Vec<String> = fs::read_dir(&cache_dir)
+        .expect("read cache dir")
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_string_lossy().into_owned();
+            (name.starts_with("vk-") && name.ends_with(".bin")).then_some(name)
+        })
+        .collect();
+    assert_eq!(bins.len(), 3, "shared cache must retain at most max_bins files: {bins:?}");
+    assert!(last_path.exists(), "most recently written cache file must always be retained");
+    assert!(
+        fresh_sibling_tmp.exists(),
+        "recent vk-*.tmp from another PID must be preserved in shared cache dir"
+    );
+    assert!(unrelated.exists(), "unrelated files must not be deleted");
+
+    // Deterministic expiry helper checks.
+    let now = UNIX_EPOCH + Duration::from_secs(10_000);
+    assert!(!is_expired_orphan_tmp(now - Duration::from_secs(10), now, TMP_ORPHAN_AGE));
+    assert!(is_expired_orphan_tmp(now - TMP_ORPHAN_AGE, now, TMP_ORPHAN_AGE));
+    assert!(is_expired_orphan_tmp(now - TMP_ORPHAN_AGE - Duration::from_secs(1), now, TMP_ORPHAN_AGE));
+    assert!(
+        !is_expired_orphan_tmp(now + Duration::from_secs(60), now, TMP_ORPHAN_AGE),
+        "future mtime from clock skew must not be treated as expired"
+    );
+}
+
+#[test]
 fn save_coordinator_coalesces_skips_unchanged_and_recovers_on_abort() {
     let h1 = *blake3::hash(b"v1").as_bytes();
     let h2 = *blake3::hash(b"v2").as_bytes();
     let coord = SaveCoordinator::new(Some(h1));
 
+    assert!(!coord.has_pending(), "clean coordinator has no pending work");
     assert!(coord.try_begin_flush().is_none(), "clean coordinator starts idle");
     assert!(!coord.should_write(&h1), "loaded hash skips redundant disk write");
     assert!(coord.should_write(&h2), "new hash triggers write");
@@ -237,7 +372,9 @@ fn save_coordinator_coalesces_skips_unchanged_and_recovers_on_abort() {
     // Multiple rapid dirty marks coalesce into one in-flight flush.
     coord.mark_dirty();
     coord.mark_dirty();
+    assert!(coord.has_pending(), "dirty coordinator reports pending work");
     let g1 = coord.try_begin_flush().expect("starts flush");
+    assert!(!coord.has_pending(), "in-flight coordinator reports no free flush slot");
     assert!(coord.try_begin_flush().is_none(), "single-flight blocks concurrent flush");
 
     // Another compile while flushing forces one follow-up iteration.
@@ -248,12 +385,14 @@ fn save_coordinator_coalesces_skips_unchanged_and_recovers_on_abort() {
 
     // No further dirty marks -> flush completes and releases slot.
     assert!(coord.finish_step(g2, Some(h2)).is_none());
+    assert!(!coord.has_pending());
     assert!(coord.try_begin_flush().is_none());
 
     // Abort preserves dirty work so a later flush retries.
     coord.mark_dirty();
     let g3 = coord.try_begin_flush().expect("begins third flush");
     coord.abort_flush();
+    assert!(coord.has_pending(), "aborted flush stays pending");
     assert_eq!(coord.try_begin_flush(), Some(g3), "aborted flush stays retryable");
     assert!(coord.finish_step(g3, None).is_none());
 }

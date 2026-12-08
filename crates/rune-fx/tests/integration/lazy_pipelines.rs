@@ -58,3 +58,22 @@ fn supported_accepts_real_adapter_and_matches_new() {
     assert_eq!(FxRenderer::supported(&gpu.adapter, &gpu.device), Ok(()));
     let _fx = FxRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, FxOptions::default());
 }
+
+#[test]
+fn with_pipeline_cache_accepts_none_and_gpu_cache() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let fx_none = FxRenderer::with_pipeline_cache(&gpu.device, fmt, FxOptions::default(), None);
+    assert!(fx_none.pipeline_cache().is_none());
+
+    let cache = gpu.pipeline_cache();
+    let mut fx = FxRenderer::with_pipeline_cache(&gpu.device, fmt, FxOptions::default(), cache.as_ref());
+    assert_eq!(fx.pipeline_cache().is_some(), cache.is_some());
+    let shape = Shape::rounded(8.0, 8.0, 24.0, 24.0, 4.0);
+    let glow = Fx::glow(GlowParams::default()).on(shape);
+    draw(&gpu, &mut fx, fmt, std::slice::from_ref(&glow), &[]);
+    assert_eq!(fx.built_pipelines(), 1);
+    if cache.is_some() {
+        gpu.flush_pipeline_cache();
+    }
+}

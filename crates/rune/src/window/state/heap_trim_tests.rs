@@ -3,8 +3,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::heap_trim::{
-    HeapSample, PROBE_SIZE, ProbeCache, ProbeOutcome, ProbeSizes, TRIM_MIN_GAP, TrimEffect,
-    TrimEvent, TrimState, env_allows_trim, maybe_trim_heap, probe_glibc_samples,
+    HeapSample, PROBE_SIZE, PostCompileTrim, ProbeCache, ProbeOutcome, ProbeSizes, TRIM_MIN_GAP,
+    TrimEffect, TrimEvent, TrimState, env_allows_trim, maybe_trim_heap,
+    maybe_trim_heap_post_compile, probe_glibc_samples,
     probe_glibc_tiers, probe_glibc_used, set_trim_c_heap, set_trim_enabled, step, test_support,
     trim_c_heap_enabled, trim_enabled, uses_glibc_allocator,
 };
@@ -503,6 +504,43 @@ fn platform_guard_matches_target_abi_and_coalesces_live_trim() {
         maybe_trim_heap();
         test_support::wait_idle();
         assert_eq!(test_support::trim_calls(), after_first);
+        set_trim_enabled(true);
+    }
+}
+
+#[test]
+fn post_compile_trim_state_is_one_shot_and_retries_only_on_spawn_failure() {
+    let mut state = PostCompileTrim::default();
+    assert_eq!(state, PostCompileTrim::Pending);
+
+    // First attempt transitions Pending -> Running; concurrent attempts coalesce.
+    assert!(state.try_start());
+    assert_eq!(state, PostCompileTrim::Running);
+    assert!(!state.try_start());
+
+    // Failed spawn returns Running -> Pending so a later compile may retry.
+    state.finish(false);
+    assert_eq!(state, PostCompileTrim::Pending);
+    assert!(state.try_start());
+
+    // Successful run transitions Running -> Done permanently.
+    state.finish(true);
+    assert_eq!(state, PostCompileTrim::Done);
+    assert!(!state.try_start());
+    state.finish(false);
+    assert_eq!(state, PostCompileTrim::Done);
+
+    // Off Linux/glibc, maybe_trim_heap_post_compile() is a safe no-op.
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        maybe_trim_heap_post_compile();
+        assert_eq!(test_support::trim_calls(), 0);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let _guard = OPT_OUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_trim_enabled(false);
+        maybe_trim_heap_post_compile();
         set_trim_enabled(true);
     }
 }

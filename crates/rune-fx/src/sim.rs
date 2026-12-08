@@ -149,7 +149,7 @@ const PROJECT: usize = 4;
 const ADVECT: usize = 5;
 
 impl Sims {
-    pub fn new(device: &wgpu::Device) -> Sims {
+    pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Sims {
         let cs = wgpu::ShaderStages::COMPUTE;
         let e = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: cs, ty, count: None };
         let tex = wgpu::BindingType::Texture {
@@ -189,7 +189,7 @@ impl Sims {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             })
         };
         Sims {
