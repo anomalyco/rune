@@ -109,7 +109,7 @@ impl Drop for LogicalKey {
 /// Synthetic focus-replay key events are filtered out before delivery.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WindowKeyEvent {
+pub struct RawKeyEvent {
     /// Hardware key position (including unidentified platform scancodes).
     pub physical_key: PhysicalKey,
     /// Layout-resolved logical key with active modifiers applied.
@@ -133,7 +133,7 @@ pub struct WindowKeyEvent {
     pub consumed_mods: Mods,
 }
 
-impl Drop for WindowKeyEvent {
+impl Drop for RawKeyEvent {
     fn drop(&mut self) {
         if let Some(text) = &mut self.text {
             text.zeroize();
@@ -151,7 +151,7 @@ impl Drop for WindowKeyEvent {
 #[derive(Clone, Debug, PartialEq)]
 pub enum WindowEvent {
     /// Non-synthetic keyboard press, repeat, or release (delivered regardless of element focus).
-    Key(WindowKeyEvent),
+    Key(RawKeyEvent),
     /// Platform input method composition event (`Enabled`, `Preedit`, `Commit`, `Disabled`).
     Ime(Ime),
     /// Pointer moved inside the window in logical window points (`x`, `y`) and physical pixels.
@@ -409,7 +409,7 @@ pub(crate) fn from_winit(
             let key_without_modifiers = None;
             let text = crate::window::platform_text(event);
             let consumed_mods = crate::window::consumed_mods(event, text.as_deref(), mapped_mods);
-            Some(WindowEvent::Key(WindowKeyEvent {
+            Some(WindowEvent::Key(RawKeyEvent {
                 physical_key: map_physical_key(event.physical_key),
                 logical_key: map_logical_key(&event.logical_key),
                 key_without_modifiers,

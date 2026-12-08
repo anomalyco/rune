@@ -27,7 +27,7 @@ fn dummy_device() -> DeviceId {
 }
 
 fn sample_key_event(code: PhysicalKeyCode, pressed: bool, repeat: bool) -> WindowEvent {
-    WindowEvent::Key(WindowKeyEvent {
+    WindowEvent::Key(RawKeyEvent {
         physical_key: PhysicalKey::Code(code),
         logical_key: LogicalKey::Character("a".to_owned()),
         key_without_modifiers: Some(LogicalKey::Character("a".to_owned())),

@@ -204,6 +204,7 @@ impl Host {
             return false;
         };
         let outcome = self.app.run_on_window_event(&mapped);
+        let can_sync_cursor = self.life.shown() && !self.gpu_loss_failed();
         if (outcome.sync_host || is_left) && let Some(l) = self.win.as_mut() {
             let rt = self.app.rt_mut();
             if let Some(action) = rt.take_titlebar_action() {
@@ -214,7 +215,7 @@ impl Host {
             {
                 rt.cancel_pointer();
             }
-            if self.life.shown() && !self.gpu_loss_failed() {
+            if can_sync_cursor {
                 let focused = l.window.has_focus();
                 l.apply_pointer_lock_core(rt, focused);
                 l.apply_cursor_core(rt, focused);
