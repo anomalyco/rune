@@ -306,15 +306,29 @@ impl RuntimeCore {
                     self.pointer.scroll_cancels_press(&self.tree, id);
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {
+                    let trackpad_hold = match self.scroll.trackpad_state() {
+                        scroll_trackpad::State::Panning { id: tp_id, horizontal: tp_h, .. } => {
+                            tp_id == id && tp_h == horizontal
+                        }
+                        scroll_trackpad::State::Armed { .. } => {
+                            matches!(
+                                self.pointer.touch_scroll(),
+                                Some(TouchScroll::Held { id: tid, horizontal: th, .. })
+                                    if tid == id && th == horizontal
+                            )
+                        }
+                        scroll_trackpad::State::Idle => false,
+                    };
                     let correction = {
                         let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                         let (offset, old_max) = st.axis(horizontal);
                         let old_raw = inv_rubber_band(*offset, old_max);
                         let max = overflow.max(0.0);
                         // Direct finger drag stays rubber-banded under reduced motion so
-                        // pull-to-refresh still sees overscroll; only deliberate settle cuts
-                        // clamp while held (`Coast` skips the spring return on release).
-                        if self.settled {
+                        // pull-to-refresh still sees overscroll; synthesized trackpad holds
+                        // and deliberate settle cuts still clamp while held (`Coast` skips
+                        // the spring return on release).
+                        if self.settled || (self.reduced_motion && trackpad_hold) {
                             *offset = offset.clamp(0.0, max);
                         }
                         // Bounds can expand or shrink past the elastic edge mid-drag (for
