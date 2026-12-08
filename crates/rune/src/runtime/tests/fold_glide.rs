@@ -956,3 +956,41 @@ fn a_padded_fold_shut_from_its_stuck_header_clips_lifted_steps_at_the_header_top
     }
     assert!(!rt.animating);
 }
+
+/// Opening a tall fold at a pinned `stick_bottom` end (`ride_from_end`) must keep its leading
+/// `StickyEdge::Top` header pinned at the rising row's top edge instead of subtracting `lift`.
+#[test]
+fn a_fold_opening_from_a_pinned_end_keeps_its_sticky_top_header_visible() {
+    fn view(s: &(bool, f32), _: &mut Cx<(bool, f32)>) -> El {
+        let mut group = col().key("group").w_full().pt(26.0).child(el().key("hdr").w_full().h(28.0).fill(Color::WHITE).sticky_top(0.0));
+        if s.0 {
+            group = group.child(col().key("steps").w_full().children((0..40).map(|k| el().key(format!("step-{k}")).w_full().h(28.0))));
+        }
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([
+            el().key("before").w_full().h(s.1),
+            col().key("turn").w_full().fold_glide(rune_motion::Spring::new(0.20, 0.0)).child(group),
+            el().key("after").w_full().h(40.0),
+        ]);
+        col().key("scroll").size(300.0, 600.0).scroll(ScrollSpec { stick_bottom: true }).child(stack)
+    }
+
+    for before_h in [620.0_f32, 160.0] {
+        let mut run = crate::motion_gate::Run::new(Runtime::new((false, before_h), view, (300.0, 600.0), Env::new(true, 1.0)), 120.0);
+        run.idle(0.1);
+        run.step();
+        let mut prev_y = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hdr")).unwrap().rect[1];
+        run.act("open", |rt| rt.update(|s, _| s.0 = true));
+        for f in 0..180 {
+            run.step();
+            let hdr = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hdr")).unwrap();
+            let unclipped = (hdr.visible[3] - 28.0).abs() <= 0.5 + 1e-3;
+            run.assert_invariant("group/hdr", unclipped, "sticky top header stays unclipped");
+            assert!(unclipped, "before_h={before_h} frame {f}: hdr clipped: {:?}", hdr.visible);
+            assert!(hdr.rect[1] <= prev_y + 0.5, "before_h={before_h} frame {f}: hdr reversed {prev_y} -> {}", hdr.rect[1]);
+            prev_y = hdr.rect[1];
+        }
+        assert!(!run.rt.animating && prev_y.abs() < 0.5, "before_h={before_h}: settled at top: {prev_y}");
+        let bad: Vec<_> = run.finish().into_iter().filter(|f| ["jump", "reversal", "overshoot", "step-snap", "invariant"].contains(&f.kind)).collect();
+        assert!(bad.is_empty(), "before_h={before_h}: {bad:#?}");
+    }
+}

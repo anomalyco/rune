@@ -291,17 +291,21 @@ impl Look {
         // Rune lets a child under an entering parent ride its entrance, so the rise sits under a
         // spacer that is simply there.
         let spacer = el().key(format!("{key}.s")).h(self.h).transition(Transition::identity()).child(rise);
-        self.lead(
-            el().key(key.to_owned())
-                .h(self.h)
-                .a11y_hidden()
-                .px(side)
-                .ml(-side)
-                .mr(-side)
-                .clip_fade_linear(0.0, fade, 0.0, fade)
-                .transition(Transition::asymmetric(enter, Transition::opacity()).springs(SpringPair::new(self.spring, wheel::spring(self.d * 0.65))))
-                .child(spacer),
-        )
+        let mask = !self.reduced && (w.moved != 0 || c.enters) && fade > 0.0;
+        let slot = el().key(key.to_owned())
+            .h(self.h)
+            .a11y_hidden()
+            .px(side)
+            .ml(-side)
+            .mr(-side)
+            .transition(Transition::asymmetric(enter, Transition::opacity()).springs(SpringPair::new(self.spring, wheel::spring(self.d * 0.65))))
+            .child(spacer);
+        let slot = if mask {
+            slot.clip_fade_linear(0.0, fade, 0.0, fade)
+        } else {
+            slot.clip_soft(0.0)
+        };
+        self.lead(slot)
     }
 
     /// A sign, currency, separator, decimal point or prose glyph: it slides and crossfades over

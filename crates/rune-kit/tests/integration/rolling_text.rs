@@ -427,3 +427,67 @@ fn rolling_number_motion_gate() {
         "rolling-number's layout: a new column opens where its neighbour was and slides out while a leaving one fades where it stood, so glyphs cross for a few frames",
     )]);
 }
+
+#[test]
+fn resting_wheels_omit_vertical_fade_mask_while_rolling_and_entering_wheels_keep_it() {
+    fn line_view(s: &(String, f32, f32), _: &mut Cx<(String, f32, f32)>) -> El {
+        let k = Kit::neutral(true);
+        let font = TextStyle::new(s.1, 440.0).lh(s.2).features("'tnum' 1");
+        RollingText::new("odo", s.0.clone()).font(font).duration(0.36).build(&k)
+    }
+
+    let glyph_vertical_fades = |rt: &Runtime<(String, f32, f32)>| -> Vec<(f32, f32)> {
+        rt.instances
+            .iter()
+            .filter(|i| i.params[1] == rune::render::KIND_GLYPH && i.fill[3] > 0.0)
+            .map(|i| {
+                let (w, _) = rune::render::unpack_fade(i.fade);
+                (w[1].abs(), w[3].abs())
+            })
+            .collect()
+    };
+
+    for (size, lh) in [(11.0_f32, 14.0_f32), (13.0, 16.0)] {
+        let mut rt = Runtime::new(("15".to_owned(), size, lh), line_view, (200.0, 60.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let initial = glyph_vertical_fades(&rt);
+        assert!(!initial.is_empty());
+        assert!(
+            initial.iter().all(|&(top, bot)| top == 0.0 && bot == 0.0),
+            "{size}/{lh}: resting wheels must carry zero vertical fade mask, got {initial:?}"
+        );
+
+        // Roll ones digit "15" -> "16": unchanged tens digit stays unmasked (0.0), rolling ones wheel masks (> 0.0).
+        rt.update(|s, _| s.0 = "16".to_owned());
+        rt.frame(1.0 / 120.0);
+        let rolling = glyph_vertical_fades(&rt);
+        assert!(rolling.iter().any(|&(top, bot)| top == 0.0 && bot == 0.0), "{size}/{lh}: stationary tens digit stays unmasked: {rolling:?}");
+        assert!(rolling.iter().any(|&(top, bot)| top > 1.0 && bot > 1.0), "{size}/{lh}: rolling ones wheel carries vertical fade: {rolling:?}");
+
+        // Enter a new hundreds digit "16" -> "116": entering wheel also carries linear vertical fade.
+        for _ in 0..60 {
+            rt.frame(1.0 / 120.0);
+        }
+        rt.update(|s, _| s.0 = "116".to_owned());
+        for _ in 0..24 {
+            rt.frame(1.0 / 120.0);
+        }
+        let cols = columns(&rt, "odo");
+        assert_eq!(cols.len(), 3);
+        let [cx, _, cw, _] = cols[0].rect;
+        let entering_fades: Vec<_> = rt.instances
+            .iter()
+            .filter(|i| i.params[1] == rune::render::KIND_GLYPH && i.fill[3] > 0.0)
+            .filter(|i| {
+                let gx = (i.rect[0] + i.rect[2] * 0.5) / 2.0;
+                gx >= cx && gx <= cx + cw
+            })
+            .map(|i| rune::render::unpack_fade(i.fade).0)
+            .collect();
+        assert!(!entering_fades.is_empty(), "{size}/{lh}: entering wheel painted glyphs");
+        assert!(
+            entering_fades.iter().all(|w| w[1] < -1.0 && w[3] < -1.0),
+            "{size}/{lh}: entering wheel uses linear top/bottom fade: {entering_fades:?}"
+        );
+    }
+}

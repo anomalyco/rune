@@ -19,6 +19,29 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
     (viewport_h * 0.55).min(320.0)
 }
 
+/// Row `j`'s leading in-flow `StickyEdge::Top` header `(node_index, sticky_inset)`, if no nested
+/// scroll/growth container or preceding non-ancestor block sits between row `j` and the header.
+fn fold_leading_top_header(nodes: &[Node], j: usize, end: usize) -> Option<(usize, f32)> {
+    let h = (j + 1..end).find(|&i| {
+        nodes[i].in_flow && nodes[i].sticky.as_ref().is_some_and(|st| st.edge == Some(crate::el::StickyEdge::Top))
+    })?;
+    let valid_chain = std::iter::successors(nodes[h].parent, |&p| nodes[p].parent)
+        .take_while(|&p| p > j)
+        .all(|p| nodes[p].in_flow && nodes[p].scroll.is_none() && nodes[p].growth.is_none());
+    if !valid_chain {
+        return None;
+    }
+    let is_ancestor = |k: usize| {
+        std::iter::successors(nodes[h].parent, |&p| nodes[p].parent)
+            .take_while(|&p| p > j)
+            .any(|p| p == k)
+    };
+    let leading = (j + 1..h).all(|k| {
+        !nodes[k].in_flow || nodes[k].target[3] - nodes[k].target[1] <= 0.5 || is_ancestor(k)
+    });
+    leading.then(|| (h, nodes[h].sticky.as_ref().map_or(0.0, |st| st.inset)))
+}
+
 impl RuntimeCore {
     /// Row `j` of the commit's `nodes`, a fold shutting to `to` points: how many of its points
     /// sit above the header held stuck in it, and that header's path, when it keeps no more
@@ -175,13 +198,22 @@ impl RuntimeCore {
                 explicit: false,
             })));
         }
-        // How far below the viewport's top the fold's top showed: its header rises that far.
-        let shown = (self.paint.drawn.len() == self.tree.nodes.len()).then(|| {
+        // How far below the viewport's top the fold's top (or its leading sticky top header)
+        // showed: its header rises that far.
+        let raw_row_y = (self.paint.drawn.len() == self.tree.nodes.len()).then(|| {
             let row = self.tree.nodes.iter().position(|n| n.id == nodes[j].id)?;
             let view = self.tree.nodes.iter().position(|n| n.id == nodes[s].id)?;
             let scale = self.paint.drawn_scale.get(view).copied().filter(|&k| k > 1e-4)?;
-            Some(((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale).max(0.0))
-        }).flatten().unwrap_or(0.0);
+            Some((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale)
+        }).flatten();
+        let shown = raw_row_y.unwrap_or(0.0).max(0.0);
+        let leading_hdr = fold_leading_top_header(nodes, j, end);
+        let hdr_shown = match (raw_row_y, leading_hdr) {
+            (Some(ry), Some((h, inset))) => {
+                (ry + (nodes[h].target[1] - nodes[j].target[1]).max(0.0) - inset).max(shown)
+            }
+            _ => shown,
+        };
         let Some(g) = self.motion.grows.get_mut(&nodes[j].id) else { return 0.0 };
         // And what its contents hid below its bottom edge shows: for a fold opening from rest,
         // all it opens, so its spring carries it whole with its contents still in its layout.
@@ -196,9 +228,16 @@ impl RuntimeCore {
         let nested = nodes[j + 1..end].iter().any(|n| n.growth.is_some())
             || std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
                 .take_while(|&p| p != s).any(|p| nodes[p].growth.is_some());
-        let sweep = if already_lifted || nested { f32::INFINITY } else { shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
+        let sweep = if already_lifted || nested { f32::INFINITY } else { hdr_shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
         let consumed = if already_lifted { 0.0 } else { (g.target - g.h).max(0.0).min(spare) };
-        g.ride_up_within(shown + below, sweep, spare);
+        g.ride_up_within(hdr_shown + below, sweep, spare);
+        let lifts = g.has_lift();
+        if lifts
+            && !self.motion.fold_headers.contains_key(&nodes[j].id)
+            && let Some((h, _)) = leading_hdr
+        {
+            self.motion.insert_fold_header(nodes[j].id, nodes[h].path.clone());
+        }
         consumed
     }
 

@@ -549,6 +549,12 @@ impl Tx {
         self.commit = Commit::Settle;
     }
 
+    /// Apply this change with no animation and land every running track without re-pinning
+    /// scrolled-up stick-to-bottom viewports to their end (returning to a scrolled-up session).
+    pub fn settle_keep_scroll(&mut self) {
+        self.commit = Commit::SettleKeepScroll;
+    }
+
     /// Animate this change's colours with `spring` (a theme change uses `tok::motion::CALM`).
     pub fn color_motion(&mut self, spring: Spring) {
         self.color_motion = Some(spring);

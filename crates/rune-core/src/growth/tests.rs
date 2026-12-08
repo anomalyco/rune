@@ -433,3 +433,49 @@ fn ride_up_within_keeps_lift_zero_through_spare_and_reaches_end_at_stage() {
     assert_eq!(a.stop_at(), b.stop_at());
     assert!((a.lift() - b.lift()).abs() < 1e-4);
 }
+
+#[test]
+fn has_lift_and_ride_to_landing_keep_screen_step_under_one_point() {
+    let edge = edge::FEATHER;
+    let mut t = GrowTrack::settled(54.0);
+    assert!(!t.has_lift());
+    t.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, f32::INFINITY)));
+
+    // Fits in spare + sweep: zero lift everywhere (`has_lift() == false`).
+    t.retarget(300.0);
+    t.ride_up_within(300.0, 320.0, 100.0);
+    assert!(!t.has_lift());
+
+    // Tall capped fold (`54 -> 7028` across `110 pt` sweep, `b ≈ 62.4`): `has_lift()` is true
+    // even while `h == 54` (`lift() == 0`), and every frame's screen-space step `Δ(h + lift)`
+    // into landing stays smooth (no 63 pt snap at `rem < 1.0`).
+    let mut tall = GrowTrack::settled(54.0);
+    tall.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, f32::INFINITY)));
+    tall.retarget(7028.0);
+    tall.ride_up_within(7028.0, 110.0, 0.0);
+    assert_eq!(tall.lift(), 0.0);
+    assert!(tall.has_lift());
+    let mut prev_screen_shift = tall.h + tall.lift();
+    let mut prev_step = 0.0_f32;
+    let mut frames = 0;
+    while tall.moving() && frames < 120 {
+        let was_staged = tall.staged();
+        for dt in substeps(1.0 / 120.0) {
+            tall.step_by(dt, GROWTH, &edge, false);
+        }
+        let shift = tall.h + tall.lift();
+        let step = shift - prev_screen_shift;
+        assert!(step >= -1e-3, "frame {frames}: screen shift reversed by {step}");
+        if was_staged && !tall.staged() {
+            assert!(
+                (step - prev_step).abs() < 1.5,
+                "7,028 pt fold landed with screen-velocity jump {prev_step} -> {step}"
+            );
+        }
+        prev_step = step;
+        prev_screen_shift = shift;
+        frames += 1;
+    }
+    assert!(!tall.moving() && !tall.has_lift());
+    assert_eq!(tall.h, 7028.0);
+}

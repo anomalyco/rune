@@ -200,6 +200,8 @@ pub struct Recording {
     pub scroll_tracks: Vec<Vec<ScrollSample>>,
     /// Per frame: wall/CPU frame time in milliseconds (for `CellMetrics::hitch_ms_per_s`).
     pub frame_cpu_ms: Vec<f32>,
+    /// App-supplied invariant failures `(first_frame, element, detail, extra_frames)`.
+    invariants: Vec<(usize, String, String, usize)>,
 }
 
 impl Recording {
@@ -238,6 +240,21 @@ impl Recording {
 
     pub fn input(&mut self, what: impl Into<String>) {
         self.inputs.push((self.frames, what.into()));
+    }
+
+    /// Checks a declarative invariant on the most recently sampled frame, recording an
+    /// `"invariant"` finding when `!ok` (coalescing repeated failures of the same `(element, detail)`).
+    pub fn assert_invariant(&mut self, element: impl Into<String>, ok: bool, detail: impl Into<String>) {
+        if ok {
+            return;
+        }
+        let frame = self.frames.saturating_sub(1);
+        let (element, detail) = (element.into(), detail.into());
+        if let Some(prev) = self.invariants.iter_mut().find(|x| x.1 == element && x.2 == detail) {
+            prev.3 += 1;
+        } else {
+            self.invariants.push((frame, element, detail, 0));
+        }
     }
 
     /// Takes one frame of the element tree.
@@ -596,8 +613,34 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 }
             }
             // Motion segments: frames that move this edge against its scroll, through the odd
-            // still frame at a turn (a spring's peak), until it rests three frames.
-            let d: Vec<Option<f32>> = (1..fs.len()).map(|j| (fs[j].0 == fs[j - 1].0 + 1).then(|| own_edge(&fs[j].1, axis) - own_edge(&fs[j - 1].1, axis))).collect();
+            // still frame at a turn (a spring's peak), until it rests three frames. A one-frame
+            // offscreen scroll rebase (a capped fold landing its lifted remainder into the
+            // pinned scroll offset while the element's screen edge stays continuous) starts a
+            // new coordinate origin rather than reversing the glide.
+            let scroll_step = |idx: usize| -> f32 {
+                if axis >= 2 || idx == 0 || fs[idx].0 != fs[idx - 1].0 + 1 { return 0.0; }
+                fs[idx].1.scrolled.get(axis).copied().unwrap_or(0.0) - fs[idx - 1].1.scrolled.get(axis).copied().unwrap_or(0.0)
+            };
+            let d: Vec<Option<f32>> = (1..fs.len()).map(|j| {
+                if fs[j].0 != fs[j - 1].0 + 1 { return None; }
+                if axis < 2 {
+                    let (ds, prev_ds) = (scroll_step(j), scroll_step(j - 1));
+                    let next_ds = if j + 1 < fs.len() { scroll_step(j + 1) } else { 0.0 };
+                    let de = edge(&fs[j].1, axis) - edge(&fs[j - 1].1, axis);
+                    let prev_de = if j >= 2 && fs[j - 1].0 == fs[j - 2].0 + 1 {
+                        edge(&fs[j - 1].1, axis) - edge(&fs[j - 2].1, axis)
+                    } else {
+                        0.0
+                    };
+                    if (ds - prev_ds).abs() >= rule("offset-jump")
+                        && (ds - next_ds).abs() >= rule("offset-jump")
+                        && (de - prev_de).abs() < rule("jump")
+                    {
+                        return None;
+                    }
+                }
+                Some(own_edge(&fs[j].1, axis) - own_edge(&fs[j - 1].1, axis))
+            }).collect();
             let moving = |j: usize| d[j - 1].is_some_and(|x| x.abs() > 0.01);
             let mut j = 1;
             while j < fs.len() {
@@ -727,6 +770,14 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     painted::intended(rec, &mut out);
     let pixels = regions::regions(rec, &loops, &out);
     out.extend(pixels);
+    for (frame, element, detail, more) in &rec.invariants {
+        let detail = if *more > 0 {
+            format!("{detail} (and {more} later frames)")
+        } else {
+            detail.clone()
+        };
+        out.push(Finding { kind: "invariant", element: short(element), frame: *frame, detail });
+    }
     out.sort_by_key(|f| (f.frame, f.kind));
     out
 }

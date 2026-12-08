@@ -249,6 +249,12 @@ impl<S: 'static> Run<S> {
         run_tap(core, &mut app, key);
     }
 
+    /// Checks a declarative motion invariant on the most recently sampled frame, recording an
+    /// `"invariant"` finding when `!ok`.
+    pub fn assert_invariant(&mut self, element: impl Into<String>, ok: bool, detail: impl Into<String>) {
+        self.rec.assert_invariant(element, ok, detail);
+    }
+
     /// What the checker finds in the recording.
     pub fn finish(&self) -> Vec<Finding> {
         check(&self.rec)
