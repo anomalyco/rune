@@ -1,0 +1,609 @@
+//! Line-fold ranges ([`FoldRange`]), sanitized fold projection ([`FoldMap`]), byte-range
+//! concealment helpers for [`El::conceal`](rune::El::conceal), and accessible gutter disclosure
+//! controls shared by [`CodeView`](super::CodeView), [`CodeEditor`](super::CodeEditor), and
+//! [`LineNumberGutter`](super::LineNumberGutter).
+
+use std::borrow::Cow;
+use std::ops::Range;
+use std::rc::Rc;
+
+use rune::{Cursor, El, StateAccess, TextStyle, Tx, TxHandler, el, icon};
+
+use crate::Kit;
+
+/// Width in points reserved on the right edge of the line-number gutter for fold disclosure
+/// controls whenever at least one valid [`FoldRange`] is supplied without an explicit
+/// `gutter_width` override.
+///
+/// Chunked virtualized views that share one explicit `gutter_width` across chunks can add this
+/// constant to [`gutter_width_for_lines`](super::gutter_width_for_lines) or
+/// [`gutter_width_for_digits`](super::gutter_width_for_digits).
+pub const FOLD_LANE_WIDTH: f32 = 16.0;
+
+/// Type-erased callback invoked with the 0-based source `start_line` of a toggled fold header.
+pub(super) type FoldToggleFn = Rc<dyn Fn(StateAccess<'_>, usize, &mut Tx)>;
+
+/// Computes 0-based starting byte offsets for each logical line in `source` (splitting on `'\n'`).
+///
+/// Always returns at least `[0]` so an empty string represents a single empty line (matching
+/// [`CodeView`](super::CodeView) and [`CodeEditor`](super::CodeEditor)).
+pub fn source_line_starts(source: &str) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(1 + source.bytes().filter(|&b| b == b'\n').count());
+    starts.push(0);
+    for (idx, b) in source.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+/// Resolves 0-based, monotonic, char-boundary-clamped line-start offsets relative to `source`.
+///
+/// When `explicit` is `Some` and non-empty, `explicit[0]` is subtracted automatically so callers
+/// can pass a sub-slice of a parent file's line-start table zero-copy.
+pub(super) fn resolve_line_starts(source: &str, explicit: Option<&[usize]>) -> Vec<usize> {
+    let Some(raw) = explicit.filter(|s| !s.is_empty()) else {
+        return source_line_starts(source);
+    };
+    let base = raw[0];
+    let len = source.len();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut prev = 0usize;
+    for &offset in raw {
+        let rel = source.floor_char_boundary(offset.saturating_sub(base).min(len));
+        let mono = rel.max(prev);
+        out.push(mono);
+        prev = mono;
+    }
+    out
+}
+
+/// Returns the byte offset marking the end of `line`'s content in `source` (excluding its
+/// trailing `"\r\n"` or `"\n"`).
+pub(super) fn line_content_end(source: &str, starts: &[usize], line: usize) -> usize {
+    if starts.is_empty() {
+        return 0;
+    }
+    let idx = line.min(starts.len() - 1);
+    let start = starts[idx].min(source.len());
+    let raw_end = if idx + 1 < starts.len() {
+        starts[idx + 1].min(source.len())
+    } else {
+        source.len()
+    };
+    let bytes = source.as_bytes();
+    let mut end = raw_end;
+    if end > start && bytes[end - 1] == b'\n' {
+        end -= 1;
+        if end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+    }
+    source.floor_char_boundary(end)
+}
+
+/// A collapsible range of 0-based logical lines within a [`CodeView`](super::CodeView) or
+/// [`CodeEditor`](super::CodeEditor) source buffer (matching [`CodeView::active_line`]).
+///
+/// The header line `start_line` remains visible; when `collapsed` is `true`, the interior body
+/// lines `(start_line + 1)..=end_line` (with their leading line breaks) are concealed with zero
+/// height via [`El::conceal`](rune::El::conceal) without mutating the source text or
+/// [`TextEdit`](rune::TextEdit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FoldRange {
+    /// 0-based logical header line (stays visible even when collapsed).
+    pub start_line: usize,
+    /// Inclusive 0-based last logical line hidden when collapsed (`end_line > start_line`).
+    pub end_line: usize,
+    /// Whether lines `(start_line + 1)..=end_line` are currently hidden.
+    pub collapsed: bool,
+}
+
+impl FoldRange {
+    /// Creates a fold range covering header `start_line` and inclusive body end `end_line`.
+    pub const fn new(start_line: usize, end_line: usize, collapsed: bool) -> Self {
+        Self { start_line, end_line, collapsed }
+    }
+
+    /// Creates an expanded fold range (`collapsed: false`).
+    pub const fn expanded(start_line: usize, end_line: usize) -> Self {
+        Self { start_line, end_line, collapsed: false }
+    }
+
+    /// Creates a collapsed fold range (`collapsed: true`).
+    pub const fn collapsed(start_line: usize, end_line: usize) -> Self {
+        Self { start_line, end_line, collapsed: true }
+    }
+
+    /// Number of body lines currently hidden by this range alone (`0` when expanded or empty).
+    pub const fn hidden_line_count(self) -> usize {
+        if self.collapsed {
+            self.end_line.saturating_sub(self.start_line)
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` when `line` lies inside the collapsible body `(start_line + 1)..=end_line`.
+    pub const fn contains_body_line(self, line: usize) -> bool {
+        line > self.start_line && line <= self.end_line
+    }
+
+    /// Returns a copy of this range with `collapsed` inverted.
+    pub const fn toggled(self) -> Self {
+        Self { collapsed: !self.collapsed, ..self }
+    }
+}
+
+/// Toggles `collapsed` on every entry in `ranges` starting at `start_line`.
+///
+/// Returns `true` if at least one matching fold range was toggled.
+pub fn toggle_fold(ranges: &mut [FoldRange], start_line: usize) -> bool {
+    let mut toggled = false;
+    for r in ranges {
+        if r.start_line == start_line {
+            r.collapsed = !r.collapsed;
+            toggled = true;
+        }
+    }
+    toggled
+}
+
+/// Sanitized, queryable fold model for a document of `line_count` 0-based logical lines.
+///
+/// Construction:
+/// 1. Clamps each `end_line` to `line_count.saturating_sub(1)`.
+/// 2. Drops invalid or single-line ranges (`start_line >= end_line`, including out-of-bounds
+///    starts).
+/// 3. Sorts by `(start_line ASC, end_line DESC, collapsed DESC)` and keeps one range per
+///    `start_line` (widest wins; collapsed wins on exact ties).
+/// 4. Preserves nested ranges so expanding an outer fold restores each inner fold's state.
+/// 5. Merges overlapping or adjacent collapsed bodies `(start_line + 1)..=end_line` into sorted,
+///    disjoint half-open hidden-line intervals.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FoldMap {
+    line_count: usize,
+    ranges: Vec<FoldRange>,
+    /// Sorted, disjoint, non-empty half-open hidden logical line ranges (`start >= 1`).
+    hidden: Vec<Range<usize>>,
+    /// Total hidden logical line count (`sum(r.len() for r in hidden)`).
+    hidden_total: usize,
+}
+
+impl FoldMap {
+    /// Builds a sanitized [`FoldMap`] for `line_count` logical lines.
+    pub fn new(line_count: usize, raw: &[FoldRange]) -> Self {
+        if line_count < 2 || raw.is_empty() {
+            return Self::empty(line_count);
+        }
+        let max_line = line_count - 1;
+        let mut ranges: Vec<FoldRange> = raw
+            .iter()
+            .filter_map(|&r| {
+                if r.start_line >= max_line {
+                    return None;
+                }
+                let end_line = r.end_line.min(max_line);
+                (end_line > r.start_line).then_some(FoldRange {
+                    start_line: r.start_line,
+                    end_line,
+                    collapsed: r.collapsed,
+                })
+            })
+            .collect();
+
+        ranges.sort_unstable_by(|a, b| {
+            a.start_line
+                .cmp(&b.start_line)
+                .then_with(|| b.end_line.cmp(&a.end_line))
+                .then_with(|| b.collapsed.cmp(&a.collapsed))
+        });
+        ranges.dedup_by_key(|r| r.start_line);
+
+        let mut map = Self {
+            line_count,
+            ranges,
+            hidden: Vec::new(),
+            hidden_total: 0,
+        };
+        map.rebuild_hidden();
+        map
+    }
+
+    /// Creates an empty [`FoldMap`] with no folds for `line_count` logical lines.
+    pub const fn empty(line_count: usize) -> Self {
+        Self {
+            line_count,
+            ranges: Vec::new(),
+            hidden: Vec::new(),
+            hidden_total: 0,
+        }
+    }
+
+    fn rebuild_hidden(&mut self) {
+        self.hidden.clear();
+        self.hidden_total = 0;
+        for &r in &self.ranges {
+            if !r.collapsed {
+                continue;
+            }
+            let start = r.start_line + 1;
+            let end = r.end_line + 1;
+            if let Some(last) = self.hidden.last_mut()
+                && start <= last.end
+            {
+                if end > last.end {
+                    self.hidden_total += end - last.end;
+                    last.end = end;
+                }
+            } else {
+                self.hidden_total += end - start;
+                self.hidden.push(start..end);
+            }
+        }
+    }
+
+    /// Total authored (unfolded) logical line count.
+    pub const fn line_count(&self) -> usize {
+        self.line_count
+    }
+
+    /// Sanitized fold ranges sorted strictly by `start_line`.
+    pub fn ranges(&self) -> &[FoldRange] {
+        &self.ranges
+    }
+
+    /// Whether at least one valid fold range exists (collapsed or expanded).
+    pub fn has_folds(&self) -> bool {
+        !self.ranges.is_empty()
+    }
+
+    /// Whether at least one logical line is currently hidden by a collapsed fold.
+    pub fn has_collapsed(&self) -> bool {
+        self.hidden_total > 0
+    }
+
+    /// Total number of visible logical lines (`line_count - hidden_line_count`).
+    pub const fn visible_line_count(&self) -> usize {
+        self.line_count.saturating_sub(self.hidden_total)
+    }
+
+    /// Total number of hidden logical lines across all merged collapsed bodies.
+    pub const fn hidden_line_count(&self) -> usize {
+        self.hidden_total
+    }
+
+    /// Sorted, disjoint half-open hidden logical line intervals (`start..end`).
+    pub fn hidden_intervals(&self) -> &[Range<usize>] {
+        &self.hidden
+    }
+
+    /// Looks up the sanitized fold range starting at 0-based `start_line`, if any.
+    pub fn fold_at(&self, start_line: usize) -> Option<FoldRange> {
+        self.ranges
+            .binary_search_by_key(&start_line, |r| r.start_line)
+            .ok()
+            .map(|idx| self.ranges[idx])
+    }
+
+    /// Returns `true` when a fold starts at `start_line` and is currently collapsed.
+    pub fn is_collapsed(&self, start_line: usize) -> bool {
+        self.fold_at(start_line).is_some_and(|r| r.collapsed)
+    }
+
+    /// Returns `true` when 0-based `source_line` is concealed inside a collapsed fold body.
+    pub fn is_line_hidden(&self, source_line: usize) -> bool {
+        let idx = self.hidden.partition_point(|r| r.end <= source_line);
+        self.hidden.get(idx).is_some_and(|r| source_line >= r.start)
+    }
+
+    /// Flips the collapsed state of the fold starting at `start_line`.
+    ///
+    /// Returns `true` if a fold starts at `start_line`.
+    pub fn toggle(&mut self, start_line: usize) -> bool {
+        let Ok(idx) = self.ranges.binary_search_by_key(&start_line, |r| r.start_line) else {
+            return false;
+        };
+        self.ranges[idx].collapsed = !self.ranges[idx].collapsed;
+        self.rebuild_hidden();
+        true
+    }
+
+    /// Sets the collapsed state of the fold starting at `start_line`.
+    ///
+    /// Returns `true` if the fold existed and its state changed.
+    pub fn set_collapsed(&mut self, start_line: usize, collapsed: bool) -> bool {
+        let Ok(idx) = self.ranges.binary_search_by_key(&start_line, |r| r.start_line) else {
+            return false;
+        };
+        if self.ranges[idx].collapsed == collapsed {
+            return false;
+        }
+        self.ranges[idx].collapsed = collapsed;
+        self.rebuild_hidden();
+        true
+    }
+
+    /// Collapses every fold range in this map.
+    pub fn collapse_all(&mut self) {
+        for r in &mut self.ranges {
+            r.collapsed = true;
+        }
+        self.rebuild_hidden();
+    }
+
+    /// Expands every fold range in this map.
+    pub fn expand_all(&mut self) {
+        for r in &mut self.ranges {
+            r.collapsed = false;
+        }
+        self.hidden.clear();
+        self.hidden_total = 0;
+    }
+
+    /// Maps a 0-based authored `source_line` to its 0-based visible line index.
+    ///
+    /// Lines inside a collapsed fold body snap up to the enclosing visible header line right
+    /// before the hidden interval. Out-of-range lines clamp to the last visible line (or `0` when
+    /// `line_count == 0`).
+    pub fn source_to_visible_line(&self, source_line: usize) -> usize {
+        if self.line_count == 0 {
+            return 0;
+        }
+        let line = source_line.min(self.line_count - 1);
+        let mut hidden_before = 0usize;
+        for r in &self.hidden {
+            if line < r.start {
+                break;
+            }
+            if line < r.end {
+                // Snap hidden line back to the visible header line (`r.start - 1`).
+                return (r.start - 1).saturating_sub(hidden_before);
+            }
+            hidden_before += r.end - r.start;
+        }
+        line.saturating_sub(hidden_before)
+    }
+
+    /// Maps a 0-based `visible_line` index back to its 0-based authored source line index.
+    ///
+    /// Out-of-range indices clamp to the last visible source line (or `0` when `line_count == 0`).
+    pub fn visible_to_source_line(&self, visible_line: usize) -> usize {
+        let vis_count = self.visible_line_count();
+        if vis_count == 0 {
+            return 0;
+        }
+        let mut src = visible_line.min(vis_count - 1);
+        for r in &self.hidden {
+            if src < r.start {
+                break;
+            }
+            src += r.end - r.start;
+        }
+        src.min(self.line_count - 1)
+    }
+
+    /// Returns all visible 0-based authored source line indices in ascending order.
+    pub fn visible_source_lines(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.visible_line_count());
+        let mut hidden_idx = 0usize;
+        let mut line = 0usize;
+        while line < self.line_count {
+            if let Some(h) = self.hidden.get(hidden_idx)
+                && line >= h.start
+            {
+                line = h.end;
+                hidden_idx += 1;
+                continue;
+            }
+            out.push(line);
+            line += 1;
+        }
+        out
+    }
+
+    /// Computes canonical sorted, disjoint UTF-8 byte ranges to pass to
+    /// [`El::conceal`](rune::El::conceal) so every collapsed body line—including the line break
+    /// preceding each hidden span—takes zero height without leaving a phantom trailing blank line.
+    pub fn concealed_byte_ranges(
+        &self,
+        source: &str,
+        line_starts: Option<&[usize]>,
+    ) -> Vec<Range<usize>> {
+        if self.hidden.is_empty() || source.is_empty() {
+            return Vec::new();
+        }
+        let starts = resolve_line_starts(source, line_starts);
+        self.concealed_byte_ranges_with_starts(source, &starts)
+    }
+
+    pub(super) fn concealed_byte_ranges_with_starts(
+        &self,
+        source: &str,
+        starts: &[usize],
+    ) -> Vec<Range<usize>> {
+        if self.hidden.is_empty() || starts.len() < 2 {
+            return Vec::new();
+        }
+        let max_line = starts.len() - 1;
+        let mut out = Vec::with_capacity(self.hidden.len());
+        for h in &self.hidden {
+            if h.start == 0 || h.start > max_line {
+                continue;
+            }
+            let h_end_incl = (h.end - 1).min(max_line);
+            if h_end_incl < h.start {
+                continue;
+            }
+            let byte_start = line_content_end(source, starts, h.start - 1);
+            let byte_end = line_content_end(source, starts, h_end_incl);
+            if byte_start < byte_end {
+                out.push(byte_start..byte_end);
+            }
+        }
+        out
+    }
+
+    /// Projects `source` with all collapsed fold byte ranges omitted, matching the displayed text
+    /// shaped by [`El::conceal`](rune::El::conceal). Borrows `source` zero-copy when no folds are
+    /// collapsed.
+    pub fn display_text<'a>(&self, source: &'a str, line_starts: Option<&[usize]>) -> Cow<'a, str> {
+        if !self.has_collapsed() {
+            return Cow::Borrowed(source);
+        }
+        let starts = resolve_line_starts(source, line_starts);
+        let concealed = self.concealed_byte_ranges_with_starts(source, &starts);
+        strip_byte_ranges(source, &concealed)
+    }
+
+    /// Maps an authored UTF-8 `byte` offset in `source` to its displayed UTF-8 byte offset.
+    ///
+    /// Offsets inside a collapsed fold body snap to the end of the enclosing visible header line.
+    pub fn source_to_display_byte(
+        &self,
+        source: &str,
+        line_starts: Option<&[usize]>,
+        byte: usize,
+    ) -> usize {
+        let clamped = source.floor_char_boundary(byte.min(source.len()));
+        if !self.has_collapsed() {
+            return clamped;
+        }
+        let concealed = self.concealed_byte_ranges(source, line_starts);
+        map_source_to_display_byte(&concealed, clamped)
+    }
+
+    /// Maps a displayed UTF-8 `display_byte` offset back to its authored UTF-8 byte offset in
+    /// `source`.
+    ///
+    /// At a collapsed fold boundary (`header_end`), returns the end of the visible header line
+    /// rather than jumping across the concealed body.
+    pub fn display_to_source_byte(
+        &self,
+        source: &str,
+        line_starts: Option<&[usize]>,
+        display_byte: usize,
+    ) -> usize {
+        if !self.has_collapsed() {
+            return source.floor_char_boundary(display_byte.min(source.len()));
+        }
+        let concealed = self.concealed_byte_ranges(source, line_starts);
+        let raw = map_display_to_source_byte(&concealed, display_byte, source.len());
+        source.floor_char_boundary(raw)
+    }
+}
+
+pub(super) fn strip_byte_ranges<'a>(source: &'a str, concealed: &[Range<usize>]) -> Cow<'a, str> {
+    if concealed.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let hidden_bytes: usize = concealed.iter().map(|r| r.end.saturating_sub(r.start)).sum();
+    let mut out = String::with_capacity(source.len().saturating_sub(hidden_bytes));
+    let mut cursor = 0usize;
+    for r in concealed {
+        let s = r.start.min(source.len());
+        let e = r.end.min(source.len());
+        if cursor < s {
+            out.push_str(&source[cursor..s]);
+        }
+        cursor = cursor.max(e);
+    }
+    if cursor < source.len() {
+        out.push_str(&source[cursor..]);
+    }
+    Cow::Owned(out)
+}
+
+pub(super) fn map_source_to_display_byte(concealed: &[Range<usize>], source_byte: usize) -> usize {
+    let mut hidden = 0usize;
+    for c in concealed {
+        if source_byte <= c.start {
+            return source_byte.saturating_sub(hidden);
+        }
+        if source_byte < c.end {
+            return c.start.saturating_sub(hidden);
+        }
+        hidden += c.end - c.start;
+    }
+    source_byte.saturating_sub(hidden)
+}
+
+pub(super) fn map_display_to_source_byte(
+    concealed: &[Range<usize>],
+    display_byte: usize,
+    source_len: usize,
+) -> usize {
+    let mut hidden = 0usize;
+    for c in concealed {
+        if display_byte.saturating_add(hidden) <= c.start {
+            break;
+        }
+        hidden += c.end - c.start;
+    }
+    display_byte.saturating_add(hidden).min(source_len)
+}
+
+/// One visible fold header positioned in the line-number gutter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FoldMarker {
+    pub(super) start_line: usize,
+    pub(super) line_number: usize,
+    pub(super) collapsed: bool,
+    pub(super) y: f32,
+}
+
+/// Builds accessible pinned fold disclosure controls aligned to each visible fold header's
+/// settled visual row `y` coordinate.
+pub(super) fn build_fold_controls(
+    k: &Kit,
+    markers: &[FoldMarker],
+    style: TextStyle,
+    pad_y: f32,
+    on_toggle: Option<&FoldToggleFn>,
+    disabled: bool,
+) -> Vec<El> {
+    let line_px = style.line_px();
+    let glyph_size = (style.size * 0.65).clamp(8.0, 12.0);
+    let mut out = Vec::with_capacity(markers.len());
+    for &m in markers {
+        let glyph = if m.collapsed { k.glyph.triangle_right } else { k.glyph.triangle_down };
+        let tint = if m.collapsed { k.c.text_base } else { k.c.icon_weaker };
+        let label = if m.collapsed {
+            format!("Expand fold at line {}", m.line_number)
+        } else {
+            format!("Collapse fold at line {}", m.line_number)
+        };
+        let mut btn = el()
+            .key(format!("fold-{}", m.start_line))
+            .role("button")
+            .label(label)
+            .expanded(!m.collapsed)
+            .pin(None, Some(pad_y + m.y), Some(4.0), None)
+            .size(FOLD_LANE_WIDTH, line_px)
+            .center()
+            .radius(2.0)
+            .child(icon(glyph, glyph_size).color(tint));
+        if !disabled && let Some(cb) = on_toggle {
+            let cb = cb.clone();
+            let start_line = m.start_line;
+            btn = btn
+                .cursor(Cursor::Pointer)
+                .hover_fill(k.c.hover)
+                .on_press_handler(TxHandler::from_erased(move |s, tx| cb(s, start_line, tx)));
+        }
+        out.push(btn);
+    }
+    out
+}
+
+/// Wraps a typed fold toggle handler into a type-erased [`FoldToggleFn`].
+pub(super) fn erase_fold_toggle<S: 'static>(
+    f: impl Fn(&mut S, usize, &mut Tx) + 'static,
+) -> FoldToggleFn {
+    Rc::new(move |mut s: StateAccess<'_>, line, tx| {
+        if let Some(state) = s.cast::<S>() {
+            f(state, line, tx);
+        }
+    })
+}

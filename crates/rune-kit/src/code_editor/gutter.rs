@@ -1,5 +1,6 @@
 //! Line-number gutter layout, soft-wrap row alignment, and active-line band geometry.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -9,8 +10,12 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune::text::RichLayoutOptions;
-use rune::{Align, Color, El, MotionIntent, Span, Spring, TextStyle, col, el, text};
+use rune::{Align, Color, El, MotionIntent, Span, Spring, TextStyle, Tx, col, el, text};
 
+use super::fold::{
+    FOLD_LANE_WIDTH, FoldMap, FoldMarker, FoldRange, FoldToggleFn, build_fold_controls,
+    erase_fold_toggle, map_source_to_display_byte, resolve_line_starts,
+};
 use crate::Kit;
 use crate::budget::Budget;
 use crate::syntax::hash_of;
@@ -116,16 +121,23 @@ pub(super) fn resolve_gutter_digits(
     }
 }
 
-pub(super) fn resolve_gutter_width(
+pub(super) fn resolve_gutter_width_with_folds(
     first_line: usize,
     line_count: usize,
     style: TextStyle,
     min_digits: Option<usize>,
     explicit_width: Option<f32>,
+    has_folds: bool,
 ) -> f32 {
     match explicit_width.filter(|&w| w.is_finite() && w > 0.0) {
         Some(w) => w,
-        None => gutter_width_for_digits(resolve_gutter_digits(first_line, line_count, min_digits), style),
+        None => {
+            let base = gutter_width_for_digits(
+                resolve_gutter_digits(first_line, line_count, min_digits),
+                style,
+            );
+            if has_folds { base + FOLD_LANE_WIDTH } else { base }
+        }
     }
 }
 
@@ -160,6 +172,8 @@ pub(super) struct GutterPlan {
     pub(super) active_num_range: Range<usize>,
     pub(super) active_y: f32,
     pub(super) active_h: f32,
+    pub(super) has_folds: bool,
+    pub(super) fold_markers: Vec<FoldMarker>,
 }
 
 impl GutterPlan {
@@ -193,20 +207,63 @@ impl GutterPlan {
 
     /// Computes gutter text (when `opts.format_numbers` is true), digit-lane width, soft-wrap
     /// continuation lines, and optional active-line bounds in a single pass.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn build_with(
         display_text: &str,
         line_count: usize,
         style: TextStyle,
         opts: GutterOptions<'_>,
     ) -> GutterPlan {
+        Self::build_with_folds(display_text, display_text, line_count, style, opts, None)
+    }
+
+    /// Like [`Self::build_with`], projecting collapsed [`FoldMap`] lines out of `display_text`
+    /// while preserving original 1-based source line numbers and recording aligned fold markers.
+    pub(super) fn build_with_folds(
+        authored_source: &str,
+        display_text: &str,
+        line_count: usize,
+        style: TextStyle,
+        opts: GutterOptions<'_>,
+        folds: Option<&FoldMap>,
+    ) -> GutterPlan {
         if !opts.format_numbers && opts.active_line.is_none() {
             return GutterPlan::default();
         }
+        let folds = folds.filter(|f| f.has_folds());
+        let has_folds = folds.is_some();
         let line_starts = opts.line_starts.filter(|s| !s.is_empty());
         let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
         let first_line = opts.first_line.max(1);
-        let active_line = opts.active_line.map(|a| a.min(line_count - 1));
         let line_px = style.line_px();
+
+        let vis_sources: Option<Vec<usize>> = folds.map(FoldMap::visible_source_lines);
+        let vis_count = vis_sources.as_ref().map_or(line_count, Vec::len).max(1);
+        let active_vis = opts.active_line.map(|a| {
+            let clamped = a.min(line_count - 1);
+            folds.map_or(clamped, |f| f.source_to_visible_line(clamped)).min(vis_count - 1)
+        });
+
+        let projected_starts: Option<Vec<usize>> = match (folds, line_starts, vis_sources.as_ref()) {
+            (Some(fm), Some(ls), Some(vs)) if fm.has_collapsed() && opts.wrap_width.is_some() => {
+                let starts = resolve_line_starts(authored_source, Some(ls));
+                let concealed = fm.concealed_byte_ranges_with_starts(authored_source, &starts);
+                Some(
+                    vs.iter()
+                        .map(|&src| {
+                            let s = starts.get(src).copied().unwrap_or(authored_source.len());
+                            map_source_to_display_byte(&concealed, s)
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        };
+        let measure_starts = if folds.is_some_and(FoldMap::has_collapsed) {
+            projected_starts.as_deref()
+        } else {
+            line_starts
+        };
 
         let visual_rows = opts
             .wrap_width
@@ -214,16 +271,16 @@ impl GutterPlan {
             .map(|w| {
                 visual_rows_per_logical_line(
                     display_text,
-                    line_count,
+                    vis_count,
                     style,
                     w,
                     opts.wrap_anywhere,
-                    line_starts,
+                    measure_starts,
                 )
             });
 
         if !opts.format_numbers {
-            let (active_y, active_h) = match (active_line, visual_rows.as_deref()) {
+            let (active_y, active_h) = match (active_vis, visual_rows.as_deref()) {
                 (Some(al), Some(rows)) => {
                     let before: usize = rows[..al].iter().sum();
                     (before as f32 * line_px, rows[al] as f32 * line_px)
@@ -237,40 +294,58 @@ impl GutterPlan {
                 active_num_range: 0..0,
                 active_y,
                 active_h,
+                has_folds,
+                fold_markers: Vec::new(),
             };
         }
 
         let digits = resolve_gutter_digits(first_line, line_count, opts.min_digits);
-        let gutter_width = resolve_gutter_width(
+        let gutter_width = resolve_gutter_width_with_folds(
             first_line,
             line_count,
             style,
             opts.min_digits,
             opts.explicit_width,
+            has_folds,
         );
-        let mut gutter_text = String::with_capacity(line_count.saturating_mul(digits + 1));
+        let mut gutter_text = String::with_capacity(vis_count.saturating_mul(digits + 1));
+        let mut fold_markers = Vec::with_capacity(folds.map_or(0, |f| f.ranges().len()));
         let mut active_num_range = 0..0;
         let mut visual_row = 0usize;
         let mut active_y = 0.0f32;
         let mut active_h = line_px;
 
-        for i in 0..line_count {
-            let rows = visual_rows.as_deref().map_or(1, |v| v[i]);
-            let is_active = active_line == Some(i);
+        for vis_idx in 0..vis_count {
+            let src_line = vis_sources
+                .as_ref()
+                .and_then(|v| v.get(vis_idx).copied())
+                .unwrap_or(vis_idx);
+            let rows = visual_rows.as_deref().map_or(1, |v| v[vis_idx]);
+            let row_y = visual_row as f32 * line_px;
+            let is_active = active_vis == Some(vis_idx);
             if is_active {
-                active_y = visual_row as f32 * line_px;
+                active_y = row_y;
                 active_h = rows as f32 * line_px;
             }
+            let line_number = first_line.saturating_add(src_line);
             let num_start = gutter_text.len();
-            write!(&mut gutter_text, "{}", first_line.saturating_add(i)).ok();
+            write!(&mut gutter_text, "{line_number}").ok();
             let num_end = gutter_text.len();
             if is_active {
                 active_num_range = num_start..num_end;
             }
+            if let Some(fold) = folds.and_then(|f| f.fold_at(src_line)) {
+                fold_markers.push(FoldMarker {
+                    start_line: src_line,
+                    line_number,
+                    collapsed: fold.collapsed,
+                    y: row_y,
+                });
+            }
             for _ in 1..rows {
                 gutter_text.push('\n');
             }
-            if i + 1 < line_count {
+            if vis_idx + 1 < vis_count {
                 gutter_text.push('\n');
             }
             visual_row += rows;
@@ -282,6 +357,8 @@ impl GutterPlan {
             active_num_range,
             active_y,
             active_h,
+            has_folds,
+            fold_markers,
         }
     }
 }
@@ -409,7 +486,12 @@ fn digit_count(n: usize) -> usize {
     if n < 10 { 1 } else { (n.ilog10() as usize) + 1 }
 }
 
-/// Builds the non-interactive line-number gutter column aligned row-for-row with the code pane.
+/// Builds the line-number gutter column aligned row-for-row with the code pane.
+///
+/// When no folds are present the entire gutter remains `a11y_hidden` (unchanged default). When
+/// folds are present only the numeric text and active-line band are `a11y_hidden` so the fold
+/// disclosure buttons remain accessible.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_gutter(
     k: &Kit,
     plan: &GutterPlan,
@@ -417,6 +499,8 @@ pub(super) fn build_gutter(
     pad_y: f32,
     min_inner_h: f32,
     active_bg: Option<Color>,
+    on_fold_toggle: Option<&FoldToggleFn>,
+    disabled: bool,
 ) -> El {
     let mut numbers = text(plan.gutter_text.clone())
         .key("gutter-numbers")
@@ -436,23 +520,47 @@ pub(super) fn build_gutter(
         .min_w(plan.gutter_width)
         .min_h(min_inner_h + 2.0 * pad_y)
         .py(pad_y)
-        .px(GUTTER_PAD_X)
         .fill(k.c.layer_01)
-        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted)
-        .a11y_hidden();
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
 
-    if let Some(bg) = active_bg {
-        gutter = gutter.child(
-            el().key("gutter-active-line")
-                .pin(Some(0.0), Some(pad_y + plan.active_y), Some(0.0), None)
-                .h(plan.active_h)
-                .fill(bg)
-                .motion(Spring::NONE)
-                .motion_intent(MotionIntent::STEP),
-        );
+    if plan.has_folds {
+        let want_r = FOLD_LANE_WIDTH + 4.0;
+        let (pad_l, pad_r) = if plan.gutter_width >= GUTTER_PAD_X + want_r + 4.0 {
+            (GUTTER_PAD_X, want_r)
+        } else {
+            let avail = (plan.gutter_width - 4.0).max(0.0);
+            let r = want_r.min(avail);
+            let l = GUTTER_PAD_X.min((avail - r).max(0.0));
+            (l, r)
+        };
+        gutter = gutter.pl(pad_l).pr(pad_r);
+        numbers = numbers.a11y_hidden();
+    } else {
+        gutter = gutter.px(GUTTER_PAD_X).a11y_hidden();
     }
 
-    gutter.child(numbers)
+    if let Some(bg) = active_bg {
+        let mut band = el()
+            .key("gutter-active-line")
+            .pin(Some(0.0), Some(pad_y + plan.active_y), Some(0.0), None)
+            .h(plan.active_h)
+            .fill(bg)
+            .motion(Spring::NONE)
+            .motion_intent(MotionIntent::STEP);
+        if plan.has_folds {
+            band = band.a11y_hidden();
+        }
+        gutter = gutter.child(band);
+    }
+
+    gutter = gutter.child(numbers);
+    if !plan.fold_markers.is_empty() {
+        for btn in build_fold_controls(k, &plan.fold_markers, style, pad_y, on_fold_toggle, disabled)
+        {
+            gutter = gutter.child(btn);
+        }
+    }
+    gutter
 }
 
 /// A standalone right-aligned, non-selectable, accessibility-hidden line-number gutter aligned
@@ -483,6 +591,8 @@ pub struct LineNumberGutter<'a> {
     active_line: Option<usize>,
     pad_y: f32,
     min_inner_height: f32,
+    folds: Vec<FoldRange>,
+    on_fold_toggle: Option<FoldToggleFn>,
 }
 
 impl<'a> LineNumberGutter<'a> {
@@ -500,6 +610,8 @@ impl<'a> LineNumberGutter<'a> {
             active_line: None,
             pad_y: 0.0,
             min_inner_height: 0.0,
+            folds: Vec::new(),
+            on_fold_toggle: None,
         }
     }
 
@@ -568,6 +680,27 @@ impl<'a> LineNumberGutter<'a> {
         self
     }
 
+    /// Sets collapsible 0-based logical line ranges rendered as aligned disclosure controls.
+    pub fn folds(mut self, folds: &[FoldRange]) -> Self {
+        self.folds = folds.to_vec();
+        self
+    }
+
+    /// Appends a single collapsible 0-based [`FoldRange`].
+    pub fn fold(mut self, fold: FoldRange) -> Self {
+        self.folds.push(fold);
+        self
+    }
+
+    /// Invoked with the 0-based `start_line` when a gutter fold disclosure button is pressed.
+    pub fn on_fold_toggle<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, usize, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_fold_toggle = Some(erase_fold_toggle(f));
+        self
+    }
+
     /// Builds the gutter element using tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
         let style = self.style.unwrap_or(k.ty.mono);
@@ -576,8 +709,15 @@ impl<'a> LineNumberGutter<'a> {
             || self.source.bytes().filter(|&b| b == b'\n').count() + 1,
             <[usize]>::len,
         );
-        let plan = GutterPlan::build_with(
+        let fold_map = (!self.folds.is_empty())
+            .then(|| FoldMap::new(line_count, &self.folds))
+            .filter(FoldMap::has_folds);
+        let display_text = fold_map
+            .as_ref()
+            .map_or(Cow::Borrowed(self.source), |fm| fm.display_text(self.source, line_starts));
+        let plan = GutterPlan::build_with_folds(
             self.source,
+            &display_text,
             line_count,
             style,
             GutterOptions {
@@ -590,9 +730,19 @@ impl<'a> LineNumberGutter<'a> {
                 line_starts,
                 format_numbers: true,
             },
+            fold_map.as_ref(),
         );
         let active_bg = self.active_line.map(|_| active_line_bg(k));
-        build_gutter(k, &plan, style, self.pad_y, self.min_inner_height, active_bg)
+        build_gutter(
+            k,
+            &plan,
+            style,
+            self.pad_y,
+            self.min_inner_height,
+            active_bg,
+            self.on_fold_toggle.as_ref(),
+            false,
+        )
     }
 }
 

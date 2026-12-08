@@ -17,8 +17,12 @@
 //! # ;
 //! ```
 
+mod anchor;
 mod brackets;
 mod edit;
+mod fold;
+#[cfg(test)]
+mod fold_anchor_tests;
 mod gutter;
 mod highlight;
 mod source;
@@ -37,12 +41,18 @@ use rune::{
     InputPressHandler, KeyEvent, KeyHandler, LineFill, PointerHandler, PointerPress, PopupMenu,
     SelectionStyle, Span, TextEdit, TextStyle, Tx, TxHandler,
 };
+use self::fold::{FoldToggleFn, erase_fold_toggle};
 use self::highlight::HighlightSource;
 use crate::syntax::{Highlight, Highlighter, SyntaxTheme, hash_of};
 use crate::{ScrollBarStyle, State};
 
+pub use self::anchor::{
+    CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, SourceAnchor, VisibleLineMetrics,
+    VisualRow, byte_to_line_col, line_col_to_byte,
+};
 pub use self::brackets::find_matching_bracket as match_bracket;
 pub use self::edit::{IndentStyle, auto_indent_enter, indent_selection, outdent_selection};
+pub use self::fold::{FOLD_LANE_WIDTH, FoldMap, FoldRange, source_line_starts, toggle_fold};
 pub use self::gutter::{LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines};
 pub use self::highlight::HighlightSpanFn;
 pub use self::source::CodeView;
@@ -127,6 +137,9 @@ pub struct CodeEditor {
     pub(super) field_menu_disabled: bool,
     pub(super) on_blur: Option<TxHandler>,
     pub(super) on_focus_change: Option<BoolHandler>,
+    pub(super) folds: Vec<FoldRange>,
+    pub(super) on_fold_toggle: Option<FoldToggleFn>,
+    pub(super) layout_handle: Option<CodeLayoutHandle>,
 }
 
 impl CodeEditor {
@@ -190,6 +203,9 @@ impl CodeEditor {
             field_menu_disabled: false,
             on_blur: None,
             on_focus_change: None,
+            folds: Vec::new(),
+            on_fold_toggle: None,
+            layout_handle: None,
         }
     }
 
@@ -619,4 +635,33 @@ impl CodeEditor {
         self
     }
 
+    /// Sets collapsible 0-based logical line ranges concealed via [`El::conceal`](rune::El::conceal)
+    /// without mutating the underlying [`TextEdit`].
+    pub fn folds(mut self, folds: &[FoldRange]) -> Self {
+        self.folds = folds.to_vec();
+        self
+    }
+
+    /// Appends a single collapsible 0-based [`FoldRange`].
+    pub fn fold(mut self, fold: FoldRange) -> Self {
+        self.folds.push(fold);
+        self
+    }
+
+    /// Invoked with the 0-based source `start_line` when a gutter fold disclosure button is
+    /// pressed. Skipped when disabled.
+    pub fn on_fold_toggle<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, usize, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_fold_toggle = Some(erase_fold_toggle(f));
+        self
+    }
+
+    /// Attaches a [`CodeLayoutHandle`] that receives the latest settled [`CodeLayoutSnapshot`]
+    /// and internal scroll viewport offset for source-position anchor reads and restoration.
+    pub fn layout_handle(mut self, handle: &CodeLayoutHandle) -> Self {
+        self.layout_handle = Some(handle.clone());
+        self
+    }
 }
