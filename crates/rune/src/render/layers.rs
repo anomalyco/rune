@@ -64,7 +64,7 @@ pub(super) struct Layers {
     pub blur: Option<layer_blur::Pipeline>,
     pub(super) element_shaders: Option<element_shader::Cache>,
     pub(super) pending_shaders: Vec<element_shader::ElementShaderDraw>,
-    viewport: (u32, u32),
+    pub(super) viewport: (u32, u32),
     page_bindings: PageBindings,
     allocations: u64,
     /// The atlas and outline texture generation: every target's base bind group names the
