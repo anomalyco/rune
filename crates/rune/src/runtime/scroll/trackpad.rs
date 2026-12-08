@@ -26,57 +26,162 @@ const FLING_HOLD: f64 = 0.10;
 const MIN_COAST_VELOCITY: f32 = 40.0;
 /// Maximum release speed (points per second), matching `TouchEffect::Fling`.
 const MAX_COAST_VELOCITY: f32 = 8000.0;
-/// Capacity of the fixed inline velocity sample buffer.
+/// Minimum opposite-sign travel (points) from the running extremum required to trim prior
+/// history as a genuine reversal rather than finger-lift micro-jitter.
+const REVERSAL_HYSTERESIS: f32 = 6.0;
+/// Timestamps within this tolerance (seconds) coalesce into the latest sample slot.
+const TIME_EPS: f64 = 1e-9;
+/// Minimum sample time span (seconds) required to compute a finite release velocity.
+const MIN_TIME_SPAN: f64 = 1e-6;
+/// Minimum centered time variance (seconds^2) required to divide in OLS regression.
+const MIN_TIME_VAR: f64 = 1e-13;
+/// Capacity of the fixed inline velocity ring buffer (power of two for mask indexing).
 const SAMPLES: usize = 16;
+
+const _: () = assert!(SAMPLES.is_power_of_two() && SAMPLES <= u8::MAX as usize);
+
+#[inline]
+fn delta_sign(delta: f32) -> i8 {
+    if delta > 0.0 {
+        1
+    } else if delta < 0.0 {
+        -1
+    } else {
+        0
+    }
+}
 
 #[cfg(test)]
 use super::scroll_touch::{RUBBER_COEFF, RUBBER_DIM};
 pub(in crate::runtime) use super::scroll_touch::inv_rubber_band;
 
-/// Fixed-capacity inline rolling history of `(time, cumulative_travel)` samples for touch and
-/// trackpad pans. Resets its anchor when travel reverses direction so a quick back-and-forth
-/// flings in the final direction.
+/// Fixed-capacity `Copy` ring buffer of `(time, cumulative_travel)` samples for touch,
+/// trackpad, and drag velocity tracking. Estimates release velocity with shifted-time ordinary
+/// least squares (OLS) linear regression and trims history to the turning point only once
+/// opposite-direction travel reaches `REVERSAL_HYSTERESIS`, so 1 px finger-lift jitter cannot
+/// cancel momentum.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::runtime) struct VelocityTrack {
-    buf: [(f64, f32); SAMPLES],
+    t: [f64; SAMPLES],
+    x: [f32; SAMPLES],
+    /// Extremum position reached along `dir`.
+    peak: f32,
+    /// Next slot index to write (`0..SAMPLES`).
+    head: u8,
+    /// Number of valid samples retained (`0..=SAMPLES`).
     len: u8,
+    /// Number of samples from the turning point `peak` through the newest sample (`0..=len`).
+    peak_age: u8,
+    /// Dominant travel sign (`-1`, `0`, or `+1`).
     dir: i8,
 }
 
 impl VelocityTrack {
-    /// Starts a velocity history anchored at `(at, pos)`.
+    const EMPTY: Self = Self {
+        t: [0.0; SAMPLES],
+        x: [0.0; SAMPLES],
+        peak: 0.0,
+        head: 0,
+        len: 0,
+        peak_age: 0,
+        dir: 0,
+    };
+
+    /// Starts a velocity history anchored at `(at, pos)`. Non-finite inputs produce an empty
+    /// tracker that anchors on the first subsequent finite sample.
     pub(in crate::runtime) fn new(at: f64, pos: f32) -> Self {
-        let mut buf = [(0.0, 0.0); SAMPLES];
-        buf[0] = (at, pos);
-        Self { buf, len: 1, dir: 0 }
+        Self::anchored(at, pos, 0)
+    }
+
+    /// Starts a velocity history anchored at `(at, delta)` with initial direction from `delta`.
+    fn seeded(at: f64, delta: f32) -> Self {
+        Self::anchored(at, delta, delta_sign(delta))
+    }
+
+    #[inline]
+    fn anchored(at: f64, pos: f32, dir: i8) -> Self {
+        if !at.is_finite() || !pos.is_finite() {
+            return Self::EMPTY;
+        }
+        let mut out = Self::EMPTY;
+        out.t[0] = at;
+        out.x[0] = pos;
+        out.peak = pos;
+        out.head = 1;
+        out.len = 1;
+        out.peak_age = u8::from(dir != 0);
+        out.dir = dir;
+        out
+    }
+
+    /// Ring-buffer slot index of the `offset`-th sample backwards from newest (`0` = newest).
+    #[inline]
+    fn back_idx(&self, offset: usize) -> usize {
+        (self.head as usize).wrapping_sub(1 + offset) & (SAMPLES - 1)
+    }
+
+    #[inline]
+    fn push_slot(&mut self, at: f64, pos: f32) {
+        let slot = self.head as usize;
+        self.t[slot] = at;
+        self.x[slot] = pos;
+        self.head = ((slot + 1) & (SAMPLES - 1)) as u8;
+        if (self.len as usize) < SAMPLES {
+            self.len += 1;
+        }
     }
 
     /// Records a movement of `delta` arriving at `at` reaching cumulative `pos`.
+    /// Non-finite and out-of-order samples are ignored without corrupting retained history.
     pub(in crate::runtime) fn record(&mut self, at: f64, delta: f32, pos: f32) {
-        let n = self.len as usize;
-        if n > 0 && at < self.buf[n - 1].0 - 1e-9 {
+        if !at.is_finite() || !delta.is_finite() || !pos.is_finite() {
             return;
         }
-        let sign = if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 };
-        if sign != 0 && self.dir != 0 && sign != self.dir && self.len > 0 {
-            let anchor = self.buf[self.len as usize - 1];
-            self.buf[0] = anchor;
-            self.len = 1;
-        }
-        if sign != 0 {
-            self.dir = sign;
-        }
-        let n = self.len as usize;
-        if n > 0 && (at - self.buf[n - 1].0).abs() <= 1e-9 {
-            self.buf[n - 1].1 = pos;
+        if self.len == 0 {
+            *self = Self::anchored(at, pos, delta_sign(delta));
             return;
         }
-        if n < SAMPLES {
-            self.buf[n] = (at, pos);
-            self.len += 1;
+        let last_idx = self.back_idx(0);
+        let last_t = self.t[last_idx];
+        if at < last_t - TIME_EPS {
+            return;
+        }
+        if at - last_t >= FLING_HOLD {
+            *self = Self::anchored(at, pos, delta_sign(delta));
+            return;
+        }
+        let same_ts = at - last_t <= TIME_EPS;
+        let mut pullback = false;
+        if self.dir == 0 {
+            let sign = delta_sign(delta);
+            if sign != 0 {
+                self.dir = sign;
+                self.peak = pos;
+                self.peak_age = 1;
+            }
         } else {
-            self.buf.copy_within(1.., 0);
-            self.buf[SAMPLES - 1] = (at, pos);
+            // Widen to f64 so extreme finite f32 positions never overflow subtraction.
+            let shift = (f64::from(pos) - f64::from(self.peak)) * f64::from(self.dir);
+            if shift >= 0.0 {
+                self.peak = pos;
+                self.peak_age = 1;
+            } else if -shift >= f64::from(REVERSAL_HYSTERESIS) {
+                // O(1) ring trim: retain only samples from the turning point onwards.
+                self.len = self.peak_age.clamp(1, self.len);
+                self.dir = -self.dir;
+                self.peak = pos;
+                self.peak_age = 1;
+            } else {
+                pullback = true;
+            }
+        }
+        if same_ts {
+            self.x[last_idx] = pos;
+        } else {
+            self.push_slot(at, pos);
+            if pullback {
+                self.peak_age = self.peak_age.saturating_add(1).min(self.len);
+            }
         }
     }
 
@@ -84,37 +189,63 @@ impl VelocityTrack {
     /// rested for at least `FLING_HOLD`, moved slower than `MIN_COAST_VELOCITY`, or had no
     /// measurable time span.
     pub(in crate::runtime) fn release_velocity(&self, now: f64) -> f32 {
-        let n = self.len as usize;
-        if n < 2 {
+        if !now.is_finite() || self.len < 2 {
             return 0.0;
         }
-        let newest = self.buf[n - 1];
-        if now - newest.0 >= FLING_HOLD {
+        let newest_idx = self.back_idx(0);
+        let t_last = self.t[newest_idx];
+        if now - t_last >= FLING_HOLD {
             return 0.0;
         }
-        let cutoff = newest.0 - VELOCITY_WINDOW;
-        let mut oldest_idx = n - 1;
-        while oldest_idx > 0 && self.buf[oldest_idx - 1].0 >= cutoff {
-            oldest_idx -= 1;
+        let len = self.len as usize;
+        let mut count = 1usize;
+        while count < len && t_last - self.t[self.back_idx(count)] <= VELOCITY_WINDOW {
+            count += 1;
         }
-        if oldest_idx == n - 1 {
+        if count < 2 {
             // Single slow interval between `VELOCITY_WINDOW` and `FLING_HOLD`.
-            if newest.0 - self.buf[n - 2].0 < FLING_HOLD {
-                oldest_idx = n - 2;
+            if t_last - self.t[self.back_idx(1)] < FLING_HOLD {
+                count = 2;
             } else {
                 return 0.0;
             }
         }
-        let oldest = self.buf[oldest_idx];
-        let dt = newest.0 - oldest.0;
-        if dt <= 1e-6 {
+        let span = t_last - self.t[self.back_idx(count - 1)];
+        if !span.is_finite() || span <= MIN_TIME_SPAN {
             return 0.0;
         }
-        let v = (newest.1 - oldest.1) / dt as f32;
-        if !v.is_finite() || v.abs() < MIN_COAST_VELOCITY {
+
+        // Shift both axes to the latest sample so large clock epochs (e.g. t = 1e6 s) and long
+        // cumulative travel retain full f64 precision in variance and covariance.
+        let x_last = f64::from(self.x[newest_idx]);
+        let mut sum_dt = 0.0_f64;
+        let mut sum_dx = 0.0_f64;
+        for k in 0..count {
+            let i = self.back_idx(k);
+            sum_dt += self.t[i] - t_last;
+            sum_dx += f64::from(self.x[i]) - x_last;
+        }
+        let inv_n = 1.0 / count as f64;
+        let mean_dt = sum_dt * inv_n;
+        let mean_dx = sum_dx * inv_n;
+
+        let mut var_t = 0.0_f64;
+        let mut cov_tx = 0.0_f64;
+        for k in 0..count {
+            let i = self.back_idx(k);
+            let dt = (self.t[i] - t_last) - mean_dt;
+            let dx = (f64::from(self.x[i]) - x_last) - mean_dx;
+            var_t += dt * dt;
+            cov_tx += dt * dx;
+        }
+        if !var_t.is_finite() || var_t <= MIN_TIME_VAR {
+            return 0.0;
+        }
+        let slope = cov_tx / var_t;
+        if !slope.is_finite() || slope.abs() < f64::from(MIN_COAST_VELOCITY) {
             0.0
         } else {
-            v.clamp(-MAX_COAST_VELOCITY, MAX_COAST_VELOCITY)
+            slope.clamp(f64::from(-MAX_COAST_VELOCITY), f64::from(MAX_COAST_VELOCITY)) as f32
         }
     }
 }
@@ -196,8 +327,7 @@ pub(in crate::runtime) fn step(state: &mut State, event: Event) -> Effects<Effec
             Effects::two(Effect::End { id, horizontal, velocity: 0.0 }, Effect::Catch)
         }
         (State::Idle, Event::Delta { id, horizontal, delta, now }) => {
-            let mut vel = VelocityTrack::new(now, delta);
-            vel.dir = if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 };
+            let vel = VelocityTrack::seeded(now, delta);
             *state = State::Panning { id, horizontal, travel: delta, vel };
             Effects::two(
                 Effect::StartPan { id, horizontal },
@@ -205,14 +335,12 @@ pub(in crate::runtime) fn step(state: &mut State, event: Event) -> Effects<Effec
             )
         }
         (State::Armed { at }, Event::Delta { id, horizontal, delta, now }) => {
-            let vel = if (now - at).abs() > 1e-9 {
+            let vel = if now - at > TIME_EPS {
                 let mut v = VelocityTrack::new(at, 0.0);
                 v.record(now, delta, delta);
                 v
             } else {
-                let mut v = VelocityTrack::new(now, delta);
-                v.dir = if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 };
-                v
+                VelocityTrack::seeded(now, delta)
             };
             *state = State::Panning { id, horizontal, travel: delta, vel };
             Effects::two(
@@ -227,8 +355,7 @@ pub(in crate::runtime) fn step(state: &mut State, event: Event) -> Effects<Effec
                 *state = State::Panning { id: cur, horizontal: cur_h, travel, vel };
                 Effects::one(Effect::Pan { id: cur, horizontal: cur_h, travel })
             } else {
-                let mut next_vel = VelocityTrack::new(now, delta);
-                next_vel.dir = if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 };
+                let next_vel = VelocityTrack::seeded(now, delta);
                 *state = State::Panning { id, horizontal, travel: delta, vel: next_vel };
                 let mut effects = Effects::none();
                 effects.push(Effect::End { id: cur, horizontal: cur_h, velocity: 0.0 });
@@ -528,3 +655,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "trackpad_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "trackpad_velocity_tests.rs"]
+mod velocity_tests;
