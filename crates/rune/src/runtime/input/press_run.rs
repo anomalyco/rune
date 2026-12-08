@@ -15,11 +15,24 @@ pub(in crate::runtime) fn within_slop(a: (f32, f32), b: (f32, f32), touch: bool)
 
 /// `b` is within the single-press movement drift slop of `a`: `TOUCH_SLOP` (Euclidean) for a
 /// held touch contact, and `CLICK_SLOP` (per axis) for mouse/pen.
+#[cfg(test)]
 pub(in crate::runtime) fn within_drag_slop(a: (f32, f32), b: (f32, f32), touch: bool) -> bool {
+    within_drag_slop_of(a, b, touch, None)
+}
+
+/// `b` is within the single-press movement drift slop of `a`: `TOUCH_SLOP` (Euclidean) for a
+/// held touch contact, and `click_slop` (falling back to `CLICK_SLOP`, per axis) for mouse/pen.
+pub(in crate::runtime) fn within_drag_slop_of(
+    a: (f32, f32),
+    b: (f32, f32),
+    touch: bool,
+    click_slop: Option<f32>,
+) -> bool {
     if touch {
         (b.0 - a.0).hypot(b.1 - a.1) <= touch_machine::TOUCH_SLOP
     } else {
-        (b.0 - a.0).abs() <= CLICK_SLOP && (b.1 - a.1).abs() <= CLICK_SLOP
+        let slop = click_slop.unwrap_or(CLICK_SLOP);
+        (b.0 - a.0).abs() <= slop && (b.1 - a.1).abs() <= slop
     }
 }
 

@@ -18,6 +18,7 @@ struct ArmedMouse {
     origin: (f32, f32),
     pos: (f32, f32),
     due: f64,
+    slop: Option<f32>,
     press_mods: crate::Mods,
     activation: Option<crate::PressActivation>,
 }
@@ -299,20 +300,23 @@ impl RuntimeCore {
         }
         let Some((path, custom_delay)) = self.long_press_target(origin.0, origin.1) else { return };
         let delay = custom_delay.unwrap_or_else(|| self.touch_long_press());
+        let slop = self.live(&path).and_then(|i| self.tree.nodes[i].handlers.click_slop);
         self.pointer.long_press.mouse_armed = Some(ArmedMouse {
             path,
             origin,
             pos: origin,
             due: now + delay,
+            slop,
             press_mods: self.kbd.held_mods,
             activation,
         });
     }
 
-    /// Tracks pointer drift for an armed mouse/pen hold, cancelling permanently past `CLICK_SLOP`.
+    /// Tracks pointer drift for an armed mouse/pen hold, cancelling permanently past the element's
+    /// `El::click_slop` (or `CLICK_SLOP` when unset).
     pub(super) fn step_mouse_long_press_move(&mut self, x: f32, y: f32) {
         let Some(armed) = self.pointer.long_press.mouse_armed.as_mut() else { return };
-        if press_run::within_drag_slop(armed.origin, (x, y), false) {
+        if press_run::within_drag_slop_of(armed.origin, (x, y), false, armed.slop) {
             armed.pos = (x, y);
         } else {
             self.pointer.long_press.mouse_armed = None;

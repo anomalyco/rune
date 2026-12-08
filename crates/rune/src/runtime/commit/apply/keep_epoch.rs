@@ -368,7 +368,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_press, on_double_press,
         on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_focus_change,
         on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
-        gestures, on_drag, drag_out, drag_threshold, touch_at_once, touch_drag_axis, claims_drag_axis,
+        gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
         edge_drags, long_press, keymap, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
         on_growth_settled, on_far_from_bottom, on_visible_rows, on_layout, on_screen_layout,
         on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, on_scroll_offset, selection_copy,
@@ -412,6 +412,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_drag.is_some() == on_drag.is_some()
         && a.drag_out.is_some() == drag_out.is_some()
         && opt_f32_bits(a.drag_threshold, *drag_threshold)
+        && opt_f32_bits(a.click_slop, *click_slop)
         && a.touch_at_once == *touch_at_once
         && a.touch_drag_axis == *touch_drag_axis
         && a.claims_drag_axis == *claims_drag_axis

@@ -101,10 +101,10 @@ impl RuntimeCore {
     }
 
     /// A primary press on `target` (None: on nothing). On selectable text it starts a selection
-    /// (one click places it — or arms waiting for drag slop on an inline link — two select a word,
-    /// three a paragraph, and Shift extends the current one into another text of its group).
-    /// Anywhere else it clears the selection.
-    pub(in crate::runtime) fn selection_down(&mut self, target: Option<usize>, x: f32, y: f32, touch: bool) {
+    /// (one click places it — or arms waiting for drag slop on an inline link or an element with
+    /// `El::click_slop` — two select a word, three a paragraph, and Shift extends the current one
+    /// into another text of its group). Anywhere else it clears the selection.
+    pub(in crate::runtime) fn selection_down(&mut self, target: Option<usize>, x: f32, y: f32, touch: bool, wait_slop: bool) {
         use super::selectable::{Unit, phase, virtual_selection::EndRef, with_trailing_space};
         let Some(i) = target.filter(|&i| self.is_selectable(i)) else {
             self.clear_text_selection();
@@ -124,9 +124,10 @@ impl RuntimeCore {
             Some(h) if clicks == 1 && self.edit.selectable.shift => {
                 self.select_step(phase::Event::Extend { focus: at, far: (h != i_end).then(|| phase::Far::new(path, content)) });
             }
-            // A first press on an inline link stays unarmed until pointer motion crosses drag slop,
-            // so clicks and trembling clicks still open the link while drags start text selection.
-            _ if clicks == 1 && on_link => {
+            // A first press on an inline link or an element with `El::click_slop` stays armed
+            // until pointer motion crosses its drag slop, so trembling clicks still activate while
+            // drags start text selection from the original press point.
+            _ if clicks == 1 && (on_link || wait_slop) => {
                 self.select_step(phase::Event::Arm { path, content, at, wait_slop: true });
             }
             _ => {
@@ -196,12 +197,13 @@ impl RuntimeCore {
     /// while a finger is down still applies `CLICK_SLOP`.
     pub(in crate::runtime) fn press_selection_for(&mut self, target: Option<usize>, x: f32, y: f32, touch: bool) {
         if target.is_some_and(|t| self.press_keeps_selection(t)) { return; }
+        let wait_slop = !touch && target.is_some_and(|t| self.tree.nodes[t].handlers.click_slop.is_some());
         if let Some(i) = self.selectable_at(x, y) {
-            self.selection_down(Some(i), x, y, touch);
+            self.selection_down(Some(i), x, y, touch, wait_slop);
         } else if let Some(i) = self.marker_anchor_at(x, y) {
             self.selection_down_marker(i, x, y, touch);
         } else {
-            self.selection_down(None, x, y, touch);
+            self.selection_down(None, x, y, touch, false);
         }
     }
 

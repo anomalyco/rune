@@ -100,6 +100,8 @@ pub(crate) struct Handlers {
     pub on_drag: Option<DragFn>,
     pub drag_out: Option<DragOutFn>,
     pub drag_threshold: Option<f32>,
+    /// `El::click_slop`: per-axis mouse/pen click drift slop in points (`None` keeps `CLICK_SLOP`).
+    pub click_slop: Option<f32>,
     /// `El::touch_drags_at_once`.
     pub touch_at_once: bool,
     /// `El::touch_drag_axis`: `Some(true)` drags horizontally on touch, `Some(false)` vertically.
@@ -302,6 +304,7 @@ impl Empty for Handlers {
         on_drag: None,
         drag_out: None,
         drag_threshold: None,
+        click_slop: None,
         touch_at_once: false,
         touch_drag_axis: None,
         claims_drag_axis: None,

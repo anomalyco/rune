@@ -337,6 +337,7 @@ fn same_handlers(
         on_drag,
         drag_out,
         drag_threshold,
+        click_slop,
         touch_at_once,
         touch_drag_axis,
         claims_drag_axis,
@@ -418,6 +419,7 @@ fn same_handlers(
         && opt_rc_eq(&a.on_drag, on_drag)
         && opt_rc_eq(&a.drag_out, drag_out)
         && a.drag_threshold == *drag_threshold
+        && a.click_slop.map(f32::to_bits) == click_slop.map(f32::to_bits)
         && a.touch_at_once == *touch_at_once
         && a.touch_drag_axis == *touch_drag_axis
         && a.claims_drag_axis == *claims_drag_axis
