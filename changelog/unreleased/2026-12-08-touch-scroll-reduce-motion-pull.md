@@ -1,0 +1,1 @@
+- Scroll: kept direct touch rubber-band overscroll active under Reduce Motion (`TouchEffect::Hold` now clamps only on deliberate `settled` frames while `TouchEffect::Coast` still snaps back to `[0, max]` in one `EdgeReturn` frame without a spring or momentum bounce), unblocking pull-to-refresh when Reduce Motion is enabled (reported by @EhsanulHaqueSiam, #4464).
