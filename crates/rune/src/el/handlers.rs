@@ -2,6 +2,7 @@
 
 mod drag_drop;
 mod handles;
+mod long_press;
 mod observers;
 mod pointer;
 mod setters;

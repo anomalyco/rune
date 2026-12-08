@@ -108,6 +108,8 @@ pub(crate) struct Handlers {
     pub claims_drag_axis: Option<bool>,
     /// `El::on_edge_drag`: per-edge registrations (boxed so elements without one pay 8 bytes).
     pub edge_drags: Option<Box<EdgeDrags>>,
+    /// `El::on_long_press` / `El::on_long_press_drag` / `El::long_press_delay` (boxed so elements without one pay 8 bytes).
+    pub long_press: Option<Box<LongPressSpec>>,
     /// `El::press_on_down`.
     pub press_on_down: bool,
     /// `El::control_click_presses`: on macOS, keep Ctrl + primary click a primary press.
@@ -191,7 +193,49 @@ impl EdgeDrags {
     }
 }
 
+/// First-class long-press configuration and callbacks (`El::on_long_press`,
+/// `El::on_long_press_drag`, `El::long_press_delay`), boxed inside `Cold<Handlers>`.
+#[derive(Clone, Default)]
+pub(crate) struct LongPressSpec {
+    pub on_press: Option<PointerFn>,
+    pub on_drag: Option<DragFn>,
+    /// Positive finite hold duration override in seconds; `None` uses `Runtime::touch_long_press()`.
+    pub delay: Option<f64>,
+}
+
+impl LongPressSpec {
+    #[inline]
+    pub(crate) fn has_handler(&self) -> bool {
+        self.on_press.is_some() || self.on_drag.is_some()
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        let same_press = match (&self.on_press, &other.on_press) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        let same_drag = match (&self.on_drag, &other.on_drag) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        same_press && same_drag && self.delay.map(f64::to_bits) == other.delay.map(f64::to_bits)
+    }
+
+    pub(crate) fn same_shape(&self, other: &Self) -> bool {
+        self.on_press.is_some() == other.on_press.is_some()
+            && self.on_drag.is_some() == other.on_drag.is_some()
+            && self.delay.map(f64::to_bits) == other.delay.map(f64::to_bits)
+    }
+}
+
 impl Handlers {
+    #[inline]
+    pub(crate) fn has_long_press(&self) -> bool {
+        self.long_press.as_deref().is_some_and(LongPressSpec::has_handler)
+    }
+
     #[inline]
     pub(crate) fn has_primary(&self) -> bool {
         self.on_press.is_some()
@@ -201,6 +245,7 @@ impl Handlers {
             || self.drag_out.is_some()
             || self.app_drag.is_some()
             || self.pointer_lock.is_some()
+            || self.has_long_press()
     }
 
     #[inline]
@@ -216,6 +261,7 @@ impl Handlers {
             || self.on_drag.is_some()
             || self.drag_out.is_some()
             || self.app_drag.is_some()
+            || self.has_long_press()
             || self.modal.is_some()
             || self.control_click_presses
             || self.gestures.as_ref().is_some_and(|g| g.takes_gestures())
@@ -257,6 +303,7 @@ impl Empty for Handlers {
         touch_drag_axis: None,
         claims_drag_axis: None,
         edge_drags: None,
+        long_press: None,
         press_on_down: false,
         control_click_presses: false,
         on_drag_start: None,

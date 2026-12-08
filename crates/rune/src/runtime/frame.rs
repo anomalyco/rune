@@ -275,7 +275,7 @@ impl RuntimeCore {
         if catch_up > 0.0 { self.catch_up_motion(catch_up); }
         self.motion.keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
-        let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock);
+        let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock) || self.pointer.mouse_long_press_deadline().is_some_and(|d| d <= self.clock);
         let due_help = self.pointer.help_wait_due(self.clock);
         let due_repeat = self.pointer.press_repeat_due(self.clock);
         self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_help || due_repeat, live_woke);
@@ -286,6 +286,7 @@ impl RuntimeCore {
         self.fire_drag_edge_scroll();
         self.fire_autoscroll();
         self.fire_touch_hold(app);
+        self.fire_mouse_long_press();
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
         let (wake, spell_marked) = crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);

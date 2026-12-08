@@ -398,6 +398,7 @@ pub(in crate::runtime) struct PointerState {
     pub(super) autoscroll: crate::runtime::autoscroll::Autoscroll,
     /// The finger that is down and the viewport a touch holds (`runtime/input/touch.rs`).
     pub(super) touch: crate::runtime::touch_input::Touch,
+    pub(super) long_press: super::long_press::LongPressState,
     /// `El::help` tooltips.
     pub(super) help: crate::runtime::help::HelpState,
     /// Files dragged over the window from another app (`drop_dispatch`).
@@ -450,6 +451,7 @@ impl PointerState {
             drag_data_rect: [0.0; 4],
             autoscroll: Default::default(),
             touch: Default::default(),
+            long_press: Default::default(),
             hovered: None,
             hover_within: Vec::new(),
             hover_gone: Vec::new(),
@@ -521,6 +523,7 @@ impl PointerState {
 
     #[inline]
     pub(in crate::runtime) fn note_button_down(&mut self, button: PointerButton) {
+        if button != PointerButton::Primary { self.long_press.disarm_mouse(); }
         if let PointerButton::Other(id) = button {
             if !self.other_buttons_down.contains(&id) {
                 self.other_buttons_down.push(id);
@@ -556,7 +559,7 @@ impl PointerState {
     /// waits for the release.
     #[inline]
     pub(in crate::runtime) fn captured(&self) -> bool {
-        self.press.is_held() || self.secondary.is_captured() || self.tint.path().is_some() || self.app_drag.owns_active()
+        self.press.is_held() || self.secondary.is_captured() || self.tint.path().is_some() || self.app_drag.owns_active() || self.long_press.has_active_drag()
     }
 
     #[inline]
@@ -582,12 +585,14 @@ impl PointerState {
     pub(in crate::runtime) fn left(&self) -> bool {
         self.press.held().is_some_and(|h| h.left)
             || matches!(self.secondary, Secondary::Held { left: true, .. } | Secondary::DismissRepost { left: true, .. })
+            || self.long_press.active_left()
     }
 
     /// The pointer left the window (`true`) or came back (`false`) while a press holds it.
     #[inline]
     pub(super) fn set_left(&mut self, out: bool) {
         if let Some(held) = self.press.held_mut() { held.left = out; }
+        self.long_press.set_active_left(out);
         match &mut self.secondary {
             Secondary::Held { left, .. } | Secondary::DismissRepost { left, .. } => *left = out,
             Secondary::Up | Secondary::Dismissed => {}
@@ -600,6 +605,7 @@ impl PointerState {
     pub(in crate::runtime) fn window_moved(&mut self, dx: f32, dy: f32) {
         if let Some((x, y)) = self.pos { self.pos = Some((x - dx, y - dy)); }
         if let Some(held) = self.press.held_mut() { held.at = (held.at.0 - dx, held.at.1 - dy); }
+        self.long_press.window_moved(dx, dy);
         if let Secondary::DismissRepost { down, .. } = &mut self.secondary { *down = (down.0 - dx, down.1 - dy); }
         self.hover_dirty = true;
     }
@@ -703,6 +709,7 @@ impl PointerState {
         let old = std::mem::replace(&mut held.path, next.to_owned());
         self.press_repeat.rebind(&old, next);
         self.app_drag.rebind_path(&old, next);
+        self.long_press.rebind_path(&old, next);
         self.hover_dirty = true;
     }
 
@@ -740,6 +747,7 @@ impl PointerState {
         self.pointer_lock.step(super::pointer_lock::LockEvent::Released);
         self.gesture_owners.clear();
         self.touch.clear_edge_state();
+        self.long_press.clear();
         self.hover_dirty = true;
         self.last_interaction = None;
     }
@@ -748,6 +756,7 @@ impl PointerState {
     /// cancels its content's touches: the row lets go and the release doesn't press. A drag
     /// keeps its capture.
     pub(in crate::runtime) fn scroll_cancels_press(&mut self, tree: &TreeState, id: NodeId) {
+        self.long_press.cancel_if_inside(tree, id);
         let Some(path) = self.press.path() else { return };
         let Some(i) = tree.find_path(path, |_| true) else { return };
         let nodes = &tree.nodes;

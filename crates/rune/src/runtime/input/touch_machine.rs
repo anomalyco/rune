@@ -271,7 +271,7 @@ pub(super) enum TouchInput {
     SecondDown { id: u64, pos: (f32, f32), targets: TwoFingerTargets },
     Move { id: u64, pos: (f32, f32), time: f64, slop: Option<SlopResolution> },
     End { id: u64, pos: (f32, f32), time: f64, cancelled: bool },
-    HoldFired { lift_drag: bool },
+    HoldFired { lift_drag: bool, secondary: bool },
     CancelEdge,
 }
 
@@ -385,7 +385,7 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
             *state = TouchState::Idle;
             Effects::none()
         }
-        (TouchState::Single(mut f), TouchInput::HoldFired { lift_drag }) if f.mode.hold_eligible() => {
+        (TouchState::Single(mut f), TouchInput::HoldFired { lift_drag, secondary }) if f.mode.hold_eligible() => {
             let (origin, scroll, was_window_drag) =
                 (f.origin, f.mode.scroll(), f.mode == Mode::WindowDragPending);
             f.mode = if lift_drag { Mode::Drag } else { Mode::Menu };
@@ -393,7 +393,7 @@ pub(super) fn step_touch(state: &mut TouchState, input: TouchInput) -> Effects<T
             let mut effects = Effects::none();
             effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
             if was_window_drag { effects.push(TouchEffect::ClearTitlebar); }
-            if !lift_drag { effects.push(TouchEffect::CommitHold { origin }); }
+            if secondary { effects.push(TouchEffect::CommitHold { origin }); }
             effects
         }
         (TouchState::Single(mut f), TouchInput::CancelEdge) if matches!(f.mode, Mode::Edge { .. }) => {
