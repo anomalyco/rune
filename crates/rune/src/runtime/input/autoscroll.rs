@@ -16,8 +16,10 @@ use crate::PointerButton;
 
 use super::*;
 
-/// The platforms whose browsers autoscroll on a middle click: Chromium on Windows and Linux.
-/// macOS has no such gesture.
+/// Default compile-time autoscroll enablement: Chromium on Windows and Linux autoscrolls on a
+/// middle click, while macOS, iOS, and Android do not. Web (`wasm32`) builds start disabled at
+/// compile time and enable this at runtime from the host browser's OS via
+/// [`RuntimeCore::set_autoscroll_enabled`].
 pub(in crate::runtime) const ENABLED: bool = cfg!(any(target_os = "windows", target_os = "linux"));
 /// Points from where the press landed, per axis, that don't scroll (Blink's
 /// `kNoMiddleClickAutoscrollRadius`).
@@ -28,10 +30,17 @@ const EXPONENT: f32 = 2.2;
 /// The longest a step covers, so a late frame doesn't jump.
 const MAX_STEP: f64 = 0.05;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(in crate::runtime) struct Autoscroll {
+    enabled: bool,
     seq: Seq,
     state: State,
+}
+
+impl Default for Autoscroll {
+    fn default() -> Self {
+        Self { enabled: ENABLED, seq: Seq::default(), state: State::Idle }
+    }
 }
 
 /// The viewports it scrolls: the innermost under the press on each axis (horizontal, vertical).
@@ -191,6 +200,20 @@ impl capture::PointerState {
         let _ = self.autoscroll_step(Event::Cancel);
     }
 
+    /// Whether middle-click autoscroll is currently active (held or latched).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn autoscroll_active(&self) -> bool {
+        matches!(self.autoscroll.state, State::Active { .. })
+    }
+
+    /// Whether middle-click autoscroll is still being initiated by a held middle button.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn autoscroll_held(&self) -> bool {
+        matches!(self.autoscroll.state, State::Active { held: true, .. })
+    }
+
     /// Whether an active autoscroll has an armed step waiting for the next frame.
     #[inline]
     pub(in crate::runtime) fn autoscroll_armed(&self) -> bool {
@@ -232,10 +255,42 @@ impl capture::PointerState {
 }
 
 impl RuntimeCore {
+    /// Overrides whether middle-click autoscroll may start on this runtime (used on web to gate
+    /// autoscroll on the host browser's OS). Disabling cancels any in-flight autoscroll.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn set_autoscroll_enabled(&mut self, enabled: bool) {
+        self.pointer.autoscroll.enabled = enabled;
+        if !enabled {
+            self.pointer.autoscroll_cancel();
+        }
+    }
+
+    /// Whether middle-click autoscroll is currently enabled for this runtime.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn autoscroll_enabled(&self) -> bool {
+        self.pointer.autoscroll.enabled
+    }
+
+    /// Whether middle-click autoscroll is currently active (held or latched).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn autoscroll_active(&self) -> bool {
+        self.pointer.autoscroll_active()
+    }
+
+    /// Whether middle-click autoscroll is still held by the originating middle button.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn autoscroll_held(&self) -> bool {
+        self.pointer.autoscroll_held()
+    }
+
     /// A middle press at (x, y) that no element took: autoscroll the viewports there, if one can
     /// scroll. True when it started.
     pub(in crate::runtime) fn autoscroll_down(&mut self, x: f32, y: f32) -> bool {
-        if !ENABLED { return false; }
+        if !self.pointer.autoscroll.enabled { return false; }
         let start = crate::runtime::gesture_dispatch::WheelStart::At(self.raw_chain_start(x, y));
         let views = (self.scroll_at_axis_from(x, y, true, start), self.scroll_at_axis_from(x, y, false, start));
         if views == (None, None) { return false; }

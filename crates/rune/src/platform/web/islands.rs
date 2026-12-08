@@ -470,11 +470,8 @@ impl IslandManager {
             };
             app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
             let cursor = crate::cursor::os::OsCursor::new();
-            app.rt_mut().set_touch_hold_policy(web_math::web_touch_hold_policy(input::live_touch_context_menu()));
-            let Some(canvas) = slot.window.canvas() else {
-                failed_ids.push(slot.id);
-                continue;
-            };
+            input::configure_runtime_policies(app.rt_mut());
+            let Some(canvas) = slot.window.canvas() else { failed_ids.push(slot.id); continue; };
             let input = input::Bridge::new(
                 &canvas,
                 Rc::downgrade(&slot.running),

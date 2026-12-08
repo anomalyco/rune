@@ -67,14 +67,19 @@ extern "C" {
     pub(super) fn cancel_touch_hold_confirm(handle: &JsValue);
     #[wasm_bindgen(js_name = supportsLiveTouchContextMenu)]
     fn supports_live_touch_context_menu() -> bool;
+    #[wasm_bindgen(js_name = navigatorPlatformHint)]
+    fn navigator_platform_hint() -> String;
+    #[wasm_bindgen(js_name = syncAutoscroll)]
+    fn sync_autoscroll(handle: &JsValue, active: bool);
     #[wasm_bindgen(js_name = requestPointerLock)]
     fn request_pointer_lock(handle: &JsValue);
     #[wasm_bindgen(js_name = exitPointerLock)]
     pub(super) fn exit_pointer_lock(handle: &JsValue);
 }
 
-pub(super) fn live_touch_context_menu() -> bool {
-    supports_live_touch_context_menu()
+pub(super) fn configure_runtime_policies(rt: &mut crate::runtime::RuntimeCore) {
+    rt.set_touch_hold_policy(web_math::web_touch_hold_policy(supports_live_touch_context_menu()));
+    rt.set_autoscroll_enabled(web_math::web_autoscroll_enabled_from_hint(&navigator_platform_hint()));
 }
 
 /// How the canvas sits in the page.
@@ -117,6 +122,7 @@ pub(super) struct Bridge {
     families: (String, String),
     /// Whether `bridge.js` currently forwards and prevents default on media keys.
     media_keys: bool,
+    autoscroll: bool,
 }
 
 /// Reads the pasted image bytes from the page's clipboard bridge.
@@ -145,7 +151,7 @@ impl Bridge {
         let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(),
-            copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None, visual_viewport: None, visual_viewport_sent: None, announced: 0, a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false }
+            copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None, visual_viewport: None, visual_viewport_sent: None, announced: 0, a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false }
     }
 
     /// The first frame is on screen: a page swaps its static export for the live mirror.
@@ -220,6 +226,8 @@ impl Running {
             self.input.media_keys = media_keys;
             sync_media_keys(&self.input.handle, media_keys);
         }
+        let autoscroll = rt.autoscroll_active();
+        if self.input.autoscroll != autoscroll { self.input.autoscroll = autoscroll; sync_autoscroll(&self.input.handle, autoscroll); }
         if self.input.visual_viewport != self.input.visual_viewport_sent {
             self.input.visual_viewport_sent = self.input.visual_viewport;
             let [top, bottom, layout_h] = self.input.visual_viewport.unwrap_or([0.0; 3]);
