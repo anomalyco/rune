@@ -1188,9 +1188,20 @@ index f57ba46..475a9e3 100644
  }
  
 diff --git a/src/dx12/device.rs b/src/dx12/device.rs
-index 63fb313..37d4c85 100644
+index 63fb313..2b4a214 100644
 --- a/src/dx12/device.rs
 +++ b/src/dx12/device.rs
+@@ -1,8 +1,8 @@
+ use alloc::borrow::ToOwned;
+ use alloc::{
+-    borrow::Cow,
++    boxed::Box,
+     string::{String, ToString as _},
+-    sync::Arc,
++    sync::{Arc, Weak},
+     vec::Vec,
+ };
+ use arrayvec::ArrayVec;
 @@ -37,6 +37,22 @@ use crate::{
  // this has to match Naga's HLSL backend, and also needs to be null-terminated
  const NAGA_LOCATION_SEMANTIC: &[u8] = c"LOC".to_bytes();
@@ -1288,10 +1299,112 @@ index 63fb313..37d4c85 100644
          };
  
          let mut rtv_pool =
-@@ -232,6 +205,61 @@ impl super::Device {
+@@ -227,11 +200,163 @@ impl super::Device {
+             mem_allocator,
+             compiler_container,
+             shader_cache: Default::default(),
++            sampler_index_buffers: Default::default(),
+             counters: Default::default(),
+             limits: limits.clone(),
          })
      }
  
++    /// Rune: returns a shared immutable internal sampler index buffer for `sampler_indexes`,
++    /// reusing a live cached entry when present so repeated bind-group builds (for example blur
++    /// pyramids) avoid per-bind-group `CreateCommittedResource` latency.
++    fn get_or_create_sampler_index_buffer(
++        &self,
++        sampler_indexes: &[super::sampler::SamplerIndex],
++    ) -> Result<Arc<super::SamplerIndexBuffer>, crate::DeviceError> {
++        if let Some(existing) = self
++            .sampler_index_buffers
++            .lock()
++            .get(sampler_indexes)
++            .and_then(Weak::upgrade)
++        {
++            return Ok(existing);
++        }
++
++        let buffer_size = (sampler_indexes.len() * size_of::<u32>()) as u64;
++        let buffer_desc = crate::BufferDescriptor {
++            label: Some("Internal Sampler Index Buffer (Shared)"),
++            size: buffer_size,
++            usage: wgt::BufferUses::STORAGE_READ_ONLY | wgt::BufferUses::MAP_WRITE,
++            // D3D12 backend doesn't care about the memory flags
++            memory_flags: crate::MemoryFlags::empty(),
++        };
++
++        let ctx = suballocation::DeviceAllocationContext::from(self);
++        let (buffer, allocation) = ctx.create_buffer(&buffer_desc)?;
++
++        let mut mapping = ptr::null_mut::<ffi::c_void>();
++        if let Err(err) =
++            unsafe { buffer.Map(0, None, Some(&mut mapping)) }.into_device_result("Map")
++        {
++            ctx.free_resource(buffer, allocation);
++            return Err(err);
++        }
++
++        assert!(!mapping.is_null());
++        assert_eq!(mapping as usize % 4, 0);
++
++        unsafe {
++            ptr::copy_nonoverlapping(
++                sampler_indexes.as_ptr(),
++                mapping.cast(),
++                sampler_indexes.len(),
++            )
++        };
++
++        // The unmapping is not needed, as all memory is coherent in d3d12, but lets be nice to our address space.
++        unsafe { buffer.Unmap(0, None) };
++
++        let mut cache = self.sampler_index_buffers.lock();
++        if let Some(winner) = cache.get(sampler_indexes).and_then(Weak::upgrade) {
++            drop(cache);
++            ctx.free_resource(buffer, allocation);
++            return Ok(winner);
++        }
++
++        let key: Box<[super::sampler::SamplerIndex]> = sampler_indexes.into();
++        let entry = Arc::new(super::SamplerIndexBuffer {
++            key: key.clone(),
++            buffer,
++            allocation,
++        });
++        cache.insert(key, Arc::downgrade(&entry));
++        Ok(entry)
++    }
++
++    /// Rune: releases one `BindGroup`'s reference to a shared internal sampler index buffer,
++    /// removing the cache entry and freeing the D3D12 resource when the last strong ref drops.
++    fn release_sampler_index_buffer(&self, sampler_buffer: Arc<super::SamplerIndexBuffer>) {
++        let owned = {
++            let mut cache = self.sampler_index_buffers.lock();
++            match Arc::try_unwrap(sampler_buffer) {
++                Ok(owned) => {
++                    if cache
++                        .get(&owned.key)
++                        .is_some_and(|weak| weak.strong_count() == 0)
++                    {
++                        cache.remove(&owned.key);
++                    }
++                    Some(owned)
++                }
++                Err(shared) => {
++                    // Drop inside `cache` lock so a concurrent releaser cannot observe a stale
++                    // strong count > 1 and skip freeing the resource.
++                    drop(shared);
++                    None
++                }
++            }
++        };
++        if let Some(owned) = owned {
++            suballocation::DeviceAllocationContext::from(self)
++                .free_resource(owned.buffer, owned.allocation);
++        }
++    }
++
 +    /// Rune: the device's own indirect command signatures (`LazyCommandSignatures`), which
 +    /// `Device::new` made with the device.
 +    pub(super) fn create_command_signatures(
@@ -1350,7 +1463,7 @@ index 63fb313..37d4c85 100644
      fn create_command_signature(
          raw: &Direct3D12::ID3D12Device,
          root_signature: Option<&Direct3D12::ID3D12RootSignature>,
-@@ -256,23 +284,71 @@ impl super::Device {
+@@ -256,23 +381,71 @@ impl super::Device {
          signature.ok_or(crate::DeviceError::Unexpected)
      }
  
@@ -1428,7 +1541,7 @@ index 63fb313..37d4c85 100644
          Ok(())
      }
  
-@@ -826,7 +902,11 @@ impl crate::Device for super::Device {
+@@ -826,7 +999,11 @@ impl crate::Device for super::Device {
              intermediate_copy_bufs: Vec::new(),
              null_rtv_handle: self.null_rtv_handle,
              list: None,
@@ -1440,7 +1553,101 @@ index 63fb313..37d4c85 100644
              pass: super::PassState::new(),
              temp: super::Temp::default(),
              end_of_pass_timer_query: None,
-@@ -2163,7 +2243,11 @@ impl crate::Device for super::Device {
+@@ -1760,41 +1937,7 @@ impl crate::Device for super::Device {
+         }
+ 
+         let sampler_index_buffer = if !sampler_indexes.is_empty() {
+-            let buffer_size = (sampler_indexes.len() * size_of::<u32>()) as u64;
+-
+-            let label = if let Some(label) = desc.label {
+-                Cow::Owned(format!("{label} (Internal Sampler Index Buffer)"))
+-            } else {
+-                Cow::Borrowed("Internal Sampler Index Buffer")
+-            };
+-
+-            let buffer_desc = crate::BufferDescriptor {
+-                label: Some(&label),
+-                size: buffer_size,
+-                usage: wgt::BufferUses::STORAGE_READ_ONLY | wgt::BufferUses::MAP_WRITE,
+-                // D3D12 backend doesn't care about the memory flags
+-                memory_flags: crate::MemoryFlags::empty(),
+-            };
+-
+-            let (buffer, allocation) =
+-                suballocation::DeviceAllocationContext::from(self).create_buffer(&buffer_desc)?;
+-
+-            let mut mapping = ptr::null_mut::<ffi::c_void>();
+-            unsafe { buffer.Map(0, None, Some(&mut mapping)) }.into_device_result("Map")?;
+-
+-            assert!(!mapping.is_null());
+-            assert_eq!(mapping as usize % 4, 0);
+-
+-            unsafe {
+-                ptr::copy_nonoverlapping(
+-                    sampler_indexes.as_ptr(),
+-                    mapping.cast(),
+-                    sampler_indexes.len(),
+-                )
+-            };
+-
+-            // The unmapping is not needed, as all memory is coherent in d3d12, but lets be nice to our address space.
+-            unsafe { buffer.Unmap(0, None) };
++            let sampler_buffer = self.get_or_create_sampler_index_buffer(&sampler_indexes)?;
+ 
+             let srv_desc = Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                 Format: Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+@@ -1816,27 +1959,35 @@ impl crate::Device for super::Device {
+ 
+             unsafe {
+                 self.raw
+-                    .CreateShaderResourceView(&buffer, Some(&srv_desc), srv)
++                    .CreateShaderResourceView(&sampler_buffer.buffer, Some(&srv_desc), srv)
+             };
+ 
+             cpu_views.as_mut().unwrap().stage.push(srv);
+ 
+-            Some(super::SamplerIndexBuffer { buffer, allocation })
++            Some(sampler_buffer)
+         } else {
+             None
+         };
+ 
+         let handle_views = match cpu_views {
+             Some(inner) => {
+-                let dual = unsafe {
++                let upload_res = unsafe {
+                     descriptor::upload(
+                         &self.raw,
+                         &inner,
+                         &self.shared.heap_views,
+                         &desc.layout.copy_counts,
+                     )
+-                }?;
+-                Some(dual)
++                };
++                match upload_res {
++                    Ok(dual) => Some(dual),
++                    Err(err) => {
++                        if let Some(sampler_buffer) = sampler_index_buffer {
++                            self.release_sampler_index_buffer(sampler_buffer);
++                        }
++                        return Err(err);
++                    }
++                }
+             }
+             None => None,
+         };
+@@ -1856,8 +2007,7 @@ impl crate::Device for super::Device {
+         }
+ 
+         if let Some(sampler_buffer) = group.sampler_index_buffer {
+-            suballocation::DeviceAllocationContext::from(self)
+-                .free_resource(sampler_buffer.buffer, sampler_buffer.allocation);
++            self.release_sampler_index_buffer(sampler_buffer);
+         }
+ 
+         self.counters.bind_groups.sub(1);
+@@ -2163,7 +2313,11 @@ impl crate::Device for super::Device {
                  let mut stream = stream_desc.to_stream();
                  unsafe {
                      profiling::scope!("ID3D12Device2::CreatePipelineState");
@@ -1453,7 +1660,7 @@ index 63fb313..37d4c85 100644
                          crate::PipelineError::Linkage(shader_stages, err.to_string())
                      })?
                  }
-@@ -2171,7 +2255,11 @@ impl crate::Device for super::Device {
+@@ -2171,7 +2325,11 @@ impl crate::Device for super::Device {
                  unsafe {
                      // Safety: `stream_desc` entirely outlives the `desc`.
                      let desc = stream_desc.to_graphics_pipeline_descriptor();
@@ -1466,7 +1673,7 @@ index 63fb313..37d4c85 100644
                          crate::PipelineError::Linkage(shader_stages, err.to_string())
                      })?
                  }
-@@ -2208,6 +2296,7 @@ impl crate::Device for super::Device {
+@@ -2208,6 +2366,7 @@ impl crate::Device for super::Device {
  
          let pair = {
              profiling::scope!("ID3D12Device::CreateComputePipelineState");
@@ -1474,7 +1681,7 @@ index 63fb313..37d4c85 100644
              unsafe {
                  self.raw.CreateComputePipelineState(
                      &Direct3D12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
-@@ -2346,7 +2435,7 @@ impl crate::Device for super::Device {
+@@ -2346,7 +2505,7 @@ impl crate::Device for super::Device {
  
          self.counters.fences.add(1);
  
@@ -1483,7 +1690,7 @@ index 63fb313..37d4c85 100644
      }
      unsafe fn destroy_fence(&self, _fence: super::Fence) {
          self.counters.fences.sub(1);
-@@ -2356,7 +2445,7 @@ impl crate::Device for super::Device {
+@@ -2356,7 +2515,7 @@ impl crate::Device for super::Device {
          &self,
          fence: &super::Fence,
      ) -> Result<crate::FenceValue, crate::DeviceError> {
@@ -1492,7 +1699,7 @@ index 63fb313..37d4c85 100644
      }
      unsafe fn wait(
          &self,
-@@ -2367,7 +2456,8 @@ impl crate::Device for super::Device {
+@@ -2367,7 +2526,8 @@ impl crate::Device for super::Device {
          let timeout = timeout.unwrap_or(Duration::MAX);
  
          // We first check if the fence has already reached the value we're waiting for.
@@ -1502,7 +1709,7 @@ index 63fb313..37d4c85 100644
          if fence_value >= value {
              return Ok(true);
          }
-@@ -2408,17 +2498,23 @@ impl crate::Device for super::Device {
+@@ -2408,17 +2568,23 @@ impl crate::Device for super::Device {
  
              log::trace!("Waiting for fence value {value} for {remaining_wait_duration:?}");
  
@@ -1530,7 +1737,7 @@ index 63fb313..37d4c85 100644
                  Foundation::WAIT_TIMEOUT => {
                      log::trace!("Wait timed out!");
                      break Ok(false);
-@@ -2429,7 +2525,10 @@ impl crate::Device for super::Device {
+@@ -2429,7 +2595,10 @@ impl crate::Device for super::Device {
                  }
              };
  
@@ -1542,6 +1749,117 @@ index 63fb313..37d4c85 100644
              log::trace!("Wait complete! Fence actual value: {fence_value}");
  
              if fence_value >= value {
+@@ -2689,3 +2858,110 @@ impl crate::Device for super::Device {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod sampler_index_cache_tests {
++    use alloc::sync::Arc;
++    use crate::{Adapter as _, Device as _, Instance as _};
++
++    fn open_test_device() -> Option<(super::super::Instance, crate::OpenDevice<super::super::Api>)> {
++        let instance = unsafe {
++            super::super::Instance::init(&crate::InstanceDescriptor {
++                name: "dx12-sampler-index-cache-test",
++                flags: wgt::InstanceFlags::empty(),
++                memory_budget_thresholds: Default::default(),
++                backend_options: Default::default(),
++                telemetry: None,
++                display: None,
++            })
++        }
++        .ok()?;
++        let mut adapters = unsafe { instance.enumerate_adapters(None) };
++        if adapters.is_empty() {
++            return None;
++        }
++        let idx = adapters
++            .iter()
++            .position(|a| a.info.device_type == wgt::DeviceType::Cpu)
++            .unwrap_or(0);
++        let exposed = adapters.swap_remove(idx);
++        let open = unsafe {
++            exposed.adapter.open(
++                wgt::Features::empty(),
++                &wgt::Limits::downlevel_defaults(),
++                &wgt::MemoryHints::default(),
++            )
++        }
++        .ok()?;
++        Some((instance, open))
++    }
++
++    #[test]
++    fn sampler_index_buffers_deduplicate_and_free_on_last_release() {
++        let Some((_instance, open)) = open_test_device() else {
++            return;
++        };
++        let dev = &open.device;
++        let base_mem = dev.counters.buffer_memory.read();
++        let linear = unsafe {
++            dev.create_sampler(&crate::SamplerDescriptor {
++                label: None,
++                address_modes: [wgt::AddressMode::ClampToEdge; 3],
++                mag_filter: wgt::FilterMode::Linear,
++                min_filter: wgt::FilterMode::Linear,
++                mipmap_filter: wgt::MipmapFilterMode::Nearest,
++                lod_clamp: 0.0..32.0,
++                compare: None,
++                anisotropy_clamp: 1,
++                border_color: None,
++            })
++        }
++        .unwrap();
++        let nearest = unsafe {
++            dev.create_sampler(&crate::SamplerDescriptor {
++                label: None,
++                address_modes: [wgt::AddressMode::ClampToEdge; 3],
++                mag_filter: wgt::FilterMode::Nearest,
++                min_filter: wgt::FilterMode::Nearest,
++                mipmap_filter: wgt::MipmapFilterMode::Nearest,
++                lod_clamp: 0.0..32.0,
++                compare: None,
++                anisotropy_clamp: 1,
++                border_color: None,
++            })
++        }
++        .unwrap();
++
++        let a1 = dev.get_or_create_sampler_index_buffer(&[linear.index]).unwrap();
++        let mem_after_one = dev.counters.buffer_memory.read();
++        let a2 = dev.get_or_create_sampler_index_buffer(&[linear.index]).unwrap();
++        assert!(Arc::ptr_eq(&a1, &a2), "identical sampler index list must reuse cached buffer");
++        assert_eq!(dev.counters.buffer_memory.read(), mem_after_one);
++        assert_eq!(dev.sampler_index_buffers.lock().len(), 1);
++
++        let b = dev
++            .get_or_create_sampler_index_buffer(&[linear.index, nearest.index])
++            .unwrap();
++        assert!(!Arc::ptr_eq(&a1, &b), "distinct sampler index list allocates its own buffer");
++        assert_eq!(dev.sampler_index_buffers.lock().len(), 2);
++
++        // Releasing one handle keeps the shared buffer live in the weak cache.
++        dev.release_sampler_index_buffer(a1);
++        assert_eq!(dev.sampler_index_buffers.lock().len(), 2);
++        let a3 = dev.get_or_create_sampler_index_buffer(&[linear.index]).unwrap();
++        assert!(Arc::ptr_eq(&a2, &a3));
++
++        // Releasing the remaining handles clears the weak cache and balances buffer_memory.
++        dev.release_sampler_index_buffer(a2);
++        dev.release_sampler_index_buffer(a3);
++        assert_eq!(dev.sampler_index_buffers.lock().len(), 1);
++        dev.release_sampler_index_buffer(b);
++        assert!(dev.sampler_index_buffers.lock().is_empty());
++        assert_eq!(dev.counters.buffer_memory.read(), base_mem);
++
++        unsafe {
++            dev.destroy_sampler(linear);
++            dev.destroy_sampler(nearest);
++        }
++    }
++}
 diff --git a/src/dx12/instance.rs b/src/dx12/instance.rs
 index fdb63bc..90f0874 100644
 --- a/src/dx12/instance.rs
@@ -1609,19 +1927,26 @@ index fdb63bc..90f0874 100644
 +    }
 +}
 diff --git a/src/dx12/mod.rs b/src/dx12/mod.rs
-index 285d635..9d01311 100644
+index 285d635..2233c2e 100644
 --- a/src/dx12/mod.rs
 +++ b/src/dx12/mod.rs
-@@ -92,7 +92,7 @@ mod suballocation;
+@@ -92,7 +92,14 @@ mod suballocation;
  mod types;
  mod view;
  
 -use alloc::{borrow::ToOwned as _, string::String, sync::Arc, vec::Vec};
-+use alloc::{borrow::ToOwned as _, collections::VecDeque, string::String, sync::Arc, vec::Vec};
++use alloc::{
++    borrow::ToOwned as _,
++    boxed::Box,
++    collections::VecDeque,
++    string::String,
++    sync::{Arc, Weak},
++    vec::Vec,
++};
  use core::{ffi, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
  
  use arrayvec::ArrayVec;
-@@ -134,6 +134,22 @@ impl DynLib {
+@@ -134,6 +141,22 @@ impl DynLib {
          unsafe { libloading::Library::new(filename) }.map(|inner| Self { inner })
      }
  
@@ -1644,7 +1969,7 @@ index 285d635..9d01311 100644
      unsafe fn get<T>(
          &self,
          symbol: &[u8],
-@@ -164,7 +180,7 @@ pub enum CreateDeviceError {
+@@ -164,7 +187,7 @@ pub enum CreateDeviceError {
  
  impl D3D12Lib {
      fn new() -> Result<Self, libloading::Error> {
@@ -1653,7 +1978,7 @@ index 285d635..9d01311 100644
      }
  
      fn create_device(
-@@ -328,7 +344,7 @@ pub(super) struct DxgiLib {
+@@ -328,7 +351,7 @@ pub(super) struct DxgiLib {
  
  impl DxgiLib {
      pub fn new() -> Result<Self, libloading::Error> {
@@ -1662,7 +1987,7 @@ index 285d635..9d01311 100644
      }
  
      /// Will error with crate::DeviceError::Unexpected if DXGI 1.3 is not available.
-@@ -613,8 +629,12 @@ struct SwapChain {
+@@ -613,8 +636,12 @@ struct SwapChain {
      waitable: Option<Foundation::HANDLE>,
      acquired_count: usize,
      present_mode: wgt::PresentMode,
@@ -1675,7 +2000,7 @@ index 285d635..9d01311 100644
  }
  
  enum SurfaceTarget {
-@@ -651,6 +671,15 @@ impl Surface {
+@@ -651,6 +678,15 @@ impl Surface {
          Some(self.swap_chain.read().as_ref()?.raw.clone())
      }
  
@@ -1691,7 +2016,7 @@ index 285d635..9d01311 100644
      /// Returns the waitable handle associated with this swap chain, if any.
      /// Handle is only valid while the swap chain is alive.
      pub unsafe fn waitable_handle(&self) -> Option<Foundation::HANDLE> {
-@@ -741,6 +770,279 @@ struct Idler {
+@@ -741,6 +777,279 @@ struct Idler {
      fence: Direct3D12::ID3D12Fence,
  }
  
@@ -1971,7 +2296,7 @@ index 285d635..9d01311 100644
  #[derive(Debug, Clone)]
  struct CommandSignatures {
      draw: Direct3D12::ID3D12CommandSignature,
-@@ -749,13 +1051,33 @@ struct CommandSignatures {
+@@ -749,13 +1058,33 @@ struct CommandSignatures {
      dispatch: Direct3D12::ID3D12CommandSignature,
  }
  
@@ -2006,7 +2331,18 @@ index 285d635..9d01311 100644
  }
  
  unsafe impl Send for DeviceShared {}
-@@ -810,6 +1132,7 @@ pub struct Queue {
+@@ -781,6 +1110,10 @@ pub struct Device {
+     mem_allocator: Allocator,
+     compiler_container: Arc<shader_compilation::CompilerContainer>,
+     shader_cache: Mutex<ShaderCache>,
++    /// Rune: weak cache of immutable internal sampler index buffers keyed by sampler-heap index
++    /// sequence, avoiding repeated `CreateCommittedResource` calls across bind groups that share
++    /// the same sampler indices while freeing resources as soon as the last `BindGroup` drops.
++    sampler_index_buffers: Mutex<HashMap<Box<[sampler::SamplerIndex]>, Weak<SamplerIndexBuffer>>>,
+     counters: Arc<wgt::HalCounters>,
+     limits: wgt::Limits,
+ }
+@@ -810,6 +1143,7 @@ pub struct Queue {
      idle_fence_value: AtomicU64,
      pending_waits: Mutex<Vec<(Direct3D12::ID3D12Fence, u64)>>,
      pending_signals: Mutex<Vec<(Direct3D12::ID3D12Fence, u64)>>,
@@ -2014,7 +2350,7 @@ index 285d635..9d01311 100644
  }
  
  impl Queue {
-@@ -992,7 +1315,17 @@ pub struct CommandEncoder {
+@@ -992,7 +1326,17 @@ pub struct CommandEncoder {
  
      null_rtv_handle: descriptor::Handle,
      list: Option<Direct3D12::ID3D12GraphicsCommandList>,
@@ -2033,7 +2369,7 @@ index 285d635..9d01311 100644
      pass: PassState,
      temp: Temp,
  
-@@ -1018,6 +1351,8 @@ impl fmt::Debug for CommandEncoder {
+@@ -1018,6 +1362,8 @@ impl fmt::Debug for CommandEncoder {
  #[derive(Debug)]
  pub struct CommandBuffer {
      raw: Direct3D12::ID3D12GraphicsCommandList,
@@ -2042,7 +2378,7 @@ index 285d635..9d01311 100644
  }
  
  impl crate::DynCommandBuffer for CommandBuffer {}
-@@ -1209,6 +1544,8 @@ unsafe impl Sync for QuerySet {}
+@@ -1209,6 +1555,8 @@ unsafe impl Sync for QuerySet {}
  #[derive(Debug)]
  pub struct Fence {
      raw: Direct3D12::ID3D12Fence,
@@ -2051,7 +2387,24 @@ index 285d635..9d01311 100644
  }
  
  impl crate::DynFence for Fence {}
-@@ -1466,6 +1803,47 @@ fn map_surface_color_space(
+@@ -1240,6 +1588,7 @@ enum DynamicBuffer {
+ 
+ #[derive(Debug)]
+ struct SamplerIndexBuffer {
++    key: Box<[sampler::SamplerIndex]>,
+     buffer: Direct3D12::ID3D12Resource,
+     allocation: suballocation::Allocation,
+ }
+@@ -1247,7 +1596,7 @@ struct SamplerIndexBuffer {
+ #[derive(Debug)]
+ pub struct BindGroup {
+     handle_views: Option<descriptor::DualHandle>,
+-    sampler_index_buffer: Option<SamplerIndexBuffer>,
++    sampler_index_buffer: Option<Arc<SamplerIndexBuffer>>,
+     dynamic_buffers: Vec<DynamicBuffer>,
+ }
+ 
+@@ -1466,6 +1815,47 @@ fn map_surface_color_space(
      }
  }
  
@@ -2099,7 +2452,7 @@ index 285d635..9d01311 100644
  impl crate::Surface for Surface {
      type A = Api;
  
-@@ -1474,16 +1852,9 @@ impl crate::Surface for Surface {
+@@ -1474,16 +1864,9 @@ impl crate::Surface for Surface {
          device: &Device,
          config: &crate::SurfaceConfiguration,
      ) -> Result<(), crate::SurfaceError> {
@@ -2119,7 +2472,7 @@ index 285d635..9d01311 100644
  
          // While `configure`s contract ensures that no work on the GPU's main queues
          // are in flight, we still need to wait for the present queue to be idle.
-@@ -1500,7 +1871,17 @@ impl crate::Surface for Surface {
+@@ -1500,7 +1883,17 @@ impl crate::Surface for Surface {
          // For high latency extra buffers seems excessive, so go with a minimum of 3 and beyond that add 1.
          let swap_chain_buffer = (config.maximum_frame_latency + 1).min(16);
  
@@ -2138,7 +2491,7 @@ index 285d635..9d01311 100644
              //Note: this path doesn't properly re-initialize all of the things
              Some(sc) => {
                  let raw = unsafe { sc.release_resources() };
-@@ -1535,13 +1916,23 @@ impl crate::Surface for Surface {
+@@ -1535,13 +1928,23 @@ impl crate::Surface for Surface {
                      BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
                      BufferCount: swap_chain_buffer,
                      Scaling: Dxgi::DXGI_SCALING_STRETCH,
@@ -2163,7 +2516,7 @@ index 285d635..9d01311 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
                          unsafe {
                              self.factory.CreateSwapChainForComposition(
-@@ -1555,19 +1946,24 @@ impl crate::Surface for Surface {
+@@ -1555,19 +1958,24 @@ impl crate::Surface for Surface {
                          profiling::scope!(
                              "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
                          );
@@ -2197,7 +2550,7 @@ index 285d635..9d01311 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
                          unsafe {
                              self.factory.CreateSwapChainForHwnd(
-@@ -1700,8 +2096,10 @@ impl crate::Surface for Surface {
+@@ -1700,8 +2108,10 @@ impl crate::Surface for Surface {
              waitable,
              acquired_count: 0,
              present_mode: config.present_mode,
@@ -2208,7 +2561,7 @@ index 285d635..9d01311 100644
          });
  
          Ok(())
-@@ -1768,6 +2166,34 @@ impl crate::Surface for Surface {
+@@ -1768,6 +2178,34 @@ impl crate::Surface for Surface {
      }
  }
  
@@ -2243,7 +2596,7 @@ index 285d635..9d01311 100644
  impl crate::Queue for Queue {
      type A = Api;
  
-@@ -1777,12 +2203,20 @@ impl crate::Queue for Queue {
+@@ -1777,12 +2215,20 @@ impl crate::Queue for Queue {
          _surface_textures: &[&Texture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
      ) -> Result<(), crate::DeviceError> {
@@ -2268,7 +2621,7 @@ index 285d635..9d01311 100644
          // Drain caller-staged waits before ExecuteCommandLists so the
          // GPU queue blocks on each foreign signal before running our
          // command lists. D3D12 queue commands are FIFO - Wait calls
-@@ -1790,25 +2224,68 @@ impl crate::Queue for Queue {
+@@ -1790,25 +2236,68 @@ impl crate::Queue for Queue {
          {
              let mut waits = self.pending_waits.lock();
              for (fence, value) in waits.drain(..) {
@@ -2342,7 +2695,7 @@ index 285d635..9d01311 100644
              }
          }
  
-@@ -1838,9 +2315,24 @@ impl crate::Queue for Queue {
+@@ -1838,9 +2327,24 @@ impl crate::Queue for Queue {
          };
  
          profiling::scope!("IDXGISwapchain3::Present");
@@ -2370,7 +2723,7 @@ index 285d635..9d01311 100644
  
          Ok(())
      }
-@@ -1851,18 +2343,51 @@ impl crate::Queue for Queue {
+@@ -1851,18 +2355,51 @@ impl crate::Queue for Queue {
      }
  
      unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
@@ -2490,7 +2843,7 @@ index ff41e50..dcb167c 100644
              let d3dcompile_fn: D3DCompileFn = *lib.get::<D3DCompileFn>(c"D3DCompile".to_bytes())?;
  
 diff --git a/src/dx12/suballocation.rs b/src/dx12/suballocation.rs
-index 89c7dc4..16f7ea0 100644
+index 89c7dc4..f50410e 100644
 --- a/src/dx12/suballocation.rs
 +++ b/src/dx12/suballocation.rs
 @@ -27,8 +27,8 @@ enum AllocationInner {
@@ -2504,11 +2857,11 @@ index 89c7dc4..16f7ea0 100644
      Committed { size: u64 },
  }
  
-@@ -61,11 +61,24 @@ impl Allocation {
+@@ -61,11 +61,25 @@ impl Allocation {
      }
  }
  
-+/// Returns `true` when a D3D12 buffer should be placed inside a `gpu-allocator` heap.
++/// Returns `true` when a D3D12 allocation should be placed inside a `gpu-allocator` heap.
 +///
 +/// Rune: allocate host-visible buffers (`CpuToGpu` write-combined and `GpuToCpu` write-back)
 +/// via `CreateCommittedResource` instead of `gpu-allocator` placed `ID3D12Heap` blocks. WDDM and
@@ -2516,9 +2869,10 @@ index 89c7dc4..16f7ea0 100644
 +/// freed pages back to the OS after a short idle delay (~5-8s), whereas `gpu-allocator` adds a
 +/// second 4-8 MiB heap layer that scans blocks in reverse (`.rev()`, letting long-lived tiny
 +/// internal sampler index buffers pin transient peak 8 MiB burst blocks) and refuses to free the
-+/// last general block even at zero live bytes. `GpuOnly` VRAM resources stay placed.
++/// last general block even at zero live bytes. `GpuOnly` VRAM resources (buffers, textures, and
++/// acceleration structures) stay placed.
 +#[inline]
-+fn use_placed_buffer(suballocation_supported: bool, location: MemoryLocation) -> bool {
++fn use_placed_allocation(suballocation_supported: bool, location: MemoryLocation) -> bool {
 +    suballocation_supported && location == MemoryLocation::GpuOnly
 +}
 +
@@ -2530,7 +2884,7 @@ index 89c7dc4..16f7ea0 100644
      pub memory_budget_thresholds: wgt::MemoryBudgetThresholds,
  }
  
-@@ -77,7 +90,6 @@ impl Allocator {
+@@ -77,7 +91,6 @@ impl Allocator {
      ) -> Result<Self, crate::DeviceError> {
          let allocation_sizes = AllocationSizes::from_memory_hints(memory_hints);
          let device_memblock_size = allocation_sizes.min_device_memblock_size;
@@ -2538,7 +2892,7 @@ index 89c7dc4..16f7ea0 100644
  
          let allocator_desc = gpu_allocator::d3d12::AllocatorCreateDesc {
              device: gpu_allocator::d3d12::ID3D12DeviceVersion::Device(raw.clone()),
-@@ -92,7 +104,6 @@ impl Allocator {
+@@ -92,7 +105,6 @@ impl Allocator {
          Ok(Self {
              inner: Arc::new(Mutex::new(allocator)),
              device_memblock_size,
@@ -2546,7 +2900,7 @@ index 89c7dc4..16f7ea0 100644
              memory_budget_thresholds,
          })
      }
-@@ -183,11 +194,12 @@ impl<'a> DeviceAllocationContext<'a> {
+@@ -183,11 +195,12 @@ impl<'a> DeviceAllocationContext<'a> {
          let allocation_info =
              self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
  
@@ -2556,7 +2910,7 @@ index 89c7dc4..16f7ea0 100644
 -            self.create_committed_buffer(raw_desc, location)?
 -        };
 +        let (resource, allocation) =
-+            if use_placed_buffer(self.shared.private_caps.suballocation_supported, location) {
++            if use_placed_allocation(self.shared.private_caps.suballocation_supported, location) {
 +                self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
 +            } else {
 +                self.create_committed_buffer(raw_desc, location)?
@@ -2564,7 +2918,7 @@ index 89c7dc4..16f7ea0 100644
  
          if let Some(label) = desc.label {
              resource.set_name(label)?;
-@@ -582,13 +594,15 @@ impl<'a> DeviceAllocationContext<'a> {
+@@ -582,13 +595,15 @@ impl<'a> DeviceAllocationContext<'a> {
              .adapter
              .query_video_memory_info(memory_segment_group)?;
  
@@ -2579,7 +2933,7 @@ index 89c7dc4..16f7ea0 100644
 +        // committed allocations (host-visible buffers, or all resources when suballocation is
 +        // disabled) consume only `allocation_info.SizeInBytes`.
 +        let memblock_size =
-+            if use_placed_buffer(self.shared.private_caps.suballocation_supported, location) {
++            if use_placed_allocation(self.shared.private_caps.suballocation_supported, location) {
 +                self.mem_allocator.device_memblock_size
 +            } else {
 +                0
@@ -2587,7 +2941,7 @@ index 89c7dc4..16f7ea0 100644
  
          if info
              .CurrentUsage
-@@ -601,3 +615,18 @@ impl<'a> DeviceAllocationContext<'a> {
+@@ -601,3 +616,18 @@ impl<'a> DeviceAllocationContext<'a> {
          Ok(allocation_info)
      }
  }
@@ -2597,13 +2951,13 @@ index 89c7dc4..16f7ea0 100644
 +    use super::*;
 +
 +    #[test]
-+    fn only_gpu_only_buffers_use_placed_suballocation() {
-+        assert!(use_placed_buffer(true, MemoryLocation::GpuOnly));
-+        assert!(!use_placed_buffer(true, MemoryLocation::CpuToGpu));
-+        assert!(!use_placed_buffer(true, MemoryLocation::GpuToCpu));
-+        assert!(!use_placed_buffer(false, MemoryLocation::GpuOnly));
-+        assert!(!use_placed_buffer(false, MemoryLocation::CpuToGpu));
-+        assert!(!use_placed_buffer(false, MemoryLocation::GpuToCpu));
++    fn only_gpu_only_allocations_use_placed_suballocation() {
++        assert!(use_placed_allocation(true, MemoryLocation::GpuOnly));
++        assert!(!use_placed_allocation(true, MemoryLocation::CpuToGpu));
++        assert!(!use_placed_allocation(true, MemoryLocation::GpuToCpu));
++        assert!(!use_placed_allocation(false, MemoryLocation::GpuOnly));
++        assert!(!use_placed_allocation(false, MemoryLocation::CpuToGpu));
++        assert!(!use_placed_allocation(false, MemoryLocation::GpuToCpu));
 +    }
 +}
 diff --git a/src/gles/adapter.rs b/src/gles/adapter.rs

@@ -306,7 +306,7 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     let big = vec![0x77u8; 8 << 20];
     let small = vec![0x88u8; 4096];
 
-    // 1. Flush-count TTL eviction after 60 non-oversized flushes.
+    // 1. Flush-count TTL eviction after `OVERSIZED_IDLE_FLUSHES` (30) non-oversized flushes.
     let st = Staging::new(&device, &queue);
     // Prime normal pool (128 KiB) + recurring oversized pool (8 MiB).
     st.write_buffer(&buf, 0, &small);
@@ -323,7 +323,7 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
         flush_and_wait(&device, &queue, &st);
         assert_eq!(kept_oversized(&st), (1, 8 << 20), "still kept after {} non-oversized flushes", i + 1);
     }
-    // 60th non-oversized flush evicts the oversized chunk while keeping the normal 128 KiB chunk.
+    // `OVERSIZED_IDLE_FLUSHES`-th non-oversized flush evicts the oversized chunk while keeping the normal 128 KiB chunk.
     st.write_buffer(&buf, 0, &small);
     flush_and_wait(&device, &queue, &st);
     assert_eq!(kept_oversized(&st), (0, 0), "evicted after OVERSIZED_IDLE_FLUSHES non-oversized flushes");
@@ -368,7 +368,7 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     assert!(!st2.has_oversized_in_flight(), "in-flight clears once GPU completes and returns chunk");
     st2.trim_oversized();
     assert_eq!(kept_oversized(&st2), (0, 0), "trim_oversized drops returned and free oversized chunks");
-    assert_eq!(kept_normal_bytes(&st2), CHUNK, "trim_oversized keeps normal <= 4 MiB chunks");
+    assert_eq!(kept_normal_bytes(&st2), CHUNK, "trim_oversized keeps small warm chunks within IDLE_KEEP_BYTES");
 
     // 3. Late-returned oversized buffer completing AFTER idle-flush eviction drops immediately
     // without queuing in `returned` or falsely incrementing `lost()`.
@@ -380,7 +380,7 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     st3.flush(&mut late_enc);
     assert!(st3.has_oversized_in_flight());
 
-    // Evict the pool to `Cold` with 60 empty flushes before submitting `late_enc`.
+    // Evict the pool to `Cold` with `OVERSIZED_IDLE_FLUSHES` empty flushes before submitting `late_enc`.
     for _ in 0..oversized::OVERSIZED_IDLE_FLUSHES {
         let mut empty_enc = device.create_command_encoder(&Default::default());
         st3.flush(&mut empty_enc);
@@ -612,6 +612,68 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
         (s.free.len(), s.free.iter().map(|c| c.buffer.size()).sum::<u64>())
     };
     assert_eq!((count, bytes), (2, CHUNK + (512 << 10)));
+
+    // Case 3: oversized pool is `Pooled` while `free` holds a stale 4 MiB chunk and `returned`
+    // holds a 128 KiB warm chunk; evicting oversized must NOT call `receive()` before dropping
+    // the 4 MiB chunk (which would reject the returning 128 KiB chunk and leave `free` empty).
+    let buf_big = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging idle trim oversized buf"),
+        size: 8 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let big_8m = vec![0xDDu8; 8 << 20];
+    let st3 = Staging::new(&device, &queue);
+    // Arm oversized pool (`SeenOnce` -> `Pooled` with one 8 MiB chunk retained).
+    for _ in 0..2 {
+        st3.write_buffer(&buf_big, 0, &big_8m);
+        flush_and_wait(&device, &queue, &st3);
+    }
+    assert_eq!(kept_oversized(&st3), (1, 8 << 20));
+    // Encode 4 MiB and 128 KiB separately; park 4 MiB in `free`, then leave 128 KiB in `returned`.
+    let mut e_big = device.create_command_encoder(&Default::default());
+    st3.write_buffer(&buf, 0, &big_4m);
+    st3.flush(&mut e_big);
+    let mut e_small = device.create_command_encoder(&Default::default());
+    st3.write_buffer(&buf, 0, &small_4k);
+    st3.flush(&mut e_small);
+    queue.submit([e_big.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(kept_normal_bytes(&st3), 4 << 20);
+    queue.submit([e_small.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    // Pool is active (`IdleCounting`), so `Event::Trim` takes the `Effect::Evict` arm.
+    assert!(matches!(st3.lock().oversized, oversized::State::IdleCounting { .. }));
+
+    st3.trim_oversized();
+    assert_eq!(kept_oversized(&st3), (0, 0), "oversized chunk evicted");
+    assert_eq!(
+        kept_normal_bytes(&st3),
+        CHUNK,
+        "returning 128 KiB chunk survives oversized eviction despite stale 4 MiB chunk in free",
+    );
+
+    // Case 4: `returned` holds `[4 MiB, 128 KiB]` in FIFO order with `free` empty; `trim_oversized`
+    // drops the 4 MiB chunk directly and preserves the 128 KiB chunk.
+    let st4 = Staging::new(&device, &queue);
+    let mut f_big = device.create_command_encoder(&Default::default());
+    st4.write_buffer(&buf, 0, &big_4m);
+    st4.flush(&mut f_big);
+    let mut f_small = device.create_command_encoder(&Default::default());
+    st4.write_buffer(&buf, 0, &small_4k);
+    st4.flush(&mut f_small);
+    // Submit sequentially and poll each so FIFO channel order is guaranteed to be [4 MiB, 128 KiB].
+    queue.submit([f_big.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    queue.submit([f_small.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    st4.trim_oversized();
+    assert_eq!(
+        kept_normal_bytes(&st4),
+        CHUNK,
+        "128 KiB chunk queued behind 4 MiB chunk in returned is preserved",
+    );
 }
 
 /// Back-to-back `write_texture_rect` calls start at 512-byte aligned buffer offsets

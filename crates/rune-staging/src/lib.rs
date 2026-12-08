@@ -75,6 +75,7 @@ const KEEP_CHUNK_MAX: u64 = KEEP_BYTES;
 /// burst chunks are released back to the OS/driver.
 const IDLE_KEEP_CHUNKS: usize = 2;
 const IDLE_KEEP_BYTES: u64 = 1 << 20;
+const _: () = assert!(IDLE_KEEP_BYTES <= KEEP_CHUNK_MAX);
 /// Staged bytes past which a write first submits what is pending, so a caller that never
 /// flushes can't grow the chunks without bound.
 const MAX_PENDING: u64 = 16 << 20;
@@ -372,10 +373,9 @@ impl Staging {
     /// makes a new one. Chunks holding pending writes stay.
     pub fn trim(&self) {
         let mut s = self.lock();
-        s.step_oversized(self, oversized::Event::Trim);
+        s.step_oversized_no_receive(self, oversized::Event::Trim);
         while s.returned.try_recv().is_ok() {}
         s.free.clear();
-        s.oversized_free.clear();
     }
 
     /// Frees retained oversized (> 4 MiB) chunks, resets the oversized pool, and trims idle
@@ -384,12 +384,17 @@ impl Staging {
     /// releasing 2-4 MiB burst chunks.
     pub fn trim_oversized(&self) {
         let mut s = self.lock();
-        s.step_oversized(self, oversized::Event::Trim);
-        s.oversized_free.clear();
-        // Trim before receiving so a stale 2-4 MiB free chunk cannot cause `receive()` to drop
-        // a newly-returned small warm chunk, then trim again after draining `returned`.
-        s.trim_free_to_idle();
-        s.receive();
+        // Reset the oversized pool and invalidate in-flight oversized callbacks without running
+        // `receive()`, then drain `returned` directly so neither a stale 2-4 MiB chunk in `free`
+        // nor an earlier 2-4 MiB chunk in FIFO order inside `returned` can discard a returning
+        // small warm chunk. Oversized and `> IDLE_KEEP_BYTES` chunks drop immediately.
+        s.step_oversized_no_receive(self, oversized::Event::Trim);
+        while let Ok(mut chunk) = s.returned.try_recv() {
+            if chunk.buffer.size() <= IDLE_KEEP_BYTES {
+                chunk.used = 0;
+                s.free.push(chunk);
+            }
+        }
         s.trim_free_to_idle();
     }
 }
@@ -425,7 +430,13 @@ impl Inner {
         self.free.truncate(keep_len);
     }
 
-    fn step_oversized(&mut self, staging: &Staging, event: oversized::Event) -> Option<oversized::Effect> {
+    /// Advances the oversized state machine and, on `Effect::Evict`, invalidates in-flight
+    /// recyclable oversized callbacks and clears `oversized_free` without draining `returned`.
+    fn step_oversized_no_receive(
+        &mut self,
+        staging: &Staging,
+        event: oversized::Event,
+    ) -> Option<oversized::Effect> {
         let effect = oversized::step(&mut self.oversized, event);
         staging.oversized_active.store(self.oversized.is_active(), Ordering::Release);
         if matches!(effect, Some(oversized::Effect::Evict)) {
@@ -434,6 +445,13 @@ impl Inner {
             self.oversized_keep.store(false, Ordering::Release);
             self.oversized_keep = Arc::new(AtomicBool::new(true));
             self.oversized_free.clear();
+        }
+        effect
+    }
+
+    fn step_oversized(&mut self, staging: &Staging, event: oversized::Event) -> Option<oversized::Effect> {
+        let effect = self.step_oversized_no_receive(staging, event);
+        if matches!(effect, Some(oversized::Effect::Evict)) {
             // Drain already-returned chunks now that `oversized` is `Cold`: normal <= 4 MiB
             // chunks move into `free`, while returned oversized buffers drop immediately instead
             // of staying queued in `returned` across empty flushes until the next `stage` miss.

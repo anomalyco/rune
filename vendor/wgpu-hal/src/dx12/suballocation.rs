@@ -61,7 +61,7 @@ impl Allocation {
     }
 }
 
-/// Returns `true` when a D3D12 buffer should be placed inside a `gpu-allocator` heap.
+/// Returns `true` when a D3D12 allocation should be placed inside a `gpu-allocator` heap.
 ///
 /// Rune: allocate host-visible buffers (`CpuToGpu` write-combined and `GpuToCpu` write-back)
 /// via `CreateCommittedResource` instead of `gpu-allocator` placed `ID3D12Heap` blocks. WDDM and
@@ -69,9 +69,10 @@ impl Allocation {
 /// freed pages back to the OS after a short idle delay (~5-8s), whereas `gpu-allocator` adds a
 /// second 4-8 MiB heap layer that scans blocks in reverse (`.rev()`, letting long-lived tiny
 /// internal sampler index buffers pin transient peak 8 MiB burst blocks) and refuses to free the
-/// last general block even at zero live bytes. `GpuOnly` VRAM resources stay placed.
+/// last general block even at zero live bytes. `GpuOnly` VRAM resources (buffers, textures, and
+/// acceleration structures) stay placed.
 #[inline]
-fn use_placed_buffer(suballocation_supported: bool, location: MemoryLocation) -> bool {
+fn use_placed_allocation(suballocation_supported: bool, location: MemoryLocation) -> bool {
     suballocation_supported && location == MemoryLocation::GpuOnly
 }
 
@@ -195,7 +196,7 @@ impl<'a> DeviceAllocationContext<'a> {
             self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
 
         let (resource, allocation) =
-            if use_placed_buffer(self.shared.private_caps.suballocation_supported, location) {
+            if use_placed_allocation(self.shared.private_caps.suballocation_supported, location) {
                 self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
             } else {
                 self.create_committed_buffer(raw_desc, location)?
@@ -598,7 +599,7 @@ impl<'a> DeviceAllocationContext<'a> {
         // committed allocations (host-visible buffers, or all resources when suballocation is
         // disabled) consume only `allocation_info.SizeInBytes`.
         let memblock_size =
-            if use_placed_buffer(self.shared.private_caps.suballocation_supported, location) {
+            if use_placed_allocation(self.shared.private_caps.suballocation_supported, location) {
                 self.mem_allocator.device_memblock_size
             } else {
                 0
@@ -621,12 +622,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_gpu_only_buffers_use_placed_suballocation() {
-        assert!(use_placed_buffer(true, MemoryLocation::GpuOnly));
-        assert!(!use_placed_buffer(true, MemoryLocation::CpuToGpu));
-        assert!(!use_placed_buffer(true, MemoryLocation::GpuToCpu));
-        assert!(!use_placed_buffer(false, MemoryLocation::GpuOnly));
-        assert!(!use_placed_buffer(false, MemoryLocation::CpuToGpu));
-        assert!(!use_placed_buffer(false, MemoryLocation::GpuToCpu));
+    fn only_gpu_only_allocations_use_placed_suballocation() {
+        assert!(use_placed_allocation(true, MemoryLocation::GpuOnly));
+        assert!(!use_placed_allocation(true, MemoryLocation::CpuToGpu));
+        assert!(!use_placed_allocation(true, MemoryLocation::GpuToCpu));
+        assert!(!use_placed_allocation(false, MemoryLocation::GpuOnly));
+        assert!(!use_placed_allocation(false, MemoryLocation::CpuToGpu));
+        assert!(!use_placed_allocation(false, MemoryLocation::GpuToCpu));
     }
 }

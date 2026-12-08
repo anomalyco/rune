@@ -1,8 +1,8 @@
 use alloc::borrow::ToOwned;
 use alloc::{
-    borrow::Cow,
+    boxed::Box,
     string::{String, ToString as _},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
 use arrayvec::ArrayVec;
@@ -200,9 +200,106 @@ impl super::Device {
             mem_allocator,
             compiler_container,
             shader_cache: Default::default(),
+            sampler_index_buffers: Default::default(),
             counters: Default::default(),
             limits: limits.clone(),
         })
+    }
+
+    /// Rune: returns a shared immutable internal sampler index buffer for `sampler_indexes`,
+    /// reusing a live cached entry when present so repeated bind-group builds (for example blur
+    /// pyramids) avoid per-bind-group `CreateCommittedResource` latency.
+    fn get_or_create_sampler_index_buffer(
+        &self,
+        sampler_indexes: &[super::sampler::SamplerIndex],
+    ) -> Result<Arc<super::SamplerIndexBuffer>, crate::DeviceError> {
+        if let Some(existing) = self
+            .sampler_index_buffers
+            .lock()
+            .get(sampler_indexes)
+            .and_then(Weak::upgrade)
+        {
+            return Ok(existing);
+        }
+
+        let buffer_size = (sampler_indexes.len() * size_of::<u32>()) as u64;
+        let buffer_desc = crate::BufferDescriptor {
+            label: Some("Internal Sampler Index Buffer (Shared)"),
+            size: buffer_size,
+            usage: wgt::BufferUses::STORAGE_READ_ONLY | wgt::BufferUses::MAP_WRITE,
+            // D3D12 backend doesn't care about the memory flags
+            memory_flags: crate::MemoryFlags::empty(),
+        };
+
+        let ctx = suballocation::DeviceAllocationContext::from(self);
+        let (buffer, allocation) = ctx.create_buffer(&buffer_desc)?;
+
+        let mut mapping = ptr::null_mut::<ffi::c_void>();
+        if let Err(err) =
+            unsafe { buffer.Map(0, None, Some(&mut mapping)) }.into_device_result("Map")
+        {
+            ctx.free_resource(buffer, allocation);
+            return Err(err);
+        }
+
+        assert!(!mapping.is_null());
+        assert_eq!(mapping as usize % 4, 0);
+
+        unsafe {
+            ptr::copy_nonoverlapping(
+                sampler_indexes.as_ptr(),
+                mapping.cast(),
+                sampler_indexes.len(),
+            )
+        };
+
+        // The unmapping is not needed, as all memory is coherent in d3d12, but lets be nice to our address space.
+        unsafe { buffer.Unmap(0, None) };
+
+        let mut cache = self.sampler_index_buffers.lock();
+        if let Some(winner) = cache.get(sampler_indexes).and_then(Weak::upgrade) {
+            drop(cache);
+            ctx.free_resource(buffer, allocation);
+            return Ok(winner);
+        }
+
+        let key: Box<[super::sampler::SamplerIndex]> = sampler_indexes.into();
+        let entry = Arc::new(super::SamplerIndexBuffer {
+            key: key.clone(),
+            buffer,
+            allocation,
+        });
+        cache.insert(key, Arc::downgrade(&entry));
+        Ok(entry)
+    }
+
+    /// Rune: releases one `BindGroup`'s reference to a shared internal sampler index buffer,
+    /// removing the cache entry and freeing the D3D12 resource when the last strong ref drops.
+    fn release_sampler_index_buffer(&self, sampler_buffer: Arc<super::SamplerIndexBuffer>) {
+        let owned = {
+            let mut cache = self.sampler_index_buffers.lock();
+            match Arc::try_unwrap(sampler_buffer) {
+                Ok(owned) => {
+                    if cache
+                        .get(&owned.key)
+                        .is_some_and(|weak| weak.strong_count() == 0)
+                    {
+                        cache.remove(&owned.key);
+                    }
+                    Some(owned)
+                }
+                Err(shared) => {
+                    // Drop inside `cache` lock so a concurrent releaser cannot observe a stale
+                    // strong count > 1 and skip freeing the resource.
+                    drop(shared);
+                    None
+                }
+            }
+        };
+        if let Some(owned) = owned {
+            suballocation::DeviceAllocationContext::from(self)
+                .free_resource(owned.buffer, owned.allocation);
+        }
     }
 
     /// Rune: the device's own indirect command signatures (`LazyCommandSignatures`), which
@@ -1840,41 +1937,7 @@ impl crate::Device for super::Device {
         }
 
         let sampler_index_buffer = if !sampler_indexes.is_empty() {
-            let buffer_size = (sampler_indexes.len() * size_of::<u32>()) as u64;
-
-            let label = if let Some(label) = desc.label {
-                Cow::Owned(format!("{label} (Internal Sampler Index Buffer)"))
-            } else {
-                Cow::Borrowed("Internal Sampler Index Buffer")
-            };
-
-            let buffer_desc = crate::BufferDescriptor {
-                label: Some(&label),
-                size: buffer_size,
-                usage: wgt::BufferUses::STORAGE_READ_ONLY | wgt::BufferUses::MAP_WRITE,
-                // D3D12 backend doesn't care about the memory flags
-                memory_flags: crate::MemoryFlags::empty(),
-            };
-
-            let (buffer, allocation) =
-                suballocation::DeviceAllocationContext::from(self).create_buffer(&buffer_desc)?;
-
-            let mut mapping = ptr::null_mut::<ffi::c_void>();
-            unsafe { buffer.Map(0, None, Some(&mut mapping)) }.into_device_result("Map")?;
-
-            assert!(!mapping.is_null());
-            assert_eq!(mapping as usize % 4, 0);
-
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    sampler_indexes.as_ptr(),
-                    mapping.cast(),
-                    sampler_indexes.len(),
-                )
-            };
-
-            // The unmapping is not needed, as all memory is coherent in d3d12, but lets be nice to our address space.
-            unsafe { buffer.Unmap(0, None) };
+            let sampler_buffer = self.get_or_create_sampler_index_buffer(&sampler_indexes)?;
 
             let srv_desc = Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: Dxgi::Common::DXGI_FORMAT_UNKNOWN,
@@ -1896,27 +1959,35 @@ impl crate::Device for super::Device {
 
             unsafe {
                 self.raw
-                    .CreateShaderResourceView(&buffer, Some(&srv_desc), srv)
+                    .CreateShaderResourceView(&sampler_buffer.buffer, Some(&srv_desc), srv)
             };
 
             cpu_views.as_mut().unwrap().stage.push(srv);
 
-            Some(super::SamplerIndexBuffer { buffer, allocation })
+            Some(sampler_buffer)
         } else {
             None
         };
 
         let handle_views = match cpu_views {
             Some(inner) => {
-                let dual = unsafe {
+                let upload_res = unsafe {
                     descriptor::upload(
                         &self.raw,
                         &inner,
                         &self.shared.heap_views,
                         &desc.layout.copy_counts,
                     )
-                }?;
-                Some(dual)
+                };
+                match upload_res {
+                    Ok(dual) => Some(dual),
+                    Err(err) => {
+                        if let Some(sampler_buffer) = sampler_index_buffer {
+                            self.release_sampler_index_buffer(sampler_buffer);
+                        }
+                        return Err(err);
+                    }
+                }
             }
             None => None,
         };
@@ -1936,8 +2007,7 @@ impl crate::Device for super::Device {
         }
 
         if let Some(sampler_buffer) = group.sampler_index_buffer {
-            suballocation::DeviceAllocationContext::from(self)
-                .free_resource(sampler_buffer.buffer, sampler_buffer.allocation);
+            self.release_sampler_index_buffer(sampler_buffer);
         }
 
         self.counters.bind_groups.sub(1);
@@ -2786,5 +2856,112 @@ impl crate::Device for super::Device {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sampler_index_cache_tests {
+    use alloc::sync::Arc;
+    use crate::{Adapter as _, Device as _, Instance as _};
+
+    fn open_test_device() -> Option<(super::super::Instance, crate::OpenDevice<super::super::Api>)> {
+        let instance = unsafe {
+            super::super::Instance::init(&crate::InstanceDescriptor {
+                name: "dx12-sampler-index-cache-test",
+                flags: wgt::InstanceFlags::empty(),
+                memory_budget_thresholds: Default::default(),
+                backend_options: Default::default(),
+                telemetry: None,
+                display: None,
+            })
+        }
+        .ok()?;
+        let mut adapters = unsafe { instance.enumerate_adapters(None) };
+        if adapters.is_empty() {
+            return None;
+        }
+        let idx = adapters
+            .iter()
+            .position(|a| a.info.device_type == wgt::DeviceType::Cpu)
+            .unwrap_or(0);
+        let exposed = adapters.swap_remove(idx);
+        let open = unsafe {
+            exposed.adapter.open(
+                wgt::Features::empty(),
+                &wgt::Limits::downlevel_defaults(),
+                &wgt::MemoryHints::default(),
+            )
+        }
+        .ok()?;
+        Some((instance, open))
+    }
+
+    #[test]
+    fn sampler_index_buffers_deduplicate_and_free_on_last_release() {
+        let Some((_instance, open)) = open_test_device() else {
+            return;
+        };
+        let dev = &open.device;
+        let base_mem = dev.counters.buffer_memory.read();
+        let linear = unsafe {
+            dev.create_sampler(&crate::SamplerDescriptor {
+                label: None,
+                address_modes: [wgt::AddressMode::ClampToEdge; 3],
+                mag_filter: wgt::FilterMode::Linear,
+                min_filter: wgt::FilterMode::Linear,
+                mipmap_filter: wgt::MipmapFilterMode::Nearest,
+                lod_clamp: 0.0..32.0,
+                compare: None,
+                anisotropy_clamp: 1,
+                border_color: None,
+            })
+        }
+        .unwrap();
+        let nearest = unsafe {
+            dev.create_sampler(&crate::SamplerDescriptor {
+                label: None,
+                address_modes: [wgt::AddressMode::ClampToEdge; 3],
+                mag_filter: wgt::FilterMode::Nearest,
+                min_filter: wgt::FilterMode::Nearest,
+                mipmap_filter: wgt::MipmapFilterMode::Nearest,
+                lod_clamp: 0.0..32.0,
+                compare: None,
+                anisotropy_clamp: 1,
+                border_color: None,
+            })
+        }
+        .unwrap();
+
+        let a1 = dev.get_or_create_sampler_index_buffer(&[linear.index]).unwrap();
+        let mem_after_one = dev.counters.buffer_memory.read();
+        let a2 = dev.get_or_create_sampler_index_buffer(&[linear.index]).unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2), "identical sampler index list must reuse cached buffer");
+        assert_eq!(dev.counters.buffer_memory.read(), mem_after_one);
+        assert_eq!(dev.sampler_index_buffers.lock().len(), 1);
+
+        let b = dev
+            .get_or_create_sampler_index_buffer(&[linear.index, nearest.index])
+            .unwrap();
+        assert!(!Arc::ptr_eq(&a1, &b), "distinct sampler index list allocates its own buffer");
+        assert_eq!(dev.sampler_index_buffers.lock().len(), 2);
+
+        // Releasing one handle keeps the shared buffer live in the weak cache.
+        dev.release_sampler_index_buffer(a1);
+        assert_eq!(dev.sampler_index_buffers.lock().len(), 2);
+        let a3 = dev.get_or_create_sampler_index_buffer(&[linear.index]).unwrap();
+        assert!(Arc::ptr_eq(&a2, &a3));
+
+        // Releasing the remaining handles clears the weak cache and balances buffer_memory.
+        dev.release_sampler_index_buffer(a2);
+        dev.release_sampler_index_buffer(a3);
+        assert_eq!(dev.sampler_index_buffers.lock().len(), 1);
+        dev.release_sampler_index_buffer(b);
+        assert!(dev.sampler_index_buffers.lock().is_empty());
+        assert_eq!(dev.counters.buffer_memory.read(), base_mem);
+
+        unsafe {
+            dev.destroy_sampler(linear);
+            dev.destroy_sampler(nearest);
+        }
     }
 }
