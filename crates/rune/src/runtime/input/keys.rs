@@ -317,7 +317,8 @@ impl RuntimeCore {
             .or_else(|| self.pointer.pos.and_then(|(x, y)| self.scroll_at(x, y)).and_then(|id| self.tree.node_index.get(&id).copied()).and_then(around))
             .or_else(|| (0..self.tree.nodes.len()).find(|&i| pageable(i)));
         let Some(i) = i else { return false };
-        if !self.page_to(i, |offset, max, page| match ev.key { PageUp => offset - page, PageDown => offset + page, Home => 0.0, _ => max }) { return false; }
+        let directional = matches!(ev.key, PageUp | PageDown);
+        if !self.page_to_dyn_mode(i, crate::ScrollSource::Direct, directional, &mut |offset, max, page| match ev.key { PageUp => offset - page, PageDown => offset + page, Home => 0.0, _ => max }) { return false; }
         log_event!(self, "page {:?}", ev.key);
         true
     }
@@ -367,13 +368,16 @@ impl RuntimeCore {
     }
 
     fn page_to_dyn(&mut self, i: usize, source: crate::ScrollSource, to: &mut dyn FnMut(f64, f64, f64) -> f64) -> bool {
+        self.page_to_dyn_mode(i, source, true, to)
+    }
+    fn page_to_dyn_mode(&mut self, i: usize, source: crate::ScrollSource, directional: bool, to: &mut dyn FnMut(f64, f64, f64) -> f64) -> bool {
         self.release_hover_hold();
         self.drop_scroll_holds();
         let (id, page, stick) = (self.tree.nodes[i].id, f64::from(self.tree.nodes[i].local.h * 0.9), self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom));
+        let Some((before, max, raw)) = self.scroll.scrolls.get_mut(&id).map(|st| { st.fold_slack(); (st.offset, st.max, to(st.offset, st.max, page).clamp(0.0, st.max)) }) else { return false };
+        let snapped = self.snap_step_target(i, false, before, raw, max, (raw - before).signum(), directional && raw != before);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
-        st.fold_slack();
-        let before = st.offset;
-        st.offset = to(st.offset, st.max, page).clamp(0.0, st.max);
+        st.offset = snapped;
         st.moved();
         if (st.offset - before).abs() > 1e-6 { st.note_source(source); }
         st.land(stick);

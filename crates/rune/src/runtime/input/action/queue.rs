@@ -59,6 +59,7 @@ impl RuntimeCore {
             | Action::PointerMove(p, _)
             | Action::PointerLockMotion(p, _)
             | Action::AtBottom(p, _)
+            | Action::ScrollSnap(p, _)
             | Action::GrowthSettled(p)
             | Action::FarFromBottom(p, _)
             | Action::VisibleRows(p, _)
@@ -121,6 +122,7 @@ impl Action {
             | Action::Intersection(..)
             | Action::VisibleRows(..)
             | Action::AtBottom(..)
+            | Action::ScrollSnap(..)
             | Action::GrowthSettled(..)
             | Action::FarFromBottom(..)
             | Action::SelectionChange(..)
@@ -315,6 +317,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::Dismiss(_) | Action::ScrimWheelDismiss(_) => "a modal's dismiss",
         Action::SecondaryRepost { .. } => "a modal's secondary repost",
         Action::AtBottom(..) => "on_at_bottom",
+        Action::ScrollSnap(..) => "on_scroll_snap",
         Action::GrowthSettled(..) => "on_growth_settled",
         Action::FarFromBottom(..) => "on_far_from_bottom",
         Action::VisibleRows(..) => "on_visible_rows",
@@ -350,7 +353,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
 #[cfg(debug_assertions)]
 pub(super) fn stall_path(action: &Action) -> Option<&str> {
     match action {
-        Action::Dismiss(path) | Action::ScrimWheelDismiss(path) | Action::AtBottom(path, _) | Action::GrowthSettled(path) | Action::FarFromBottom(path, _) | Action::VisibleRows(path, _)
+        Action::Dismiss(path) | Action::ScrimWheelDismiss(path) | Action::AtBottom(path, _) | Action::ScrollSnap(path, _) | Action::GrowthSettled(path) | Action::FarFromBottom(path, _) | Action::VisibleRows(path, _)
         | Action::Layout(path, _) | Action::ScreenLayout(path, _) | Action::Focus(path, ..) | Action::FocusControl(path) => Some(path),
         _ => action_path(action),
     }

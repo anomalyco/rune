@@ -26,6 +26,7 @@ pub(in crate::runtime) enum Action {
     /// `El::on_selection_change`.
     SelectionChange(String, crate::SelectionChange),
     AtBottom(String, bool),
+    ScrollSnap(String, Option<std::rc::Rc<str>>),
     GrowthSettled(String),
     FarFromBottom(String, bool),
     VisibleRows(String, std::ops::Range<usize>),
@@ -310,6 +311,9 @@ impl RuntimeCore {
             Action::AtBottom(path, at) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_at_bottom.clone()) else { return false };
                 f(app.states(), at)
+            }
+            Action::ScrollSnap(path, key) => {
+                self.node(&path).and_then(|n| n.handlers.on_scroll_snap.clone()).is_some_and(|f| f(app.states(), key.as_deref()))
             }
             Action::GrowthSettled(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_growth_settled.clone()) else { return false };

@@ -286,12 +286,20 @@ impl RuntimeCore {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.halt(); }
                 }
                 TouchEffect::StopAcross(id) => {
-                    if let Some(st) = self.scroll.scrolls.get_mut(&id) && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_)) { st.x.motion = XMotion::Rest; }
+                    if let Some(st) = self.scroll.scrolls.get_mut(&id) && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_) | XMotion::Glide { snap: true, .. }) { st.x.motion = XMotion::Rest; }
                 }
                 TouchEffect::Fling { id, horizontal, velocity } => {
-                    let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
-                    let v = f64::from(velocity.clamp(-8000.0, 8000.0));
-                    if horizontal { st.x.set_coast(st.x.toward(v) as f32) } else { st.mode = st.mode.to_momentum(-v as f32) }
+                    let clamped = f64::from(velocity.clamp(-8000.0, 8000.0));
+                    let Some(offset_vel) = self.scroll.scrolls.get(&id).map(|st| {
+                        if horizontal { st.x.toward(clamped) as f32 } else { -clamped as f32 }
+                    }) else { continue };
+                    if self.start_snap_fling(id, horizontal, offset_vel) {
+                        *self.pointer.touch_scroll_mut() = None;
+                        continue;
+                    }
+                    if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                        if horizontal { st.x.set_coast(offset_vel) } else { st.mode = st.mode.to_momentum(offset_vel) }
+                    }
                 }
                 TouchEffect::Pan { id, origin, horizontal, d } => {
                     let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };

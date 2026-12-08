@@ -91,7 +91,7 @@ pub use handlers::{
     LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
     PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
-    PointerEvent, PointerHandler, PointerPress, RotateHandler, ScrollBoolHandler,
+    PointerEvent, PointerHandler, PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler,
     SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
     TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
@@ -112,8 +112,8 @@ pub use rune_motion::Cycle;
 pub use scroll::DragAutoScroll;
 pub(crate) use scroll::FadeStyle;
 pub use scroll::ScrollFade;
-pub use scroll::ScrollSpec;
-pub(crate) use scroll::{AtBottomFn, ScrollAxes, ScrollEdges, VisibleRowsFn};
+pub use scroll::{ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
+pub(crate) use scroll::{AtBottomFn, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsFn};
 pub(crate) use selection_scope::{apply_selection_off, selection_off};
 pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::ElementShader;

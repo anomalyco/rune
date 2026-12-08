@@ -598,7 +598,7 @@ impl RuntimeCore {
         // go, a tilt, a second device), so it picks afresh rather than being dropped.
         let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, false, start) else { return };
         if horizontal {
-            if dx != 0.0 { self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, start); }
+            if dx != 0.0 { self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, phased, start); }
         } else if dy != 0.0 {
             if ev.notch {
                 self.wheel_notch(x, y, dy, ev.mods, phased, start)
@@ -664,6 +664,7 @@ impl RuntimeCore {
     fn finish_wheel(&mut self, cancelled: bool) {
         let now = self.now_clock();
         self.scroll.wheel_ended_at(now, cancelled);
+        self.finish_phased_wheel_snaps();
         if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
             if cancelled { self.trackpad_lost(); } else { self.trackpad_ended(now); }
         }
@@ -673,6 +674,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn wheel_lost(&mut self) {
         let pending = self.wheel_pending();
         self.scroll.wheel_lost(pending);
+        self.finish_phased_wheel_snaps();
         self.trackpad_lost();
     }
 
@@ -680,7 +682,7 @@ impl RuntimeCore {
     /// `dx` points: 1:1, or for whole notches of a wheel eased there as the vertical axis does
     /// (`Self::wheel_notch`).
     #[allow(clippy::too_many_arguments)]
-    fn wheel_x(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, notch: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
+    fn wheel_x(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, notch: bool, momentum: bool, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         let latched = match self.scroll.wheel_lock.owner_of(gesture) { Some(WheelOwner::Horizontal(id)) => Some(*id), _ => None }.filter(|id| {
             self.tree.node_index.get(id).is_some_and(|&i| self.is_scroll_viewport(i, true))
         });
@@ -703,7 +705,10 @@ impl RuntimeCore {
             let easing = matches!(st.x.motion, XMotion::Wheel(_));
             let mut curve = match st.x.motion { XMotion::Wheel(c) => c, _ => scroll_wheel::WheelEase::still(st.x.offset, curve_cfg) };
             curve.follow(st.x.offset);
-            let to = (curve.target() + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
+            let (base, delta, max) = (curve.target(), st.x.toward(f64::from(dx)), st.x.max);
+            let raw_to = (base + delta).clamp(0.0, max);
+            let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| self.snap_step_target(vi, true, base, raw_to, max, delta.signum(), delta != 0.0));
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.release_hover_hold(); self.dismiss_help_on_scroll(); return; };
             let moved = curve.retarget_with(to, scale, curve_cfg);
             if moved {
                 st.x.motion = XMotion::Wheel(curve);
@@ -721,13 +726,15 @@ impl RuntimeCore {
             }
             return;
         }
-        st.x.offset = (st.x.offset + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
+        let delta = st.x.toward(f64::from(dx));
+        st.x.offset = (st.x.offset + delta).clamp(0.0, st.x.max);
         st.x.motion = XMotion::Rest;
         st.moved();
         let moved = st.x.offset != before;
         if moved {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
         }
+        self.note_wheel_direct_snap(id, true, before, delta, phased);
         self.release_hover_hold();
         self.dismiss_help_on_scroll();
         log_event!(self, "wheel-x {dx:.1}");
@@ -747,8 +754,8 @@ impl RuntimeCore {
         self.release_hover_hold();
         self.dismiss_help_on_scroll();
         let Some(id) = self.scroll_at_axis(x, y, true) else { return };
-        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-            st.x.motion = XMotion::Momentum(st.x.toward(f64::from(vx)) as f32);
+        if let Some(v) = self.scroll.scrolls.get(&id).map(|st| st.x.toward(f64::from(vx)) as f32) {
+            if !self.start_snap_fling(id, true, v) && let Some(st) = self.scroll.scrolls.get_mut(&id) { st.x.motion = XMotion::Momentum(v); }
             log_event!(self, "fling-x {vx:.0}");
             if vx != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
         }

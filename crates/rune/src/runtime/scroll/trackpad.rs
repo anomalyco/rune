@@ -588,6 +588,7 @@ impl RuntimeCore {
                     }
                 }
                 *self.pointer.touch_scroll_mut() = None;
+                self.snap_at_rest(id, horizontal);
             }
         }
     }
@@ -623,6 +624,7 @@ impl RuntimeCore {
     fn trackpad_end_pan(&mut self, id: NodeId, horizontal: bool, velocity: f32) {
         if self.reduced_motion || self.settled {
             self.interrupt_scroll_coast(Some((id, horizontal)));
+            self.snap_at_rest(id, horizontal);
             return;
         }
         let overscrolled = self.scroll.scrolls.get(&id).is_some_and(|st| {
@@ -646,6 +648,7 @@ impl RuntimeCore {
             if self.pointer.touch_scroll().is_some_and(|t| t.id() == id && t.horizontal() == horizontal) {
                 *self.pointer.touch_scroll_mut() = None;
             }
+            self.snap_at_rest(id, horizontal);
             return;
         }
         self.touch_scroll_end(Some(id), velocity);

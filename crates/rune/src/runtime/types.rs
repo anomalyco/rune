@@ -86,6 +86,8 @@ pub(crate) struct NodeCold {
     /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
     /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
     pub(super) stick_bottom_stop: Option<(Rc<str>, f32)>,
+    /// Cold CSS Scroll Snap viewport and/or item spec (`El::scroll_snap_*`, `scroll_padding*`).
+    pub(super) scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
     /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
     pub(super) sticky: Option<Box<crate::el::Sticky>>,
     pub(super) growth: Option<Box<GrowthSpec>>,
@@ -157,6 +159,7 @@ impl crate::cold::Empty for NodeCold {
         scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false, drag_auto_scroll: None },
         wheel_scrolls: None,
         stick_bottom_stop: None,
+        scroll_snap: None,
         sticky: None,
         growth: None,
         glide: None,
@@ -453,6 +456,8 @@ pub(super) enum GlideTo {
     /// The end a growth stack shrinks to under a reader who scrolled up (`ease_to_shrunk_end`),
     /// retargeted as its rows move.
     ShrunkEnd(f64),
+    /// Analytic fling/release settle glide onto a CSS Scroll Snap target (`runtime/scroll/snap.rs`).
+    Snap(f64),
 }
 
 impl GlideTo {
@@ -460,7 +465,7 @@ impl GlideTo {
     pub(super) fn offset(self) -> Option<f64> {
         match self {
             GlideTo::Bottom => None,
-            GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) => Some(to),
+            GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to) => Some(to),
         }
     }
 }
@@ -503,6 +508,8 @@ pub(crate) struct ScrollState {
     pub(super) nudge: scroll_nudge::Nudge,
     /// One-shot per-key disarm state for `El::stick_bottom_stop_at` (`runtime/scroll/stop.rs`).
     pub(super) stop: super::scroll::stop::StopState,
+    /// Retained CSS Scroll Snap target and settle-report state (`runtime/scroll/snap.rs`).
+    pub(super) snap: super::scroll::snap::SnapState,
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.
@@ -515,7 +522,7 @@ pub(super) enum XMotion {
     Momentum(f32),
     /// Gliding on a spring (`ScrollState::glide_spring`) at `v` points a second to `aim`
     /// (`Tx::scroll_to` / `Tx::scroll_to_with_hand`).
-    Glide { v: f32, aim: f64, direct: bool },
+    Glide { v: f32, aim: f64, direct: bool, snap: bool },
     /// Easing to where a notched mouse wheel sent it (`runtime/scroll/wheel.rs`).
     Wheel(scroll_wheel::WheelEase),
 }

@@ -232,16 +232,25 @@ impl RuntimeCore {
         }
         let mut restored = Vec::with_capacity(targets.len());
         for t in targets {
+            let snap_end = (!t.sticky).then(|| self.tree.node_index.get(&t.id).copied()).flatten()
+                .filter(|&vi| self.snap_axis_active(vi, false))
+                .map(|vi| {
+                    let max = self.scroll.scrolls.get(&t.id).map_or(0.0, |st| st.max);
+                    self.snap_offset_target(vi, false, max, max)
+                });
             let Some(st) = self.scroll.scrolls.get_mut(&t.id) else { continue };
+            let end = snap_end.unwrap_or(st.max);
+            let needs_glide = if snap_end.is_some() { (end - t.start).abs() > 0.5 } else { st.max - t.start > 0.5 };
             // A settled frame (a window showing or uncovering) lands at the end.
-            if t.animated && !self.reduced_motion && !self.settled && st.max - t.start > 0.5 {
-                st.offset = t.start.max(st.max - GLIDE_REACH * t.view_h);
+            if t.animated && !self.reduced_motion && !self.settled && needs_glide {
+                st.offset = t.start.clamp(end - GLIDE_REACH * t.view_h, end + GLIDE_REACH * t.view_h);
                 if (st.offset - t.start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                st.mode = st.mode.to_glide(t.glide.unwrap_or(0.0), GlideTo::Bottom);
+                let aim = snap_end.map_or(GlideTo::Bottom, GlideTo::Offset);
+                st.mode = st.mode.to_glide(t.glide.unwrap_or(0.0), aim);
                 st.spring = None;
             } else {
-                if (st.max - t.start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                st.offset = st.max;
+                if (end - t.start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                st.offset = end;
                 if t.sticky { st.pin() } else { st.mode = st.mode.to_rest() }
             }
             restored.push((t.id, t.prev_disarmed));
