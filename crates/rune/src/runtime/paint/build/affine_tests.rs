@@ -171,10 +171,9 @@ fn negative_scale_xy_mirrors_hit_testing_and_local_coordinates() {
 #[test]
 fn skew_xy_hit_testing_follows_parallelogram_corners() {
     // tan(atan(1.0)) = 1.0: (x, y) -> (x + (y - py), y) about centre (100, 100).
-    let angle = 1.0_f32.atan();
     let mut rt = Runtime::new(
-        (),
-        |(), _: &mut Cx<()>| {
+        1.0_f32.atan(),
+        |&angle, _: &mut Cx<f32>| {
             el().size(300.0, 200.0).child(
                 el().key("skew")
                     .absolute(80.0, 80.0)
@@ -289,8 +288,8 @@ fn singular_and_near_singular_matrices_return_no_hit_empty_bounds_and_no_nan() {
     ];
     for &(label, apply) in cases {
         let mut rt = Runtime::new(
-            (),
-            move |(), _: &mut Cx<()>| {
+            apply,
+            |&apply, _: &mut Cx<fn(El) -> El>| {
                 el().size(200.0, 200.0).child(
                     apply(
                         el().key("s")
