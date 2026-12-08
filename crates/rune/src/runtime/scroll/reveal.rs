@@ -141,6 +141,52 @@ pub(in crate::runtime) fn place(center: bool, offset: f64, top: f64, height: f64
 }
 
 impl RuntimeCore {
+    /// Intersects a vertical screen span `[start, end]` (in view points) with the host's
+    /// unobstructed visual viewport (`visual_viewport_y`, else `0..viewport.1 - keyboard_inset`
+    /// converted to view points). Returns `(start, end)` unchanged when no inset is active, any
+    /// bound is non-finite, or the intersection is empty (for example when the soft keyboard
+    /// covers the entire viewport).
+    pub(in crate::runtime) fn clip_visible_y(&self, start: f64, end: f64) -> (f64, f64) {
+        if !start.is_finite() || !end.is_finite() {
+            return (start, end);
+        }
+        let zoom = f64::from(self.host.zoom().max(1e-3));
+        let band = self.host.visual_viewport_y
+            .map(|(top, bottom)| (f64::from(top) / zoom, f64::from(bottom) / zoom))
+            .or_else(|| {
+                let kb = f64::from(self.host.keyboard_inset());
+                (kb > 0.0).then(|| (0.0, (f64::from(self.viewport.1) - kb / zoom).max(0.0)))
+            });
+        let Some((vis_top, vis_bottom)) = band else { return (start, end) };
+        if !vis_top.is_finite() || !vis_bottom.is_finite() {
+            return (start, end);
+        }
+        let clipped_start = start.max(vis_top);
+        let clipped_end = end.min(vis_bottom);
+        if clipped_end > clipped_start {
+            (clipped_start, clipped_end)
+        } else {
+            (start, end)
+        }
+    }
+
+    /// Returns `(top_inset, visible_height)` in view points for a scroll viewport spanning
+    /// `[start, start + height)` after intersecting with [`Self::clip_visible_y`]. Returns
+    /// `(0.0, height)` untouched when no clipping applies, any input is non-finite/non-positive,
+    /// or the intersection is empty.
+    pub(in crate::runtime) fn visible_viewport_band(&self, start: f64, height: f64) -> (f64, f64) {
+        if !start.is_finite() || !height.is_finite() || height <= 0.0 {
+            return (0.0, height);
+        }
+        let end = start + height;
+        let (vis_start, vis_end) = self.clip_visible_y(start, end);
+        if vis_start == start && vis_end == end {
+            (0.0, height)
+        } else {
+            (vis_start - start, vis_end - vis_start)
+        }
+    }
+
     /// Scrolls so row or highlight `r.key` shows, or sits centred when `r.center`. A virtual row
     /// placed by estimates may measure differently once mounted, along with the rows around it,
     /// so this places it again from what the commit measured until it stays put. Those commits
@@ -224,11 +270,20 @@ impl RuntimeCore {
         let Some((path, top, height, viewport, laid_top, laid_h, laid_end)) = geometry else { return (false, None) };
         // Stuck headers cover the viewport's top: land the row below them.
         let Some(cover) = self.stuck_cover_for(&path, scope, key, highlight) else { return (false, None) };
-        let (top, height) = (top - cover, height + cover);
-        let (laid_top, laid_h) = (laid_top - cover, laid_h + cover);
         let margin = self.node(&path).map_or(0.0, |n| f64::from(n.scroll_edges.margin));
         let Some(&id) = self.tree.path_ids.get(&path) else { return (false, None) };
         let Some(&s_idx) = self.tree.node_index.get(&id) else { return (false, None) };
+        // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
+        // so soft keyboards and shifted visual viewports do not obscure revealed targets.
+        let vp_start = f64::from(
+            scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, s_idx)
+                .fold(self.tree.nodes[s_idx].target[1], |p, o| p - o[1]),
+        );
+        let (top_inset, vis_viewport) = self.visible_viewport_band(vp_start, viewport);
+        let vis_cover = (cover - top_inset).max(0.0);
+        let top_shift = top_inset + vis_cover;
+        let (top, height) = (top - top_shift, height + vis_cover);
+        let (laid_top, laid_h) = (laid_top - top_shift, laid_h + vis_cover);
         let stick = self.tree.nodes[s_idx].scroll.is_some_and(|s| s.stick_bottom);
         let detach = stick && released.contains(&id);
         let max = self.scroll_overflow(s_idx).max(0.0);
@@ -241,7 +296,7 @@ impl RuntimeCore {
         // Only test visibility on the initial mounted placement so an unmounted row temporarily
         // brought into view on pass 0 is still centred on its measured highlight in pass 1.
         if r.unless_visible && first && !estimated {
-            let reveal_to = scroll_edge::reveal(scroll.offset, top, height, viewport, margin).clamp(0.0, scroll.max);
+            let reveal_to = scroll_edge::reveal(scroll.offset, top, height, vis_viewport, margin).clamp(0.0, scroll.max);
             if (reveal_to - scroll.offset).abs() <= 0.5 {
                 if detach { scroll.release_pin(); }
                 self.scroll.requests.step(requests::Event::Stop { viewport: &path });
@@ -249,9 +304,9 @@ impl RuntimeCore {
             }
         }
         if first && !detach { scroll.let_down = false; }
-        let offset = place(center, scroll.offset, top, height, viewport, margin).clamp(0.0, scroll.max);
+        let offset = place(center, scroll.offset, top, height, vis_viewport, margin).clamp(0.0, scroll.max);
         let laid_max = (laid_end - viewport).max(0.0);
-        let laid_to = place(center, scroll.offset, laid_top, laid_h, viewport, margin).clamp(0.0, laid_max);
+        let laid_to = place(center, scroll.offset, laid_top, laid_h, vis_viewport, margin).clamp(0.0, laid_max);
         let at_end = !detach && stick && (scroll.pinned() || offset >= scroll.max - 0.5) && laid_to >= laid_max - 0.5;
         let effects = self.scroll.requests.step(requests::Event::Place { first, scope, key, highlight,
             viewport: &path, center, detach, at_end, from: scroll.offset, to: offset });
