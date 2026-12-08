@@ -137,7 +137,7 @@ fn virtual_group_view(s: &VirtualGroup, cx: &mut Cx<VirtualGroup>) -> El {
         .child(
             col().key("vp").w_full().h(VP_H).scroll(crate::ScrollSpec { stick_bottom: false })
                 .child(
-                    col().key("rows").w_full().role("list").focus_group().virtual_rows(
+                    col().key("rows").w_full().role("list").focus_group().growth(crate::GrowthSpec::default()).virtual_rows(
                         BANDS,
                         BAND_H,
                         |_: &VirtualGroup, b| std::borrow::Cow::Owned(format!("band-{b}")),
@@ -335,12 +335,12 @@ fn on_focus_change_redirect_and_scroll_override_suppress_stale_reveal() {
         seen: usize,
     }
 
-    fn view(s: &RedirectState, _: &mut Cx<RedirectState>) -> El {
+    fn view(_s: &RedirectState, _: &mut Cx<RedirectState>) -> El {
         col().size(300.0, 480.0)
             .child(el().key("before").focusable(true).size(80.0, 20.0))
             .child(
                 col().key("vp").w_full().h(VP_H).scroll(crate::ScrollSpec { stick_bottom: false })
-                    .child(col().key("rows").w_full().virtual_rows(
+                    .child(col().key("rows").w_full().growth(crate::GrowthSpec::default()).virtual_rows(
                         BANDS,
                         BAND_H,
                         |_: &RedirectState, b| std::borrow::Cow::Owned(format!("band-{b}")),
