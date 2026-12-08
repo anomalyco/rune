@@ -158,15 +158,13 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
 
     fn build_list(&self, list: PopupListCore, k: &Kit) -> El {
         let (choose_access, choose) = (self.access.clone(), self.choose.clone());
-        let handlers: PopupHandlers<S> = PopupHandlers {
-            on_choose: Some(Rc::new(move |s: &mut S, id: &str, tx: &mut Tx| {
-                choose_access(s).close();
-                if let Some(choose) = &choose {
-                    choose(s, id, tx);
-                }
-            })),
-            ..PopupHandlers::default()
-        };
+        let mut handlers = PopupHandlers::<S>::default();
+        handlers.on_choose = Some(Rc::new(move |s: &mut S, id: &str, tx: &mut Tx| {
+            choose_access(s).close();
+            if let Some(choose) = &choose {
+                choose(s, id, tx);
+            }
+        }));
         list.build_list(k, &handlers)
     }
 }
