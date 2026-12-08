@@ -69,6 +69,18 @@ pub struct CheckArgs {
     pub cargo_args: Vec<String>,
 }
 
+/// Options for `rune pins sync`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncArgs {
+    pub manifest_path: Option<PathBuf>,
+    pub rev: Option<String>,
+    pub rune_manifest: Option<PathBuf>,
+    pub from_peer: Option<PathBuf>,
+    pub peer_rev: Option<String>,
+    pub dry_run: bool,
+    pub no_lock: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorArgs {
     pub manifest_path: Option<PathBuf>,
@@ -137,6 +149,7 @@ pub enum Command {
     New(NewArgs),
     Dev(DevArgs),
     Check(CheckArgs),
+    PinsSync(SyncArgs),
     Doctor(DoctorArgs),
     Preview(PreviewArgs),
     Capture(CaptureCommand),
@@ -171,6 +184,7 @@ pub fn parse(argv: &[String]) -> Result<Command, CliError> {
         "new" => parse_new(&slice[1..]),
         "dev" => parse_dev(&slice[1..]),
         "check" => parse_check(&slice[1..]),
+        "pins" => parse_pins(&slice[1..]),
         "doctor" => parse_doctor(&slice[1..]),
         "preview" => crate::preview::parse_preview(&slice[1..]),
         "capture" => parse_capture(&slice[1..]),
@@ -440,6 +454,88 @@ fn parse_check(args: &[String]) -> Result<Command, CliError> {
     }
 
     Ok(Command::Check(opts))
+}
+
+fn parse_pins(args: &[String]) -> Result<Command, CliError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Ok(Command::Help(Some("pins".to_string())));
+    };
+    match sub {
+        "-h" | "--help" => Ok(Command::Help(Some("pins".to_string()))),
+        "sync" => parse_sync(&args[1..]),
+        "check" => match parse_check(&args[1..])? {
+            Command::Check(mut opts) => {
+                opts.pins_only = true;
+                Ok(Command::Check(opts))
+            }
+            other => Ok(other),
+        },
+        other => Err(CliError::usage(format!(
+            "unknown `rune pins` subcommand '{other}'; expected `sync` or `check`"
+        ))),
+    }
+}
+
+fn parse_sync(args: &[String]) -> Result<Command, CliError> {
+    let mut opts = SyncArgs {
+        manifest_path: None,
+        rev: None,
+        rune_manifest: None,
+        from_peer: None,
+        peer_rev: None,
+        dry_run: false,
+        no_lock: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(Some("pins".to_string()))),
+            "--manifest-path" => {
+                let v = value_or_next(args, &mut i, "--manifest-path", inline)?;
+                opts.manifest_path = Some(PathBuf::from(v));
+            }
+            "--rev" => {
+                let v = value_or_next(args, &mut i, "--rev", inline)?;
+                opts.rev = Some(v.to_string());
+            }
+            "--rune-manifest" => {
+                let v = value_or_next(args, &mut i, "--rune-manifest", inline)?;
+                opts.rune_manifest = Some(PathBuf::from(v));
+            }
+            "--from-peer" => {
+                let v = value_or_next(args, &mut i, "--from-peer", inline)?;
+                opts.from_peer = Some(PathBuf::from(v));
+            }
+            "--peer-rev" => {
+                let v = value_or_next(args, &mut i, "--peer-rev", inline)?;
+                opts.peer_rev = Some(v.to_string());
+            }
+            "--dry-run" => opts.dry_run = true,
+            "--no-lock" => opts.no_lock = true,
+            other => {
+                return Err(CliError::usage(format!(
+                    "unknown argument for `rune pins sync`: {other}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    if opts.rev.is_some() && opts.from_peer.is_some() {
+        return Err(CliError::usage(
+            "--rev and --from-peer both choose a target revision; pass only one",
+        ));
+    }
+    if opts.peer_rev.is_some() && opts.from_peer.is_none() {
+        return Err(CliError::usage(
+            "--peer-rev names a revision for the peer repository and requires --from-peer",
+        ));
+    }
+
+    Ok(Command::PinsSync(opts))
 }
 
 fn parse_doctor(args: &[String]) -> Result<Command, CliError> {
@@ -742,7 +838,42 @@ Notes:
   --validate-only), 3 missing external effects, 4 diverged, 5 no actual revisions supplied.
 ",
         Some("inspect") => crate::inspect::INSPECT_HELP,
+        Some("pins") => "Keep a downstream app's Rune pin, [patch.crates-io] entries, and Cargo.lock in step.
 
+Usage:
+  rune pins sync [options]
+  rune pins check [options]
+
+`rune pins sync` rewrites every workspace member's `anomalyco/rune` git dependency (and Rune git
+entries in any `[patch.*]` table) to one 40-character commit and the canonical
+https://github.com/anomalyco/rune URL, upserts Rune's required `[patch.crates-io]` entries
+(removing stale Rune patches and leaving app-owned patches alone), writes `.rune-pin.json` beside
+the workspace `Cargo.toml`, and refreshes `Cargo.lock` with `cargo metadata`. Members come from
+`cargo metadata --no-deps`, so glob members, `exclude`, and unlisted path-dependency members all
+count. It fails when no member pins anomalyco/rune by git (a mirror or path dependency).
+
+`rune pins check` is an alias for `rune check --pins-only`.
+
+sync options:
+  --manifest-path <Cargo.toml>  Any app/workspace member manifest (auto-detected by default)
+  --rev <sha>                   Target 40-character anomalyco/rune commit
+  --rune-manifest <Cargo.toml>  Local Rune checkout's root Cargo.toml for required patches
+                                (read at the target rev) and, without --rev, the target rev
+  --from-peer <path>            Peer workspace or Cargo.toml to copy the Rune rev from
+  --peer-rev <sha>              Also set that peer repository's own git rev (requires --from-peer)
+  --dry-run                     Report changes without writing manifests, pins, or the lockfile
+  --no-lock                     Skip refreshing Cargo.lock
+  -h, --help                    Show this help message
+
+check options:
+  Same as `rune check` (--manifest-path, --lock, --rune-manifest, --wasm-bindgen-cli).
+
+Resolution:
+  --rune-manifest without --rev pins that checkout's HEAD, or the newest anomalyco/rune dev
+  commit beneath it when HEAD holds unpushed work. With neither, `refs/heads/dev` is resolved
+  from anomalyco/rune via `git ls-remote`. Without --rune-manifest, required patches are read
+  from the Rune root Cargo.toml at the target rev (a shallow, blob-filtered fetch).
+",
         Some("doctor") => "Inspect local toolchain, `dx` hot-reload readiness, and current project configuration.
 
 Usage:
@@ -762,6 +893,7 @@ Commands:
   new <path>   Create a new Rune application with pinned dependencies and hot reload wired in
   dev          Run the app with guarded hot patching (or automatic watch-and-restart fallback)
   check        Verify Rune git/[patch.crates-io] pins and run `cargo check`
+  pins         Sync Rune git revs, [patch.crates-io], and .rune-pin.json, or check pins only
   doctor       Check Rust toolchain, `dx` 0.7.10 status, platform libraries, and project config
   preview      Build or verify an offline static-first story preview bundle
   capture      Inspect, diff, or save privacy-safe observed .runecap diagnostic bundles
