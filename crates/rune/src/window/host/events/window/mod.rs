@@ -134,6 +134,11 @@ impl Host {
         }
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }) { self.sync_origin(); }
         if self.drops_promoted_touch(&event) { return; }
+        if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. })
+            && let Some(l) = &self.win
+        {
+            host_events::reset_dead_keys_on_pointer_press(&l.window, &mut self.ime, self.app.rt().has_focus());
+        }
         match event {
             WindowEvent::Moved(_) => self.on_moved(event_loop),
             WindowEvent::Resized(size) => self.on_resized(event_loop, size),

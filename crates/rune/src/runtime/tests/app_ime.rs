@@ -585,6 +585,226 @@ fn a_clause_ending_at_the_apps_line_break_spans_its_line() {
     assert_eq!(rt.ime_area, Some([10.0, 5.0, 36.0, 20.0]), "under the clause, to its line's end");
 }
 
+#[test]
+fn mouse_down_in_same_app_ime_editor_commits_preedit_before_press_and_sets_reset() {
+    #[derive(Default)]
+    struct Terminal {
+        log: Vec<String>,
+    }
+    fn term_view(_: &Terminal, _: &mut Cx<Terminal>) -> El {
+        el().key("term")
+            .size(240.0, 120.0)
+            .focusable(true)
+            .press_on_down()
+            .on_press(|s: &mut Terminal| s.log.push("press".into()))
+            .child(el().key("caret").absolute(20.0, 20.0).size(2.0, 18.0).ime_cursor())
+    }
+    let mut rt = Runtime::new(Terminal::default(), term_view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.hooks.on_ime = Some(|s, ev, _| { s.log.push(format!("{ev:?}")); true });
+    rt.on_key = Some(|s, ev, _| { s.log.push(format!("key:{:?}", ev.key)); true });
+    rt.frame(0.0);
+
+    let (tx, ty) = rt.find("term").unwrap();
+    // Focus the custom terminal once so subsequent clicks inside it do not move focus.
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.0);
+    let focus_gen_before = rt.core().focus_gen();
+    rt.core_mut().edit.ime_reset = false;
+    rt.state.log.clear();
+
+    // 1. Active App::on_ime preedit + primary mouse-down in the same terminal (no focus move):
+    //    commits preedit ahead of on_press, requests host IME reset, and unblocks Enter/Escape.
+    rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.core().edit.app_ime_composing());
+    assert!(!rt.core().edit.ime_reset);
+
+    rt.pointer_down(tx + 12.0, ty + 4.0);
+    rt.pointer_up(tx + 12.0, ty + 4.0);
+    rt.frame(0.0);
+    assert_eq!(rt.core().focus_gen(), focus_gen_before, "click inside same editor must not move focus");
+    assert!(!rt.core().edit.app_ime_composing(), "mouse-down must finish AppComposition");
+    assert!(rt.core().edit.ime_reset, "finishing App::on_ime preedit must set ime_reset for the host");
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.log,
+        [
+            r#"Preedit("か", Some((0, 3)), [])"#,
+            r#"Commit("か")"#,
+            "press",
+            "key:Enter",
+        ]
+    );
+
+    // 2. Same-turn queued Preedit followed immediately by pointer_down (no intervening frame).
+    rt.core_mut().edit.ime_reset = false;
+    rt.state.log.clear();
+    rt.ime(Ime::Preedit("ね".into(), Some((0, 3)), Vec::new()));
+    rt.pointer_down(tx + 4.0, ty + 4.0);
+    rt.pointer_up(tx + 4.0, ty + 4.0);
+    rt.frame(0.0);
+    assert!(!rt.core().edit.app_ime_composing());
+    assert!(rt.core().edit.ime_reset);
+    assert_eq!(
+        rt.state.log,
+        [
+            r#"Preedit("ね", Some((0, 3)), [])"#,
+            r#"Commit("ね")"#,
+            "press",
+        ]
+    );
+
+    // 3. Same-turn Preedit + Commit + pointer_down (e.g. macOS WinitView flushing marked text
+    //    before MouseInput) must not double-commit or request a spurious ime_reset.
+    rt.core_mut().edit.ime_reset = false;
+    rt.state.log.clear();
+    rt.ime(Ime::Preedit("ほ".into(), Some((0, 3)), Vec::new()));
+    rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
+    rt.ime(Ime::Commit("帆".into()));
+    rt.pointer_down(tx + 6.0, ty + 4.0);
+    rt.pointer_up(tx + 6.0, ty + 4.0);
+    rt.frame(0.0);
+    assert!(!rt.core().edit.ime_reset, "already-committed preedit must not request redundant reset");
+    assert_eq!(
+        rt.state.log,
+        [
+            r#"Preedit("ほ", Some((0, 3)), [])"#,
+            r#"Preedit("", None, [])"#,
+            r#"Commit("帆")"#,
+            "press",
+        ]
+    );
+
+    // 4. Idle click with no active composition emits no Commit and leaves ime_reset clear.
+    rt.state.log.clear();
+    rt.pointer_down(tx + 8.0, ty + 4.0);
+    rt.pointer_up(tx + 8.0, ty + 4.0);
+    rt.frame(0.0);
+    assert!(!rt.core().edit.ime_reset);
+    assert_eq!(rt.state.log, ["press"]);
+}
+
+#[test]
+fn right_click_middle_click_and_preserve_focus_finish_app_and_field_compositions() {
+    #[derive(Default)]
+    struct Page {
+        field: TextEdit,
+        log: Vec<String>,
+        keep_clicks: usize,
+    }
+    fn page_view(s: &Page, _: &mut Cx<Page>) -> El {
+        col().size(320.0, 220.0).children([
+            text_input(&s.field, TextStyle::new(14.0, 400.0))
+                .key("field")
+                .size(200.0, 36.0)
+                .on_edit(|s: &mut Page| &mut s.field),
+            el().key("keep")
+                .size(120.0, 36.0)
+                .preserve_focus_on_press(true)
+                .on_press(|s: &mut Page| s.keep_clicks += 1),
+            el().key("editor")
+                .size(200.0, 60.0)
+                .hit()
+                .child(el().key("caret").absolute(12.0, 12.0).size(2.0, 18.0).ime_cursor()),
+        ])
+    }
+    let mut rt = Runtime::new(Page::default(), page_view, (320.0, 220.0), Env::new(true, 1.0));
+    rt.hooks.on_ime = Some(|s, ev, _| { s.log.push(format!("{ev:?}")); true });
+    rt.frame(0.0);
+
+    let (fx, fy) = rt.find("field").unwrap();
+    let (kx, ky) = rt.find("keep").unwrap();
+    let (ex, ey) = rt.find("editor").unwrap();
+
+    // Right-click inside custom App::on_ime editor commits preedit and sets ime_reset.
+    rt.ime(Ime::Preedit("あ".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.0);
+    rt.core_mut().edit.ime_reset = false;
+    rt.secondary_down(ex, ey);
+    rt.secondary_up(ex, ey);
+    rt.frame(0.0);
+    assert!(!rt.core().edit.app_ime_composing());
+    assert!(rt.core().edit.ime_reset);
+    assert_eq!(rt.state.log.last().map(String::as_str), Some(r#"Commit("あ")"#));
+
+    // Middle-click inside custom App::on_ime editor commits preedit and sets ime_reset.
+    rt.ime(Ime::Preedit("い".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.0);
+    rt.core_mut().edit.ime_reset = false;
+    rt.button_down(ex, ey, crate::PointerButton::Middle);
+    rt.button_up(ex, ey, crate::PointerButton::Middle);
+    rt.frame(0.0);
+    assert!(!rt.core().edit.app_ime_composing());
+    assert!(rt.core().edit.ime_reset);
+    assert_eq!(rt.state.log.last().map(String::as_str), Some(r#"Commit("い")"#));
+
+    // Clicking a preserve_focus_on_press button finishes App::on_ime preedit.
+    rt.ime(Ime::Preedit("う".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.0);
+    rt.core_mut().edit.ime_reset = false;
+    rt.pointer_down(kx, ky);
+    rt.pointer_up(kx, ky);
+    rt.frame(0.0);
+    assert!(!rt.core().edit.app_ime_composing());
+    assert!(rt.core().edit.ime_reset);
+    assert_eq!(rt.state.keep_clicks, 1);
+    assert_eq!(rt.state.log.last().map(String::as_str), Some(r#"Commit("う")"#));
+
+    // Clicking empty space below the children finishes App::on_ime preedit.
+    rt.ime(Ime::Preedit("え".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.0);
+    rt.core_mut().edit.ime_reset = false;
+    rt.pointer_down(300.0, 205.0);
+    rt.pointer_up(300.0, 205.0);
+    rt.frame(0.0);
+    assert!(!rt.core().edit.app_ime_composing());
+    assert!(rt.core().edit.ime_reset);
+    assert_eq!(rt.state.log.last().map(String::as_str), Some(r#"Commit("え")"#));
+
+    // Built-in text_input: right-click, middle-click, and preserve_focus_on_press all commit
+    // preedit and request ime_reset while keeping field focus on preserve_focus_on_press.
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.0);
+    assert!(rt.state.field.focused);
+
+    rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.0);
+    rt.core_mut().edit.ime_reset = false;
+    rt.secondary_down(fx, fy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.field.preedit(), None, "right mouse-down itself commits field preedit");
+    assert_eq!(rt.state.field.text, "か");
+    assert!(rt.core().edit.ime_reset);
+    // Release off the field so no fallback context menu modal interferes with the next step.
+    rt.secondary_up(300.0, 205.0);
+    rt.frame(0.0);
+
+    rt.ime(Ime::Preedit("き".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.0);
+    rt.core_mut().edit.ime_reset = false;
+    rt.pointer_down(kx, ky);
+    rt.pointer_up(kx, ky);
+    rt.frame(0.0);
+    assert!(rt.state.field.focused, "preserve_focus_on_press keeps the field focused");
+    assert_eq!(rt.state.field.preedit(), None);
+    assert_eq!(rt.state.field.text, "かき");
+    assert!(rt.core().edit.ime_reset);
+    assert_eq!(rt.state.keep_clicks, 2);
+
+    rt.ime(Ime::Preedit("く".into(), Some((0, 3)), Vec::new()));
+    rt.frame(0.0);
+    rt.core_mut().edit.ime_reset = false;
+    rt.button_down(ex, ey, crate::PointerButton::Middle);
+    rt.button_up(ex, ey, crate::PointerButton::Middle);
+    rt.frame(0.0);
+    assert_eq!(rt.state.field.preedit(), None);
+    assert_eq!(rt.state.field.text, "かきく");
+    assert!(rt.core().edit.ime_reset);
+}
+
 /// A double-click's word as selected: on Windows with the space after it (`selectable::with_trailing_space`).
 fn w(word: &str) -> String {
     if cfg!(target_os = "windows") { format!("{word} ") } else { word.to_owned() }

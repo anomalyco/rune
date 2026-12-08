@@ -72,6 +72,33 @@ pub(super) fn view_is_key(view: *mut AnyObject) -> bool {
     }
 }
 
+/// Asks `view`'s `NSTextInputContext` to discard any active marked text without waking AppKit's
+/// lazy `inputContext` when `hasMarkedText` is `NO` (which otherwise costs ~15,000 µs on a new
+/// window's first frame). Returns `true` when `discardMarkedText` was invoked.
+pub(super) fn discard_marked_text(view: *mut AnyObject) -> bool {
+    if view.is_null() {
+        return false;
+    }
+    // SAFETY: `view` is a live `NSView` (or test stub) on the main thread; `hasMarkedText`
+    // returns `BOOL`, `inputContext` returns an `NSTextInputContext` or nil, and
+    // `discardMarkedText` takes no arguments.
+    unsafe {
+        let responds: Bool = msg_send![view, respondsToSelector: sel!(hasMarkedText)];
+        if responds.as_bool() {
+            let marked: Bool = msg_send![view, hasMarkedText];
+            if !marked.as_bool() {
+                return false;
+            }
+        }
+        let context: *mut AnyObject = msg_send![view, inputContext];
+        if context.is_null() {
+            return false;
+        }
+        let () = msg_send![context, discardMarkedText];
+        true
+    }
+}
+
 fn clear_pending_clauses() {
     let _clauses = winit::platform::macos::take_ime_clauses("");
 }

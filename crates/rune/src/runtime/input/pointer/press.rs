@@ -118,8 +118,14 @@ impl RuntimeCore {
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Primary);
         // A press ends a middle-click autoscroll, and does nothing else.
-        if self.pointer.autoscroll_press(crate::PointerButton::Primary) { self.pointer.clear_press_clicks(); self.pointer.pos = Some((x, y)); return false; }
+        if self.pointer.autoscroll_press(crate::PointerButton::Primary) {
+            if !touch { self.queue_press_finish_ime(); }
+            self.pointer.clear_press_clicks();
+            self.pointer.pos = Some((x, y));
+            return false;
+        }
         if self.pointer.press.held().is_some_and(|h| h.button != crate::PointerButton::Primary) {
+            if !touch { self.queue_press_finish_ime(); }
             self.pointer.clear_press_clicks();
             self.pointer.pos = Some((x, y));
             return false;
@@ -145,6 +151,24 @@ impl RuntimeCore {
         self.host.titlebar.action = None;
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
+        let target = self.primary_target(x, y);
+        if !touch {
+            let defer_ime_to_input_down = !self.edit.app_ime_composing()
+                && self.modal_blocking_point(x, y).is_none()
+                && target.is_some_and(|ti| {
+                    !self.bare_drag_region(ti)
+                        && self.bare_resize_edge(ti).is_none()
+                        && self.textbox_input(ti).is_some_and(|ji| {
+                            !self.node_disabled(ji)
+                                && self.kbd.focus.path() == Some(self.tree.nodes[ji].path.as_str())
+                        })
+                });
+            if defer_ime_to_input_down {
+                self.note_press_dead_key_reset();
+            } else {
+                self.queue_press_finish_ime();
+            }
+        }
         if starts_gesture { self.queue_any_press(crate::PointerButton::Primary, x, y, touch, activation); }
         // A press is the hand's: hover follows the pointer through moving layout.
         self.release_hover_hold();
@@ -153,7 +177,6 @@ impl RuntimeCore {
         // A press cancels the waits to report an enter; the next move after it starts them again.
         self.pointer.press_hover_delays();
         self.pointer.hover_paused = true;
-        let target = self.primary_target(x, y);
         if !touch && target.and_then(|t| self.textbox_input(t)).is_none() {
             self.edit.clear_input_click();
         }

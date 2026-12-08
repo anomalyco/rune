@@ -338,3 +338,161 @@ fn runtime_swallows_dead_key_escape_and_delivers_ordinary_escape_and_composed_te
     deliver_key(&mut rt, &mut ime, KeyCode::Escape, WKey::Named(NamedKey::Escape), Some("\x1b"), plain, true, false);
     assert_eq!(rt.state.other_escapes, 3, "Escape after Ime::Preedit clears is delivered normally");
 }
+
+#[test]
+fn same_field_pointer_press_resets_pending_dead_key_without_focus_move() {
+    use crate::input::host_events::{ImeOp, ImeStep, ime_ops};
+    use crate::{PointerButton, el};
+
+    #[derive(Default)]
+    struct S {
+        field: TextEdit,
+        keep_clicks: usize,
+        editor_clicks: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(280.0, 160.0).children([
+            text_input(&s.field, TextStyle::new(14.0, 400.0))
+                .key("field")
+                .size(220.0, 36.0)
+                .on_edit(|s: &mut S| &mut s.field),
+            el().key("keep")
+                .size(120.0, 36.0)
+                .preserve_focus_on_press(true)
+                .on_press(|s: &mut S| s.keep_clicks += 1),
+            el().key("app_editor")
+                .size(220.0, 48.0)
+                .focusable(true)
+                .on_press(|s: &mut S| s.editor_clicks += 1)
+                .child(el().key("caret").absolute(10.0, 10.0).size(2.0, 16.0).ime_cursor()),
+        ])
+    }
+
+    let mut field = TextEdit::new("hello world");
+    field.focused = true;
+    let mut rt = Runtime::new(
+        S { field, keep_clicks: 0, editor_clicks: 0 },
+        view,
+        (280.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.hooks.on_ime = Some(|_, _, _| true);
+    rt.frame(0.0);
+
+    let mut ime = ImeSync::default();
+    let initial = ime_sync_step(rt.core_mut(), &mut ime, true);
+    assert_eq!(initial.set_allowed, Some(true));
+    let focus_gen = rt.core().focus_gen();
+    let (fx, fy) = rt.find("field").unwrap();
+    let (kx, ky) = rt.find("keep").unwrap();
+    let (ex, ey) = rt.find("app_editor").unwrap();
+
+    // Place the caret once at (fx, fy) and sync its cursor area before asserting the idle click.
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.0);
+    let _settled = ime_sync_step(rt.core_mut(), &mut ime, true);
+
+    // 1. Idle same-field primary click at the settled caret emits zero IME ops.
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.0);
+    assert_eq!(rt.core().focus_gen(), focus_gen);
+    let idle = ime_sync_step(rt.core_mut(), &mut ime, true);
+    assert_eq!(idle, ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None });
+    assert!(ime_ops(true, idle).is_empty());
+
+    // 2. Primary click inside the SAME focused field (focus_moved == false) while a dead key is
+    //    pending emits Cancel without toggling SetAllowed, and clears dead_key so Escape passes.
+    assert!(!ime.step_dead_key_parts(&WKey::Dead(Some('\'')), None, true, false));
+    rt.pointer_down(fx - 20.0, fy);
+    rt.pointer_up(fx - 20.0, fy);
+    rt.frame(0.0);
+    assert_eq!(rt.core().focus_gen(), focus_gen, "same-field click must keep focus_gen unchanged");
+    let step = ime_sync_step(rt.core_mut(), &mut ime, true);
+    assert!(step.cancel, "same-field click with pending dead key must cancel XKB compose");
+    assert_eq!(step.set_allowed, None, "same-field dead-key cancel must not toggle IME off/on");
+    let ops: Vec<_> = ime_ops(true, step).into_iter().collect();
+    assert_eq!(ops[0], ImeOp::Cancel);
+    assert!(!ops.iter().any(|op| matches!(op, ImeOp::SetAllowed(_))));
+    assert!(
+        !ime.step_dead_key_parts(&WKey::Named(NamedKey::Escape), None, true, false),
+        "Escape after same-field click must not be swallowed",
+    );
+
+    // 3. Right-click, middle-click, and preserve_focus_on_press clicks inside the same focused
+    //    field also cancel pending dead keys without moving focus.
+    for action in ["right", "middle", "preserve"] {
+        assert!(!ime.step_dead_key_parts(&WKey::Dead(Some('^')), None, true, false));
+        match action {
+            "right" => {
+                // Release off the field so no fallback context menu modal captures subsequent steps.
+                rt.secondary_down(fx, fy);
+                rt.secondary_up(270.0, 150.0);
+            }
+            "middle" => {
+                rt.button_down(fx, fy, PointerButton::Middle);
+                rt.button_up(fx, fy, PointerButton::Middle);
+            }
+            _ => {
+                rt.pointer_down(kx, ky);
+                rt.pointer_up(kx, ky);
+            }
+        }
+        rt.frame(0.0);
+        assert_eq!(rt.core().focus_gen(), focus_gen, "{action} click kept focus_gen");
+        let s = ime_sync_step(rt.core_mut(), &mut ime, true);
+        assert!(s.cancel, "{action} click must cancel pending dead key");
+        assert_eq!(s.set_allowed, None, "{action} click must not toggle SetAllowed");
+        assert!(!ime.step_dead_key_parts(&WKey::Named(NamedKey::Escape), None, true, false));
+    }
+    assert_eq!(rt.state.keep_clicks, 1, "preserve_focus_on_press button handled the click");
+    assert!(rt.state.field.focused, "preserve_focus_on_press kept the field focused");
+
+    // 4. Same-target click in a custom App::on_ime + El::ime_cursor editor (no focused input,
+    //    focus_moved == false) cancels pending dead key too.
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(0.0);
+    let _synced = ime_sync_step(rt.core_mut(), &mut ime, true);
+    assert!(ime.is_enabled(), "El::ime_cursor with App::on_ime keeps IME enabled");
+    let app_gen = rt.core().focus_gen();
+    assert!(!ime.step_dead_key_parts(&WKey::Dead(Some('`')), None, true, false));
+    rt.pointer_down(ex + 8.0, ey);
+    rt.pointer_up(ex + 8.0, ey);
+    rt.frame(0.0);
+    assert_eq!(rt.state.editor_clicks, 2);
+    assert_eq!(rt.core().focus_gen(), app_gen);
+    let app_step = ime_sync_step(rt.core_mut(), &mut ime, true);
+    assert!(app_step.cancel, "click in App::on_ime target must cancel pending dead key");
+    assert_eq!(app_step.set_allowed, None);
+    assert!(!ime.step_dead_key_parts(&WKey::Named(NamedKey::Escape), None, true, false));
+}
+
+#[test]
+fn linux_hosts_reset_dead_keys_and_xkb_compose_on_pointer_press() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let win_mod = std::fs::read_to_string(manifest.join("src/window/host/events/window/mod.rs"))
+        .expect("read window/mod.rs");
+    assert!(
+        win_mod.contains("reset_dead_keys_on_pointer_press"),
+        "main winit window host must call reset_dead_keys_on_pointer_press on mouse press",
+    );
+    let any_host = std::fs::read_to_string(manifest.join("src/overlay/any_host.rs"))
+        .expect("read overlay/any_host.rs");
+    assert!(
+        any_host.contains("reset_dead_keys_on_pointer_press"),
+        "winit overlay host must call reset_dead_keys_on_pointer_press on mouse press",
+    );
+    let devices = std::fs::read_to_string(manifest.join("src/platform/layer_shell/devices.rs"))
+        .expect("read layer_shell/devices.rs");
+    let button_arm = devices
+        .split("wl_pointer::Event::Button")
+        .nth(1)
+        .and_then(|s| s.split("wl_pointer::Event::Axis").next())
+        .expect("wl_pointer::Event::Button arm");
+    assert!(
+        button_arm.contains("state.reset_compose()"),
+        "Wayland layer-shell pointer button press must reset XKB compose state",
+    );
+}

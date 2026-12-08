@@ -31,7 +31,7 @@ use crate::event::{
 };
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
 use crate::platform::macos::OptionAsAlt;
-use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme};
+use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme, MouseDownAction};
 use crate::platform_impl::macos_ime::{InputContextAction, LazyInputContext};
 
 #[derive(Debug)]
@@ -606,6 +606,7 @@ declare_class!(
         #[method(mouseDown:)]
         fn mouse_down(&self, event: &NSEvent) {
             trace_scope!("mouseDown:");
+            self.finish_marked_text_on_mouse_down(event);
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Pressed);
         }
@@ -620,6 +621,7 @@ declare_class!(
         #[method(rightMouseDown:)]
         fn right_mouse_down(&self, event: &NSEvent) {
             trace_scope!("rightMouseDown:");
+            self.finish_marked_text_on_mouse_down(event);
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Pressed);
         }
@@ -634,6 +636,7 @@ declare_class!(
         #[method(otherMouseDown:)]
         fn other_mouse_down(&self, event: &NSEvent) {
             trace_scope!("otherMouseDown:");
+            self.finish_marked_text_on_mouse_down(event);
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Pressed);
         }
@@ -1210,6 +1213,49 @@ impl WinitView {
         }
 
         self.queue_event(WindowEvent::ModifiersChanged(self.ivars().modifiers.get()));
+    }
+
+    /// Rune: finish active marked text on mouse-down before dispatching the click, keeping
+    /// lazy `NSTextInputContext` untouched when nothing is marked. Forwards the event to
+    /// `-[NSTextInputContext handleEvent:]` and falls back to `discardMarkedText` when the
+    /// input method leaves marked text open (for example dead keys, right/other clicks, or
+    /// IMEs that see `characterIndexForPoint:` returning 0 inside the marked range).
+    fn finish_marked_text_on_mouse_down(&self, event: &NSEvent) {
+        let has_marked = self.ivars().marked_text.borrow().length() > 0;
+        if !self.with_ime(|ime| ime.begin_mouse_down(has_marked)) {
+            return;
+        }
+        let mut fallback = self.ivars().marked_text.borrow().string().to_string();
+        if let Some(input_context) = self.existing_input_context() {
+            // SAFETY: main thread (`WinitView` is `MainThreadOnly`); `event` is a live AppKit
+            // mouse-down `NSEvent`, and no `RefCell` borrow on `self.ivars()` is held across
+            // the synchronous callback into `NSTextInputContext`.
+            let _handled: objc2::runtime::Bool =
+                unsafe { objc2::msg_send![&*input_context, handleEvent: event] };
+            if self.ivars().marked_text.borrow().length() > 0 {
+                fallback = self.ivars().marked_text.borrow().string().to_string();
+                input_context.discardMarkedText();
+            }
+        }
+        let still_marked = self.ivars().marked_text.borrow().length() > 0;
+        if still_marked {
+            fallback = self.ivars().marked_text.borrow().string().to_string();
+        }
+        match self.with_ime(|ime| ime.finish_mouse_down(still_marked, &fallback)) {
+            MouseDownAction::None => {}
+            MouseDownAction::ClearOnly => {
+                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+            }
+            MouseDownAction::CommitUnmarked => {
+                self.queue_event(WindowEvent::Ime(Ime::Commit(fallback)));
+            }
+            MouseDownAction::ClearAndCommit => {
+                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+                self.queue_event(WindowEvent::Ime(Ime::Commit(fallback)));
+            }
+        }
     }
 
     fn mouse_click(&self, event: &NSEvent, button_state: ElementState) {

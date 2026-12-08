@@ -293,29 +293,12 @@ pub(crate) fn cancel(window: &winit::window::Window) {
 
 /// Drops the window's open composition, if any.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 pub(crate) fn cancel(window: &winit::window::Window) {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = window.window_handle() else { return };
     let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
     macos::release_view(h.ns_view.as_ptr() as usize);
-    // SAFETY: `ns_view` is the window's live content view on the main thread; `inputContext`
-    // returns it or nil, and `discardMarkedText` takes no arguments.
-    unsafe {
-        let view = h.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>();
-        // Nothing is marked in a view no input method is composing in. Asking the input context
-        // to drop it anyway starts AppKit's text input services for a window of the app in
-        // front: about 15,000 µs, in a new window's first frame.
-        let responds: objc2::runtime::Bool = objc2::msg_send![view, respondsToSelector: objc2::sel!(hasMarkedText)];
-        if responds.as_bool() {
-            let marked: objc2::runtime::Bool = objc2::msg_send![view, hasMarkedText];
-            if !marked.as_bool() { return; }
-        }
-        let context: *mut objc2::runtime::AnyObject = objc2::msg_send![view, inputContext];
-        if !context.is_null() {
-            let () = objc2::msg_send![context, discardMarkedText];
-        }
-    }
+    let _discarded = macos::discard_marked_text(h.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>());
 }
 
 /// Linux (Wayland and X11): winit ends the input method when turned off; also reset XKB

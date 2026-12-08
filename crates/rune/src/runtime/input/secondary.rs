@@ -197,6 +197,7 @@ impl RuntimeCore {
         self.pointer.note_button_down(crate::PointerButton::Secondary);
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
+        self.queue_press_finish_ime();
         if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { self.pointer.clear_press_clicks(); return; }
         let activation = (!touch).then(|| self.classify_mouse_press());
         if starts_gesture { self.queue_any_press(crate::PointerButton::Secondary, x, y, touch, activation); }

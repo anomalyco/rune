@@ -74,6 +74,9 @@ pub(crate) struct TextInputState {
     pub(crate) ime_purpose: crate::ImePurpose,
     /// The shell cancels native composition before enabling the new text focus.
     pub(crate) ime_reset: bool,
+    /// A pointer press landed since the last host IME sync, so XKB/host dead-key tracking clears
+    /// pending accents even when keyboard focus stayed on the same target.
+    pub(crate) dead_key_reset: bool,
     /// A finger tap landed on an editable text field since the host last polled it, so mobile
     /// hosts can re-show a soft keyboard hidden by Back while the field kept focus.
     pub(crate) field_tap: bool,
@@ -144,6 +147,7 @@ impl TextInputState {
             ime_option_as_alt: crate::OptionAsAlt::None,
             ime_purpose: crate::ImePurpose::Normal,
             ime_reset: false,
+            dead_key_reset: false,
             field_tap: false,
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
