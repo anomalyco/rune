@@ -495,7 +495,12 @@ impl super::Instance {
                 .display(display)
                 .surface(surface);
 
-            unsafe { w_loader.create_wayland_surface(&info, None) }.expect("WaylandSurface failed")
+            unsafe { w_loader.create_wayland_surface(&info, None) }.map_err(|e| {
+                crate::InstanceError::with_source(
+                    String::from("vkCreateWaylandSurfaceKHR failed"),
+                    e,
+                )
+            })?
         };
 
         Ok(self.create_surface_from_vk_surface_khr(surface, None))

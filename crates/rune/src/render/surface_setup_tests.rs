@@ -273,3 +273,45 @@ fn should_refresh_stale_instance_retries_once_when_unpinned_and_not_oom() {
     assert!(!should_refresh_stale_instance(false, true, Failure::DeviceCreate, false));
     assert!(!should_refresh_stale_instance(false, false, Failure::DeviceCreate, true));
 }
+
+#[test]
+fn vendored_vulkan_wayland_surface_returns_instance_error_without_panic() {
+    // Regression guard for #4523: a failing vkCreateWaylandSurfaceKHR must return
+    // Err(InstanceError::with_source(...)) so window/overlay callers run their failed-open
+    // paths instead of aborting the process via .expect("WaylandSurface failed").
+    let instance_rs =
+        include_str!("../../../../vendor/wgpu-hal/src/vulkan/instance.rs").replace("\r\n", "\n");
+    let fn_start = instance_rs
+        .find("fn create_surface_from_wayland(")
+        .expect("create_surface_from_wayland present in vendored vulkan/instance.rs");
+    let next_fn_start = instance_rs[fn_start..]
+        .find("fn create_surface_android(")
+        .expect("create_surface_android follows create_surface_from_wayland");
+    let fn_body = &instance_rs[fn_start..fn_start + next_fn_start];
+    assert!(
+        !fn_body.contains(".expect(") && !fn_body.contains(".unwrap("),
+        "create_surface_from_wayland must not panic on Vulkan surface creation errors:\n{fn_body}"
+    );
+    assert!(
+        fn_body.contains("w_loader.create_wayland_surface(&info, None)")
+            && fn_body.contains(".map_err(")
+            && fn_body.contains("crate::InstanceError::with_source(")
+            && fn_body.contains("vkCreateWaylandSurfaceKHR failed")
+            && fn_body.contains("})?"),
+        "create_surface_from_wayland must map vk::Result into InstanceError::with_source:\n{fn_body}"
+    );
+
+    let patch = include_str!("../../../../vendor/wgpu-hal.patch").replace("\r\n", "\n");
+    assert!(
+        patch.contains(
+            "-            unsafe { w_loader.create_wayland_surface(&info, None) }.expect(\"WaylandSurface failed\")"
+        ),
+        "vendor/wgpu-hal.patch must remove the panicking .expect in create_surface_from_wayland"
+    );
+    assert!(
+        patch.contains(
+            "+            unsafe { w_loader.create_wayland_surface(&info, None) }.map_err(|e| {"
+        ) && patch.contains("+                    String::from(\"vkCreateWaylandSurfaceKHR failed\"),"),
+        "vendor/wgpu-hal.patch must map vkCreateWaylandSurfaceKHR failure to InstanceError::with_source"
+    );
+}
