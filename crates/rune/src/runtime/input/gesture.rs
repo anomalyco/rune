@@ -578,15 +578,27 @@ impl RuntimeCore {
 
     /// Where a wheel or gesture at window point (x, y) starts walking up the tree: the topmost of
     /// what takes input, the scroll views and the painted surfaces there (`wheel_hits`, in paint
-    /// order; a row inside a list paints after the list, so it wins). Its ancestors are what
+    /// order; a row inside a list paints after the list, so it wins). Layers marked with
+    /// [`crate::El::wheel_passes_below`] are skipped so scrolling and trackpad gestures fall
+    /// through to what lies beneath while clicks and hover stay blocked. Its ancestors are what
     /// Chromium chains a scroll through: a viewport that only lies beneath (the timeline under an
     /// open menu, a popover or a raised panel) is never one of them.
     pub(in crate::runtime) fn chain_start(&self, x: f32, y: f32) -> Option<usize> {
+        self.chain_start_where(x, y, |i| !self.tree.nodes[i].handlers.wheel_passes_below)
+    }
+
+    /// [`Self::chain_start`] without skipping [`crate::El::wheel_passes_below`] layers, used for
+    /// non-wheel button clicks, middle-click autoscroll, and edge drags that stay blocked.
+    pub(in crate::runtime) fn raw_chain_start(&self, x: f32, y: f32) -> Option<usize> {
+        self.chain_start_where(x, y, |_| true)
+    }
+
+    fn chain_start_where(&self, x: f32, y: f32, accept: impl Fn(usize) -> bool) -> Option<usize> {
         if self.modal_blocking_point(x, y).is_some() { return None; }
         self.hit.find_wheel_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
-            (!self.subtree_exiting(i) && self.allowed(i)).then_some(i)
+            (!self.subtree_exiting(i) && self.allowed(i) && accept(i)).then_some(i)
         })
     }
 
@@ -675,7 +687,7 @@ impl RuntimeCore {
             });
         let Some((i, link)) = target else {
             self.pointer.clear_press_clicks();
-            let chain = self.gesture_chain(x, y, |g| g.button.is_some());
+            let chain = self.gesture_chain_from(self.raw_chain_start(x, y), |g| g.button.is_some());
             if !chain.is_empty() {
                 self.frame.queue.push_press(Action::Gesture(chain, Gesture::Button { button, x, y, released: None }), activation);
             } else if middle {
@@ -750,3 +762,7 @@ mod gesture_tests;
 #[cfg(test)]
 #[path = "modal_wheel_tests.rs"]
 mod modal_wheel_tests;
+
+#[cfg(test)]
+#[path = "wheel_passes_below_tests.rs"]
+mod wheel_passes_below_tests;

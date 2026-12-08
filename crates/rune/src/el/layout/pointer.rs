@@ -151,6 +151,26 @@ impl El {
         self
     }
 
+    /// Wheel, trackpad scroll, and canvas pinch/rotate hit-testing skips this element and falls
+    /// through to whatever lies beneath it (mirroring [`El::hover_passes_below`]), while pointer
+    /// clicks, extra mouse buttons, middle-click autoscroll, edge drags, and hover remain blocked
+    /// when this element takes hits (e.g. via [`El::hit`], [`El::on_press`], or [`El::on_hover`]).
+    ///
+    /// Useful for floating toolbars, HUDs, inspector overlays, and non-dismissing backdrops that
+    /// should stop clicks and hover without swallowing scrolling over whichever scroll viewport or
+    /// canvas sits underneath (including stacked `wheel_passes_below` overlays). Unlike
+    /// [`El::wheel_dismiss_below`], the element stays mounted; unlike [`El::wheel_scrolls`], no
+    /// target viewport key needs to be hardcoded.
+    ///
+    /// This setting applies to the element itself: decorative non-hit children already pass wheels
+    /// through, while interactive, raised, anchored, or sticky descendants that register their own
+    /// wheel hit target block scrolling unless they also call `wheel_passes_below()`. Does not
+    /// bypass active [`El::modal`] isolation.
+    pub fn wheel_passes_below(mut self) -> Self {
+        self.handlers.wheel_passes_below = true;
+        self
+    }
+
     /// Observe the pointer moving over this element, in window points, without making a native
     /// overlay input region. [`El::on_pointer_move_local`] gives the element's own points.
     #[track_caller]
