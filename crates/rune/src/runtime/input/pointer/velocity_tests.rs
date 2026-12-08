@@ -399,13 +399,14 @@ fn drag_velocity_matches_ols_ring_parity_micro_jitter_and_large_epoch() {
     assert_vel_near(dv.velocity(Some(t_steady), 0.0), [1000.0, -500.0], 1.0, "epoch 1e6 steady");
 
     // Non-finite positions and repeated identical positions leave velocity intact and in parity.
+    let (steady_x, steady_y) = last;
     feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady + 0.001, f32::NAN, 0.0);
     feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady + 0.001, f32::INFINITY, f32::NEG_INFINITY);
-    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady, last.0, last.1);
+    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady, steady_x, steady_y);
     assert_vel_near(dv.velocity(Some(t_steady), 0.0), [1000.0, -500.0], 1.0, "post bad inputs");
 
     // 1 px opposite-sign lift jitter on both axes does not wipe drag momentum.
-    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady + 0.004, last.0 - 1.0, last.1 + 1.0);
+    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady + 0.004, steady_x - 1.0, steady_y + 1.0);
     let after_jitter = dv.velocity(Some(t_steady + 0.006), 0.0);
     assert!(
         after_jitter[0] > 800.0 && after_jitter[1] < -350.0,
@@ -414,8 +415,9 @@ fn drag_velocity_matches_ols_ring_parity_micro_jitter_and_large_epoch() {
 
     // Genuine multi-step reversal on X crosses reversal hysteresis cleanly while Y stays flat
     // and decays to 0.0 once prior vertical motion ages out of the 60 ms window.
-    let base_x = last.0 + 1.0; // restore to peak 192.0 before stepping back -3 pt per 8 ms
-    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady + 0.008, base_x, last.1);
+    let base_x = steady_x; // restore to peak 192.0 before stepping back -3 pt per 8 ms
+    let hold_y = last.1;
+    feed(&mut dv, &mut vx, &mut vy, &mut last, t_steady + 0.008, base_x, hold_y);
     for step in 1..=3 {
         feed(
             &mut dv,
@@ -424,7 +426,7 @@ fn drag_velocity_matches_ols_ring_parity_micro_jitter_and_large_epoch() {
             &mut last,
             t_steady + 0.008 * (step + 1) as f64,
             base_x - 3.0 * step as f32,
-            last.1,
+            hold_y,
         );
     }
     let after_rev = dv.velocity(Some(t_steady + 0.032), 0.0);
@@ -444,7 +446,7 @@ fn drag_velocity_matches_ols_ring_parity_micro_jitter_and_large_epoch() {
             &mut last,
             t_steady + 0.008 * (step + 1) as f64,
             base_x - 3.0 * step as f32,
-            last.1,
+            hold_y,
         );
     }
     assert_vel_near(dv.velocity(Some(t_steady + 0.072), 0.0), [-375.0, 0.0], 2.0, "X rev + Y settled");
