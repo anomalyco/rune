@@ -1,0 +1,1 @@
+- `pixels_fit(SurfaceFit::Fit)`: compute aspect-fit scale from the unsnapped layout size (`r_exact`) via `fit_in_exact` and cover any axis whose exact letterbox margin is under 1 device pixel across the snapped box, preventing 1 px slivers and edge jitter on fractional DPI or moving/resizing exact-aspect boxes (#4420; reported by `@adamsvystun`).

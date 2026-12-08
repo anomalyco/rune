@@ -688,3 +688,108 @@ fn pixels_fit_source_point_matches_emitted_instances_and_cpu_rasterizer() {
         }
     }
 }
+
+#[test]
+fn pixels_fit_exact_aspect_covers_snapped_box_without_slivers_or_jitter() {
+    use crate::render::{KIND_IMAGE, KIND_RECT};
+    use crate::{Color, Live, Pixels, SurfaceFit, Tx};
+
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<Tx>() <= 400);
+
+    // 1. Exact #4420 repro: 16:9 image pinned inside a 590 x 331.875 box at (8.0, 117.6), 1x.
+    let px_16_9 = Pixels::from_rgba(16, 9, [240, 80, 40, 255].repeat(16 * 9));
+    let mut rt = Runtime::new(
+        px_16_9.clone(),
+        |px, _| {
+            el().size(800.0, 600.0).child(
+                el().absolute(8.0, 117.6)
+                    .size(590.0, 331.875)
+                    .fill(Color::BLACK)
+                    .child(
+                        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                            .pixels_fit(px, SurfaceFit::Fit),
+                    ),
+            )
+        },
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let box_rect = rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.fill[3] > 0.0).unwrap().rect;
+    let img_rect = rt.instances.iter().find(|q| q.params[1] == KIND_IMAGE).unwrap().rect;
+    assert_eq!(box_rect, [8.0, 118.0, 590.0, 331.0]);
+    assert_eq!(img_rect, box_rect, "16:9 image must cover snapped box with no left/right slivers");
+
+    // 2. Sweep fractional DPI scales, odd logical sizes, pan offsets, and zoom factors: zero slivers.
+    struct Board {
+        px: Pixels,
+        rect: Live<[f32; 4]>,
+    }
+    fn board_view(s: &Board, _: &mut Cx<Board>) -> El {
+        el().size(1200.0, 900.0)
+            .child(
+                el().key("bg")
+                    .absolute(0.0, 0.0)
+                    .size(100.0, 100.0)
+                    .live_rect(&s.rect)
+                    .fill(Color::BLACK),
+            )
+            .child(
+                el().key("img")
+                    .absolute(0.0, 0.0)
+                    .size(100.0, 100.0)
+                    .live_rect(&s.rect)
+                    .pixels_fit(&s.px, SurfaceFit::Fit),
+            )
+    }
+    let px_odd = Pixels::from_rgba(31, 13, [40, 200, 120, 255].repeat(31 * 13));
+    for (px, iw, ih) in [(px_16_9.clone(), 16.0f32, 9.0f32), (px_odd, 31.0, 13.0)] {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let live = Live::new([8.0, 117.6, 590.0, 590.0 * ih / iw]);
+            let mut rt = Runtime::new(
+                Board { px: px.clone(), rect: live.clone() },
+                board_view,
+                (1200.0, 900.0),
+                Env::new(true, scale),
+            );
+            for (i, w) in [17.0f32, 55.5, 101.3, 199.7, 333.0, 590.0, 591.0].into_iter().enumerate() {
+                let h = w * ih / iw;
+                for step in 0..8 {
+                    let x = 7.0 + step as f32 * 0.13 + i as f32 * 0.07;
+                    let y = 11.0 + ((step * 3 + 1) % 8) as f32 * 0.13;
+                    live.set([x, y, w, h]);
+                    rt.frame(1.0 / 60.0);
+                    let bg = rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.fill[3] > 0.0).unwrap().rect;
+                    let im = rt.instances.iter().find(|q| q.params[1] == KIND_IMAGE).unwrap().rect;
+                    assert_eq!(
+                        im, bg,
+                        "sliver at scale={scale} aspect=({iw}x{ih}) pos=({x},{y}) size=({w},{h}): bg={bg:?} im={im:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Genuinely letterboxed 16:9 image inside a 4:3 box panning horizontally: constant height, no width sliver.
+    let live = Live::new([10.0, 20.0, 589.4, 442.05]);
+    let mut rt = Runtime::new(
+        Board { px: px_16_9, rect: live.clone() },
+        board_view,
+        (1200.0, 900.0),
+        Env::new(true, 1.0),
+    );
+    let mut widths_seen = (false, false);
+    for step in 0..10 {
+        live.set([10.0 + step as f32 * 0.1, 20.0, 589.4, 442.05]);
+        rt.frame(1.0 / 60.0);
+        let bg = rt.instances.iter().find(|q| q.params[1] == KIND_RECT && q.fill[3] > 0.0).unwrap().rect;
+        let im = rt.instances.iter().find(|q| q.params[1] == KIND_IMAGE).unwrap().rect;
+        widths_seen.0 |= bg[2] == 589.0;
+        widths_seen.1 |= bg[2] == 590.0;
+        assert_eq!(im[0], bg[0], "step {step}: unexpected left pillarbox");
+        assert_eq!(im[2], bg[2], "step {step}: unexpected right pillarbox");
+        assert_eq!(im[3], 332.0, "step {step}: letterboxed height jittered during horizontal pan: {im:?}");
+    }
+    assert_eq!(widths_seen, (true, true), "pan must exercise both 589 px and 590 px snapped widths");
+}

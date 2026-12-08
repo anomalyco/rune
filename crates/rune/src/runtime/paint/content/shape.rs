@@ -240,7 +240,15 @@ impl RuntimeCore {
                 ([r[0], r[1], w, h], span, [bx, by, bw, bh], mode, [bw, bh], false)
             } else {
                 let snap_u = if snaps && cover.is_none() { (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0) } else { 0.0 };
-                let (rect, crop) = crate::pixels::fit_in(n.vis.pixels_fit, n.vis.surface_place, [r[0], r[1], w, h], pixels.size(), snap_u);
+                let exact_size = [(r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0)];
+                let (rect, crop) = crate::pixels::fit_in_exact(
+                    n.vis.pixels_fit,
+                    n.vis.surface_place,
+                    [r[0], r[1], w, h],
+                    exact_size,
+                    pixels.size(),
+                    snap_u,
+                );
                 let span = [crop[2] - crop[0], crop[3] - crop[1]];
                 // The mip covers the whole image's drawn size, not just its visible window.
                 let mip = if span[0] > 0.0 && span[1] > 0.0 { [rect[2] / span[0], rect[3] / span[1]] } else { [0.0; 2] };

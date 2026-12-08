@@ -315,6 +315,22 @@ pub fn fit_in(
     size: (u32, u32),
     snap_weight: f32,
 ) -> ([f32; 4], [f32; 4]) {
+    fit_in_exact(fit, place, rect, [rect[2], rect[3]], size, snap_weight)
+}
+
+/// Like [`fit_in`], taking the unsnapped layout size `exact_size` (`[w, h]`, device pixels) so
+/// `SurfaceFit::Fit` computes its scale from the exact box rather than the pixel-snapped `rect`.
+/// An axis whose exact letterbox margin is under one device pixel covers the snapped `rect` edge
+/// to edge, preventing 1 px slivers and jitter when a same-aspect box crosses fractional pixels.
+#[doc(hidden)]
+pub fn fit_in_exact(
+    fit: Option<SurfaceFit>,
+    place: SurfacePlace,
+    rect: [f32; 4],
+    exact_size: [f32; 2],
+    size: (u32, u32),
+    snap_weight: f32,
+) -> ([f32; 4], [f32; 4]) {
     let whole = [0.0, 0.0, 1.0, 1.0];
     let [x, y, w, h] = rect;
     let (iw, ih) = (size.0 as f32, size.1 as f32);
@@ -345,14 +361,31 @@ pub fn fit_in(
         return (blend(exact, snapped), [x0, y0, x1, y1]);
     }
     if fit == Some(SurfaceFit::Fit) {
-        let k = (w / iw).min(h / ih);
+        let (we, he) = if exact_size[0].is_finite()
+            && exact_size[1].is_finite()
+            && exact_size[0] > 0.0
+            && exact_size[1] > 0.0
+        {
+            (exact_size[0], exact_size[1])
+        } else {
+            (w, h)
+        };
+        let (we64, he64, iw64, ih64) = (f64::from(we), f64::from(he), f64::from(size.0), f64::from(size.1));
+        let (ew64, eh64) = if we64 * ih64 <= he64 * iw64 {
+            (we64, we64 * ih64 / iw64)
+        } else {
+            (he64 * iw64 / ih64, he64)
+        };
+        let (ew, eh) = (ew64 as f32, eh64 as f32);
         let (min_w, min_h) = (w.min(1.0), h.min(1.0));
-        let (dw, dh) = ((iw * k).clamp(min_w, w), (ih * k).clamp(min_h, h));
+        let dw = if we == w { ew } else { (f64::from(w) * (ew64 / we64)) as f32 }.clamp(min_w, w);
+        let dh = if he == h { eh } else { (f64::from(h) * (eh64 / he64)) as f32 }.clamp(min_h, h);
         let exact = [x + (w - dw) * kx, y + (h - dh) * ky, dw, dh];
         if u <= 0.0 {
             return (exact, whole);
         }
-        let (sw, sh) = ((iw * k).round().clamp(min_w, w), (ih * k).round().clamp(min_h, h));
+        let sw = if we64 - ew64 < 1.0 { w } else { ew.round().clamp(min_w, w) };
+        let sh = if he64 - eh64 < 1.0 { h } else { eh.round().clamp(min_h, h) };
         let snapped = [x + ((w - sw) * kx).round(), y + ((h - sh) * ky).round(), sw, sh];
         return (blend(exact, snapped), whole);
     }

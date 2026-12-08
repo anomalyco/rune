@@ -706,7 +706,7 @@ impl Pixels {
 }
 
 #[doc(hidden)]
-pub use crate::place::{fit, fit_in};
+pub use crate::place::{fit, fit_in, fit_in_exact};
 
 #[cfg(test)]
 #[path = "pixels_tests.rs"]
