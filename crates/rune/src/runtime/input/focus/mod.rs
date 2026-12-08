@@ -33,13 +33,49 @@ const LANDMARK_ROLES: [&str; 6] = ["banner", "navigation", "main", "complementar
 
 const PRESSABLE_ROLES: [&str; 9] = ["button", "link", "tab", "checkbox", "switch", "radio", "combobox", "treeitem", "gridcell"];
 
+/// Invalidation stamp for per-build modal bounding boxes and overflow candidate lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct ModalGeomStamp {
+    pub(in crate::runtime) nodes_gen: u64,
+    pub(in crate::runtime) node_count: usize,
+    pub(in crate::runtime) grid_seq: u64,
+    pub(in crate::runtime) live_layout_gen: u64,
+    pub(in crate::runtime) scale_bits: u32,
+    pub(in crate::runtime) turn_len: usize,
+}
+
+/// Lazily computed per-build screen-space bounds and non-root-contained overflow indices for one
+/// [`ActiveModal`], keeping outside pointer-move checks O(1) when nothing overflows the root/host.
+#[derive(Default)]
+pub(in crate::runtime) struct ModalGeomCache {
+    pub(in crate::runtime) surface_stamp: Option<ModalGeomStamp>,
+    pub(in crate::runtime) surface_overflow_bbox: [f32; 4],
+    pub(in crate::runtime) surface_root_covered: bool,
+    pub(in crate::runtime) surface_overflow: Vec<usize>,
+    pub(in crate::runtime) host_stamp: Option<ModalGeomStamp>,
+    pub(in crate::runtime) host_overflow_bbox: [f32; 4],
+    pub(in crate::runtime) host_overflow: Vec<usize>,
+    #[cfg(test)]
+    pub(in crate::runtime) surface_rebuilds: usize,
+    #[cfg(test)]
+    pub(in crate::runtime) host_rebuilds: usize,
+}
+
 /// One active modal layer: its modal node index, optional host container (`None` = whole
-/// window), its own live surface (`own`), and the host nodes it isolates (`host_nodes`).
+/// window), its own live surface (`own`), the host nodes it isolates (`host_nodes`), and
+/// compact pre-collected candidate node lists for O(K) pointer isolation checks.
 pub(in crate::runtime) struct ActiveModal {
     pub(in crate::runtime) index: usize,
     pub(in crate::runtime) host: Option<usize>,
     pub(in crate::runtime) own: Vec<bool>,
     pub(in crate::runtime) host_nodes: Option<Vec<bool>>,
+    /// Ascending indices `j != index` in `own` qualifying as surface members (`above`,
+    /// `takes_hit`, or `focus.enabled`). `index` itself is tested directly first.
+    pub(in crate::runtime) surface_nodes: Vec<usize>,
+    /// Ascending indices `j != host` in `host_nodes` excluding `above.backdrop` overlays.
+    pub(in crate::runtime) host_surface_nodes: Vec<usize>,
+    /// Lazily populated per-build geometry culling cache.
+    pub(in crate::runtime) geom_cache: std::cell::RefCell<ModalGeomCache>,
 }
 
 /// Active modal layer(s) and the combined reachability mask while any modal shows.
@@ -48,6 +84,8 @@ pub(in crate::runtime) struct ModalScope {
     pub(in crate::runtime) layers: Vec<ActiveModal>,
     pub(in crate::runtime) members: Vec<bool>,
     pub(in crate::runtime) has_window_modal: bool,
+    /// `TreeState::nodes_gen` when this scope was built; mismatch falls back to full scan.
+    pub(in crate::runtime) nodes_gen: u64,
 }
 
 /// Sequential Tab-order sort key for node `i`: positive `tab_index` values ascending before
@@ -310,12 +348,61 @@ fn build_host_mask(
     mask
 }
 
+fn collect_surface_nodes(nodes: &[Node], index: usize, own: &[bool]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (j, n) in nodes.iter().enumerate() {
+        if j == index || !own[j] { continue; }
+        if n.above.is_some()
+            || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+            || n.focus.get().is_some_and(|f| f.enabled)
+        {
+            out.push(j);
+        }
+    }
+    out
+}
+
+fn collect_host_surface_nodes(nodes: &[Node], host: usize, host_nodes: &[bool]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (j, n) in nodes.iter().enumerate() {
+        if j != host && host_nodes[j] && !n.above.as_ref().is_some_and(|a| a.backdrop) {
+            out.push(j);
+        }
+    }
+    out
+}
+
 impl ModalScope {
-    fn build(nodes: &[Node], is_exiting: impl Fn(usize) -> bool, is_unmounted: impl Fn(usize) -> bool) -> Option<Self> {
+    pub(in crate::runtime) fn rest(&mut self) {
+        for layer in &mut self.layers {
+            let cache = layer.geom_cache.get_mut();
+            cache.surface_stamp = None;
+            cache.host_stamp = None;
+            crate::runtime::rest::shrink_clear(&mut cache.surface_overflow, 16);
+            crate::runtime::rest::shrink_clear(&mut cache.host_overflow, 16);
+        }
+    }
+
+    fn build(
+        nodes: &[Node],
+        nodes_gen: u64,
+        is_exiting: impl Fn(usize) -> bool,
+        is_unmounted: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        Self::build_from(nodes, nodes_gen, 0..nodes.len(), is_exiting, is_unmounted)
+    }
+
+    fn build_from(
+        nodes: &[Node],
+        nodes_gen: u64,
+        candidates: impl Iterator<Item = usize>,
+        is_exiting: impl Fn(usize) -> bool,
+        is_unmounted: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
         let mut all: Vec<(usize, Option<usize>)> = Vec::new();
-        for (i, n) in nodes.iter().enumerate() {
+        for i in candidates {
             if is_exiting(i) || is_unmounted(i) { continue; }
-            let Some(m) = n.handlers.get().and_then(|h| h.modal.as_ref()) else { continue };
+            let Some(m) = nodes[i].handlers.get().and_then(|h| h.modal.as_ref()) else { continue };
             let host = m.scope.as_deref().and_then(|k| resolve_modal_host(nodes, i, k, &is_exiting, &is_unmounted));
             all.push((i, host));
         }
@@ -324,8 +411,17 @@ impl ModalScope {
         let mut layers = Vec::new();
         let (mut members, has_window_modal) = if let Some(w) = window_modal {
             let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
+            let surface_nodes = collect_surface_nodes(nodes, w, &own);
             let members = own.clone();
-            layers.push(ActiveModal { index: w, host: None, own, host_nodes: None });
+            layers.push(ActiveModal {
+                index: w,
+                host: None,
+                own,
+                host_nodes: None,
+                surface_nodes,
+                host_surface_nodes: Vec::new(),
+                geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
+            });
             (members, true)
         } else {
             (vec![true; nodes.len()], false)
@@ -347,12 +443,22 @@ impl ModalScope {
             if !members[h] || !members[m] { continue; }
             let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
             let host_nodes = build_host_mask(nodes, h, &own, &is_exiting, &is_unmounted);
+            let surface_nodes = collect_surface_nodes(nodes, m, &own);
+            let host_surface_nodes = collect_host_surface_nodes(nodes, h, &host_nodes);
             for (slot, &blocked) in members.iter_mut().zip(host_nodes.iter()) {
                 if blocked { *slot = false; }
             }
-            layers.push(ActiveModal { index: m, host: Some(h), own, host_nodes: Some(host_nodes) });
+            layers.push(ActiveModal {
+                index: m,
+                host: Some(h),
+                own,
+                host_nodes: Some(host_nodes),
+                surface_nodes,
+                host_surface_nodes,
+                geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
+            });
         }
-        Some(Self { layers, members, has_window_modal })
+        Some(Self { layers, members, has_window_modal, nodes_gen })
     }
 }
 

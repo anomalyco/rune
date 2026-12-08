@@ -78,6 +78,80 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) lists: super::super::node_lists::KeptLists,
     /// Indices of mounted nodes carrying a passive revisioned shape builder (`El::shape_with_rev`).
     pub(in crate::runtime) versioned_shape_nodes: Vec<usize>,
+    /// Compact per-commit input-routing node indices built during `refresh_node_flags`, so
+    /// key/overlay/textbox/modal queries stay O(K) instead of scanning `0..nodes.len()`.
+    pub(in crate::runtime) input_indices: InputIndices,
+}
+
+/// Compact ascending indices into `TreeState::nodes` collected once per commit/prune in
+/// `refresh_node_flags`. Guarded by `stamp = (nodes_gen, len, ptr)` so mid-commit node swaps
+/// (`sync_requested_focus`) or direct test edits cleanly fall back to a scan.
+#[derive(Default)]
+pub(in crate::runtime) struct InputIndices {
+    stamp: Option<(u64, usize, *const Node)>,
+    /// Nodes with `El::key_layer` or `El::key_layer_up`.
+    pub(in crate::runtime) key_layers: Vec<usize>,
+    /// Non-backdrop anchored overlays (`above.is_some_and(|a| !a.backdrop)`).
+    pub(in crate::runtime) above_overlays: Vec<usize>,
+    /// Nodes carrying an `InputSpec` (`n.input.is_some()`).
+    pub(in crate::runtime) inputs: Vec<usize>,
+    /// Nodes with `focus.default && handlers.on_press.is_some()`.
+    pub(in crate::runtime) default_buttons: Vec<usize>,
+    /// Nodes with `El::on_escape`.
+    pub(in crate::runtime) escape_nodes: Vec<usize>,
+    /// Nodes with `El::on_key_up` (`focus.key_up.is_some()`).
+    pub(in crate::runtime) key_up_nodes: Vec<usize>,
+    /// Nodes with `El::on_any_press`.
+    pub(in crate::runtime) any_press_nodes: Vec<usize>,
+    /// Nodes with `handlers.modal.is_some()`.
+    pub(in crate::runtime) modal_nodes: Vec<usize>,
+    /// Whether any node registers `El::on_pointer_move`.
+    pub(in crate::runtime) has_pointer_move: bool,
+    /// True when every node satisfies `parent.is_none_or(|p| p < idx)` (descendants have `j > i`).
+    pub(in crate::runtime) preorder: bool,
+}
+
+impl InputIndices {
+    pub(in crate::runtime) fn clear(&mut self) {
+        self.stamp = None;
+        self.key_layers.clear();
+        self.above_overlays.clear();
+        self.inputs.clear();
+        self.default_buttons.clear();
+        self.escape_nodes.clear();
+        self.key_up_nodes.clear();
+        self.any_press_nodes.clear();
+        self.modal_nodes.clear();
+        self.has_pointer_move = false;
+        self.preorder = true;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn mark_fresh(&mut self, nodes_gen: u64, nodes: &[Node]) {
+        self.stamp = Some((nodes_gen, nodes.len(), nodes.as_ptr()));
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn is_fresh(&self, nodes_gen: u64, nodes: &[Node]) -> bool {
+        self.stamp == Some((nodes_gen, nodes.len(), nodes.as_ptr()))
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn forget(&mut self) {
+        self.stamp = None;
+    }
+
+    pub(in crate::runtime) fn rest(&mut self) {
+        use crate::runtime::rest::shrink_vec;
+        shrink_vec(&mut self.key_layers, 16);
+        shrink_vec(&mut self.above_overlays, 16);
+        shrink_vec(&mut self.inputs, 16);
+        shrink_vec(&mut self.default_buttons, 16);
+        shrink_vec(&mut self.escape_nodes, 16);
+        shrink_vec(&mut self.key_up_nodes, 16);
+        shrink_vec(&mut self.any_press_nodes, 16);
+        shrink_vec(&mut self.modal_nodes, 16);
+    }
 }
 
 impl TreeState {
@@ -132,6 +206,7 @@ impl TreeState {
             hit_geom_meta: (0, 0),
             lists: Default::default(),
             versioned_shape_nodes: Vec::new(),
+            input_indices: InputIndices::default(),
         }
     }
 
@@ -191,6 +266,14 @@ impl TreeState {
         self.key_index.forget();
         self.exit_mask.forget();
         self.lists.forget();
+        self.input_indices.forget();
+    }
+
+    /// Per-commit input routing index tables, when they match the current `nodes` buffer and
+    /// `nodes_gen`. Returns `None` during mid-commit swaps so callers fall back to a linear scan.
+    #[inline]
+    pub(in crate::runtime) fn fresh_input_indices(&self) -> Option<&InputIndices> {
+        self.input_indices.is_fresh(self.nodes_gen, &self.nodes).then_some(&self.input_indices)
     }
 
     /// `nodes` may be replaced or their ids renumbered.

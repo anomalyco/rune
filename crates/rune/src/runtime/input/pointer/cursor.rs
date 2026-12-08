@@ -45,17 +45,7 @@ impl RuntimeCore {
         self.autoscroll_moved(x, y);
         if self.in_viewport(x, y) { self.pointer.set_left(false); }
         if emit_move && let Some(top) = self.top_hit(x, y) {
-            for &(id, rect) in self.hit.hits() {
-                if self.hit_contains(id, rect, x, y)
-                    && let Some(&i) = self.tree.node_index.get(&id)
-                    && self.allowed(i)
-                    && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_pointer_move.is_some())
-                    && self.node_holds(i, top)
-                {
-                    let point = self.pointer_event(i, x, y);
-                    self.frame.queue.push(Action::PointerMove(self.tree.nodes[i].path.clone(), point));
-                }
-            }
+            self.queue_pointer_move_hits(x, y, top);
         }
         self.refresh_hover(x, y);
         if drag_move {
@@ -128,7 +118,7 @@ impl RuntimeCore {
         // pointer moving decides whether it's still inside: a button that springs out from
         // under a still pointer stays pressed, as AppKit only re-tracks on a drag.
         if (moved || was_left || claimed) && self.pointer.press.held().is_some_and(|h| h.hit != capture::Hit::Cancelled) {
-            let inside = match self.hit.has_node_hit(id, |id, r| self.hit_contains(id, r, x, y)) {
+            let inside = match self.has_node_hit_at(id, x, y) {
                 Some(hit) => hit,
                 None if self.host.native_overlay => false,
                 None => contains(r, x, y),

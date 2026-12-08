@@ -31,23 +31,49 @@ impl RuntimeCore {
         let mut explicit_cursor = false;
         let mut versioned_shape_nodes = std::mem::take(&mut self.tree.versioned_shape_nodes);
         versioned_shape_nodes.clear();
+        let mut input_indices = std::mem::take(&mut self.tree.input_indices);
+        input_indices.clear();
         let mut fade_stops: Option<[f32; 2]> = None;
         for (node_idx, n) in self.tree.nodes.iter().enumerate() {
+            input_indices.preorder &= n.parent.is_none_or(|p| p < node_idx);
+            if n.input.is_some() {
+                input_indices.inputs.push(node_idx);
+            }
             dissolve |= n.vis_flags.blend() == crate::render::Blend::PlusLighter;
             cache |= n.vis_flags.cache();
             if let Some(c) = n.cold.get() {
                 pix |= c.pixel_aspect.is_some();
                 sticky |= c.sticky.as_ref().is_some_and(|s| s.edge.is_some());
-                above |= c.above.is_some();
+                if let Some(a) = c.above.as_ref() {
+                    above = true;
+                    if !a.backdrop {
+                        input_indices.above_overlays.push(node_idx);
+                    }
+                }
                 any_loop |= c.looping.is_some();
                 disabled |= c.a11y.disabled;
             }
             let mut press_hand = false;
+            let mut has_on_press = false;
             if let Some(h) = n.handlers.get() {
                 drawn_ly |= h.on_drawn_layout.is_some() || h.on_visible.is_some() || h.on_intersection.is_some() || h.drawn_rect.is_some();
                 mount |= h.on_mount.is_some();
                 key_up |= h.key_layer_up.is_some();
-                any_press |= h.on_any_press.is_some();
+                if h.key_layer.is_some() || h.key_layer_up.is_some() {
+                    input_indices.key_layers.push(node_idx);
+                }
+                if h.on_escape.is_some() {
+                    input_indices.escape_nodes.push(node_idx);
+                }
+                if h.on_any_press.is_some() {
+                    any_press = true;
+                    input_indices.any_press_nodes.push(node_idx);
+                }
+                if h.modal.is_some() {
+                    input_indices.modal_nodes.push(node_idx);
+                }
+                input_indices.has_pointer_move |= h.on_pointer_move.is_some();
+                has_on_press = h.on_press.is_some();
                 pointer_lock |= h.pointer_lock.is_some();
                 hover_change |= h.on_hover_change.is_some();
                 press_hand = h.press_scale.is_some() || h.press_offset.is_some();
@@ -78,7 +104,15 @@ impl RuntimeCore {
                 text_help |= !tc.helps.is_empty();
                 live_pixels |= tc.pills.iter().any(crate::text::PillChip::has_image);
             }
-            key_up |= n.focus.get().is_some_and(|f| f.key_up.is_some());
+            if let Some(f) = n.focus.get() {
+                if f.key_up.is_some() {
+                    key_up = true;
+                    input_indices.key_up_nodes.push(node_idx);
+                }
+                if f.default && has_on_press {
+                    input_indices.default_buttons.push(node_idx);
+                }
+            }
             raise |= n.vis_flags.raise();
             ordered |= n.vis.paint_order != 0;
             if let Some(packed) = n.scroll_edges.fade_style.packed_stops() {
@@ -107,6 +141,8 @@ impl RuntimeCore {
         self.tree.has_group_motion = group_motion;
         self.tree.has_hover_or_press_visuals = hover_or_press;
         self.tree.has_live_pixels = live_pixels;
+        input_indices.mark_fresh(self.tree.nodes_gen(), &self.tree.nodes);
+        self.tree.input_indices = input_indices;
         self.tree.versioned_shape_nodes = versioned_shape_nodes;
         self.tree.has_disabled = disabled;
         self.tree.has_explicit_cursor = explicit_cursor;

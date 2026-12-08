@@ -120,8 +120,7 @@ impl RuntimeCore {
         self.surfaces.clear();
         self.paint.clear_materials();
         self.paint.clear_web_images();
-        self.hit.hits.clear();
-        self.hit.wheel_hits.clear();
+        self.hit.clear_frame_hits();
         self.clear_help_hits();
         self.clear_drop_hits();
         self.motion.reset_loops_active();

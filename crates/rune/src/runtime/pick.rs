@@ -241,13 +241,13 @@ impl RuntimeCore {
                     .then_some(i)
             };
             match (pick.interactive, pick.drop_targets) {
-                (true, false) => self.hit.find_hit(|id, r| {
+                (true, false) => self.find_hit_at(x, y, |id, r| {
                     self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten()
                 }),
-                (false, true) => self.hit.find_drop_hit(|id, r| {
+                (false, true) => self.find_drop_hit_at(x, y, |id, r, _| {
                     self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten()
                 }),
-                (true, true) => self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), resolve),
+                (true, true) => self.top_drop_or_hit_at(x, y, resolve),
                 (false, false) => None,
             }
         } else {
@@ -305,10 +305,11 @@ impl RuntimeCore {
                     && scope.is_none_or(|scope| self.tree.is_descendant(i, scope)))
                     .then_some(i)
             };
-            self.hit.collect_hits(
+            self.collect_hits_at(
+                x,
+                y,
                 pick.interactive,
                 pick.drop_targets,
-                |id, r| self.hit_contains(id, r, x, y),
                 resolve,
                 &mut indices,
             );
@@ -347,10 +348,8 @@ impl RuntimeCore {
                 return false;
             }
             let id = self.tree.nodes[i].id;
-            let in_hits = pick.interactive
-                && self.hit.hits().iter().any(|&(hid, r)| hid == id && self.hit_contains(hid, r, x, y));
-            let in_drops = pick.drop_targets
-                && self.hit.drop_hits().iter().any(|&(hid, r, _)| hid == id && self.hit_contains(hid, r, x, y));
+            let in_hits = pick.interactive && self.node_in_hits_at(id, x, y);
+            let in_drops = pick.drop_targets && self.node_in_drop_hits_at(id, x, y);
             return in_hits || in_drops;
         }
         self.paint.drawn.get(i).is_some()

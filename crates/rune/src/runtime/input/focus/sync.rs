@@ -4,7 +4,22 @@ use super::*;
 
 impl RuntimeCore {
     pub(in crate::runtime) fn refresh_modal_index(&mut self) {
-        let scope = ModalScope::build(&self.tree.nodes, |i| self.subtree_exiting(i), |i| self.subtree_unmounted(i));
+        let nodes_gen = self.tree.nodes_gen();
+        let scope = if let Some(indices) = self.tree.fresh_input_indices() {
+            if indices.modal_nodes.is_empty() {
+                None
+            } else {
+                ModalScope::build_from(
+                    &self.tree.nodes,
+                    nodes_gen,
+                    indices.modal_nodes.iter().copied(),
+                    |i| self.subtree_exiting(i),
+                    |i| self.subtree_unmounted(i),
+                )
+            }
+        } else {
+            ModalScope::build(&self.tree.nodes, nodes_gen, |i| self.subtree_exiting(i), |i| self.subtree_unmounted(i))
+        };
         self.kbd.set_modal_scope(scope);
     }
 
