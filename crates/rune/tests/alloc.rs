@@ -107,6 +107,31 @@ fn streaming_presentation_allocates_nothing() {
 }
 
 #[test]
+fn streaming_presentation_with_many_rows_allocates_nothing() {
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
+    fn many_rows(body: &String, _: &mut Cx<String>) -> El {
+        let settled = (0..40).map(|i| col().key(format!("r{i}")).w_full().h(20.0));
+        col().w_full().h(400.0).scroll(ScrollSpec { stick_bottom: true }).child(
+            col().w_full().growth(GrowthSpec::default()).children(settled).child(
+                col().key("tail").w_full().streaming(true).child(text(body.clone()).key("body").wrap().w_full().reveal(0.18))
+            )
+        )
+    }
+    let mut rt = Runtime::new("hello ".repeat(120), many_rows, (400.0, 400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.state.truncate(360);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.state.push_str(&"hello ".repeat(60));
+    rt.invalidate();
+    // Exercises the >32-row HashMap lookup path in SnapPhase::match_pinned_reflow once warmed.
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    let before = allocs();
+    for _ in 0..30 { assert!(rt.frame(1.0 / 120.0)); }
+    assert_eq!(allocs() - before, 0, "many-row (>32) streaming presentation allocations across 30 frames");
+}
+
+#[test]
 fn live_publication_and_presentation_allocate_nothing() {
     use rune::{Color, Live, el};
     type State = (Live<f32>, Live<[f32; 2]>, Live<Color>);

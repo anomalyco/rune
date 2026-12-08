@@ -332,17 +332,10 @@ impl RuntimeCore {
                 let exact_f64 = offset + f64::from(st.slack.height());
                 let pinned = st.pinned();
                 let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
+                let id = n.id;
                 let commit_gen = self.commit.commit_gen();
-                let sample = st.snap_phase.needs_sample(commit_gen, pinned, s).then(|| self.scroll_snap_sample(i, pinned));
-                let phase_triple = if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
-                    (st.held, st.drawn) = (held, hold);
-                    match sample {
-                        Some(sample) => st.snap_phase.step_sample(commit_gen, drawn, exact_f64, pinned, sample, s),
-                        None => st.snap_phase.step_triple(SnapEvent::Still { drawn, exact: exact_f64 }),
-                    }
-                } else {
-                    (0.0, 0.0, 0)
-                };
+                let needs = st.snap_phase.needs_sample(commit_gen, pinned, s);
+                let phase_triple = self.step_scroll_snap(i, id, commit_gen, drawn, exact_f64, pinned, held, hold, needs, s);
                 if next_cold.in_scroll {
                     scroll_pose::add_f32_err(&mut dy, &mut next_cold.scroll_dy_err, -drawn);
                     scroll_pose::add_f32_err(&mut next_rigid[1], &mut next_cold.scroll_rigid_err, -drawn);
@@ -353,6 +346,7 @@ impl RuntimeCore {
                 }
                 scroll_pose::combine_phase_quad(&mut next_cold, phase_triple);
             }
+            let n = &self.tree.nodes[i];
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);
             if n.scroll_axes.x() && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
                 st.drawn_x = grid(st.x.shift() as f32, s);
