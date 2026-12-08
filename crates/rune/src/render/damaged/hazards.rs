@@ -12,9 +12,12 @@
 //!    each `BackdropBlur`'s `+3σ + 2` sample region plus a 1 px bilinear border (unioned with its
 //!    composite quad bounds and transformed through any enclosing isolated layer turns/blurs), and
 //!    each turned/blurred `Layer`'s unrotated local bounds and ancestor-transformed screen bounds
-//!    plus a 1 px AA/bilinear border. Because any overlap aborts the entire frame to a whole-window
-//!    redraw, cascading overlapping `BackdropBlur` chains (cf. #4370) are automatically redrawn
-//!    together from below.
+//!    plus a 1 px AA/bilinear border. A `BackdropBlur`'s `+3σ` source halo may still be overlapped
+//!    when every dirty rectangle stays outside its composite quad (`rect ∩ clip + 1 px`), global
+//!    `fade_stops` are unchanged, and the retained frame shares a byte-identical instance prefix
+//!    through `blur.at` (so only instances painted strictly after the blur changed). Every blur
+//!    painted at or after the first changed index still requires full `+3σ` disjointness, so
+//!    cascading overlapping `BackdropBlur` chains (cf. #4370) remain conservatively whole-frame.
 
 use super::cull::{effect_pixel_bounds, rect_empty, rect_union, u32_rect_to_i32};
 use super::{DamageState, INSTANCE_WORDS, Instance, Kind, LAYER_SHADER_PARAM, MAX_RECTS, Renderer};
@@ -95,8 +98,16 @@ pub(in crate::render) struct EnclosingLayerSig {
 }
 
 /// Snapshot of one active `Kind::BackdropBlur` record's expanded footprint and drawing parameters.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub(super) struct BlurHazard {
+    /// Instance index in the frame's `instances` slice (excluded from `PartialEq` so unrelated
+    /// insertions before the blur do not invalidate a stationary blur for disjoint dirty rects).
+    pub(super) at: u32,
+    /// Padded `[x0, y0, x1, y1)` pixel bounds of the blur's own composite quad (`rect ∩ clip` +
+    /// 1 px AA/border, transformed through any enclosing isolated layers). Partial redraw clears
+    /// dirty rects and skips `draw_backdrop_blur` inside `ActivePass::Borrowed`, so overlapping
+    /// `rect_bounds` always forces a whole-frame redraw even when painted strictly after `at`.
+    pub(super) rect_bounds: [i32; 4],
     /// Padded `[x0, y0, x1, y1)` pixel bounds covering `plan_region` (`+3σ + 2`) with a 1 px
     /// bilinear border, the composite quad bounds, and any enclosing layer turns/blurs.
     pub(super) bounds: [i32; 4],
@@ -114,6 +125,19 @@ pub(super) struct BlurHazard {
     pub(super) is_root: bool,
     /// Folded signature of enclosing inline clips and isolated ancestor layers, if any.
     pub(super) enclosing: Option<EnclosingLayerSig>,
+}
+
+impl PartialEq for BlurHazard {
+    fn eq(&self, other: &Self) -> bool {
+        self.rect_bounds == other.rect_bounds
+            && self.bounds == other.bounds
+            && self.instance_words == other.instance_words
+            && self.region_bits == other.region_bits
+            && self.has_fade == other.has_fade
+            && self.prepared == other.prepared
+            && self.is_root == other.is_root
+            && self.enclosing == other.enclosing
+    }
 }
 
 /// Content identity for one active non-in-place isolated `Layer`.
@@ -178,13 +202,144 @@ pub(super) struct FrameRenderMode {
     pub(super) fade_stops: [u32; 2],
 }
 
-/// Non-in-place hazard snapshot captured when the retained damage texture was drawn whole.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Painter-order prefix knowledge for exempting a `BackdropBlur`'s `+3σ` source halo (never its
+/// composite `rect_bounds`) when all changed instances occur strictly after `blur.at`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct BlurPrefix {
+    /// Smallest instance index that differs from the frame in `retained` (`usize::MAX` when the
+    /// retained prefix up through the last active blur is unchanged), or `None` when unknown.
+    pub(super) first_changed: Option<usize>,
+    /// Allows a catch-up `KeptDraw::Whole` seed (`prev.is_none()`) when dirty rects overlap only
+    /// a blur's `+3σ` source halo (strictly outside `rect_bounds`), so the next frame can verify
+    /// the retained prefix and take `KeptDraw::Partial`.
+    pub(super) allow_seed_halo: bool,
+}
+
+impl BlurPrefix {
+    pub(super) const NONE: Self = Self { first_changed: None, allow_seed_halo: false };
+}
+
+/// Returns the smallest instance index in `slots`, or `None` when empty.
+#[inline]
+pub(super) fn min_slot(slots: &[u32]) -> Option<usize> {
+    slots.iter().copied().min().map(|i| i as usize)
+}
+
+/// Length of the longest exact byte-identical prefix shared by `prev` and `curr`.
+#[inline]
+pub(super) fn common_prefix_len(prev: &[Instance], curr: &[Instance]) -> usize {
+    prev.iter()
+        .zip(curr)
+        .take_while(|(a, b)| bytemuck::bytes_of(*a) == bytemuck::bytes_of(*b))
+        .count()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ArmedPrefixState {
+    #[default]
+    None,
+    Seed { count: u32 },
+    Unchanged { common: usize, count: u32 },
+    Changed { common: usize, count: u32 },
+}
+
+/// Reusable per-renderer scratch for `BackdropBlur` hazard collection and prefix comparison.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HazardScratch {
+    blurs: Vec<BlurHazard>,
+    pending_prefix: Vec<Instance>,
+    state: ArmedPrefixState,
+}
+
+impl HazardScratch {
+    pub(super) fn reset_armed(&mut self) {
+        self.state = ArmedPrefixState::None;
+        self.pending_prefix.clear();
+    }
+
+    pub(super) fn clear_and_shrink(&mut self) {
+        self.blurs.clear();
+        self.blurs.shrink_to_fit();
+        self.pending_prefix.clear();
+        self.pending_prefix.shrink_to_fit();
+        self.state = ArmedPrefixState::None;
+    }
+
+    fn copy_blur_prefix(&mut self, instances: &[Instance]) {
+        self.pending_prefix.clear();
+        if let Some(last) = instances.iter().rposition(|i| i.kind() == Some(Kind::BackdropBlur)) {
+            self.pending_prefix.extend_from_slice(&instances[..=last]);
+        }
+    }
+}
+
+impl DamageState {
+    /// Captures the common prefix (and, only when seeding or changed, the new `0..=last_blur`
+    /// slice) against the retained frame's active `BackdropBlur` prefix.
+    pub(super) fn record_armed_prefix(&mut self, instances: &[Instance]) {
+        let Ok(count) = u32::try_from(instances.len()) else {
+            self.hazard_scratch.reset_armed();
+            return;
+        };
+        if let Some(prev) = self.retained.as_ref().filter(|k| k.current) {
+            let has_prefix = prev.hazards.blurs.is_empty() || !prev.hazards.prefix.is_empty();
+            let common = if has_prefix { common_prefix_len(&prev.hazards.prefix, instances) } else { 0 };
+            if has_prefix && common == prev.hazards.prefix.len() {
+                self.hazard_scratch.pending_prefix.clear();
+                self.hazard_scratch.state = ArmedPrefixState::Unchanged { common, count };
+            } else {
+                self.hazard_scratch.copy_blur_prefix(instances);
+                self.hazard_scratch.state = ArmedPrefixState::Changed { common, count };
+            }
+        } else {
+            self.hazard_scratch.copy_blur_prefix(instances);
+            self.hazard_scratch.state = ArmedPrefixState::Seed { count };
+        }
+    }
+}
+
+fn prefix_matches_blurs(slice: &[Instance], blurs: &[BlurHazard]) -> bool {
+    blurs.iter().all(|b| {
+        slice
+            .get(b.at as usize)
+            .is_some_and(|inst| bytemuck::bytes_of(inst) == bytemuck::cast_slice::<u32, u8>(&b.instance_words))
+    })
+}
+
+fn max_blur_prefix_len(blurs: &[BlurHazard]) -> usize {
+    blurs.iter().map(|b| (b.at as usize).saturating_add(1)).max().unwrap_or(0)
+}
+
+#[inline]
+fn blur_hits_rects(
+    b: &BlurHazard,
+    prev_at: Option<u32>,
+    rects: &[[i32; 4]],
+    prefix: BlurPrefix,
+    fade_unchanged: bool,
+) -> bool {
+    if rects.iter().any(|r| rect_intersects(r, &b.rect_bounds)) {
+        return true;
+    }
+    if !rects.iter().any(|r| rect_intersects(r, &b.bounds)) {
+        return false;
+    }
+    let prefix_safe = fade_unchanged
+        && prev_at.is_none_or(|pa| pa == b.at)
+        && prefix.first_changed.is_some_and(|fc| fc > b.at as usize);
+    !(prefix_safe || (prev_at.is_none() && prefix.allow_seed_halo))
+}
+
+/// Non-in-place hazard snapshot captured when the retained damage texture was drawn whole (with
+/// `prefix` and blur indices kept current across committed partial frames).
+#[derive(Clone, Debug, Default)]
 pub(super) struct RetainedHazards {
     pub(super) blurs: Vec<BlurHazard>,
     pub(super) layers: Vec<LayerHazard>,
     pub(super) srgb_blend: bool,
     pub(super) fade_stops: [u32; 2],
+    /// Exact instances `0..=max(blur.at)` from the frame stored in `retained` (empty without blurs).
+    pub(super) prefix: Vec<Instance>,
 }
 
 impl RetainedHazards {
@@ -193,6 +348,7 @@ impl RetainedHazards {
         self.layers.clear();
         self.srgb_blend = false;
         self.fade_stops = [0; 2];
+        self.prefix.clear();
     }
 
     pub(super) fn replace_from(
@@ -211,8 +367,9 @@ impl RetainedHazards {
 }
 
 /// Validates that every rect in `rects` (`[x0, y0, x1, y1)` half-open device pixels) is strictly
-/// disjoint from all active `BackdropBlur` footprints and non-in-place `Layer` local/screen bounds
-/// (both `prev` old bounds and `curr` new bounds), and when `prev` is `Some` (retained texture is
+/// disjoint from all active `BackdropBlur` footprints (exempting only the `+3σ` source halo outside
+/// `rect_bounds` when `prefix` proves every change is painted strictly after `blur.at`) and
+/// non-in-place `Layer` local/screen bounds, and when `prev` is `Some` (retained texture is
 /// current), that no `BackdropBlur` or non-in-place `Layer` was added, removed, moved, or changed.
 pub(super) fn check_hazards_for_rects(
     prev: Option<&RetainedHazards>,
@@ -220,17 +377,24 @@ pub(super) fn check_hazards_for_rects(
     curr_layers: &LayerHazards,
     rects: &[[i32; 4]],
     mode: FrameRenderMode,
+    prefix: BlurPrefix,
 ) -> Result<(), &'static str> {
-    if let Some(prev) = prev
-        && (prev.blurs != curr_blurs
-            || prev.blurs.iter().any(|b| rects.iter().any(|r| rect_intersects(r, &b.bounds))))
-    {
-        return Err("backdrop blur");
+    if let Some(prev) = prev {
+        if prev.blurs != curr_blurs {
+            return Err("backdrop blur");
+        }
+        let fade_unchanged = prev.fade_stops == mode.fade_stops;
+        if prev.blurs.iter().zip(curr_blurs).any(|(pb, cb)| {
+            blur_hits_rects(cb, Some(pb.at), rects, prefix, fade_unchanged)
+        }) {
+            return Err("backdrop blur");
+        }
     }
     if !curr_blurs.is_empty()
         && (!mode.viewport_matches
             || (!mode.dst_copy_src && curr_blurs.iter().any(|b| b.is_root))
-            || curr_blurs.iter().any(|b| rects.iter().any(|r| rect_intersects(r, &b.bounds))))
+            || (prev.is_none()
+                && curr_blurs.iter().any(|b| blur_hits_rects(b, None, rects, prefix, true))))
     {
         return Err("backdrop blur");
     }
@@ -363,9 +527,24 @@ impl Renderer {
             let Some(plan) = backdrop_blur::plan_region(inst, self.layers.viewport) else {
                 continue;
             };
+            let clipped_rect = [
+                inst.rect[0].max(inst.clip[0]),
+                inst.rect[1].max(inst.clip[1]),
+                (inst.rect[0] + inst.rect[2]).min(inst.clip[2]),
+                (inst.rect[1] + inst.rect[3]).min(inst.clip[3]),
+            ];
+            let mut rect_bounds = padded_edges_to_i32(clipped_rect, 1.0, size).ok_or("backdrop blur")?;
             let mut bounds = padded_edges_to_i32(plan.region, 1.0, size).ok_or("backdrop blur")?;
             bounds = rect_union(bounds, effect_pixel_bounds(inst, w, h));
             if let Some(layer_idx) = target {
+                let screen_rect = self
+                    .layers
+                    .transform_edges_to_screen(layer_idx, clipped_rect, true)
+                    .ok_or("backdrop blur")?;
+                rect_bounds = rect_union(
+                    rect_bounds,
+                    padded_edges_to_i32(screen_rect, 1.0, size).ok_or("backdrop blur")?,
+                );
                 let screen_edges = self
                     .layers
                     .transform_edges_to_screen(layer_idx, plan.region, true)
@@ -376,6 +555,8 @@ impl Renderer {
             let mut instance_words = [0u32; INSTANCE_WORDS];
             instance_words.copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(inst)));
             out.push(BlurHazard {
+                at,
+                rect_bounds,
                 bounds,
                 instance_words,
                 region_bits: f32x4_bits(plan.region),
@@ -396,17 +577,19 @@ impl Renderer {
         slots: bool,
         rects: &[[i32; 4]],
         size: (u32, u32),
+        first_changed: Option<usize>,
     ) -> Result<(), &'static str> {
         self.non_spatial_in_place(slots)?;
         let mut d = super::lock(&self.damage);
-        let mut curr_blurs = std::mem::take(&mut d.blur_scratch);
+        let mut curr_blurs = std::mem::take(&mut d.hazard_scratch.blurs);
         let mode = self.hazard_render_mode(size, true);
+        let hint = BlurPrefix { first_changed, allow_seed_halo: false };
         let res = self.collect_blur_hazards(size, &mut curr_blurs).and_then(|()| {
             let prev = d.retained.as_ref().filter(|k| k.current).map(|k| &k.hazards);
-            check_hazards_for_rects(prev, &curr_blurs, &self.layers.hazards, rects, mode)
+            check_hazards_for_rects(prev, &curr_blurs, &self.layers.hazards, rects, mode, hint)
         });
         curr_blurs.clear();
-        d.blur_scratch = curr_blurs;
+        d.hazard_scratch.blurs = curr_blurs;
         res
     }
 
@@ -415,18 +598,20 @@ impl Renderer {
         slots: bool,
         rects: &[[u32; 4]],
         size: (u32, u32),
+        first_changed: Option<usize>,
     ) -> Result<(), &'static str> {
         let count = rects.len().min(MAX_RECTS);
         let mut buf = [[0i32; 4]; MAX_RECTS];
         for (dst, &src) in buf[..count].iter_mut().zip(&rects[..count]) {
             *dst = u32_rect_to_i32(src);
         }
-        self.check_i32_rects_in_place(slots, &buf[..count], size)
+        self.check_i32_rects_in_place(slots, &buf[..count], size, first_changed)
     }
 
     /// Validates `d.armed` against non-spatial blockers, current frame hazards, and (when the
-    /// retained texture is current) previous frame hazards. When a catch-up whole frame is about
-    /// to render into `retained`, snapshots the new hazards into `retained.hazards`.
+    /// retained texture is current) previous frame hazards. Snapshots hazards and the active blur
+    /// instance prefix on catch-up whole frames, and updates the stored prefix when a partial
+    /// frame changes instances before the last active blur.
     pub(super) fn check_armed_in_place(
         &self,
         d: &mut DamageState,
@@ -441,20 +626,63 @@ impl Renderer {
         for (dst, &src) in buf[..count].iter_mut().zip(&d.armed[..count]) {
             *dst = u32_rect_to_i32(src);
         }
-        let mut curr_blurs = std::mem::take(&mut d.blur_scratch);
+        let mut scratch = std::mem::take(&mut d.hazard_scratch);
         let mode = self.hazard_render_mode(dst_size, dst_copy_src);
-        let res = self.collect_blur_hazards(dst_size, &mut curr_blurs).and_then(|()| {
+        let mut verified_prefix = false;
+        let res = self.collect_blur_hazards(dst_size, &mut scratch.blurs).and_then(|()| {
             let prev = d.retained.as_ref().filter(|k| k.current).map(|k| &k.hazards);
-            check_hazards_for_rects(prev, &curr_blurs, &self.layers.hazards, &buf[..count], mode)
+            let hint = match (prev, scratch.state) {
+                (Some(p), ArmedPrefixState::Unchanged { common, count })
+                    if count == self.count && prefix_matches_blurs(&p.prefix, &scratch.blurs) =>
+                {
+                    verified_prefix = true;
+                    BlurPrefix { first_changed: Some(common), allow_seed_halo: false }
+                }
+                (Some(_), ArmedPrefixState::Changed { common, count })
+                    if count == self.count
+                        && prefix_matches_blurs(&scratch.pending_prefix, &scratch.blurs) =>
+                {
+                    verified_prefix = true;
+                    BlurPrefix { first_changed: Some(common), allow_seed_halo: false }
+                }
+                (None, ArmedPrefixState::Seed { count })
+                    if count == self.count
+                        && prefix_matches_blurs(&scratch.pending_prefix, &scratch.blurs) =>
+                {
+                    verified_prefix = true;
+                    BlurPrefix { first_changed: None, allow_seed_halo: true }
+                }
+                _ => BlurPrefix::NONE,
+            };
+            check_hazards_for_rects(prev, &scratch.blurs, &self.layers.hazards, &buf[..count], mode, hint)
         });
         if res.is_ok()
             && let Some(k) = d.retained.as_mut()
-            && !k.current
         {
-            k.hazards.replace_from(&mut curr_blurs, &self.layers.hazards.entries, mode);
+            let keep_len = max_blur_prefix_len(&scratch.blurs);
+            if !k.current {
+                k.hazards.replace_from(&mut scratch.blurs, &self.layers.hazards.entries, mode);
+                if verified_prefix {
+                    std::mem::swap(&mut k.hazards.prefix, &mut scratch.pending_prefix);
+                    k.hazards.prefix.truncate(keep_len);
+                } else {
+                    k.hazards.prefix.clear();
+                }
+            } else if matches!(scratch.state, ArmedPrefixState::Changed { .. }) {
+                std::mem::swap(&mut k.hazards.blurs, &mut scratch.blurs);
+                if verified_prefix {
+                    std::mem::swap(&mut k.hazards.prefix, &mut scratch.pending_prefix);
+                    k.hazards.prefix.truncate(keep_len);
+                } else {
+                    k.hazards.prefix.clear();
+                }
+            } else if !verified_prefix {
+                k.hazards.prefix.clear();
+            }
         }
-        curr_blurs.clear();
-        d.blur_scratch = curr_blurs;
+        scratch.blurs.clear();
+        scratch.reset_armed();
+        d.hazard_scratch = scratch;
         res
     }
 }

@@ -456,6 +456,14 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn release_hidden_damage(&mut self) {
+        self.damage.reset();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_damage_retained();
+        }
+    }
+
     pub(super) fn set_active_inner(
         &mut self,
         active: bool,
@@ -468,7 +476,7 @@ impl<S: 'static> TypedPage<S> {
         let focused = active && host_focused;
         #[cfg(target_os = "android")]
         if !visible {
-            self.damage.reset();
+            self.release_hidden_damage();
         }
         self.shared.set_visible(visible);
         if active {
@@ -511,7 +519,7 @@ impl<S: 'static> TypedPage<S> {
     pub(super) fn set_host_visible_inner(&mut self, visible: bool) {
         #[cfg(target_os = "android")]
         if !visible {
-            self.damage.reset();
+            self.release_hidden_damage();
         }
         self.shared.set_visible(visible);
         if let Some(rt) = &mut self.rt {
@@ -535,7 +543,7 @@ impl<S: 'static> TypedPage<S> {
 
     pub(super) fn mark_closed_inner(&mut self) {
         #[cfg(target_os = "android")]
-        self.damage.reset();
+        self.release_hidden_damage();
         self.notify_released();
         self.ready_notified = false;
         self.handle.set_ready(false);
