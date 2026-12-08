@@ -30,7 +30,7 @@ impl Host {
                     crate::marks::mark("gpu.window.software_deferred");
                 }
             }
-            IdleHandover::Start { defer_software } => self.start_gpu_with(true, false, defer_software),
+            IdleHandover::Start { defer_software } => self.start_gpu_with(true, false, defer_software, false),
         }
     }
 
@@ -46,6 +46,7 @@ impl Host {
     pub(in crate::window::win32) fn start_gpu_for_needs_gpu(&mut self) {
         if self.poll_gpu_loss() { return; }
         let mut wake_ready = false;
+        let mut from_software_deferred = false;
         let should_start = {
             let Some(w) = self.win.as_mut() else { return };
             let SurfaceMode::Cpu { job, .. } = &mut w.native.mode else { return };
@@ -53,6 +54,7 @@ impl Host {
                 GpuJob::Waiting { .. } => true,
                 GpuJob::SoftwareDeferred => {
                     *job = GpuJob::Waiting { tries: 0, retry_at: None };
+                    from_software_deferred = true;
                     true
                 }
                 GpuJob::Building { urgent, raised, thread, ready, .. } => {
@@ -74,14 +76,14 @@ impl Host {
             self.native_handle.send(WakeEvent::GpuReady);
         }
         if should_start {
-            self.start_gpu_with(false, true, false);
+            self.start_gpu_with(false, true, false, from_software_deferred);
         }
     }
 
     /// Starts making the GPU for this window on a thread (`below`: at below-normal priority, as
     /// after the first frame; a frame that needs the GPU makes it at normal priority with
     /// `urgent = true` and `defer_software = false`).
-    fn start_gpu_with(&mut self, below: bool, urgent: bool, defer_software: bool) {
+    fn start_gpu_with(&mut self, below: bool, urgent: bool, defer_software: bool, from_software_deferred: bool) {
         if self.poll_gpu_loss() { return; }
         let Some(w) = self.win.as_mut() else { return };
         let SurfaceMode::Cpu { job, .. } = &mut w.native.mode else { return };
@@ -98,7 +100,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, vsync, features, &instances, defer_software));
+            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, vsync, features, &instances, defer_software, from_software_deferred));
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
@@ -139,7 +141,7 @@ impl Host {
                     // A NeedsGpu frame escalated this idle handover while it was checking adapters:
                     // restart immediately allowing software adapters.
                     if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
-                        *job = GpuJob::Waiting { tries: 0, retry_at: None };
+                        *job = GpuJob::SoftwareDeferred;
                     }
                     self.start_gpu_for_needs_gpu();
                     return;

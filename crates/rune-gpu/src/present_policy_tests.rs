@@ -1,0 +1,221 @@
+use super::{
+    INTEL_VENDOR_ID, MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, dx12_handover_swapchain_kind,
+    forces_whole_frames, is_dx12_warp, is_intel_haswell_device_id, is_legacy_intel_dx12,
+    is_legacy_intel_dx12_driver, parse_dx12_driver_version, warp_handover_prefers_hwnd,
+    whole_frames_reason,
+};
+
+fn adapter(
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+    vendor: u32,
+    device: u32,
+    name: &str,
+    driver: &str,
+) -> wgpu::AdapterInfo {
+    wgpu::AdapterInfo {
+        name: name.into(),
+        vendor,
+        device,
+        driver: driver.into(),
+        ..wgpu::AdapterInfo::new(device_type, backend)
+    }
+}
+
+#[test]
+fn parse_dx12_driver_version_accepts_four_part_versions_and_rejects_malformed() {
+    assert_eq!(parse_dx12_driver_version("20.19.15.5126"), Some([20, 19, 15, 5126]));
+    assert_eq!(parse_dx12_driver_version("  32.0.101.6078\r\n"), Some([32, 0, 101, 6078]));
+    assert_eq!(parse_dx12_driver_version("0.0.0.0"), Some([0, 0, 0, 0]));
+    assert_eq!(parse_dx12_driver_version("65535.65535.65535.65535"), Some([u16::MAX; 4]));
+
+    for bad in [
+        "",
+        "   ",
+        "20",
+        "20.19.15",
+        "20.19.15.5126.1",
+        "20.19..5126",
+        "+20.19.15.5126",
+        "-1.0.0.0",
+        "65536.0.0.0",
+        "20.19.15.5126-beta",
+        "Mesa 20.3.4",
+    ] {
+        assert_eq!(parse_dx12_driver_version(bad), None, "expected None for {bad:?}");
+    }
+}
+
+#[test]
+fn legacy_intel_driver_classifier_targets_pre_wddm_2_1_only() {
+    assert_eq!(MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, 21);
+
+    for legacy in [
+        "1.0.0.0",
+        "10.18.15.4248",
+        "20.19.15.4531",
+        "20.19.15.5126",
+        "20.19.15.5171",
+        "20.99.99.9999",
+    ] {
+        assert!(is_legacy_intel_dx12_driver(legacy), "expected legacy for {legacy:?}");
+    }
+
+    for safe in [
+        "",
+        "0.0.0.0",
+        "Mesa 20.3.4",
+        "21.0.0.0",
+        "21.20.16.4550",
+        "26.20.100.8141",
+        "27.20.100.9664",
+        "30.0.101.1660",
+        "31.0.101.5590",
+        "32.0.101.6078",
+    ] {
+        assert!(!is_legacy_intel_dx12_driver(safe), "expected modern/unknown for {safe:?}");
+    }
+}
+
+#[test]
+fn haswell_device_id_table_matches_gen7_5_and_excludes_newer_generations() {
+    for hsw in [
+        0x0402, 0x0412, 0x0416, 0x041A, 0x041E, 0x0426, // Desktop/mobile GT1-GT3 (HD 4600, 4400)
+        0x0A06, 0x0A16, 0x0A1E, 0x0A26, 0x0A2E,         // ULT (HD 4400, 4200, 5000, Iris 5100)
+        0x0C12, 0x0C26,                                 // SDV
+        0x0D12, 0x0D22, 0x0D26,                         // Crystal Well (Iris Pro 5200)
+    ] {
+        assert!(is_intel_haswell_device_id(hsw), "expected Haswell for 0x{hsw:04X}");
+    }
+
+    for newer in [
+        0x1616, // Broadwell HD 5500
+        0x1912, // Skylake HD 530
+        0x1916, // Skylake HD 520
+        0x5912, // Kaby Lake HD 630
+        0x3E92, // Coffee Lake UHD 630
+        0x9BC5, // Comet Lake UHD 630
+        0x8A52, // Ice Lake Iris Plus
+        0x9A49, // Tiger Lake Iris Xe
+        0x46A6, // Alder Lake Iris Xe
+        0xA7A0, // Raptor Lake Iris Xe
+        0x7D55, // Meteor Lake Arc Graphics
+        0x56A0, // Arc A770
+        0xE20B, // Arc B580 (Battlemage)
+        0x64A0, // Lunar Lake Arc 140V
+    ] {
+        assert!(!is_intel_haswell_device_id(newer), "unexpected Haswell match for 0x{newer:04X}");
+    }
+}
+
+#[test]
+fn whole_frames_policy_catches_haswell_and_warp_while_leaving_modern_hardware_untouched() {
+    use wgpu::{Backend, DeviceType};
+
+    // Issue #2651: Intel HD Graphics 4600 on Windows 10 driver 20.19.15.5126.
+    let hd4600 = adapter(
+        Backend::Dx12,
+        DeviceType::IntegratedGpu,
+        INTEL_VENDOR_ID,
+        0x0412,
+        "Intel(R) HD Graphics 4600",
+        "20.19.15.5126",
+    );
+    assert!(is_legacy_intel_dx12(&hd4600));
+    assert!(!is_dx12_warp(&hd4600));
+    assert_eq!(whole_frames_reason(&hd4600), Some("legacy intel dx12"));
+    assert!(forces_whole_frames(&hd4600));
+
+    // Haswell with missing CheckInterfaceSupport driver version ("0.0.0.0") is still guarded by ID.
+    let hd4600_unknown_drv = adapter(
+        Backend::Dx12,
+        DeviceType::IntegratedGpu,
+        INTEL_VENDOR_ID,
+        0x0416,
+        "Intel(R) HD Graphics 4600",
+        "0.0.0.0",
+    );
+    assert_eq!(whole_frames_reason(&hd4600_unknown_drv), Some("legacy intel dx12"));
+
+    // Broadwell stuck on EOL WDDM 2.0 20.19.15.x driver is also guarded by driver version.
+    let broadwell_eol = adapter(
+        Backend::Dx12,
+        DeviceType::IntegratedGpu,
+        INTEL_VENDOR_ID,
+        0x1616,
+        "Intel(R) HD Graphics 5500",
+        "20.19.15.5171",
+    );
+    assert_eq!(whole_frames_reason(&broadwell_eol), Some("legacy intel dx12"));
+
+    // Issue #1963: WARP software fallback on non-D3D12 hardware (e.g. GeForce 405 WDDM 1.2).
+    let warp = adapter(
+        Backend::Dx12,
+        DeviceType::Cpu,
+        0x1414,
+        0x008C,
+        "Microsoft Basic Render Driver",
+        "10.0.19041.3636",
+    );
+    assert!(is_dx12_warp(&warp));
+    assert!(!is_legacy_intel_dx12(&warp));
+    assert_eq!(whole_frames_reason(&warp), Some("dx12 warp"));
+    assert!(forces_whole_frames(&warp));
+
+    // Headless DXGI WARP entry without DXGI_ADAPTER_FLAG_SOFTWARE (identified by 0x1414:0x008C).
+    let warp_headless = adapter(
+        Backend::Dx12,
+        DeviceType::Other,
+        0x1414,
+        0x008C,
+        "Microsoft Basic Render Driver",
+        "10.0.22621.1",
+    );
+    assert_eq!(whole_frames_reason(&warp_headless), Some("dx12 warp"));
+
+    // Modern Intel, NVIDIA, AMD on DX12 and all non-DX12 adapters stay on partial frames.
+    let untouched = [
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1912, "Intel(R) HD Graphics 530", "21.20.16.4550"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "0.0.0.0"),
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, INTEL_VENDOR_ID, 0x56A0, "Intel(R) Arc(TM) A770 Graphics", "32.0.101.6078"),
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", "32.0.15.6636"),
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x10DE, 0x1B80, "NVIDIA GeForce GTX 1080", "20.0.0.0"),
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x1002, 0x744C, "AMD Radeon RX 7900 XTX", "32.0.11037.4004"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, 0x1002, 0x13C0, "AMD Radeon(TM) Graphics", "31.0.24002.92"),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x0412, "Intel(R) HD Graphics 4600", "20.19.15.5126"),
+        adapter(Backend::Vulkan, DeviceType::Cpu, 0x10005, 0x0000, "llvmpipe", "24.0.0"),
+        adapter(Backend::Metal, DeviceType::IntegratedGpu, 0x106B, 0x0000, "Apple M4", ""),
+    ];
+    for info in &untouched {
+        assert_eq!(whole_frames_reason(info), None, "must not force whole frames on {} ({:?}, {})", info.name, info.backend, info.driver);
+        assert!(!forces_whole_frames(info));
+    }
+}
+
+#[test]
+fn warp_handover_prefers_hwnd_unless_visual_is_explicitly_requested() {
+    use wgpu::{Backend, DeviceType, Dx12SwapchainKind};
+
+    assert!(warp_handover_prefers_hwnd(None));
+    assert!(warp_handover_prefers_hwnd(Some(Dx12SwapchainKind::DxgiFromHwnd)));
+    assert!(!warp_handover_prefers_hwnd(Some(Dx12SwapchainKind::DxgiFromVisual)));
+
+    let warp = adapter(Backend::Dx12, DeviceType::Cpu, 0x1414, 0x008C, "Microsoft Basic Render Driver", "10.0.19041.3636");
+    assert_eq!(dx12_handover_swapchain_kind(&warp, None), Dx12SwapchainKind::DxgiFromHwnd);
+    assert_eq!(dx12_handover_swapchain_kind(&warp, Some(Dx12SwapchainKind::DxgiFromHwnd)), Dx12SwapchainKind::DxgiFromHwnd);
+    assert_eq!(dx12_handover_swapchain_kind(&warp, Some(Dx12SwapchainKind::DxgiFromVisual)), Dx12SwapchainKind::DxgiFromVisual);
+
+    // Hardware GPUs (including modern Intel Xe/Arc, NVIDIA, AMD, and Haswell) keep DirectComposition by default.
+    for hw in [
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x0412, "Intel(R) HD Graphics 4600", "20.19.15.5126"),
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", "32.0.15.6636"),
+        adapter(Backend::Dx12, DeviceType::DiscreteGpu, 0x1002, 0x744C, "AMD Radeon RX 7900 XTX", "32.0.11037.4004"),
+        adapter(Backend::Vulkan, DeviceType::Cpu, 0x10005, 0x0000, "llvmpipe", "24.0.0"),
+    ] {
+        assert_eq!(dx12_handover_swapchain_kind(&hw, None), Dx12SwapchainKind::DxgiFromVisual, "hardware/non-DX12 {} keeps DComp", hw.name);
+        assert_eq!(dx12_handover_swapchain_kind(&hw, Some(Dx12SwapchainKind::DxgiFromHwnd)), Dx12SwapchainKind::DxgiFromHwnd);
+        assert_eq!(dx12_handover_swapchain_kind(&hw, Some(Dx12SwapchainKind::DxgiFromVisual)), Dx12SwapchainKind::DxgiFromVisual);
+    }
+}

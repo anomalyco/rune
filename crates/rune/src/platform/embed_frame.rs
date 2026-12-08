@@ -487,7 +487,7 @@ impl EmbedDamage {
         host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
         renderer.next_instances(rt.paint_count(), None);
         renderer.arm_for_compositor(false);
-        let in_place = !target.has_alpha && !images_changed && !target.has_compositor;
+        let in_place = !target.has_alpha && !images_changed && !target.has_compositor && !gpu.forces_whole_frames();
         let clear = rt.clear_color();
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());

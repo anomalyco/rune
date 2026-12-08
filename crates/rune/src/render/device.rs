@@ -27,6 +27,9 @@ pub struct Gpu {
     /// Cached adapter backend so per-frame checks avoid `adapter.get_info()` heap allocations.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) backend: wgpu::Backend,
+    /// Static reason when this adapter forces whole frames (no partial damage / `Present1` rects).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) whole_frames_reason: Option<&'static str>,
     /// Shared device-lost and uncaptured-error callback state (`gpu_loss`).
     pub(super) callbacks: super::gpu_loss::GpuCallbacks,
     /// D3D12 removes a device before wgpu hears of it (`Gpu::is_lost`).

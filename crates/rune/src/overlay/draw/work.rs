@@ -215,7 +215,7 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
         let rt = overlay.app.rt();
         let clear = [0.0; 4];
         let copy_dst = crate::render::damage_restore_via_copy(live.config.usage, gpu.backend());
-        let whole = live.alpha.is_some() || images_changed || overlay.app.has_compositor();
+        let whole = live.alpha.is_some() || images_changed || overlay.app.has_compositor() || gpu.forces_whole_frames();
         let swap = crate::window::surface_generation(&live.surface);
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]

@@ -47,12 +47,85 @@ pub(super) fn create_hwnd_surface(instance: &wgpu::Instance, hwnd: isize) -> Res
 enum SetupOutcome {
     Ready(Box<(wgpu::SurfaceConfiguration, Renderer)>),
     SoftwareDeferred,
+    RetrySoftwareOnHwnd,
+}
+
+/// Prepares a WARP software adapter on a plain HWND swap chain (`DxgiFromHwnd`), skipping
+/// DirectComposition on opaque Windows handovers when legacy non-D3D12 WDDM drivers fall back to
+/// WARP (`Ref anomalyco/opencode-rune#1963`).
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn prepare_warp_hwnd(
+    hwnd: isize,
+    size: (u32, u32),
+    srgb: bool,
+    wide_color: bool,
+    vsync: bool,
+    features: wgpu::Features,
+    latest: &Mutex<Vec<crate::render::Instance>>,
+) -> PrepareOutcome {
+    let hwnd_instance = Gpu::wgpu_dx12_hwnd_instance();
+    let make_surface = |instance: &wgpu::Instance| create_hwnd_surface(instance, hwnd);
+    let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<(wgpu::SurfaceConfiguration, Renderer), SurfaceSetupError> {
+        let size = drawable_size(None, size, max_surface_dim(Some(gpu)));
+        let (config, _translucent) = surface_config_with(surface, &gpu.adapter, size, srgb, false, wide_color, vsync)
+            .ok_or_else(|| SurfaceSetupError::unsupported("the GPU can't present to this window"))?;
+        configure_checked(surface, gpu, &config).map_err(|error| SurfaceSetupError::from_configure("", error))?;
+        let effective_srgb = if is_wide_color_config(&config) { false } else { srgb };
+        let target_format = crate::window::blend_target(config.format, effective_srgb);
+        let mut renderer = match prewarmed {
+            Some(mut renderer) => {
+                renderer.try_set_format(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?;
+                renderer
+            }
+            None => Renderer::try_new_classified(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?,
+        };
+        renderer.attach_gpu(gpu);
+        Ok((config, renderer))
+    };
+    let reused = crate::render::live_surface_gpu().and_then(|gpu| {
+        if !rune_gpu::present_policy::is_dx12_warp(&gpu.adapter.get_info())
+            || !gpu.shares_dx12_instance(&hwnd_instance)
+        {
+            return None;
+        }
+        let surface = make_surface(&gpu.instance).ok()?;
+        if !crate::render::translucency::serves(&gpu, &surface, features, false) {
+            return None;
+        }
+        match setup_surface(&gpu, &surface, None) {
+            Ok((config, renderer)) => Some((gpu, surface, config, renderer)),
+            Err(_) => None,
+        }
+    });
+    let (gpu, surface, config, mut renderer) = match reused {
+        Some(res) => res,
+        None => match Gpu::for_surface_setup_software_on(hwnd_instance, features, make_surface, setup_surface)
+            .map_err(format_window_setup_error)
+        {
+            Ok((gpu, surface, (config, renderer))) => (Arc::new(gpu), surface, config, renderer),
+            Err(error) => return PrepareOutcome::Failed(error),
+        },
+    };
+    let effective_srgb = if is_wide_color_config(&config) { false } else { srgb };
+    let target_format = crate::window::blend_target(config.format, effective_srgb);
+    let instances = std::mem::take(&mut *latest.lock().unwrap_or_else(|e| e.into_inner()));
+    warm_frame(&gpu, &mut renderer, target_format, effective_srgb, (config.width, config.height), &instances);
+    crate::marks::mark("gpu.window.warmed");
+    PrepareOutcome::Ready(Box::new(Prepared { gpu, renderer, surface, config, handover: None }))
 }
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code, clippy::too_many_arguments)]
-pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: bool, vsync: bool, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool) -> PrepareOutcome {
-    let handover = match Gpu::dx12_swapchain_kind() {
+pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: bool, vsync: bool, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool, from_software_deferred: bool) -> PrepareOutcome {
+    let swapchain_kind = Gpu::dx12_swapchain_kind();
+    let env_override = wgpu::Dx12SwapchainKind::from_env();
+    let policy = crate::gpu::pick::env_policy();
+    let prefer_warp_hwnd = should_prefer_warp_hwnd_handover(policy, env_override);
+    if should_start_warp_hwnd_directly(from_software_deferred, swapchain_kind, policy, env_override) {
+        return prepare_warp_hwnd(hwnd, size, srgb, wide_color, vsync, features, latest);
+    }
+    let handover = match swapchain_kind {
         wgpu::Dx12SwapchainKind::DxgiFromHwnd => None,
         wgpu::Dx12SwapchainKind::DxgiFromVisual => match Handover::new(hwnd).map_err(with_wine_hwnd_hint) {
             Ok(h) => Some(h),
@@ -69,17 +142,23 @@ pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: boo
         None => create_hwnd_surface(instance, hwnd),
     };
     let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<SetupOutcome, SurfaceSetupError> {
+        let info = gpu.adapter.get_info();
         // Belt-and-suspenders: if an automatic idle handover on a non-D3D12 virtual adapter
         // fell through to a software GPU (WARP), stop before configuring any swap chain or
         // compiling shaders.
-        if should_defer_prepared_adapter(defer_software, gpu.adapter.get_info().device_type) {
+        if should_defer_prepared_adapter(defer_software, info.device_type) {
             return Ok(SetupOutcome::SoftwareDeferred);
+        }
+        // When an automatic opaque handover resolves to WARP without an explicit `visual` override,
+        // drop the uncommitted DirectComposition target and configure a plain HWND swap chain.
+        if should_retry_warp_on_hwnd(handover.is_some(), prefer_warp_hwnd, &info) {
+            return Ok(SetupOutcome::RetrySoftwareOnHwnd);
         }
         let size = drawable_size(None, size, max_surface_dim(Some(gpu)));
         let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, size, srgb, false, wide_color, vsync)
             .ok_or_else(|| SurfaceSetupError::unsupported("the GPU can't present to this window"))?;
         if handover.is_some()
-            && let Some(mode) = vrr_alpha_mode(gpu.adapter.get_info().vendor, translucent)
+            && let Some(mode) = vrr_alpha_mode(info.vendor, translucent)
         {
             config.alpha_mode = mode;
         }
@@ -126,6 +205,10 @@ pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, wide_color: boo
             drop((surface, gpu, handover));
             return PrepareOutcome::SoftwareDeferred;
         }
+        SetupOutcome::RetrySoftwareOnHwnd => {
+            drop((surface, gpu, handover));
+            return prepare_warp_hwnd(hwnd, size, srgb, wide_color, vsync, features, latest);
+        }
     };
     let effective_srgb = if is_wide_color_config(&config) { false } else { srgb };
     let target_format = crate::window::blend_target(config.format, effective_srgb);
@@ -163,7 +246,7 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> {
     if hwnd.is_null() { return Err("no window could be made to warm the GPU on".into()); }
     // What a window's hand-over makes: the device, the frame and fill pipelines for its swap
     // chain's format, then (started by the warm frame's prepare) the pinned ones.
-    let made = run_prepare_guarded(|| prepare(hwnd as isize, (1280, 800), true, false, true, wgpu::Features::empty(), &Mutex::new(Vec::new()), false));
+    let made = run_prepare_guarded(|| prepare(hwnd as isize, (1280, 800), true, false, true, wgpu::Features::empty(), &Mutex::new(Vec::new()), false, false));
     let result = match made {
         PrepareOutcome::Ready(mut prepared) => { prepared.renderer.wait_pinned(); Ok(()) }
         PrepareOutcome::SoftwareDeferred => Ok(()),

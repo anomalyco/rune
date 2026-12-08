@@ -65,7 +65,8 @@ pub(in crate::window) enum GpuJob {
 pub(in crate::window) type PrepareOutcome = PrepareResult<Box<Prepared>>;
 
 /// What the GPU thread makes for a window. `handover` is `Some` on DirectComposition and
-/// `None` when `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` selects a plain HWND swap chain (opaque only).
+/// `None` when `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` or automatic WARP fallback selects a plain
+/// HWND swap chain (opaque only).
 /// Fields drop in order: `renderer` and `surface` before `handover` and `gpu`.
 #[cfg(target_os = "windows")]
 pub(in crate::window) struct Prepared {
