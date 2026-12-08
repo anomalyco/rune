@@ -452,7 +452,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         let core = rt.core_mut();
         let editor = editor::sample_editor(core);
         let ime_allowed = editor.config.is_some();
-        let ime_text = if ime_allowed { core.ime_text() } else { None };
+        let prev_start = if editor.reset { None } else { self.ime_window.origin() };
+        let ime_text = if ime_allowed { core.ime_text_window(prev_start) } else { None };
         let preedit = if ime_allowed {
             core.focused_preedit()
         } else {

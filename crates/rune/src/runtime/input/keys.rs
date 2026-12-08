@@ -690,6 +690,14 @@ impl RuntimeCore {
         self.focused_input().and_then(|i| i.edit.ime_text())
     }
 
+    /// The focused field's bounded multi-line text window around its selection, keeping
+    /// `prev_start` steady while the selection stays comfortably inside `IME_WINDOW_BYTES`.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn ime_text_window(&self, prev_start: Option<usize>) -> Option<crate::edit::ImeText> {
+        if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
+        self.focused_input().and_then(|i| i.edit.ime_text_window(prev_start, crate::edit::IME_WINDOW_BYTES))
+    }
+
     /// The focused field's open composition and its cursor range, for a script's tree.
     pub(crate) fn focused_preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
         self.focused_input().filter(|i| !i.edit.is_secure()).and_then(|i| i.edit.preedit())
