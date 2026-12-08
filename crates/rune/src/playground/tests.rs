@@ -639,3 +639,6 @@ mod press;
 
 #[path = "widths_tests.rs"]
 mod widths_tests;
+
+#[path = "time_tests.rs"]
+mod time_tests;

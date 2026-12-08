@@ -16,6 +16,7 @@ impl<S: 'static> Live<S> {
         let stage_size = self.core.stage_size(viewport);
         let content = self.stage_content(app, view, cx, env, stage_size);
         let side_slot = self.side_slot(app, cx);
+        cx.time_scale(self.core.time.composed_scale());
         let chrome = Chrome {
             accent: cx.accent(),
             focus_color: cx.focus_color(),
@@ -47,11 +48,13 @@ impl<S: 'static> Live<S> {
         if let Some(scene) = self.scene() {
             let (_, view) = self.stage.sides.iter().find(|(s, _)| *s == self.core.selected)?;
             let mut stage = cx.retype::<S>();
+            stage.time_scale(self.core.time.story_scale());
             let root = match view {
                 Side::Stage(view) => view(&scene.state, &mut stage),
                 Side::Real(view) => view(&scene.state, app, &mut stage),
                 Side::Keys(view, _) => view(&scene.state, self.core.side_active(), &mut stage),
             };
+            self.core.time.set_story_scale(stage.core.time_scale);
             cx.absorb(stage);
             return Some(root);
         }
@@ -71,7 +74,9 @@ impl<S: 'static> Live<S> {
         stage.set_window_size(stage_size);
         stage.clear_chrome();
         if self.core.reduce_motion { stage.reduced_motion(true); }
+        stage.time_scale(self.core.time.story_scale());
         let root = f(&mut stage);
+        self.core.time.set_story_scale(stage.core.time_scale);
         cx.absorb(stage);
         root
     }
@@ -117,12 +122,18 @@ impl LiveCore {
         unit.set_window_size(stage_size);
         unit.clear_chrome();
         if self.reduce_motion { unit.reduced_motion(true); }
-        Some(own.view(stage, unit))
+        unit.time_scale(self.time.story_scale());
+        let root = own.view(stage, unit);
+        self.time.set_story_scale(unit.core.time_scale);
+        Some(root)
     }
 
     pub(super) fn own_side_view(&self, unit: &mut Cx<()>) -> Option<El> {
         let (own, stage) = self.own()?;
-        own.side(stage, self.side_active(), unit)
+        unit.time_scale(self.time.story_scale());
+        let root = own.side(stage, self.side_active(), unit);
+        self.time.set_story_scale(unit.core.time_scale);
+        root
     }
 
     pub(super) fn open_view(&self, content: Option<El>, side_slot: Option<El>, chrome: Chrome, dark: bool, viewport: (f32, f32)) -> El {
@@ -176,6 +187,7 @@ impl LiveCore {
         row().key("playground-stage-controls").w(sidebar_w).h(HEADER).px(8.0).gap(2.0).center_y()
             .children(sizes)
             .child(spacer())
+            .children(self.time_controls(t, window_dark))
             .child(reduce)
             .child(theme)
     }
@@ -188,9 +200,9 @@ impl LiveCore {
             .chain(self.sizes.iter().enumerate().map(|(i, (n, (w, h)))| ((i + 1).to_string(), format!("{n}  {w}×{h}"))))
             .collect();
         let (size, count) = (self.size, self.sizes.len() + 1);
-        row().key("playground-size").h(CONTROL).pl(8.0).pr(4.0).gap(2.0).center_y().radius(radius::SM)
+        row().key("playground-size").h(CONTROL).pl(8.0).pr(4.0).gap(2.0).center_y().radius(radius::SM).shrink()
             .hover(t.hover).press(t.press)
-            .child(text(current).font(type_::LABEL).color(t.text))
+            .child(text(current).font(type_::LABEL).color(t.text).truncate())
             .child(icon(&CHEVRON_DOWN, 16.0).color(t.text_secondary))
             .role("button").label("Stage size")
             .on_press_tx(move |_: &mut Controls, tx: &mut Tx| {
@@ -340,7 +352,7 @@ fn keycaps(shortcut: &Shortcut) -> String {
 
 /// A quiet square button showing `glyph`, named by `label` in its tooltip; `on` fills it as the
 /// list's selection is filled.
-fn icon_button(t: Theme, key: &str, glyph: &'static Icon, label: &str, on: bool, dark: bool, request: Request) -> El {
+pub(super) fn icon_button(t: Theme, key: &str, glyph: &'static Icon, label: &str, on: bool, dark: bool, request: Request) -> El {
     row().key(key.to_owned()).size(CONTROL, CONTROL).center().radius(radius::SM)
         .fill(if on { selected(t, dark) } else { Color::TRANSPARENT })
         .hover(if on { selected(t, dark) } else { t.hover }).press(t.press)

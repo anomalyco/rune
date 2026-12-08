@@ -29,6 +29,10 @@ impl LiveCore {
         if let Some(c) = letter && !(in_side && c == ' ') && let Some(request) = self.trigger_request(c) {
             return Nav::Request(request);
         }
+        // Period steps one frame while paused, unless the story claimed it as a trigger.
+        if letter == Some('.') && self.time.is_paused() {
+            return Nav::Request(Request::StepFrame);
+        }
         if in_side { return Nav::Pass; }
         if letter == Some('/') { return Nav::Filter; }
         match self.list_nav(ev, letter) {

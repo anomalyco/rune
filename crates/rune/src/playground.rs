@@ -38,6 +38,7 @@ mod region;
 mod stage;
 mod story;
 mod testing;
+mod time;
 mod tree;
 mod variants;
 mod view;
@@ -55,6 +56,7 @@ use stage::{SCROLL_MARGIN, Staged, Trigger, View, trigger, trigger_tx};
 pub use story::Story;
 use story::OwnStory;
 pub(crate) use testing::stage_element;
+use time::StageTime;
 use tree::Row;
 
 /// A storybook for one window, given to [`App::playground`](crate::App::playground):
@@ -365,6 +367,14 @@ pub(crate) enum Request {
     Dark(bool),
     Size(usize),
     ReduceMotion(bool),
+    /// Picks a stage animation speed preset by index into `time::TIME_SCALES`.
+    TimeScale(usize),
+    /// Pauses (`true`, `0×`) or resumes (`false`) the stage animation clock.
+    Paused(bool),
+    /// Advances the paused stage animation clock by one 60 Hz frame at the selected speed.
+    StepFrame,
+    /// Restores the stage animation speed to `1×` and unpauses.
+    ResetTime,
     /// A group's header becomes the list's selection; the stage keeps its story.
     Header(&'static str),
     /// Folds a group (`Some(true)`), unfolds it, or toggles it (`None`).
