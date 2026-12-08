@@ -1,4 +1,4 @@
-use crate::render::{KIND_GLYPH, KIND_RECT};
+use crate::render::{KIND_GLYPH, KIND_LAYER, KIND_RECT, KIND_SEGMENT};
 use crate::text::Icon;
 use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollPos, ScrollSpec, col, el, icon, text};
 use std::{cell::Cell, rc::Rc};
@@ -468,11 +468,17 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
     assert_eq!(svg0, paint_y(&rt, "svg", KIND_GLYPH));
     assert_eq!(solid0, paint_y(&rt, "solid", KIND_RECT));
 
-    // Scaled and rotated probe wrapper inside a nested virtual row.
+    // Scaled, direct-rotated leaf, and turned-layer probe inside a nested virtual row.
+    #[derive(Clone, Copy, Debug)]
+    enum TxMode {
+        Scale,
+        RotateLeaf,
+        RotateLayer,
+    }
     #[derive(Clone, Copy)]
     struct TxState {
         overscan: f32,
-        scaled: bool,
+        mode: TxMode,
         snap: bool,
     }
     fn tx_view(s: &TxState, _: &mut Cx<TxState>) -> El {
@@ -497,7 +503,11 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
                         .size(16., 16.)
                         .fill(Color::WHITE)
                         .pixel_snap(s.snap);
-                    let probe = if s.scaled { probe.scale(1.025) } else { probe.rotate(0.02) };
+                    let probe = match s.mode {
+                        TxMode::Scale => probe.scale(1.025),
+                        TxMode::RotateLeaf => probe.rotate(0.02),
+                        TxMode::RotateLayer => probe.rotate(0.02).child(el().size(4., 4.).fill(Color::BLACK)),
+                    };
                     r.child(col().h(28.).pt(6.).child(probe))
                 },
             );
@@ -509,19 +519,35 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
                 .child(col().w_full().pt(138.).pb(68.).growth(GrowthSpec::default()).instant_changes().child(col().key("process").pt(32.).child(inner))),
         )
     }
-    for (scaled, snap) in [(true, true), (true, false), (false, false)] {
-        let mut rt = Runtime::new(TxState { overscan: 2., scaled, snap }, tx_view, (300., 1030.), Env::new(true, SCALE));
+    for (mode, snap) in [
+        (TxMode::Scale, true),
+        (TxMode::Scale, false),
+        (TxMode::RotateLeaf, false),
+        (TxMode::RotateLayer, false),
+    ] {
+        let mut rt = Runtime::new(TxState { overscan: 2., mode, snap }, tx_view, (300., 1030.), Env::new(true, SCALE));
         for _ in 0..40 { rt.frame(1. / 60.); }
         assert_eq!(rt.paint_keep_mismatches(), 0);
+        let expected_kind = match mode {
+            TxMode::RotateLeaf => KIND_SEGMENT,
+            TxMode::Scale | TxMode::RotateLayer => KIND_RECT,
+        };
         let read = |rt: &Runtime<TxState>| {
             let els = rt.elements();
             let list = els.iter().find(|e| !e.exiting && e.key.as_deref() == Some("steps")).unwrap();
             let first = els.iter().find(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("row-"))).unwrap();
             let e = els.iter().find(|e| !e.exiting && e.key.as_deref() == Some("solid")).unwrap();
             let [x, y, w, h] = e.rect.map(|p| p * SCALE);
+            if matches!(mode, TxMode::RotateLayer) {
+                assert!(
+                    rt.instances.iter().any(|q| q.params[1] == KIND_LAYER && (q.border[1] - 0.02).abs() < 1e-4),
+                    "rotated subtree probe must open a turned layer",
+                );
+            }
             let qy = rt.instances.iter().find(|q| {
                 let [a, b, c, d] = q.rect;
-                q.params[1] == KIND_RECT
+                q.params[1] == expected_kind
+                    && q.fill[0] > 0.5
                     && ((a + c / 2.) - (x + w / 2.)).abs() < 4.
                     && ((b + d / 2.) - (y + h / 2.)).abs() < 4.
             }).unwrap().rect[1];
@@ -532,8 +558,8 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
         for _ in 0..40 { rt.frame(1. / 60.); }
         assert_eq!(rt.paint_keep_mismatches(), 0);
         let (hb, yb) = read(&rt);
-        assert_ne!(ha, hb, "scaled={scaled} snap={snap}: mount window must shift");
-        assert_eq!(ya, yb, "scaled={scaled} snap={snap}: transformed probe moved");
+        assert_ne!(ha, hb, "mode={mode:?} snap={snap}: mount window must shift");
+        assert_eq!(ya, yb, "mode={mode:?} snap={snap}: transformed probe moved");
     }
 }
 
