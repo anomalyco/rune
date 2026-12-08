@@ -79,6 +79,9 @@ pub(crate) struct NodeCold {
     /// `El::wheel_scrolls`: the viewport a wheel over this node scrolls, in place of what it
     /// starts on.
     pub(super) wheel_scrolls: Option<Box<str>>,
+    /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
+    /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
+    pub(super) stick_bottom_stop: Option<(Rc<str>, f32)>,
     /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
     pub(super) sticky: Option<Box<crate::el::Sticky>>,
     pub(super) growth: Option<Box<GrowthSpec>>,
@@ -146,6 +149,7 @@ impl crate::cold::Empty for NodeCold {
         scroll_axes: crate::el::ScrollAxes::Y,
         scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false, drag_auto_scroll: None },
         wheel_scrolls: None,
+        stick_bottom_stop: None,
         sticky: None,
         growth: None,
         glide: None,
@@ -485,6 +489,8 @@ pub(crate) struct ScrollState {
     /// for it to pass while the app steps its own glide frame by frame
     /// (`runtime/input/hover.rs`).
     pub(super) nudge: scroll_nudge::Nudge,
+    /// One-shot per-key disarm state for `El::stick_bottom_stop_at` (`runtime/scroll/stop.rs`).
+    pub(super) stop: super::scroll::stop::StopState,
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.
