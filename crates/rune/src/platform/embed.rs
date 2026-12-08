@@ -1,9 +1,10 @@
 //! Embedded GPU surface host for native views that own their own window and frame loop:
-//! `CAMetalLayer` on Apple (UIKit / SwiftUI / AppKit driven by `CADisplayLink`) and
-//! `ANativeWindow` on Android (`SurfaceView` driven by `Choreographer`).
+//! `CAMetalLayer` on Apple, `ANativeWindow` on Android, and raw window handles (`HWND`, Xlib,
+//! Xcb, or Wayland) on Windows, Linux, and the BSDs.
 
 #![allow(unsafe_code)]
 
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 use std::ffi::c_void;
 #[cfg(target_os = "android")]
 use std::ptr::NonNull;
@@ -20,7 +21,7 @@ use crate::render::{Gpu, Renderer};
 use crate::runtime::{AppDriver, Env, Runtime, RuntimeCore, Waker};
 use crate::time::Instant;
 use crate::tooling::AppSpec;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", desktop_embed))]
 use crate::tooling::runtime_for;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 use crate::tooling::runtime_for_configured;
@@ -156,10 +157,8 @@ impl LayerHostCore {
         scale: f32,
         wide_color: bool,
     ) -> Result<(Self, (f32, f32), f32, Instant), String> {
-        let scale = scale.max(1.0);
-        let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
-        let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
+        let vp = embed_frame::sanitize_embed_viewport(viewport, scale, gpu.device.limits().max_texture_dimension_2d);
+        let ((px_w, px_h), scale) = (vp.px, vp.scale);
         // Rune's default blend; `configure_runtime` follows a runtime that asked for linear
         // (and locks linear blending when an opt-in wide-color surface is active).
         let requested_srgb_blend = true;
@@ -189,7 +188,6 @@ impl LayerHostCore {
         let mut renderer = Renderer::try_new(&gpu.device, target_format)?;
         renderer.attach_gpu(&gpu);
         renderer.set_srgb_blend(srgb_blend);
-        let size = (px_w as f32 / scale, px_h as f32 / scale);
         let now = crate::time::now();
         let core = Self {
             gpu,
@@ -197,13 +195,13 @@ impl LayerHostCore {
             renderer,
             damage: EmbedDamage::default(),
             clock: FrameClock::new(now),
-            suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
+            suspended: vp.suspended,
             wide_color,
             surface_health: EmbedSurfaceHealth::default(),
             #[cfg(target_os = "ios")]
             last_system_text_scale: crate::platform::text_scale::DEFAULT,
         };
-        Ok((core, size, scale, now))
+        Ok((core, vp.logical, scale, now))
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -269,7 +267,6 @@ impl LayerHostCore {
 
     fn detach_surface(&mut self) { self.surface = None; self.suspended = true; self.damage.reset(); }
 
-    #[cfg(any(target_vendor = "apple", target_os = "android"))]
     fn attach_surface(
         &mut self,
         rt: &mut RuntimeCore,
@@ -278,10 +275,8 @@ impl LayerHostCore {
         scale: f32,
         unsupported_msg: &'static str,
     ) -> Result<(), String> {
-        let scale = scale.max(1.0);
-        let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
-        let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
-        let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
+        let vp = embed_frame::sanitize_embed_viewport(viewport, scale, self.gpu.device.limits().max_texture_dimension_2d);
+        let ((px_w, px_h), scale) = (vp.px, vp.scale);
         let srgb_blend = rt.srgb_blend();
         let (config, _) = crate::window::surface_config_with(
             &surface,
@@ -305,8 +300,8 @@ impl LayerHostCore {
         self.surface = Some(AttachedSurface { surface, config, #[cfg(target_vendor = "apple")] copy_src: Default::default() });
         self.damage.reset();
         self.surface_health.step(EmbedSurfaceEvent::Resized);
-        self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
-        rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
+        self.suspended = vp.suspended;
+        rt.set_viewport(vp.logical, scale);
         Ok(())
     }
 
@@ -349,11 +344,9 @@ impl LayerHostCore {
     }
 
     fn resize(&mut self, rt: &mut RuntimeCore, viewport: (f32, f32), scale: f32) {
-        if viewport.0 <= 0.0 || viewport.1 <= 0.0 { self.suspended = true; self.damage.reset(); return; }
-        let scale = scale.max(1.0);
-        let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
-        let px_w = ((viewport.0 * scale).round() as u32).clamp(1, max_dim);
-        let px_h = ((viewport.1 * scale).round() as u32).clamp(1, max_dim);
+        let vp = embed_frame::sanitize_embed_viewport(viewport, scale, self.gpu.device.limits().max_texture_dimension_2d);
+        if vp.suspended { self.suspended = true; self.damage.reset(); return; }
+        let ((px_w, px_h), scale) = (vp.px, vp.scale);
         let mut reset = rt.env.scale.to_bits() != scale.to_bits();
         if let Some(attached) = &mut self.surface {
             self.suspended = false;
@@ -436,7 +429,7 @@ impl LayerHostCore {
 }
 
 /// Drives one Rune [`Runtime`] and [`Renderer`] directly onto an embedded native surface
-/// (`CAMetalLayer` on Apple, `ANativeWindow` on Android).
+/// (`CAMetalLayer` on Apple, `ANativeWindow` on Android, raw window handle on Windows/Linux/BSD).
 ///
 /// Pause frame ticks while the host app is backgrounded or after [`Self::detach_surface`]:
 /// Metal forbids drawable acquisition after `didEnterBackground`, and Android destroys the
@@ -785,6 +778,9 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
         f(&mut self.core.clock, rt, &mut app)
     }
 }
+
+#[cfg(desktop_embed)]
+mod desktop;
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "embed_tests.rs"]
