@@ -301,12 +301,12 @@ impl XMotion {
         let XFrame { spring, dt, catch_up, scale, land_wheel } = frame;
         let before = *offset;
         let (moving, source, by_hand) = match *self {
-            XMotion::Glide { v, aim, direct } => {
+            XMotion::Glide { v, aim, direct, snap } => {
                 let mut glide = Some(v);
                 let spring = spring.unwrap_or(crate::tok::motion::GLIDE);
                 let moving = scroll_offset::glide_axis(spring, offset, &mut glide, aim.min(max), dt);
-                *self = glide.map_or(XMotion::Rest, |v| XMotion::Glide { v, aim, direct });
-                let src = if direct { crate::ScrollSource::Direct } else { crate::ScrollSource::Programmatic };
+                *self = glide.map_or(XMotion::Rest, |v| XMotion::Glide { v, aim, direct, snap });
+                let src = if direct { crate::ScrollSource::Direct } else if snap { crate::ScrollSource::Momentum } else { crate::ScrollSource::Programmatic };
                 (moving, src, direct)
             }
             XMotion::Momentum(v) if v.abs() > 1.0 => {

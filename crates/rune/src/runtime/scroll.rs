@@ -12,6 +12,7 @@ pub(super) mod nudge;
 pub(super) mod offset;
 pub(super) mod requests;
 pub(super) mod reveal;
+pub(super) mod snap;
 pub(super) mod sticky;
 pub(super) mod stop;
 pub(super) mod touch;

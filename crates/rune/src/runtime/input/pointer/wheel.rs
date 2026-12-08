@@ -196,6 +196,7 @@ impl RuntimeCore {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
         }
         st.land(stick);
+        self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
         log_event!(self, "wheel {dy:.1}");
         if moved { self.pointer.scroll_cancels_press(&self.tree, id); }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
@@ -299,7 +300,13 @@ impl RuntimeCore {
         let easing = st.mode.wheel().is_some();
         let mut curve = st.mode.wheel().unwrap_or_else(|| scroll_wheel::WheelEase::still(st.offset, curve_cfg));
         curve.follow(st.offset);
-        let to = (curve.target() - f64::from(dy)).clamp(0.0, st.max);
+        let base = curve.target();
+        let raw_to = (base - f64::from(dy)).clamp(0.0, st.max);
+        let max = st.max;
+        let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
+            self.snap_step_target(vi, false, base, raw_to, max, (-f64::from(dy)).signum(), dy != 0.0)
+        });
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.scroll_input_begins(); return; };
         let moved = curve.retarget_with(to, scale, curve_cfg);
         curve.aimed_at_end(to >= st.max);
         if moved {
@@ -326,10 +333,16 @@ impl RuntimeCore {
         let Some(id) = self.scroll_at(x, y) else { return };
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.fold_slack();
-            st.mode = st.mode.to_momentum(-velocity);
-            log_event!(self, "fling {velocity:.0}");
-            if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
+        } else {
+            return;
         }
+        if !self.start_snap_fling(id, false, -velocity)
+            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+        {
+            st.mode = st.mode.to_momentum(-velocity);
+        }
+        log_event!(self, "fling {velocity:.0}");
+        if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
     }
 
     pub fn has_pending_input(&self) -> bool {

@@ -23,6 +23,8 @@ pub(in crate::runtime) struct NodeLists {
     pub(in crate::runtime) at_bottom: Vec<usize>,
     /// Live text or live bindings: what `latch_live` reads.
     pub(in crate::runtime) live: Vec<usize>,
+    /// Scroll viewports with active `El::scroll_snap_type` or `El::on_scroll_snap`.
+    pub(in crate::runtime) scroll_snaps: Vec<usize>,
 }
 
 impl NodeLists {
@@ -33,20 +35,27 @@ impl NodeLists {
     }
 
     #[cfg(test)]
-    fn lists(&self) -> [&Vec<usize>; 9] {
-        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live } = self;
-        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live]
+    fn lists(&self) -> [&Vec<usize>; 10] {
+        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps } = self;
+        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps]
     }
 
-    fn lists_mut(&mut self) -> [&mut Vec<usize>; 9] {
-        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live } = self;
-        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live]
+    fn lists_mut(&mut self) -> [&mut Vec<usize>; 10] {
+        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps } = self;
+        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps]
     }
 
     /// Each node, with the lists it belongs in, in the order of [`Self::lists`].
     fn sort(nodes: &[Node], mut put: impl FnMut(usize, usize)) {
         for (i, n) in nodes.iter().enumerate() {
-            if n.scroll.is_some() { put(0, i); }
+            if n.scroll.is_some() {
+                put(0, i);
+                if n.cold.get().and_then(|c| c.scroll_snap.as_deref()).is_some_and(|s| s.snap_type.is_active())
+                    || n.handlers.get().is_some_and(|h| h.on_scroll_snap.is_some())
+                {
+                    put(9, i);
+                }
+            }
             if let Some(h) = n.handlers.get() {
                 if h.on_layout.is_some() { put(1, i); }
                 if h.on_screen_layout.is_some() { put(2, i); }
@@ -77,7 +86,7 @@ impl NodeLists {
     #[cfg(test)]
     fn describe(&self, nodes: &[Node]) -> bool {
         let lists = self.lists();
-        let mut next = [0usize; 9];
+        let mut next = [0usize; 10];
         let mut same = true;
         Self::sort(nodes, |k, i| {
             same &= lists[k].get(next[k]) == Some(&i);

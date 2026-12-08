@@ -112,7 +112,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
     let crate::el::ElCold {
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, span_y_of, motion, frame_motion, opacity_motion, lead,
         animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
-        virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, wheel_scrolls, stick_bottom_stop, on_path, data,
+        virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager, virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates, virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, wheel_scrolls, stick_bottom_stop, scroll_snap, on_path, data,
         expanded_memo: _,
         virtual_flat: _,
         #[cfg(debug_assertions)]
@@ -205,6 +205,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && a.trailing_space_on_double_click == *trailing_space_on_double_click
         && a.wheel_scrolls == *wheel_scrolls
         && a.stick_bottom_stop == *stick_bottom_stop
+        && a.scroll_snap == *scroll_snap
         && opt_rc_eq(&a.on_path, on_path)
         && a.data.len() == data.len()
         && a.data.iter().zip(data).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
@@ -348,6 +349,7 @@ fn same_handlers(
         app_drag,
         app_drop,
         on_at_bottom,
+        on_scroll_snap,
         on_growth_settled,
         on_far_from_bottom,
         on_visible_rows,
@@ -435,6 +437,7 @@ fn same_handlers(
         && same_app_drag(&a.app_drag, app_drag)
         && same_app_drop(&a.app_drop, app_drop)
         && opt_rc_eq(&a.on_at_bottom, on_at_bottom)
+        && opt_rc_eq(&a.on_scroll_snap, on_scroll_snap)
         && opt_rc_eq(&a.on_growth_settled, on_growth_settled)
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,

@@ -417,7 +417,7 @@ impl RuntimeCore {
                         next_mode = next_mode.to_glide_with(nv, aim, direct);
                         moved_hand |= direct;
                         if (next_offset - before).abs() > 1e-6 {
-                            source_y = Some(if direct { crate::ScrollSource::Direct } else { crate::ScrollSource::Programmatic });
+                            source_y = Some(if direct { crate::ScrollSource::Direct } else if matches!(aim, GlideTo::Snap(_)) { crate::ScrollSource::Momentum } else { crate::ScrollSource::Programmatic });
                         }
                         y_moving = true;
                     }

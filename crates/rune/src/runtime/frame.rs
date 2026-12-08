@@ -80,6 +80,7 @@ impl RuntimeCore {
                     | Action::Intersection(..)
                     | Action::VisibleRows(..)
                     | Action::AtBottom(..)
+                    | Action::ScrollSnap(..)
                     | Action::GrowthSettled(..)
                     | Action::FarFromBottom(..)
             ))
@@ -166,7 +167,7 @@ impl RuntimeCore {
                     Action::HoverChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
                         | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
                         | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
-                        | Action::AtBottom(..) | Action::FarFromBottom(..)
+                        | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
                         | Action::SelectionChange(..)
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))
                 {

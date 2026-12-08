@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use crate::el::{
     AnyPressFn, AtBottomFn, DragEndFn, El, FarFromBottomBasis, KeyHandler, LanguagesFn,
-    LayoutHandler, PointerEvent, SelectionChangeFn, Tx, VisibleRowsFn,
+    LayoutHandler, PointerEvent, ScrollSnapFn, SelectionChangeFn, Tx, VisibleRowsFn,
 };
 use crate::input::canvas_input::{ButtonFn, RotateFn, SmartMagnifyFn};
 use crate::states::{StateAccess, downcast};
@@ -110,6 +110,52 @@ impl ScrollBoolHandler {
 impl fmt::Debug for ScrollBoolHandler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScrollBoolHandler").finish_non_exhaustive()
+    }
+}
+
+/// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, Option<&str>) -> bool`.
+///
+/// Fits [`El::on_scroll_snap_handler`]. Return `true` when the snapped child key changed state the
+/// view reads (triggering a rebuild), or `false` to skip rebuilding (matching
+/// [`El::on_scroll_snap_if`]).
+#[derive(Clone)]
+pub struct ScrollSnapHandler(pub(crate) ScrollSnapFn);
+
+impl ScrollSnapHandler {
+    /// Creates a `ScrollSnapHandler` that downcasts the active state to `&mut S`.
+    #[inline]
+    pub fn new<S: 'static>(f: impl Fn(&mut S, Option<&str>) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, key| f(downcast::<S>(s), key)))
+    }
+
+    /// Creates a state-independent `ScrollSnapHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(Option<&str>) -> bool + 'static) -> Self {
+        Self(Rc::new(move |_, key| f(key)))
+    }
+
+    /// Creates a `ScrollSnapHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, Option<&str>) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, key| f(StateAccess::new(s), key)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
+    #[inline]
+    pub fn call(&self, state: StateAccess<'_>, key: Option<&str>) -> bool {
+        (self.0)(state.into_inner(), key)
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for ScrollSnapHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScrollSnapHandler").finish_non_exhaustive()
     }
 }
 
@@ -471,6 +517,14 @@ impl El {
     #[inline]
     pub fn on_at_bottom_handler(mut self, handler: ScrollBoolHandler) -> Self {
         self.handlers.on_at_bottom = Some(handler.0);
+        self
+    }
+
+    /// [`El::on_scroll_snap`] / [`El::on_scroll_snap_if`] accepting a pre-erased
+    /// [`ScrollSnapHandler`] without an extra `Rc` allocation.
+    #[inline]
+    pub fn on_scroll_snap_handler(mut self, handler: ScrollSnapHandler) -> Self {
+        self.handlers.on_scroll_snap = Some(handler.0);
         self
     }
 

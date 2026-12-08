@@ -170,7 +170,7 @@ pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, AnyPressHandler, BoolHandler, ButtonHandler, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler,
     DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler,
     LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, PhysicalInputHandler, PillPressHandler,
-    PointerHandler, RotateHandler, ScrollBoolHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
+    PointerHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
 pub use el::Align;
 pub use el::Anchor;
@@ -218,6 +218,7 @@ pub use el::PressActivation;
 pub use el::RadialRadius;
 pub use el::ScrollFade;
 pub use el::ScrollGlide;
+pub use el::{ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType};
 pub use el::ScrollSpec;
 pub use el::SelectionStyle;
 pub use el::ShaderSpec;

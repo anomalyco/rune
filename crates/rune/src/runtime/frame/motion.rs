@@ -143,8 +143,9 @@ impl RuntimeCore {
         let growth_anim = self.step_growth(step as f32);
         let scroll_anim = self.step_scroll(step as f32);
         self.settle_stick_bottom_stops(app);
+        let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
-        animating |= source(scroll_anim, AnimSource::SCROLL);
+        animating |= source(scroll_anim || snap_anim, AnimSource::SCROLL);
         // A hold draws nothing while it waits: its wake asks for the one frame that ends it.
         let hold_wake = self.step_nudges();
         for stack in self.motion.stacks.values_mut() { stack.grown = 0.0; }
@@ -178,7 +179,7 @@ impl RuntimeCore {
             self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
         }
         let motion_clean = manual == 0.0 && !out_animating && !exited && !gate_flipped && !pruned
-            && waits.is_none() && !growth_anim && !scroll_anim && hold_wake.is_none()
+            && waits.is_none() && !growth_anim && !scroll_anim && !snap_anim && !snap_moved && hold_wake.is_none()
             && !reveals && !told_scroll && !filled_text;
         if self.try_skip_idle_build(motion_clean) {
             return false;
@@ -207,6 +208,7 @@ impl RuntimeCore {
         animating |= self.laid_drag_edge_scroll();
         self.laid_autoscroll();
         self.report_at_bottom();
+        animating |= self.report_scroll_snap();
         animating |= self.report_visible_rows();
         self.report_layout();
         let lock_changed = self.sync_pointer_lock();

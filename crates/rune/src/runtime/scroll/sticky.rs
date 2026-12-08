@@ -676,7 +676,7 @@ impl RuntimeCore {
                     let aim = match aim {
                         GlideTo::ShrunkEnd(_) => GlideTo::ShrunkEnd(to),
                         GlideTo::OffsetDetached(_) => GlideTo::OffsetDetached(to),
-                        GlideTo::Offset(_) | GlideTo::Bottom => if r.detach { GlideTo::OffsetDetached(to) } else { GlideTo::Offset(to) },
+                        GlideTo::Offset(_) | GlideTo::Snap(_) | GlideTo::Bottom => if r.detach { GlideTo::OffsetDetached(to) } else { GlideTo::Offset(to) },
                     };
                     st.mode = st.mode.to_glide_with(scroll_offset::retarget_v(st.glide_spring(), st.offset, v, to), aim, direct);
                 }
