@@ -77,6 +77,7 @@ impl Host {
         let next_deadline = self
             .poll_deadline()
             .into_iter()
+            .chain(w.frame_cap_deadline(crate::time::now()))
             .chain(w.backoff.deadline())
             .chain(w.native.video_layers.opaque_deadline())
             .min();

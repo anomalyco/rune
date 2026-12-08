@@ -106,7 +106,7 @@ impl Host {
             on_frame_presented,
             observability,
         } = take_shared_frame_config(&mut spec, &defaults, native_handle.key());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let _ = (ambient_period, unfocused_period);
 
         let rt_size = args.size.unwrap_or(spec.size);
@@ -242,9 +242,9 @@ impl Host {
                 on_frame_encoded,
                 observability,
                 on_frame_presented,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
                 ambient_period,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
                 unfocused_period,
                 geometry,
                 args,

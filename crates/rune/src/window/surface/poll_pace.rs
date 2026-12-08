@@ -240,21 +240,25 @@ impl PollPace {
         }
     }
 
-    /// The runtime's next timer deadline as both `wake_deadline` and `new_events` see it.
-    /// Pure read: never mutates state or calls the OS, so both callers always agree.
-    pub(crate) fn deadline_for(&self, rt: &RuntimeCore, active: bool) -> Option<Instant> {
-        if !active {
-            return timer_deadline_core(rt);
-        }
-        let poll = poll_wake_wall_core(rt).map(|(polled, due)| match (polled, *self) {
+    /// The runtime's paced poll-only deadline (without motion-owned wakes) when active.
+    pub(crate) fn poll_only_deadline(&self, rt: &RuntimeCore) -> Option<Instant> {
+        poll_wake_wall_core(rt).map(|(polled, due)| match (polled, *self) {
             (
                 Some(polled),
                 PollPace::Armed { polled: armed_polled, due: armed_due, at, .. },
             ) if armed_polled == polled && armed_due == due => at,
             (Some(polled), _) => due.max(polled + TIMER_FRAME),
             (None, _) => due,
-        });
-        poll.into_iter().chain(motion_wake_wall_core(rt)).min()
+        })
+    }
+
+    /// The runtime's next timer deadline as both `wake_deadline` and `new_events` see it.
+    /// Pure read: never mutates state or calls the OS, so both callers always agree.
+    pub(crate) fn deadline_for(&self, rt: &RuntimeCore, active: bool) -> Option<Instant> {
+        if !active {
+            return timer_deadline_core(rt);
+        }
+        self.poll_only_deadline(rt).into_iter().chain(motion_wake_wall_core(rt)).min()
     }
 }
 

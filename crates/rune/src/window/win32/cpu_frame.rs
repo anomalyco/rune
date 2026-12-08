@@ -228,6 +228,8 @@ impl Host {
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
             sync_screen_origin_core(rt, &w.window);
+            self.pacing_config.focused = w.window.has_focus();
+            w.set_frame_cap(self.pacing_config.frame_cap());
         }
         // If `on_window` or `on_window_geometry` already asked to close/quit/minimize at creation,
         // skip the synchronous first CPU frame so closing from creation draws zero frames.
@@ -621,6 +623,7 @@ impl FrameHost for CpuWindowFrame<'_> {
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let now = self.now.unwrap_or(submitted);
         self.host.meter.presented();
+        if !self.hidden { self.host.note_desktop_frame_presented(now, submitted); }
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
         self.frame_scope.end();
         self.host.frame_reports.set_cache_counts(self.host.app.rt().cache_counts());

@@ -236,7 +236,10 @@ impl Host {
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
             sync_screen_origin_core(rt, &w.window);
-            if w.window.has_focus() { self.app.window_focus(true); }
+            let focused = w.window.has_focus();
+            self.pacing_config.focused = focused;
+            w.set_frame_cap(self.pacing_config.frame_cap());
+            if focused { self.app.window_focus(true); }
         }
         // The first frame comes with the loop's redraw, as a GPU window's does here: winit draws
         // a Wayland client-side frame (its title bar and shadow, on subsurfaces that show with
@@ -494,6 +497,7 @@ impl FrameHost for CpuWindowFrame<'_> {
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let now = self.now.unwrap_or(submitted);
         self.host.meter.presented();
+        self.host.note_desktop_frame_presented(now, submitted);
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
         self.frame_scope.end();
         self.host.frame_reports.set_cache_counts(self.host.app.rt().cache_counts());

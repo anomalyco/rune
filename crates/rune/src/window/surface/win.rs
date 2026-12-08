@@ -109,9 +109,17 @@ impl Win {
     #[cfg_attr(feature = "frame-profile", track_caller)]
     pub(in crate::window) fn request_redraw(&self) { self.redraw_step(RedrawEvent::Ask(crate::time::now())); }
 
+    /// Advances `Redraw`, enforcing opt-in desktop `FrameCap` pacing on Windows and Linux.
+    pub(in crate::window) fn advance_redraw(&self, event: RedrawEvent) -> (Redraw, RedrawEffect) {
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        { self.advance_redraw_capped(event) }
+        #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+        { self.redraw.get().step(event) }
+    }
+
     #[cfg_attr(feature = "frame-profile", track_caller)]
     pub(in crate::window) fn redraw_step(&self, event: RedrawEvent) {
-        let (next, effect) = self.redraw.get().step(event);
+        let (next, effect) = self.advance_redraw(event);
         self.redraw.set(next);
         #[cfg(feature = "frame-profile")]
         if matches!(event, RedrawEvent::Ask(_)) || effect != RedrawEffect::None { crate::frame::live_log::asked(std::panic::Location::caller()); }
@@ -133,6 +141,8 @@ impl Win {
         self.config.width = width;
         self.config.height = height;
         self.damage.reset();
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        self.arm_frame_cap_urgent();
         // No surface: `Host::reattach` is between the old one and the new, and takes this size
         // from the window itself; or the CPU renderer draws it, whose buffer follows this size.
         let (Some(surface), Some(gpu)) = (&self.surface, gpu) else { return true };
@@ -358,6 +368,8 @@ impl Win {
         if let Some(shadow) = &self.native.shadow { shadow.hidden(); }
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.native.panel { panel.hide(std::time::Duration::ZERO); return; }
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        self.reset_frame_cap();
         #[cfg(x11)]
         self.native.x11_pending_show.set(None);
         self.window.set_visible(false);
@@ -390,10 +402,12 @@ impl Win {
         false
     }
 
-    /// Arms one-shot urgent frame admission on macOS display-link pacing.
+    /// Arms one-shot urgent frame admission on desktop pacing.
     pub(in crate::window) fn admit_urgent_frame(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut self.native.pacing { pacing.admit_once(); }
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        self.admit_frame_cap_once();
     }
 
     #[cfg(target_os = "macos")]
@@ -418,6 +432,8 @@ impl Win {
     /// Steps the window's wait after a frame it couldn't draw, and carries out what that asks: a
     /// display link that would draw sooner than the wait stops.
     pub(in crate::window) fn backoff_step(&mut self, event: BackoffEvent) {
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        if matches!(event, BackoffEvent::Uncovered) { self.reset_frame_cap(); }
         for effect in self.backoff.step(event) {
             match effect { BackoffEffect::StopPacing => self.stop_pacing() }
         }
@@ -475,6 +491,8 @@ impl Win {
         if let Some(pacing) = &mut self.native.pacing { pacing.stop(); }
         #[cfg(target_os = "macos")]
         self.present_with_transaction(false);
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        self.clear_frame_cap_deferred();
     }
 
     /// Records a submitted frame for display-link presentation-queue drain tracking, skipping
