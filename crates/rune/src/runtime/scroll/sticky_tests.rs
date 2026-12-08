@@ -615,9 +615,9 @@ fn two_axis_sticky_paint_keep_and_shift_match_full_paint() {
     }
     let mut rt_copy = Runtime::new((), view, (300.0, 200.0), Env::new(false, 1.0));
     let mut rt_fresh = Runtime::new((), view, (300.0, 200.0), Env::new(false, 1.0));
-    rt_copy.core_mut().paint.keep.force_copy = true;
+    rt_copy.core_mut().paint.keep_mut().force_copy = true;
     rt_copy.frame(0.0);
-    rt_fresh.core_mut().paint.keep.off_once = true;
+    rt_fresh.core_mut().paint.keep_mut().off_once = true;
     rt_fresh.frame(0.0);
 
     for (step, (sx, sy)) in [
@@ -635,7 +635,7 @@ fn two_axis_sticky_paint_keep_and_shift_match_full_paint() {
         rt_copy.update(move |_, tx| tx.scroll_to_instant("scroll", sx, sy));
         rt_fresh.update(move |_, tx| tx.scroll_to_instant("scroll", sx, sy));
         rt_copy.frame(1.0 / 60.0);
-        rt_fresh.core_mut().paint.keep.off_once = true;
+        rt_fresh.core_mut().paint.keep_mut().off_once = true;
         rt_fresh.frame(1.0 / 60.0);
 
         let a = bytemuck::cast_slice::<crate::render::Instance, u8>(&rt_copy.core().instances);
