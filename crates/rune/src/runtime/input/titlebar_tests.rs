@@ -666,8 +666,8 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
         if is_round {
             let close = &rt.tree.nodes[button_idx(&rt, "rune-caption-close")];
             assert_eq!(close.vis.fill, Color::BLACK.alpha(0.1), "{label} rest pill wash");
-            assert_eq!(close.vis.box_paint.hover, Color::BLACK.alpha(0.15), "{label} hover pill wash");
-            assert_eq!(close.vis.box_paint.press, Color::BLACK.alpha(0.3), "{label} press pill wash");
+            assert_eq!(close.vis.hover_fill, Some(Color::BLACK.alpha(0.15)), "{label} hover pill wash");
+            assert_eq!(close.vis.press_fill, Some(Color::BLACK.alpha(0.3)), "{label} press pill wash");
         }
 
         // Re-applying the same effective polarity does not force a redundant rebuild.
@@ -697,8 +697,8 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
         if is_round {
             let close = &rt.tree.nodes[button_idx(&rt, "rune-caption-close")];
             assert_eq!(close.vis.fill, Color::WHITE.alpha(0.1), "{label} dark rest pill wash");
-            assert_eq!(close.vis.box_paint.hover, Color::WHITE.alpha(0.15), "{label} dark hover pill wash");
-            assert_eq!(close.vis.box_paint.press, Color::WHITE.alpha(0.3), "{label} dark press pill wash");
+            assert_eq!(close.vis.hover_fill, Some(Color::WHITE.alpha(0.15)), "{label} dark hover pill wash");
+            assert_eq!(close.vis.press_fill, Some(Color::WHITE.alpha(0.3)), "{label} dark press pill wash");
         }
 
         // OS flip to dark while pinned to Dark keeps white symbols; returning to System follows OS.
