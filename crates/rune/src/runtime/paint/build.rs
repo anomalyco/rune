@@ -568,12 +568,14 @@ impl RuntimeCore {
                 if let Some((mask, _)) = rounded { outer_clip = intersect(outer_clip, mask); }
                 compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], turn_pivot, outer_clip))
             };
-            let direct_shape_turn = own_turn.and_then(|angle| {
-                can_direct_rotate_shape(
-                    &self.tree.nodes, i, next, &p, rounded, &self.scene, &self.tree.node_index, default_ring,
-                )
-                .then_some((angle, turn_pivot))
+            let direct_turn = own_turn.and_then(|angle| {
+                can_direct_rotate_leaf(&self.tree.nodes, i, next, &p, rounded, self.paint.row_mask[i], hairline_alpha,
+                    &self.scene, &self.tree.node_index, default_ring == Some(i) || self.forced_default_ring(i))
+                    .map(|kind| (angle, turn_pivot, kind))
             });
+            let direct_shape_turn = direct_turn.map(|(a, pv, _)| (a, pv));
+            if matches!(direct_turn, Some((_, _, DirectTurn::Box { overlap: true }))) && effective_opacity > 0.001
+                && (paint_own * pinh.paint_opacity < 0.999 || rounded.is_some() || fade != [0.0; 4]) { isolate = true; }
             if let Some(angle) = own_turn {
                 if direct_shape_turn.is_none() {
                     if !pinh.skip_paint() {
@@ -723,7 +725,10 @@ impl RuntimeCore {
                 self.edit.ime_purpose = n.ime_purpose();
             }
             let paint_visible = if in_cache {
-                let cr = paint_content::clip::expand_text_line_layout_x(n, r, sc, s);
+                let cr = direct_shape_turn.map_or_else(
+                    || paint_content::clip::expand_text_line_layout_x(n, r, sc, s),
+                    |(a, pv)| Turn::about(a, pv, [r[0], r[1], w, h], NO_CLIP).bbox(r),
+                );
                 cr[2] >= clip[0] - filter_margin - 2.0
                     && cr[0] <= clip[2] + filter_margin + 2.0
                     && cr[3] >= clip[1] - filter_margin - 2.0
