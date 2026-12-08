@@ -524,6 +524,46 @@ impl RuntimeCore {
         self.commit.dirty = true;
     }
 
+    /// Whether own-frame caption buttons default to white symbols (`true`, dark) or black symbols
+    /// (`false`, light) given an app-wide `app` scheme: CLI `--theme` wins, then per-window
+    /// `ColorScheme`, then `app`, and finally `env.system_dark`.
+    #[inline]
+    pub(crate) fn caption_dark_with_app(&self, app: crate::ColorScheme) -> bool {
+        self.effective_color_scheme_with_app(app).is_dark(self.env.system_dark)
+    }
+
+    /// Like [`Self::caption_dark_with_app`], reading the process-wide app scheme.
+    #[inline]
+    pub(crate) fn caption_dark(&self) -> bool {
+        self.caption_dark_with_app(crate::window::app_color_scheme())
+    }
+
+    /// Updates the stored per-window [`ColorScheme`](crate::ColorScheme) and marks the view dirty
+    /// when own-frame caption buttons are active and their resolved default polarity flips.
+    /// Returns `true` when the view was dirtied.
+    #[inline]
+    pub(crate) fn set_color_scheme(&mut self, scheme: crate::ColorScheme) -> bool {
+        let before = self.caption_dark();
+        self.host.set_color_scheme(scheme);
+        if self.host.titlebar.caption.is_some() && self.caption_dark() != before {
+            self.commit.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Marks the view dirty when own-frame caption buttons are active so an external scheme change
+    /// (such as `AppHandle::set_color_scheme`) repaints default caption symbols immediately.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn dirty_caption_for_scheme_change(&mut self) -> bool {
+        if self.host.titlebar.caption.is_some() {
+            self.commit.dirty = true;
+            return true;
+        }
+        false
+    }
+
     /// Stores the window's configured [`crate::ResizeEdges`] policy and borderless flag.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn set_resize_edges_config(&mut self, policy: crate::ResizeEdges, borderless: bool) {

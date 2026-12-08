@@ -24,6 +24,7 @@ macro_rules! measurement {
             window_backdrop_supported: $core.host.window_backdrop_supported,
             renderer_kind: $core.host.renderer_kind,
             caption: $core.host.titlebar.caption,
+            caption_dark: $core.caption_dark(),
             server_resize_edges: $core.host.titlebar.server_resize_edges,
             system_accent: $core.host.system_accent,
             system_contrast: $core.host.system_contrast,
@@ -592,6 +593,8 @@ pub(super) struct Measurement<'a> {
     pub(super) renderer_kind: crate::RendererKind,
     /// Caption buttons drawn over the view's root.
     pub(super) caption: Option<crate::titlebar::Caption>,
+    /// Resolved dark/light polarity for default own-frame caption button symbols.
+    pub(super) caption_dark: bool,
     /// Interior resize bands drawn over the view's root for Wayland `DecorationMode::Server`.
     pub(super) server_resize_edges: Option<crate::titlebar::linux::Sides>,
     pub(super) system_accent: crate::SystemAccent,

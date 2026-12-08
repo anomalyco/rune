@@ -570,3 +570,228 @@ fn full_screen_requests_latch_and_last_call_wins() {
     crate::runtime::input::action::merge(&mut merged, override_tx);
     assert_eq!(merged.cold().and_then(|cold| cold.full_screen), Some(FullScreenRequest::Toggle));
 }
+
+#[test]
+fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
+    use crate::el::el;
+    use crate::runtime::Runtime;
+    use crate::shape::Op;
+    use crate::titlebar::{Caption, CaptionButton, CaptionState, linux};
+    use crate::{Color, ColorScheme, Cx, El, Env, Tx};
+
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<Tx>() <= 400);
+
+    #[derive(Default)]
+    struct State {
+        caption_override: Option<Color>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        if let Some(color) = s.caption_override {
+            cx.caption_color(color);
+        }
+        el().key("root").w_full().h_full()
+    }
+
+    let button_idx = |rt: &Runtime<State>, key: &str| -> usize {
+        rt.tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing caption button node {key}"))
+    };
+
+    let symbol_ink = |rt: &Runtime<State>, key: &str| -> Color {
+        let parent = button_idx(rt, key);
+        let child = rt
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.parent == Some(parent))
+            .unwrap_or_else(|| panic!("missing symbol child under {key}"));
+        let shape = child
+            .vis
+            .cold
+            .get()
+            .and_then(|c| c.shape.as_ref())
+            .unwrap_or_else(|| panic!("missing symbol shape under {key}"));
+        match shape.ops.first().expect("symbol shape op") {
+            Op::Stroke { color, .. } | Op::Fill { color, .. } => *color,
+            other => panic!("unexpected symbol op under {key}: {other:?}"),
+        }
+    };
+
+    let linux_floating = linux::WindowState {
+        maximized: false,
+        full_screen: false,
+        resizable: true,
+        minimizable: true,
+        maximizable: true,
+        tiled: linux::Sides::NONE,
+    };
+    let linux_caption = Caption::own_frame(36.0, linux::ButtonLayout::default(), linux_floating);
+    let win_caption = Caption::new(36.0);
+
+    // 1. Dark OS (system_dark = true) + ColorScheme::Light -> black symbols and dark washes
+    //    on both Windows and Linux own-frame buttons (issue #4517).
+    for (label, caption, is_round) in [
+        ("windows", win_caption, false),
+        ("linux-round", linux_caption, true),
+    ] {
+        let mut rt = Runtime::new(State::default(), view, (400.0, 200.0), Env::new(true, 1.0));
+        rt.set_caption(Some(caption));
+        rt.frame(0.0);
+
+        // Default ColorScheme::System follows system_dark = true -> white symbols.
+        assert!(rt.core().caption_dark(), "{label}: System on dark OS must be dark");
+        for key in ["rune-caption-minimize", "rune-caption-maximize", "rune-caption-close"] {
+            assert_eq!(symbol_ink(&rt, key), Color::WHITE, "{label} {key} System+dark OS");
+        }
+
+        // Switching to ColorScheme::Light via update_if(..., false) marks dirty immediately
+        // when resolved caption polarity flips and draws Color::BLACK symbols + washes.
+        let stale = rt.update_if(|_, tx| {
+            tx.set_color_scheme(ColorScheme::Light);
+            false
+        });
+        assert!(stale, "{label}: flipping caption polarity must mark runtime stale");
+        assert!(rt.stale(), "{label}: runtime must be dirty before next frame");
+        rt.frame(1.0 / 60.0);
+
+        assert!(!rt.core().caption_dark(), "{label}: Light on dark OS must not be dark");
+        for key in ["rune-caption-minimize", "rune-caption-maximize", "rune-caption-close"] {
+            assert_eq!(symbol_ink(&rt, key), Color::BLACK, "{label} {key} Light+dark OS");
+        }
+        if is_round {
+            let close = &rt.tree.nodes[button_idx(&rt, "rune-caption-close")];
+            assert_eq!(close.vis.fill, Color::BLACK.alpha(0.1), "{label} rest pill wash");
+            assert_eq!(close.vis.box_paint.hover, Color::BLACK.alpha(0.15), "{label} hover pill wash");
+            assert_eq!(close.vis.box_paint.press, Color::BLACK.alpha(0.3), "{label} press pill wash");
+        }
+
+        // Re-applying the same effective polarity does not force a redundant rebuild.
+        assert!(!rt.update_if(|_, tx| {
+            tx.set_color_scheme(ColorScheme::Light);
+            false
+        }));
+        assert!(!rt.stale(), "{label}: unchanged polarity must not dirty view");
+
+        // OS flip to light while pinned to Light keeps black symbols.
+        rt.set_system_dark(false);
+        rt.frame(2.0 / 60.0);
+        assert!(!rt.core().caption_dark(), "{label}: Light stays light on light OS");
+        assert_eq!(symbol_ink(&rt, "rune-caption-close"), Color::BLACK, "{label} Light+light OS");
+
+        // 2. Light OS (system_dark = false) + ColorScheme::Dark -> white symbols and washes.
+        let stale = rt.update_if(|_, tx| {
+            tx.set_color_scheme(ColorScheme::Dark);
+            false
+        });
+        assert!(stale, "{label}: Light -> Dark must mark runtime stale");
+        rt.frame(3.0 / 60.0);
+        assert!(rt.core().caption_dark(), "{label}: Dark on light OS must be dark");
+        for key in ["rune-caption-minimize", "rune-caption-maximize", "rune-caption-close"] {
+            assert_eq!(symbol_ink(&rt, key), Color::WHITE, "{label} {key} Dark+light OS");
+        }
+        if is_round {
+            let close = &rt.tree.nodes[button_idx(&rt, "rune-caption-close")];
+            assert_eq!(close.vis.fill, Color::WHITE.alpha(0.1), "{label} dark rest pill wash");
+            assert_eq!(close.vis.box_paint.hover, Color::WHITE.alpha(0.15), "{label} dark hover pill wash");
+            assert_eq!(close.vis.box_paint.press, Color::WHITE.alpha(0.3), "{label} dark press pill wash");
+        }
+
+        // OS flip to dark while pinned to Dark keeps white symbols; returning to System follows OS.
+        rt.set_system_dark(true);
+        rt.frame(4.0 / 60.0);
+        assert_eq!(symbol_ink(&rt, "rune-caption-close"), Color::WHITE, "{label} Dark+dark OS");
+
+        // 3. ColorScheme::System follows env.system_dark live.
+        assert!(!rt.update_if(|_, tx| {
+            tx.set_color_scheme(ColorScheme::System);
+            false
+        }), "{label}: Dark -> System on dark OS keeps polarity unchanged");
+        rt.set_system_dark(false);
+        rt.frame(5.0 / 60.0);
+        assert!(!rt.core().caption_dark());
+        assert_eq!(symbol_ink(&rt, "rune-caption-close"), Color::BLACK, "{label} System+light OS");
+        rt.set_system_dark(true);
+        rt.frame(6.0 / 60.0);
+        assert!(rt.core().caption_dark());
+        assert_eq!(symbol_ink(&rt, "rune-caption-close"), Color::WHITE, "{label} System+dark OS");
+
+        // 4. Explicit cx.caption_color(...) overrides Light, Dark, and System.
+        let custom = Color { r: 0.25, g: 0.55, b: 0.85, a: 0.9 };
+        for (scheme, sys_dark) in [
+            (ColorScheme::Light, true),
+            (ColorScheme::Dark, false),
+            (ColorScheme::System, true),
+            (ColorScheme::System, false),
+        ] {
+            rt.set_system_dark(sys_dark);
+            rt.update(|s, tx| {
+                s.caption_override = Some(custom);
+                tx.set_color_scheme(scheme);
+            });
+            rt.frame(7.0 / 60.0);
+            assert_eq!(
+                symbol_ink(&rt, "rune-caption-close"),
+                custom,
+                "{label}: explicit caption_color must override {scheme:?} (system_dark={sys_dark})",
+            );
+        }
+    }
+
+    // Windows hover/press washes derive from resolved symbol color, while hovered Close keeps white on red.
+    let mut rt = Runtime::new(State::default(), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.update(|_, tx| tx.set_color_scheme(ColorScheme::Light));
+    rt.set_caption(Some(Caption {
+        state: CaptionState::Hovered(CaptionButton::Minimize),
+        ..win_caption
+    }));
+    rt.frame(0.0);
+    let min_node = &rt.tree.nodes[button_idx(&rt, "rune-caption-minimize")];
+    assert_eq!(min_node.vis.fill, Color::BLACK.alpha(0x1A as f32 / 255.0));
+    assert_eq!(symbol_ink(&rt, "rune-caption-minimize"), Color::BLACK);
+
+    rt.set_caption(Some(Caption {
+        state: CaptionState::Hovered(CaptionButton::Close),
+        ..win_caption
+    }));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(symbol_ink(&rt, "rune-caption-close"), Color::WHITE);
+
+    // App-wide ColorScheme and CLI --theme precedence via caption_dark_with_app (without
+    // mutating the process-global APP_COLOR_SCHEME atomic across parallel tests).
+    let mut rt = Runtime::new(State::default(), view, (400.0, 200.0), Env::new(true, 1.0));
+    assert!(rt.core().caption_dark_with_app(ColorScheme::System));
+    assert!(!rt.core().caption_dark_with_app(ColorScheme::Light));
+    assert!(rt.core().caption_dark_with_app(ColorScheme::Dark));
+
+    rt.core_mut().set_system_dark(false);
+    assert!(!rt.core().caption_dark_with_app(ColorScheme::System));
+    assert!(!rt.core().caption_dark_with_app(ColorScheme::Light));
+    assert!(rt.core().caption_dark_with_app(ColorScheme::Dark));
+
+    // Per-window explicit scheme overrides app-wide scheme.
+    rt.update(|_, tx| tx.set_color_scheme(ColorScheme::Light));
+    assert!(!rt.core().caption_dark_with_app(ColorScheme::Dark));
+    rt.update(|_, tx| tx.set_color_scheme(ColorScheme::Dark));
+    assert!(rt.core().caption_dark_with_app(ColorScheme::Light));
+
+    // CLI --theme override wins over both per-window and app-wide schemes.
+    rt.core_mut().host.set_theme_override(Some(ColorScheme::Light));
+    assert!(!rt.core().caption_dark_with_app(ColorScheme::Dark));
+    rt.core_mut().host.set_theme_override(None);
+
+    // dirty_caption_for_scheme_change only marks dirty when caption buttons are active.
+    rt.frame(0.0);
+    assert!(!rt.stale());
+    assert!(!rt.core_mut().dirty_caption_for_scheme_change());
+    assert!(!rt.stale());
+    rt.set_caption(Some(win_caption));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.stale());
+    assert!(rt.core_mut().dirty_caption_for_scheme_change());
+    assert!(rt.stale());
+}

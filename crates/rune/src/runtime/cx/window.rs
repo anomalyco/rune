@@ -325,10 +325,11 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn renderer_kind(&self) -> crate::RendererKind { self.core.renderer_kind() }
-    /// The colour of the Windows caption buttons' symbols (Electron's `titleBarOverlay`
-    /// `symbolColor`), for a titlebar whose colours follow the app's theme rather than the
-    /// system's light or dark setting: by default black in light mode, white in dark. Their
-    /// hover and press washes are this colour at 10% and 20%; close turns red either way.
+    /// The colour of the own-frame caption buttons' symbols (Electron's `titleBarOverlay`
+    /// `symbolColor`), for a titlebar whose colours differ from the window's resolved
+    /// [`ColorScheme`](crate::ColorScheme): by default black in light mode, white in dark
+    /// (falling back to `env.system_dark` under `ColorScheme::System`). Their hover and press
+    /// washes derive from this colour; Windows close turns red either way.
     #[inline(always)]
     pub fn caption_color(&mut self, color: Color) { self.core.caption_color(color); }
     /// The height of the titlebar the app draws (`App::titlebar`), in window points, in place of

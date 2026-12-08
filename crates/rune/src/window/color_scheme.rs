@@ -45,15 +45,21 @@ impl ColorScheme {
         }
     }
 
-    /// Resolves whether a window with this per-window scheme and `app`-wide scheme should draw
-    /// dark chrome/backdrop given the OS's `system_dark` preference.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) const fn effective_dark(self, app: ColorScheme, system_dark: bool) -> bool {
-        match self.effective_for_window(app) {
+    /// Resolves this scheme against the OS `system_dark` preference (`Light` → `false`,
+    /// `Dark` → `true`, `System` → `system_dark`).
+    pub(crate) const fn is_dark(self, system_dark: bool) -> bool {
+        match self {
             ColorScheme::Dark => true,
             ColorScheme::Light => false,
             ColorScheme::System => system_dark,
         }
+    }
+
+    /// Resolves whether a window with this per-window scheme and `app`-wide scheme should draw
+    /// dark chrome/backdrop given the OS's `system_dark` preference.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) const fn effective_dark(self, app: ColorScheme, system_dark: bool) -> bool {
+        self.effective_for_window(app).is_dark(system_dark)
     }
 
     /// Resolves whether native pop-up menus, system tooltips, and related surfaces should draw
@@ -65,11 +71,7 @@ impl ColorScheme {
     pub(crate) const fn surface_dark(self, backdrop_dark: Option<bool>, system_dark: bool) -> bool {
         match backdrop_dark {
             Some(dark) => dark,
-            None => match self {
-                ColorScheme::Dark => true,
-                ColorScheme::Light => false,
-                ColorScheme::System => system_dark,
-            },
+            None => self.is_dark(system_dark),
         }
     }
 
