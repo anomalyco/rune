@@ -13,9 +13,9 @@ mod pipelines;
 mod plan;
 
 pub(super) use pipelines::WarmedBackdropBlur;
-pub(in crate::render) use plan::{LayerStep, Plan, level_scissor, levels, plan_region};
+pub(in crate::render) use plan::{LayerStep, Plan, level_scissor, plan_region};
 #[cfg(test)]
-pub(super) use plan::{pyramid_target_size, target_capacity};
+pub(super) use plan::{levels, pyramid_target_size, target_capacity};
 
 /// Initial uniform-slot capacity for backdrop blurs in a frame. Frames with more blurred
 /// elements grow the buffer so every blurred element blurs, matching CSS `backdrop-filter`.
@@ -350,7 +350,7 @@ impl BackdropBlur {
     fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, members: &[u32]) {
         let (Some(pyramid), Some((_, first))) = (&self.pyramid, self.first.iter().find(|(f, _)| *f == format)) else { return };
         let Some(max_n) = members.iter().map(|&idx| self.records[idx as usize].levels).max() else { return };
-        let open_pass = |encoder: &mut wgpu::CommandEncoder, dst: &wgpu::TextureView| {
+        fn open_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, dst: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("backdrop blur"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -365,7 +365,7 @@ impl BackdropBlur {
                 occlusion_query_set: None,
                 multiview_mask: None,
             })
-        };
+        }
         for m in 0..=max_n {
             let mut pass = open_pass(encoder, &pyramid.down[m]);
             pass.set_pipeline(&self.warmed.down);
