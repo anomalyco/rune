@@ -93,7 +93,7 @@ impl Clip {
 
     pub(super) fn of_stops(i: &Instance, stops: [f32; 2]) -> Clip {
         let f = i.fade;
-        let half = |w: u32, hi: bool| half::f16::from_bits((if hi { w >> 16 } else { w }) as u16).to_f32();
+        let half = |w: u32, hi: bool| crate::render::f16_bits_to_f32((if hi { w >> 16 } else { w }) as u16);
         let (ts, ys) = if (f[2] & 0x8080_8080) != 0 {
             let lo = (stops[0] + 0.5) as u32;
             let hi = (stops[1] + 0.5) as u32;

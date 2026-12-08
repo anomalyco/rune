@@ -161,10 +161,12 @@ pub(super) fn f16(v: f32) -> f32 {
 }
 
 /// `f16` on four values at once: F16C's conversion where the CPU has it.
+/// Disabled on Android `x86_64`, where emulators (`-qemu -cpu qemu64`) falsely advertise
+/// `F16C` via CPUID and trap with `SIGILL` on `vcvtps2ph` / `vcvtph2ps` (Ref #4059).
 #[inline]
 #[allow(unsafe_code)]
 pub(super) fn f16x4(v: [f32; 4]) -> [f32; 4] {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
     if std::arch::is_x86_feature_detected!("f16c") {
         // SAFETY: the CPU has F16C (checked).
         return unsafe { f16x4_f16c(v) };
@@ -172,7 +174,7 @@ pub(super) fn f16x4(v: [f32; 4]) -> [f32; 4] {
     v.map(f16)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
 #[target_feature(enable = "f16c")]
 #[allow(unsafe_code)]
 unsafe fn f16x4_f16c(v: [f32; 4]) -> [f32; 4] {
