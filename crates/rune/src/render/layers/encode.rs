@@ -21,7 +21,7 @@ impl Layers {
                 let grow = shader_consts::GROW_FLAT;
                 let raw = [rect[0] - grow, rect[1] - grow, rect[0] + rect[2] + grow, rect[1] + rect[3] + grow];
                 let turned = match l.turn {
-                    Some((angle, pivot)) => turned_bounds(raw, angle, pivot),
+                    Some(lt) => lt.forward_bounds(raw),
                     None => raw,
                 };
                 if !turned.iter().all(|v| v.is_finite()) || !l.clip.iter().all(|v| v.is_finite()) {
@@ -165,14 +165,25 @@ impl Renderer {
             self.draw_plain(pass, format, cursor..l.begin, target, true, hook);
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             if let (Disposition::Render { .. } | Disposition::Cached { .. }, Some(t)) = (disposition, &self.layers.targets[index]) {
-                let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
-                    &self.layers.additive.as_ref().expect("prepared dissolve").1
-                } else { &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1 };
-                pass.set_pipeline(pipeline);
-                if let Some(properties) = &self.springs { pass.set_bind_group(1, &properties.group, &[]); }
-                pass.set_bind_group(0, &t.composite, &[]);
-                pass.set_vertex_buffer(0, t.quad.slice(..));
-                pass.draw(0..4, 0..1);
+                if matches!(l.turn, Some(LayerTransform::Affine(_))) {
+                    let blend = self.layer_blend(target);
+                    let pipeline = self.layers.affine.as_ref()
+                        .and_then(|a| a.get(format, blend))
+                        .expect("prepared affine layer composite pipeline");
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &t.composite, &[]);
+                    pass.set_vertex_buffer(0, t.quad.slice(..));
+                    pass.draw(0..4, 0..1);
+                } else {
+                    let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
+                        &self.layers.additive.as_ref().expect("prepared dissolve").1
+                    } else { &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1 };
+                    pass.set_pipeline(pipeline);
+                    if let Some(properties) = &self.springs { pass.set_bind_group(1, &properties.group, &[]); }
+                    pass.set_bind_group(0, &t.composite, &[]);
+                    pass.set_vertex_buffer(0, t.quad.slice(..));
+                    pass.draw(0..4, 0..1);
+                }
             } else if disposition == Disposition::Inline {
                 // An opaque group that needs no target, or any group while layers can't isolate
                 // (`breaker`).

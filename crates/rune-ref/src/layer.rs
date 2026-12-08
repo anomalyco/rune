@@ -78,6 +78,31 @@ pub(crate) fn is_scissor_clip(clip: [f32; 4], fade: [f32; 4]) -> bool {
     clip == NO_CLIP || (fade == [0.0; 4] && clip.iter().all(|&v| (v - roundf(v)).abs() < 1e-3))
 }
 
+/// Upright bounds of edges `r` (`[x0, y0, x1, y1]`) under row-major 2×3 affine `m`.
+pub(crate) fn affine_bounds(r: [f32; 4], m: [f32; 6]) -> [f32; 4] {
+    let [a, b, c, d, tx, ty] = m;
+    let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
+        let (qx, qy) = (a * x + b * y + tx, c * x + d * y + ty);
+        out = [out[0].min(qx), out[1].min(qy), out[2].max(qx), out[3].max(qy)];
+    }
+    out
+}
+
+/// Inverts a row-major 2×3 affine `[a, b, c, d, tx, ty]`, or returns `None` if singular.
+pub(crate) fn invert_affine(m: [f32; 6]) -> Option<[f32; 6]> {
+    let [a, b, c, d, tx, ty] = m.map(f64::from);
+    let det = a * d - b * c;
+    let norm_sq = a * a + b * b + c * c + d * d;
+    if !det.is_finite() || det.abs() <= 1e-12 * norm_sq.max(1.0) {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let (ia, ib, ic, id) = (d * inv, -b * inv, -c * inv, a * inv);
+    let out = [ia as f32, ib as f32, ic as f32, id as f32, (-(ia * tx + ib * ty)) as f32, (-(ic * tx + id * ty)) as f32];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
 /// Upright bounds of edges `r` (`[x0, y0, x1, y1]`) turned `angle` radians clockwise about `p`.
 pub(crate) fn turned_bounds(r: [f32; 4], angle: f32, p: [f32; 2]) -> [f32; 4] {
     let (sn, c) = (sinf(angle), cosf(angle));
@@ -165,9 +190,14 @@ pub(crate) fn plan_scope(
     parent: LayerCtx,
 ) -> PlannedScope {
     let p = &primitives[start];
-    let turn = p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, [px, py]));
-    let free = turn.is_some() || parent.free;
-    let frame = if free {
+    let affine = (p.params[3] == 3.0)
+        .then_some([p.border[0], p.border[1], p.border[2], p.border[3], p.uv[0], p.uv[1]]);
+    let turn = if affine.is_some() { None } else { p.turn.filter(|t| t[0] != 0.0).map(|[a, px, py]| (a, [px, py])) };
+    let singular = affine.is_some_and(|m| invert_affine(m).is_none());
+    let free = affine.is_some() || turn.is_some() || parent.free;
+    let frame = if singular {
+        [0.0; 4]
+    } else if free {
         let outer = if parent.free {
             parent.frame
         } else {
@@ -179,8 +209,11 @@ pub(crate) fn plan_scope(
             outer[2].min(p.clip[2]),
             outer[3].min(p.clip[3]),
         ];
-        match turn {
-            Some((angle, pivot)) if shown[2] > shown[0] && shown[3] > shown[1] => {
+        match (affine, turn) {
+            (Some(m), _) if shown[2] > shown[0] && shown[3] > shown[1] => {
+                invert_affine(m).map_or([0.0; 4], |inv| affine_bounds(shown, inv))
+            }
+            (None, Some((angle, pivot))) if shown[2] > shown[0] && shown[3] > shown[1] => {
                 turned_bounds(shown, -angle, pivot)
             }
             _ => shown,
@@ -256,12 +289,15 @@ pub(crate) fn plan_scope(
     } else {
         vis
     };
-    if target_edges[2] <= target_edges[0] || target_edges[3] <= target_edges[1] {
+    if singular || target_edges[2] <= target_edges[0] || target_edges[3] <= target_edges[1] {
         visible = false;
     }
 
-    let outer = match turn {
-        Some((angle, pivot)) if target_edges[2] > target_edges[0] && target_edges[3] > target_edges[1] => {
+    let outer = match (affine, turn) {
+        (Some(m), _) if !singular && target_edges[2] > target_edges[0] && target_edges[3] > target_edges[1] => {
+            affine_bounds(target_edges, m)
+        }
+        (None, Some((angle, pivot))) if target_edges[2] > target_edges[0] && target_edges[3] > target_edges[1] => {
             turned_bounds(target_edges, angle, pivot)
         }
         _ => target_edges,

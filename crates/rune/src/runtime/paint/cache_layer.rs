@@ -505,17 +505,17 @@ pub(in crate::runtime) fn cached_bounds(mut bounds: [f32; 4], insts: &[Instance]
         } else {
             let active_turn = turn_stack.last().copied().flatten();
             let (mut c0, mut c1, mut c2, mut c3) = if inst.params[1] == crate::render::KIND_LAYER {
-                let next = if inst.border[1] != 0.0 {
-                    let own = Turn::about(inst.border[1], [inst.border[2], inst.border[3]], inst.rect, NO_CLIP);
-                    Some(active_turn.map_or(own, |t| t.after(own)))
-                } else {
-                    active_turn
+                let lt = inst.layer_transform();
+                let own_turn = lt.map(|lt| Turn::from_layer(lt, inst.rect, NO_CLIP));
+                let next = match own_turn {
+                    Some(own) => Some(active_turn.map_or(own, |t| t.after(own))),
+                    None => active_turn,
                 };
                 turn_stack.push(next);
                 let g = (3.0 * crate::render::layer_blur::sigma(inst.params[2])).ceil();
                 let mut r = [inst.rect[0] - g, inst.rect[1] - g, inst.rect[0] + inst.rect[2] + g, inst.rect[1] + inst.rect[3] + g];
-                if inst.border[1] != 0.0 {
-                    r = Turn::about(inst.border[1], [inst.border[2], inst.border[3]], inst.rect, NO_CLIP).bbox(r);
+                if let Some(own) = own_turn {
+                    r = own.bbox(r);
                 }
                 (
                     r[0].max(inst.clip[0]),

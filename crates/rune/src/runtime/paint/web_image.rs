@@ -52,6 +52,9 @@ impl RuntimeCore {
             .checked_sub(1)
             .and_then(|k| self.paint.turn_scratch.get(k as usize))
         {
+            if turn.is_singular() {
+                return;
+            }
             let [a, b, c, d, tx, ty] = turn.mat;
             let e = (a * inner_px[0] + b * inner_px[1] + tx) / ws;
             let f = (c * inner_px[0] + d * inner_px[1] + ty) / ws + doc_y;

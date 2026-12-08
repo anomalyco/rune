@@ -63,7 +63,7 @@ pub(super) struct NodeLayers<'a> {
     pub(super) additive_parent: bool,
     pub(super) is_flight: bool,
     pub(super) allow_cache: bool,
-    pub(super) own_turn: Option<f32>,
+    pub(super) own_turn: Option<crate::render::LayerTransform>,
     pub(super) node_turn: Option<&'a Turn>,
     pub(super) next: Option<usize>,
     pub(super) scale_motion: ScaleMotion,
@@ -104,7 +104,7 @@ impl paint_state::PaintState {
         // Matched flights paint last (see `update_layer_paint_order`).
         ((flying || tree.has_sticky || tree.has_raise || tree.has_paint_order || !self.lifted_anchors.is_empty()) && !self.layer_paint_order.is_empty()) || self.layer_paint_order.windows(2).any(|pair| {
             let n = &tree.nodes[pair[0]];
-            tree.nodes[pair[1]].parent == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some()) || n.group_fade() || n.collapsing()
+            tree.nodes[pair[1]].parent == Some(pair[0]) && ((tree.has_dissolve && self.dissolve_scratch[pair[0]]) || n.vis_flags.cache() || n.vis.clip_radius.is_some() || n.vis.group_opacity.is_some() || n.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.affine.is_some()) || n.group_fade() || n.collapsing()
                 || n.vis.layer_opacity < 1.0 || fades(n.looping.as_deref().copied())
                 || scene.presented(n.id).is_some_and(|p| (p.opacity > 0.0 && p.opacity < 1.0) || p.blur > 0.0 || p.transform.rotate.abs() > 1e-6))
         })
@@ -245,7 +245,7 @@ impl RuntimeCore {
             if k != 0 && ancestor.parent.map_or(0, |pp| self.paint.inh_scratch[pp].turn) != k {
                 let t = self.paint.turn_scratch[k as usize - 1];
                 let start = self.instances.len();
-                let marker = Instance::begin_layer(t.rect, t.outer_clip, Default::default()).turned(t.angle, t.pivot);
+                let marker = Instance::begin_layer(t.rect, t.outer_clip, Default::default()).with_layer_transform(t.own);
                 self.instances.push(marker);
                 layers.push((p, start, surfaces_len));
             }
@@ -377,7 +377,7 @@ impl RuntimeCore {
                     && est_bounds[0] <= clip[2].min(vp[2]) + m
                     && est_bounds[3] >= clip[1].max(vp[1]) - m
                     && est_bounds[1] <= clip[3].min(vp[3]) + m,
-                Some(t) => {
+                Some(t) => !t.is_singular() && {
                     let lc = intersect(pinh.clip, *clip);
                     let sb = t.bbox(est_bounds);
                     let oc = t.outer_clip;

@@ -11,8 +11,7 @@ impl paint_state::PaintState {
         &mut self,
         i: usize,
         key: Option<&str>,
-        angle: f32,
-        pivot_px: [f32; 2],
+        turn: crate::render::LayerTransform,
         (clip, fade, fade_origin, rounded): (
             &mut [f32; 4],
             &mut [f32; 4],
@@ -22,7 +21,10 @@ impl paint_state::PaintState {
         s: f32,
     ) {
         let inv_s = inv_scale(s);
-        let mat = turn_matrix_pt(angle, pivot_px, inv_s);
+        let mat = match turn {
+            crate::render::LayerTransform::Rotate { angle, pivot } => turn_matrix_pt(angle, pivot, inv_s),
+            crate::render::LayerTransform::Affine([a, b, c, d, tx, ty]) => [a, b, c, d, tx * inv_s, ty * inv_s],
+        };
         if let Some(rec) = self.fast.snapshot.as_deref_mut() {
             if fade.iter().any(|&f| f != 0.0) {
                 rec.warn("soft_clip", key);

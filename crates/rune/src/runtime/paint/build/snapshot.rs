@@ -392,12 +392,12 @@ pub(super) fn open_turned_or_snapshot(
     layers: &mut Vec<(usize, usize, usize)>,
     (i, key, surfaces): (usize, Option<&str>, usize),
     rect: [f32; 4],
-    turn: (f32, [f32; 2]),
+    turn: crate::render::LayerTransform,
     clips: (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4], &mut Option<([f32; 4], [f32; 4])>),
     s: f32,
 ) {
     if paint.is_snapshot() {
-        paint.snapshot_open_turned_layer(i, key, turn.0, turn.1, clips, s);
+        paint.snapshot_open_turned_layer(i, key, turn, clips, s);
     } else {
         open_turned_layer(instances, layers, (i, surfaces), rect, turn, clips);
     }

@@ -287,8 +287,8 @@ impl<'a> Scene<'a> {
             let why = match i.kind() {
                 Some(Kind::Layer) if i.params[2] != 0.0 => NeedsGpu::LayerBlur,
                 Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
-                // A quarter turn paints (`bin::quarter`); any other needs the GPU's resampling.
-                Some(Kind::Layer) if i.border[1] != 0.0 && bin::quarter(i).is_none() => NeedsGpu::TurnedLayer,
+                // A general affine or non-quarter turn needs the GPU's resampling.
+                Some(Kind::Layer) if i.is_affine_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none()) => NeedsGpu::TurnedLayer,
                 Some(Kind::Layer) => { depth += 1; return None; }
                 Some(Kind::LayerEnd) => { depth = depth.saturating_sub(1); return None; }
                 Some(Kind::BackdropBlur) if depth > 0 => NeedsGpu::BackdropBlur,

@@ -95,6 +95,132 @@ const QUAD_GROW: GrowTable = build_grow_table(GrowMode::Quad);
 const LAYER_GROW: GrowTable = build_grow_table(GrowMode::Layer);
 const DAMAGE_GROW: GrowTable = build_grow_table(GrowMode::Damage);
 
+/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying a general 2×3
+/// affine transform (distinct from `0.0` plain layers, `1.0` `El::cache`, and `2.0` `El::shader`).
+/// `border` stores row-major `[a, b, c, d]` and `uv[0..2]` stores `[tx, ty]` in device pixels:
+/// `(x, y) -> (a*x + b*y + tx, c*x + d*y + ty)`.
+pub(crate) const LAYER_AFFINE_PARAM: f32 = 3.0;
+
+/// Relative determinant tolerance below which a 2×2 linear transform is treated as singular.
+const SINGULAR_DET_REL: f64 = 1e-12;
+
+/// Composite transform attached to a `Kind::Layer` scope marker or planned layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LayerTransform {
+    /// Pure clockwise rotation of `angle` radians about `pivot` (device pixels).
+    Rotate { angle: f32, pivot: [f32; 2] },
+    /// General row-major 2×3 affine `[a, b, c, d, tx, ty]` in device pixels:
+    /// `(x, y) -> (a*x + b*y + tx, c*x + d*y + ty)`.
+    Affine([f32; 6]),
+}
+
+impl LayerTransform {
+    #[inline]
+    pub(crate) fn is_finite(self) -> bool {
+        match self {
+            Self::Rotate { angle, pivot } => angle.is_finite() && pivot[0].is_finite() && pivot[1].is_finite(),
+            Self::Affine(m) => m.iter().all(|v| v.is_finite()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_singular(self) -> bool {
+        match self {
+            Self::Rotate { .. } => !self.is_finite(),
+            Self::Affine(m) => invert_affine_2x3(m).is_none(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_matrix(self) -> [f32; 6] {
+        match self {
+            Self::Rotate { angle, pivot: p } => {
+                let (sn, c) = angle.sin_cos();
+                [c, -sn, sn, c, p[0] - c * p[0] + sn * p[1], p[1] - sn * p[0] - c * p[1]]
+            }
+            Self::Affine(m) => m,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn forward_bounds(self, r: [f32; 4]) -> [f32; 4] {
+        match self {
+            Self::Rotate { angle, pivot } => turned_bounds(r, angle, pivot),
+            Self::Affine(m) => affine_bounds(r, m),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inverse_bounds(self, r: [f32; 4]) -> Option<[f32; 4]> {
+        match self {
+            Self::Rotate { angle, pivot } => {
+                self.is_finite().then(|| turned_bounds(r, -angle, pivot))
+            }
+            Self::Affine(m) => invert_affine_2x3(m).map(|inv| affine_bounds(r, inv)),
+        }
+    }
+
+    /// Canonical bitwise representation for layer-hazard equality and enclosing-layer signatures.
+    #[inline]
+    pub(crate) fn hash_bits(self) -> [u32; 7] {
+        let bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
+        match self {
+            Self::Rotate { angle, pivot } => [1, bits(angle), bits(pivot[0]), bits(pivot[1]), 0, 0, 0],
+            Self::Affine(m) => [2, bits(m[0]), bits(m[1]), bits(m[2]), bits(m[3]), bits(m[4]), bits(m[5])],
+        }
+    }
+}
+
+/// Inverts a row-major 2×3 affine `[a, b, c, d, tx, ty]` in `f64`, returning `None` when any
+/// component is non-finite, the matrix is singular / near-singular, or the inverse overflows `f32`.
+pub(crate) fn invert_affine_2x3(m: [f32; 6]) -> Option<[f32; 6]> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [a, b, c, d, tx, ty] = m.map(f64::from);
+    let det = a * d - b * c;
+    let norm_sq = a * a + b * b + c * c + d * d;
+    if !det.is_finite() || det.abs() <= SINGULAR_DET_REL * norm_sq.max(1.0) {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let (ia, ib, ic, id) = (d * inv_det, -b * inv_det, -c * inv_det, a * inv_det);
+    let (itx, ity) = (-(ia * tx + ib * ty), -(ic * tx + id * ty));
+    let out = [ia as f32, ib as f32, ic as f32, id as f32, itx as f32, ity as f32];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// Applies the exact inverse of row-major 2×3 affine `m` to point `q` in `f64`, avoiding
+/// translation cancellation at large coordinates. Returns `None` for singular or non-finite input.
+pub(crate) fn unturn_point_2x3(m: [f32; 6], [qx, qy]: [f32; 2]) -> Option<[f32; 2]> {
+    if !qx.is_finite() || !qy.is_finite() || !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [a, b, c, d, tx, ty] = m.map(f64::from);
+    let det = a * d - b * c;
+    let norm_sq = a * a + b * b + c * c + d * d;
+    if !det.is_finite() || det.abs() <= SINGULAR_DET_REL * norm_sq.max(1.0) {
+        return None;
+    }
+    let (dx, dy) = (f64::from(qx) - tx, f64::from(qy) - ty);
+    let ux = ((d * dx - b * dy) / det) as f32;
+    let uy = ((-c * dx + a * dy) / det) as f32;
+    (ux.is_finite() && uy.is_finite()).then_some([ux, uy])
+}
+
+/// The upright bounds of edges `r` (`[x0, y0, x1, y1]`) transformed by row-major 2×3 affine `m`.
+#[cold]
+#[inline(never)]
+pub(crate) fn affine_bounds(r: [f32; 4], m: [f32; 6]) -> [f32; 4] {
+    let [a, b, c, d, tx, ty] = m;
+    let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
+        let (qx, qy) = (a * x + b * y + tx, c * x + d * y + ty);
+        out = [out[0].min(qx), out[1].min(qy), out[2].max(qx), out[3].max(qy)];
+    }
+    out
+}
+
 /// The upright bounds of edges `r` (`[x0, y0, x1, y1]`) turned `angle` radians clockwise about `p`.
 #[cold]
 #[inline(never)]
@@ -236,9 +362,11 @@ impl Instance {
         if k == Kind::Shadow.as_u8() as usize && self.uv[2] < 0.0 {
             return Some(clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1));
         }
-        // A turned layer composite (`Instance::turned`) turns about `border[2..4]`.
-        if k == Kind::Layer.as_u8() as usize && self.border[1] != 0.0 {
-            let [x0, y0, x1, y1] = turned_bounds([lo0, lo1, hi0, hi1], self.border[1], [self.border[2], self.border[3]]);
+        // A turned or affine layer composite (`Instance::turned` / `Instance::affine`).
+        if k == Kind::Layer.as_u8() as usize
+            && let Some(lt) = self.layer_transform()
+        {
+            let [x0, y0, x1, y1] = lt.forward_bounds([lo0, lo1, hi0, hi1]);
             return Some((x0, y0, x1, y1));
         }
         Some((lo0, lo1, hi0, hi1))
@@ -250,6 +378,50 @@ impl Instance {
     /// Returns `None` for records that rasterize no uber-shader quad (`Kind::LayerEnd`,
     /// `Kind::Effect`, `Kind::BackdropBlur`, and out-of-range values with `params[1] > 11.5`).
     #[inline]
+    /// Transform this `Kind::Layer` scope's composite by the row-major 2×3 affine matrix
+    /// `[a, b, c, d, tx, ty]` in device pixels: `(x, y) -> (a*x + b*y + tx, c*x + d*y + ty)`.
+    /// Stored inside the existing 128-byte `Instance` ABI using `params[3] = 3.0`,
+    /// `border = [a, b, c, d]`, and `uv[0..2] = [tx, ty]` (preserving `uv[2..4]` for cached
+    /// content-size scaling).
+    pub fn affine(mut self, mat: [f32; 6]) -> Self {
+        self.params[3] = LAYER_AFFINE_PARAM;
+        self.border = [mat[0], mat[1], mat[2], mat[3]];
+        self.uv[0] = mat[4];
+        self.uv[1] = mat[5];
+        self
+    }
+
+    #[inline]
+    pub(crate) fn with_layer_transform(self, transform: LayerTransform) -> Self {
+        match transform {
+            LayerTransform::Rotate { angle, pivot } => self.turned(angle, pivot),
+            LayerTransform::Affine(mat) => self.affine(mat),
+        }
+    }
+
+    /// True when this `Kind::Layer` record carries a general 2×3 affine transform
+    /// (`Instance::affine`, `params[3] == 3.0`).
+    #[inline]
+    pub const fn is_affine_layer(&self) -> bool {
+        matches!(self.kind(), Some(Kind::Layer))
+            && self.params[3].to_bits() == LAYER_AFFINE_PARAM.to_bits()
+    }
+
+    /// Decodes the composite transform attached to a `Kind::Layer` record, if any.
+    #[inline]
+    pub(crate) fn layer_transform(&self) -> Option<LayerTransform> {
+        if self.is_affine_layer() {
+            Some(LayerTransform::Affine([
+                self.border[0], self.border[1], self.border[2], self.border[3],
+                self.uv[0], self.uv[1],
+            ]))
+        } else if self.border[1] != 0.0 {
+            Some(LayerTransform::Rotate { angle: self.border[1], pivot: [self.border[2], self.border[3]] })
+        } else {
+            None
+        }
+    }
+
     pub fn quad_bounds(&self) -> Option<[f32; 4]> {
         let (x0, y0, x1, y1) = self.bounds_core::<false>(0.0)?;
         Some([x0, y0, x1, y1])

@@ -147,7 +147,7 @@ fn prefix_sum(offsets: &mut [u32], buckets: usize) -> usize {
 /// point `(x, y)` where `contains(t.outer_clip / s, x, y)` and
 /// `contains(r, t.unturn([x * s, y * s]) / s)` (padded against f32 rotation rounding).
 pub(super) fn conservative_turned_bbox(t: Turn, r: [f32; 4], s: f32) -> [f32; 4] {
-    if !(r[0] < r[2] && r[1] < r[3]) {
+    if !(r[0] < r[2] && r[1] < r[3]) || t.is_singular() {
         return [0.0; 4];
     }
     if !(s > 0.0 && s.is_finite()) {

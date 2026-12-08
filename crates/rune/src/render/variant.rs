@@ -655,6 +655,7 @@ impl Renderer {
         }
         self.shader_changed(device);
         // Built on the old bind layout; made again at the next backdrop blur and subpixel frame.
+        self.layers.affine = None;
         self.backdrop_blur = None;
         self.lcd = Lcd::Unbuilt;
         // The pinned pipelines again from the new shader, on their thread: the general shader draws until they're in.

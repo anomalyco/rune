@@ -1,0 +1,213 @@
+//! Lazy GPU composite pipeline for general 2×3 affine isolated layers (`Instance::affine`,
+//! `El::scale_xy`, `El::skew_xy`, `El::transform_matrix`).
+//!
+//! Pure rotations (`El::rotate` alone) stay on the uber shader's `Instance::turned` path so the
+//! precompiled Metal `.metallib` and DX12 `.dxbc` uber blobs remain untouched and fresh.
+use super::plan::Planned;
+use super::*;
+
+/// Fragment + vertex shader body appended to `clip.wgsl` (`uber_wgsl::CLIP`).
+///
+/// Shares group 0 (`Renderer::bind_layout`, bound via `Target::composite`) and vertex buffer 0
+/// (`Instance`, 128 bytes) with the uber shader:
+/// - `border = [a, b, c, d]` (row-major 2×2 linear transform in device pixels)
+/// - `uv.xy = [tx, ty]` (translation in device pixels)
+/// - `uv.zw = [content_w, content_h]` (optional resized cached layer extent; zero when 1:1)
+/// - `params.x == 1.0` marks `Blend::PlusLighter` source clamping before bilinear filtering
+/// - `radii` carries an optional `El::cutout_circle` hole `[cx, cy, r_in, r_out]`
+pub(crate) const WGSL: &str = r#"
+struct Globals {
+    viewport: vec2<f32>,
+    pad: vec2<f32>,
+    flags: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(2) var images: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> projection: vec4<f32>;
+
+struct In {
+    @builtin(vertex_index) vi: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) radii: vec4<f32>,
+    @location(2) fill: vec4<f32>,
+    @location(3) border: vec4<f32>,
+    @location(4) params: vec4<f32>,
+    @location(5) uv: vec4<f32>,
+    @location(6) clip: vec4<f32>,
+    @location(7) fade: vec4<u32>,
+};
+
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) rect: vec4<f32>,
+    @location(1) @interpolate(flat) radii: vec4<f32>,
+    @location(2) @interpolate(flat) fill: vec4<f32>,
+    @location(3) @interpolate(flat) border: vec4<f32>,
+    @location(4) @interpolate(flat) params: vec4<f32>,
+    @location(5) @interpolate(flat) uv: vec4<f32>,
+    @location(6) @interpolate(flat) clip: vec4<f32>,
+    @location(7) @interpolate(flat) fade: vec4<u32>,
+};
+
+@vertex
+fn vs(i: In) -> Out {
+    let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
+    let lo = i.rect.xy - vec2<f32>(1.0);
+    let hi = i.rect.xy + i.rect.zw + vec2<f32>(1.0);
+    let p = select(lo, hi, corner > vec2<f32>(0.5));
+    let screen = vec2<f32>(
+        i.border.x * p.x + i.border.y * p.y + i.uv.x,
+        i.border.z * p.x + i.border.w * p.y + i.uv.y,
+    );
+    let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
+    let local = screen - projection.xy;
+    var o: Out;
+    o.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);
+    o.rect = i.rect;
+    o.radii = i.radii;
+    o.fill = i.fill;
+    o.border = i.border;
+    o.params = i.params;
+    o.uv = i.uv;
+    o.clip = i.clip;
+    o.fade = i.fade;
+    return o;
+}
+
+fn affine_hole_alpha(p: vec2<f32>, h: vec4<f32>) -> f32 {
+    if (h.w <= 0.0) { return 1.0; }
+    return clamp((length(p - h.xy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0) + 0.5, 0.0, 1.0);
+}
+
+fn affine_texel(t: vec2<i32>, size: vec2<f32>, clamp_unit: bool) -> vec4<f32> {
+    if (any(t < vec2<i32>(0)) || any(t >= vec2<i32>(size))) { return vec4<f32>(0.0); }
+    let c = textureLoad(images, t, 0);
+    return select(c, clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)), clamp_unit);
+}
+
+@fragment
+fn fs(i: Out) -> @location(0) vec4<f32> {
+    let screen = i.pos.xy + projection.xy;
+    let a = i.border.x;
+    let b = i.border.y;
+    let c = i.border.z;
+    let d = i.border.w;
+    let det = a * d - b * c;
+    let norm_sq = a * a + b * b + c * c + d * d;
+    if (abs(det) <= 1e-12 * max(norm_sq, 1.0)) {
+        discard;
+    }
+    let q = screen - i.uv.xy;
+    let inv = vec2<f32>(d * q.x - b * q.y, -c * q.x + a * q.y) / det;
+    var p = inv - i.rect.xy;
+    let scaled = i.uv.z > 0.0 && i.uv.w > 0.0 && i.rect.z > 0.0 && i.rect.w > 0.0;
+    let span = select(i.rect.zw, i.uv.zw, scaled);
+    if (scaled) {
+        p = p * span / i.rect.zw;
+    }
+    let local = p - vec2<f32>(0.5);
+    let base = floor(local);
+    let f = local - base;
+    let t0 = vec2<i32>(base);
+    let additive = i.params.x == 1.0;
+    let color = mix(
+        mix(affine_texel(t0, span, additive), affine_texel(t0 + vec2<i32>(1, 0), span, additive), f.x),
+        mix(affine_texel(t0 + vec2<i32>(0, 1), span, additive), affine_texel(t0 + vec2<i32>(1, 1), span, additive), f.x),
+        f.y,
+    );
+    return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * affine_hole_alpha(screen, i.radii);
+}
+"#;
+
+/// Complete WGSL source (`clip.wgsl` + [`WGSL`]) compiled for affine layer composites.
+pub(crate) fn source() -> String {
+    format!("{}\n{WGSL}", super::super::uber_wgsl::CLIP)
+}
+
+/// Lazily compiled per-`(format, blend)` composite pipelines for general 2×3 affine layers.
+pub(in crate::render) struct AffinePipelines {
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    entries: Vec<(wgpu::TextureFormat, Blend, wgpu::RenderPipeline)>,
+}
+
+impl AffinePipelines {
+    pub(super) fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("affine layer composite"),
+            bind_group_layouts: &[Some(bind_layout)],
+            immediate_size: 0,
+        });
+        let wgsl = source();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("affine layer composite"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        Self { layout, shader, entries: Vec::new() }
+    }
+
+    pub(super) fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, blend: Blend) {
+        if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
+            return;
+        }
+        let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("affine layer composite"),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(super::super::metallib::uber_vertex_layout())],
+            },
+            primitive: super::super::metallib::uber_primitive(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(super::super::blend_state(blend)),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: pipeline_cache.as_ref(),
+        });
+        super::super::pipelines::cache::note_pipeline_compiled(device);
+        self.entries.push((format, blend, pipeline));
+    }
+
+    #[inline]
+    pub(super) fn get(&self, format: wgpu::TextureFormat, blend: Blend) -> Option<&wgpu::RenderPipeline> {
+        self.entries.iter().find(|(f, b, _)| *f == format && *b == blend).map(|(_, _, p)| p)
+    }
+}
+
+impl Renderer {
+    /// Ensures the lazy affine layer composite pipeline exists for every active target format when
+    /// the current frame contains at least one visible non-rotation affine layer.
+    pub(super) fn ensure_affine_layer_pipelines(&mut self, device: &wgpu::Device, plus_lighter: bool) {
+        let has_affine = self.layers.plan.iter().any(|l| {
+            l.planned != Planned::Hidden && matches!(l.turn, Some(LayerTransform::Affine(_)))
+        });
+        if !has_affine {
+            return;
+        }
+        let layer_fmt = self.layer_format();
+        let main_fmt = self.format;
+        let cache = self.layers.affine.get_or_insert_with(|| AffinePipelines::new(device, &self.bind_layout));
+        cache.ensure(device, main_fmt, Blend::SourceOver);
+        cache.ensure(device, layer_fmt, Blend::SourceOver);
+        for &fmt in &self.layers.explicit_formats {
+            cache.ensure(device, fmt, Blend::SourceOver);
+        }
+        if plus_lighter {
+            cache.ensure(device, layer_fmt, Blend::PlusLighter);
+            cache.ensure(device, main_fmt, Blend::PlusLighter);
+        }
+    }
+}

@@ -23,7 +23,7 @@ struct Spec {
     blur: f32,
     fade: u32,
     clip: [f32; 4],
-    turn: Option<(f32, [f32; 2])>,
+    turn: Option<LayerTransform>,
     hole: [f32; 4],
     /// The ordinary draws its scope opens with, before any child layer's.
     draws: u32,
@@ -70,7 +70,7 @@ fn scenes() -> Vec<Vec<Spec>> {
             Spec { opacity: 0.5, ..Spec::child(0, [8.0, 4.0, 18.0, 7.0], window) }],
         // A turned cache, whose hit writes the same turned composite as its miss, and a fade that
         // isolates without a target of its own.
-        vec![Spec { turn: Some((0.3, [16.0, 8.0])), ..Spec::cached([8.0, 4.0, 16.0, 8.0], window, (31, 4)) },
+        vec![Spec { turn: Some(LayerTransform::Rotate { angle: 0.3, pivot: [16.0, 8.0] }), ..Spec::cached([8.0, 4.0, 16.0, 8.0], window, (31, 4)) },
             Spec { fade: 1200, hole: [16.0, 8.0, 6.0, 8.0], ..Spec::plain([6.0, 2.0, 12.0, 12.0], window) }],
         // A cached card that blurs widely: its target and the scratch's own work target are three
         // 64×64 textures, more than the budget below will keep.
@@ -139,7 +139,7 @@ struct OldLayer {
     edges: [f32; 4], vis: [f32; 4], rect: [f32; 4],
     cache: Option<(u64, u64)>, cache_target: Option<(u64, u64)>,
     opacity: f32, blend: Blend, blur: f32, fade: [u32; 4], clip: [f32; 4],
-    turn: Option<(f32, [f32; 2])>, hole: [f32; 4],
+    turn: Option<LayerTransform>, hole: [f32; 4],
     show: OldShow,
 }
 
@@ -179,7 +179,7 @@ struct OldHeld {
     content: [f32; 2],
     blur: Option<OldScratch>,
     /// The turn the composite quad was written with.
-    quad: Option<(f32, [f32; 2])>,
+    quad: Option<LayerTransform>,
 }
 
 impl OldHeld {

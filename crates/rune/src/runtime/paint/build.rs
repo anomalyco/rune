@@ -224,7 +224,8 @@ impl RuntimeCore {
                 [0.0; 2]
             };
             let loop_scale = track.and_then(|l| l.scale(lnow, self.reduced_motion));
-            let static_k = if n.scale_track() { self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale };
+            let xy_uniform = n.vis.uniform_scale_xy();
+            let static_k = (if n.scale_track() { self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale }) * xy_uniform;
             let own_sc_rest = p.transform.scale.x * press_k * loop_scale.unwrap_or(1.0);
             let own_sc = own_sc_rest * static_k;
             // An `El::scale` or `El::live_scale` an app drives from a slider, wheel or pinch
@@ -236,11 +237,7 @@ impl RuntimeCore {
             let tracked_scale = if has_live_scale { static_k * p.transform.scale.x } else { static_k };
             let store = self.scene.store();
             let p_scale_anim = n.scale_track() && store.is_animating(n.id, P_SCALE);
-            let p_scale_target = if !has_live_scale && p_scale_anim {
-                Some(store.target(n.id, P_SCALE).unwrap_or(tracked_scale))
-            } else {
-                None
-            };
+            let p_scale_target = (!has_live_scale && p_scale_anim).then(|| store.target(n.id, P_SCALE).map_or(tracked_scale, |t| t * xy_uniform));
             let scale_settling = if let Some(target) = p_scale_target {
                 self.paint.static_scales.insert(n.id, ScaleSettle::Still(target));
                 false
@@ -361,7 +358,7 @@ impl RuntimeCore {
                 pose::flight_cover(self.motion.launches(), node_id, n, rect_pt, sc)
             } else { None };
             let mut r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
-            let can_snap = !snap_disabled && p.transform.rotate == 0.0
+            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && !n.vis.has_layer_affine()
                 && !(paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                     && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
             let snaps = can_snap && (pinh.in_cache() || n.vis_flags.cache() || {
@@ -552,33 +549,34 @@ impl RuntimeCore {
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
             // `El::rotate`: this subtree draws into a layer turned about its origin.
             // The layer takes the clips from above; the node's own clips apply inside, upright.
-            let own_turn = p.transform.rotate;
-            let own_turn = (own_turn != 0.0 && own_turn.is_finite() && own_turn.abs() > 1e-6).then_some(own_turn);
             let mut turn_pivot = pose::turn_pivot(flight_dest, n.vis.origin, rect_pt, centre_to, s);
             if flight_dest.is_none() && let Some(py) = sp.pivot_y_px { turn_pivot[1] = py; }
+            let own_turn = resolve_own_turn(p.transform.rotate, &n.vis, turn_pivot, sc * s);
             let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {
                 let mut outer_clip = intersect(pinh.clip, clip);
                 if let Some((mask, _)) = rounded { outer_clip = intersect(outer_clip, mask); }
-                compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], turn_pivot, outer_clip))
+                compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], outer_clip))
             };
-            let direct_turn = own_turn.and_then(|angle| {
-                can_direct_rotate_leaf(&self.tree.nodes, i, next, &p, rounded, self.paint.row_mask[i], hairline_alpha,
-                    &self.scene, &self.tree.node_index, default_ring == Some(i) || self.forced_default_ring(i))
-                    .map(|kind| (angle, turn_pivot, kind))
-            });
+            let direct_turn = match own_turn {
+                Some(crate::render::LayerTransform::Rotate { angle, pivot }) => {
+                    can_direct_rotate_leaf(&self.tree.nodes, i, next, &p, rounded, self.paint.row_mask[i], hairline_alpha,
+                        &self.scene, &self.tree.node_index, default_ring == Some(i) || self.forced_default_ring(i))
+                        .map(|kind| (angle, pivot, kind))
+                }
+                _ => None,
+            };
             let direct_shape_turn = direct_turn.map(|(a, pv, _)| (a, pv));
             if matches!(direct_turn, Some((_, _, DirectTurn::Box { overlap: true }))) && effective_opacity > 0.001
                 && (paint_own * pinh.paint_opacity < 0.999 || rounded.is_some() || fade != [0.0; 4]) { isolate = true; }
-            if let Some(angle) = own_turn {
-                if direct_shape_turn.is_none() {
-                    if !pinh.skip_paint() {
-                        snapshot::open_turned_or_snapshot(&mut self.paint, &mut self.instances, &mut layers, (i, n.key.as_deref(), self.surfaces.len()),
-                            [r[0], r[1], w, h], (angle, turn_pivot), (&mut clip, &mut fade, &mut fade_origin, &mut rounded), s);
-                    } else {
-                        (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
-                    }
+            if let Some(lt) = own_turn {
+                if direct_shape_turn.is_none() && !pinh.skip_paint() && !node_turn.is_some_and(Turn::is_singular) {
+                    snapshot::open_turned_or_snapshot(&mut self.paint, &mut self.instances, &mut layers, (i, n.key.as_deref(), self.surfaces.len()),
+                        [r[0], r[1], w, h], lt, (&mut clip, &mut fade, &mut fade_origin, &mut rounded), s);
+                } else if direct_shape_turn.is_none() {
+                    let next_clip = if node_turn.is_some_and(Turn::is_singular) { [0.0; 4] } else { NO_CLIP };
+                    (clip, fade, fade_origin, rounded) = (next_clip, [0.0; 4], NO_CLIP, None);
                 }
                 pinh.clip = NO_CLIP;
                 pcold.fade = [0.0; 4];
@@ -633,7 +631,7 @@ impl RuntimeCore {
                         && vis_r[3] >= vis_clip[1].max(vp[1]) - m
                         && vis_r[1] <= vis_clip[3].min(vp[3]) + m
                 }
-                Some(t) => {
+                Some(t) if !t.is_singular() => {
                     let lc = if direct_shape_turn.is_some() { NO_CLIP } else { intersect(pinh.clip, clip) };
                     let oc = t.outer_clip;
                     r[2] >= lc[0] - m && r[0] <= lc[2] + m && r[3] >= lc[1] - m && r[1] <= lc[3] + m
@@ -642,6 +640,7 @@ impl RuntimeCore {
                         && screen_r[3] >= oc[1].max(vp[1]) - m
                         && screen_r[1] <= oc[3].min(vp[3]) + m
                 }
+                Some(_) => false,
             };
             self.paint.seen[i] = visible;
 
@@ -657,7 +656,7 @@ impl RuntimeCore {
             let loop_vis = match node_turn {
                 None => home[2] > clip[0].max(vp[0] - filter_margin) && home[0] < clip[2].min(vp[2] + filter_margin)
                     && home[3] > clip[1].max(vp[1] - filter_margin) && home[1] < clip[3].min(vp[3] + filter_margin),
-                Some(t) => {
+                Some(t) if !t.is_singular() => {
                     let lc = if direct_shape_turn.is_some() { NO_CLIP } else { intersect(pinh.clip, clip) };
                     let sh = t.bbox(home);
                     let oc = t.outer_clip;
@@ -666,6 +665,7 @@ impl RuntimeCore {
                         && sh[2] > oc[0].max(vp[0] - filter_margin) && sh[0] < oc[2].min(vp[2] + filter_margin)
                         && sh[3] > oc[1].max(vp[1] - filter_margin) && sh[1] < oc[3].min(vp[3] + filter_margin)
                 }
+                Some(_) => false,
             };
             if self.frame.live.visible() && base_opacity >= 1.0 / 255.0 && !self.reduced_motion && loop_vis {
                 self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
@@ -722,7 +722,7 @@ impl RuntimeCore {
             let paint_visible = if in_cache {
                 let cr = direct_shape_turn.map_or_else(
                     || paint_content::clip::expand_text_line_layout_x(n, r, sc, s),
-                    |(a, pv)| Turn::about(a, pv, [r[0], r[1], w, h], NO_CLIP).bbox(r),
+                    |(angle, pivot)| Turn::from_layer(crate::render::LayerTransform::Rotate { angle, pivot }, [r[0], r[1], w, h], NO_CLIP).bbox(r),
                 );
                 cr[2] >= clip[0] - filter_margin - 2.0
                     && cr[0] <= clip[2] + filter_margin + 2.0

@@ -84,6 +84,7 @@ impl RuntimeCore {
                 };
                 if (p.transform.scale.x * static_k).abs() <= 1e-6
                     || (p.transform.scale.y * static_k).abs() <= 1e-6
+                    || n.vis.cold.get().and_then(|c| c.affine.as_deref()).is_some_and(crate::el::SubtreeTransform::is_singular)
                 {
                     return true;
                 }
