@@ -141,10 +141,12 @@ fn script_events_update_preferences_dynamically_and_invalidate_memos() {
                 increase_contrast: ic,
                 text_scale: ts,
             };
-            el().key("glass")
-                .size(60.0 * ts, 30.0)
-                .fill(Color { r: 0.2, g: 0.4, b: 0.8, a: 0.6 })
-                .backdrop_blur(12.0)
+            col().size(400.0, 80.0).child(
+                el().key("glass")
+                    .size(60.0 * ts, 30.0)
+                    .fill(Color { r: 0.2, g: 0.4, b: 0.8, a: 0.6 })
+                    .backdrop_blur(12.0),
+            )
         })
     }
 
