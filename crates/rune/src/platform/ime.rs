@@ -141,6 +141,126 @@ pub(crate) fn take_clauses(_window: &winit::window::Window, _preedit: &str) -> V
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) fn take_select(_window: &winit::window::Window) -> Option<std::ops::Range<usize>> { None }
 
+/// Effect returned by [`MacosImeSlot`] telling the macOS backend how to update winit's
+/// process-global `ime_text` thread-locals (`TEXT`, `CLAUSES`, `REPLACEMENT`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) enum MacosImeSyncOp {
+    /// Leave winit's global `ime_text` thread-locals untouched.
+    Ignore,
+    /// Publish this key view's paragraph into `ime_text::TEXT`.
+    Set {
+        text: String,
+        selection: std::ops::Range<usize>,
+        /// Drain any unconsumed `CLAUSES` and `REPLACEMENT` left behind by a previous owner view.
+        owner_changed: bool,
+    },
+    /// Clear `ime_text::TEXT` and drain any unconsumed `REPLACEMENT`.
+    Clear {
+        /// Also drain `CLAUSES` when ownership moved away from a previous view or the owner lost
+        /// focus; stays `false` when the same key view clears `TEXT` mid-composition.
+        clear_clauses: bool,
+    },
+}
+
+/// Ownership state of winit's process-global macOS `ime_text` thread-locals (`TEXT`, `CLAUSES`,
+/// `REPLACEMENT`) and the owner's byte start offset in its field.
+///
+/// Unfocused windows still repaint (animations, timers, state updates) and call `sync(window, None)`.
+/// Tracking which `NSView` pointer currently holds the slot keeps background repaints, stale focus
+/// events, and out-of-order blurs from wiping or stealing the key window's surrounding text,
+/// reconversion offset, clauses, or replacement range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) enum MacosImeSlot {
+    /// No view currently owns published text or active-composition clauses.
+    #[default]
+    Idle,
+    /// `view` is the active key view with no currently published `TEXT` (for example, a non-text
+    /// element, a secure field, or an open composition where `RuntimeCore::ime_text()` is `None`).
+    ActiveNoText { view: usize },
+    /// `view` is the active key view and owns the published `TEXT` starting at `start` bytes.
+    Published { view: usize, start: usize },
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl MacosImeSlot {
+    const fn active_view(self) -> Option<usize> {
+        match self {
+            Self::Idle => None,
+            Self::ActiveNoText { view } | Self::Published { view, .. } => Some(view),
+        }
+    }
+
+    pub(crate) fn sync(
+        &mut self,
+        view: usize,
+        is_key: bool,
+        text: Option<crate::edit::ImeText>,
+    ) -> MacosImeSyncOp {
+        if !is_key {
+            return self.release(view);
+        }
+        match text {
+            Some(t) => {
+                let owner_changed = self.active_view().is_some_and(|prev| prev != view);
+                *self = Self::Published { view, start: t.start };
+                MacosImeSyncOp::Set {
+                    text: t.text,
+                    selection: t.selection,
+                    owner_changed,
+                }
+            }
+            None => match *self {
+                Self::Idle => {
+                    *self = Self::ActiveNoText { view };
+                    MacosImeSyncOp::Ignore
+                }
+                Self::ActiveNoText { view: owner } if owner == view => MacosImeSyncOp::Ignore,
+                Self::Published { view: owner, .. } if owner == view => {
+                    *self = Self::ActiveNoText { view };
+                    MacosImeSyncOp::Clear { clear_clauses: false }
+                }
+                Self::ActiveNoText { .. } | Self::Published { .. } => {
+                    *self = Self::ActiveNoText { view };
+                    MacosImeSyncOp::Clear { clear_clauses: true }
+                }
+            },
+        }
+    }
+
+    pub(crate) fn release(&mut self, view: usize) -> MacosImeSyncOp {
+        if self.active_view() == Some(view) {
+            *self = Self::Idle;
+            MacosImeSyncOp::Clear { clear_clauses: true }
+        } else {
+            MacosImeSyncOp::Ignore
+        }
+    }
+
+    pub(crate) const fn select_start(self, view: usize) -> Option<usize> {
+        match self {
+            Self::Published { view: owner, start } if owner == view => Some(start),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn can_take_clauses(self, view: usize, is_key: bool) -> bool {
+        match self {
+            Self::Idle => is_key,
+            Self::ActiveNoText { view: owner } | Self::Published { view: owner, .. } => owner == view,
+        }
+    }
+}
+
+/// Whether Windows `ime::cancel` for `window_hwnd` may touch the calling thread's shared default
+/// `HIMC` (`IACE_DEFAULT`): only when `window_hwnd` is non-null and holds this thread's keyboard
+/// focus (`GetFocus() == hwnd`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const fn windows_should_cancel_ime(focused_hwnd: isize, window_hwnd: isize) -> bool {
+    window_hwnd != 0 && focused_hwnd == window_hwnd
+}
+
 /// Drops the window's open composition, if any.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
@@ -149,8 +269,16 @@ pub(crate) fn cancel(window: &winit::window::Window) {
         CPS_CANCEL, GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME,
         ImmReleaseContext, NI_COMPOSITIONSTR,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
     let Some(hwnd) = super::win32::hwnd(window) else { return };
-    // SAFETY: `hwnd` is this thread's live window; a context it hands out is released here.
+    // Vendored winit associates the calling thread's default shared `HIMC` (`IACE_DEFAULT`) with
+    // every window, so canceling from an unfocused window drops the focused window's composition.
+    // SAFETY: `GetFocus` takes no pointers and returns this thread's focused `HWND` (or null).
+    let focused = unsafe { GetFocus() };
+    if !windows_should_cancel_ime(focused as isize, hwnd as isize) {
+        return;
+    }
+    // SAFETY: `hwnd` is this thread's live, focused window; a context it hands out is released here.
     unsafe {
         let himc = ImmGetContext(hwnd);
         if himc.is_null() { return; }
@@ -170,6 +298,7 @@ pub(crate) fn cancel(window: &winit::window::Window) {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = window.window_handle() else { return };
     let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
+    macos::release_view(h.ns_view.as_ptr() as usize);
     // SAFETY: `ns_view` is the window's live content view on the main thread; `inputContext`
     // returns it or nil, and `discardMarkedText` takes no arguments.
     unsafe {
@@ -313,3 +442,6 @@ pub(crate) fn has_rtl_keyboard_layout() -> bool {
 #[cfg(test)]
 #[path = "ime_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "ime/isolation_tests.rs"]
+mod isolation_tests;
