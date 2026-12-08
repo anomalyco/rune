@@ -274,6 +274,7 @@ pub struct NativeViewDraw {
     pub inert: bool,
     /// Weak handle to the slot so the frame draw list never extends a dropped [`NativeView`]'s
     /// lifetime.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
     pub(crate) weak: Weak<NativeViewInner>,
 }
 

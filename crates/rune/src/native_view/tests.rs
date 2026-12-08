@@ -604,6 +604,7 @@ fn presented_detects_native_view_changes_without_retaining_slot() {
         desired_maximum_frame_latency: 2,
         alpha_mode: wgpu::CompositeAlphaMode::Opaque,
         view_formats: Vec::new(),
+        color_space: Default::default(),
     };
     struct State {
         slot: Option<NativeView>,
