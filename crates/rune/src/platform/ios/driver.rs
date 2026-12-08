@@ -119,6 +119,7 @@ pub(super) struct BoxedApp<S: 'static> {
     host: Option<LayerHost<S>>,
     shared: Arc<Shared<S>>,
     color_scheme: ColorScheme,
+    wide_color: bool,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
@@ -151,6 +152,7 @@ impl<S: 'static> BoxedApp<S> {
         let incoming = crate::open_url::incoming::listen(&app);
         let remote_notifications = RemoteNotificationHost::from_app(&mut app);
         let color_scheme = app.color_scheme;
+        let wide_color = app.wide_color;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
@@ -171,6 +173,7 @@ impl<S: 'static> BoxedApp<S> {
             host: None,
             shared,
             color_scheme,
+            wide_color,
             compositor,
             on_window,
             on_window_released,
@@ -277,7 +280,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         let eff_dark = effective_dark(self.color_scheme, dark);
         // SAFETY: caller guarantees `layer` is a valid live `CAMetalLayer` pointer.
         let mut host = unsafe {
-            LayerHost::from_core_animation_layer_configured(
+            LayerHost::from_core_animation_layer_configured_with(
                 layer,
                 &pending.spec,
                 pending.state,
@@ -286,6 +289,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 eff_dark,
                 wake,
                 Some(pending.runtime_config),
+                self.wide_color,
             )
         }?
         .with_system_clipboard();

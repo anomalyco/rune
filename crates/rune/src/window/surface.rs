@@ -251,33 +251,39 @@ pub(crate) const fn is_wide_color_config(config: &wgpu::SurfaceConfiguration) ->
         && matches!(config.color_space, wgpu::SurfaceColorSpace::ExtendedSrgbLinear)
 }
 
+/// Whether `caps` advertises an opt-in wide-color extended-range linear sRGB surface
+/// (`Rgba16Float` listed in `caps.formats` with `SurfaceColorSpaces::EXTENDED_SRGB_LINEAR`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn supports_wide_color(caps: &wgpu::SurfaceCapabilities) -> bool {
+    caps.formats.contains(&wgpu::TextureFormat::Rgba16Float)
+        && caps.format_capabilities.iter().any(|fc| {
+            fc.format == wgpu::TextureFormat::Rgba16Float
+                && fc.color_spaces.contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+        })
+}
+
 /// Selects the surface `(format, view_formats, color_space)` from `caps` for `srgb_blend` and
 /// optional `wide_color`.
 ///
-/// When `wide_color && allow_wide_color` and `caps` advertises `EXTENDED_SRGB_LINEAR` on
-/// `Rgba16Float` (macOS Metal / wgpu-hal Metal), chooses `Rgba16Float` with
-/// `SurfaceColorSpace::ExtendedSrgbLinear` so out-of-sRGB-gamut Display P3 colours render in
-/// linear light without clamping. Otherwise keeps the standard 8-bit sRGB / non-sRGB choice.
+/// When `wide_color` is true and `caps` advertises `EXTENDED_SRGB_LINEAR` on `Rgba16Float`
+/// (macOS/iOS Metal, Windows DX12 scRGB, or Vulkan drivers advertising
+/// `VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT` such as Wayland `wp_color_management_v1`), chooses
+/// `Rgba16Float` with `SurfaceColorSpace::ExtendedSrgbLinear` so out-of-sRGB-gamut Display P3
+/// colours render in linear light without clamping. Otherwise falls back to the standard 8-bit
+/// sRGB / non-sRGB choice (`SurfaceColorSpace::Auto`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn select_surface_format(
     caps: &wgpu::SurfaceCapabilities,
     srgb_blend: bool,
     wide_color: bool,
-    allow_wide_color: bool,
 ) -> Option<(wgpu::TextureFormat, Vec<wgpu::TextureFormat>, wgpu::SurfaceColorSpace)> {
     let first = *caps.formats.first()?;
-    if wide_color && allow_wide_color {
-        let supports_wide = caps.format_capabilities.iter().any(|fc| {
-            fc.format == wgpu::TextureFormat::Rgba16Float
-                && fc.color_spaces.contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
-        });
-        if supports_wide {
-            return Some((
-                wgpu::TextureFormat::Rgba16Float,
-                Vec::new(),
-                wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
-            ));
-        }
+    if wide_color && supports_wide_color(caps) {
+        return Some((
+            wgpu::TextureFormat::Rgba16Float,
+            Vec::new(),
+            wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+        ));
     }
     let srgb = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(first);
     if srgb_blend {
@@ -309,11 +315,14 @@ pub(crate) fn surface_config(
 }
 
 /// [`surface_config`] with opt-in wide-color (`App::wide_color`) and vsync opt-out
-/// (`App::vsync`): on macOS, `wide_color` selects `Rgba16Float` with
-/// `SurfaceColorSpace::ExtendedSrgbLinear` when advertised; on every desktop platform (macOS,
-/// Windows, and desktop Unix/Linux), `vsync == false` selects `PresentMode::AutoNoVsync`
-/// (resolving `Immediate -> Mailbox -> Fifo` per surface capabilities, and disabling
-/// `CAMetalLayer.displaySyncEnabled` on macOS). Mobile platforms and the web keep their defaults.
+/// (`App::vsync`): `wide_color` selects `Rgba16Float` with
+/// `SurfaceColorSpace::ExtendedSrgbLinear` whenever the surface's capabilities advertise it
+/// (macOS/iOS Metal, Windows DX12 scRGB, and Vulkan surfaces exposing
+/// `VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT`), falling back to standard 8-bit SDR sRGB when
+/// unsupported; on every desktop platform (macOS, Windows, and desktop Unix/Linux),
+/// `vsync == false` selects `PresentMode::AutoNoVsync` (resolving `Immediate -> Mailbox -> Fifo`
+/// per surface capabilities, and disabling `CAMetalLayer.displaySyncEnabled` on macOS). Mobile
+/// platforms and the web keep default vsync pacing.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn surface_config_with(
     surface: &wgpu::Surface,
@@ -333,7 +342,7 @@ pub(crate) fn surface_config_with(
     // `get_default_config`'s answer.
     let caps = surface.get_capabilities(adapter);
     let (format, view_formats, color_space) =
-        select_surface_format(&caps, srgb_blend, wide_color, cfg!(target_os = "macos"))?;
+        select_surface_format(&caps, srgb_blend, wide_color)?;
     let mut config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
