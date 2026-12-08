@@ -8,7 +8,7 @@ use icu_decimal::DecimalFormatter;
 use icu_list::ListFormatter;
 use icu_list::options::{ListFormatterOptions, ListLength};
 use icu_locale::Locale;
-use icu_plurals::PluralRules;
+use icu_plurals::{PluralOperands, PluralRules};
 use writeable::Writeable;
 
 /// A CLDR plural category, in the order the generated plural tables use.
@@ -86,12 +86,24 @@ impl Formats {
     }
 
     pub(crate) fn plural(&self, count: u64) -> PluralCategory {
+        self.plural_operands(count)
+    }
+
+    pub(crate) fn plural_i64(&self, count: i64) -> PluralCategory {
+        self.plural_operands(count.unsigned_abs())
+    }
+
+    pub(crate) fn plural_decimal(&self, count: &Decimal) -> PluralCategory {
+        self.plural_operands(count)
+    }
+
+    fn plural_operands(&self, operands: impl Into<PluralOperands>) -> PluralCategory {
         let rules = self.plurals.get_or_init(|| {
             PluralRules::try_new_cardinal((&self.locale).into())
                 .or_else(|_| PluralRules::try_new_cardinal(Locale::UNKNOWN.into()))
                 .ok()
         });
-        rules.as_ref().map_or(PluralCategory::Other, |rules| PluralCategory::from_icu(rules.category_for(count)))
+        rules.as_ref().map_or(PluralCategory::Other, |rules| PluralCategory::from_icu(rules.category_for(operands)))
     }
 
     /// `n` with the locale's digits and grouping, as `Intl.NumberFormat(locale)` shows an integer.
@@ -138,6 +150,10 @@ impl Formats {
         }
     }
 
+    pub(crate) fn format_decimal(&self, value: &Decimal) -> String {
+        self.format(value)
+    }
+
     fn format(&self, value: &Decimal) -> String {
         let formatter = self.decimal.get_or_init(|| {
             DecimalFormatter::try_new((&self.locale).into(), DecimalFormatterOptions::default())
@@ -176,6 +192,19 @@ impl LocaleFormats {
         self.0.plural(count)
     }
 
+    /// The CLDR cardinal plural category for signed integer `count` in this locale (uses
+    /// `count.unsigned_abs()`, so negative values including `i64::MIN` never overflow).
+    pub fn plural_i64(&self, count: i64) -> PluralCategory {
+        self.0.plural_i64(count)
+    }
+
+    /// The CLDR cardinal plural category for `count` in this locale, preserving visible fractional
+    /// digits and trailing zeros (CLDR `v`/`w`/`f`/`t` operands, so `1.0` differs from `1` where
+    /// the locale's plural rules distinguish them).
+    pub fn plural_decimal(&self, count: &Decimal) -> PluralCategory {
+        self.0.plural_decimal(count)
+    }
+
     /// `n` with this locale's digits and grouping (`1,234`, `1.234`, `१,२३४`).
     pub fn integer(&self, n: i64) -> String {
         self.0.integer(n)
@@ -185,6 +214,12 @@ impl LocaleFormats {
     /// with trailing fractional zeros dropped (`1.5`, `1,5`).
     pub fn decimal(&self, n: f64, max_fraction: u8) -> String {
         self.0.decimal_to(n, max_fraction)
+    }
+
+    /// `value` formatted with this locale's digits, grouping, and decimal separator, keeping its
+    /// exact scale and trailing fractional zeros.
+    pub fn format_decimal(&self, value: &Decimal) -> String {
+        self.0.format_decimal(value)
     }
 
     /// `items` joined as this locale's long conjunction list (`a, b, and c`, `a, b und c`).
