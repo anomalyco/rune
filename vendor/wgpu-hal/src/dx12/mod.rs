@@ -974,7 +974,7 @@ impl DrainTracker {
         Some((slot, tag))
     }
 
-    pub(super) fn track_submitted(&self, command_buffers: &[&CommandBuffer]) -> bool {
+    pub(super) fn track_submitted_markers(&self, markers: &[(u32, u32)]) -> bool {
         let Some(state) = self.marker.as_ref() else {
             return !self.is_removed();
         };
@@ -996,11 +996,9 @@ impl DrainTracker {
                 .pending
                 .retain(|&(slot, tag)| latest_tag[slot as usize] == tag && state.read(slot) != tag);
         }
-        for cmd_buf in command_buffers {
-            if let Some((slot, tag)) = cmd_buf.marker {
-                in_flight.latest_tag[slot as usize] = tag;
-                in_flight.pending.push_back((slot, tag));
-            }
+        for &(slot, tag) in markers {
+            in_flight.latest_tag[slot as usize] = tag;
+            in_flight.pending.push_back((slot, tag));
         }
         true
     }
@@ -1079,6 +1077,8 @@ impl LazyCommandSignatures {
 
 struct DeviceShared {
     adapter: DxgiAdapter,
+    /// PCI vendor ID cached from `IDXGIAdapter1::GetDesc1` (e.g. `0x10DE` for NVIDIA).
+    vendor_id: u32,
     zero_buffer: Direct3D12::ID3D12Resource,
     cmd_signatures: LazyCommandSignatures,
     heap_views: descriptor::GeneralHeap,
@@ -1135,9 +1135,180 @@ impl Drop for Device {
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
+/// Single-submission command allocator and reusable command-list cache for
+/// non-absorbable `CommandBufferInner::BarriersOnly` runs flushed inside
+/// `Queue::submit`. Created lazily only when a submission contains a barrier-only
+/// command buffer that cannot be appended onto an immediately preceding open list.
+struct BarrierAllocator {
+    allocator: Direct3D12::ID3D12CommandAllocator,
+    free_lists: Vec<(
+        Direct3D12::ID3D12GraphicsCommandList,
+        Option<Direct3D12::ID3D12GraphicsCommandList2>,
+    )>,
+}
+
+struct ActiveBarrierBatch {
+    alloc: BarrierAllocator,
+    used_lists: Vec<(
+        Direct3D12::ID3D12GraphicsCommandList,
+        Option<Direct3D12::ID3D12GraphicsCommandList2>,
+    )>,
+}
+
+impl ActiveBarrierBatch {
+    fn record_run(
+        &mut self,
+        device: &Direct3D12::ID3D12Device,
+        drain: &DrainTracker,
+        batches: &[&command::BarrierBatch],
+    ) -> Result<(Direct3D12::ID3D12GraphicsCommandList, Option<(u32, u32)>), crate::DeviceError> {
+        let (list, list2) = loop {
+            if let Some((list, list2)) = self.alloc.free_lists.pop() {
+                if unsafe { list.Reset(&self.alloc.allocator, None) }.is_ok() {
+                    break (list, list2);
+                }
+            } else {
+                let list: Direct3D12::ID3D12GraphicsCommandList = unsafe {
+                    device.CreateCommandList(
+                        0,
+                        Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &self.alloc.allocator,
+                        None,
+                    )
+                }
+                .into_device_result("Create barrier command list")?;
+                let list2 = if drain.has_marker() {
+                    list.cast::<Direct3D12::ID3D12GraphicsCommandList2>().ok()
+                } else {
+                    None
+                };
+                break (list, list2);
+            }
+        };
+
+        for batch in batches {
+            batch.emit(&list);
+        }
+        let marker = drain.record(list2.as_ref());
+        unsafe { list.Close() }.into_device_result("Barrier GraphicsCommandList::close")?;
+        let cloned = list.clone();
+        self.used_lists.push((list, list2));
+        Ok((cloned, marker))
+    }
+}
+
+struct InFlightBarrierBatch {
+    batch: ActiveBarrierBatch,
+    fence: Direct3D12::ID3D12Fence,
+    fence_value: u64,
+}
+
+/// Queue-owned pool of barrier-only command allocators retired via submission fences.
+///
+/// Retiring completed entries on every submit bounds allocator count to strictly the
+/// number of GPU-in-flight submissions that actually needed a standalone barrier list,
+/// even when callers keep many idle `CommandEncoder`s pooled across windows.
+struct BarrierPool {
+    device: Direct3D12::ID3D12Device,
+    free: Vec<BarrierAllocator>,
+    in_flight: VecDeque<InFlightBarrierBatch>,
+    /// Parked batches on a removed device or after a failed `Signal` so allocators
+    /// stay alive and are never reset while GPU/WARP workers may still touch them.
+    parked: Vec<ActiveBarrierBatch>,
+}
+
+impl BarrierPool {
+    fn new(device: Direct3D12::ID3D12Device) -> Self {
+        Self {
+            device,
+            free: Vec::new(),
+            in_flight: VecDeque::new(),
+            parked: Vec::new(),
+        }
+    }
+
+    fn retire_completed(&mut self, drain: &DrainTracker) {
+        if drain.is_removed() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.in_flight.len() {
+            // SAFETY: `fence` is a live `ID3D12Fence` retained until retirement.
+            let completed = unsafe { self.in_flight[i].fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                // D3D12 reports `u64::MAX` after device removal; never reset.
+                i += 1;
+                continue;
+            }
+            if completed >= self.in_flight[i].fence_value {
+                let mut entry = self.in_flight.remove(i).unwrap();
+                entry.batch.alloc.free_lists.append(&mut entry.batch.used_lists);
+                // SAFETY: fence reached `fence_value`, so GPU finished all `used_lists`.
+                if unsafe { entry.batch.alloc.allocator.Reset() }.is_ok() {
+                    self.free.push(entry.batch.alloc);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn acquire(&mut self, drain: &DrainTracker) -> Result<ActiveBarrierBatch, crate::DeviceError> {
+        self.retire_completed(drain);
+        let alloc = if let Some(alloc) = self.free.pop() {
+            alloc
+        } else {
+            let allocator: Direct3D12::ID3D12CommandAllocator = unsafe {
+                self.device
+                    .CreateCommandAllocator(Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT)
+            }
+            .into_device_result("Barrier command allocator creation")?;
+            BarrierAllocator {
+                allocator,
+                free_lists: Vec::new(),
+            }
+        };
+        Ok(ActiveBarrierBatch {
+            alloc,
+            used_lists: Vec::new(),
+        })
+    }
+
+    fn recycle_unsubmitted(&mut self, mut batch: ActiveBarrierBatch, drain: &DrainTracker) {
+        if drain.is_removed() {
+            self.parked.push(batch);
+            return;
+        }
+        batch.alloc.free_lists.append(&mut batch.used_lists);
+        // SAFETY: `batch` was never passed to `ExecuteCommandLists`.
+        if unsafe { batch.alloc.allocator.Reset() }.is_ok() {
+            self.free.push(batch.alloc);
+        }
+    }
+
+    fn track_submitted(
+        &mut self,
+        batch: ActiveBarrierBatch,
+        fence: Direct3D12::ID3D12Fence,
+        fence_value: u64,
+    ) {
+        self.in_flight.push_back(InFlightBarrierBatch {
+            batch,
+            fence,
+            fence_value,
+        });
+    }
+
+    fn park(&mut self, batch: ActiveBarrierBatch) {
+        self.parked.push(batch);
+    }
+}
+
 pub struct Queue {
     raw: Direct3D12::ID3D12CommandQueue,
     temp_lists: Mutex<Vec<Option<Direct3D12::ID3D12CommandList>>>,
+    /// Rune: lazy pool for non-absorbable `CommandBufferInner::BarriersOnly` runs.
+    barrier_pool: Mutex<BarrierPool>,
     idle_fence: Direct3D12::ID3D12Fence,
     idle_event: Event,
     idle_fence_value: AtomicU64,
@@ -1195,12 +1366,15 @@ unsafe impl Sync for Queue {}
 struct Temp {
     marker: Vec<u16>,
     barriers: Vec<Direct3D12::D3D12_RESOURCE_BARRIER>,
+    /// Reusable debug label buffer staged in `begin_encoding` until lazy materialization.
+    label: String,
 }
 
 impl Temp {
     fn clear(&mut self) {
         self.marker.clear();
         self.barriers.clear();
+        self.label.clear();
     }
 }
 
@@ -1325,12 +1499,19 @@ pub struct CommandEncoder {
     intermediate_copy_bufs: Vec<Buffer>,
 
     null_rtv_handle: descriptor::Handle,
-    list: Option<Direct3D12::ID3D12GraphicsCommandList>,
-    list2: Option<Direct3D12::ID3D12GraphicsCommandList2>,
+    /// Rune: explicit encoding state machine delaying `ID3D12GraphicsCommandList::Reset`
+    /// until the first non-barrier GPU command.
+    encoding: command::EncodingState,
+    /// Rune: most recent materialized `CommandBuffer` list kept open after `end_encoding`
+    /// so `Queue::submit` can append trailing `BarriersOnly` lists into it with zero
+    /// extra `Reset()` calls. Closed before opening another list on `self.allocator`.
+    deferred_open: Option<Arc<Mutex<command::ListState>>>,
     free_lists: Vec<(
         Direct3D12::ID3D12GraphicsCommandList,
         Option<Direct3D12::ID3D12GraphicsCommandList2>,
     )>,
+    /// Rune: recycled `BarrierBatch` buffers to keep steady-state barrier deferral alloc-free.
+    free_barrier_batches: Vec<command::BarrierBatch>,
     /// Rune: optional debug label re-applied when `allocator` is recreated after cooldown.
     allocator_label: Option<String>,
     /// Rune: spike-cooldown state machine that recreates bloated `ID3D12CommandAllocator`s.
@@ -1360,10 +1541,19 @@ impl fmt::Debug for CommandEncoder {
 }
 
 #[derive(Debug)]
+enum CommandBufferInner {
+    /// No commands or non-noop barriers were recorded; zero `Reset()` cost.
+    Empty,
+    /// Only resource barriers were recorded; coalesced into a preceding open list or
+    /// flushed through `Queue::barrier_pool` at submit time.
+    BarriersOnly(command::BarrierBatch),
+    /// Materialized `ID3D12GraphicsCommandList`, possibly left open until submit or next list.
+    List(Arc<Mutex<command::ListState>>),
+}
+
+#[derive(Debug)]
 pub struct CommandBuffer {
-    raw: Direct3D12::ID3D12GraphicsCommandList,
-    list2: Option<Direct3D12::ID3D12GraphicsCommandList2>,
-    marker: Option<(u32, u32)>,
+    inner: CommandBufferInner,
 }
 
 impl crate::DynCommandBuffer for CommandBuffer {}
@@ -2247,29 +2437,129 @@ impl crate::Queue for Queue {
             }
         }
 
-        if !command_buffers.is_empty() && !self.drain.track_submitted(command_buffers) {
+        if self.drain.is_removed() {
             return Err(crate::DeviceError::Lost);
         }
 
-        // Rune: populate after wait/drain checks so early `DeviceError::Lost` returns never
-        // clone or retain `ID3D12CommandList` COM refs in `temp_lists`.
+        // Rune: skip `Empty` command buffers, append `BarriersOnly` buffers onto an
+        // immediately preceding still-open command list (`Transit` into `PendingWrites`,
+        // `Present` into the final pass), and coalesce any remaining consecutive
+        // `BarriersOnly` runs into a single command list from `self.barrier_pool`.
+        // Preserves strict submission order and per-call `ResourceBarrier` boundaries.
         temp_lists.clear();
-        temp_lists.extend(
-            command_buffers
-                .iter()
-                .map(|cmd_buf| Some(cmd_buf.raw.clone().into())),
-        );
+        let mut temp_markers: Vec<(u32, u32)> = Vec::new();
+        let mut active_barrier: Option<ActiveBarrierBatch> = None;
+        let mut barrier_device: Option<Direct3D12::ID3D12Device> = None;
+        let mut barrier_run: Vec<&command::BarrierBatch> = Vec::new();
 
-        {
+        let mut i = 0;
+        let build_result: Result<(), crate::DeviceError> = (|| {
+            while i < command_buffers.len() {
+                match &command_buffers[i].inner {
+                    CommandBufferInner::Empty => {
+                        i += 1;
+                    }
+                    CommandBufferInner::List(shared) => {
+                        let mut guard = shared.lock();
+                        if matches!(*guard, command::ListState::Open { .. }) {
+                            barrier_run.clear();
+                            let mut j = i + 1;
+                            while j < command_buffers.len() {
+                                match &command_buffers[j].inner {
+                                    CommandBufferInner::Empty => j += 1,
+                                    CommandBufferInner::BarriersOnly(batch) => {
+                                        barrier_run.push(batch);
+                                        j += 1;
+                                    }
+                                    CommandBufferInner::List(_) => break,
+                                }
+                            }
+                            let (raw, marker) =
+                                guard.append_barriers_and_close(&barrier_run, &self.drain)?;
+                            drop(guard);
+                            temp_lists.push(Some(raw.into()));
+                            if let Some(m) = marker {
+                                temp_markers.push(m);
+                            }
+                            i = j;
+                        } else {
+                            let (raw, marker) =
+                                guard.append_barriers_and_close(&[], &self.drain)?;
+                            drop(guard);
+                            temp_lists.push(Some(raw.into()));
+                            if let Some(m) = marker {
+                                temp_markers.push(m);
+                            }
+                            i += 1;
+                        }
+                    }
+                    CommandBufferInner::BarriersOnly(first) => {
+                        barrier_run.clear();
+                        barrier_run.push(first);
+                        let mut j = i + 1;
+                        while j < command_buffers.len() {
+                            match &command_buffers[j].inner {
+                                CommandBufferInner::Empty => j += 1,
+                                CommandBufferInner::BarriersOnly(batch) => {
+                                    barrier_run.push(batch);
+                                    j += 1;
+                                }
+                                CommandBufferInner::List(_) => break,
+                            }
+                        }
+                        if active_barrier.is_none() {
+                            let mut pool = self.barrier_pool.lock();
+                            let dev = pool.device.clone();
+                            let acquired = pool.acquire(&self.drain)?;
+                            drop(pool);
+                            barrier_device = Some(dev);
+                            active_barrier = Some(acquired);
+                        }
+                        let (raw, marker) = active_barrier.as_mut().unwrap().record_run(
+                            barrier_device.as_ref().unwrap(),
+                            &self.drain,
+                            &barrier_run,
+                        )?;
+                        temp_lists.push(Some(raw.into()));
+                        if let Some(m) = marker {
+                            temp_markers.push(m);
+                        }
+                        i = j;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = build_result {
+            clear_temp_lists(&mut temp_lists);
+            if matches!(err, crate::DeviceError::Lost) {
+                self.drain.mark_removed();
+            }
+            if let Some(batch) = active_barrier {
+                self.barrier_pool.lock().recycle_unsubmitted(batch, &self.drain);
+            }
+            return Err(err);
+        }
+
+        if !temp_lists.is_empty() && !self.drain.track_submitted_markers(&temp_markers) {
+            clear_temp_lists(&mut temp_lists);
+            if let Some(batch) = active_barrier {
+                self.barrier_pool.lock().park(batch);
+            }
+            return Err(crate::DeviceError::Lost);
+        }
+
+        if !temp_lists.is_empty() {
             profiling::scope!("ID3D12CommandQueue::ExecuteCommandLists");
             // SAFETY: every entry in `temp_lists` is a live, closed `ID3D12CommandList` cloned
-            // from `command_buffers`, and `ExecuteCommandLists` reads the pointer array
-            // synchronously during the call.
+            // from `command_buffers` or `active_barrier`, and `ExecuteCommandLists` reads the
+            // pointer array synchronously during the call.
             unsafe { self.raw.ExecuteCommandLists(&temp_lists) }
         }
 
         // Rune: `ExecuteCommandLists` reads the pointer array synchronously during the call;
-        // `command_buffers` holds a live `CommandBuffer::raw` reference across `submit()` (so
+        // `command_buffers` / `active_barrier` hold a live reference across `submit()` (so
         // dropping the `temp_lists` clones only steps refcount `>= 2 -> >= 1`, safe even on a
         // removed WARP device), and `wgpu-hal`'s lifetime contract keeps the lists and allocator
         // alive until GPU fence completion. Clearing here prevents pinning a recreated
@@ -2282,7 +2572,18 @@ impl crate::Queue for Queue {
             if matches!(err, crate::DeviceError::Lost) {
                 self.drain.mark_removed();
             }
+            if let Some(batch) = active_barrier {
+                // Lists were already passed to `ExecuteCommandLists`, so never reset without a
+                // confirmed fence completion.
+                self.barrier_pool.lock().park(batch);
+            }
             return Err(err);
+        }
+
+        if let Some(batch) = active_barrier {
+            self.barrier_pool
+                .lock()
+                .track_submitted(batch, signal_fence.raw.clone(), signal_value);
         }
 
         // Drain caller-staged signals after our own Signal so each
@@ -2400,6 +2701,7 @@ impl crate::Queue for Queue {
         if unsafe { self.idle_fence.GetCompletedValue() } == u64::MAX && self.device_removed() {
             return on_removed();
         }
+        self.barrier_pool.lock().retire_completed(&self.drain);
         Ok(())
     }
 }
