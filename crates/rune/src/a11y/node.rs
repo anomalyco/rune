@@ -165,6 +165,7 @@ impl RuntimeCore {
             if !secure {
                 t.cold.uncopied.hash(&mut h);
                 t.cold.source_uncopied.hash(&mut h);
+                (&t.cold.a11y_replacements, &t.cold.source_a11y_replacements).hash(&mut h);
                 t.cold.blocks.hash(&mut h);
                 t.cold.soft_breaks.hash(&mut h);
                 crate::text::mix_line_layouts(0, &t.cold.line_layouts).hash(&mut h);

@@ -341,3 +341,333 @@ fn plain_selectable_text_without_uncopied_stays_unmodified_and_toggling_uncopied
     );
     assert_run_invariants(&rt, "plain", "ab");
 }
+fn assert_tree_free_of(tree: &accesskit::TreeUpdate, forbidden: &str) {
+    for (id, node) in &tree.nodes {
+        for s in [node.label(), node.value(), node.description()].into_iter().flatten() {
+            assert!(
+                !s.contains(forbidden),
+                "leaked {forbidden:?} in AccessKit node {id:?} ({:?}): {s:?}",
+                node.role(),
+            );
+        }
+    }
+}
+
+#[test]
+fn a11y_replace_and_exclude_hide_inline_spoiler_without_reflow_or_copy_change() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode { Plain, Replaced, Excluded, ExcludedWithOverrides }
+
+    fn view(mode: &Mode, _: &mut Cx<Mode>) -> El {
+        let mut el = crate::rich(
+            "See secret now",
+            vec![crate::Span::new(4, 10).color(crate::Color::TRANSPARENT)],
+        )
+        .key("msg")
+        .selectable(true)
+        .link(crate::Link::new(4..10, "spoiler").label("Hidden spoiler. Press to reveal."));
+        el = match mode {
+            Mode::Plain => el,
+            Mode::Replaced => el.a11y_replace(4..10, "Hidden spoiler"),
+            Mode::Excluded => el.a11y_exclude(4..10),
+            Mode::ExcludedWithOverrides => el
+                .label("See Hidden spoiler now")
+                .a11y_value("See Hidden spoiler now")
+                .a11y_exclude(4..10),
+        };
+        col().size(600.0, 200.0).child(el)
+    }
+
+    let mut rt = mount_single(Mode::Plain, view);
+    let idx = |rt: &Runtime<Mode>| {
+        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("msg")).unwrap()
+    };
+    let plain_rect = rt.core().drawn_box(idx(&rt));
+    let plain_copy = rt.tree.nodes[idx(&rt)].text.as_deref().unwrap().copy_slice(0, 14);
+    assert_eq!(plain_copy.as_deref(), Some("See secret now"));
+
+    // Replaced mode: incremental a11y update emitted, zero leaked plaintext, uniform label widths.
+    rt.update(|m, _| *m = Mode::Replaced);
+    rt.frame(1.0 / 60.0);
+    let diff = rt.a11y_update().expect("enabling a11y_replace must emit incremental a11y update");
+    assert_tree_free_of(&diff, "secret");
+    assert_run_invariants(&rt, "msg", "See Hidden spoiler now");
+    let tree = rt.accessibility_tree();
+    assert_tree_free_of(&tree, "secret");
+    let (_, runs) = text_runs_for(&tree, "msg");
+    assert_eq!(runs[0].1.value(), Some("See Hidden spoiler now"));
+    let widths = runs[0].1.character_widths().expect("widths");
+    let label_widths = &widths[4..4 + "Hidden spoiler".len()];
+    let w0 = label_widths[0];
+    assert!(w0 > 0.0, "replacement label covers the visual spoiler advance");
+    assert!(
+        label_widths.iter().all(|&w| (w - w0).abs() < 1e-4),
+        "replacement widths must be uniform so hidden glyph widths do not leak: {label_widths:?}",
+    );
+    // Word starts include the replacement's words ('H' at 4, 's' at 11) and 'n' at 19.
+    let ws = runs[0].1.word_starts();
+    assert!(ws.contains(&4) && ws.contains(&11) && ws.contains(&19), "word_starts={ws:?}");
+    // Link chip keeps its explicit label.
+    assert!(
+        tree.nodes.iter().any(|(_, n)| n.role() == Role::Link && n.label() == Some("Hidden spoiler. Press to reveal.")),
+    );
+    // Visual layout and clipboard copy behavior remain bit-for-bit identical.
+    assert_eq!(rt.core().drawn_box(idx(&rt)), plain_rect, "a11y_replace must not reflow layout");
+    let rep_spec = rt.tree.nodes[idx(&rt)].text.as_deref().unwrap();
+    assert_eq!(rep_spec.copy_slice(0, 14).as_deref(), Some("See secret now"));
+    assert_eq!(
+        rep_spec.extract_slice(0, 14, crate::el::Extract::EXPORT).as_deref(),
+        Some("See secret now"),
+    );
+
+    // Excluded mode: spoiler omitted cleanly from both node value and TextRun.
+    rt.update(|m, _| *m = Mode::Excluded);
+    rt.frame(1.0 / 60.0);
+    let ex_diff = rt.a11y_update().expect("switching to a11y_exclude must emit update");
+    assert_tree_free_of(&ex_diff, "secret");
+    assert_run_invariants(&rt, "msg", "See  now");
+    assert_tree_free_of(&rt.accessibility_tree(), "secret");
+    assert_eq!(rt.core().drawn_box(idx(&rt)), plain_rect);
+
+    // Excluded with explicit .label() / .a11y_value() (issue #4352 repro shape).
+    rt.update(|m, _| *m = Mode::ExcludedWithOverrides);
+    rt.frame(1.0 / 60.0);
+    let ov_diff = rt.a11y_update().expect("adding label/value overrides must emit update");
+    assert_tree_free_of(&ov_diff, "secret");
+    let tree_ov = rt.accessibility_tree();
+    assert_tree_free_of(&tree_ov, "secret");
+    let (node_ov, runs_ov) = text_runs_for(&tree_ov, "msg");
+    assert_eq!(node_ov.label(), Some("See Hidden spoiler now"));
+    assert_eq!(node_ov.value(), Some("See Hidden spoiler now"));
+    assert_eq!(runs_ov[0].1.value(), Some("See  now"));
+
+    // Revealing spoiler restores plaintext cleanly in an incremental update.
+    rt.update(|m, _| *m = Mode::Plain);
+    rt.frame(1.0 / 60.0);
+    let reveal_diff = rt.a11y_update().expect("revealing spoiler must emit update");
+    assert!(
+        reveal_diff.nodes.iter().any(|(_, n)| n.role() == Role::TextRun && n.value() == Some("See secret now")),
+    );
+    assert_run_invariants(&rt, "msg", "See secret now");
+    assert_eq!(rt.core().drawn_box(idx(&rt)), plain_rect);
+}
+
+#[test]
+fn a11y_replace_multibyte_utf8_mid_boundary_and_selection_collapse() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        // "Hi 🤫秘密!" — pass mid-codepoint start/end inside '🤫' and '密' to verify widening.
+        let s = "Hi 🤫秘密!";
+        let emoji_start = "Hi ".len();
+        let cjk_end = s.len() - "!".len();
+        col().size(600.0, 200.0).child(
+            text(s)
+                .key("utf8")
+                .selectable(true)
+                .caret_browsing(true)
+                .a11y_replace(emoji_start + 1..cjk_end - 1, "🔒隠蔽"),
+        )
+    }
+
+    let mut rt = mount_single((), view);
+    assert_run_invariants(&rt, "utf8", "Hi 🔒隠蔽!");
+    let tree = rt.accessibility_tree();
+    for secret_ch in ["🤫", "秘", "密"] {
+        assert_tree_free_of(&tree, secret_ch);
+    }
+
+    // Every byte strictly inside the hidden range collapses to the same reader boundary.
+    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("utf8")).unwrap();
+    let (content, lines) = rt.core().a11y_lines(i).unwrap();
+    let start = "Hi ".len();
+    let end = content.len() - "!".len();
+    assert_eq!(runs::position(&lines, start), Some((0, 3)));
+    let collapsed = runs::position(&lines, end);
+    assert_eq!(collapsed, Some((0, 6)));
+    for b in (start + 1)..end {
+        assert_eq!(runs::position(&lines, b), collapsed, "byte {b} must not expose interior offset");
+    }
+
+    // SetTextSelection covering the replacement characters maps back to valid char boundaries.
+    let (node_id, _) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("utf8")).unwrap();
+    let (_, runs) = text_runs_for(&tree, "utf8");
+    let run_id = runs[0].0;
+    let req = ActionRequest {
+        action: Ak::SetTextSelection,
+        target_tree: TreeId::ROOT,
+        target_node: *node_id,
+        data: Some(ActionData::SetTextSelection(AkSel {
+            anchor: TextPosition { node: run_id, character_index: 3 },
+            focus: TextPosition { node: run_id, character_index: 6 },
+        })),
+    };
+    assert!(rt.a11y_action(&req));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("🤫秘密"));
+}
+
+#[test]
+fn a11y_replace_multiline_and_hard_newline_emits_label_once() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let s = "Before secret\nstill hidden after";
+        let a = "Before ".len();
+        let b = s.len() - " after".len();
+        col().size(600.0, 200.0).child(
+            text(s).key("nl").selectable(true).wrap().a11y_replace(a..b, "Spoiler"),
+        )
+    }
+
+    let rt = mount_single((), view);
+    assert_run_invariants(&rt, "nl", "Before Spoiler after");
+    let tree = rt.accessibility_tree();
+    assert_tree_free_of(&tree, "secret");
+    assert_tree_free_of(&tree, "hidden");
+    let (_, runs) = text_runs_for(&tree, "nl");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].1.value(), Some("Before Spoiler"));
+    assert_eq!(runs[1].1.value(), Some(" after"));
+    assert!(
+        !runs[1].1.word_starts().contains(&0),
+        "leading space on continuation line is not a word start: {:?}",
+        runs[1].1.word_starts(),
+    );
+
+    // Soft-wrapped multi-line spoiler inside a narrow column also emits label once.
+    fn narrow_view(_: &(), _: &mut Cx<()>) -> El {
+        let s = "Go alpha bravo charlie delta echo end";
+        let a = "Go ".len();
+        let b = s.len() - " end".len();
+        col().size(110.0, 300.0).child(
+            text(s).key("wrap").selectable(true).wrap().w(100.0).a11y_replace(a..b, "Hidden"),
+        )
+    }
+    let rt_w = mount_single((), narrow_view);
+    assert_run_invariants(&rt_w, "wrap", "Go Hidden end");
+    let tree_w = rt_w.accessibility_tree();
+    for word in ["alpha", "bravo", "charlie", "delta", "echo"] {
+        assert_tree_free_of(&tree_w, word);
+    }
+    let (_, runs_w) = text_runs_for(&tree_w, "wrap");
+    assert!(runs_w.len() >= 2, "expected wrapped lines, got {}", runs_w.len());
+}
+
+#[test]
+fn a11y_exclude_entire_text_and_precedence_over_images_uncopied_and_overlaps() {
+    // 1. Entire text excluded leaves empty TextRun with valid raw_offsets and no panics.
+    fn all_excluded(_: &(), _: &mut Cx<()>) -> El {
+        col().size(600.0, 200.0).child(
+            text("classified")
+                .key("all")
+                .label("Redacted")
+                .selectable(true)
+                .a11y_exclude(0..10),
+        )
+    }
+    let rt_all = mount_single((), all_excluded);
+    let tree_all = rt_all.accessibility_tree();
+    assert_tree_free_of(&tree_all, "classified");
+    let (_, runs_all) = text_runs_for(&tree_all, "all");
+    assert_eq!(runs_all.len(), 1);
+    assert_eq!(runs_all[0].1.value(), Some(""));
+    assert!(runs_all[0].1.character_lengths().is_empty());
+    let i = rt_all.tree.nodes.iter().position(|n| n.key.as_deref() == Some("all")).unwrap();
+    let (_, lines_all) = rt_all.core().a11y_lines(i).unwrap();
+    for b in 0..=10 {
+        assert_eq!(runs::position(&lines_all, b), Some((0, 0)));
+    }
+    assert_eq!(runs::byte_at(&lines_all, 0, 0), Some(0));
+
+    // 2. a11y_replace wins over overlapping InlineImage::label and leading/enclosing El::uncopied.
+    fn compose(_: &(), _: &mut Cx<()>) -> El {
+        let s = "ok \u{202f}$x$\u{202f} end";
+        let pad1 = "ok ".len();
+        let img_a = pad1 + "\u{202f}".len();
+        let img_b = img_a + "$x$".len();
+        let pad2_b = img_b + "\u{202f}".len();
+        col().size(600.0, 200.0).child(
+            text(s)
+                .key("cmp")
+                .selectable(true)
+                .inline_image(img_a..img_b, InlineImage::new(Pixels::new(), 14.0, 10.0, 0.5).label("secret_img"))
+                .uncopied(pad1..pad2_b)
+                .a11y_replace(img_a..img_b, "Hidden"),
+        )
+    }
+    let rt_cmp = mount_single((), compose);
+    assert_run_invariants(&rt_cmp, "cmp", "ok Hidden end");
+    assert_tree_free_of(&rt_cmp.accessibility_tree(), "secret_img");
+
+    // 3. Overlapping, out-of-order, and touching a11y_replace/a11y_exclude never leak bytes.
+    fn overlaps(_: &(), _: &mut Cx<()>) -> El {
+        // "0123456789abcdef"
+        col().size(600.0, 200.0).child(
+            text("0123456789abcdef")
+                .key("ovrep")
+                .selectable(true)
+                .a11y_replace(10..12, "X")
+                .a11y_replace(12..14, "Y")
+                .a11y_replace(2..6, "A")
+                .a11y_replace(4..8, "B")
+                .a11y_exclude(4..7),
+        )
+    }
+    let rt_ov = mount_single((), overlaps);
+    assert_run_invariants(&rt_ov, "ovrep", "01AB89XYef");
+    let tree_ov = rt_ov.accessibility_tree();
+    for leaked in ["2", "3", "4", "5", "6", "7", "a", "b", "c", "d"] {
+        assert_tree_free_of(&tree_ov, leaked);
+    }
+}
+
+#[test]
+fn a11y_replace_handles_positioned_text_projections_and_noop_cold_allocation() {
+    // PositionedText across two lines.
+    let page = build_lines_page(&[
+        ("See secret", 10.0, 20.0, 8.0, 14.0),
+        ("hidden end", 10.0, 40.0, 8.0, 14.0),
+    ]);
+    fn pos_view(p: &PositionedText, _: &mut Cx<PositionedText>) -> El {
+        let a = "See ".len();
+        let b = p.text().len() - " end".len();
+        col().size(600.0, 400.0).child(
+            positioned_text(p).key("p").size(600.0, 400.0).a11y_replace(a..b, "Hidden"),
+        )
+    }
+    let rt_p = mount_single(page, pos_view);
+    assert_run_invariants(&rt_p, "p", "See Hidden end");
+    assert_tree_free_of(&rt_p.accessibility_tree(), "secret");
+    assert_tree_free_of(&rt_p.accessibility_tree(), "hidden");
+
+    // Static text_case + conceal + a11y_replace never leaks concealed or cased spoiler text.
+    let mut cased = spec_of(
+        text("hello secret!")
+            .text_case(crate::TextCase::Uppercase)
+            .conceal(std::iter::once(6..12))
+            .a11y_replace(6..12, "Hidden"),
+    );
+    cased.apply_case();
+    assert_eq!(spoken_text(&cased), "hello Hidden!");
+    assert_eq!(cased.copy_slice(0, cased.content.len() as u32).as_deref(), Some("hello secret!"));
+
+    // Unlabelled link inside a spoiler gets the replacement label (or empty when past start).
+    let link_spec = spec_of(text("See secret now").a11y_replace(4..10, "Spoiler"));
+    assert_eq!(spoken_slice(&link_spec, 4, 10), "Spoiler");
+    assert_eq!(spoken_slice(&link_spec, 5, 9), "");
+    assert_eq!(spoken_slice(&link_spec, 0, 7), "See Spoiler");
+    assert_eq!(spoken_slice(&link_spec, 7, 14), " now");
+
+    // Invalid/empty/out-of-bounds/secure calls do not allocate TextCold.
+    let plain = text("abc")
+        .a11y_exclude(2..2)
+        .a11y_exclude(std::ops::Range { start: 3, end: 1 })
+        .a11y_replace(99..120, "x");
+    assert!(plain.text.as_ref().unwrap().cold.get().is_none(), "no-op must not allocate TextCold");
+    let edit = crate::TextEdit::new("secret");
+    let inp = crate::text_input(&edit, crate::TextStyle::new(14.0, 400.0)).a11y_exclude(0..6);
+    assert!(inp.text.as_ref().unwrap().cold.a11y_replacements.is_empty());
+    let sec = text("secret").secure().a11y_replace(0..6, "x");
+    assert!(sec.text.as_ref().unwrap().cold.get().is_none());
+
+    // Size budgets remain locked.
+    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}

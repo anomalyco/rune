@@ -1,17 +1,21 @@
 //! Post-processing of accessibility [`Line`] runs to remove [`El::uncopied`](crate::El::uncopied)
-//! bytes (such as Markdown's inline-code padding and bidi isolates) while keeping `raw_offsets`,
-//! per-character geometry and word starts aligned with the drawn bytes.
+//! bytes (such as Markdown's inline-code padding and bidi isolates) and apply
+//! [`El::a11y_replace`](crate::El::a11y_replace) / [`El::a11y_exclude`](crate::El::a11y_exclude)
+//! ranges while keeping `raw_offsets`, per-character geometry, and word starts aligned with the
+//! drawn bytes without leaking hidden text.
 
 use crate::el::TextSpec;
 
 use super::runs::Line;
 
-/// Removes `spec.cold.uncopied` bytes from each laid-out `Line` of a non-field text, publishing
-/// modified lines in `Line { text: Some, raw_offsets: Some }` form so `runs::position` and
-/// `runs::byte_at` continue mapping between reader characters and drawn bytes.
+/// Removes `spec.cold.uncopied` bytes and applies `spec.cold.a11y_replacements` on each laid-out
+/// `Line` of a non-field text, publishing modified lines in `Line { text: Some, raw_offsets: Some }`
+/// form so `runs::position` and `runs::byte_at` continue mapping between reader characters and
+/// drawn bytes.
 pub(super) fn strip_lines(content: &str, spec: &TextSpec, lines: &mut [Line]) {
     let merged = merge_uncopied(content, &spec.cold.uncopied);
-    if merged.is_empty() {
+    let reps = normalize_replacements(content, &spec.cold.a11y_replacements);
+    if merged.is_empty() && reps.is_empty() {
         return;
     }
     let labelled_images: Vec<(usize, usize, &str)> = if lines.iter().any(|l| l.text.is_some()) {
@@ -19,11 +23,14 @@ pub(super) fn strip_lines(content: &str, spec: &TextSpec, lines: &mut [Line]) {
     } else {
         Vec::new()
     };
+    let mut emitted = vec![false; reps.len()];
     for (line_idx, line) in lines.iter_mut().enumerate() {
-        if !intersects_any(&merged, line.range.start, line.range.end) {
+        if !intersects_any(&merged, line.range.start, line.range.end)
+            && !intersects_any_rep(&reps, line.range.start, line.range.end)
+        {
             continue;
         }
-        strip_line(line_idx, content, &merged, &labelled_images, line);
+        strip_line(line_idx, content, &merged, &reps, &mut emitted, &labelled_images, line);
     }
 }
 
@@ -50,12 +57,59 @@ fn merge_uncopied(content: &str, uncopied: &[(u32, u32)]) -> Vec<(usize, usize)>
     merged
 }
 
+/// Normalizes `a11y_replacements` into sorted, disjoint, char-boundary-aligned ranges in `content`.
+fn normalize_replacements<'a>(
+    content: &str,
+    reps: &'a [(u32, u32, String)],
+) -> Vec<(usize, usize, &'a str)> {
+    let len = content.len();
+    let mut ranges: Vec<(usize, usize, &'a str)> = reps
+        .iter()
+        .filter_map(|(raw_a, raw_b, label)| {
+            let ra = (*raw_a as usize).min(len);
+            let rb = (*raw_b as usize).min(len);
+            if ra >= rb {
+                return None;
+            }
+            let a = content.floor_char_boundary(ra);
+            let b = content.ceil_char_boundary(rb);
+            (a < b).then_some((a, b, label.as_str()))
+        })
+        .collect();
+    ranges.sort_by_key(|&(a, b, _)| (a, b));
+    let mut out: Vec<(usize, usize, &'a str)> = Vec::with_capacity(ranges.len());
+    for (a, b, label) in ranges {
+        if let Some(prev) = out.last_mut() {
+            let start = a.max(prev.1);
+            if start >= b {
+                continue;
+            }
+            if start == prev.1 && prev.2.is_empty() && label.is_empty() {
+                prev.1 = b;
+                continue;
+            }
+            out.push((start, b, label));
+        } else {
+            out.push((a, b, label));
+        }
+    }
+    out
+}
+
 fn intersects_any(merged: &[(usize, usize)], start: usize, end: usize) -> bool {
     if start >= end {
         return false;
     }
     let idx = merged.partition_point(|r| r.1 <= start);
     merged.get(idx).is_some_and(|r| r.0 < end)
+}
+
+fn intersects_any_rep(reps: &[(usize, usize, &str)], start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let idx = reps.partition_point(|r| r.1 <= start);
+    reps.get(idx).is_some_and(|r| r.0 < end)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -145,22 +199,192 @@ fn push_kept_span(
     }
 }
 
+struct PendingRep {
+    idx: usize,
+    raw_start: usize,
+    min_x: f32,
+    max_x: f32,
+}
+
+struct LineBuilder<'a> {
+    content: &'a str,
+    uncopied: &'a [(usize, usize)],
+    u_idx: usize,
+    reps: &'a [(usize, usize, &'a str)],
+    r_idx: usize,
+    emitted: &'a mut [bool],
+    pending: Option<PendingRep>,
+    touched_rep: bool,
+    spoken: String,
+    raw_offsets: Vec<usize>,
+    lengths: Vec<u8>,
+    positions: Vec<f32>,
+    widths: Vec<f32>,
+}
+
+impl LineBuilder<'_> {
+    fn flush_pending(&mut self) {
+        let Some(p) = self.pending.take() else { return };
+        if self.emitted[p.idx] {
+            return;
+        }
+        self.emitted[p.idx] = true;
+        let label = self.reps[p.idx].2;
+        if label.is_empty() {
+            return;
+        }
+        self.spoken.push_str(label);
+        let count = label.chars().count();
+        let base_x = if p.min_x.is_finite() { p.min_x } else { 0.0 };
+        let total_w = if p.min_x.is_finite() && p.max_x.is_finite() {
+            (p.max_x - p.min_x).max(0.0)
+        } else {
+            0.0
+        };
+        // Uniform width across replacement characters avoids leaking per-glyph advances of hidden text.
+        let cw = if count > 0 { total_w / count as f32 } else { 0.0 };
+        for (ci, ch) in label.chars().enumerate() {
+            self.raw_offsets.push(p.raw_start);
+            self.lengths.push(ch.len_utf8() as u8);
+            self.positions.push(base_x + ci as f32 * cw);
+            self.widths.push(cw);
+        }
+    }
+
+    fn push_rep_span(&mut self, r_idx: usize, seg_start: usize, pos: f32, width: f32) {
+        self.touched_rep = true;
+        let x0 = pos;
+        let x1 = pos + width.max(0.0);
+        if let Some(p) = self.pending.as_mut() {
+            if p.idx == r_idx {
+                p.min_x = p.min_x.min(x0);
+                p.max_x = p.max_x.max(x1);
+                return;
+            }
+            self.flush_pending();
+        }
+        self.pending = Some(PendingRep { idx: r_idx, raw_start: seg_start, min_x: x0, max_x: x1 });
+    }
+
+    fn push_raw_span(&mut self, raw_start: usize, raw_end: usize, pos: f32, width: f32) {
+        if raw_start >= raw_end {
+            return;
+        }
+        while self.reps.get(self.r_idx).is_some_and(|r| r.1 <= raw_start) {
+            self.r_idx += 1;
+        }
+        if self.reps.get(self.r_idx).is_none_or(|r| r.0 >= raw_end) {
+            self.flush_pending();
+            push_kept_span(
+                self.content,
+                raw_start,
+                raw_end,
+                pos,
+                width,
+                self.uncopied,
+                &mut self.u_idx,
+                &mut self.spoken,
+                &mut self.raw_offsets,
+                &mut self.lengths,
+                &mut self.positions,
+                &mut self.widths,
+            );
+            return;
+        }
+        let total = (raw_end - raw_start) as f32;
+        let sub_geom = |a: usize, b: usize| -> (f32, f32) {
+            if a == raw_start && b == raw_end {
+                (pos, width)
+            } else if total <= 0.0 || width <= 0.0 {
+                (pos, 0.0)
+            } else {
+                let f0 = (a - raw_start) as f32 / total;
+                let f1 = (b - raw_start) as f32 / total;
+                (pos + width * f0, width * (f1 - f0))
+            }
+        };
+        let mut cur = raw_start;
+        let mut j = self.r_idx;
+        while cur < raw_end {
+            if let Some(&(ra, rb, _)) = self.reps.get(j).filter(|r| r.0 < raw_end) {
+                if ra > cur {
+                    self.flush_pending();
+                    let (sp, sw) = sub_geom(cur, ra);
+                    push_kept_span(
+                        self.content,
+                        cur,
+                        ra,
+                        sp,
+                        sw,
+                        self.uncopied,
+                        &mut self.u_idx,
+                        &mut self.spoken,
+                        &mut self.raw_offsets,
+                        &mut self.lengths,
+                        &mut self.positions,
+                        &mut self.widths,
+                    );
+                    cur = ra;
+                }
+                let seg_end = rb.min(raw_end);
+                let (rp, rw) = sub_geom(cur, seg_end);
+                self.push_rep_span(j, cur, rp, rw);
+                cur = seg_end;
+                if rb <= raw_end {
+                    j += 1;
+                } else {
+                    break;
+                }
+            } else {
+                self.flush_pending();
+                let (sp, sw) = sub_geom(cur, raw_end);
+                push_kept_span(
+                    self.content,
+                    cur,
+                    raw_end,
+                    sp,
+                    sw,
+                    self.uncopied,
+                    &mut self.u_idx,
+                    &mut self.spoken,
+                    &mut self.raw_offsets,
+                    &mut self.lengths,
+                    &mut self.positions,
+                    &mut self.widths,
+                );
+                cur = raw_end;
+            }
+        }
+    }
+}
+
 fn strip_line(
     line_idx: usize,
     content: &str,
     merged: &[(usize, usize)],
+    reps: &[(usize, usize, &str)],
+    emitted: &mut [bool],
     labelled_images: &[(usize, usize, &str)],
     line: &mut Line,
 ) {
     let orig_len = line.lengths.len();
     let orig_had_0 = line.word_starts.first() == Some(&0);
-    let mut spoken = String::with_capacity(line.range.len());
-    let mut raw_offsets = Vec::with_capacity(orig_len + 1);
-    let mut new_lengths = Vec::with_capacity(orig_len);
-    let mut new_positions = Vec::with_capacity(orig_len);
-    let mut new_widths = Vec::with_capacity(orig_len);
     let mut old_to_new = Vec::with_capacity(orig_len);
-    let mut u_idx = merged.partition_point(|r| r.1 <= line.range.start);
+    let mut b = LineBuilder {
+        content,
+        uncopied: merged,
+        u_idx: merged.partition_point(|r| r.1 <= line.range.start),
+        reps,
+        r_idx: reps.partition_point(|r| r.1 <= line.range.start),
+        emitted,
+        pending: None,
+        touched_rep: false,
+        spoken: String::with_capacity(line.range.len()),
+        raw_offsets: Vec::with_capacity(orig_len + 1),
+        lengths: Vec::with_capacity(orig_len),
+        positions: Vec::with_capacity(orig_len),
+        widths: Vec::with_capacity(orig_len),
+    };
 
     if let (Some(orig_text), Some(orig_raw)) = (line.text.take(), line.raw_offsets.take()) {
         let mut i = 0usize;
@@ -177,38 +401,45 @@ fn strip_line(
             let is_label = (g_end - i > 1)
                 || labelled_images.iter().any(|&(pa, pb, lbl)| pa <= raw_start && raw_end <= pb && group_text == lbl);
             if is_label {
-                let mut cur_t = text_pos;
-                for k in i..g_end {
-                    let clen = usize::from(line.lengths[k]);
-                    old_to_new.push(new_lengths.len());
-                    if let Some(ch) = orig_text.get(cur_t..cur_t + clen) {
-                        spoken.push_str(ch);
+                if intersects_any_rep(reps, raw_start, raw_end) {
+                    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for k in i..g_end {
+                        let p = line.positions.get(k).copied().unwrap_or(0.0);
+                        let w = line.widths.get(k).copied().unwrap_or(0.0).max(0.0);
+                        min_x = min_x.min(p);
+                        max_x = max_x.max(p + w);
                     }
-                    raw_offsets.push(orig_raw.get(k).copied().unwrap_or(raw_start));
-                    new_lengths.push(line.lengths[k]);
-                    new_positions.push(line.positions.get(k).copied().unwrap_or(0.0));
-                    new_widths.push(line.widths.get(k).copied().unwrap_or(0.0));
-                    cur_t += clen;
+                    let (pos, width) = if min_x.is_finite() {
+                        (min_x, (max_x - min_x).max(0.0))
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    for _ in i..g_end {
+                        old_to_new.push(b.lengths.len());
+                    }
+                    b.push_raw_span(raw_start.min(content.len()), raw_end.min(content.len()), pos, width);
+                } else {
+                    b.flush_pending();
+                    let mut cur_t = text_pos;
+                    for k in i..g_end {
+                        let clen = usize::from(line.lengths[k]);
+                        old_to_new.push(b.lengths.len());
+                        if let Some(ch) = orig_text.get(cur_t..cur_t + clen) {
+                            b.spoken.push_str(ch);
+                        }
+                        b.raw_offsets.push(orig_raw.get(k).copied().unwrap_or(raw_start));
+                        b.lengths.push(line.lengths[k]);
+                        b.positions.push(line.positions.get(k).copied().unwrap_or(0.0));
+                        b.widths.push(line.widths.get(k).copied().unwrap_or(0.0));
+                        cur_t += clen;
+                    }
                 }
             } else {
-                old_to_new.push(new_lengths.len());
+                old_to_new.push(b.lengths.len());
                 let pos = line.positions.get(i).copied().unwrap_or(0.0);
                 let width = line.widths.get(i).copied().unwrap_or(0.0);
                 let char_raw_end = (raw_start + group_text.len()).min(raw_end).min(content.len());
-                push_kept_span(
-                    content,
-                    raw_start,
-                    char_raw_end,
-                    pos,
-                    width,
-                    merged,
-                    &mut u_idx,
-                    &mut spoken,
-                    &mut raw_offsets,
-                    &mut new_lengths,
-                    &mut new_positions,
-                    &mut new_widths,
-                );
+                b.push_raw_span(raw_start.min(content.len()), char_raw_end, pos, width);
             }
             text_pos += group_text_len;
             i = g_end;
@@ -218,36 +449,25 @@ fn strip_line(
         let line_end = line.range.end.min(content.len());
         for i in 0..orig_len {
             let raw_end = (raw_cur + usize::from(line.lengths[i])).min(line_end);
-            old_to_new.push(new_lengths.len());
+            old_to_new.push(b.lengths.len());
             let pos = line.positions.get(i).copied().unwrap_or(0.0);
             let width = line.widths.get(i).copied().unwrap_or(0.0);
-            push_kept_span(
-                content,
-                raw_cur,
-                raw_end,
-                pos,
-                width,
-                merged,
-                &mut u_idx,
-                &mut spoken,
-                &mut raw_offsets,
-                &mut new_lengths,
-                &mut new_positions,
-                &mut new_widths,
-            );
+            b.push_raw_span(raw_cur, raw_end, pos, width);
             raw_cur = raw_end;
         }
     }
 
-    raw_offsets.push(if new_lengths.is_empty() { line.range.start } else { line.range.end });
+    b.flush_pending();
+    b.raw_offsets.push(if b.lengths.is_empty() { line.range.start } else { line.range.end });
 
-    let (vis_text, vis_lengths) = strip_trailing_break(&spoken, &new_lengths);
+    let (vis_text, vis_lengths) = strip_trailing_break(&b.spoken, &b.lengths);
     let word_len = vis_lengths.len();
-    let new_word_starts = if orig_len >= 256 {
+    let new_word_starts = if orig_len >= 256 || b.touched_rep {
         let mut ws = rune_text::segmenter::word_starts_for_lengths(vis_text, vis_lengths);
         let starts_word = line_idx > 0
             && word_len > 0
-            && (orig_had_0 || (!line.continues_line && vis_text.chars().next().is_some_and(|c| !c.is_whitespace())));
+            && vis_text.chars().next().is_some_and(|c| !c.is_whitespace())
+            && (orig_had_0 || !line.continues_line);
         if starts_word && ws.first() != Some(&0) {
             ws.insert(0, 0);
         }
@@ -280,11 +500,11 @@ fn strip_line(
         ws
     };
 
-    line.text = Some(spoken);
-    line.raw_offsets = Some(raw_offsets);
-    line.lengths = new_lengths;
-    line.positions = new_positions;
-    line.widths = new_widths;
+    line.text = Some(b.spoken);
+    line.raw_offsets = Some(b.raw_offsets);
+    line.lengths = b.lengths;
+    line.positions = b.positions;
+    line.widths = b.widths;
     line.word_starts = new_word_starts;
 }
 

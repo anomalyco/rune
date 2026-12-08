@@ -108,6 +108,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
         .text_case_range(0..6, TextCase::Uppercase)
         .conceal(std::iter::once(6..7))
         .replace_range(7..12, "alias")
+        .a11y_replace(0..6, "hidden")
         .span_family(0..6, "monospace")
         .text_highlight(crate::TextHighlight::new(0..6, Color::WHITE))
         .text_help(0..6, "secret range tip")
@@ -123,6 +124,7 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
         cold.blocks.push(crate::edit::Block::Quote);
         cold.soft_breaks.push(1);
         cold.source_uncopied.push((0, 2));
+        cold.source_a11y_replacements.push((0, 6, "hidden".to_owned()));
     }
 
     let mut concealed = spec_of(el.clone());
@@ -144,6 +146,8 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     assert!(c.concealed.is_empty());
     assert!(c.replacements.is_empty());
     assert!(c.source_uncopied.is_empty());
+    assert!(c.a11y_replacements.is_empty());
+    assert!(c.source_a11y_replacements.is_empty());
     assert!(c.span_styles.is_empty());
     assert!(c.highlights.is_empty(), "conceal must clear plaintext highlights");
     assert!(c.helps.is_empty(), "conceal must clear plaintext text_help ranges");
@@ -168,6 +172,8 @@ fn conceal_and_set_content_clear_all_content_ranges_including_highlights_isolate
     assert!(c2.concealed.is_empty(), "set_content must clear concealed");
     assert!(c2.replacements.is_empty(), "set_content must clear replacements");
     assert!(c2.source_uncopied.is_empty(), "set_content must clear source_uncopied");
+    assert!(c2.a11y_replacements.is_empty(), "set_content must clear a11y_replacements");
+    assert!(c2.source_a11y_replacements.is_empty(), "set_content must clear source_a11y_replacements");
 }
 
 #[test]

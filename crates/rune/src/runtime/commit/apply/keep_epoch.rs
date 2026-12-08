@@ -101,7 +101,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         positioned, links, helps, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
         caret, caret_style, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
         text_indent, hanging_indent, line_layouts, align_y, fade_em, middle_truncate, strikes, double_strikes,
-        double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements, source_uncopied,
+        double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements, source_uncopied, a11y_replacements, source_a11y_replacements,
         span_styles, font_features, mono_tab_columns, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, secure_revealed,
@@ -149,6 +149,8 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.concealed == *concealed
         && a.replacements == *replacements
         && a.source_uncopied == *source_uncopied
+        && a.a11y_replacements == *a11y_replacements
+        && a.source_a11y_replacements == *source_a11y_replacements
         && a.span_styles == *span_styles
         && a.font_features == *font_features
         && a.mono_tab_columns == *mono_tab_columns

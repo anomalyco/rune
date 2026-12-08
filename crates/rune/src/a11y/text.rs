@@ -26,10 +26,16 @@ pub(super) fn has_replaced_labels(spec: &TextSpec) -> bool {
 }
 
 /// Authored text of `spec` as a reader says it: labelled replaced inline images
-/// (`InlineImage::label`) by their labels, and without its `El::uncopied` bytes (Markdown's
-/// code padding and bidi isolates). A borrow when it has neither.
+/// (`InlineImage::label`) by their labels, without its `El::uncopied` bytes (Markdown's
+/// code padding and bidi isolates), and with `El::a11y_replace` / `El::a11y_exclude` applied.
+/// A borrow when it has none.
 pub(super) fn spoken_text(spec: &TextSpec) -> Cow<'_, str> {
-    if !has_replaced_labels(spec) && spec.cold.uncopied.is_empty() && spec.cold.source_uncopied.is_empty() {
+    if !has_replaced_labels(spec)
+        && spec.cold.uncopied.is_empty()
+        && spec.cold.source_uncopied.is_empty()
+        && spec.cold.a11y_replacements.is_empty()
+        && spec.cold.source_a11y_replacements.is_empty()
+    {
         return Cow::Borrowed(spec.source_text());
     }
     spoken_slice(spec, 0, spec.content_str().len() as u32)
@@ -388,7 +394,7 @@ impl RuntimeCore {
                 z,
             );
             let mut lines = positioned::positioned_lines(pt, tf)?;
-            if n.input.is_none() && !spec.cold.uncopied.is_empty() {
+            if n.input.is_none() && (!spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty()) {
                 uncopied::strip_lines(pt.text(), spec, &mut lines);
             }
             return Some((Cow::Borrowed(pt.text()), lines));
@@ -424,7 +430,7 @@ impl RuntimeCore {
         {
             return None;
         }
-        if n.input.is_none() && !spec.cold.uncopied.is_empty() {
+        if n.input.is_none() && (!spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty()) {
             uncopied::strip_lines(&content, spec, &mut lines);
         }
         Some((content, lines))

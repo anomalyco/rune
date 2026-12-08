@@ -10,7 +10,7 @@ mod ranges;
 
 pub use decorations::{LineFill, TextShadow, TextStroke};
 pub(crate) use decorations::{Elide, MAX_TEXT_SHADOW_BLUR, MAX_TEXT_STROKE_WIDTH};
-pub(crate) use ranges::{Extract, LinkIds, wipe_links, wipe_string};
+pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_links, wipe_string};
 
 /// A text element's record. What most texts set stays inline; what few set (links, rings,
 /// pills, copy rules, a run to measure in, live text) waits behind `cold`, allocated on the
@@ -206,6 +206,12 @@ pub(crate) struct TextCold {
     /// Pre-projection `uncopied` ranges in `source.text` coordinates when `apply_case` collapses
     /// at least one concealed range beside uncopied bytes (e.g. bidi isolate marks).
     pub(crate) source_uncopied: Vec<(u32, u32)>,
+    /// Authored byte ranges replaced (or excluded when label is empty) for assistive technology
+    /// only (`El::a11y_replace` / `El::a11y_exclude`), sorted and non-overlapping.
+    pub(crate) a11y_replacements: Vec<(u32, u32, String)>,
+    /// Pre-projection `a11y_replacements` in `source.text` coordinates when `apply_case` collapses
+    /// at least one concealed range beside an accessibility replacement or exclusion.
+    pub(crate) source_a11y_replacements: Vec<(u32, u32, String)>,
     /// Per-range font family and OpenType feature overrides (`El::span_family`, `El::span_features`).
     pub(crate) span_styles: Vec<crate::text::SpanStyle>,
     /// Whole-element dynamic OpenType features (`El::font_features`) layered on top of `TextStyle::features`.
@@ -303,6 +309,8 @@ impl Empty for TextCold {
         concealed: Vec::new(),
         replacements: Vec::new(),
         source_uncopied: Vec::new(),
+        a11y_replacements: Vec::new(),
+        source_a11y_replacements: Vec::new(),
         span_styles: Vec::new(),
         font_features: Vec::new(),
         mono_tab_columns: crate::text::DEFAULT_MONO_TAB_COLUMNS,
