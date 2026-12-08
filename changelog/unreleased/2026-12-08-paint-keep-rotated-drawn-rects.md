@@ -1,0 +1,1 @@
+- `PaintKeep`: mark nodes with inherited rotation (`turn_index != 0`) unkeepable alongside `own_turn.is_some()`, matching `!opens_snap_layer && snap_layer == 0`, so descendants of a rotating ancestor do not reuse stale rotated `drawn` rects when `Inh::turn` hashes the same per-frame `turn_scratch` index or skip repopulating `unturned_drawn`.
