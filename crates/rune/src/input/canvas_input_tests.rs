@@ -10,6 +10,7 @@ fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() 
     assert_eq!(base.ticks, None);
     assert_eq!(base.unrouted_dy, None);
     assert!(!base.page);
+    assert_eq!(base.time, None);
 
     let mods = Mods { shift: true, cmd: true, ..Mods::default() };
     let built = WheelEvent::new(3.0, -4.0)
@@ -22,7 +23,8 @@ fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() 
         .touch(true)
         .ticks(Some(-1.5))
         .unrouted_dy(Some(-150.0))
-        .page(true);
+        .page(true)
+        .time(Some(0.125));
 
     assert_eq!((built.dx, built.dy), (3.0, -4.0));
     assert_eq!((built.x, built.y), (12.0, 34.0));
@@ -35,11 +37,13 @@ fn wheel_event_momentum_builder_sets_and_clears_flag_alongside_other_builders() 
     assert_eq!(built.ticks, Some(-1.5));
     assert_eq!(built.unrouted_dy, Some(-150.0));
     assert!(built.page);
+    assert_eq!(built.time, Some(0.125));
 
     assert!(!built.momentum(false).momentum);
     assert_eq!(built.ticks(None).ticks, None);
     assert_eq!(built.unrouted_dy(None).unrouted_dy, None);
     assert!(!built.page(false).page);
+    assert_eq!(built.time(None).time, None);
 }
 
 #[test]

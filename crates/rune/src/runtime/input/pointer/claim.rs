@@ -232,8 +232,8 @@ impl RuntimeCore {
         let Some(fallback) = held.drag_handler.clone() else { return };
         let live = self.node_index(&held.path).filter(|&i| self.drags_with(i, held.button));
         let handler = live.and_then(|i| self.tree.nodes[i].handlers.on_drag.clone()).unwrap_or(fallback);
-        let (path, at, button, activation, prev_drag) =
-            (held.path.clone(), held.at, held.button, held.activation, held.drag);
+        let (path, at, button, activation, prev_drag, time) =
+            (held.path.clone(), held.at, held.button, held.activation, held.drag, self.sample_drag_time(&held.vel));
         let (x, y) = self.pointer.pos.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
         let [lx, ly] = match live {
@@ -241,7 +241,7 @@ impl RuntimeCore {
             _ => [prev_drag.start_x + dx, prev_drag.start_y + dy],
         };
         let screen = self.screen_at(x, y);
-        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped: false, window: [x, y], screen, ..prev_drag };
+        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped: false, window: [x, y], screen, time, ..prev_drag };
         self.stop_drag_edge_scroll();
         self.pointer.push_drag_gone(path.clone(), handler);
         self.frame.queue.push_press(Action::Drag(path, d, button), activation);
@@ -262,14 +262,14 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some((at, touch, activation, press_mods)) = self.pointer.press.held().map(|h| (h.at, h.touch, h.activation, h.drag.press_mods)) else { return false };
+        let Some((at, touch, activation, press_mods, down_time)) = self.pointer.press.held().map(|h| (h.at, h.touch, h.activation, h.drag.press_mods, h.drag.time)) else { return false };
         let Some(handler) = self.tree.nodes[ai].handlers.on_drag.clone() else { return false };
         if self.pointer.app_drag.is_pending() {
             self.cancel_app_drag_with(false);
         }
         self.queue_cancelled_held_drag();
         let path = self.tree.nodes[ai].path.clone();
-        let down = Drag { press_mods, ..self.down_drag(ai, at.0, at.1, 1, touch) };
+        let down = Drag { press_mods, time: down_time, ..self.down_drag(ai, at.0, at.1, 1, touch) };
         let Some(held) = self.pointer.press.held_mut() else { return false };
         held.path = path.clone();
         held.drag = down;

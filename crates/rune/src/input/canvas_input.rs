@@ -57,6 +57,16 @@ pub struct WheelEvent {
     /// It came from a page-granularity wheel event (Windows
     /// `SPI_GETWHEELSCROLLLINES == WHEEL_PAGESCROLL` or browser `WheelEvent.DOM_DELTA_PAGE`).
     pub page: bool,
+    /// Timestamp of this wheel event in seconds on a steady clock, or `None` when constructed
+    /// without an explicit timestamp before dispatch.
+    ///
+    /// On dispatch, `None` (or a non-finite value) is populated automatically: from the window
+    /// clock in seconds ([`Tx::clock`](crate::Tx::clock)'s epoch: on macOS the `NSEvent` timestamp
+    /// mapped onto `wall_start`, elsewhere arrival time, and headless the virtual clock), or for
+    /// two-finger touch pans (`Self::touch == true`) from the active
+    /// [`Runtime::touch`](crate::Runtime::touch) `time`. An explicit finite value set with
+    /// [`Self::time()`] is preserved verbatim so coalesced headless events keep their own times.
+    pub time: Option<f64>,
 }
 
 impl WheelEvent {
@@ -121,6 +131,20 @@ impl WheelEvent {
     /// assert!(!WheelEvent::new(0.0, -100.0).page);
     /// ```
     pub fn page(mut self, page: bool) -> Self { self.page = page; self }
+    /// Sets the event timestamp in seconds on a steady clock (`WheelEvent::time`).
+    ///
+    /// Leave `None` (the default) for the runtime to stamp the event on dispatch from the active
+    /// input clock (or active touch timestamp when `Self::touch` is `true`). Pass `Some(t)`
+    /// with a finite `t` to preserve an explicit timestamp across coalesced headless events.
+    ///
+    /// ```
+    /// use rune::WheelEvent;
+    ///
+    /// let ev = WheelEvent::new(0.0, -12.0).time(Some(0.016));
+    /// assert_eq!(ev.time, Some(0.016));
+    /// assert_eq!(WheelEvent::new(0.0, -12.0).time, None);
+    /// ```
+    pub fn time(mut self, time: Option<f64>) -> Self { self.time = time; self }
 }
 
 /// A pinch an [`El::on_magnify`] handler sees.

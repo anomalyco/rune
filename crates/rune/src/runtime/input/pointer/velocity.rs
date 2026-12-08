@@ -37,7 +37,7 @@ impl DragVelocity {
 
     /// Resolves the sample timestamp on this tracker's clock domain.
     #[inline]
-    fn clock_for(&self, event_time: Option<f64>, runtime_now: f64) -> f64 {
+    pub(crate) fn clock_for(&self, event_time: Option<f64>, runtime_now: f64) -> f64 {
         if self.external_clock {
             match event_time {
                 Some(t) if t.is_finite() => t,
@@ -87,7 +87,7 @@ impl RuntimeCore {
     /// inside a touch dispatch, otherwise [`Self::input_clock`]).
     pub(in crate::runtime) fn start_drag_velocity(&self, touch: bool) -> DragVelocity {
         let runtime_now = self.input_clock();
-        match self.pointer.touch.event_time.filter(|_| touch) {
+        match self.pointer.touch.event_time.filter(|t| touch && t.is_finite()) {
             Some(at) => DragVelocity::new(at, runtime_now, true),
             None => DragVelocity::new(runtime_now, runtime_now, false),
         }
@@ -97,6 +97,23 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn sample_drag_velocity(&self, vel: &DragVelocity) -> [f32; 2] {
         vel.velocity(self.pointer.touch.event_time, self.input_clock())
+    }
+
+    /// Resolves the timestamp (seconds) for an active drag event on `vel`'s steady clock epoch.
+    #[inline]
+    pub(in crate::runtime) fn sample_drag_time(&self, vel: &DragVelocity) -> f64 {
+        vel.clock_for(self.pointer.touch.event_time, self.input_clock())
+    }
+
+    /// Resolves the timestamp (seconds) for an incoming press or wheel event: the active finite
+    /// touch timestamp when `touch` is true, otherwise [`Self::input_clock`].
+    #[inline]
+    pub(in crate::runtime) fn event_time_for(&self, touch: bool) -> f64 {
+        if touch && let Some(t) = self.pointer.touch.event_time.filter(|t| t.is_finite()) {
+            return t;
+        }
+        let now = self.input_clock();
+        if now.is_finite() { now } else { 0.0 }
     }
 }
 

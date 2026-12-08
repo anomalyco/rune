@@ -21,4 +21,6 @@ pub(in crate::runtime) const TOUCH_MULTI_TAP_SLOP: f32 = 40.0;
 #[cfg(test)]
 mod control_click_presses_tests;
 #[cfg(test)]
+mod event_time_tests;
+#[cfg(test)]
 mod map_tests;
