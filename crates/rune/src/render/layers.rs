@@ -22,13 +22,16 @@ pub(super) const fn is_sdr_8bit(f: wgpu::TextureFormat) -> bool {
     use wgpu::TextureFormat as F;
     matches!(f, F::Rgba8Unorm | F::Bgra8Unorm | F::Rgba8UnormSrgb | F::Bgra8UnormSrgb)
 }
-/// Offscreen layer/blur format: `Rgba8Unorm` (SDR `srgb_blend`, avoids double gamma),
-/// `Rgba8UnormSrgb` (SDR linear, hardware sRGB↔linear), or `Rgba16Float` (HDR / wide / 10-bit).
+/// Aligned 8-bit SDR reuses `surface_format` (no extra uber PSO); mismatched SDR uses `Rgba8Unorm*`; HDR/10-bit uses `Rgba16Float`.
 #[inline]
 pub(super) const fn format_for(surface_format: wgpu::TextureFormat, srgb_blend: bool) -> wgpu::TextureFormat {
-    if !is_sdr_8bit(surface_format) { wgpu::TextureFormat::Rgba16Float }
-    else if srgb_blend { wgpu::TextureFormat::Rgba8Unorm }
-    else { wgpu::TextureFormat::Rgba8UnormSrgb }
+    use wgpu::TextureFormat as F;
+    match (surface_format, srgb_blend) {
+        (F::Bgra8Unorm | F::Rgba8Unorm, true) | (F::Bgra8UnormSrgb | F::Rgba8UnormSrgb, false) => surface_format,
+        (F::Bgra8UnormSrgb | F::Rgba8UnormSrgb, true) => F::Rgba8Unorm,
+        (F::Bgra8Unorm | F::Rgba8Unorm, false) => F::Rgba8UnormSrgb,
+        _ => F::Rgba16Float,
+    }
 }
 /// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (32 MiB).
 pub const DEFAULT_CACHE_BUDGET: u64 = 32 * 1024 * 1024;

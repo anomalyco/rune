@@ -366,7 +366,7 @@ impl ShaderUniforms {
 /// Custom WGSL fragment shader attachment for [`El::shader`].
 ///
 /// Isolates the element and its subtree into an offscreen premultiplied texture
-/// (`Renderer::layer_format`: `Rgba8Unorm` / `Rgba8UnormSrgb` on SDR, `Rgba16Float` on HDR), passes it to the fragment shader, and composites the result back with the element's
+/// (`Renderer::layer_format`: `Bgra8Unorm` / `Rgba8Unorm` / `Bgra8UnormSrgb` / `Rgba8UnormSrgb` on SDR, `Rgba16Float` on HDR), passes it to the fragment shader, and composites the result back with the element's
 /// opacity, clip, rounded corners, blur and transform.
 ///
 /// Static shaders keep the runtime clock off by default so resting windows draw nothing. Call
@@ -493,7 +493,7 @@ impl El {
     /// Runs a custom WGSL fragment shader over this element and its rendered subtree.
     ///
     /// Rune isolates the element's subtree into an offscreen premultiplied texture
-    /// (`Renderer::layer_format`: `Rgba8Unorm` / `Rgba8UnormSrgb` on SDR, `Rgba16Float` on HDR),
+    /// (`Renderer::layer_format`: `Bgra8Unorm` / `Rgba8Unorm` / `Bgra8UnormSrgb` / `Rgba8UnormSrgb` on SDR, `Rgba16Float` on HDR),
     /// invokes the caller's fragment entry point (default `fs_main`), and composites the
     /// shaded output back with the element's clip, rounded corners, opacity, blur and transform.
     ///

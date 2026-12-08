@@ -525,10 +525,12 @@ impl Renderer {
 
     /// Texture format used for isolated layer targets (`El::opacity`, `El::blur`, `El::cache`,
     /// `El::shader`, rounded clips, transforms) and `BackdropBlur` pyramids for the renderer's
-    /// current surface format and blend mode: `Rgba8Unorm` on 8-bit SDR surfaces when
-    /// `srgb_blend()` is true, `Rgba8UnormSrgb` on 8-bit SDR surfaces when `srgb_blend()` is false,
-    /// and `Rgba16Float` on HDR, wide-color, 10-bit (`Rgb10a2Unorm`), or whenever a non-8-bit
-    /// secondary format was registered via [`Self::add_format`].
+    /// current surface format and blend mode: matches `self.format` on 8-bit SDR surfaces whose
+    /// transfer agrees with `srgb_blend()` (`Bgra8Unorm` / `Rgba8Unorm` when `srgb_blend()` is
+    /// true, `Bgra8UnormSrgb` / `Rgba8UnormSrgb` when `srgb_blend()` is false) so no extra uber
+    /// pipeline is compiled, falls back to `Rgba8Unorm` / `Rgba8UnormSrgb` on mismatched SDR
+    /// overrides, and uses `Rgba16Float` on HDR, wide-color, 10-bit (`Rgb10a2Unorm`), or whenever
+    /// a non-8-bit secondary format was registered via [`Self::add_format`].
     #[inline]
     pub fn layer_format(&self) -> wgpu::TextureFormat {
         if self.layers.secondary_hdr {
