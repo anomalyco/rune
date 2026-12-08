@@ -533,6 +533,7 @@ impl Host {
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
+        self.sync_subpixel_order();
         self.sync_keep_awake();
         self.apply_placement(event_loop);
         #[cfg(target_os = "macos")]

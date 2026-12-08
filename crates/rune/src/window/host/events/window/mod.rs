@@ -200,6 +200,7 @@ impl Host {
                     l.window.set_theme(Some(explicit));
                 }
                 self.sync_window_backdrop(true);
+                self.sync_subpixel_order();
             }
         }
     }

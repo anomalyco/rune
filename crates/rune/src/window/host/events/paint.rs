@@ -67,6 +67,9 @@ impl Host {
                 rt.set_system_dark(dark);
             }
         }
+        if self.app.rt().text.needs_subpixel_detection() {
+            self.sync_subpixel_order();
+        }
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         #[cfg(target_os = "macos")]

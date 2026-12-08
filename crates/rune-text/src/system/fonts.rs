@@ -214,6 +214,7 @@ impl TextSystem {
             smoothing: FontSmoothing::default(),
             requested: FontSmoothing::default(),
             respect_user_smoothing: true,
+            subpixel: raster::subpixel::SubpixelState::Auto,
             primary_traks: Default::default(),
             primary_axes: Default::default(),
             apple: Default::default(),

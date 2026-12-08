@@ -78,6 +78,8 @@ impl Host {
                 l.request_redraw();
             }
         }
+        #[cfg(target_os = "windows")]
+        self.sync_subpixel_order();
     }
 
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
@@ -254,5 +256,7 @@ impl Host {
                 self.sync_window_backdrop(false);
             }
         }
+        #[cfg(any(target_os = "windows", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+        self.sync_subpixel_order();
     }
 }

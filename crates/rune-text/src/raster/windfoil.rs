@@ -176,24 +176,32 @@ impl TextSystem {
         let o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn() };
         let [left, top, w, h] = mask_box(&o, g.bbox);
         let fill = Fill { record: g.record, hint, scale: o.scale, radius, pen: [phase_x - left, shift_y - top], coverage: o.coverage };
-        if self.atlas.outlines.support() == outline::Support::Drawn {
+        let lcd = self.smoothing.lcd();
+        let bgr = lcd && self.subpixel_order().is_bgr();
+        let (texels, fill) = if lcd {
+            (3, Fill { pen: [fill.pen[0] * 3.0, fill.pen[1]], coverage: 3, ..fill })
+        } else {
+            (1, fill)
+        };
+        if self.atlas.outlines.support() == outline::Support::Drawn && !bgr {
             // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3).
-            let (texels, fill) = if self.smoothing.lcd() {
-                (3, Fill { pen: [fill.pen[0] * 3.0, fill.pen[1]], coverage: 3, ..fill })
-            } else {
-                (1, fill)
-            };
             return Some(match self.atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill) {
                 Some(mask) => Rasterized::Placed(mask),
                 None => Rasterized::Unplaced,
             });
         }
-        // The CPU has Windfoil's box coverage only: a Slug mask filled here is Windfoil's. With no
-        // renderer to match, it's filled as if at its page's origin.
-        let mut coverage = Vec::with_capacity((w * h) as usize);
-        outline::fill_mask(&self.atlas.outlines, &fill, [0, 0], w as u32, h as u32, &mut coverage);
-        Some(match self.atlas.put(w as u32, h as u32, &coverage, (left + nudge) as i32, -top as i32) {
+        // The CPU has Windfoil's box coverage only: a Slug mask filled here is Windfoil's. BGR
+        // subpixel masks also fill here so their outer R/B subpixel coverages are swapped before
+        // upload while keeping the shared GPU/CPU `lcd_mask` shader unchanged.
+        let raw_w = w as u32 * texels;
+        let mut coverage = Vec::with_capacity((raw_w * h as u32) as usize);
+        outline::fill_mask(&self.atlas.outlines, &fill, [0, 0], raw_w, h as u32, &mut coverage);
+        if bgr {
+            crate::raster::subpixel::swap_lcd_bgr(&mut coverage);
+        }
+        Some(match self.atlas.put(raw_w, h as u32, &coverage, (left + nudge) as i32, -top as i32) {
             Some(mask) => {
+                let mask = AtlasGlyph { lcd, ..mask };
                 self.atlas.map.insert(key, Residency::Uploaded(mask));
                 Rasterized::Placed(mask)
             }
@@ -205,7 +213,15 @@ impl TextSystem {
 impl TextSystem {
     /// The coverage function the shader integrates for this mode's glyphs (`outline.wgsl`).
     fn coverage_fn(&self) -> u32 {
-        self.smoothing.look().map_or(0, |l| l.coverage as u32)
+        let cov = self.smoothing.look().map_or(0, |l| l.coverage as u32);
+        // `outline.wgsl`'s `outline_rgb` (mode 2) hardcodes RGB offsets (-1/3, 0, +1/3); on BGR
+        // displays draw grayscale box coverage while scaling so moving text never flashes inverted
+        // fringes, then land on BGR-swapped atlas masks at rest.
+        if cov == coretext_match::Coverage::Rgb as u32 && self.subpixel_order().is_bgr() {
+            coretext_match::Coverage::Box as u32
+        } else {
+            cov
+        }
     }
 }
 

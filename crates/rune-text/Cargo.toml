@@ -86,9 +86,12 @@ objc2 = { workspace = true }
 # `line-dictionaries`: Thai, Lao, Khmer and Burmese line breaks from ICU4X's baked line dictionaries,
 # so no line ever waits for `icu.dll`.
 parley_engine = { workspace = true, features = ["line-dictionaries"] }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_DirectWrite"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi"] }
 windows-core = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_LibraryLoader"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

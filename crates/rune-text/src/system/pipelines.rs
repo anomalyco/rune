@@ -63,10 +63,26 @@ impl TextSystem {
     pub fn emit_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rune_motion::Fx::default();
-        (self.atlas.clock, self.color_epoch, self.shaped_epoch, self.smoothing, self.apple.pipeline(), self.atlas.lcd).hash(&mut h);
+        (self.atlas.clock, self.color_epoch, self.shaped_epoch, self.smoothing, self.apple.pipeline(), self.atlas.lcd, self.subpixel_order()).hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);
         self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
         h.finish()
+    }
+
+    /// Cache key tag stored in `GlyphKey::apple` and `GlyphCache`'s entry key for the active
+    /// smoothing pipeline and LCD subpixel order so RGB and BGR masks never collide.
+    #[inline]
+    pub(crate) fn glyph_key_tag(&mut self, direct_write: bool) -> u8 {
+        let bgr = if self.smoothing.lcd() && self.subpixel_order().is_bgr() {
+            glyph_emit::SUBPIXEL_BGR_KEY
+        } else {
+            0
+        };
+        if direct_write {
+            glyph_emit::DIRECT_WRITE_KEY | (self.smoothing == FontSmoothing::ClearType) as u8 | bgr
+        } else {
+            self.smoothing.outline_key().map_or_else(|| self.apple.key(), |k| k | bgr)
+        }
     }
 
     /// Sets an optional per-glyph mask effect (outline stroke or drop-shadow mask) for
@@ -109,28 +125,84 @@ impl TextSystem {
     /// cached under their own keys.
     pub fn set_font_smoothing(&mut self, mode: FontSmoothing) {
         self.requested = mode;
-        self.smoothing = mode.drawn(self.lcd_ok());
+        self.smoothing = if mode.lcd() { mode.drawn(self.lcd_ok()) } else { mode };
         self.apple.set_state(macos::smoothing::PipelineState::from_mode(self.smoothing, self.respect_user_smoothing));
         self.atlas.lcd = self.smoothing.lcd();
         self.atlas.lcd_wanted = mode.lcd();
     }
 
+    /// Effective horizontal LCD subpixel order (without triggering a lazy OS probe).
+    pub fn subpixel_order(&self) -> SubpixelOrder {
+        self.subpixel.current(self.respect_user_smoothing)
+    }
+
+    /// Whether a live window should resolve per-monitor/display subpixel order before painting
+    /// (an LCD mode is requested, host preferences are respected, and no order is cached yet).
+    #[doc(hidden)]
+    #[inline]
+    pub fn needs_subpixel_detection(&self) -> bool {
+        self.atlas.lcd_wanted
+            && self.respect_user_smoothing
+            && matches!(self.subpixel, raster::subpixel::SubpixelState::Auto)
+    }
+
+    /// Explicitly sets the horizontal LCD subpixel order, overriding host/monitor detection.
+    /// Returns `true` if the effective order or drawn smoothing mode changed. Glyphs already
+    /// rasterised under another order stay cached under distinct keys.
+    pub fn set_subpixel_order(&mut self, order: SubpixelOrder) -> bool {
+        let prev_order = self.subpixel_order();
+        let prev_smoothing = self.smoothing;
+        self.subpixel = raster::subpixel::SubpixelState::Explicit(order);
+        self.sync_lcd_smoothing();
+        self.subpixel_order() != prev_order || self.smoothing != prev_smoothing
+    }
+
+    /// Updates the host- or monitor-detected horizontal LCD subpixel order without overriding an
+    /// explicit [`Self::set_subpixel_order`] choice. Returns `true` if the effective order or
+    /// drawn smoothing mode changed.
+    #[doc(hidden)]
+    pub fn set_detected_subpixel_order(&mut self, order: SubpixelOrder) -> bool {
+        if matches!(self.subpixel, raster::subpixel::SubpixelState::Explicit(_)) {
+            return false;
+        }
+        let prev_order = self.subpixel_order();
+        let prev_smoothing = self.smoothing;
+        self.subpixel = raster::subpixel::SubpixelState::Detected(order);
+        self.sync_lcd_smoothing();
+        self.subpixel_order() != prev_order || self.smoothing != prev_smoothing
+    }
+
+    /// Recomputes `smoothing` and `atlas.lcd` after a subpixel order change when an LCD mode is
+    /// requested, without triggering an OS probe when `respect_user_smoothing` is false.
+    fn sync_lcd_smoothing(&mut self) {
+        if self.requested.lcd() {
+            let ok = support::lcd_ok(self.atlas.outlines.support())
+                && self.subpixel_order().allows_lcd()
+                && (self.requested != FontSmoothing::ClearType || self.windows.available());
+            self.smoothing = self.requested.drawn(ok);
+            self.atlas.lcd = self.smoothing.lcd();
+        }
+    }
+
     /// Controls whether [`FontSmoothing::On`] honours the host macOS `AppleFontSmoothing` user
-    /// setting (`true` by default, matching live AppKit/SwiftUI windows; `false` for
-    /// deterministic headless snapshots and explicit `--font-smoothing` overrides so `On`
-    /// always dilates regardless of the machine's `AppleFontSmoothing` preference). Re-applies
-    /// the active mode's pipeline immediately and returns whether it changed without triggering
-    /// a macOS `CFPreferences` read when switching to `false`.
+    /// setting and whether LCD modes honour host subpixel geometry (`true` by default, matching
+    /// live windows; `false` for deterministic headless snapshots and explicit `--font-smoothing`
+    /// overrides). Re-applies the active mode's pipeline immediately and returns whether it
+    /// changed without triggering any OS probe when switching to `false`.
     #[doc(hidden)]
     pub fn set_respect_user_font_smoothing(&mut self, respect: bool) -> bool {
         if self.respect_user_smoothing == respect {
             return false;
         }
+        let prev_order = self.subpixel_order();
+        let prev_smoothing = self.smoothing;
         self.respect_user_smoothing = respect;
+        self.sync_lcd_smoothing();
+        let lcd_changed = self.subpixel_order() != prev_order || self.smoothing != prev_smoothing;
         let prev = self.apple.state();
         let next = macos::smoothing::PipelineState::from_mode(self.smoothing, respect);
         self.apple.set_state(next);
-        match (prev, next) {
+        let apple_changed = match (prev, next) {
             (macos::smoothing::PipelineState::Resolved(a), macos::smoothing::PipelineState::Resolved(b)) => a != b,
             (macos::smoothing::PipelineState::Deferred, macos::smoothing::PipelineState::Resolved(b)) => {
                 coretext_match::cached_smoothing_allowed_by_user()
@@ -141,7 +213,8 @@ impl TextSystem {
                     .is_none_or(|allowed| a != FontSmoothing::On.pipeline_with_user_smoothing(allowed))
             }
             (macos::smoothing::PipelineState::Deferred, macos::smoothing::PipelineState::Deferred) => false,
-        }
+        };
+        apple_changed || lcd_changed
     }
 
     /// Whether the Apple pipeline is still waiting to resolve `AppleFontSmoothing` on first use.
@@ -157,9 +230,10 @@ impl TextSystem {
     }
 
     /// Whether subpixel text draws here now: the renderer draws outlines and blends by channel,
-    /// and for ClearType, DirectWrite is there.
+    /// the target panel has a horizontal RGB/BGR stripe, and for ClearType, DirectWrite is there.
     pub(super) fn lcd_ok(&mut self) -> bool {
         support::lcd_ok(self.atlas.outlines.support())
+            && self.subpixel.resolve(self.respect_user_smoothing).allows_lcd()
             && (self.requested != FontSmoothing::ClearType || self.windows.available())
     }
 
