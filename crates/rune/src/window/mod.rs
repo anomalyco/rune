@@ -48,7 +48,7 @@ mod backdrop;
 #[cfg(not(target_arch = "wasm32"))]
 mod chrome;
 mod color_scheme;
-mod cpu_first;
+pub(crate) mod cpu_first;
 #[cfg(all(any(debug_assertions, test), not(target_arch = "wasm32"), not(target_os = "android")))]
 pub(crate) mod dev_state;
 pub(crate) mod display_queue;

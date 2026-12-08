@@ -450,6 +450,7 @@ mod live {
             let Some(l) = self.host.win.as_mut() else { return RenderPrep::Abort };
             let (width, height) = (l.config.width, l.config.height);
             let scale = l.window.scale_factor();
+            let first_frame = !l.first_frame.ready();
             let rt = self.host.app.rt_mut();
             let Some(cpu) = l.native.mode.cpu() else { return RenderPrep::Abort };
             cpu.frames.set_scale(scale);
@@ -508,31 +509,51 @@ mod live {
                     RenderPrep::Ready(Some(painted.rects))
                 }
                 Err(why) => {
-                    if CpuFirst::macos_degraded_paint(why)
-                        && let Ok(painted) = painter.paint(
-                            &scene.degraded(true),
+                    let mut report_why = why;
+                    let mut cause_idx = scene.needs_gpu_cause().and_then(|(_, idx)| idx);
+                    if CpuFirst::macos_degraded_paint(why) {
+                        let degraded_scene = scene.degraded(true);
+                        match painter.paint(
+                            &degraded_scene,
                             &mut Target::with_stride(&mut *canvas.bytes, width, height, stride),
-                        )
-                    {
-                        crate::marks::mark_once(&DEGRADED_PAINT, "cpu_first.degraded_paint");
-                        let captures = rt.take_frame_captures();
-                        if !captures.is_empty() {
-                            crate::frame::capture::capture_cpu_buffer(
-                                canvas.bytes,
-                                (width, height),
-                                stride,
-                                rt.env.scale,
-                                captures,
-                                &mut |id, res| self.host.frame_capture.send(id, res),
-                            );
+                        ) {
+                            Ok(painted) => {
+                                drop(degraded_scene);
+                                crate::marks::mark_once(&DEGRADED_PAINT, "cpu_first.degraded_paint");
+                                let captures = rt.take_frame_captures();
+                                if !captures.is_empty() {
+                                    crate::frame::capture::capture_cpu_buffer(
+                                        canvas.bytes,
+                                        (width, height),
+                                        stride,
+                                        rt.env.scale,
+                                        captures,
+                                        &mut |id, res| self.host.frame_capture.send(id, res),
+                                    );
+                                }
+                                crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
+                                if !kept {
+                                    self.owed = true;
+                                }
+                                return RenderPrep::Ready(Some(painted.rects));
+                            }
+                            Err(non_degradable) => {
+                                report_why = non_degradable;
+                                cause_idx = degraded_scene
+                                    .blocking_needs_gpu_cause()
+                                    .and_then(|(_, idx)| idx);
+                            }
                         }
-                        crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
-                        if !kept {
-                            self.owed = true;
-                        }
-                        return RenderPrep::Ready(Some(painted.rects));
                     }
-                    crate::marks::mark_once(&NEEDS_GPU, "cpu_first.needs_gpu");
+                    if !NEEDS_GPU.swap(true, Ordering::Relaxed) {
+                        let element = rt.needs_gpu_element_label(report_why, cause_idx);
+                        crate::window::cpu_first::record_needs_gpu(
+                            report_why,
+                            element.as_deref(),
+                            first_frame,
+                            false,
+                        );
+                    }
                     l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME));
                     RenderPrep::Abort
                 }

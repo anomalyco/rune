@@ -64,6 +64,26 @@
 ///   and returns the GPU startup error if no Metal device exists.
 /// - **iOS and headless**: ignored (windows open on the GPU as before).
 ///
+/// # First-frame GPU waits and diagnostics
+///
+/// A CPU-first window paints its first frame on `CpuPainter` only when every primitive in the
+/// frame is CPU-supported. Any `NeedsGpu` feature causes frame 1 to wait for the GPU instead of
+/// showing a CPU frame: linear-light blending (`App::srgb_blend(false)` -> `LinearBlend`),
+/// native surfaces (`NativeSurface`), `FontSmoothing::Slug` (`SlugText`), `El::blur`
+/// (`LayerBlur`), `El::shader` (`ElementShader`), layers rotated by an angle other than a
+/// multiple of 90° (`TurnedLayer`), `El::backdrop_blur` inside an enclosing layer
+/// (`BackdropBlur`), compositor `El::effect` slots (`Effect`), Slug or missing outline glyphs
+/// (`OutlineGlyph`), unknown instance kinds (`UnknownKind`), or a window larger than the CPU
+/// target buffer cap (`Target`). On software-only machines (Mesa lavapipe/llvmpipe or Windows
+/// WARP), waiting for the GPU on frame 1 blocks on the software GPU's full device and pipeline
+/// build.
+///
+/// When that happens, `rune::marks::marks()` records `cpu_first.needs_gpu`,
+/// `rune::marks::notes()` records `("cpu_first.needs_gpu", "<NeedsGpu>")` (plus
+/// `("cpu_first.needs_gpu.element", "<keyed/path>")` when a keyed element caused it), and
+/// running with `RUNE_GPU_LOG=1` or `RUNE_PERF_WARN=1` prints a diagnostic line on stderr naming
+/// the reason and element.
+///
 /// ```no_run
 /// use rune::{App, AppSpec, CpuFirst, el};
 ///
@@ -312,6 +332,131 @@ pub(in crate::window) fn opens_on_cpu(host: &crate::window::host::Host) -> bool 
         host.gpu.is_some() || host.has_parked_gpu() || host.initial_gpu.is_some(),
         pool_gpu,
     )
+}
+
+/// Strips or replaces characters that would break unescaped JSON/line consumers of
+/// `rune::marks::notes()` (such as `launch-floor`), leaving normal element paths untouched.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
+fn sanitize_note_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push('\''),
+            '\\' => out.push('/'),
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Records the `cpu_first.needs_gpu` launch mark and its paired note (`why.name()`, plus
+/// `cpu_first.needs_gpu.element` when a keyed element path is known).
+///
+/// Keeps the existing `cpu_first.needs_gpu` mark name verbatim and allocates nothing unless an
+/// element path is attached on the very first `NeedsGpu` event of the process (or test scope).
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
+pub(crate) fn record_needs_gpu_marks(
+    why: crate::render::cpu_boot::NeedsGpu,
+    element: Option<&str>,
+) {
+    crate::marks::mark("cpu_first.needs_gpu");
+    if !crate::marks::noted("cpu_first.needs_gpu") {
+        crate::marks::note("cpu_first.needs_gpu", why.name());
+        if let Some(element) = element.filter(|s| !s.is_empty()) {
+            let sanitized = sanitize_note_value(element);
+            if !sanitized.is_empty() {
+                crate::marks::note(
+                    "cpu_first.needs_gpu.element",
+                    Box::leak(sanitized.into_boxed_str()),
+                );
+            }
+        }
+    }
+}
+
+/// Whether `RUNE_GPU_LOG` or `RUNE_PERF_WARN` requests `NeedsGpu` stderr diagnostics.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub(in crate::window) fn needs_gpu_log_enabled_for(
+    gpu_log: Option<&std::ffi::OsStr>,
+    perf_warn: Option<&std::ffi::OsStr>,
+) -> bool {
+    let is_on = |v: &std::ffi::OsStr| !v.is_empty() && v != "0";
+    gpu_log.is_some_and(is_on) || perf_warn.is_some_and(is_on)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn needs_gpu_log_enabled() -> bool {
+    needs_gpu_log_enabled_for(
+        crate::env::var_os("RUNE_GPU_LOG").as_deref(),
+        crate::env::var_os("RUNE_PERF_WARN").as_deref(),
+    )
+}
+
+/// Formats the diagnostic line emitted to stderr under `RUNE_GPU_LOG=1` or `RUNE_PERF_WARN=1`
+/// when `CpuPainter` refuses a frame with `why`.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub(in crate::window) fn format_needs_gpu_log(
+    why: crate::render::cpu_boot::NeedsGpu,
+    element: Option<&str>,
+    first_frame: bool,
+    waits_for_gpu: bool,
+) -> String {
+    let reason = why.name();
+    let detail = match element.filter(|s| !s.is_empty()) {
+        Some(path) => format!("{reason}, element {path:?}"),
+        None => reason.to_owned(),
+    };
+    match (first_frame, waits_for_gpu) {
+        (true, true) => format!(
+            "rune: the first frame needs the GPU ({detail}); it waits for the GPU instead of showing a CPU frame"
+        ),
+        (false, true) => format!(
+            "rune: a frame needs the GPU ({detail}); starting GPU handover"
+        ),
+        (true, false) => format!(
+            "rune: the first frame needs the GPU ({detail}); no GPU handover is available on this CPU-only window"
+        ),
+        (false, false) => format!(
+            "rune: a frame needs the GPU ({detail}); holding the previous CPU frame (no GPU handover)"
+        ),
+    }
+}
+
+/// Records the `cpu_first.needs_gpu` mark/notes and prints the stderr diagnostic line once when
+/// `RUNE_GPU_LOG=1` or `RUNE_PERF_WARN=1` is set.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub(in crate::window) fn record_needs_gpu(
+    why: crate::render::cpu_boot::NeedsGpu,
+    element: Option<&str>,
+    first_frame: bool,
+    waits_for_gpu: bool,
+) {
+    record_needs_gpu_marks(why, element);
+    if needs_gpu_log_enabled() {
+        eprintln!("{}", format_needs_gpu_log(why, element, first_frame, waits_for_gpu));
+    }
 }
 
 #[cfg(test)]
