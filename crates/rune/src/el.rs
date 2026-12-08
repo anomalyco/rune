@@ -93,7 +93,7 @@ pub use handlers::{
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
     PointerEvent, PointerHandler, PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler,
     SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
-    TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
+    TouchHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
 pub use help::{HelpKey, TextHelp};

@@ -13,6 +13,8 @@ use crate::machine::{Attempt, Effects, Seq};
 use super::touch_machine::{
     Finger, Mode, SlopResolution, TouchEffect, TouchInput, TouchState, TwoFingerTargets, step_touch,
 };
+mod raw;
+pub(in crate::runtime) use raw::RawTouchAction;
 use super::*;
 /// A finger held still this long (seconds) opens the menu under it (Chromium's
 /// `long_press_time_in_ms`).
@@ -240,6 +242,7 @@ pub(in crate::runtime) struct Touch {
     pub(in crate::runtime) active_edge: Option<edge_drag::ActiveEdge>,
     /// Fallback handlers for cancelled `Action::EdgeDrag` `Phase::Up` events whose element left.
     edge_gone: Vec<(String, crate::el::DragFn)>,
+    pub(in crate::runtime) raw: raw::RawTouches,
 }
 
 impl Touch {
@@ -287,13 +290,13 @@ impl capture::PointerState {
     /// Whether any tracked finger is down: a host ignores the mouse events its system makes up from it.
     #[inline]
     pub(in crate::runtime) fn touching(&self) -> bool {
-        self.touch.state.is_active()
+        self.touch.state.is_active() || self.touch.raw.has_down_contact()
     }
 
     /// Whether a touch finger is active or a touch down/up event is being processed now.
     #[inline]
     pub(in crate::runtime) fn is_touch_input(&self) -> bool {
-        self.touch.state.is_active() || self.touch.in_touch
+        self.touching() || self.touch.in_touch
     }
 
     /// Next wake deadline on the runtime clock for an armed touch hold, or `None` when idle.
@@ -356,6 +359,7 @@ impl RuntimeCore {
         if phase != TouchPhase::Cancelled {
             self.sync_primary_pointer(pointer);
         }
+        if self.enqueue_raw_touch(id, phase, x, y, time, pointer) { return; }
         match phase {
             TouchPhase::Started => self.touch_down(app, id, x, y, time),
             TouchPhase::Moved => self.touch_move(app, id, x, y, time),
@@ -478,7 +482,7 @@ impl RuntimeCore {
                     }
                 }
                 TouchEffect::CancelDrag => { let _ = self.cancel_drag(); }
-                TouchEffect::CancelPointer => self.cancel_pointer(),
+                TouchEffect::CancelPointer => self.cancel_pointer_keep_raw_touches(),
                 TouchEffect::EdgeDrag { node, edge, phase, origin, pos, cancelled } => {
                     self.queue_edge_drag(node, edge, phase, origin, pos, cancelled);
                 }

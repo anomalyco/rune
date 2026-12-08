@@ -14,9 +14,9 @@ use crate::el::{
     AnyPressFn, AtBottomFn, DragEndFn, El, FarFromBottomBasis, KeyHandler, LanguagesFn,
     LayoutHandler, PointerEvent, ScrollSnapFn, SelectionChangeFn, Tx, VisibleRowsFn,
 };
-use crate::input::canvas_input::{ButtonFn, RotateFn, SmartMagnifyFn};
+use crate::input::canvas_input::{ButtonFn, RotateFn, SmartMagnifyFn, TouchFn};
 use crate::states::{StateAccess, downcast};
-use crate::{DragOutcome, PointerButton, RotateEvent, SelectionChange};
+use crate::{DragOutcome, PointerButton, RotateEvent, SelectionChange, TouchEvent};
 
 // ── Scroll & viewport observation handles ────────────────────────────────────────────────────
 
@@ -618,6 +618,21 @@ impl El {
         self
     }
 
+    /// [`El::on_touch`] accepting a pre-erased [`TouchHandler`] without an extra `Rc` allocation.
+    #[inline]
+    pub fn on_touch_handler(mut self, handler: TouchHandler) -> Self {
+        self.handlers.gestures.get_or_insert_with(Default::default).touch = Some(handler.0);
+        self
+    }
+
+    /// Composable [`El::on_touch_handler`]: zero-allocation move when empty; otherwise runs the
+    /// previous handler first, short-circuiting on `true` (retracting declined flags).
+    pub fn chain_on_touch_handler(mut self, handler: TouchHandler) -> Self {
+        let g = self.handlers.gestures.get_or_insert_with(Default::default);
+        chain_touch_fn(&mut g.touch, handler.0);
+        self
+    }
+
     /// [`El::on_drag_end`] accepting a pre-erased [`DragEndHandler`] without an extra `Rc`
     /// allocation.
     #[inline]
@@ -649,6 +664,60 @@ impl El {
         self.handlers.on_spellcheck_languages = Some(handler.0);
         self
     }
+}
+
+/// Opaque, cheaply cloneable single-`Rc` handler with signature
+/// `(&mut S, TouchEvent, &mut Tx) -> bool`.
+///
+/// Fits [`El::on_touch_handler`] and [`El::chain_on_touch_handler`].
+#[derive(Clone)]
+pub struct TouchHandler(pub(crate) TouchFn);
+
+impl TouchHandler {
+    /// Creates a `TouchHandler` that downcasts the active state to `&mut S`.
+    #[inline]
+    pub fn new<S: 'static>(f: impl Fn(&mut S, TouchEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, event, tx| f(downcast::<S>(s), event, tx)))
+    }
+
+    /// Creates a state-independent `TouchHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(TouchEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |_, event, tx| f(event, tx)))
+    }
+
+    /// Creates a `TouchHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, TouchEvent, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, event, tx| f(StateAccess::new(s), event, tx)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`] (for composing synthesized handlers).
+    #[inline]
+    pub fn call(&self, state: StateAccess<'_>, event: TouchEvent, tx: &mut Tx) -> bool {
+        (self.0)(state.into_inner(), event, tx)
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for TouchHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TouchHandler").finish_non_exhaustive()
+    }
+}
+
+fn chain_touch_fn(slot: &mut Option<TouchFn>, next: TouchFn) {
+    *slot = Some(match slot.take() {
+        Some(prev) => Rc::new(move |mut s, ev, tx| {
+            Tx::took(prev(s.reborrow(), ev, tx), tx) || Tx::took(next(s, ev, tx), tx)
+        }),
+        None => next,
+    });
 }
 
 #[cfg(test)]

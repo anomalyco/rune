@@ -82,6 +82,7 @@ pub(in crate::runtime) enum Action {
     /// before routing to what lies under it.
     WheelRepost(WheelRepost),
     Gesture(Vec<String>, gesture_dispatch::Gesture),
+    Touch(touch_input::RawTouchAction),
     Ime(Ime),
     /// An open composition becomes text. `reset_ime` tells the platform IME to drop its copy
     /// (true when the host ended composition; false when the IME itself called `finishComposingText`).
@@ -515,6 +516,7 @@ impl RuntimeCore {
             Action::Wheel { gesture, chain, ev, phased } => self.run_wheel(app, gesture, chain, ev, phased, one),
             Action::WheelRepost(repost) => self.run_wheel_repost(app, repost, one),
             Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, one),
+            Action::Touch(ev) => self.run_raw_touch(app, ev, one),
             Action::Ime(ev) => self.run_ime(app, ev, one),
             Action::FinishIme { reset_ime } => self.finish_ime(app, one, reset_ime),
             Action::KeyboardEdit { target, edit } => self.run_keyboard_edit(app, target, edit, one),

@@ -280,7 +280,7 @@ impl RuntimeCore {
             return true;
         }
         if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) && self.touching() {
-            let (lx, ly) = self.pointer().unwrap_or((0.0, 0.0));
+            let (lx, ly) = self.pointer.touch.raw.last_window_pos(id).or_else(|| self.pointer()).unwrap_or((0.0, 0.0));
             self.touch_with_pointer(app, id, TouchPhase::Cancelled, lx, ly, time, pointer);
             return true;
         }
