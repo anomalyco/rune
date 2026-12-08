@@ -490,7 +490,7 @@ impl RuntimeCore {
     }
 
     /// [`Self::gesture_chain`] from a start already found.
-    fn gesture_chain_from(&self, start: Option<usize>, has: impl Fn(&CanvasInput) -> bool) -> Vec<String> {
+    pub(super) fn gesture_chain_from(&self, start: Option<usize>, has: impl Fn(&CanvasInput) -> bool) -> Vec<String> {
         let mut chain = Vec::new();
         let mut at = start;
         while let Some(i) = at {

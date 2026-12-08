@@ -166,7 +166,7 @@ pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, AnyPressHandler, BoolHandler, ButtonHandler, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler,
     DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler,
     LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, PhysicalInputHandler, PillPressHandler,
-    PointerHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
+    PointerHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, TouchHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
 pub use el::Align;
 pub use el::Anchor;
@@ -321,6 +321,7 @@ pub use input::canvas_input::GesturePhase;
 pub use input::canvas_input::MagnifyEvent;
 pub use input::canvas_input::PointerButton;
 pub use input::canvas_input::RotateEvent;
+pub use input::canvas_input::TouchEvent;
 pub use input::canvas_input::WheelEvent;
 pub use input::chord::Chord;
 pub use input::chord::ChordError;

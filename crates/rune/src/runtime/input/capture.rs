@@ -751,6 +751,7 @@ impl PointerState {
         self.pointer_lock.step(super::pointer_lock::LockEvent::Released);
         self.gesture_owners.clear();
         self.touch.clear_edge_state();
+        self.touch.raw.clear();
         self.long_press.clear();
         self.hover_dirty = true;
         self.last_interaction = None;

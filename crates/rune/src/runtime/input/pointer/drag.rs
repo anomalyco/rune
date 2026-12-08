@@ -4,6 +4,13 @@ use super::*;
 
 impl RuntimeCore {
     pub(crate) fn cancel_pointer(&mut self) {
+        self.cancel_raw_touches();
+        self.cancel_pointer_keep_raw_touches();
+    }
+
+    /// Cancels single-pointer / gesture capture without disturbing unrelated per-finger
+    /// [`El::on_touch`](crate::El::on_touch) contacts (used by `TouchEffect::CancelPointer`).
+    pub(in crate::runtime) fn cancel_pointer_keep_raw_touches(&mut self) {
         // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.release_pointer_lock();
         self.cancel_touch_hold();
@@ -156,6 +163,7 @@ impl RuntimeCore {
     /// virtual row that is still present in a live virtual list); one that stayed live refreshes
     /// its fallback handler from the new view.
     pub(in crate::runtime) fn sync_held_drag(&mut self) {
+        self.sync_held_raw_touches();
         self.sync_held_edge_drag();
         self.sync_long_press();
         let Some((path, button)) = self.pointer.press.held()

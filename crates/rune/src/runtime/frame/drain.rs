@@ -240,6 +240,22 @@ impl RuntimeCore {
             if self.commit.panic.caught_in_frame() {
                 break;
             }
+            if self.has_raw_touch_replay() {
+                self.flush_raw_touch_replay(
+                    app,
+                    tx,
+                    ran,
+                    ran_shared,
+                    why,
+                    handler_ran,
+                    drag_cancelled,
+                    #[cfg(debug_assertions)]
+                    ran_other,
+                );
+                if self.commit.panic.caught_in_frame() {
+                    break;
+                }
+            }
             self.run_pick_reads(app, tx);
             if self.commit.panic.caught_in_frame() {
                 break;
