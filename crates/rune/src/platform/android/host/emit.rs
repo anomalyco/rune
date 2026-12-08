@@ -265,8 +265,14 @@ pub(super) fn dispatch(
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
                 Effect::SetTouchLongPress(secs) => host.stack.set_touch_long_press(secs),
-                Effect::Touch { id, phase, x, y, time_secs } => {
-                    host.stack.touch(id, phase, x, y, time_secs);
+                Effect::Touch { id, phase, x, y, time_secs, telemetry } => {
+                    host.stack.touch_with_telemetry(id, phase, x, y, time_secs, telemetry);
+                }
+                Effect::PointerHover { x, y, telemetry } => {
+                    host.stack.pointer_hover(x, y, telemetry);
+                }
+                Effect::PointerLeave => {
+                    host.stack.pointer_leave();
                 }
                 Effect::DispatchBack => {
                     let consumed = host.stack.handle_back() == BackOutcome::Consumed;

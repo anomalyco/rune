@@ -42,6 +42,7 @@ impl RuntimeCore {
         let moved = self.pointer.pos != Some((x, y));
         if moved || was_left || self.pointer.is_touch_input() { self.pointer.hover_paused = false; self.release_hover_hold(); }
         self.pointer.pos = Some((x, y));
+        self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
         self.autoscroll_moved(x, y);
         if self.in_viewport(x, y) { self.pointer.set_left(false); }
         if emit_move && let Some(top) = self.top_hit(x, y) {
@@ -88,8 +89,10 @@ impl RuntimeCore {
         let Some(held) = self.pointer.press.held() else { return };
         let (path, d, at, button, is_drag, is_touch, activation) = (held.path.clone(), held.drag, held.at, held.button, held.drag_handler.is_some(), held.touch, held.activation);
         let past_slop = !held.within_slop((x, y));
+        let telemetry = self.pointer.drag_telemetry(d.telemetry);
         let (velocity, time) = if let Some(held) = self.pointer.press.held_mut() {
             held.moved |= past_slop;
+            held.drag.telemetry = telemetry;
             if drag_move {
                 held.vel.record(event_time, runtime_now, x - at.0, y - at.1);
             }
@@ -116,7 +119,7 @@ impl RuntimeCore {
                 if drag_move {
                     let (dx, dy) = (x - at.0, y - at.1);
                     let [lx, ly] = [d.start_x + dx, d.start_y + dy];
-                    let d = Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, time, ..d };
+                    let d = Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, time, telemetry, ..d };
                     self.frame.queue.push_press(Action::Drag(path, d, button), activation);
                 }
             }
@@ -140,7 +143,7 @@ impl RuntimeCore {
         if has_drag && drag_move {
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
-            let d = Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, time, ..d };
+            let d = Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, time, telemetry, ..d };
             self.frame.queue.push_press(Action::Drag(path, d, button), activation);
         }
     }
@@ -152,7 +155,7 @@ impl RuntimeCore {
     pub(crate) fn observe_pointer(&mut self, app: &dyn ViewDriver, x: f32, y: f32) -> bool {
         if self.pointer_position_locked() { return false; }
         let mode_switch = !self.pointer.is_touch_input() && self.host.primary_pointer != cx::PrimaryPointer::Hover;
-        if !mode_switch && self.pointer.pos == Some((x, y)) && !self.pointer.left() { return false; }
+        if !mode_switch && !self.pointer.metrics_changed() && self.pointer.pos == Some((x, y)) && !self.pointer.left() { return false; }
         let was_dirty = self.commit.dirty;
         let queued = self.frame.queue.len();
         let capture_inside = self.pointer.press_inside();

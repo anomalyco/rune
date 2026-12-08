@@ -490,6 +490,31 @@ unsafe fn forward_touches(this: *mut AnyObject, touches: *mut AnyObject) {
         let point: CGPoint = unsafe { msg_send![touch_obj, locationInView: view_ptr] };
         let raw_phase: isize = unsafe { msg_send![touch_obj, phase] };
         let timestamp: f64 = unsafe { msg_send![touch_obj, timestamp] };
+        let raw_type: isize = unsafe { msg_send![touch_obj, type] };
+        let force: CGFloat = unsafe { msg_send![touch_obj, force] };
+        let max_force: CGFloat = unsafe { msg_send![touch_obj, maximumPossibleForce] };
+        let major_radius: CGFloat = unsafe { msg_send![touch_obj, majorRadius] };
+        let (altitude_rad, azimuth_rad, roll_rad) = if raw_type == touch::UI_TOUCH_TYPE_PENCIL {
+            let alt: CGFloat = unsafe { msg_send![touch_obj, altitudeAngle] };
+            let az: CGFloat = unsafe { msg_send![touch_obj, azimuthAngleInView: view_ptr] };
+            let has_roll: bool = unsafe { msg_send![touch_obj, respondsToSelector: sel!(rollAngle)] };
+            let roll = has_roll.then(|| {
+                let r: CGFloat = unsafe { msg_send![touch_obj, rollAngle] };
+                r
+            });
+            (Some(alt), Some(az), roll)
+        } else {
+            (None, None, None)
+        };
+        let telemetry = touch::RawUiTouchTelemetry {
+            raw_type,
+            force,
+            max_force,
+            altitude_rad,
+            azimuth_rad,
+            roll_rad,
+            major_radius,
+        };
         let id = touch::touch_id_from_ptr(touch_obj as usize);
         let x = point.x as f32;
         let y = point.y as f32;
@@ -504,6 +529,7 @@ unsafe fn forward_touches(this: *mut AnyObject, touches: *mut AnyObject) {
                         x,
                         y,
                         time_secs: timestamp,
+                        telemetry,
                     },
                 );
             }

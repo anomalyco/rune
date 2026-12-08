@@ -600,7 +600,7 @@ impl Tx {
     /// [`El::on_drop_hover_within`]'s `true`: where the file drag is on the element, in its own
     /// points (`x`, `y`, following its scroll and transforms) and in the window's. `None` when
     /// the platform gave no position and in every other handler.
-    pub fn drop_point(&self) -> Option<PointerEvent> { self.drop_point }
+    pub fn drop_point(&self) -> Option<PointerEvent> { self.drop_point.as_deref().copied() }
 
     /// In [`El::on_drop_files`], [`El::on_drop_rejected`], [`El::on_drop_move`],
     /// [`El::on_drop_move_within`], and [`El::on_drop_hover`] / [`El::on_drop_rejected_hover`] /

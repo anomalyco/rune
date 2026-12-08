@@ -78,9 +78,32 @@ pub(super) fn gesture_step(phase: TouchPhase) -> (crate::GesturePhase, bool) {
     crate::input::host_events::gesture_step(phase)
 }
 
+/// Extracts normalized pressure in `[0.0, 1.0]` from a `winit::event::Force`, returning `None`
+/// for absent, non-finite, or uncalibrated zero-max readings.
+#[inline]
+pub(crate) fn winit_force_to_pressure(force: Option<winit::event::Force>) -> Option<f32> {
+    let raw = match force? {
+        winit::event::Force::Normalized(v) => v as f32,
+        winit::event::Force::Calibrated { force, max_possible_force, .. } => {
+            if !force.is_finite() || !max_possible_force.is_finite() || max_possible_force <= 0.0 {
+                return None;
+            }
+            (force / max_possible_force) as f32
+        }
+    };
+    raw.is_finite().then(|| {
+        let clamped = raw.clamp(0.0, 1.0);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    })
+}
+
 /// Hands a winit touch (a finger, or a pen where the system reports it as one) to the runtime
 /// in the view's points at `time` (seconds on a steady clock; on Web, mapped onto the runtime
 /// clock from `PointerEvent.timeStamp`).
+///
+/// Stylus and non-touch pointer samples (`PointerKind::Pen` / `PointerKind::Mouse`, such as
+/// Windows `WM_POINTER* PT_PEN`) unify on hover/pointer routing with `touch() == false`, while
+/// direct finger touches keep `touch() == true` and scroll-panning.
 pub(crate) fn touch_core_at(rt: &mut RuntimeCore, app: &mut dyn AppDriver, touch: &winit::event::Touch, time: f64) {
     let phase = match touch.phase {
         TouchPhase::Started => crate::TouchPhase::Started,
@@ -88,12 +111,49 @@ pub(crate) fn touch_core_at(rt: &mut RuntimeCore, app: &mut dyn AppDriver, touch
         TouchPhase::Ended => crate::TouchPhase::Ended,
         TouchPhase::Cancelled => crate::TouchPhase::Cancelled,
     };
+    let fallback_pressure = winit_force_to_pressure(touch.force);
     #[cfg(target_os = "windows")]
-    let pointer = crate::platform::win32::touch_input::current_primary_pointer();
+    let (pointer, telemetry) = match rt.scoped_pointer_telemetry() {
+        Some(scoped) => (
+            if scoped.kind == crate::PointerKind::Touch {
+                crate::runtime::PrimaryPointer::Touch
+            } else {
+                crate::runtime::PrimaryPointer::Hover
+            },
+            scoped,
+        ),
+        None => crate::platform::win32::touch_input::current_touch_telemetry(
+            touch.id,
+            fallback_pressure,
+            rt.input_scale(),
+        ),
+    };
     #[cfg(not(target_os = "windows"))]
-    let pointer = crate::runtime::PrimaryPointer::Touch;
+    let (pointer, telemetry) = match rt.scoped_pointer_telemetry() {
+        Some(scoped) => (
+            if scoped.kind == crate::PointerKind::Touch {
+                crate::runtime::PrimaryPointer::Touch
+            } else {
+                crate::runtime::PrimaryPointer::Hover
+            },
+            scoped,
+        ),
+        None => (
+            crate::runtime::PrimaryPointer::Touch,
+            crate::el::PointerTelemetry::touch(
+                touch.id,
+                fallback_pressure.map(|p| crate::PointerMetrics::new().with_pressure(p)),
+            ),
+        ),
+    };
     let mapped = rt.map_physical_point(app, touch.location.x, touch.location.y);
-    let _dispatched = rt.dispatch_mapped_touch(app, touch.id, phase, mapped, time, pointer);
+    if telemetry.kind != crate::PointerKind::Touch {
+        let _dispatched = rt.dispatch_mapped_phased_pointer(app, phase, mapped, telemetry);
+    } else {
+        let _dispatched = rt.with_pointer_telemetry(telemetry, |rt| {
+            rt.dispatch_mapped_touch(app, touch.id, phase, mapped, time, pointer)
+        });
+    }
 }
 
 /// Hands a winit touch to the runtime, timed on a clock that starts with the first touch.

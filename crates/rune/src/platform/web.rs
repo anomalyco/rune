@@ -29,6 +29,7 @@ mod page;
 mod page_fonts;
 mod pipelines;
 pub(crate) mod platform;
+mod pointer_telemetry;
 mod readback;
 mod recovery;
 mod web_images;

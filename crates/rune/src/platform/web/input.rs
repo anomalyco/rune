@@ -57,8 +57,6 @@ extern "C" {
     fn show_menu(handle: &JsValue, json: &str, x: f32, y: f32, min_width: f32, dark: bool);
     #[wasm_bindgen(js_name = hideMenu)]
     pub(super) fn hide_menu(handle: &JsValue);
-    #[wasm_bindgen(js_name = takeTouchTimestamp)]
-    fn take_touch_timestamp(handle: &JsValue, id: f64) -> f64;
     #[wasm_bindgen(js_name = performanceNow)]
     fn performance_now() -> f64;
     #[wasm_bindgen(js_name = scheduleTouchHoldConfirm)]
@@ -653,7 +651,7 @@ impl Running {
                 return self.app.sync_modifiers(&mut self.input.mods, mods.state());
             }
             WindowEvent::CursorMoved { position, .. } if !self.app.rt().touching() => {
-                let changed = self.app.observe_physical_pointer(position.x, position.y);
+                let changed = super::pointer_telemetry::observe_cursor(&mut self.app, &self.input.handle, position.x, position.y);
                 if !self.app.rt().pointer_locked() {
                     let on = self.app.rt().pointer().is_some() && !self.app.rt().pointer_left();
                     self.cursor.apply(window, if on { self.app.rt().cursor() } else { crate::el::Cursor::Default }, on);
@@ -676,7 +674,9 @@ impl Running {
                     return *state == ElementState::Released && self.app.release_off_plane(mapped_button);
                 };
                 let mods = crate::window::map_mods(self.input.mods);
-                let action = self.app.mouse_button(
+                let action = super::pointer_telemetry::mouse_button(
+                    &mut self.app,
+                    &self.input.handle,
                     crate::input::host_events::MouseButtonInput {
                         x,
                         y,
@@ -761,10 +761,10 @@ impl Running {
             // On a canvas as tall as its content the browser takes vertical pans and cancels the
             // touch; taps and horizontal drags stay Rune's.
             WindowEvent::Touch(touch) => {
-                let ts_ms = take_touch_timestamp(&self.input.handle, touch.id as f64);
+                let (ts_ms, telemetry) = super::pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, self.app.rt().zoom());
                 let event_time = super::web_math::web_touch_event_time(self.app.rt().now_clock(), ts_ms, performance_now());
                 let ended_in_menu = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_in_menu();
-                self.app.touch_at(touch, event_time);
+                self.app.touch_at_with(touch, event_time, telemetry);
                 self.sync_touch_hold();
                 // A tap is a user activation: links, the clipboard and focus act before the handler
                 // returns. Lifting the finger after a long press opened a menu leaves DOM focus in

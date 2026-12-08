@@ -7322,3 +7322,105 @@ test('middle-click autoscroll suppresses Linux primary-selection paste, prevents
     }
 });
 
+test('takePointerTelemetry and takeTouchTelemetry capture W3C Pointer Events Level 3 pen, mouse, and touch fields', () => {
+    const { win, canvas, h } = setup();
+    const out = new Float64Array(10);
+    try {
+        assert.equal(bridge.takePointerTelemetry(h, false, out), false);
+        assert.ok(Number.isNaN(out[0]));
+
+        // Pen pointerdown with full telemetry + barrel button (buttons bit 1 = 2).
+        win.dispatchEvent({
+            type: 'pointerdown',
+            target: canvas,
+            pointerType: 'pen',
+            pointerId: 14,
+            pressure: 0.625,
+            tiltX: 22,
+            tiltY: -15,
+            twist: 135,
+            width: 4,
+            height: 3,
+            tangentialPressure: 0.25,
+            button: 0,
+            buttons: 3,
+            timeStamp: 100,
+        });
+        assert.equal(bridge.takePointerTelemetry(h, false, out), true);
+        assert.equal(out[0], 2); // pen
+        assert.equal(out[1], 14);
+        assert.equal(out[2], 0.625);
+        assert.equal(out[3], 22);
+        assert.equal(out[4], -15);
+        assert.equal(out[5], 135);
+        assert.equal(out[6], 4);
+        assert.equal(out[7], 3);
+        assert.equal(out[8], 0.25);
+        assert.equal(out[9], 2); // barrel
+
+        // Coalesced pen pointermove drains in FIFO order with eraser flag (buttons bit 5 = 32).
+        win.dispatchEvent({
+            type: 'pointermove',
+            target: canvas,
+            pointerType: 'pen',
+            pointerId: 14,
+            button: -1,
+            buttons: 32,
+            timeStamp: 120,
+            getCoalescedEvents: () => [
+                { pressure: 0.4, tiltX: 10, tiltY: 5, twist: 10, width: 2, height: 2, tangentialPressure: 0 },
+                { pressure: 0.8, tiltX: 18, tiltY: 9, twist: 20, width: 3, height: 3, tangentialPressure: -0.5 },
+            ],
+        });
+        assert.equal(bridge.takePointerTelemetry(h, true, out), true);
+        assert.equal(out[2], 0.4);
+        assert.ok(Number.isNaN(out[8]), 'zero tangentialPressure omitted');
+        assert.equal(out[9], 1); // eraser
+        assert.equal(bridge.takePointerTelemetry(h, true, out), true);
+        assert.equal(out[2], 0.8);
+        assert.equal(out[8], -0.5);
+        assert.equal(out[9], 1);
+
+        // Mouse reports kind 0 with NaN synthetic pressure and contact size.
+        win.dispatchEvent({
+            type: 'pointerdown',
+            target: canvas,
+            pointerType: 'mouse',
+            pointerId: 1,
+            pressure: 0.5,
+            width: 1,
+            height: 1,
+            button: 0,
+            buttons: 1,
+            timeStamp: 150,
+        });
+        assert.equal(bridge.takePointerTelemetry(h, false, out), true);
+        assert.equal(out[0], 0);
+        assert.equal(out[1], 1);
+        assert.ok(Number.isNaN(out[2]));
+        assert.ok(Number.isNaN(out[6]));
+        assert.ok(Number.isNaN(out[7]));
+
+        // Touch telemetry travels alongside timestamp.
+        win.dispatchEvent({
+            type: 'pointerdown',
+            target: canvas,
+            pointerType: 'touch',
+            pointerId: 9,
+            pressure: 0.75,
+            width: 24,
+            height: 20,
+            timeStamp: 50,
+        });
+        const ts = bridge.takeTouchTelemetry(h, 9, out);
+        assert.equal(typeof ts, 'number');
+        assert.equal(out[0], 1);
+        assert.equal(out[1], 9);
+        assert.equal(out[2], 0.75);
+        assert.equal(out[6], 24);
+        assert.equal(out[7], 20);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+

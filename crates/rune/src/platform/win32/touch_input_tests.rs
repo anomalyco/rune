@@ -12,7 +12,10 @@ use winit::event::{DeviceId, Touch, TouchPhase as WinitTouchPhase};
 use super::{
     MessagePointerKind, PromotedSource, SystemTouchMetrics, classify_extra_info,
     classify_win32_message, has_touch_digitizer, is_tablet_posture, is_tablet_setting_change_area,
-    with_current_pointer_for_test,
+    PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
+    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, RawPenInfo, RawTouchInfo, TOUCH_MASK_CONTACTAREA,
+    TOUCH_MASK_PRESSURE, pen_info_to_telemetry, touch_info_to_telemetry,
+    with_current_pen_info_for_test, with_current_pointer_for_test,
 };
 use crate::runtime::PrimaryPointer;
 use crate::{Cx, El, Env, Runtime, col, el, text};
@@ -272,4 +275,129 @@ fn tablet_posture_sync_updates_on_transitions_without_clobbering_live_touch_on_r
     assert!(rt.core_mut().sync_system_tablet_mode(false), "leaving tablet mode dirties view");
     rt.frame(0.0);
     assert!(!seen.get(), "leaving tablet mode switches back to fine controls");
+}
+
+#[test]
+fn pen_and_touch_info_convert_to_sanitized_w3c_telemetry() {
+    let pen = pen_info_to_telemetry(
+        RawPenInfo {
+            pointer_id: 12,
+            pen_flags: PEN_FLAG_BARREL | PEN_FLAG_ERASER,
+            pen_mask: PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+            pressure: 512,
+            rotation: 270,
+            tilt_x: 30,
+            tilt_y: -45,
+        },
+        None,
+    );
+    assert_eq!(pen.kind, crate::PointerKind::Pen);
+    assert_eq!(pen.id, 12);
+    let m = pen.metrics.expect("pen metrics");
+    assert_eq!(m.pressure, Some(0.5));
+    assert_eq!((m.tilt_x, m.tilt_y), (30.0, -45.0));
+    assert_eq!(m.twist, 270.0);
+    assert!(m.barrel);
+    assert!(m.eraser);
+
+    // Inverted flag also sets eraser; unmasked pressure falls back to winit force.
+    let inv = pen_info_to_telemetry(
+        RawPenInfo {
+            pointer_id: 13,
+            pen_flags: PEN_FLAG_INVERTED,
+            pen_mask: 0,
+            pressure: 999,
+            rotation: 120,
+            tilt_x: 40,
+            tilt_y: 40,
+        },
+        Some(0.75),
+    );
+    let im = inv.metrics.expect("inverted pen metrics");
+    assert_eq!(im.pressure, Some(0.75));
+    assert_eq!((im.tilt_x, im.tilt_y, im.twist), (0.0, 0.0, 0.0));
+    assert!(im.eraser && !im.barrel);
+
+    // Touch info scales physical contact area pixels by input_scale.
+    let touch = touch_info_to_telemetry(
+        RawTouchInfo {
+            pointer_id: 4,
+            touch_mask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE,
+            contact_width_px: 48,
+            contact_height_px: 36,
+            pressure: 1024,
+        },
+        None,
+        2.0,
+    );
+    assert_eq!(touch.kind, crate::PointerKind::Touch);
+    assert_eq!(touch.id, 4);
+    let tm = touch.metrics.expect("touch metrics");
+    assert_eq!(tm.pressure, Some(1.0));
+    assert_eq!(tm.contact_size, Some([24.0, 18.0]));
+}
+
+#[test]
+fn win32_pen_routes_through_hover_pointer_with_telemetry_and_no_scroll_pan() {
+    #[derive(Default)]
+    struct S {
+        drags: Vec<(crate::Phase, crate::PointerKind, u64, Option<crate::PointerMetrics>, bool)>,
+    }
+    let mut rt = Runtime::new(
+        S::default(),
+        |_: &S, _: &mut Cx<S>| {
+            col()
+                .size(200.0, 200.0)
+                .child(el().key("pad").size(200.0, 200.0).on_drag(|s: &mut S, d: &mut crate::Drag, _| {
+                    s.drags.push((d.phase, d.pointer_kind(), d.pointer_id(), d.metrics(), d.touch()));
+                }))
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let pen_down = RawPenInfo {
+        pointer_id: 99,
+        pen_flags: PEN_FLAG_BARREL,
+        pen_mask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y | PEN_MASK_ROTATION,
+        pressure: 256,
+        rotation: 45,
+        tilt_x: 15,
+        tilt_y: -20,
+    };
+    let pen_move = RawPenInfo { pressure: 768, tilt_x: 25, ..pen_down };
+    let mk = |phase: WinitTouchPhase, x: f64, y: f64| Touch {
+        device_id: DeviceId::dummy(),
+        phase,
+        location: PhysicalPosition::new(x, y),
+        force: None,
+        id: 99,
+    };
+
+    with_current_pointer_for_test(Some(MessagePointerKind::Pen), || {
+        with_current_pen_info_for_test(Some(pen_down), || {
+            let (core, mut app) = rt.split_mut();
+            crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Started, 40.0, 40.0), 0.0);
+        });
+        with_current_pen_info_for_test(Some(pen_move), || {
+            let (core, mut app) = rt.split_mut();
+            crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Moved, 80.0, 60.0), 0.016);
+        });
+        with_current_pen_info_for_test(Some(pen_move), || {
+            let (core, mut app) = rt.split_mut();
+            crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Ended, 80.0, 60.0), 0.032);
+        });
+    });
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.drags.len(), 3);
+    assert_eq!(rt.state.drags[0].1, crate::PointerKind::Pen);
+    assert_eq!(rt.state.drags[0].2, 99);
+    assert!(!rt.state.drags[0].4, "Win32 PT_PEN must report touch() == false");
+    assert_eq!(rt.state.drags[0].3.unwrap().pressure, Some(0.25));
+    assert_eq!(rt.state.drags[1].3.unwrap().pressure, Some(0.75));
+    assert_eq!(rt.state.drags[1].3.unwrap().tilt_x, 25.0);
+    assert_eq!(rt.state.drags[1].3.unwrap().twist, 45.0);
+    assert!(rt.state.drags[1].3.unwrap().barrel);
 }

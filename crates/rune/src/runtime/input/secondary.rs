@@ -398,7 +398,7 @@ impl RuntimeCore {
         {
             let i = self.tree.find_path(&path, |_| true);
             let point = i.map_or(
-                PointerEvent { x, y, w: 0.0, h: 0.0, window_x: x, window_y: y, pressing: self.pointer.any_button_down(), touch: self.pointer.is_touch_input() },
+                PointerEvent { x, y, w: 0.0, h: 0.0, window_x: x, window_y: y, pressing: self.pointer.any_button_down(), telemetry: self.pointer.current_telemetry() },
                 |i| self.pointer_event(i, x, y),
             );
             let link = i.and_then(|i| self.secondary_link_kind_at(i, x, y));
@@ -542,7 +542,7 @@ impl RuntimeCore {
                 }
                 if let Some(f) = self.tree.nodes[active].handlers.on_secondary_press.clone() {
                     let path = self.tree.nodes[active].path.clone();
-                    let point = self.pointer_event(active, x, y).with_touch(false);
+                    let point = self.pointer_event(active, x, y).with_mouse();
                     log_event!(self, "secondary press {path}");
                     f(app.states(), point, tx);
                     return true;
@@ -565,7 +565,7 @@ impl RuntimeCore {
             let disabled_input = n.input.is_some() && self.node_disabled(index);
             if !disabled_input && let Some(f) = n.handlers.on_secondary_press.clone() {
                 let path = n.path.clone();
-                let point = self.pointer_event(index, x, y).with_touch(false);
+                let point = self.pointer_event(index, x, y).with_mouse();
                 log_event!(self, "secondary press {path}");
                 f(app.states(), point, tx);
                 return true;

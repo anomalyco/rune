@@ -242,8 +242,17 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
     }
 
-    pub(super) fn touch_at(&mut self, touch: &winit::event::Touch, time: f64) {
-        self.driver(|rt, app| crate::window::touch_core_at(rt, app, touch, time));
+    pub(super) fn touch_at_with(
+        &mut self,
+        touch: &winit::event::Touch,
+        time: f64,
+        telemetry: Option<crate::el::PointerTelemetry>,
+    ) {
+        self.driver(|rt, app| {
+            let prev = rt.replace_pointer_telemetry(telemetry);
+            crate::window::touch_core_at(rt, app, touch, time);
+            let _ = rt.replace_pointer_telemetry(prev);
+        });
     }
 
     pub(super) fn confirm_touch_hold(&mut self, attempt: crate::machine::Attempt) -> bool {

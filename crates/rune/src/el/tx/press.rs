@@ -78,7 +78,7 @@ impl Tx {
     /// # let p = rt.state.last.unwrap();
     /// # assert_eq!((p.x, p.y, p.window_x, p.window_y), (30.0, 15.0, 30.0, 15.0));
     /// ```
-    pub fn press_point(&self) -> Option<crate::PointerEvent> { self.press_point }
+    pub fn press_point(&self) -> Option<crate::PointerEvent> { self.press_point.as_deref().copied() }
 
     /// Whether the mouse press that started this gesture brought an inactive window to the front.
     ///

@@ -151,6 +151,7 @@ pub(crate) enum Event {
         x_px: f32,
         y_px: f32,
         time_ms: i64,
+        telemetry: touch::RawAndroidTouchTelemetry,
     },
     /// Activity destroyed.
     Destroy,
@@ -189,7 +190,16 @@ pub(crate) enum Effect {
         x: f32,
         y: f32,
         time_secs: f64,
+        telemetry: crate::el::PointerTelemetry,
     },
+    /// Deliver a stylus/mouse hover move (`ACTION_HOVER_ENTER` / `ACTION_HOVER_MOVE`) in dp.
+    PointerHover {
+        x: f32,
+        y: f32,
+        telemetry: crate::el::PointerTelemetry,
+    },
+    /// Deliver a stylus/mouse hover exit (`ACTION_HOVER_EXIT`).
+    PointerLeave,
     /// Queue `Key::Escape`, run one synchronous zero-dt frame to route it, and feed
     /// [`Event::BackDone`] with whether Rune consumed the key (`Runtime::take_key_consumed`).
     DispatchBack,
@@ -582,17 +592,28 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 }
             }
         }
-        Event::Touch {
-            action,
-            flags,
-            pointer_id,
-            x_px,
-            y_px,
-            time_ms,
-        } => {
+        Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms, telemetry } => {
             let Surface::Attached { scale, .. } = state.surface else {
                 return effects;
             };
+            let id = touch::pointer_id_to_u64(pointer_id);
+            let telemetry = touch::raw_telemetry_to_pointer(id, telemetry, scale);
+            if let Some(hover) = touch::action_to_hover(action) {
+                if telemetry.kind == crate::PointerKind::Touch {
+                    return effects;
+                }
+                match hover {
+                    touch::HoverAction::Move => {
+                        let Some((x, y)) = touch::px_to_dp_point(x_px, y_px, scale) else {
+                            return effects;
+                        };
+                        effects.push(Effect::PointerHover { x, y, telemetry });
+                    }
+                    touch::HoverAction::Exit => effects.push(Effect::PointerLeave),
+                }
+                request_frame(state, &mut effects);
+                return effects;
+            }
             let Some(phase) = touch::action_to_phase(action, flags) else {
                 return effects;
             };
@@ -600,11 +621,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 return effects;
             };
             effects.push(Effect::Touch {
-                id: touch::pointer_id_to_u64(pointer_id),
+                id,
                 phase,
                 x,
                 y,
                 time_secs: touch::event_time_ms_to_secs(time_ms),
+                telemetry,
             });
             request_frame(state, &mut effects);
         }

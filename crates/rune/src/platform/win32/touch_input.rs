@@ -186,27 +186,240 @@ fn wm_setting_change_area(lparam: LPARAM) -> Option<String> {
     Some(String::from_utf16_lossy(slice))
 }
 
-fn query_pointer_type(pointer_id: u32) -> Option<POINTER_INPUT_TYPE> {
+/// Win32 `POINTER_PEN_INFO::penFlags` bitmask constants (`winuser.h`).
+pub(crate) const PEN_FLAG_BARREL: u32 = 0x0001;
+pub(crate) const PEN_FLAG_INVERTED: u32 = 0x0002;
+pub(crate) const PEN_FLAG_ERASER: u32 = 0x0004;
+
+/// Win32 `POINTER_PEN_INFO::penMask` validity bitmask constants (`winuser.h`).
+pub(crate) const PEN_MASK_PRESSURE: u32 = 0x0001;
+pub(crate) const PEN_MASK_ROTATION: u32 = 0x0002;
+pub(crate) const PEN_MASK_TILT_X: u32 = 0x0004;
+pub(crate) const PEN_MASK_TILT_Y: u32 = 0x0008;
+
+/// Win32 `POINTER_TOUCH_INFO::touchMask` validity bitmask constants (`winuser.h`).
+pub(crate) const TOUCH_MASK_CONTACTAREA: u32 = 0x0001;
+pub(crate) const TOUCH_MASK_PRESSURE: u32 = 0x0004;
+
+/// Maximum raw `pressure` value reported by Win32 `POINTER_PEN_INFO` and `POINTER_TOUCH_INFO`.
+const WIN32_MAX_PRESSURE: f32 = 1024.0;
+
+/// Pure-data projection of Win32 `POINTER_PEN_INFO` for unit-testable telemetry conversion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RawPenInfo {
+    pub pointer_id: u32,
+    pub pen_flags: u32,
+    pub pen_mask: u32,
+    pub pressure: u32,
+    pub rotation: u32,
+    pub tilt_x: i32,
+    pub tilt_y: i32,
+}
+
+/// Pure-data projection of Win32 `POINTER_TOUCH_INFO` for unit-testable telemetry conversion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RawTouchInfo {
+    pub pointer_id: u32,
+    pub touch_mask: u32,
+    pub contact_width_px: i32,
+    pub contact_height_px: i32,
+    pub pressure: u32,
+}
+
+/// Converts a Win32 [`RawPenInfo`] sample (plus optional winit fallback pressure) into
+/// [`crate::el::PointerTelemetry`] with [`crate::PointerKind::Pen`].
+pub(crate) fn pen_info_to_telemetry(
+    info: RawPenInfo,
+    fallback_pressure: Option<f32>,
+) -> crate::el::PointerTelemetry {
+    let mut metrics = crate::PointerMetrics::new()
+        .with_barrel((info.pen_flags & PEN_FLAG_BARREL) != 0)
+        .with_eraser((info.pen_flags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0);
+    if (info.pen_mask & PEN_MASK_PRESSURE) != 0 {
+        metrics = metrics.with_pressure(info.pressure as f32 / WIN32_MAX_PRESSURE);
+    } else if let Some(p) = fallback_pressure {
+        metrics = metrics.with_pressure(p);
+    }
+    let tx = if (info.pen_mask & PEN_MASK_TILT_X) != 0 { info.tilt_x as f32 } else { 0.0 };
+    let ty = if (info.pen_mask & PEN_MASK_TILT_Y) != 0 { info.tilt_y as f32 } else { 0.0 };
+    metrics = metrics.with_tilt(tx, ty);
+    if (info.pen_mask & PEN_MASK_ROTATION) != 0 {
+        metrics = metrics.with_twist(info.rotation as f32);
+    }
+    crate::el::PointerTelemetry::pen(u64::from(info.pointer_id), Some(metrics)).sanitized()
+}
+
+/// Converts a Win32 [`RawTouchInfo`] sample (plus optional winit fallback pressure) into
+/// [`crate::el::PointerTelemetry`] with [`crate::PointerKind::Touch`], converting physical
+/// `rcContact` pixels into logical view points via `input_scale`.
+pub(crate) fn touch_info_to_telemetry(
+    info: RawTouchInfo,
+    fallback_pressure: Option<f32>,
+    input_scale: f32,
+) -> crate::el::PointerTelemetry {
+    let mut metrics = crate::PointerMetrics::new();
+    if (info.touch_mask & TOUCH_MASK_PRESSURE) != 0 {
+        metrics = metrics.with_pressure(info.pressure as f32 / WIN32_MAX_PRESSURE);
+    } else if let Some(p) = fallback_pressure {
+        metrics = metrics.with_pressure(p);
+    }
+    if (info.touch_mask & TOUCH_MASK_CONTACTAREA) != 0
+        && info.contact_width_px > 0
+        && info.contact_height_px > 0
+    {
+        metrics = metrics
+            .with_contact_size(info.contact_width_px as f32, info.contact_height_px as f32)
+            .div_contact_size(input_scale);
+    }
+    let metrics = (!metrics.is_empty()).then_some(metrics);
+    crate::el::PointerTelemetry::touch(u64::from(info.pointer_id), metrics).sanitized()
+}
+
+fn load_user32_proc(name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    const USER32: [u16; 11] = [
+        b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16,
+        b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    // SAFETY: `user32.dll` is already loaded in every Win32 GUI process and `name` is NUL-terminated.
+    unsafe {
+        let m = GetModuleHandleW(USER32.as_ptr());
+        if m.is_null() { return None; }
+        GetProcAddress(m, name.as_ptr().cast())
+    }
+}
+
+fn query_pointer_type(pointer_id: u32) -> Option<POINTER_INPUT_TYPE> {
     type GetPointerTypeFn = unsafe extern "system" fn(u32, *mut POINTER_INPUT_TYPE) -> i32;
     static FN: OnceLock<Option<GetPointerTypeFn>> = OnceLock::new();
     let f = (*FN.get_or_init(|| {
-        const USER32: [u16; 11] = [
-            b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16,
-            b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ];
-        // SAFETY: `user32.dll` is already loaded in every Win32 GUI process; `GetPointerType`
-        // has signature `BOOL GetPointerType(UINT32 pointerId, POINTER_INPUT_TYPE *pointerType)`.
-        unsafe {
-            let m = GetModuleHandleW(USER32.as_ptr());
-            if m.is_null() { return None; }
-            GetProcAddress(m, c"GetPointerType".as_ptr().cast())
-                .map(|p| std::mem::transmute::<_, GetPointerTypeFn>(p))
-        }
+        // SAFETY: `GetPointerType` has signature `BOOL GetPointerType(UINT32, POINTER_INPUT_TYPE *)`.
+        load_user32_proc(c"GetPointerType").map(|p| unsafe { std::mem::transmute::<_, GetPointerTypeFn>(p) })
     }))?;
     let mut kind: POINTER_INPUT_TYPE = 0;
     // SAFETY: `kind` is a valid, aligned local out-parameter.
     (unsafe { f(pointer_id, &mut kind) } != 0).then_some(kind)
+}
+
+fn query_pointer_pen_info(pointer_id: u32) -> Option<RawPenInfo> {
+    use windows_sys::Win32::UI::Input::Pointer::POINTER_PEN_INFO;
+    type GetPointerPenInfoFn = unsafe extern "system" fn(u32, *mut POINTER_PEN_INFO) -> i32;
+    static FN: OnceLock<Option<GetPointerPenInfoFn>> = OnceLock::new();
+    let f = (*FN.get_or_init(|| {
+        // SAFETY: `GetPointerPenInfo` has signature `BOOL GetPointerPenInfo(UINT32, POINTER_PEN_INFO *)`.
+        load_user32_proc(c"GetPointerPenInfo").map(|p| unsafe { std::mem::transmute::<_, GetPointerPenInfoFn>(p) })
+    }))?;
+    let mut info = POINTER_PEN_INFO::default();
+    // SAFETY: `info` is a valid, aligned, zero-initialized out-parameter.
+    if unsafe { f(pointer_id, &mut info) } == 0 {
+        return None;
+    }
+    Some(RawPenInfo {
+        pointer_id,
+        pen_flags: info.penFlags,
+        pen_mask: info.penMask,
+        pressure: info.pressure,
+        rotation: info.rotation,
+        tilt_x: info.tiltX,
+        tilt_y: info.tiltY,
+    })
+}
+
+fn query_pointer_touch_info(pointer_id: u32) -> Option<RawTouchInfo> {
+    use windows_sys::Win32::UI::Input::Pointer::POINTER_TOUCH_INFO;
+    type GetPointerTouchInfoFn = unsafe extern "system" fn(u32, *mut POINTER_TOUCH_INFO) -> i32;
+    static FN: OnceLock<Option<GetPointerTouchInfoFn>> = OnceLock::new();
+    let f = (*FN.get_or_init(|| {
+        // SAFETY: `GetPointerTouchInfo` has signature `BOOL GetPointerTouchInfo(UINT32, POINTER_TOUCH_INFO *)`.
+        load_user32_proc(c"GetPointerTouchInfo").map(|p| unsafe { std::mem::transmute::<_, GetPointerTouchInfoFn>(p) })
+    }))?;
+    let mut info = POINTER_TOUCH_INFO::default();
+    // SAFETY: `info` is a valid, aligned, zero-initialized out-parameter.
+    if unsafe { f(pointer_id, &mut info) } == 0 {
+        return None;
+    }
+    Some(RawTouchInfo {
+        pointer_id,
+        touch_mask: info.touchMask,
+        contact_width_px: info.rcContact.right.saturating_sub(info.rcContact.left),
+        contact_height_px: info.rcContact.bottom.saturating_sub(info.rcContact.top),
+        pressure: info.pressure,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PEN_INFO: Cell<Option<RawPenInfo>> = const { Cell::new(None) };
+    static TEST_TOUCH_INFO: Cell<Option<RawTouchInfo>> = const { Cell::new(None) };
+}
+
+/// Resolves the [`PrimaryPointer`] and [`crate::el::PointerTelemetry`] for a `WindowEvent::Touch`
+/// currently being dispatched on Windows, querying `GetPointerPenInfo` / `GetPointerTouchInfo`
+/// when inside a `WM_POINTER*` message and falling back to winit's `Touch::force`.
+pub(crate) fn current_touch_telemetry(
+    touch_id: u64,
+    fallback_pressure: Option<f32>,
+    input_scale: f32,
+) -> (PrimaryPointer, crate::el::PointerTelemetry) {
+    let primary = current_primary_pointer();
+    let pid = touch_id as u32;
+    let telemetry = match CURRENT_POINTER.get() {
+        Some(MessagePointerKind::Pen) => {
+            #[cfg(test)]
+            let info = TEST_PEN_INFO.get().or_else(|| query_pointer_pen_info(pid));
+            #[cfg(not(test))]
+            let info = query_pointer_pen_info(pid);
+            match info {
+                Some(raw) => pen_info_to_telemetry(raw, fallback_pressure),
+                None => {
+                    let metrics = fallback_pressure.map(|p| crate::PointerMetrics::new().with_pressure(p));
+                    crate::el::PointerTelemetry::pen(touch_id, metrics).sanitized()
+                }
+            }
+        }
+        Some(MessagePointerKind::Hover) => crate::el::PointerTelemetry::mouse_with_id(touch_id),
+        Some(MessagePointerKind::Touch) | None => {
+            #[cfg(test)]
+            let info = TEST_TOUCH_INFO.get().or_else(|| {
+                CURRENT_POINTER.get().and_then(|_| query_pointer_touch_info(pid))
+            });
+            #[cfg(not(test))]
+            let info = CURRENT_POINTER.get().and_then(|_| query_pointer_touch_info(pid));
+            match info {
+                Some(raw) => touch_info_to_telemetry(raw, fallback_pressure, input_scale),
+                None => {
+                    let metrics = fallback_pressure.map(|p| crate::PointerMetrics::new().with_pressure(p));
+                    crate::el::PointerTelemetry::touch(touch_id, metrics).sanitized()
+                }
+            }
+        }
+    };
+    (primary, telemetry)
+}
+
+/// Resolves optional pen telemetry for a legacy Win32 mouse message promoted from a stylus
+/// (`MI_WP_SIGNATURE` without touch bit 7), returning `None` for ordinary mice and touchpads.
+#[inline]
+pub(crate) fn current_promoted_telemetry() -> Option<crate::el::PointerTelemetry> {
+    (current_promoted_source() == PromotedSource::Pen)
+        .then(|| crate::el::PointerTelemetry::pen(0, None))
+}
+
+#[cfg(test)]
+pub(crate) fn with_current_pen_info_for_test<R>(info: Option<RawPenInfo>, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_PEN_INFO.replace(info);
+    let out = f();
+    TEST_PEN_INFO.set(prev);
+    out
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_current_touch_info_for_test<R>(info: Option<RawTouchInfo>, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_TOUCH_INFO.replace(info);
+    let out = f();
+    TEST_TOUCH_INFO.set(prev);
+    out
 }
 
 /// Resolves the [`PrimaryPointer`] for a `WindowEvent::Touch` currently being dispatched on Windows.

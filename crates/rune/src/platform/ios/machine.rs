@@ -242,6 +242,7 @@ pub(crate) enum Event {
         x: f32,
         y: f32,
         time_secs: f64,
+        telemetry: touch::RawUiTouchTelemetry,
     },
     /// Hardware keyboard press began (`pressesBegan:withEvent:`).
     KeyDown(RawUiKey),
@@ -290,6 +291,7 @@ pub(crate) enum Effect {
         x: f32,
         y: f32,
         time_secs: f64,
+        telemetry: crate::el::PointerTelemetry,
     },
     StartDisplayLink,
     StopDisplayLink,
@@ -336,14 +338,9 @@ fn ensure_link_stopped(state: &mut State, effects: &mut Effects<Effect>) {
 }
 
 fn cancel_active_touches(state: &mut State, effects: &mut Effects<Effect>) {
-    for id in state.touches.cancel_all() {
-        effects.push(Effect::Touch {
-            id,
-            phase: TouchPhase::Cancelled,
-            x: 0.0,
-            y: 0.0,
-            time_secs: 0.0,
-        });
+    for (id, kind) in state.touches.cancel_all_with_kind() {
+        let telemetry = crate::el::PointerTelemetry { kind, id, metrics: None };
+        effects.push(Effect::Touch { id, phase: TouchPhase::Cancelled, x: 0.0, y: 0.0, time_secs: 0.0, telemetry });
     }
 }
 
@@ -639,32 +636,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 ensure_link_running(state, &mut effects);
             }
         }
-        Event::Touch {
-            id,
-            raw_phase,
-            x,
-            y,
-            time_secs,
-        } => {
-            if !matches!(state.surface, Surface::Attached { .. }) {
-                return effects;
-            }
-            let Some(phase) = touch::phase_from_raw(raw_phase) else {
-                return effects;
-            };
-            let Some((x, y)) = touch::sanitize_point(x, y) else {
-                return effects;
-            };
-            if !state.touches.record(id, phase) {
-                return effects;
-            }
-            effects.push(Effect::Touch {
-                id,
-                phase,
-                x,
-                y,
-                time_secs: touch::sanitize_timestamp(time_secs),
-            });
+        Event::Touch { id, raw_phase, x, y, time_secs, telemetry } => {
+            if !matches!(state.surface, Surface::Attached { .. }) { return effects; }
+            let Some(phase) = touch::phase_from_raw(raw_phase) else { return effects; };
+            let Some((x, y)) = touch::sanitize_point(x, y) else { return effects; };
+            let telemetry = touch::raw_telemetry_to_pointer(id, telemetry);
+            if !state.touches.record_with_kind(id, telemetry.kind, phase) { return effects; }
+            effects.push(Effect::Touch { id, phase, x, y, time_secs: touch::sanitize_timestamp(time_secs), telemetry });
             ensure_link_running(state, &mut effects);
         }
         Event::KeyDown(raw) => {

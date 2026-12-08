@@ -7,6 +7,8 @@ mod cursor;
 mod drag;
 mod map;
 mod press;
+mod telemetry;
+pub(in crate::runtime) use telemetry::TelemetryState;
 pub(in crate::runtime) mod velocity;
 mod wheel;
 
@@ -27,3 +29,5 @@ mod control_click_presses_tests;
 mod event_time_tests;
 #[cfg(test)]
 mod map_tests;
+#[cfg(test)]
+mod telemetry_tests;

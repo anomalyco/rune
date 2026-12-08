@@ -58,6 +58,7 @@ fn dummy_drag(phase: Phase, x: f32) -> Drag {
         press_mods: Mods::default(),
         velocity: [0.0; 2],
         time: 0.0,
+        telemetry: Default::default(),
     }
 }
 

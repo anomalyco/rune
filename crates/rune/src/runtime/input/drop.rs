@@ -160,7 +160,7 @@ struct HoverCtx<'a> {
 
 fn set_tx_drag(tx: &mut Tx, id: Option<FileDragId>, point: Option<PointerEvent>, paths: Option<Rc<[PathBuf]>>, meta: DragMeta, op: Option<DragOperation>) {
     tx.drag_id = id;
-    tx.drop_point = point;
+    tx.drop_point = point.map(Box::new);
     tx.drag_paths = paths;
     tx.drag_mods = meta.mods;
     tx.drag_operations = meta.allowed;
@@ -556,7 +556,7 @@ impl RuntimeCore {
     fn drop_point(&self, path: &str, at: Option<(f32, f32)>) -> Option<PointerEvent> {
         let (x, y) = at?;
         let i = self.live_index(path)?;
-        Some(self.pointer_event(i, x, y).with_touch(false))
+        Some(self.pointer_event(i, x, y).with_mouse())
     }
 
     fn evaluate_target_feedback(&self, states: crate::states::StatesRef<'_>, target: Option<&Target>, id: FileDragId, paths: &[PathBuf], at: Option<(f32, f32)>, meta: DragMeta) -> DropFeedback {

@@ -381,6 +381,7 @@ impl RuntimeCore {
             press_mods,
             velocity,
             time,
+            telemetry: self.pointer.current_telemetry_with_touch(touch),
         }
     }
 
@@ -641,7 +642,7 @@ impl RuntimeCore {
         };
         log_event!(self, "long press {path}");
         one.touch_tap = point.touch();
-        one.press_point = Some(point);
+        one.press_point = Some(Box::new(point));
         f(app.states(), point, one);
         true
     }

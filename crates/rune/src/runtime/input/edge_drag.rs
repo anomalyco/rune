@@ -133,6 +133,7 @@ impl RuntimeCore {
             press_mods,
             velocity,
             time,
+            telemetry: self.pointer.current_telemetry_with_touch(true),
         }
     }
 

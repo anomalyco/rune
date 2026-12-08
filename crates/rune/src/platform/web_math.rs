@@ -9,6 +9,7 @@ pub(crate) mod gpu_recovery;
 pub(crate) mod handover_machine;
 pub(crate) mod islands;
 pub(crate) mod platform_events;
+pub(crate) mod pointer_telemetry;
 pub(crate) mod startup;
 pub(crate) mod viewport_keyboard;
 

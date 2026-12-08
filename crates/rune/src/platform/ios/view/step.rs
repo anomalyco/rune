@@ -398,13 +398,14 @@ unsafe fn run_event(
                     x,
                     y,
                     time_secs,
+                    telemetry,
                 } => {
                     let now = crate::time::now();
                     let media_now = pacing::current_media_time();
                     let arrived = pacing::touch_instant(now, media_now, time_secs);
                     crate::input::time::record_last(now);
                     let _input = crate::input::time::scope(Some(arrived));
-                    inner.app.touch(id, phase, x, y, time_secs);
+                    inner.app.touch(id, phase, x, y, time_secs, telemetry);
                 }
                 Effect::StartDisplayLink => {
                     // SAFETY: main-thread display-link control.

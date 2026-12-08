@@ -425,6 +425,7 @@ pub(in crate::runtime) struct PointerState {
     pub(in crate::runtime) hover_cache: std::cell::RefCell<HoverCache>,
     pub(in crate::runtime) cursor_override: Option<crate::Cursor>,
     pub(in crate::runtime) hook_pointer: Option<(f32, f32)>,
+    pub(in crate::runtime) telemetry: super::pointer::TelemetryState,
 }
 
 impl PointerState {
@@ -479,6 +480,7 @@ impl PointerState {
             hover_cache: std::cell::RefCell::new(HoverCache::default()),
             cursor_override: None,
             hook_pointer: None,
+            telemetry: Default::default(),
         }
     }
 

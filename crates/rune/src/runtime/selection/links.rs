@@ -687,7 +687,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].text.as_ref().is_none_or(|t| t.cold.on_link_secondary.is_none()) { return false; }
         let Some((_, r)) = self.link_boxes_for(i, k, self.drawn_box(i)).into_iter().next() else { return false };
         let path = self.tree.nodes[i].path.clone();
-        let point = self.pointer_event(i, r[0], r[3]).with_touch(false);
+        let point = self.pointer_event(i, r[0], r[3]).with_mouse();
         self.secondary_press_link(app, &path, k, point, tx)
     }
 
