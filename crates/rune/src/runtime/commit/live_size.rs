@@ -617,6 +617,7 @@ impl RuntimeCore {
             window_backdrop_supported: self.host.window_backdrop_supported,
             renderer_kind: self.host.renderer_kind,
             caption: None,
+            caption_dark: false,
             server_resize_edges: None,
             system_accent: self.host.system_accent,
             system_contrast: self.host.system_contrast,

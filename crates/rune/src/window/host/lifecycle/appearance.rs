@@ -21,10 +21,13 @@ impl Host {
 
     pub(in crate::window) fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
         self.color_scheme = scheme;
-        self.app.rt_mut().host.set_color_scheme(scheme);
+        let caption_dirty = self.app.rt_mut().set_color_scheme(scheme);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.sync_os_system_dark();
         self.apply_window_color_scheme();
+        if caption_dirty && !self.gpu_loss_failed() && let Some(w) = &self.win {
+            w.request_redraw();
+        }
     }
 
     pub(in crate::window) fn window_theme(&self) -> Option<winit::window::Theme> {
@@ -88,7 +91,11 @@ impl Host {
             self.sync_windows_menu_theme();
         }
         if changed {
-            if self.app.rt().help_tooltip().is_some() && let Some(w) = &self.win {
+            let caption_dirty = self.app.rt_mut().dirty_caption_for_scheme_change();
+            if (caption_dirty || self.app.rt().help_tooltip().is_some())
+                && !self.gpu_loss_failed()
+                && let Some(w) = &self.win
+            {
                 w.request_redraw();
             }
             self.sync_window_backdrop(true);

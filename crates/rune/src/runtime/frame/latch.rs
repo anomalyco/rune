@@ -26,7 +26,13 @@ impl RuntimeCore {
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
             || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
-            || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode());
+            || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode())
+            || (self.host.titlebar.caption.is_some()
+                && one.cold().and_then(|cold| cold.color_scheme).is_some_and(|scheme| {
+                    let app = crate::window::app_color_scheme();
+                    let next = self.host.theme_override.unwrap_or_else(|| scheme.effective_for_window(app)).is_dark(self.env.system_dark);
+                    next != self.caption_dark_with_app(app)
+                }));
         let minimize = if ordered {
             let asked = one.cold().and_then(|cold| cold.minimize_order);
             self.run_pick_reads(app, &mut one);
@@ -293,7 +299,7 @@ impl RuntimeCore {
         if tx.take_cold(|cold| &mut cold.recover_panic) { self.recover_panic_at(self.now_clock()); }
         if let Some(mode) = tx.pointer_mode_set.take() { self.set_pointer_mode(mode); }
         if let Some(title) = tx.take_cold(|cold| &mut cold.title) { self.host.window_title.set(title); }
-        if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.host.set_color_scheme(scheme); self.host.window_color_scheme = Some(scheme); }
+        if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.set_color_scheme(scheme); self.host.window_color_scheme = Some(scheme); }
         if let Some(backdrop) = tx.take_cold(|cold| &mut cold.window_backdrop) { self.host.window_backdrop_request = Some(backdrop); }
         if let Some(transparent) = tx.take_cold(|cold| &mut cold.window_transparent) { self.host.window_transparent_request = Some(transparent); }
         if let Some(anchor) = tx.take_cold(|cold| &mut cold.resize_anchor) { self.host.resize_anchor = anchor; self.host.window_resize_anchor = Some(anchor); }

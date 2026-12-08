@@ -217,7 +217,7 @@ impl Measurement<'_> {
     fn wrap_root_chrome(&self, root: El, cx: cx::CxCore) -> (El, cx::CxCore) {
         // The Windows caption buttons go over everything the view drew, in a frame around it.
         if let Some(caption) = &self.caption {
-            let symbol = cx.caption_color.unwrap_or(if self.env.system_dark { Color::WHITE } else { Color::BLACK });
+            let symbol = cx.caption_color.unwrap_or(if self.caption_dark { Color::WHITE } else { Color::BLACK });
             // At the height this run sets (`Cx::titlebar_height`, a zoom's), in this commit: the
             // window's frame takes it after, and drawing the old one first would spring the buttons
             // to the new one, at launch and on every zoom step.

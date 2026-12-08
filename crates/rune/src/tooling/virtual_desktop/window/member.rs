@@ -97,7 +97,7 @@ impl Member for Window {
                 #[cfg(not(target_arch = "wasm32"))]
                 WakeEvent::Level(_, on) => self.on_top = on,
                 #[cfg(not(target_arch = "wasm32"))]
-                WakeEvent::ColorScheme(_, scheme) => self.app.rt_mut().host.set_color_scheme(scheme),
+                WakeEvent::ColorScheme(_, scheme) => { self.app.rt_mut().set_color_scheme(scheme); }
                 WakeEvent::ResizeAnchor(_, anchor) => { self.resize_anchor = anchor; self.app.rt_mut().host.set_resize_anchor(anchor); }
                 WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
                 WakeEvent::AspectRatio(_, ratio) => self.aspect_ratio = ratio,
