@@ -42,6 +42,9 @@ mod builtin;
 mod cache;
 #[cfg(test)]
 mod cache_tests;
+mod clear;
+#[cfg(all(test, target_os = "macos"))]
+mod clear_tests;
 mod compute;
 #[cfg(all(test, target_os = "macos"))]
 mod compressed_tests;
@@ -64,6 +67,8 @@ mod errors_tests;
 mod feature_tests;
 mod format;
 mod layout;
+#[cfg(all(test, target_os = "macos"))]
+mod mipmap_tests;
 mod pass;
 mod pipeline;
 mod query;
@@ -127,6 +132,33 @@ pub fn wait_for_event(encoder: &mut wgpu::CommandEncoder, event: &ProtocolObject
 /// if `encoder` isn't this backend's.
 pub fn signal_event_on_finish(encoder: &mut wgpu::CommandEncoder, event: &ProtocolObject<dyn objc2_metal::MTLEvent>, value: u64) -> bool {
     encoder.as_custom::<encode::MetalEncoder>().map(|e| e.signal_on_finish(event, value)).is_some()
+}
+
+/// Generates mip levels `1..texture.mip_level_count()` from mip 0 using Metal's hardware blit
+/// encoder (`-[MTLBlitCommandEncoder generateMipmapsForTexture:]`).
+///
+/// Supports single-sample `2D` (including `2DArray`, `Cube`, and `CubeArray`) and `3D` textures
+/// whose pixel format satisfies [`crate::mipmap::supports_metal_blit_format`] for the device's
+/// enabled features. Returns `Ok(true)` when encoded on Rune's native Metal backend (or when
+/// `mip_level_count <= 1`), `Ok(false)` when neither `encoder` nor `texture` belongs to this
+/// backend, and `Err(MipmapError)` for unsupported formats (including sRGB, integer, compressed,
+/// and depth/stencil), `1D` or multisampled textures, invalid textures, or cross-device handles.
+/// For automatic fallback to linear-space bilinear render passes on `wgpu` and sRGB textures, use
+/// [`crate::MipmapGenerator`] or [`crate::generate_mipmaps`].
+pub fn generate_mipmaps(encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) -> Result<bool, crate::MipmapError> {
+    clear::encode_generate_mipmaps(encoder, texture)
+}
+
+pub(crate) fn check_same_native_device(
+    device: &wgpu::Device,
+    encoder: &wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+) -> Result<bool, crate::MipmapError> {
+    clear::check_same_native_device(device, encoder, texture)
+}
+
+pub(crate) fn texture_is_valid(texture: &wgpu::Texture) -> bool {
+    clear::texture_is_valid(texture)
 }
 
 /// A texture over `raw`, made on `raw_device`'s device and matching `desc`, which `owner` keeps valid.

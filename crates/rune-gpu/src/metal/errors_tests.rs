@@ -43,14 +43,12 @@ fn the_uncaptured_error_handler_hears_unsupported_calls_and_shader_errors() {
     let (device, queue) = gpu();
     let heard = Arc::new(Mutex::new(Vec::new()));
     device.on_uncaptured_error(Arc::new({ let heard = Arc::clone(&heard); move |e: wgpu::Error| heard.lock().unwrap().push(e.to_string()) }));
-    let texture = target(&device);
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.clear_texture(&texture, &Default::default());
-    queue.submit([encoder.finish()]);
+    let (texture, args) = (target(&device), indirect_args(&device));
+    draw(&device, &queue, &texture, |pass| pass.draw_indirect(&args, 0));
     let _broken = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("broken"), source: wgpu::ShaderSource::Wgsl("fn (".into()) });
     let heard = heard.lock().unwrap();
     assert_eq!(heard.len(), 2, "{heard:?}");
-    assert!(heard[0].contains("CommandEncoder::clear_texture"), "{}", heard[0]);
+    assert!(heard[0].contains("indirect draws"), "{}", heard[0]);
 }
 
 #[test]

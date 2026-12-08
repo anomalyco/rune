@@ -63,6 +63,8 @@ pub(crate) struct Shared {
     shared_textures: AtomicBool,
     /// Active per-device color render target limit (`<= 8` on `Apple2+`/`Mac2`/`Metal3`, `<= 4` on `Apple1`).
     pub(super) max_color_attachments: usize,
+    /// Features enabled when this device was requested (used by blit mipgen capability checks).
+    pub(super) device_features: wgpu::Features,
     pub(super) state: Mutex<State>,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
@@ -391,6 +393,7 @@ pub(super) fn new(
         builtin_disabled: AtomicBool::new(false),
         shared_textures,
         max_color_attachments: max_color_attachments as usize,
+        device_features: desc.required_features,
         state: Mutex::new(State::default()),
         buffers: Arc::default(),
         bind_groups: Arc::default(),
@@ -488,8 +491,8 @@ impl DeviceInterface for MetalDevice {
             zero_shared_texture(&raw);
         } else if raw.is_lazy() {
             // Single-aspect 2D Private RENDER_ATTACHMENT textures clear lazily via render passes.
-        } else if raw.format.is_combined_depth_stencil_format()
-            && desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        } else if raw.format.is_depth_stencil_format()
+            && raw.dimension == wgpu::TextureDimension::D2
         {
             let subs = (0..raw.layers).flat_map(|layer| {
                 (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })

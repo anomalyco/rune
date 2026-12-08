@@ -23,7 +23,8 @@ const ALL_COMPRESSION: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
 const BASELINE: wgpu::Features = wgpu::Features::IMMEDIATES
     .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
     .union(wgpu::Features::DEPTH_CLIP_CONTROL)
-    .union(wgpu::Features::PIPELINE_CACHE);
+    .union(wgpu::Features::PIPELINE_CACHE)
+    .union(wgpu::Features::CLEAR_TEXTURE);
 
 const ALL_SAMPLES: SampleCounts = SampleCounts {
     x2: true,
