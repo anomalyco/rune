@@ -590,6 +590,7 @@ fn reference_wgsl_convert(y_u8: u8, cb_u8: u8, cr_u8: u8, format: Format, color:
     let (kr, kb) = match color.matrix {
         Matrix::Bt601 => (0.299f32, 0.114f32),
         Matrix::Bt709 => (0.2126f32, 0.0722f32),
+        Matrix::Bt2020 => (0.2627f32, 0.0593f32),
     };
     let r = y + 2.0 * (1.0 - kr) * cr;
     let b = y + 2.0 * (1.0 - kb) * cb;
