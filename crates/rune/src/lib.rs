@@ -228,6 +228,8 @@ pub use el::TextHelp;
 pub use el::TextShadow;
 pub use el::TextStroke;
 pub use el::Tx;
+#[cfg(feature = "test-support")]
+pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use el::VirtualItems;
 pub use el::WakeKey;
 pub use el::anchor_rect;

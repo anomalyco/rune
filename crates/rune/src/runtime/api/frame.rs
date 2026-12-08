@@ -128,6 +128,33 @@ impl<S: 'static> Runtime<S> {
         }
     }
 
+    /// The unscaled logical clock `poll` receives and handlers read via
+    /// [`Tx::clock`](crate::Tx::clock), in seconds (the sum of every [`Self::frame`]'s `dt`).
+    #[inline(always)]
+    pub fn clock(&self) -> f64 { self.core().clock }
+
+    /// Time from [`Self::clock`] until the next wake `poll` or motion asked for, rounded to
+    /// nanoseconds but at least one nanosecond while a finite deadline is still ahead, and zero
+    /// once it is due; `None` while nothing asked (or when the deadline is non-finite). A headless
+    /// [`Self::frame`] runs `poll` at every wake inside its step, so a test can step past several
+    /// at once.
+    #[inline(always)]
+    pub fn next_wake(&self) -> Option<std::time::Duration> {
+        let deadline = self.wake_deadline()?;
+        if !deadline.is_finite() {
+            return None;
+        }
+        let left = deadline - self.clock();
+        if !left.is_finite() {
+            return None;
+        }
+        if left <= 0.0 {
+            return Some(std::time::Duration::ZERO);
+        }
+        let wait = std::time::Duration::try_from_secs_f64(left).unwrap_or(std::time::Duration::MAX);
+        Some(wait.max(std::time::Duration::from_nanos(1)))
+    }
+
     /// The native window or overlay's frame counts; `None` headless.
     #[inline(always)]
     pub fn surface_stats(&self) -> Option<crate::SurfaceStats> { self.core().surface_stats() }
