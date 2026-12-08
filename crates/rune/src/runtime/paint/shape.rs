@@ -26,9 +26,11 @@ pub(in crate::runtime) enum RectSnap {
 }
 
 /// Instances for a vector shape whose origin sits at `origin` (device px), with `k` device px per
-/// coordinate unit on each axis and `k_px` device px per point for stroke widths and corner radii.
-/// When `direct_turn` is `Some((angle, pivot))`, geometry and gradients rotate clockwise by
-/// `angle` radians about `pivot` (device px) directly without opening an offscreen layer.
+/// coordinate unit on each axis, `k_px` device px per point for filled-rect corner radii, and
+/// `stroke_k_px` device px per point for stroke widths (equals `s` under
+/// `El::non_scaling_strokes`, else `k_px`). When `direct_turn` is `Some((angle, pivot))`,
+/// geometry and gradients rotate clockwise by `angle` radians about `pivot` (device px) directly
+/// without opening an offscreen layer.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn push_shape(
     out: &mut Vec<Instance>,
@@ -36,6 +38,7 @@ pub(in crate::runtime) fn push_shape(
     origin: [f32; 2],
     k: [f32; 2],
     k_px: f32,
+    stroke_k_px: f32,
     rect_snap: RectSnap,
     direct_turn: Option<(f32, [f32; 2])>,
     opacity: f32,
@@ -75,7 +78,7 @@ pub(in crate::runtime) fn push_shape(
                 if fill[3] <= 0.0005 {
                     continue;
                 }
-                let hw = width * k_px * 0.5;
+                let hw = width * stroke_k_px * 0.5;
                 let raw_pad = hw.max(0.5) + 1.0;
                 let pad = if quantize && raw_pad < 131_072.0 { (raw_pad * 64.0).ceil() / 64.0 } else { raw_pad };
                 let n = points.len();

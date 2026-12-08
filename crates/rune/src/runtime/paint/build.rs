@@ -257,23 +257,19 @@ impl RuntimeCore {
                 store, n.id, p.phase, own_loop_scaling, scale_settling, state_scale_end,
                 p_scale_target.unwrap_or(static_k), loop_scale, presence_scales, prop_scale_anim, p.transform.scale.x,
             );
-            let scale_motion = pinh.scale_motion.max(
-                if !has_live_scale && (scale_animating || scale_settling) {
-                    ScaleMotion::Moving
-                } else if has_live_scale && (scale_settling || scale_animating) {
-                    ScaleMotion::Live
-                } else {
-                    ScaleMotion::Still
-                });
-            // Scale about this node's centre where its ancestors' scales put it, so a scaled child
-            // of a scaled parent stays in place.
-            let sc = pinh.scale * own_sc;
-            let p_scale_tracked = !has_live_scale && pinh.scale_motion != ScaleMotion::Live && (p_scale_target.is_some() || pinh.scale_tracked());
-            let scale_target = if p_scale_tracked {
-                pcold.scale_target * own_sc_rest * p_scale_target.unwrap_or(static_k)
+            let raw_motion = pinh.scale_motion.max(if !has_live_scale && (scale_animating || scale_settling) {
+                ScaleMotion::Moving
+            } else if has_live_scale && (scale_settling || scale_animating) {
+                ScaleMotion::Live
             } else {
-                sc
-            };
+                ScaleMotion::Still
+            });
+            let (screen_text, own_sc, sc, scale_motion) = pose::resolve_screen_text_scale(
+                n, n.vis.resolve_screen_units(pcold.screen_units), is_flight, pinh.scale, own_sc, raw_motion,
+            );
+            let scale_lands_at_one = screen_text || scale_lands_at_one;
+            let p_scale_tracked = !screen_text && !has_live_scale && pinh.scale_motion != ScaleMotion::Live && (p_scale_target.is_some() || pinh.scale_tracked());
+            let scale_target = if p_scale_tracked { pcold.scale_target * own_sc_rest * p_scale_target.unwrap_or(static_k) } else { sc };
             let press_target = if has_press_offset {
                 [store.target(n.id, P_PRESS_OX).unwrap_or(0.0), store.target(n.id, P_PRESS_OY).unwrap_or(0.0)]
             } else {
@@ -374,13 +370,13 @@ impl RuntimeCore {
             });
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
-            let opens_snap_layer = (own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled);
+            let opens_snap_layer = !screen_text && ((own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled));
             let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
             let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
             let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
             let frac_rest_edges = if snaps && !steps { pose::frac_rest_edges(&self.scene, n, base_edges, raw_edges, size_frac) } else { None };
             let pos_gliding = snaps && (rest.is_some() || press_gliding || frac_rest_edges.is_some());
-            let gliding = pos_gliding || (snaps && !unscaled);
+            let gliding = pos_gliding || (!screen_text && snaps && !unscaled);
             let mut self_origin_state = if n.above.is_some() || is_flight || self.paint.self_origin_delta.is_empty() {
                 ([0.0; 2], [0.0; 2])
             } else {
@@ -784,7 +780,7 @@ impl RuntimeCore {
                 can_snap, gliding, steps, snap_disabled, opens_snap_layer, snap_layer, snap_rest,
                 off_d_rest, un_snapped_offset, direct_shape_turn, clip, fade, fade_origin, rounded,
                 hit_clip, hit_fade, hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
-                group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
+                group, hover_owner, group_hidden, pressed, press_to, press_k: if screen_text { 1.0 } else { press_k }, press_anchor,
                 hit_press_off, press_off_by, anchor, anchor_to,
                 exact_anchor: sp.has_exact_anchor.then_some([sp.exact_anchor_y, sp.exact_anchor_to_y]), blur, m, visible, isolate,
                 in_cache, open_cache, skip_paint, is_flight, raised, own_scale_moving,

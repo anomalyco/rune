@@ -527,8 +527,10 @@ impl RuntimeCore {
             let (mut clip, mut fade, mut fade_origin, mut rounded) =
                 (pinh.paint_clip, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);
 
-            let own_sc = p.transform.scale.x * n.static_scale;
-            let sc = pinh.scale * own_sc;
+            let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
+            let (_, own_sc, sc, _) = pose::resolve_screen_text_scale(
+                n, screen_units, false, pinh.scale, p.transform.scale.x * n.static_scale, ScaleMotion::Still,
+            );
             let pivot = match n.vis.origin {
                 Some([ox, oy]) => [p.rect.x + ox * p.rect.w, p.rect.y + oy * p.rect.h],
                 None => [p.anchor.x, p.anchor.y],
@@ -652,7 +654,7 @@ impl RuntimeCore {
             let full_clip = intersect(hit_clip, clip);
             let mut next_cold = pcold;
             (next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (hit_fade, hit_origin, fade, fade_origin);
-            (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur) = (rounded, anchor, anchor_to, blur);
+            (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.screen_units) = (rounded, anchor, anchor_to, blur, screen_units);
             let cold_idx = self.paint.store_inh_cold(if is_root { 0 } else { parent_cold }, next_cold);
             self.paint.inh_scratch[i] = Inh {
                 opacity: effective_opacity, paint_opacity: o, hit_opacity: 0.0, scale: sc,

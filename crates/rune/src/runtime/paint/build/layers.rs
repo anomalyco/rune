@@ -310,6 +310,10 @@ impl RuntimeCore {
             layers, active_cache,
         } = node;
         let n = &self.tree.nodes[i];
+        let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
+        if let Some(ac) = active_cache.as_mut() {
+            ac.has_screen_units |= screen_units.any();
+        }
         if allow_cache && n.vis_flags.cache() && self.paint.cache_live_scratch[i]
             && let Some(entry) = self.paint.node_caches.get_mut(&n.id)
         {
@@ -329,7 +333,7 @@ impl RuntimeCore {
                 entry.phase = RasterPhase::Live;
                 entry.scale = ScaleSettle::Still(target * s);
                 committed_scale_moving = true;
-            } else if let Some(frame) = entry.committed_scale(sc * s, now) {
+            } else if !entry.has_screen_units && !screen_units.any() && let Some(frame) = entry.committed_scale(sc * s, now) {
                 committed_scale_moving = true;
                 self.paint.scale_frame = Some(frame);
             }
@@ -343,12 +347,21 @@ impl RuntimeCore {
             let eff_scale = sc * s;
             let est_bounds = if let Some(entry) = self.paint.node_caches.get(&n.id) {
                 let k = eff_scale / entry.raster_scale.max(1e-4);
-                [
+                let mut eb = [
                     r[0] + entry.rel_bounds[0] * k,
                     r[1] + entry.rel_bounds[1] * k,
                     r[0] + entry.rel_bounds[2] * k,
                     r[1] + entry.rel_bounds[3] * k,
-                ]
+                ];
+                if (entry.has_screen_units || screen_units.any()) && (eff_scale - entry.raster_scale).abs() > 1e-4 {
+                    let px = (1.0 - k).max(0.0) * (entry.rel_bounds[2] - entry.rel_bounds[0]) * 0.5;
+                    let py = (1.0 - k).max(0.0) * (entry.rel_bounds[3] - entry.rel_bounds[1]) * 0.5;
+                    eb[0] = eb[0].min(r[0] + entry.rel_bounds[0]) - px;
+                    eb[1] = eb[1].min(r[1] + entry.rel_bounds[1]) - py;
+                    eb[2] = eb[2].max(r[0] + entry.rel_bounds[2]) + px;
+                    eb[3] = eb[3].max(r[1] + entry.rel_bounds[3]) + py;
+                }
+                eb
             } else {
                 let sh = n.vis.shadows.iter().enumerate().fold(0.0f32, |m, (k, sh)| {
                     let sh = self.shadow_at(n.id, k, sh);
@@ -579,6 +592,7 @@ impl RuntimeCore {
                     h.write_u32(pinh.group.to_bits());
                     h.write_u32(pcold.brightness.to_bits());
                     h.write_u32(pcold.pressed.to_bits());
+                    h.write_u8(u8::from(screen_units.non_scaling_strokes) | (u8::from(screen_units.screen_text) << 1));
                     if let Some(c) = pcold.press_to {
                         h.write_u8(1);
                         for ch in [c.r, c.g, c.b, c.a] {
@@ -592,8 +606,9 @@ impl RuntimeCore {
                 let (scale, pass, frame) =
                     if let Some(entry) = self.paint.node_caches.get(&node_id) {
                         let is_resident = self.text.atlas.resident_caches.get(&node_id.0) == Some(&entry.signature);
+                        let allow_scale_elide = !entry.has_screen_units && !screen_units.any();
                         entry.open(eff_scale, s, self.settled, now, self.commit.commit_gen(), is_resident,
-                            scale_motion, paint_hash, || self.paint.cache_check_scratch[i], glyph_count)
+                            scale_motion, allow_scale_elide, paint_hash, || self.paint.cache_check_scratch[i], glyph_count)
                     } else {
                         (ScaleSettle::Still(eff_scale), RasterPass::Paint { glyph_start: glyph_count }, None)
                     };
@@ -619,6 +634,7 @@ impl RuntimeCore {
                     windows_material_start: self.paint.windows_material_draws.len(),
                     paint_hash,
                     pass,
+                    has_screen_units: screen_units.any(),
                 });
             }
         }

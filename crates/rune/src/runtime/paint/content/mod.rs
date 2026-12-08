@@ -32,6 +32,8 @@ pub(in crate::runtime) struct LeafBox {
     pub snaps: bool,
     pub radii: [f32; 4],
     pub sc: f32,
+    /// Keep vector shape stroke widths at window scale `s` instead of `sc * s`.
+    pub non_scaling_strokes: bool,
     pub o: f32,
     pub draw: f32,
     pub clip: [f32; 4],
