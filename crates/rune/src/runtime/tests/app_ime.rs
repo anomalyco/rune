@@ -596,7 +596,7 @@ fn mouse_down_in_same_app_ime_editor_commits_preedit_before_press_and_sets_reset
             .size(240.0, 120.0)
             .focusable(true)
             .press_on_down()
-            .on_press(|s: &mut Terminal, _| s.log.push("press".into()))
+            .on_press(|s: &mut Terminal| s.log.push("press".into()))
             .child(el().key("caret").absolute(20.0, 20.0).size(2.0, 18.0).ime_cursor())
     }
     let mut rt = Runtime::new(Terminal::default(), term_view, (240.0, 120.0), Env::new(true, 1.0));
@@ -703,7 +703,7 @@ fn right_click_middle_click_and_preserve_focus_finish_app_and_field_compositions
             el().key("keep")
                 .size(120.0, 36.0)
                 .preserve_focus_on_press(true)
-                .on_press(|s: &mut Page, _| s.keep_clicks += 1),
+                .on_press(|s: &mut Page| s.keep_clicks += 1),
             el().key("editor")
                 .size(200.0, 60.0)
                 .hit()
