@@ -684,6 +684,16 @@ impl Windows {
         );
     }
 
+    /// Delivers an OS clipboard change notification to every live host's
+    /// `App::on_clipboard_change` hook.
+    pub(super) fn clipboard_change(&mut self, event_loop: &ActiveEventLoop) {
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.clipboard_change_hook(event_loop);
+            }
+        }
+    }
+
     /// The app was reopened: every `on_reopen` hook runs, then, unless one handled it or the
     /// app is an accessory, the default brings back a window when none shows (`reopen::target`).
     pub(super) fn reopen(&mut self, event_loop: &ActiveEventLoop) {

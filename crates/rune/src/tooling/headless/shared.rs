@@ -99,6 +99,7 @@ impl HostedWindow {
             keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
+            on_clipboard_change: None,
             on_open_url: None,
             on_open_files: None,
             on_services: Default::default(),

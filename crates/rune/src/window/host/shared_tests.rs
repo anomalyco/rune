@@ -243,6 +243,7 @@ fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_sh
         keep_visible_during_quit_cleanup: false,
         on_reopen: None,
         on_power: None,
+        on_clipboard_change: None,
         on_open_args: None,
         on_spotlight_open: None, on_services: Default::default(),
         on_geometry: None,

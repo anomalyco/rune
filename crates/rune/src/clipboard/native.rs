@@ -487,7 +487,12 @@ impl Backend for arboard::Clipboard {
     fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
         is_plain_text_mime(mime).then(|| self.primary_text().map(String::into_bytes)).flatten()
     }
-    fn revision(&self) -> Option<u64> { revision() }
+    fn revision(&self) -> Option<u64> {
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        { None }
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+        { revision() }
+    }
     fn clear(&mut self) -> Result<(), String> { arboard::Clipboard::clear(self).map_err(|e| e.to_string()) }
 }
 
@@ -618,7 +623,8 @@ pub(super) fn revision() -> Option<u64> {
     { return Some(unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() } as u64); }
     #[cfg(target_os = "android")]
     { return crate::platform::android::clipboard_revision(); }
-    // Linux has no portable generation counter; compare the current text.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    { return super::watch::linux_revision(); }
     #[allow(unreachable_code)]
     None
 }

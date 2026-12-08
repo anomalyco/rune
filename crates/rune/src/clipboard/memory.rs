@@ -3,13 +3,48 @@
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
+use super::watch::{Callback, ClipboardSubscription, fan_out};
 use super::{Backend, ClipboardContent, ClipboardOffer, ClipboardWrite, Core, Purpose, Reply, Request, lock};
 
 /// An in-memory clipboard for tests, shared by its clones and by every runtime given it with
 /// `Runtime::use_clipboard`. It behaves like the OS clipboard, synchronously.
 #[derive(Clone)]
 pub struct MemoryClipboard(pub(super) Arc<Mutex<Memory>>);
-pub(super) struct Memory { core: Core, board: Board }
+pub(super) struct Memory {
+    core: Core,
+    board: Board,
+    next_sub_id: u64,
+    subscribers: Vec<(u64, Callback)>,
+    notifying: bool,
+    pending_notify: bool,
+}
+impl Memory {
+    /// Marks a notification pending when `board.revision` moved since `before` and subscribers
+    /// exist. Returns `true` when the caller owns draining notifications (`notifying: false -> true`),
+    /// preventing synchronous re-entrancy when a callback reads/ticks or writes this clipboard.
+    fn arm_notify(&mut self, before: u64) -> bool {
+        if self.board.revision == before || self.subscribers.is_empty() {
+            return false;
+        }
+        self.pending_notify = true;
+        if self.notifying {
+            return false;
+        }
+        self.notifying = true;
+        true
+    }
+}
+struct NotifyGuard<'a> {
+    mutex: &'a Mutex<Memory>,
+    disarmed: bool,
+}
+impl Drop for NotifyGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            lock(self.mutex).notifying = false;
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Board {
     pub(super) content: Option<ClipboardContent>,
@@ -20,12 +55,25 @@ pub(super) struct Board {
 }
 
 pub fn memory() -> MemoryClipboard {
-    MemoryClipboard(Arc::new(Mutex::new(Memory { core: Core::default(), board: Board::default() })))
+    MemoryClipboard(Arc::new(Mutex::new(Memory {
+        core: Core::default(),
+        board: Board::default(),
+        next_sub_id: 1,
+        subscribers: Vec::new(),
+        notifying: false,
+        pending_notify: false,
+    })))
 }
 impl MemoryClipboard {
-    pub fn text(&self) -> Option<Zeroizing<String>> { self.content().filter(ClipboardContent::has_plain).map(|mut c| Zeroizing::new(std::mem::take(&mut c.text.0))) }
+    pub fn text(&self) -> Option<Zeroizing<String>> {
+        self.content()
+            .filter(ClipboardContent::has_plain)
+            .map(|mut c| Zeroizing::new(std::mem::take(&mut c.text.0)))
+    }
     /// Every form on the clipboard, as written: pastes from it are sanitised, this isn't.
-    pub fn content(&self) -> Option<ClipboardContent> { self.ticked(|_, board| board.content.clone()) }
+    pub fn content(&self) -> Option<ClipboardContent> {
+        self.ticked(|_, board| board.content.clone())
+    }
     /// Current monotonic revision counter, incremented on every write, clear, or secret expiry.
     ///
     /// Starts at `0` on a fresh [`memory()`] clipboard and advances by `1` for each change.
@@ -38,27 +86,68 @@ impl MemoryClipboard {
     /// board.set_text("hello");
     /// assert_eq!(board.revision(), 1);
     /// ```
-    pub fn revision(&self) -> u64 { self.ticked(|_, board| board.revision) }
+    pub fn revision(&self) -> u64 {
+        self.ticked(|_, board| board.revision)
+    }
+    /// Subscribes to revision-advancing changes on this in-memory clipboard.
+    ///
+    /// Fires synchronously outside the internal lock after any write, clear, external
+    /// [`set_text`](Self::set_text) / [`set_content`](Self::set_content) /
+    /// [`set_offer`](Self::set_offer), or secret expiry that advances [`revision`](Self::revision).
+    /// Failed writes and idempotent clears do not trigger callbacks. Dropping the returned
+    /// [`ClipboardSubscription`] unregisters the listener immediately (even from inside the
+    /// callback itself).
+    #[must_use = "dropping the subscription stops watching clipboard changes"]
+    pub fn on_changed(&self, f: impl Fn() + Send + Sync + 'static) -> ClipboardSubscription {
+        let cb: Callback = Arc::new(f);
+        let id = {
+            let mut m = lock(&self.0);
+            let id = m.next_sub_id;
+            m.next_sub_id = m.next_sub_id.wrapping_add(1);
+            m.subscribers.push((id, cb));
+            id
+        };
+        let state = Arc::clone(&self.0);
+        ClipboardSubscription::new(move || {
+            lock(&state).subscribers.retain(|(entry_id, _)| *entry_id != id);
+        })
+    }
     /// Changes the clipboard as another app would.
-    pub fn set_text(&self, text: &str) { self.set_content(ClipboardContent::new(text)); }
+    pub fn set_text(&self, text: &str) {
+        self.set_content(ClipboardContent::new(text));
+    }
     /// Puts several forms on the clipboard as another app would, e.g. HTML from a browser or
     /// RTF alone from a word processor.
     pub fn set_content(&self, content: ClipboardContent) {
-        let mut m = lock(&self.0);
-        let Memory { core, board } = &mut *m;
-        board.offer = None;
-        board.content = Some(content);
-        board.revision += 1;
-        core.tick(board);
+        let should_flush = {
+            let mut m = lock(&self.0);
+            let before = m.board.revision;
+            let Memory { core, board, .. } = &mut *m;
+            board.offer = None;
+            board.content = Some(content);
+            board.revision += 1;
+            core.tick(board);
+            m.arm_notify(before)
+        };
+        if should_flush {
+            self.flush_notifications();
+        }
     }
     /// Sets a multi-format offer on the memory clipboard as another app would.
     pub fn set_offer(&self, offer: ClipboardOffer) {
-        let mut m = lock(&self.0);
-        let Memory { core, board } = &mut *m;
-        board.content = Some(offer.to_content());
-        board.offer = Some(offer);
-        board.revision += 1;
-        core.tick(board);
+        let should_flush = {
+            let mut m = lock(&self.0);
+            let before = m.board.revision;
+            let Memory { core, board, .. } = &mut *m;
+            board.content = Some(offer.to_content());
+            board.offer = Some(offer);
+            board.revision += 1;
+            core.tick(board);
+            m.arm_notify(before)
+        };
+        if should_flush {
+            self.flush_notifications();
+        }
     }
     /// Sets the Linux PRIMARY selection text on this memory clipboard as another app would.
     pub fn set_primary_text(&self, text: &str) {
@@ -71,28 +160,76 @@ impl MemoryClipboard {
         m.board.primary_offer = (!offer.is_empty()).then_some(offer);
     }
     /// Plain text currently held on this memory clipboard's Linux PRIMARY selection.
-    pub fn primary_text(&self) -> Option<String> { self.ticked(|_, board| board.primary_text()) }
+    pub fn primary_text(&self) -> Option<String> {
+        self.ticked(|_, board| board.primary_text())
+    }
     /// Raw bytes for `mime` on this memory clipboard's Linux PRIMARY selection.
-    pub fn read_primary_format(&self, mime: &str) -> Option<Vec<u8>> { self.ticked(|_, board| board.read_primary_format(mime)) }
+    pub fn read_primary_format(&self, mime: &str) -> Option<Vec<u8>> {
+        self.ticked(|_, board| board.read_primary_format(mime))
+    }
     /// MIME formats currently advertised on this memory clipboard.
-    pub fn available_formats(&self) -> Vec<String> { self.ticked(|_, board| board.available_formats()) }
+    pub fn available_formats(&self) -> Vec<String> {
+        self.ticked(|_, board| board.available_formats())
+    }
     /// Raw bytes for `mime` on this memory clipboard, evaluating lazy providers if present.
-    pub fn read_format(&self, mime: &str) -> Option<Vec<u8>> { self.ticked(|_, board| board.read_format(mime)) }
+    pub fn read_format(&self, mime: &str) -> Option<Vec<u8>> {
+        self.ticked(|_, board| board.read_format(mime))
+    }
     /// Makes later writes fail with `error`, or succeed again with `None`.
-    pub fn fail_writes(&self, error: Option<&str>) { lock(&self.0).board.fail = error.map(Into::into); }
-    pub(super) fn tick(&self) { self.ticked(|_, _| ()) }
-    pub(super) fn answer(&self, purpose: Purpose) -> Option<Reply> { self.ticked(|core, board| core.answer(board, purpose)) }
-    pub(super) fn handle(&self, request: Request) { self.ticked(|core, board| core.handle(board, request)) }
-    /// Lets a held secret expire or notice a change first, as the OS worker does per request.
+    pub fn fail_writes(&self, error: Option<&str>) {
+        lock(&self.0).board.fail = error.map(Into::into);
+    }
+    pub(super) fn tick(&self) {
+        self.ticked(|_, _| ());
+    }
+    pub(super) fn answer(&self, purpose: Purpose) -> Option<Reply> {
+        self.ticked(|core, board| core.answer(board, purpose))
+    }
+    pub(super) fn handle(&self, request: Request) {
+        self.ticked(|core, board| core.handle(board, request));
+    }
+    /// Lets a held secret expire or notice a change first, as the OS worker does per request,
+    /// then notifies active subscribers outside the lock (iteratively, never re-entrantly) if the
+    /// revision changed.
     fn ticked<R>(&self, f: impl FnOnce(&mut Core, &mut Board) -> R) -> R {
-        let mut m = lock(&self.0);
-        let Memory { core, board } = &mut *m;
-        core.tick(board);
-        f(core, board)
+        let (result, should_flush) = {
+            let mut m = lock(&self.0);
+            let before = m.board.revision;
+            let Memory { core, board, .. } = &mut *m;
+            core.tick(board);
+            let result = f(core, board);
+            let should_flush = m.arm_notify(before);
+            (result, should_flush)
+        };
+        if should_flush {
+            self.flush_notifications();
+        }
+        result
+    }
+    /// Drains queued change notifications outside `self.0`'s mutex, one snapshot per iteration, so
+    /// re-entrant reads (including secret expiry) or writes inside a callback serialize without
+    /// recursion or caller-mutex deadlocks.
+    fn flush_notifications(&self) {
+        let mut guard = NotifyGuard { mutex: &self.0, disarmed: false };
+        loop {
+            let cbs = {
+                let mut m = lock(&self.0);
+                if !m.pending_notify {
+                    m.notifying = false;
+                    guard.disarmed = true;
+                    return;
+                }
+                m.pending_notify = false;
+                m.subscribers.iter().map(|(_, cb)| Arc::clone(cb)).collect::<Vec<_>>()
+            };
+            fan_out(&cbs);
+        }
     }
 }
 impl std::fmt::Debug for MemoryClipboard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("MemoryClipboard").finish_non_exhaustive() }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryClipboard").finish_non_exhaustive()
+    }
 }
 impl Backend for Board {
     fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {

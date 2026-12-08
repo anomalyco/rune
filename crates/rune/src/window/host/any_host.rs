@@ -200,9 +200,9 @@ impl AnyHost for Host {
         self.in_turn(|h| h.reopen_hook_in_turn(event_loop, has_visible_windows))
     }
     fn has_power_hook(&self) -> bool { !self.life.finished() && self.app.has_power() }
-    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
-        self.in_turn(|h| h.power_hook_in_turn(event_loop, event))
-    }
+    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
+    fn has_clipboard_change_hook(&self) -> bool { !self.life.finished() && self.app.has_clipboard_change() }
+    fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
     fn apply_app_color_scheme(&mut self) { self.sync_app_color_scheme(); }
@@ -463,10 +463,10 @@ impl Host {
         handled.load(Ordering::Relaxed)
     }
 
-    fn power_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
+    fn run_app_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, queue: impl FnOnce(&mut dyn WindowApp) -> bool) {
         if !self.started || self.life.finished() || self.poll_gpu_loss() { return; }
         // As an update, so state changes, Tx wakes/requests, and redraws run in the same turn.
-        if !self.app.queue_on_power(event) { return; }
+        if !queue(&mut *self.app) { return; }
         self.drain(event_loop, false);
         self.publish();
     }

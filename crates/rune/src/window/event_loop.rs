@@ -334,6 +334,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
         power_watch: crate::power::PowerWatch::default(),
+        clipboard_watch: crate::clipboard::watch::ClipboardWatch::default(),
         session_lock: super::session_lock::SessionLockController::default(),
         focus_order: super::app_drag::FocusOrder::default(),
         free_overlay_slots: Vec::new(),

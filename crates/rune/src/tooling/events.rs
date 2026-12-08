@@ -29,6 +29,8 @@ pub(crate) enum Kind {
     Reopen,
     /// A system power or session-lock transition (`App::on_power`).
     Power(crate::PowerEvent),
+    /// An OS clipboard change notification (`App::on_clipboard_change`).
+    ClipboardChange,
     /// A user-initiated close request (`App::on_close_request`).
     CloseRequest,
     /// An OS-initiated application quit request (`App::on_quit_request` /
@@ -145,7 +147,7 @@ pub(crate) fn script_input(
         Kind::PhysicalKey(event, k, base) => core.physical_key_input(app, event.clone(), k.clone(), *base),
         Kind::Prefer(prefs) => prefs.apply_to(core),
         Kind::TextScale(scale) => { core.set_system_text_scale(*scale); }
-        Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Service { .. } | Kind::Menu(_) | Kind::PopupMenu(_)
+        Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Service { .. } | Kind::Menu(_) | Kind::PopupMenu(_)
         | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
     }
     true
@@ -267,6 +269,7 @@ impl Ev {
             Kind::FocusKey { key, ring } => ScriptEvent::FocusKey { key: key.clone(), ring: *ring },
             Kind::Reopen => ScriptEvent::Reopen,
             Kind::Power(event) => ScriptEvent::Power(*event),
+            Kind::ClipboardChange => ScriptEvent::ClipboardChange,
             Kind::CloseRequest => ScriptEvent::CloseRequest,
             Kind::QuitRequest(None) => ScriptEvent::QuitRequest,
             Kind::QuitRequest(Some(reason)) => ScriptEvent::QuitRequestWithReason(*reason),

@@ -475,3 +475,41 @@ fn headless_script_power_events_run_on_power_hook_and_publish_script_events() {
         ],
     );
 }
+
+#[test]
+fn headless_script_clipboard_change_runs_hook_and_publishes_script_event() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = super::headless_run::test_turn();
+    let pid = std::process::id();
+    let script = std::env::temp_dir().join(format!("rune-clip-change-{pid}.json"));
+    let tree = std::env::temp_dir().join(format!("rune-clip-change-tree-{pid}.json"));
+    std::fs::write(
+        &script,
+        r#"[
+            {"t": 0.0, "clipboard_change": true},
+            {"t": 0.04, "clipboard_change": true}
+        ]"#,
+    ).unwrap();
+
+    fn view(count: &u32, _: &mut crate::Cx<u32>) -> crate::El {
+        crate::el().w_full().h_full().child(crate::text(format!("clip:{count}")).key("status"))
+    }
+
+    let spec = crate::AppSpec::new("clip-script", (200.0, 60.0), || 0u32, view);
+    let app = crate::App::new(spec).on_clipboard_change(|count, _| *count += 1);
+    super::headless(app, super::Args {
+        script: Some(script.clone()),
+        tree: Some(tree.clone()),
+        frames: Some(6),
+        fps: 60.0,
+        scale: Some(1.0),
+        ..Default::default()
+    });
+    let dump = std::fs::read_to_string(&tree).unwrap();
+    std::fs::remove_file(&script).ok();
+    std::fs::remove_file(&tree).ok();
+    assert!(dump.contains("clip:2"), "expected both scripted clipboard_change events in tree dump: {dump}");
+    let run = super::headless_run().expect("headless run published");
+    let count = run.events().iter().filter(|e| matches!(e.event, super::ScriptEvent::ClipboardChange)).count();
+    assert_eq!(count, 2);
+}
