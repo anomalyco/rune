@@ -238,6 +238,14 @@ impl LazyInit {
         self.any_uninit.load(Ordering::Acquire)
     }
 
+    #[cfg(all(test, target_os = "macos", feature = "metal-backend"))]
+    pub(crate) fn is_uninit(&self, sub: Subresource) -> bool {
+        if !self.has_uninit() {
+            return false;
+        }
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).is_uninit(sub)
+    }
+
     pub(crate) fn step(&self, event: Event) -> Effects<Effect> {
         if !self.has_uninit() {
             return Effects::none();

@@ -13,7 +13,7 @@ use objc2_foundation::NSRange;
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLResource;
-use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLEvent, MTLLoadAction, MTLOrigin, MTLRegion, MTLRenderPassDescriptor, MTLResourceOptions, MTLSize, MTLStoreAction, MTLTexture};
+use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLEvent, MTLOrigin, MTLRegion, MTLResourceOptions, MTLSize, MTLTexture};
 use rune_core::machine::Effects;
 use objc2::runtime::ProtocolObject;
 use parking_lot::Mutex;
@@ -155,7 +155,7 @@ impl Rec {
         self.cb()
     }
 
-    fn blit(&mut self) -> Option<&ProtocolObject<dyn MTLBlitCommandEncoder>> {
+    pub(super) fn blit(&mut self) -> Option<&ProtocolObject<dyn MTLBlitCommandEncoder>> {
         if !matches!(self.open, Open::Blit(..)) {
             self.cb()?;
             let Open::Buffer(cb) = &self.open else { return None };
@@ -209,7 +209,9 @@ impl MetalEncoder {
         }
     }
 
-    fn with_rec<R>(&self, f: impl FnOnce(&mut Rec) -> R) -> R {
+    pub(super) fn shared_arc(&self) -> Arc<Shared> { self.rec.lock().shared_arc() }
+
+    pub(super) fn with_rec<R>(&self, f: impl FnOnce(&mut Rec) -> R) -> R {
         let (out, dispatch) = {
             let mut rec = self.rec.lock();
             let out = f(&mut rec);
@@ -286,11 +288,11 @@ fn layers(t: &TextureRaw, at: wgpu::Origin3d, size: wgpu::Extent3d) -> impl Iter
 }
 
 /// Bytes of zeros a texture's first clear copies from: the widest row, 16384 texels of 16 bytes.
-const ZEROS: usize = 256 << 10;
+pub(super) const ZEROS: usize = 256 << 10;
 
 /// A buffer of `ZEROS` zeroed bytes, outside the live buffer count.
 #[derive(Debug)]
-pub(super) struct Zeros(Obj<dyn MTLBuffer>);
+pub(super) struct Zeros(pub(super) Obj<dyn MTLBuffer>);
 send_sync!(Zeros);
 
 impl Zeros {
@@ -443,47 +445,13 @@ pub(super) fn clear_subresource(
     mip: u32,
     layer: u32,
 ) -> bool {
-    let Some(raw) = &texture.raw else { return true };
-    let d = MTLRenderPassDescriptor::new();
-    if texture.format.is_depth_stencil_format() {
-        if texture.format.has_depth_aspect() {
-            let depth = d.depthAttachment();
-            depth.setTexture(Some(raw));
-            depth.setLevel(mip as usize);
-            depth.setSlice(layer as usize);
-            depth.setLoadAction(MTLLoadAction::Clear);
-            depth.setClearDepth(0.0);
-            depth.setStoreAction(MTLStoreAction::Store);
-        }
-        if texture.format.has_stencil_aspect() {
-            let stencil = d.stencilAttachment();
-            stencil.setTexture(Some(raw));
-            stencil.setLevel(mip as usize);
-            stencil.setSlice(layer as usize);
-            stencil.setLoadAction(MTLLoadAction::Clear);
-            stencil.setClearStencil(0);
-            stencil.setStoreAction(MTLStoreAction::Store);
-        }
-    } else {
-        // SAFETY: color attachment 0 always exists on a newly created render pass descriptor.
-        let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
-        color.setTexture(Some(raw));
-        color.setLevel(mip as usize);
-        color.setSlice(layer as usize);
-        color.setLoadAction(MTLLoadAction::Clear);
-        color.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
-        color.setStoreAction(MTLStoreAction::Store);
-    }
-    let Some(pass) = shared.clear_encoder(cb, &d) else { return false };
-    #[cfg(debug_assertions)]
-    pass.setLabel(Some(&NSString::from_str("rune metal lazy clear")));
-    pass.endEncoding();
-    true
+    let aspect = crate::texture_clear::ClearAspect::for_format_all(texture.format);
+    super::clear::clear_subresource_aspect(shared, cb, texture, mip, layer, aspect)
 }
 
 /// Executes any lazy-clear effects for `texture` directly on `rec.pass_buffer()` before a copy.
 /// Returns `false` if the command buffer or clear render encoder returned `nil`.
-fn clear_on_encoder(rec: &mut Rec, texture: &Arc<TextureRaw>, effects: Effects<Effect>) -> bool {
+pub(super) fn clear_on_encoder(rec: &mut Rec, texture: &Arc<TextureRaw>, effects: Effects<Effect>) -> bool {
     if effects.is_empty() { return true }
     let shared = rec.shared_arc();
     let Some(cb) = rec.pass_buffer() else { return false };
@@ -712,8 +680,8 @@ impl CommandEncoderInterface for MetalEncoder {
         });
         DispatchCommandBuffer::custom(MetalCommandBuffer(Mutex::new(recorded)))
     }
-    fn clear_texture(&self, _: &DispatchTexture, _: &wgpu::ImageSubresourceRange) {
-        super::unsupported_call!(self.rec.lock().shared_arc(), "CommandEncoder::clear_texture")
+    fn clear_texture(&self, target: &DispatchTexture, range: &wgpu::ImageSubresourceRange) {
+        super::clear::encode_clear_texture(self, target, range);
     }
     fn clear_buffer(&self, target: &DispatchBuffer, offset: wgpu::BufferAddress, size: Option<wgpu::BufferAddress>) {
         let target = buffer(target);

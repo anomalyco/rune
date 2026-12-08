@@ -462,7 +462,7 @@ fn device_texture(
     let mut usage = MTLTextureUsage::Unknown;
     if desc.usage.intersects(U::TEXTURE_BINDING | U::STORAGE_BINDING) { usage |= MTLTextureUsage::ShaderRead; }
     if desc.usage.contains(U::STORAGE_BINDING) { usage |= MTLTextureUsage::ShaderWrite; }
-    if desc.usage.contains(U::RENDER_ATTACHMENT) { usage |= MTLTextureUsage::RenderTarget; }
+    if desc.usage.contains(U::RENDER_ATTACHMENT) || desc.format.is_depth_stencil_format() { usage |= MTLTextureUsage::RenderTarget; }
     if desc.view_formats.iter().any(|f| *f != desc.format) || desc.format.is_combined_depth_stencil_format() {
         usage |= MTLTextureUsage::PixelFormatView;
     }

@@ -23,6 +23,7 @@ pub mod limits;
 pub mod memory;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub mod metal;
+pub mod mipmap;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod msl_version;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -36,10 +37,13 @@ mod shared_texture;
 pub mod springs;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod surface_hdr;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod texture_clear;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
 pub use memory::GpuMemoryPolicy;
+pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
 
 /// Opt-in environment switch for GPU-less test hosts (such as a headless Linux container without
 /// Vulkan): when set to `"1"`, `"true"`, `"TRUE"`, or `"yes"`, GPU test helpers skip with one
