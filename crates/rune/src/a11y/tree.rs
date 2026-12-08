@@ -360,6 +360,7 @@ impl RuntimeCore {
         last.commits != self.commit.commits
             || last.live_texts != self.frame.live_text_gen
             || last.announced != self.host.announcement.said()
+            || self.host.announcement.has_queued()
             || last.focus != self.a11y_focus_hash()
             || last.caret_sel != self.a11y_caret_sel_hash()
     }
@@ -377,6 +378,9 @@ impl RuntimeCore {
     /// since the last one. `None` before the first frame has laid anything out.
     pub(crate) fn a11y_update(&mut self) -> Option<TreeUpdate> {
         if self.host.a11y().is_none() || self.a11y_view_changed() || self.paint.drawn.len() != self.tree.nodes.len() || self.tree.nodes.is_empty() { return None; }
+        if !self.host.a11y().is_some_and(|t| t.held) {
+            self.host.announcement.advance_if_delivered();
+        }
         let stamp = self.a11y_stamp();
         let tree = self.host.a11y()?;
         if !tree.full && !tree.held && tree.stamp.as_ref() == Some(&stamp) { return None; }
@@ -415,7 +419,14 @@ impl RuntimeCore {
                     kept_boxes.push(box_id);
                 }
             }
-            if hold { self.commit.dirty = true; }
+            if hold {
+                self.commit.dirty = true;
+            } else {
+                self.host.announcement.mark_delivered();
+                if self.host.announcement.has_queued() {
+                    self.schedule_wakes([std::time::Duration::ZERO]);
+                }
+            }
             let tree = self.host.a11y_mut()?;
             tree.stamp = Some(stamp);
             tree.full = false;

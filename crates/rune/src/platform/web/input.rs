@@ -238,18 +238,15 @@ impl Running {
             self.input.document,
         );
         self.run_a11y_schedule(event);
-        let rt = self.app.rt();
         // An app's focus, for a reader: the browser's focus stays on the canvas or its text field.
-        if !self.input.document && let Some(focus) = rt.web_a11y_focus(&mut self.input.a11y) {
+        if !self.input.document && let Some(focus) = self.app.rt().web_a11y_focus(&mut self.input.a11y) {
             focus_a11y(&self.input.handle, focus);
         }
         // `Tx::announce`: the page's own live regions say it, as the native tree's announcer does.
-        if rt.host.announcement.said() != self.input.announced {
-            self.input.announced = rt.host.announcement.said();
-            if let Some((words, how)) = rt.host.announcement.words() {
-                announce_a11y(&self.input.handle, &words, how == crate::LiveRegion::Assertive);
-            }
+        for (words, how) in self.app.rt_mut().host.announcement.drain_pending_for_cursor(&mut self.input.announced) {
+            announce_a11y(&self.input.handle, &words, how == crate::LiveRegion::Assertive);
         }
+        let rt = self.app.rt();
         if self.input.document {
             let page = (rt.page_height().ceil(), rt.has_focus());
             if self.input.page != Some(page) {

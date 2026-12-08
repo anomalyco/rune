@@ -303,7 +303,13 @@ impl RuntimeCore {
 
         if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
         if let Some(edited) = tx.take_cold(|cold| &mut cold.document_edited) { self.host.document_edited.set(edited); }
-        if let Some((text, how)) = tx.take_cold(|cold| &mut cold.announce) { self.host.announcement.say(text, how); }
+        let announcements = tx.take_cold(|cold| &mut cold.announcements);
+        if !announcements.is_empty() {
+            let a11y_active = self.host.a11y().is_some();
+            for (text, how) in announcements {
+                self.host.announcement.say(text, how, a11y_active);
+            }
+        }
         let haptics = tx.take_cold(|cold| &mut cold.haptics);
         if !haptics.is_empty() {
             let now = self.now_clock();
