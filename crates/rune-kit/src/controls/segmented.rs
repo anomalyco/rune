@@ -4,7 +4,7 @@
 use rune::{El, Icon, TextStyle, Tx, el, icon, row, text};
 
 use super::actions::{compose_help, format_shortcut};
-use crate::{Acts, Kit, State, headless};
+use crate::{Acts, Kit, ScrollOverflow, State, headless};
 
 /// How wide the control is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +91,7 @@ pub struct SegmentedControl {
     states: Vec<State>,
     segments: Vec<Segment>,
     as_tabs: bool,
+    scrolls: Option<bool>,
     pick: Option<Pick>,
     label: Option<String>,
 }
@@ -107,6 +108,7 @@ impl SegmentedControl {
             states: Vec::new(),
             segments: Vec::new(),
             as_tabs: false,
+            scrolls: None,
             pick: None,
             label: None,
         }
@@ -151,6 +153,7 @@ impl SegmentedControl {
             states: Vec::new(),
             segments,
             as_tabs: false,
+            scrolls: None,
             pick: None,
             label: None,
         }
@@ -412,6 +415,12 @@ impl SegmentedControl {
         self.as_tabs = true;
         self
     }
+    /// Scroll overflowing segments sideways with [`ScrollOverflow`] edge chevrons (viewport keyed
+    /// `segments`). Defaults to `true` for [`Self::as_tabs`] with [`Self::fit`], `false` otherwise.
+    pub fn scrolls(mut self, on: bool) -> Self {
+        self.scrolls = Some(on);
+        self
+    }
     pub fn on_pick<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static) -> Self {
         self.pick = Some(Box::new(move |i, acts: &mut Acts| {
             let f = f.clone();
@@ -531,6 +540,16 @@ impl SegmentedControl {
     }
 
     pub fn build(self, k: &Kit) -> El {
+        let scrolls = self.scrolls.unwrap_or(self.as_tabs && self.width == Width::Fit);
+        if !scrolls {
+            return groove(self.control(k), k);
+        }
+        let radius = k.segmented_metrics().radius;
+        let viewport = row().scroll_x().clip_rounded(radius).child(self.control(k));
+        groove(ScrollOverflow::new("segments", viewport).fill(k.c.layer_01).build(k).shrink().min_w(0.0).clip_rounded(radius), k)
+    }
+
+    fn control(self, k: &Kit) -> El {
         let r = self.resolve(k);
         let rw = self.resolve_width(k, &r);
         let sized = match rw {
@@ -545,18 +564,7 @@ impl SegmentedControl {
         let count = self.labels.len();
         let n = count.max(1);
         let font = r.font;
-        let mut root = row()
-            .h(height)
-            .center_y()
-            .radius(radius)
-            .fill(c.layer_01)
-            .padding(inset)
-            .gap(gap)
-            .box_shadow(rune::Shadow {
-                spread: 0.5,
-                color: c.border_base,
-                ..Default::default()
-            });
+        let mut root = row().h(height).center_y().padding(inset).gap(gap);
         let group_label = self.label;
         // Keep the existing flex-row + absolute-indicator path for non-icon-only fixed-point
         // controls so default `SegmentedControl::new` behaviour stays unchanged.
@@ -743,6 +751,12 @@ impl SegmentedControl {
         }
         segmented.build()
     }
+}
+
+fn groove(e: El, k: &Kit) -> El {
+    e.radius(k.segmented_metrics().radius)
+        .fill(k.c.layer_01)
+        .box_shadow(rune::Shadow { spread: 0.5, color: k.c.border_base, ..Default::default() })
 }
 
 #[cfg(test)]

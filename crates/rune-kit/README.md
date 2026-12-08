@@ -51,9 +51,10 @@ See rustdoc on each builder and `examples/kit-gallery` for every option and scen
 - **Controls & indicators:** `Button` (10 variants × 5 `ControlSize`s, optional `.rolling(key)`
   and inline `.shortcut(..)`), `IconButton`, `Link` (standalone inline `role("link")` with
   `LinkVariant`, `LinkUnderline`, icons, `href`, and `on_press`), `Switch` (compact, standard, `.flat()`),
-  `SegmentedControl` (icons, badges, `.as_tabs()`), `Checkbox`, `RadioGroup`/`RadioItem`,
-  `Slider`, `RangeSlider`, `ColorPicker`, `TimeField`, `DateTimeField`, `TabStrip` (with `TabGroup` drag reorder
-  and tear-out), `LineChart`, `BarChart`, `Badge`, `Keybind`, `Divider`, `Card`, `Callout`
+  `SegmentedControl` (icons, badges, `.as_tabs()`, `.scrolls(..)`), `Checkbox`, `RadioGroup`/`RadioItem`,
+  `Slider`, `RangeSlider`, `ColorPicker`, `TimeField`, `DateTimeField`, `TabStrip` (with `TabGroup` drag reorder,
+  tear-out, and `TabStrip::title_floor` at large text), `ScrollOverflow` (edge chevrons that page a sideways
+  scroll viewport), `LineChart`, `BarChart`, `Badge`, `Keybind`, `Divider`, `Card`, `Callout`
   (semantic `Info`/`Warning`/`Danger`/`Success`/`Neutral` banners), `Accordion`,
   `Collapsible`, `Spinner`, `Loader`, `Progress`, `ProgressCircle`, `Skeleton`, and `ScrollBarStyle`
   (`.scroll_bar(&k)`, `.scroll_bars_xy(&k)`, `windows` preset, and `row_pitch` with zero view
