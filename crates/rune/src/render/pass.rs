@@ -2,6 +2,61 @@
 //! ends, its target is copied into a pooled texture, and a new pass re-opens with `LoadOp::Load`.
 use super::*;
 
+/// Consecutive prepared frames an unused pooled backdrop copy or blur pyramid stays warm before
+/// automatic reclamation (~0.5 s at 120 Hz, 1 s at 60 Hz) during continuous drawing.
+pub(super) const BACKDROP_IDLE_FRAMES: u32 = 60;
+
+/// Explicit idle-release state machine for pooled backdrop copies and the backdrop-blur pyramid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum BackdropRetention {
+    /// Used by the most recently prepared frame.
+    #[default]
+    Active,
+    /// Not read by the last `idle_frames` consecutive prepared frames.
+    IdleCounting { idle_frames: u32 },
+}
+
+/// Events driving [`BackdropRetention`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackdropRetentionEvent {
+    Used,
+    Unused,
+}
+
+/// Effect returned by [`BackdropRetention::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackdropRetentionEffect {
+    Keep,
+    Release,
+}
+
+impl BackdropRetention {
+    /// Advances retention by one prepared frame and tells the caller whether to keep or drop the
+    /// GPU texture(s).
+    pub(super) fn step(&mut self, event: BackdropRetentionEvent) -> BackdropRetentionEffect {
+        match (*self, event) {
+            (_, BackdropRetentionEvent::Used) => {
+                *self = Self::Active;
+                BackdropRetentionEffect::Keep
+            }
+            (Self::Active, BackdropRetentionEvent::Unused) => {
+                *self = Self::IdleCounting { idle_frames: 1 };
+                BackdropRetentionEffect::Keep
+            }
+            (Self::IdleCounting { idle_frames }, BackdropRetentionEvent::Unused) => {
+                let next = idle_frames.saturating_add(1);
+                if next >= BACKDROP_IDLE_FRAMES {
+                    *self = Self::Active;
+                    BackdropRetentionEffect::Release
+                } else {
+                    *self = Self::IdleCounting { idle_frames: next };
+                    BackdropRetentionEffect::Keep
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Backdrop {
     pub(super) format: wgpu::TextureFormat,
     pub(super) texture: wgpu::Texture,
@@ -9,6 +64,8 @@ pub(super) struct Backdrop {
     /// Where its first texel sits in the window, in device pixels: `[0, 0]` for a copy of the
     /// whole target, the corner of the frame's blurred regions for one that holds only those.
     pub(super) origin: [u32; 2],
+    /// Tracks whether this format's backdrop copy was needed on recent frames.
+    pub(super) retention: BackdropRetention,
 }
 
 /// A backdrop that holds only blurred regions is sized in these steps, so a region that grows or
@@ -369,6 +426,7 @@ impl Renderer {
             && [b.texture.width(), b.texture.height()] == size
         {
             b.origin = origin;
+            let _ = b.retention.step(BackdropRetentionEvent::Used);
             return;
         }
         let (width, height) = (size[0].max(1), size[1].max(1));
@@ -384,10 +442,11 @@ impl Renderer {
         });
         let view = texture.create_view(&Default::default());
         if let Some(blur) = &mut self.backdrop_blur { blur.bind_backdrop(device, format, &view); }
+        let entry = Backdrop { format, texture, view, origin, retention: BackdropRetention::Active };
         if let Some(b) = self.backdrops.iter_mut().find(|b| b.format == format) {
-            *b = Backdrop { format, texture, view, origin };
+            *b = entry;
         } else {
-            self.backdrops.push(Backdrop { format, texture, view, origin });
+            self.backdrops.push(entry);
         }
     }
 }

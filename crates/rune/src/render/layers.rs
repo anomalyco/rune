@@ -428,7 +428,7 @@ impl Renderer {
             t.composite_parent = parent_identity;
         }
         if self.layers.targets.iter().any(Option::is_some) {
-            self.add_format(device, FORMAT);
+            self.add_layer_target_format(device, FORMAT);
             self.add_layer_format(device, self.format);
             for index in 0..self.extra.len() { self.add_layer_format(device, self.extra[index].0); }
         }
@@ -556,13 +556,12 @@ impl Renderer {
                     if l.blur > 0.0 {
                         let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
                         if t.blur.is_none() {
-                            t.blur = Some(pipeline.scratch(device, &t.texture));
+                            t.blur = Some(pipeline.scratch(device, &t.texture, [rect[2], rect[3]], l.blur));
                             self.layers.allocations += 1;
                         }
-                        if t.blur.as_mut().unwrap().prepare(device, pipeline, staging,
-                            [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter) {
-                            self.layers.allocations += 1;
-                        }
+                        self.layers.allocations += u64::from(t.blur.as_mut().unwrap().prepare(
+                            device, pipeline, staging, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
+                        ));
                     }
                     staging.write_buffer(&t.projection, 0, bytemuck::cast_slice(&rect));
                     let mut quad = Instance::begin_layer(rect, l.clip, LayerSpec {

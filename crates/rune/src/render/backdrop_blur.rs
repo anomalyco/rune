@@ -378,11 +378,25 @@ pub(super) struct BackdropBlur {
     uniforms: wgpu::Buffer,
     capacity: usize,
     pyramid: Option<Pyramid>,
+    /// Releases `pyramid` after `BACKDROP_IDLE_FRAMES` consecutive prepared frames with no blur.
+    pyramid_retention: pass::BackdropRetention,
     /// The down pass into level 0, reading the pooled backdrop of each format.
     first: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
     records: Vec<Record>,
     placed: Vec<PlacedBlur>,
     levels: Vec<u8>,
+}
+
+/// Picks the level-0 pyramid dimensions (in half-resolution texels, multiples of `STEP`) for a
+/// frame needing `need` inside window cap `cap`. Keeps `have` (growing axes as needed up to `cap`)
+/// while its area is at most four times `need`'s area, and shrinks directly to `need` once a large
+/// transient blur (such as a full-window dropzone) closes and leaves only a small control.
+pub(super) fn pyramid_target_size(have: Option<[u32; 2]>, need: [u32; 2], cap: [u32; 2]) -> [u32; 2] {
+    let area = |s: [u32; 2]| u64::from(s[0]) * u64::from(s[1]);
+    match have {
+        Some(h) if area(h) <= 4 * area(need) => [0, 1].map(|k| h[k].min(cap[k]).max(need[k])),
+        _ => need,
+    }
 }
 
 /// The up chain's start level `n` (1..=top) and the share of level `n` that gives `sigma`.
@@ -425,7 +439,7 @@ impl BackdropBlur {
             mapped_at_creation: false,
         });
         BackdropBlur {
-            warmed, dummy, white, white_view, white_uploaded: false, uniforms, capacity, pyramid: None, first: Vec::new(), records: Vec::new(), placed: Vec::new(), levels: Vec::new(),
+            warmed, dummy, white, white_view, white_uploaded: false, uniforms, capacity, pyramid: None, pyramid_retention: pass::BackdropRetention::Active, first: Vec::new(), records: Vec::new(), placed: Vec::new(), levels: Vec::new(),
         }
     }
 
@@ -458,17 +472,40 @@ impl BackdropBlur {
         })
     }
 
-    /// Points the first down pass at the pooled backdrop of `format` (new or resized).
-    /// Drops the pyramid and the bindings of the pooled backdrops, which `Renderer::give_back`
-    /// drops; the next blurred frame makes them again.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn give_back(&mut self) {
+    /// Drops the blur pyramid and its per-frame scratch buffers while leaving live backdrop source
+    /// bindings intact.
+    pub(super) fn drop_pyramid(&mut self) {
         self.pyramid = None;
-        self.first.clear();
+        self.pyramid_retention = pass::BackdropRetention::Active;
         self.placed = Vec::new();
         self.levels = Vec::new();
     }
 
+    /// Drops the cached source bind group for `format` when its pooled backdrop texture is freed,
+    /// so `wgpu` does not keep the dropped texture alive through `first`.
+    pub(super) fn unbind_backdrop(&mut self, format: wgpu::TextureFormat) {
+        self.first.retain(|(f, _)| *f != format);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_backdrop_binding(&self, format: wgpu::TextureFormat) -> bool {
+        self.first.iter().any(|(f, _)| *f == format)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pyramid_size(&self) -> Option<[u32; 2]> {
+        self.pyramid.as_ref().map(|p| p.size)
+    }
+
+    /// Drops the pyramid and the bindings of the pooled backdrops, which `Renderer::give_back`
+    /// drops; the next blurred frame makes them again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn give_back(&mut self) {
+        self.drop_pyramid();
+        self.first.clear();
+    }
+
+    /// Points the first down pass at the pooled backdrop of `format` (new or resized).
     pub(super) fn bind_backdrop(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, view: &wgpu::TextureView) {
         let bind = self.level_bind(device, view, &self.dummy);
         match self.first.iter_mut().find(|(f, _)| *f == format) {
@@ -503,11 +540,12 @@ impl BackdropBlur {
         self.capacity
     }
 
-    /// Makes the pyramid's level 0 at least `need` texels, grown in `STEP`s and never past `cap`.
+    /// Makes the pyramid's level 0 fit `need` texels (in `STEP`s), shrinking back to `need` when
+    /// `have` exceeds four times `need`'s area (matching `Renderer::backdrop_frame`).
     fn ensure_pyramid(&mut self, device: &wgpu::Device, need: [u32; 2], cap: [u32; 2]) {
-        let have = self.pyramid.as_ref().map_or([0; 2], |p| p.size);
-        let size = [0, 1].map(|k| have[k].min(cap[k]).max(need[k]));
-        if size == have { return; }
+        let have = self.pyramid.as_ref().map(|p| p.size);
+        let size = pyramid_target_size(have, need, cap);
+        if have == Some(size) { return; }
         let mips = MIPS;
         let chain = |label| {
             let t = device.create_texture(&wgpu::TextureDescriptor {
@@ -590,9 +628,38 @@ impl Renderer {
 
     /// Builds what this frame's backdrop blur records need and writes their pyramid uniforms.
     pub(super) fn prepare_backdrop_blur(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, (vw, vh): (u32, u32)) {
-        let any = self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur));
         if let Some(b) = &mut self.backdrop_blur { b.records.clear(); }
-        if !any || vw == 0 || vh == 0 { return; }
+        let any = vw > 0
+            && vh > 0
+            && self.effects.iter().any(|(at, i)| {
+                i.kind() == Some(Kind::BackdropBlur)
+                    && self.effect_target(*at).is_some()
+                    && plan_region(i, (vw, vh)).is_some()
+            });
+        if !any {
+            if let Some(blur) = &mut self.backdrop_blur
+                && blur.pyramid.is_some()
+                && blur.pyramid_retention.step(pass::BackdropRetentionEvent::Unused)
+                    == pass::BackdropRetentionEffect::Release
+            {
+                blur.drop_pyramid();
+            }
+            return;
+        }
+        let mut placed = self
+            .backdrop_blur
+            .as_mut()
+            .map_or_else(Vec::new, |b| std::mem::take(&mut b.placed));
+        placed.clear();
+        let mut need = [STEP; 2];
+        for (at, i) in &self.effects {
+            if i.kind() != Some(Kind::BackdropBlur) || self.effect_target(*at).is_none() {
+                continue;
+            }
+            let Some(plan) = plan_region(i, (vw, vh)) else { continue };
+            for (n, size) in need.iter_mut().zip(plan.size) { *n = (*n).max(size); }
+            placed.push((*at, plan.levels, plan.share, plan.region, plan.origin));
+        }
         let staging = self.uploads.staging(device, queue);
         if self.backdrop_blur.is_none() {
             let mut blur = match self.harvest_warmed_backdrop_blur() {
@@ -603,6 +670,7 @@ impl Renderer {
             self.backdrop_blur = Some(blur);
         }
         let Some(blur) = &mut self.backdrop_blur else { return };
+        blur.placed = placed;
         if !blur.white_uploaded {
             staging.write_texture_rect(&blur.white, 0, 0, 1, 1, &[255, 255, 255, 255]);
             blur.white_uploaded = true;
@@ -610,25 +678,24 @@ impl Renderer {
         blur.ensure_composite(device, self.format);
         for (format, _) in &self.extra { blur.ensure_composite(device, *format); }
         if self.layers.targets.iter().any(Option::is_some) { blur.ensure_composite(device, layers::FORMAT); }
-        // Where the pooled copies sit in the window, and their size (`Renderer::backdrop_frame`:
-        // the same for every format).
-        let (corner, held) = self.backdrops.iter().find(|b| b.format == self.format).map_or(([0.0; 2], [vw as f32, vh as f32]), |b| {
-            ([b.origin[0] as f32, b.origin[1] as f32], [b.texture.width() as f32, b.texture.height() as f32])
-        });
-        blur.placed.clear();
-        let mut need = [STEP; 2];
-        let records = self.effects.iter().filter(|(_, i)| i.kind() == Some(Kind::BackdropBlur));
-        for (at, i) in records {
-            let Some(plan) = plan_region(i, (vw, vh)) else { continue };
-            for (n, size) in need.iter_mut().zip(plan.size) { *n = (*n).max(size); }
-            blur.placed.push((*at, plan.levels, plan.share, plan.region, plan.origin));
-        }
-        if blur.placed.is_empty() { return; }
+        // Where the active pooled copies sit in the window, and their size (`Renderer::backdrop_frame`:
+        // the same for every active format). Prefer an active copy so an idle-counting copy from a
+        // previous frame never supplies stale dimensions.
+        let (corner, held) = self
+            .backdrops
+            .iter()
+            .find(|b| b.format == self.format && b.retention == pass::BackdropRetention::Active)
+            .or_else(|| self.backdrops.iter().find(|b| b.retention == pass::BackdropRetention::Active))
+            .or_else(|| self.backdrops.first())
+            .map_or(([0.0; 2], [vw as f32, vh as f32]), |b| {
+                ([b.origin[0] as f32, b.origin[1] as f32], [b.texture.width() as f32, b.texture.height() as f32])
+            });
         let slots = blur.ensure_capacity(device, blur.placed.len(), &self.backdrops);
         blur.placed.truncate(slots);
         if blur.placed.is_empty() { return; }
         // The window plus the most an aligned origin can sit before it.
         let cap = [vw, vh].map(|v| (v.div_ceil(2) + STEP).next_multiple_of(STEP));
+        let _ = blur.pyramid_retention.step(pass::BackdropRetentionEvent::Used);
         blur.ensure_pyramid(device, need, cap);
         let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else { return };
         let extent = [pyramid_size[0] as f32 * 2.0, pyramid_size[1] as f32 * 2.0];

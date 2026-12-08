@@ -449,3 +449,59 @@ fn interleaved_gpu_times(gpu: &Gpu, renderers: &[Renderer], target: &Offscreen) 
     }
     samples
 }
+
+#[test]
+fn work_target_size_buckets_tightly_grows_geometrically_and_shrinks() {
+    use super::layer_blur::work_target_size;
+    let cap = [2816, 1472];
+    // Static wide blur (sigma = 24, 1/8 scale -> 348x180): tight 64-px bucket, not full 2816x1472.
+    assert_eq!(work_target_size(None, [348.0, 180.0], cap), [384, 192]);
+    // Static sigma = 16 (522x270): tight 64-px bucket.
+    assert_eq!(work_target_size(None, [522.0, 270.0], cap), [576, 320]);
+    // Within 4× area and fitting: reuse existing allocation.
+    assert_eq!(work_target_size(Some([576, 320]), [400.0, 220.0], cap), [576, 320]);
+    // Growing during downward sigma animation: double overflowing axis, clamped to cap.
+    assert_eq!(work_target_size(Some([384, 192]), [420.0, 210.0], cap), [768, 384]);
+    assert_eq!(work_target_size(Some([1536, 768]), [2000.0, 1000.0], cap), [2816, 1472]);
+    // Shrinking past 4× area reclaims back to tight bucket.
+    assert_eq!(work_target_size(Some([2816, 1472]), [348.0, 180.0], cap), [384, 192]);
+}
+
+#[test]
+fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let viewport = (1024, 512);
+    let bounds = [0.0, 0.0, 1024.0, 512.0];
+    let primary_bytes = 1024u64 * 512 * 8;
+
+    // Sigma 24 -> 1/8 reduced resolution (plus 3*sigma=72 px filter halo on each side -> 1168x656,
+    // primary bucket 1216x704; reduced 146x82 -> bucket 192x128): both scratch textures use 192x128
+    // instead of two extra 1216x704 full-layer textures.
+    let _ = primary_bytes;
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 24.0), viewport);
+    let t0 = renderer.layers.targets[0].as_ref().unwrap();
+    let reduced_primary = u64::from(t0.texture.width()) * u64::from(t0.texture.height()) * 8;
+    let reduced_total = renderer.layer_stats().bytes;
+    let expected_scratch = 2 * (192u64 * 128 * 8);
+    assert_eq!(
+        reduced_total,
+        reduced_primary + expected_scratch,
+        "reduced blur keeps both scratch textures at reduced 192x128 bucket",
+    );
+
+    // Returning to Direct mode (sigma = 2.0) drops `work` and keeps only one primary-sized scratch.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &filtered(bounds, 2.0), viewport);
+    let t1 = renderer.layers.targets[0].as_ref().unwrap();
+    let direct_primary = u64::from(t1.texture.width()) * u64::from(t1.texture.height()) * 8;
+    let direct_rect = renderer.layers.planner.dispositions[0].rect();
+    let direct_scratch_w = (direct_rect[2].ceil() as u32).next_multiple_of(64);
+    let direct_scratch_h = (direct_rect[3].ceil() as u32).next_multiple_of(64);
+    let direct_total = renderer.layer_stats().bytes;
+    assert_eq!(
+        direct_total,
+        direct_primary + u64::from(direct_scratch_w) * u64::from(direct_scratch_h) * 8,
+        "direct blur drops reduced work texture",
+    );
+}
