@@ -3,6 +3,18 @@
 //! (`ArrowRight` expand or move to first child, `ArrowLeft` collapse or move to parent,
 //! `Home`/`End`/`PageUp`/`PageDown`), and WAI-ARIA `tree` / `treeitem` wiring.
 
+mod builder;
+
+#[cfg(test)]
+#[path = "tree/tests.rs"]
+mod builder_tests;
+
+pub use builder::{
+    DEFAULT_TREE_DROP_EDGE_FRACTION, Tree, TreeDropPosition, TreeDropTarget, TreeRowRender,
+    TreeRowRenderState, TreeStateRef, TreeToggleHandler, can_drop_tree_node, resolve_tree_drop,
+    resolve_tree_reparent, tree_item_key,
+};
+
 use std::cell::{Ref, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -299,6 +311,22 @@ impl TreeState {
     pub fn parent(&self, id: &str) -> Option<&str> {
         let p = self.nodes[*self.index.get(id)?].parent?;
         Some(&self.nodes[p].id)
+    }
+
+    /// Returns `true` when `candidate_id` is a strict descendant of `ancestor_id`.
+    pub fn is_descendant(&self, ancestor_id: &str, candidate_id: &str) -> bool {
+        let Some(&anc) = self.index.get(ancestor_id) else { return false };
+        let mut cur = match self.index.get(candidate_id) {
+            Some(&idx) => self.nodes[idx].parent,
+            None => return false,
+        };
+        while let Some(p) = cur {
+            if p == anc {
+                return true;
+            }
+            cur = self.nodes[p].parent;
+        }
+        false
     }
 
     pub fn children(&self, id: Option<&str>) -> impl Iterator<Item = &str> {

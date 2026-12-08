@@ -2,6 +2,21 @@
 //! reorder index math, pin/group partition constraints, and WAI-ARIA `tablist`/`tab` wiring
 //! building on [`crate::Tabs`].
 
+mod builder;
+mod drag;
+
+#[cfg(test)]
+#[path = "tab_strip/tests.rs"]
+mod strip_tests;
+
+pub use builder::{
+    TabReorderHandler, TabStrip, TabStripItem, TabStripItemState, aria_tab_close,
+};
+pub use drag::{
+    TAB_DRAG_SLOP, TabDragCommit, TabDragPhase, TabDragState, tab_partition_for_groups,
+    tab_strip_drag_auto_scroll,
+};
+
 use std::ops::Range;
 
 use rune::{El, Orientation};

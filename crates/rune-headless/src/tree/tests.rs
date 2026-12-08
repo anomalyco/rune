@@ -1,0 +1,167 @@
+use std::rc::Rc;
+
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
+
+use super::*;
+
+fn find_a11y<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a serde_json::Value> {
+    if v["key"] == k {
+        return Some(v);
+    }
+    v["children"].as_array()?.iter().find_map(|c| find_a11y(c, k))
+}
+
+#[test]
+fn tree_drop_target_resolution_and_cycle_prevention() {
+    // Branch splits into Before (<0.25), Into (0.25..=0.75), After (>0.75).
+    assert_eq!(
+        resolve_tree_drop("src", 0, true, 102.0, 100.0, 20.0, 0.25).position,
+        TreeDropPosition::Before
+    );
+    assert_eq!(
+        resolve_tree_drop("src", 0, true, 110.0, 100.0, 20.0, 0.25).position,
+        TreeDropPosition::Into
+    );
+    assert_eq!(
+        resolve_tree_drop("src", 0, true, 118.0, 100.0, 20.0, 0.25).position,
+        TreeDropPosition::After
+    );
+    // Leaf splits strictly at 50% (never Into).
+    assert_eq!(
+        resolve_tree_drop("lib.rs", 1, false, 109.0, 100.0, 20.0, 0.25).position,
+        TreeDropPosition::Before
+    );
+    assert_eq!(
+        resolve_tree_drop("lib.rs", 1, false, 111.0, 100.0, 20.0, 0.25).position,
+        TreeDropPosition::After
+    );
+
+    let mut st = TreeState::new();
+    st.insert(None, "root".into(), true);
+    st.insert(Some("root"), "sub".into(), true);
+    st.insert(Some("sub"), "leaf".into(), false);
+    st.insert(None, "other".into(), false);
+
+    assert!(st.is_descendant("root", "leaf"));
+    assert!(st.is_descendant("root", "sub"));
+    assert!(!st.is_descendant("root", "root"));
+    assert!(!st.is_descendant("leaf", "root"));
+
+    assert!(!can_drop_tree_node(&st, "root", "root"));
+    assert!(!can_drop_tree_node(&st, "root", "leaf"));
+    assert!(!can_drop_tree_node(&st, "root", "missing"));
+    assert!(can_drop_tree_node(&st, "root", "other"));
+    assert!(can_drop_tree_node(&st, "other", "sub"));
+
+    assert_eq!(
+        resolve_tree_reparent(
+            &st,
+            &TreeDropTarget {
+                target_id: "sub".into(),
+                position: TreeDropPosition::Into,
+                target_depth: 1,
+            }
+        ),
+        Some((Some("sub".into()), 1))
+    );
+    assert_eq!(
+        resolve_tree_reparent(
+            &st,
+            &TreeDropTarget {
+                target_id: "other".into(),
+                position: TreeDropPosition::Into,
+                target_depth: 0,
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_tree_reparent(
+            &st,
+            &TreeDropTarget {
+                target_id: "root".into(),
+                position: TreeDropPosition::After,
+                target_depth: 0,
+            }
+        ),
+        Some((None, 1))
+    );
+}
+
+#[test]
+fn headless_virtualized_tree_builder_navigates_and_exposes_aria() {
+    struct App {
+        tree: TreeState,
+        opened: Vec<String>,
+        toggled: Vec<(String, bool)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        Tree::new("files")
+            .label("Project files")
+            .container(col().size(240.0, 120.0))
+            .estimated_row_height(24.0)
+            .state(|a: &App| &a.tree, |a: &mut App| &mut a.tree)
+            .render_row(|_: &App, r| row().size(240.0, 24.0).child(text(r.row.id.to_owned())))
+            .on_activate(|a: &mut App, id, _| a.opened.push(id.to_owned()))
+            .on_toggle(|a: &mut App, id, open, _| a.toggled.push((id.to_owned(), open)))
+            .build(&s.tree)
+    }
+
+    let mut tree = TreeState::new();
+    tree.insert(None, "src".into(), true);
+    tree.insert(Some("src"), "lib.rs".into(), false);
+    tree.insert(None, "README.md".into(), false);
+
+    let mut rt = Runtime::new(
+        App { tree, opened: Vec::new(), toggled: Vec::new() },
+        view,
+        (260.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let a11y = rt.accessibility_json();
+    let root = find_a11y(&a11y, "files").expect("tree root");
+    assert_eq!(root["role"], "tree");
+    let src = find_a11y(&a11y, "files-item-src").expect("src item");
+    assert_eq!(src["role"], "tree-item");
+    assert_eq!(src["level"], 1);
+    assert_eq!(src["position"], 1);
+    assert_eq!(src["setSize"], 2);
+
+    // Focus tree with Tab, Home -> src, Right -> expand, Down -> lib.rs, Enter -> open.
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.016);
+    for k in [Key::Home, Key::Right, Key::Down, Key::Enter] {
+        rt.key(KeyEvent { key: k, mods: Mods::default() });
+        rt.frame(0.032);
+    }
+    assert_eq!(rt.state.toggled, vec![("src".into(), true)]);
+    assert_eq!(rt.state.opened, vec!["lib.rs".to_owned()]);
+    assert_eq!(rt.state.tree.cursor(), Some("lib.rs"));
+
+    // Type-erased helper mounts cleanly on another unrelated state struct.
+    struct Other {
+        t: TreeState,
+    }
+    let mut other_t = TreeState::new();
+    other_t.insert(None, "only".into(), false);
+    let mut rt2 = Runtime::new(
+        Other { t: other_t },
+        |s, _| {
+            Tree::new("erased")
+                .container(col().size(200.0, 80.0))
+                .state_lens(
+                    Rc::new(|sr| &sr.downcast::<Other>().t),
+                    Rc::new(crate::pin_lens(|sa| &mut sa.downcast::<Other>().t)),
+                )
+                .render_row_erased(Rc::new(|_, r| row().size(200.0, 20.0).child(text(r.row.id.to_owned()))))
+                .build(&s.t)
+        },
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt2.frame(0.0);
+    assert_eq!(find_a11y(&rt2.accessibility_json(), "erased-item-only").expect("only")["role"], "tree-item");
+}
