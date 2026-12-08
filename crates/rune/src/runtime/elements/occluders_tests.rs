@@ -549,7 +549,6 @@ fn includes_builtin_help_tooltip_overlapping_target() {
         (300.0, 250.0),
         Env::new(true, 1.0),
     );
-    rt.core_mut().pointer.set_native_help(false);
     rt.frame(0.0);
     assert!(rt.drawn_above("page").is_empty());
 
