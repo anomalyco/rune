@@ -3,10 +3,23 @@
 use super::*;
 
 impl<S: 'static> Live<S> {
+    /// Whether the app's own appearance (and the playground chrome) is dark.
+    pub(super) fn app_dark(&self, app: &S, system_dark: bool) -> bool {
+        self.stage.app_dark.map_or(system_dark, |dark| dark(app))
+    }
+
+    /// The `Env` the open stage's view is built with (a scene's, a story's, or a page's), or
+    /// `None` while the playground is closed.
+    pub(super) fn stage_env(&self, app: &S, env: crate::Env) -> Option<crate::Env> {
+        if !self.core.open { return None; }
+        let dark = self.app_dark(app, env.system_dark);
+        Some(self.core.stage_env(env, dark))
+    }
+
     /// The window's root: the app's view above the bar, or the playground around its stage.
     /// Reached through `Live::view`.
     pub(super) fn compose(&self, app: &S, view: fn(&S, &mut Cx<S>) -> El, cx: &mut Cx<S>, viewport: (f32, f32)) -> El {
-        let dark = self.stage.app_dark.map_or_else(|| cx.system_dark(), |dark| dark(app));
+        let dark = self.app_dark(app, cx.system_dark());
         if !self.core.open {
             if !self.core.bar { return call(view, app, cx); }
             let root = call(view, app, cx);

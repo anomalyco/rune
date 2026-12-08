@@ -161,6 +161,18 @@ impl<S: 'static> Runtime<S> {
         self.hooks.playground.as_ref()?.stage_state()?.downcast_ref()
     }
 
+    /// The [`Env`] the open playground stage's view is built with (a story's, a scene's, or a
+    /// [`Playground::page`]'s): `self.env` with `system_dark` set from the stage's appearance
+    /// switch (or [`Playground::dark`] before the switch is toggled). `None` when no playground
+    /// is attached or while the playground is closed.
+    ///
+    /// A [`Compositor`](crate::compose::Compositor) drawing over marks on the stage can read
+    /// `f.rt.playground_env().unwrap_or(f.rt.env).system_dark` so its ink follows the stage's
+    /// appearance instead of only the host window's.
+    pub fn playground_env(&self) -> Option<Env> {
+        self.hooks.playground.as_ref()?.stage_env(&self.state, self.env)
+    }
+
     /// The element keyed or pathed `key` on the open story's stage, as of the last frame: its
     /// rect, text, role and the rest. The playground's list and side column aren't searched;
     /// [`Runtime::find`] and [`Runtime::elements`] see the whole window.
