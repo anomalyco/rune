@@ -277,6 +277,7 @@ impl Layers {
         self.targets.clear();
         self.retained.clear();
         self.spare.clear();
+        self.hazards.clear();
         self.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 

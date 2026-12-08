@@ -109,6 +109,9 @@ pub(super) struct BlurHazard {
     pub(super) has_fade: bool,
     /// Whether `backdrop_blur.records` holds a prepared pyramid slot for this record.
     pub(super) prepared: bool,
+    /// True when the blur renders in the root frame pass (`effect_target` returned `None` layer),
+    /// where a direct whole draw can only copy the backdrop if `dst` has `COPY_SRC`.
+    pub(super) is_root: bool,
     /// Folded signature of enclosing inline clips and isolated ancestor layers, if any.
     pub(super) enclosing: Option<EnclosingLayerSig>,
 }
@@ -170,6 +173,7 @@ impl LayerHazards {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FrameRenderMode {
     pub(super) viewport_matches: bool,
+    pub(super) dst_copy_src: bool,
     pub(super) srgb_blend: bool,
     pub(super) fade_stops: [u32; 2],
 }
@@ -225,6 +229,7 @@ pub(super) fn check_hazards_for_rects(
     }
     if !curr_blurs.is_empty()
         && (!mode.viewport_matches
+            || (!mode.dst_copy_src && curr_blurs.iter().any(|b| b.is_root))
             || curr_blurs.iter().any(|b| rects.iter().any(|r| rect_intersects(r, &b.bounds))))
     {
         return Err("backdrop blur");
@@ -297,9 +302,10 @@ pub(super) fn check_patched_slots(
 }
 
 impl Renderer {
-    fn hazard_render_mode(&self, size: (u32, u32)) -> FrameRenderMode {
+    fn hazard_render_mode(&self, size: (u32, u32), dst_copy_src: bool) -> FrameRenderMode {
         FrameRenderMode {
             viewport_matches: self.layers.viewport == size,
+            dst_copy_src,
             srgb_blend: self.srgb_blend,
             fade_stops: [f32_bits(self.fade_stops[0]), f32_bits(self.fade_stops[1])],
         }
@@ -375,6 +381,7 @@ impl Renderer {
                 region_bits: f32x4_bits(plan.region),
                 has_fade: inst.fade != [0; 4],
                 prepared: self.has_backdrop_blur_at(at),
+                is_root: target.is_none(),
                 enclosing,
             });
         }
@@ -393,7 +400,7 @@ impl Renderer {
         self.non_spatial_in_place(slots)?;
         let mut d = super::lock(&self.damage);
         let mut curr_blurs = std::mem::take(&mut d.blur_scratch);
-        let mode = self.hazard_render_mode(size);
+        let mode = self.hazard_render_mode(size, true);
         let res = self.collect_blur_hazards(size, &mut curr_blurs).and_then(|()| {
             let prev = d.retained.as_ref().filter(|k| k.current).map(|k| &k.hazards);
             check_hazards_for_rects(prev, &curr_blurs, &self.layers.hazards, rects, mode)
@@ -424,16 +431,18 @@ impl Renderer {
         &self,
         d: &mut DamageState,
         slots: bool,
-        dst_size: (u32, u32),
+        dst: &wgpu::Texture,
     ) -> Result<(), &'static str> {
         self.non_spatial_in_place(slots)?;
+        let dst_size = (dst.width(), dst.height());
+        let dst_copy_src = dst.usage().contains(wgpu::TextureUsages::COPY_SRC);
         let count = d.armed.len().min(MAX_RECTS);
         let mut buf = [[0i32; 4]; MAX_RECTS];
         for (dst, &src) in buf[..count].iter_mut().zip(&d.armed[..count]) {
             *dst = u32_rect_to_i32(src);
         }
         let mut curr_blurs = std::mem::take(&mut d.blur_scratch);
-        let mode = self.hazard_render_mode(dst_size);
+        let mode = self.hazard_render_mode(dst_size, dst_copy_src);
         let res = self.collect_blur_hazards(dst_size, &mut curr_blurs).and_then(|()| {
             let prev = d.retained.as_ref().filter(|k| k.current).map(|k| &k.hazards);
             check_hazards_for_rects(prev, &curr_blurs, &self.layers.hazards, &buf[..count], mode)

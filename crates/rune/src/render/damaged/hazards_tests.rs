@@ -27,7 +27,7 @@ fn blur_inst(rect: [f32; 4], sigma: f32) -> Instance {
 }
 
 fn mode_ok() -> FrameRenderMode {
-    FrameRenderMode { viewport_matches: true, srgb_blend: true, fade_stops: [0; 2] }
+    FrameRenderMode { viewport_matches: true, dst_copy_src: true, srgb_blend: true, fade_stops: [0; 2] }
 }
 
 fn sample_blur(bounds: [i32; 4], sigma: f32) -> BlurHazard {
@@ -40,6 +40,7 @@ fn sample_blur(bounds: [i32; 4], sigma: f32) -> BlurHazard {
         region_bits: f32x4_bits([bounds[0] as f32, bounds[1] as f32, bounds[2] as f32, bounds[3] as f32]),
         has_fade: false,
         prepared: true,
+        is_root: true,
         enclosing: None,
     }
 }
@@ -626,4 +627,187 @@ fn gpu_arm_loop_keeps_partial_with_disjoint_blur_and_turned_layer_and_aborts_on_
         renderer.arm_loop(&gpu.device, &gpu.queue, 1, &hit_layer, &[turned_child_idx], clear, size, OFFSCREEN_FORMAT, true),
         Err("layer"),
     );
+}
+
+#[test]
+fn check_hazards_rejects_root_blur_without_dst_copy_src() {
+    let empty_layers = LayerHazards::default();
+    let disjoint = [[240, 20, 280, 60]];
+    let no_copy_src = FrameRenderMode { dst_copy_src: false, ..mode_ok() };
+
+    let root_blur = sample_blur([13, 0, 127, 91], 8.0);
+    assert_eq!(
+        check_hazards_for_rects(None, &[root_blur.clone()], &empty_layers, &disjoint, no_copy_src),
+        Err("backdrop blur"),
+    );
+    // An isolated layer's own target always has COPY_SRC, so a nested blur still stays partial.
+    let mut nested_blur = root_blur;
+    nested_blur.is_root = false;
+    assert_eq!(check_hazards_for_rects(None, &[nested_blur], &empty_layers, &disjoint, no_copy_src), Ok(()));
+    assert_eq!(check_hazards_for_rects(None, &[], &empty_layers, &disjoint, no_copy_src), Ok(()));
+}
+
+#[test]
+fn cull_runs_does_not_bridge_short_gap_across_layer_blur_or_effect() {
+    use super::super::cull::{cull_runs, units};
+    use crate::render::KIND_EFFECT;
+
+    let size = (320, 128);
+    let dirty = [[240, 40, 280, 80]];
+    let bg = rect_inst([0.0, 0.0, 320.0, 128.0], [0.1; 4]);
+    let far = rect_inst([248.0, 48.0, 20.0, 20.0], [1.0; 4]);
+    let off_rect = rect_inst([10.0, 10.0, 20.0, 20.0], [0.5; 4]);
+
+    // Plain rect gap (<= 16 instances) still merges into one run.
+    let plain = [bg, off_rect, off_rect, far];
+    let u = units(&plain, size).unwrap_or_default();
+    let (_, runs, has_layer) = cull_runs(&plain, &u, &dirty, &[]);
+    assert!(!has_layer);
+    assert_eq!(*runs, vec![vec![0..4]]);
+
+    // Skipped Kind::Layer inside a 3-instance gap must NOT be bridged (keeps layers_reached=false).
+    let with_layer = [
+        bg,
+        Instance::begin_layer([10.0, 10.0, 20.0, 20.0], NO_CLIP, LayerSpec { blur: 4.0, ..Default::default() }),
+        off_rect,
+        Instance::end_layer(),
+        far,
+    ];
+    let u = units(&with_layer, size).unwrap_or_default();
+    let (_, runs, has_layer) = cull_runs(&with_layer, &u, &dirty, &[]);
+    assert!(!has_layer, "disjoint layer must not be pulled into a bridged gap");
+    assert_eq!(*runs, vec![vec![0..1, 4..5]]);
+
+    // Skipped Kind::BackdropBlur must NOT be bridged.
+    let with_blur = [bg, blur_inst([10.0, 10.0, 20.0, 20.0], 6.0), far];
+    let u = units(&with_blur, size).unwrap_or_default();
+    let (_, runs, _) = cull_runs(&with_blur, &u, &dirty, &[]);
+    assert_eq!(*runs, vec![vec![0..1, 2..3]]);
+
+    // Skipped Kind::Effect must NOT be bridged.
+    let eff = Instance {
+        rect: [10.0, 10.0, 20.0, 20.0],
+        clip: NO_CLIP,
+        params: [0.0, KIND_EFFECT, 0.0, 1.0],
+        ..Instance::zeroed()
+    };
+    let with_effect = [bg, eff, far];
+    let u = units(&with_effect, size).unwrap_or_default();
+    let (_, runs, _) = cull_runs(&with_effect, &u, &dirty, &[]);
+    assert_eq!(*runs, vec![vec![0..1, 2..3]]);
+}
+
+#[test]
+fn gpu_partial_damage_rejects_root_backdrop_blur_when_dst_lacks_copy_src() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (320, 128);
+    let clear = [0.05, 0.05, 0.08, 1.0];
+    let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
+    rt.frame(0.0);
+    let atlas = &mut rt.core_mut().text.atlas;
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    // Simulates a WebGL2 / Android GL swapchain texture exposing RENDER_ATTACHMENT without COPY_SRC.
+    let no_copy_src = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hazard-no-copy-src"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = no_copy_src.create_view(&Default::default());
+    let disjoint = [[238u32, 38, 28, 28]];
+
+    // Root-target BackdropBlur must abort so retained frames do not flicker against direct fill-only draws.
+    let mut root_scene = striped_bg(size);
+    root_scene.push(blur_inst([40.0, 24.0, 60.0, 40.0], 8.0));
+    root_scene.push(rect_inst([240.0, 40.0, 24.0, 24.0], [1.0, 0.0, 0.0, 1.0]));
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &root_scene, &disjoint, clear, size, OFFSCREEN_FORMAT, true);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, atlas, &root_scene, size);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &view, clear);
+    assert_eq!(renderer.damage_drawn(), Err("backdrop blur"));
+    renderer.submit(&gpu.queue, enc);
+
+    // BackdropBlur inside an isolated opacity layer copies from the layer target (which has COPY_SRC).
+    let mut nested = vec![
+        rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.08, 0.1, 0.14, 1.0]),
+        Instance::begin_layer([40.0, 24.0, 60.0, 40.0], NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() }),
+        rect_inst([40.0, 24.0, 60.0, 40.0], [0.9, 0.2, 0.2, 1.0]),
+        blur_inst([44.0, 28.0, 52.0, 32.0], 6.0),
+        Instance::end_layer(),
+        rect_inst([240.0, 40.0, 24.0, 24.0], [1.0, 0.0, 0.0, 1.0]),
+    ];
+    for expected in [Ok(KeptDraw::Whole), Ok(KeptDraw::Partial)] {
+        nested[5].fill = if expected == Ok(KeptDraw::Whole) { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 1.0] };
+        renderer.arm_damage_culled(&gpu.device, &gpu.queue, &nested, &disjoint, clear, size, OFFSCREEN_FORMAT, true);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, atlas, &nested, size);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &view, clear);
+        assert_eq!(renderer.damage_drawn(), expected);
+        renderer.submit(&gpu.queue, enc);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_rejected_arm_loop_fallback_replans_layers_and_clears_loop_units() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (320, 160);
+    let clear = [0.06, 0.06, 0.09, 1.0];
+    let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
+    rt.frame(0.0);
+    let atlas = &mut rt.core_mut().text.atlas;
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    // Adjacent turned layer (180 deg around (120, 80): local [20..50], screen [190..220]) and middle swatch.
+    // Even without 16+ spacer rects, gap_barrier keeps the turned layer out of the middle run.
+    let mut insts = vec![
+        rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.08, 0.1, 0.14, 1.0]),
+        Instance::begin_layer([20.0, 60.0, 30.0, 30.0], NO_CLIP, LayerSpec::default())
+            .turned(std::f32::consts::PI, [120.0, 80.0]),
+        rect_inst([20.0, 60.0, 30.0, 30.0], [1.0, 0.5, 0.1, 1.0]),
+        Instance::end_layer(),
+        rect_inst([100.0, 68.0, 24.0, 24.0], [0.9, 0.1, 0.5, 1.0]),
+    ];
+    let child_idx = 2u32;
+    let mid_idx = 4u32;
+    let mid_dirty = [[98u32, 66, 28, 28]];
+
+    // Frame 1: seed kept frame and held instances.
+    renderer.next_instances(1, None);
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &insts, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
+
+    // Frame 2: valid arm_loop on disjoint middle swatch populates cached `loop_units`.
+    insts[mid_idx as usize].fill = [0.1, 0.9, 0.5, 1.0];
+    assert!(renderer.arm_loop(&gpu.device, &gpu.queue, 1, &insts, &[mid_idx], clear, size, OFFSCREEN_FORMAT, true).is_ok());
+    assert!(renderer.cycle_leaves_layers(), "gap_barrier must keep adjacent turned layer unreached");
+    assert!(renderer.lock_damage().loop_units.is_some());
+    renderer.next_instances(1, Some(vec![mid_idx]));
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &insts, None, clear, size).1, Ok(KeptDraw::Partial));
+
+    // Frame 3: mirror `window/host/render.rs:285` calling `next_instances(paint, Some(patched))`
+    // BEFORE `arm_loop` rejects a moved+recolored child inside the turned layer.
+    insts[child_idx as usize].fill = [0.1, 0.9, 1.0, 1.0];
+    insts[child_idx as usize].rect = [20.0, 60.0, 28.0, 30.0];
+    renderer.next_instances(1, Some(vec![child_idx]));
+    assert_eq!(
+        renderer.arm_loop(&gpu.device, &gpu.queue, 1, &insts, &[child_idx], clear, size, OFFSCREEN_FORMAT, true),
+        Err("layer"),
+    );
+    assert!(
+        renderer.lock_damage().loop_units.is_none(),
+        "rejected arm_loop must still invalidate loop_units when a patched rect changed",
+    );
+
+    // Fallback `arm_damage_culled` with a disjoint rect must NOT skip `prepare_layers`, so the
+    // updated child hash is detected and the frame aborts to a full redraw matching a fresh render.
+    renderer.arm_damage_culled(&gpu.device, &gpu.queue, &insts, &mid_dirty, clear, size, OFFSCREEN_FORMAT, true);
+    assert!(!renderer.cycle_leaves_layers(), "arm_damage_culled fallback must not skip prepare_layers");
+    let (px, drawn) = render_armed_scene(&gpu, &mut renderer, atlas, &insts, None, clear, size);
+    assert_eq!(drawn, Err("layer"));
+    assert_eq!(px, render_fresh(&gpu, atlas, &insts, clear, size));
 }

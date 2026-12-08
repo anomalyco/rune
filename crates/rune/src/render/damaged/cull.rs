@@ -410,17 +410,23 @@ pub(super) fn cull_runs_into(
     }
     for (r, rect_runs) in rects.iter().zip(runs.iter_mut()) {
         rect_runs.clear();
+        let mut gap_barrier = false;
         for (unit, b) in units {
             let reaches = !rect_empty(b) && b[0] - 1 < r[2] && r[0] < b[2] + 1 && b[1] - 1 < r[3] && r[1] < b[3] + 1;
             if !reaches && !holds(unit) {
+                if matches!(instances[unit.start as usize].kind(), Some(Kind::Layer | Kind::BackdropBlur | Kind::Effect)) {
+                    gap_barrier = true;
+                }
                 continue;
             }
-            // A short gap is drawn through: what's in it doesn't reach the rectangle, and one
-            // draw costs less than two.
+            // A short gap of plain instances is drawn through: what's in it doesn't reach the
+            // rectangle, and one draw costs less than two. Never bridge across a skipped layer,
+            // backdrop blur, or effect slot (which would force `layers_reached` / pass splits).
             match rect_runs.last_mut() {
-                Some(run) if unit.start - run.end <= 16 => run.end = unit.end,
+                Some(run) if !gap_barrier && unit.start - run.end <= 16 => run.end = unit.end,
                 _ => rect_runs.push(unit.clone()),
             }
+            gap_barrier = false;
         }
     }
     units
