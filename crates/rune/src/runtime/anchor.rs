@@ -745,8 +745,8 @@ impl RuntimeCore {
         };
         let pivot = attach_point(a, target, [ax, ay, ax + w, ay + h]);
         let world = self.scene.world(self.tree.nodes[i].id).unwrap_or(p.rect);
-        (pinh.rigid, pcold.snap_steady, pcold.snap_contain, pcold.snap_offset, pcold.snap_phase, pcold.snap_layer) = ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], 0.0, 0);
-        (pcold.snap_phase_exact, pcold.in_scroll, pcold.snap_parent) = (0.0, false, None);
+        (pinh.rigid, pcold.snap_steady, pcold.snap_contain, pcold.snap_offset, pcold.snap_layer, pcold.snap_parent) = ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], 0, None);
+        pcold.clear_scroll_snap();
         // Snap the anchored overlay and its subtree as one rigid unit at (ax, ay) (for both k == 1
         // and scaled anchors) so its box, icons, shapes, and text baselines move by one shared
         // round([ax, ay] * s) shift across scroll, resize, zoom settle, and re-commits.

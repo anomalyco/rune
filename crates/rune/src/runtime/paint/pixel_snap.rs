@@ -331,11 +331,13 @@ struct LayerSnap {
     outs: [([f32; 4], f32); 2],
     /// The layer's rigid translation (device px).
     rigid: [f32; 2],
+    /// Integer vertical scroll-reflow wrap shift (device px) subtracted from `cur` in `layer`.
+    shift_y: f32,
 }
 
 const IDENTITY: [f32; 4] = [1.0, 0.0, 1.0, 0.0];
 
-const NO_LAYER: LayerSnap = LayerSnap { to: 0.0, near: 0.0, outs: [(IDENTITY, 0.0); 2], rigid: [0.0; 2] };
+const NO_LAYER: LayerSnap = LayerSnap { to: 0.0, near: 0.0, outs: [(IDENTITY, 0.0); 2], rigid: [0.0; 2], shift_y: 0.0 };
 
 /// The largest distance between matching edges.
 fn far(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -395,8 +397,20 @@ impl Glides {
     /// same rect before the scales on it and above it (device px edges), and `rigid` its rigid
     /// translation (device px). `cached` content snaps without easing, as its raster isn't
     /// redrawn while the correction eases. The returned index goes in `Inherit::layer`.
-    pub(in crate::runtime) fn layer(&mut self, id: NodeId, (r, unscaled): ([f32; 4], [f32; 4]), rigid: [f32; 2], cached: bool) -> u32 {
-        let cur: [f32; 4] = core::array::from_fn(|k| r[k] - rigid[k % 2]);
+    /// Vertical rigid translation (device px) recorded when `layer` opened, if any.
+    #[inline]
+    pub(in crate::runtime) fn layer_rigid_y(&self, layer: u32) -> Option<f32> {
+        layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).map(|l| l.rigid[1])
+    }
+
+    pub(in crate::runtime) fn layer(&mut self, id: NodeId, (r, unscaled): ([f32; 4], [f32; 4]), rigid: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
+        let shift_y = shift_int_y as f64;
+        let cur: [f32; 4] = [
+            r[0] - rigid[0],
+            (f64::from(r[1]) - f64::from(rigid[1]) - shift_y) as f32,
+            r[2] - rigid[0],
+            (f64::from(r[3]) - f64::from(rigid[1]) - shift_y) as f32,
+        ];
         let (t, frame, size) = (self.t, self.frame, self.size);
         let l = self.layers.entry(id).or_insert(Layer { rect: cur, seen: frame, phase: LayerPhase::Rest { since: f64::NEG_INFINITY }, outs: [(cur, 0.0); 2] });
         let eased = |since: f64| {
@@ -431,7 +445,7 @@ impl Glides {
         l.seen = frame;
         let outs = l.outs.map(|(rest, w)| if w > 0.0 { (affine(cur, rest), w * (1.0 - to)) } else { (IDENTITY, 0.0) });
         let near = ((1.0 - far(r, unscaled)) / (1.0 - 1.0 / 16.0)).clamp(0.0, 1.0);
-        self.now.push(LayerSnap { to, near, outs, rigid });
+        self.now.push(LayerSnap { to, near, outs, rigid, shift_y: shift_int_y as f32 });
         self.now.len() as u32
     }
 
@@ -499,7 +513,8 @@ impl Glides {
             }
             let m: [f32; 4] = core::array::from_fn(|k| {
                 let a = k % 2;
-                (r[k] - lr[a]) * map[a * 2] + map[a * 2 + 1] + lr[a]
+                let base = lr[a] + if a == 1 { l.shift_y } else { 0.0 };
+                (r[k] - base) * map[a * 2] + map[a * 2 + 1] + base
             });
             // Each box lets go of it over the first pixel it moves from that rest.
             let w = w * (1.0 - weight) * (1.0 - far(r, m)).clamp(0.0, 1.0);
@@ -768,7 +783,7 @@ mod layer_tests {
         let mut g = Glides::default();
         let paint = |g: &mut Glides, t: f64, r: [f32; 4]| {
             g.begin_frame(t, [800.0, 600.0]);
-            g.layer(id, (r, r), [0.0; 2], false);
+            g.layer(id, (r, r), [0.0; 2], 0, false);
             (g.layers[&id].phase, g.now[0].to)
         };
         let (a, b) = ([10.3, 10.3, 50.3, 50.3], [12.6, 10.3, 52.6, 50.3]);

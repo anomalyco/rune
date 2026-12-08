@@ -329,11 +329,22 @@ struct Rest {
     /// Root-space presented rect with every track at its target, and the origin children rest on.
     rect: Rect,
     origin: Vec2,
+    /// Unquantized root-space presented vertical origin accumulated in `f64` across ancestor
+    /// frames so deep/scrolled subtrees avoid `f32` binade rounding on small child insets.
+    origin_y: f64,
+    /// Unquantized root-space resting vertical origin matching `rect.y`, accumulated in `f64`.
+    rest_y: f64,
     /// `rect` differs from where the node is this frame.
     moving: bool,
 }
 
-const REST_ZERO: Rest = Rest { rect: Rect::ZERO, origin: Vec2::ZERO, moving: false };
+const REST_ZERO: Rest = Rest {
+    rect: Rect::ZERO,
+    origin: Vec2::ZERO,
+    origin_y: 0.0,
+    rest_y: 0.0,
+    moving: false,
+};
 
 /// The render thread's animated tree.
 pub struct Scene {
@@ -573,10 +584,24 @@ impl Scene {
         let r = &self.rests[self.slot(id)?];
         r.moving.then(|| snap_rect(r.rect, self.store.pixel_scale()))
     }
+    /// Unquantized root-space presented vertical origin (points) accumulated in `f64`.
+    pub fn exact_y_f64(&self, id: NodeId) -> Option<f64> {
+        let i = self.slot(id)?;
+        self.nodes[i].last.map(|_| self.rests[i].origin_y)
+    }
     /// Unquantized resting rect matching [`Self::rest`] (before 1/64 device-px snapping).
     pub fn exact_rest(&self, id: NodeId) -> Option<Rect> {
         let r = &self.rests[self.slot(id)?];
         r.moving.then_some(r.rect)
+    }
+    /// Unquantized root-space resting vertical origin (points) accumulated in `f64`.
+    pub fn exact_rest_y_f64(&self, id: NodeId) -> Option<f64> {
+        let r = &self.rests[self.slot(id)?];
+        r.moving.then_some(r.rest_y)
+    }
+    /// Normalized transform anchor fraction `(ax, ay)` of node `id`.
+    pub fn anchor_frac(&self, id: NodeId) -> Option<Vec2> {
+        Some(self.nodes[self.slot(id)?].anchor)
     }
     /// Root-space layout rect this frame (without this node's own offset or presence offset),
     /// snapped to the same 1/64 device-px grid as [`Presented::rect`].

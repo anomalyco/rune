@@ -262,6 +262,8 @@ pub(super) fn plan(
         || pcold.snap_layer != 0
         || pcold.cover != [0.0; 2]
         || pcold.press_off_by != [0.0; 2]
+        || pcold.scroll_dy_err != 0.0
+        || pcold.scroll_rigid_err != 0.0
         || pcold.snap_parent.is_some_and(|p| p.left_moving())
     {
         return None;

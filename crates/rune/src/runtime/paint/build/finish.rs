@@ -76,6 +76,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) press_off_by: [f32; 2],
     pub(super) anchor: [f32; 2],
     pub(super) anchor_to: [f32; 2],
+    pub(super) exact_anchor: Option<[f64; 2]>,
     pub(super) blur: f32,
     pub(super) m: f32,
     pub(super) visible: bool,
@@ -225,7 +226,7 @@ impl RuntimeCore {
             direct_shape_turn, mut clip, mut fade, mut fade_origin, rounded, mut hit_clip,
             mut hit_fade, mut hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
             group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
-            hit_press_off, press_off_by, anchor, anchor_to, blur, m, visible, isolate, in_cache,
+            hit_press_off, press_off_by, anchor, anchor_to, exact_anchor, blur, m, visible, isolate, in_cache,
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
             own_turn, node_turn, turn_index, growth_bottom, in_open_layer, own_faded,
         } = d;
@@ -333,20 +334,28 @@ impl RuntimeCore {
                 let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
                 let commit_gen = self.commit.commit_gen();
                 let sample = st.snap_phase.needs_sample(commit_gen, pinned, s).then(|| self.scroll_snap_sample(i, pinned));
-                let phase_pair = if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
+                let phase_triple = if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
                     (st.held, st.drawn) = (held, hold);
                     match sample {
                         Some(sample) => st.snap_phase.step_sample(commit_gen, drawn, exact_f64, pinned, sample, s),
-                        None => st.snap_phase.step_pair(SnapEvent::Still { drawn, exact: exact_f64 }),
+                        None => st.snap_phase.step_triple(SnapEvent::Still { drawn, exact: exact_f64 }),
                     }
                 } else {
-                    (0.0, 0.0)
+                    (0.0, 0.0, 0)
                 };
-                dy -= drawn;
-                next_rigid[1] -= drawn;
-                next_cold.in_scroll = true;
-                (next_cold.snap_phase, next_cold.snap_phase_exact) =
-                    scroll::drawn::combine_phase_px((next_cold.snap_phase, next_cold.snap_phase_exact), phase_pair);
+                if next_cold.in_scroll {
+                    scroll_pose::add_f32_err(&mut dy, &mut next_cold.scroll_dy_err, -drawn);
+                    scroll_pose::add_f32_err(&mut next_rigid[1], &mut next_cold.scroll_rigid_err, -drawn);
+                } else {
+                    dy -= drawn;
+                    next_rigid[1] -= drawn;
+                    next_cold.in_scroll = true;
+                }
+                (next_cold.snap_phase, next_cold.snap_phase_exact, next_cold.snap_shift_int) =
+                    scroll::drawn::combine_phase_triple(
+                        (next_cold.snap_phase, next_cold.snap_phase_exact, next_cold.snap_shift_int),
+                        phase_triple,
+                    );
             }
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);
             if n.scroll_axes.x() && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
@@ -356,7 +365,8 @@ impl RuntimeCore {
             }
             if open_cache && sc > 1e-4 {
                 dx += (r_exact[0] / s - rect_pt[0]) / sc;
-                dy += (r_exact[1] / s - rect_pt[1]) / sc;
+                let off_y = (r_exact[1] / s - rect_pt[1]) / sc;
+                if next_cold.scroll_dy_err != 0.0 { scroll_pose::add_f32_err(&mut dy, &mut next_cold.scroll_dy_err, off_y); } else { dy += off_y; }
             }
             let (mut cover_offset, mut outer) = (pcold.cover, pcold.outer);
             let scale_motion = if cover.is_some() { ScaleMotion::Moving } else { scale_motion };
@@ -391,6 +401,11 @@ impl RuntimeCore {
             next_cold.outer = outer;
             next_cold.anchor = anchor;
             next_cold.anchor_to = anchor_to;
+            (next_cold.exact_anchor_y, next_cold.exact_anchor_to_y, next_cold.has_exact_anchor) =
+                match exact_anchor.filter(|_| cover.is_none()) {
+                    Some([a, at]) => (a, at, true),
+                    None => (0.0, 0.0, false),
+                };
             next_cold.blur = blur;
             next_cold.brightness = eff_brightness;
             next_cold.cover = cover_offset;
@@ -411,6 +426,9 @@ impl RuntimeCore {
                     && next_rigid == pinh.rigid
                     && next_cold.snap_phase == pcold.snap_phase
                     && next_cold.snap_phase_exact == pcold.snap_phase_exact
+                    && next_cold.snap_shift_int == pcold.snap_shift_int
+                    && next_cold.scroll_dy_err == pcold.scroll_dy_err
+                    && next_cold.scroll_rigid_err == pcold.scroll_rigid_err
                     && next_cold.in_scroll == pcold.in_scroll
                     && pixel_snap::frames(&n.vis)
                     && (self.tree.nodes.get(i + 1).is_some_and(|c| c.parent == Some(i))
