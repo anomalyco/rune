@@ -5,7 +5,7 @@ use std::rc::Rc;
 use super::*;
 use crate::{Env, GesturePhase, ScrollPos, ScrollSource, ScrollSpec, WheelEvent, col, el, row};
 
-const DT: f32 = 1.0 / 60.0;
+const DT: f64 = 1.0 / 60.0;
 
 fn offset_y<S>(rt: &Runtime<S>, path: &str) -> f64 {
     let id = rt
