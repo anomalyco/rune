@@ -338,3 +338,145 @@ fn degenerate_zero_negative_and_non_finite_inputs_return_none_without_panicking(
     assert_eq!(origin[0].to_bits(), 0.0f32.to_bits());
     assert_eq!(origin[1].to_bits(), 0.0f32.to_bits());
 }
+
+#[test]
+fn fit_in_exact_eliminates_snap_slivers_and_jitter() {
+    let whole = [0.0, 0.0, 1.0, 1.0];
+    let aligns = [Align::Start, Align::Center, Align::End];
+
+    // Exact #4420 repro: 1920x1080 in 590 x 331.875 snapped to 590 x 331 or 590 x 332.
+    for snapped in [[8.0, 118.0, 590.0, 331.0], [8.0, 117.0, 590.0, 332.0]] {
+        for ax in aligns {
+            for ay in aligns {
+                let place = SurfacePlace::anchored(ax, ay);
+                assert_eq!(
+                    fit_in_exact(Some(SurfaceFit::Fit), place, snapped, [590.0, 331.875], (1920, 1080), 1.0),
+                    (snapped, whole),
+                    "exact 16:9 must cover {snapped:?} for anchor ({ax:?}, {ay:?})",
+                );
+            }
+        }
+    }
+
+    // Snapped width wider than exact_size.round() (e.g. x = 8.4..597.7333 -> 8..598 = 590 vs 589.3333).
+    assert_eq!(
+        fit_in_exact(
+            Some(SurfaceFit::Fit),
+            SurfacePlace::CENTRED,
+            [8.0, 117.0, 590.0, 332.0],
+            [589.3333, 331.5],
+            (1920, 1080),
+            1.0,
+        ),
+        ([8.0, 117.0, 590.0, 332.0], whole),
+    );
+
+    // Sub-pixel spare (< 1 px) covers the snapped box; exact >= 1 px spare still letterboxes.
+    assert_eq!(
+        fit_in(Some(SurfaceFit::Fit), SurfacePlace::CENTRED, [0.0, 0.0, 100.0, 57.0], (1920, 1080), 1.0),
+        ([0.0, 0.0, 100.0, 57.0], whole),
+    );
+    assert_eq!(
+        fit_in(Some(SurfaceFit::Fit), SurfacePlace::CENTRED, [0.0, 0.0, 200.0, 112.0], (1920, 1080), 1.0),
+        ([0.0, 0.0, 200.0, 112.0], whole),
+    );
+    assert_eq!(
+        fit_in(Some(SurfaceFit::Fit), SurfacePlace::CENTRED, [0.0, 0.0, 100.0, 100.0], (100, 99), 1.0),
+        ([0.0, 1.0, 100.0, 99.0], whole),
+    );
+    // f64 cross-product avoids f32 rounding drift turning an exact 1 px bar (28x21 in 4x4) into < 1 px.
+    assert_eq!(
+        fit_in(Some(SurfaceFit::Fit), SurfacePlace::CENTRED, [0.0, 0.0, 4.0, 4.0], (28, 21), 1.0),
+        ([0.0, 1.0, 4.0, 3.0], whole),
+    );
+    assert_eq!(
+        fit_in_exact(
+            Some(SurfaceFit::Fit),
+            SurfacePlace::CENTRED,
+            [0.0, 0.0, 591.0, 331.0],
+            [591.0, 331.875],
+            (1920, 1080),
+            1.0,
+        ),
+        ([1.0, 0.0, 590.0, 331.0], whole),
+    );
+
+    // Sweep aspect ratios (incl. ultrawide/tall/odd primes), fractional DPI scales, odd logical widths,
+    // and fractional positions using the runtime's 1/64 px quantized exact edges and half-up snapping.
+    let q64 = |v: f32| (v * 64.0).round() / 64.0;
+    let snap_edge = |v: f32| (q64(v) + 0.5).floor();
+    for (iw, ih) in [
+        (1920u32, 1080u32),
+        (1080, 1920),
+        (2560, 1080),
+        (2000, 200),
+        (200, 2000),
+        (317, 113),
+        (1919, 1079),
+    ] {
+        for scale in [1.0f32, 1.25, 1.333_333_4, 1.5, 1.75, 2.0, 2.25, 3.0] {
+            for wl in [17.0f32, 33.0, 55.5, 99.0, 101.3, 333.33, 590.0, 591.0, 777.125] {
+                let hl = wl * (ih as f32) / (iw as f32);
+                for step in 0..10 {
+                    let ox = step as f32 * 0.11;
+                    let oy = ((step * 3 + 2) % 10) as f32 * 0.11;
+                    let (ex0, ey0) = (q64(ox * scale), q64(oy * scale));
+                    let (ex1, ey1) = (q64((ox + wl) * scale), q64((oy + hl) * scale));
+                    let (sx0, sy0) = (snap_edge(ex0), snap_edge(ey0));
+                    let (sx1, sy1) = (snap_edge(ex1), snap_edge(ey1));
+                    let (sw, sh) = (sx1 - sx0, sy1 - sy0);
+                    if sw <= 0.0 || sh <= 0.0 {
+                        continue;
+                    }
+                    let snapped = [sx0, sy0, sw, sh];
+                    let (got, crop) = fit_in_exact(
+                        Some(SurfaceFit::Fit),
+                        SurfacePlace::CENTRED,
+                        snapped,
+                        [ex1 - ex0, ey1 - ey0],
+                        (iw, ih),
+                        1.0,
+                    );
+                    assert_eq!(
+                        (got, crop),
+                        (snapped, whole),
+                        "sliver for ({iw}x{ih}) scale={scale} wl={wl} step={step}: snapped={snapped:?} got={got:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    // Genuinely letterboxed 16:9 image in a 4:3 box panning horizontally: snapped w alternates
+    // between 589 and 590, yet the constraining width stays covered and letterboxed height stays locked.
+    let exact_4_3 = [589.4, 442.05];
+    let (r_narrow, _) = fit_in_exact(Some(SurfaceFit::Fit), SurfacePlace::CENTRED, [10.0, 20.0, 589.0, 442.0], exact_4_3, (1920, 1080), 1.0);
+    let (r_wide, _) = fit_in_exact(Some(SurfaceFit::Fit), SurfacePlace::CENTRED, [10.0, 20.0, 590.0, 442.0], exact_4_3, (1920, 1080), 1.0);
+    assert_eq!(r_narrow[2], 589.0);
+    assert_eq!(r_wide[2], 590.0);
+    assert_eq!(r_narrow[3], 332.0);
+    assert_eq!(r_wide[3], 332.0);
+    assert_eq!(r_narrow[1], r_wide[1]);
+
+    // Gliding resize (fractional h -> u == 0) keeps exact-aspect image filling the gliding box,
+    // while unsnapped snap_weight == 0 preserves continuous sub-pixel letterboxing.
+    let (gliding, _) = fit_in_exact(
+        Some(SurfaceFit::Fit),
+        SurfacePlace::CENTRED,
+        [8.0, 117.8, 590.0, 331.4],
+        [590.0, 331.875],
+        (1920, 1080),
+        1.0,
+    );
+    assert_eq!(gliding, [8.0, 117.8, 590.0, 331.4]);
+    let (unsnapped, _) = fit_in(Some(SurfaceFit::Fit), SurfacePlace::CENTRED, [0.0, 0.0, 50.0, 50.0], (100, 99), 0.0);
+    assert!((unsnapped[3] - 49.5).abs() < 1e-5, "snap_weight=0 must stay continuous: {unsnapped:?}");
+
+    // Degenerate exact_size safely falls back to rect's dimensions.
+    for bad in [[0.0, 40.0], [40.0, 0.0], [-5.0, 40.0], [f32::NAN, 40.0], [f32::INFINITY, 40.0]] {
+        assert_eq!(
+            fit_in_exact(Some(SurfaceFit::Fit), SurfacePlace::CENTRED, [10.0, 20.0, 40.0, 40.0], bad, (80, 20), 1.0),
+            ([10.0, 35.0, 40.0, 10.0], whole),
+        );
+    }
+}
