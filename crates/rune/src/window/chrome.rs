@@ -224,6 +224,8 @@ fn caption(
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
         titlebar.filter(|_| w.native.own_frame).map(|t| {
+            #[cfg(all(target_os = "linux", not(feature = "dbus")))]
+            crate::titlebar::linux::ensure_fallback_layout();
             let (layout, generation) = crate::titlebar::linux::desktop_layout_with_generation();
             w.native.desktop_layout_gen.set(generation);
             linux_caption(t, layout, w.is_maximized(), w.is_full_screen(), w.window.is_resizable(), wm)

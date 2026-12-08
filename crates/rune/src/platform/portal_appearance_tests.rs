@@ -458,6 +458,7 @@ fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
         (APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, PortalKey::ColorScheme),
         (APPEARANCE_NAMESPACE, CONTRAST_KEY, PortalKey::Contrast),
         (APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY, PortalKey::ReducedMotion),
+        (APPEARANCE_NAMESPACE, BUTTON_PLACEMENT_KEY, PortalKey::ButtonPlacement),
         (GNOME_INTERFACE_NAMESPACE, ENABLE_ANIMATIONS_KEY, PortalKey::EnableAnimations),
         (GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY, PortalKey::TextScalingFactor),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY, PortalKey::CursorBlink),

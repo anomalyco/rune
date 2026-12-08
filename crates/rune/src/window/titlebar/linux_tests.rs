@@ -255,3 +255,348 @@ fn server_resize_edges_respects_policy_compositor_and_window_state() {
     }
 }
 
+#[test]
+fn button_placement_from_sides_follows_xdg_spec_and_deduplicates_across_sides() {
+    // Spec example 1: leading cluster reversed into middle-to-edge storage (close leftmost).
+    assert_eq!(
+        ButtonLayout::from_sides(["close", "minimize", "maximize"], [""; 0]),
+        ButtonLayout { buttons: [Some(Maximize), Some(Minimize), Some(Close)], leading: true },
+    );
+    // Spec example 2: trailing close alone.
+    assert_eq!(
+        ButtonLayout::from_sides([""; 0], ["close"]),
+        ButtonLayout { buttons: [Some(Close), None, None], leading: false },
+    );
+    // Trailing full standard cluster equals ButtonLayout::default().
+    assert_eq!(
+        ButtonLayout::from_sides([""; 0], ["minimize", "maximize", "close"]),
+        ButtonLayout::default(),
+    );
+    // Spec example 3: split across sides picks the side containing close.
+    assert_eq!(
+        ButtonLayout::from_sides(["close"], ["maximize"]),
+        ButtonLayout { buttons: [Some(Close), None, None], leading: true },
+    );
+    assert_eq!(
+        ButtonLayout::from_sides(["minimize"], ["close", "maximize"]),
+        ButtonLayout { buttons: [Some(Close), Some(Maximize), None], leading: false },
+    );
+    // Spec example 4: duplicate button across tuples keeps the first occurrence only.
+    assert_eq!(
+        ButtonLayout::from_sides(["close", "maximize"], ["close"]),
+        ButtonLayout { buttons: [Some(Maximize), Some(Close), None], leading: true },
+    );
+    assert_eq!(
+        ButtonLayout::from_sides(["minimize"], ["minimize", "maximize"]),
+        ButtonLayout { buttons: [Some(Maximize), None, None], leading: false },
+    );
+    // Duplicate within leading side keeps the first (outermost left) occurrence.
+    assert_eq!(
+        ButtonLayout::from_sides(["close", "minimize", "close"], [""; 0]),
+        ButtonLayout { buttons: [Some(Minimize), Some(Close), None], leading: true },
+    );
+    // Empty tuples explicitly hide all caption buttons.
+    assert_eq!(
+        ButtonLayout::from_sides([""; 0], [""; 0]),
+        ButtonLayout { buttons: [None; 3], leading: false },
+    );
+    // Unknown tokens and surrounding whitespace are handled safely; names are case-sensitive.
+    assert_eq!(
+        ButtonLayout::from_sides(["icon", "appmenu", "CLOSE"], [" minimize ", "spacer", "close"]),
+        ButtonLayout { buttons: [Some(Minimize), Some(Close), None], leading: false },
+    );
+}
+
+#[test]
+fn button_layout_parse_handles_malformed_and_colon_split_strings() {
+    assert_eq!(ButtonLayout::parse(":"), ButtonLayout { buttons: [None; 3], leading: false });
+    assert_eq!(ButtonLayout::parse(":::"), ButtonLayout { buttons: [None; 3], leading: false });
+    assert_eq!(ButtonLayout::parse("   "), ButtonLayout { buttons: [None; 3], leading: false });
+    assert_eq!(ButtonLayout::parse(",,,:,,,"), ButtonLayout { buttons: [None; 3], leading: false });
+    assert_eq!(
+        ButtonLayout::parse("close:minimize:maximize"),
+        ButtonLayout { buttons: [Some(Close), None, None], leading: true },
+    );
+    assert_eq!(
+        ButtonLayout::parse("menu:minimize,maximize,close"),
+        ButtonLayout::default(),
+    );
+    assert_eq!(
+        ButtonLayout::parse("close,maximize,minimize:"),
+        ButtonLayout { buttons: [Some(Minimize), Some(Maximize), Some(Close)], leading: true },
+    );
+    assert_eq!(
+        ButtonLayout::parse("unknown,foo:bar,baz"),
+        ButtonLayout { buttons: [None; 3], leading: false },
+    );
+    assert_eq!(
+        ButtonLayout::parse("minimize,maximize"),
+        ButtonLayout { buttons: [Some(Maximize), Some(Minimize), None], leading: true },
+    );
+}
+
+#[test]
+fn parse_kwinrc_reads_kdecoration2_buttons_and_respects_kwin_defaults() {
+    // Missing section or missing keys returns None so callers keep fallback/default.
+    assert_eq!(parse_kwinrc_button_layout(""), None);
+    assert_eq!(parse_kwinrc_button_layout("# comment\n; semicolon\n[General]\nButtonsOnLeft=XAI\n"), None);
+    assert_eq!(parse_kwinrc_button_layout("[org.kde.kdecoration2]\ntheme=Breeze\n"), None);
+
+    // KWin explicit default (`MS` / `HIAX`) matches ButtonLayout::default().
+    let default_rc = "[org.kde.kdecoration2]\nButtonsOnLeft=MS\nButtonsOnRight=HIAX\n";
+    assert_eq!(parse_kwinrc_button_layout(default_rc), Some(ButtonLayout::default()));
+
+    // macOS-style left cluster with empty right side (X leftmost, A middle, I innermost).
+    let mac_rc = "[org.kde.kdecoration2]\nButtonsOnLeft=XAI\nButtonsOnRight=\n";
+    assert_eq!(
+        parse_kwinrc_button_layout(mac_rc),
+        Some(ButtonLayout { buttons: [Some(Minimize), Some(Maximize), Some(Close)], leading: true }),
+    );
+    let left_xia = "[org.kde.kdecoration2]\nButtonsOnLeft=XIA\nButtonsOnRight=M\n";
+    assert_eq!(
+        parse_kwinrc_button_layout(left_xia),
+        Some(ButtonLayout { buttons: [Some(Maximize), Some(Minimize), Some(Close)], leading: true }),
+    );
+
+    // Only ButtonsOnRight written (KWin omits unchanged ButtonsOnLeft=MSE).
+    assert_eq!(
+        parse_kwinrc_button_layout("[org.kde.kdecoration2]\nButtonsOnRight=HX\n"),
+        Some(ButtonLayout { buttons: [Some(Close), None, None], leading: false }),
+    );
+    assert_eq!(
+        parse_kwinrc_button_layout("[org.kde.kdecoration2]\nButtonsOnRight=AX\n"),
+        Some(ButtonLayout { buttons: [Some(Maximize), Some(Close), None], leading: false }),
+    );
+
+    // Only ButtonsOnLeft written (KWin keeps default ButtonsOnRight=HIAX, deduping moved buttons).
+    assert_eq!(
+        parse_kwinrc_button_layout("[org.kde.kdecoration2]\nButtonsOnLeft=XAI\n"),
+        Some(ButtonLayout { buttons: [Some(Minimize), Some(Maximize), Some(Close)], leading: true }),
+    );
+    assert_eq!(
+        parse_kwinrc_button_layout("[org.kde.kdecoration2]\nButtonsOnLeft=X\n"),
+        Some(ButtonLayout { buttons: [Some(Close), None, None], leading: true }),
+    );
+    assert_eq!(
+        parse_kwinrc_button_layout("[org.kde.kdecoration2]\nButtonsOnLeft=I\n"),
+        Some(ButtonLayout { buttons: [Some(Maximize), Some(Close), None], leading: false }),
+    );
+
+    // Explicitly hiding all caption buttons (empty or non-caption letters only).
+    assert_eq!(
+        parse_kwinrc_button_layout("[org.kde.kdecoration2]\nButtonsOnLeft=\nButtonsOnRight=\n"),
+        Some(ButtonLayout { buttons: [None; 3], leading: false }),
+    );
+    assert_eq!(
+        parse_kwinrc_button_layout("[org.kde.kdecoration2]\nButtonsOnLeft=MNS\nButtonsOnRight=HFBE_\n"),
+        Some(ButtonLayout { buttons: [None; 3], leading: false }),
+    );
+
+    // UTF-8 BOM, CRLF, comments, malformed lines, duplicates, repeated keys (last wins), next section ignored.
+    let messy = "\u{feff}[Windows]\r\nButtonsOnLeft=X\r\n\r\n[ org.kde.kdecoration2 ]\r\n# ignore\r\nno-equals-line\r\nButtonsOnRight = IAX\r\nButtonsOnRight = XXAA\r\n[org.kde.kdecoration2.extra]\r\nButtonsOnLeft=XAI\r\n";
+    assert_eq!(
+        parse_kwinrc_button_layout(messy),
+        Some(ButtonLayout { buttons: [Some(Close), Some(Maximize), None], leading: false }),
+    );
+
+    // KWin letter codes are uppercase only.
+    assert_eq!(
+        parse_kwinrc_button_layout("[org.kde.kdecoration2]\nButtonsOnLeft=xai\nButtonsOnRight=iax\n"),
+        Some(ButtonLayout { buttons: [None; 3], leading: false }),
+    );
+}
+
+#[test]
+fn parse_gtk_settings_ini_reads_decoration_layout() {
+    assert_eq!(parse_gtk_settings_ini_button_layout(""), None);
+    assert_eq!(
+        parse_gtk_settings_ini_button_layout("[Other]\ngtk-decoration-layout=close:\n"),
+        None,
+    );
+    assert_eq!(
+        parse_gtk_settings_ini_button_layout("[Settings]\ngtk-theme-name=Adwaita\n"),
+        None,
+    );
+    assert_eq!(
+        parse_gtk_settings_ini_button_layout("[Settings]\ngtk-decoration-layout=menu:close\n"),
+        Some(ButtonLayout { buttons: [Some(Close), None, None], leading: false }),
+    );
+    // Case-insensitive section and key, BOM, CRLF, quotes, comments, last duplicate wins.
+    let ini = "\u{feff}[settings]\r\n# comment\r\n; note\r\nGTK-DECORATION-LAYOUT = \"appmenu:close\"\r\ngtk-decoration-layout = 'close,minimize,maximize:menu'\r\nmalformed_line\r\n[Other]\r\ngtk-decoration-layout=:close\r\n";
+    assert_eq!(
+        parse_gtk_settings_ini_button_layout(ini),
+        Some(ButtonLayout { buttons: [Some(Maximize), Some(Minimize), Some(Close)], leading: true }),
+    );
+    // Empty value explicitly requests no buttons.
+    assert_eq!(
+        parse_gtk_settings_ini_button_layout("[Settings]\ngtk-decoration-layout=\n"),
+        Some(ButtonLayout { buttons: [None; 3], leading: false }),
+    );
+}
+
+#[test]
+fn resolve_button_layout_fallback_orders_sources_by_desktop() {
+    let kde_left = ButtonLayout { buttons: [Some(Close), None, None], leading: true };
+    let gnome_close = ButtonLayout { buttons: [Some(Close), None, None], leading: false };
+    let gtk_two = ButtonLayout { buttons: [Some(Maximize), Some(Close), None], leading: false };
+
+    // KDE prefers kwinrc, falls back to gtk settings.ini, and skips GSettings.
+    assert_eq!(
+        resolve_button_layout_fallback(
+            true,
+            || Some(kde_left),
+            || panic!("KDE must not query GNOME GSettings default"),
+            || Some(gtk_two),
+        ),
+        Some(kde_left),
+    );
+    assert_eq!(
+        resolve_button_layout_fallback(
+            true,
+            || None,
+            || panic!("KDE must not query GNOME GSettings default"),
+            || Some(gtk_two),
+        ),
+        Some(gtk_two),
+    );
+    assert_eq!(
+        resolve_button_layout_fallback(
+            true,
+            || None,
+            || panic!("KDE must not query GNOME GSettings default"),
+            || None,
+        ),
+        None,
+    );
+
+    // Non-KDE prefers GSettings -> GTK settings.ini -> kwinrc -> None (default).
+    assert_eq!(
+        resolve_button_layout_fallback(false, || Some(kde_left), || Some(gnome_close), || Some(gtk_two)),
+        Some(gnome_close),
+    );
+    assert_eq!(
+        resolve_button_layout_fallback(false, || Some(kde_left), || None, || Some(gtk_two)),
+        Some(gtk_two),
+    );
+    assert_eq!(
+        resolve_button_layout_fallback(false, || Some(kde_left), || None, || None),
+        Some(kde_left),
+    );
+    assert_eq!(
+        resolve_button_layout_fallback(false, || None, || None, || None),
+        None,
+    );
+}
+
+#[test]
+fn layout_slot_enforces_source_precedence_and_avoids_redundant_redraws() {
+    let close_right = ButtonLayout { buttons: [Some(Close), None, None], leading: false };
+    let close_left = ButtonLayout { buttons: [Some(Close), None, None], leading: true };
+    let empty = ButtonLayout { buttons: [None; 3], leading: false };
+
+    let mut slot = LayoutSlot::new();
+    assert_eq!(slot.effective(), ButtonLayout::default());
+    assert!(!slot.has_portal());
+
+    // Fallback matching default records without triggering a redundant redraw.
+    assert!(!slot.record(ButtonLayout::default(), LayoutSource::Fallback));
+    assert!(!slot.has_portal());
+    assert!(slot.record(close_right, LayoutSource::Fallback));
+    assert_eq!(slot.effective(), close_right);
+
+    // GNOME portal matching fallback upgrades authority without a redundant redraw.
+    assert!(!slot.record(close_right, LayoutSource::PortalGnome));
+    assert!(slot.has_portal());
+    // Fallback can no longer overwrite GNOME portal.
+    assert!(!slot.record(close_left, LayoutSource::Fallback));
+    assert_eq!(slot.effective(), close_right);
+    // Live GNOME portal SettingChanged updates when different.
+    assert!(slot.record(close_left, LayoutSource::PortalGnome));
+    assert_eq!(slot.effective(), close_left);
+
+    // Standard XDG button-placement supersedes GNOME portal and blocks future GNOME updates.
+    assert!(slot.record(close_right, LayoutSource::PortalPlacement));
+    assert_eq!(slot.effective(), close_right);
+    assert!(!slot.record(close_left, LayoutSource::PortalGnome));
+    assert!(!slot.record(close_left, LayoutSource::Fallback));
+    assert_eq!(slot.effective(), close_right);
+    // Live button-placement SettingChanged updates (including clearing to empty).
+    assert!(slot.record(empty, LayoutSource::PortalPlacement));
+    assert_eq!(slot.effective(), empty);
+    assert!(!slot.record(empty, LayoutSource::PortalPlacement));
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[test]
+fn parse_portal_button_placement_handles_nested_variants_and_rejects_bad_types() {
+    use zbus::zvariant::{Array, Signature, StructureBuilder, Value};
+
+    fn make_asas<'a>(left: Vec<&'a str>, right: Vec<&'a str>) -> Value<'a> {
+        let s = StructureBuilder::new()
+            .append_field(Value::Array(Array::from(left)))
+            .append_field(Value::Array(Array::from(right)))
+            .build()
+            .unwrap();
+        Value::Structure(s)
+    }
+
+    // Direct `(asas)` (leading cluster).
+    let leading = make_asas(vec!["close", "minimize", "maximize"], vec![]);
+    assert_eq!(
+        parse_portal_button_placement(&leading),
+        Some(ButtonLayout { buttons: [Some(Maximize), Some(Minimize), Some(Close)], leading: true }),
+    );
+    // Single-wrapped (`ReadOne`) and double-wrapped (`Read`) variants.
+    let trailing = make_asas(vec![], vec!["close"]);
+    let once = Value::Value(Box::new(trailing));
+    assert_eq!(
+        parse_portal_button_placement(&once),
+        Some(ButtonLayout { buttons: [Some(Close), None, None], leading: false }),
+    );
+    let twice = Value::Value(Box::new(once));
+    assert_eq!(
+        parse_portal_button_placement(&twice),
+        Some(ButtonLayout { buttons: [Some(Close), None, None], leading: false }),
+    );
+    // Empty `as` arrays yield explicit empty layout (no buttons).
+    assert_eq!(
+        parse_portal_button_placement(&make_asas(vec![], vec![])),
+        Some(ButtonLayout { buttons: [None; 3], leading: false }),
+    );
+    // Malformed / wrong D-Bus types return None.
+    assert_eq!(parse_portal_button_placement(&Value::Str("appmenu:close".into())), None);
+    assert_eq!(parse_portal_button_placement(&Value::U32(1)), None);
+    let one_field = Value::Structure(
+        StructureBuilder::new()
+            .append_field(Value::Array(Array::from(vec!["close"])))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(parse_portal_button_placement(&one_field), None);
+    let three_fields = Value::Structure(
+        StructureBuilder::new()
+            .append_field(Value::Array(Array::from(vec!["close"])))
+            .append_field(Value::Array(Array::new(&Signature::Str)))
+            .append_field(Value::Array(Array::new(&Signature::Str)))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(parse_portal_button_placement(&three_fields), None);
+    let wrong_empty_elem = Value::Structure(
+        StructureBuilder::new()
+            .append_field(Value::Array(Array::new(&Signature::U32)))
+            .append_field(Value::Array(Array::new(&Signature::Str)))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(parse_portal_button_placement(&wrong_empty_elem), None);
+    let wrong_elem = Value::Structure(
+        StructureBuilder::new()
+            .append_field(Value::Array(Array::from(vec![1u32])))
+            .append_field(Value::Array(Array::from(vec!["close"])))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(parse_portal_button_placement(&wrong_elem), None);
+}
+
