@@ -105,8 +105,9 @@ impl Menu {
     /// shortcut hints, and arbitrarily nested submenus), anchors at `request.anchor_rect()`
     /// (dropping below the element, or covering it when `request.positioned()` is set) or at
     /// `request.point()`, flips/clamps and scrolls inside small windows via `El::anchored_fit`,
-    /// and invokes `on_resolve(state, Some(id), tx)` on pick or `on_resolve(state, None, tx)` on
-    /// Escape or outside click.
+    /// invokes `on_resolve(state, Some(id), tx)` on pick or `on_resolve(state, None, tx)` on
+    /// Escape or outside click, and follows [`PopupMenuRequest::is_open`] so menus already
+    /// answered or dismissed by Rune (for example on window blur) stop mounting automatically.
     ///
     /// ```
     /// use rune::{El, PopupMenuRequest, Tx};
@@ -138,7 +139,7 @@ impl Menu {
         let mut menu = Menu::new(key)
             .label(rune::labels::label(rune::Label::ContextMenu))
             .min_width(req.min_width().max(160.0))
-            .open(true)
+            .open(req.is_open())
             .on_close_tx(move |s: &mut S, tx: &mut Tx| {
                 close_open.borrow_mut().clear();
                 close_resolve(s, None, tx);

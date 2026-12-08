@@ -88,6 +88,7 @@ pub(crate) use reads::read_caret;
 pub(crate) use reads::read_field_selection;
 pub(crate) use reads::read_layout;
 pub(crate) use reads::read_layout_with;
+pub(crate) use reads::read_popup_open;
 pub(crate) use reads::read_selection;
 pub(crate) use reads::read_window_size;
 pub(crate) use reads::recording;
@@ -574,6 +575,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::Selection(_) => "selection".into(),
             Read::FieldSelection(k, _) => format!("field_selection {k}"),
             Read::WindowSize(_) => "window_size".into(),
+            Read::PopupOpen(..) => "popup_menu_fallback_open".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }

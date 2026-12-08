@@ -273,6 +273,35 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn window_backdrop(&self) -> crate::WindowBackdrop { self.core.window_backdrop() }
+    /// Whether a fallback pop-up menu handed to
+    /// [`App::on_popup_menu`](crate::App::on_popup_menu) is currently open and still waiting for
+    /// [`Tx::resolve_popup_menu`](crate::Tx::resolve_popup_menu).
+    ///
+    /// Returns `false` before any menu is delivered, once answered via
+    /// [`Tx::resolve_popup_menu`](crate::Tx::resolve_popup_menu) (including immediately while a
+    /// closing modal waits for commit before executing a pick), or once Rune dismisses it (on
+    /// window blur, anchor element removal, a superseding menu request, or window cancellation).
+    /// For per-request liveness across superseding menus, see
+    /// [`PopupMenuRequest::is_open`](crate::PopupMenuRequest::is_open).
+    ///
+    /// Views and `memo` / `memo::region` scopes that read this rebuild automatically when the
+    /// open state changes; unrelated memos stay cached.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(if cx.popup_menu_fallback_open() { "open" } else { "closed" }).w(100.0).h(20.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert!(rt.find("closed").is_some());
+    /// ```
+    #[inline]
+    pub fn popup_menu_fallback_open(&self) -> bool {
+        let open = self.core.popup_fallback_open.get();
+        crate::memo::read_popup_open(&self.core.popup_fallback_open, open);
+        open
+    }
     /// Whether the active surface and OS/compositor can currently activate `backdrop`, even while
     /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) is selected.
     ///

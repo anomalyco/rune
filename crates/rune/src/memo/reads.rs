@@ -1,6 +1,7 @@
 //! Layout, caret, selection and [`Tracked`](crate::Tracked) reads recorded inside a memo build,
 //! validated on reuse, and replayed toward the enclosing view.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::runtime::layout_read::{
@@ -25,6 +26,9 @@ pub(super) enum Read {
     FieldSelection(String, Rc<[[f32; 4]]>),
     /// A `Cx::window_size` read, and the content size in view points it returned.
     WindowSize((f32, f32)),
+    /// A `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read: its live shared flag
+    /// and the open state it returned.
+    PopupOpen(Rc<Cell<bool>>, bool),
 }
 
 impl PartialEq for Read {
@@ -36,6 +40,7 @@ impl PartialEq for Read {
             (Read::Selection(a), Read::Selection(b)) => a == b,
             (Read::FieldSelection(a, x), Read::FieldSelection(b, y)) => a == b && x == y,
             (Read::WindowSize(a), Read::WindowSize(b)) => a == b,
+            (Read::PopupOpen(a, x), Read::PopupOpen(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -58,6 +63,7 @@ impl Seen {
             Read::Selection(boxes) => !boxes_moved(boxes, &self.layout.selection),
             Read::FieldSelection(key, boxes) => !boxes_moved(boxes, field_selection_of(&self.layout.field_selection, key)),
             Read::WindowSize(size) => self.window_size == *size,
+            Read::PopupOpen(flag, open) => flag.get() == *open,
         }
     }
 }
@@ -82,6 +88,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::Selection(_) => note_read(&mut replayed.layout, SELECTION, None),
             Read::FieldSelection(k, _) => note_read(&mut replayed.layout, &field_selection_key(k), None),
             Read::WindowSize(_) => replayed.window_size = true,
+            Read::PopupOpen(..) => {}
         }
     }
 }
@@ -115,6 +122,12 @@ pub(crate) struct Replayed {
 /// Records a `Cx::window_size` read for the memo building, if any.
 pub(crate) fn read_window_size(size: (f32, f32)) {
     record(|| Read::WindowSize(size));
+}
+
+/// Records a `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read for the memo
+/// building, if any.
+pub(crate) fn read_popup_open(flag: &Rc<Cell<bool>>, open: bool) {
+    record(|| Read::PopupOpen(Rc::clone(flag), open));
 }
 
 /// Records a `Cx::caret` read for the memo building, if any.

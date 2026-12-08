@@ -609,6 +609,7 @@ impl RuntimeCore {
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             keyboard_cues: false,
+            popup_fallback_open: self.host.popup_fallback_open.clone(),
             display_features: None,
             maximized: self.host.maximized,
             full_screen: self.host.full_screen,

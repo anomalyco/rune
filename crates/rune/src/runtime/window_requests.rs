@@ -154,6 +154,10 @@ pub(crate) struct HostState {
     pub(in crate::runtime) popup_fallback: popup_fallback::PopupFallbackState,
     /// Monotonic token tagging each opened fallback pop-up menu.
     pub(in crate::runtime) popup_fallback_seq: u64,
+    /// Live flag mirroring `popup_fallback.is_open()` for `Cx::popup_menu_fallback_open`.
+    pub(in crate::runtime) popup_fallback_open: Rc<std::cell::Cell<bool>>,
+    /// Shared `PopupMenuRequest::is_open` flag for the currently open fallback pop-up menu.
+    pub(in crate::runtime) popup_fallback_request_open: Option<Rc<std::cell::Cell<bool>>>,
     /// Test-only seam forcing `App::on_popup_menu` even where `popup_menu_supported()` is true.
     #[cfg(test)]
     pub(crate) force_popup_menu_fallback: bool,
@@ -315,6 +319,8 @@ impl HostState {
             in_window_popup_menus: false,
             popup_fallback: Default::default(),
             popup_fallback_seq: 0,
+            popup_fallback_open: Rc::new(std::cell::Cell::new(false)),
+            popup_fallback_request_open: None,
             #[cfg(test)]
             force_popup_menu_fallback: false,
             field_menu_fallback: None,
