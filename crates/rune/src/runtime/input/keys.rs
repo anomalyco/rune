@@ -29,7 +29,7 @@ impl RuntimeCore {
         // Return and Escape that reach a field mid-composition belong to the input method: they
         // confirm or cancel it, and submit, blur and press nothing.
         let composing = self.composing(app);
-        if matches!(ev.key, crate::Key::Enter | crate::Key::Escape) && composing { return Handled; }
+        if key_releases::is_ime_key(&ev.key) && composing { return Handled; }
         // The window's keymap, before anything that has focus (`App::on_key_capture`).
         if app.has_on_key_capture() && !composing && !app.playground_typing() && Tx::took(app.on_key_capture(ev, one), one) {
             return Handled;

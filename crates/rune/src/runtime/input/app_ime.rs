@@ -277,7 +277,7 @@ impl RuntimeCore {
                     return false;
                 }
                 if !matches!(ev.key, crate::Key::Modifier { .. }) {
-                    self.note_key_down(app, false);
+                    self.note_key_down(app, None, Some(&ev.key), false);
                 }
                 let outcome = self.route_key(app, &ev, false, one);
                 self.kbd.note_key_consumed(outcome.consumed());
@@ -289,11 +289,11 @@ impl RuntimeCore {
                         return match &mut ev {
                             Ime::Commit(text) if !text.is_empty() => {
                                 let text = std::mem::take(text);
-                                self.note_key_down(app, false);
                                 let ev = crate::KeyEvent {
                                     key: crate::Key::Text(text),
                                     mods: crate::Mods::default(),
                                 };
+                                self.note_key_down(app, None, Some(&ev.key), false);
                                 let outcome = self.route_key(app, &ev, false, one);
                                 self.kbd.note_key_consumed(outcome.consumed());
                                 outcome.commits()
@@ -374,6 +374,7 @@ impl RuntimeCore {
         if self.app_ime_composing(app) {
             let Some(text) = self.edit.take_app_ime_composing() else { return false };
             self.edit.app_ime_owner = None;
+            self.kbd.clear_ime_key_up();
             if reset_ime {
                 self.edit.composition_gen = self.edit.composition_gen.wrapping_add(1);
             }
@@ -392,9 +393,12 @@ impl RuntimeCore {
         if self.focused_input_read_only() || !self.focused_input().is_some_and(|i| i.access.is_some()) || !self.composing(app) { return false; }
         let mut finished = false;
         self.with_focused(app, |e| { finished = e.finish_composition(); EditOutcome::default() }, one);
-        if finished && reset_ime {
-            self.edit.ime_reset = true;
-            self.edit.composition_gen = self.edit.composition_gen.wrapping_add(1);
+        if finished {
+            self.kbd.clear_ime_key_up();
+            if reset_ime {
+                self.edit.ime_reset = true;
+                self.edit.composition_gen = self.edit.composition_gen.wrapping_add(1);
+            }
         }
         finished
     }
