@@ -220,7 +220,7 @@ fn try_return_to_global(slots: impl IntoIterator<Item = u32>) {
 }
 
 pub(super) fn alloc_id() -> u32 {
-    let Ok(id) = NEXT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1)) else {
+    let Ok(id) = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1)) else {
         panic!("Tracked cell id space exhausted");
     };
     id
