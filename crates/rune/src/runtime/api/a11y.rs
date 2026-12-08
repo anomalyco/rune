@@ -124,6 +124,12 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
+    pub(crate) fn web_ime(&mut self, event: &serde_json::Value) -> bool {
+        self.with_scoped_driver(|core, app| core.web_ime(app, event))
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    #[inline(always)]
     pub(crate) fn web_secure(&mut self, key: &str, text: String) { self.core_mut().web_secure(key, text); }
 
     #[cfg(any(test, target_arch = "wasm32"))]
