@@ -95,6 +95,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         return a.live.is_none();
     }
     let crate::el::TextCold {
+        source,
         live,
         #[cfg(debug_assertions)]
         live_source: _,
@@ -107,7 +108,8 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         text_stroke, text_shadows, code_block_style, text_gradient, secure_revealed,
     } = &**b;
     // LiveText and run-measured cells never preserve epochs across rebuilds.
-    a.live.is_none()
+    opt_box_eq(&a.source, source)
+        && a.live.is_none()
         && live.is_none()
         && a.advance_in.is_none()
         && advance_in.is_none()
@@ -181,33 +183,28 @@ fn same_text_spec(a: &crate::cold::SharedBox<TextSpec>, b: &crate::cold::SharedB
         return a.cold.live.is_none();
     }
     let TextSpec {
-        content, style, color, spans, max_lines, shape, source, cold, reveal, align, inked, wrap,
-        truncate, elide, truncate_fade, justify, case, selectable, redacted, wrap_anywhere, flags,
-        exact_lines, by_line, dir,
+        content, spans, style_ref, cold, shape_key, color, shape_scale, reveal, max_lines, flags,
+        align, wrap, truncate, truncate_fade, justify, selectable, redacted, exact_lines, by_line,
     } = &**b;
-    a.shape == *shape
+    let _ = style_ref;
+    a.flags == *flags
+        && a.shape_scale == *shape_scale
+        && a.shape_key == *shape_key
         && a.color == *color
-        && a.style == *style
+        && (TextSpec::style_ptr_eq(a, b) || a.style == b.style)
         && a.max_lines == *max_lines
         && a.reveal.to_bits() == reveal.to_bits()
         && a.align == *align
-        && a.inked == *inked
         && a.wrap == *wrap
         && a.truncate == *truncate
-        && a.elide == *elide
         && a.truncate_fade == *truncate_fade
         && a.justify == *justify
-        && a.case == *case
         && a.selectable == *selectable
         && a.redacted == *redacted
-        && a.wrap_anywhere == *wrap_anywhere
-        && a.flags == *flags
         && a.exact_lines == *exact_lines
         && a.by_line == *by_line
-        && a.dir == *dir
         && a.content == *content
         && a.spans == *spans
-        && opt_box_eq(&a.source, source)
         && same_text_cold(&a.cold, cold)
 }
 
@@ -467,9 +464,10 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
 
 fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCold>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.live.is_empty() && a.live_placeholder.is_none();
+        return a.input.is_none() && a.live.is_empty() && a.live_placeholder.is_none();
     }
     let NodeCold {
+        elided, input, focus, static_scale, time_scale,
         trace_name, trace_namespace, ride_bottom, label, live, run_layout, tabular_layout,
         live_text_seen, live_placeholder, looping, loop_times, frame_motion, opacity_motion, lead,
         transition, transition_motion, enter_in_instant, matched, matched_motion, above,
@@ -480,7 +478,13 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         scroll_source: _,
     } = &**b;
     // Live bindings and latched LiveText placeholders never count as the same.
-    a.live.is_empty()
+    a.input.is_none()
+        && input.is_none()
+        && a.elided == *elided
+        && a.static_scale.to_bits() == static_scale.to_bits()
+        && a.time_scale.to_bits() == time_scale.to_bits()
+        && same_focus(&a.focus, focus)
+        && a.live.is_empty()
         && live.is_empty()
         && a.live_placeholder.is_none()
         && live_placeholder.is_none()
@@ -537,55 +541,28 @@ fn same_node(
     text: &TextSystem,
 ) -> bool {
     let Node {
-        id, path: _, key, role, parent: _, taffy: _, text: new_text, text_layout, elided, input,
-        focus, handlers, cold, vis, vis_flags, hover_within, target: _, local, inset, motion,
-        static_scale, time_scale, in_row, width_leads, instant_changes, animated_changes,
-        instant_entrances, streaming, whole, inert, selection_off, flow, directed, pin, scale_track,
-        group_fade, virtual_mount, virtual_list, virtual_items, selection_group, window_drag,
-        ime_cursor, ime_option_as_alt, ime_purpose, in_flow, collapsing, moved_stub, text_epoch,
-        epoch: _,
+        id, path: _, key, role, parent: _, text: new_text, text_layout,
+        handlers, cold, vis, hover_within, text_epoch, target: _, local, inset, motion,
+        taffy: _, epoch: _, flags, vis_flags, inert, selection_off, flow,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
-    if old.moved_stub || *moved_stub || old.input.is_some() || input.is_some() {
+    if old.is_moved_stub() || new.is_moved_stub() || old.input.is_some() || cold.input.is_some() {
         return false;
     }
 
     // Cheap scalar checks first to reject changed nodes without touching cold allocations.
     if old.id != *id
         || old.role != *role
+        || old.flags != *flags
         || old.vis_flags != *vis_flags
+        || old.inert != *inert
+        || old.selection_off != *selection_off
+        || old.flow != *flow
         || old.local.w.to_bits() != local.w.to_bits()
         || old.local.h.to_bits() != local.h.to_bits()
         || old.inset.map(f32::to_bits) != inset.map(f32::to_bits)
         || old.text_epoch != *text_epoch
-        || old.elided != *elided
-        || old.static_scale.to_bits() != static_scale.to_bits()
-        || old.time_scale.to_bits() != time_scale.to_bits()
-        || old.in_row != *in_row
-        || old.width_leads != *width_leads
-        || old.instant_changes != *instant_changes
-        || old.animated_changes != *animated_changes
-        || old.instant_entrances != *instant_entrances
-        || old.streaming != *streaming
-        || old.whole != *whole
-        || old.inert != *inert
-        || old.selection_off != *selection_off
-        || old.flow != *flow
-        || old.directed != *directed
-        || old.pin != *pin
-        || old.scale_track != *scale_track
-        || old.group_fade != *group_fade
-        || old.virtual_mount != *virtual_mount
-        || old.virtual_list != *virtual_list
-        || old.virtual_items != *virtual_items
-        || old.selection_group != *selection_group
-        || old.window_drag != *window_drag
-        || old.ime_cursor != *ime_cursor
-        || old.ime_option_as_alt != *ime_option_as_alt
-        || old.ime_purpose != *ime_purpose
-        || old.in_flow != *in_flow
-        || old.collapsing != *collapsing
         || old.motion != *motion
         || old.key != *key
     {
@@ -628,7 +605,6 @@ fn same_node(
     }
 
     memo_reuse::same_visual(&old.vis, vis)
-        && same_focus(&old.focus, focus)
         && same_handlers(&old.handlers, handlers)
         && same_node_cold(&old.cold, cold)
 }

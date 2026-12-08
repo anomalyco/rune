@@ -667,5 +667,5 @@ fn type_size_invariants_preserved() {
     assert_eq!(std::mem::size_of::<El>(), 192);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 224);
+    assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112);
 }

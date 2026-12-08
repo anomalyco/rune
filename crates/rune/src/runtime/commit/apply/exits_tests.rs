@@ -210,7 +210,7 @@ fn plan_hold_layout_collapses_matches_with_reentered_tail_sibling_and_many_sibli
     });
     rt.frame(1.0 / 120.0);
     let c12 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-12")).expect("c-12 exiting");
-    assert!(c12.collapsing, "c-12 should collapse between c-11 and revived c-13");
+    assert!(c12.collapsing(), "c-12 should collapse between c-11 and revived c-13");
     assert_eq!(c12.local.w, 0.0);
     // Seam should sit between `c-11`'s new right edge (12 * 20 = 240) and `c-13`'s new left edge (240).
     assert!((c12.local.x - 240.0).abs() < 0.5, "unexpected collapse seam: {}", c12.local.x);

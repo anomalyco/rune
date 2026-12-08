@@ -520,7 +520,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         // A secondary-only child must not obscure primary input or background blur.
         !self.subtree_exiting(i) && self.allowed(i) && (n.has_primary_handler() || n.input.is_some() || n.role == "textbox"
-            || (n.role == "button" && n.vis_flags.hit()) || n.window_drag != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
+            || (n.role == "button" && n.vis_flags.hit()) || n.window_drag() != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
             || self.is_selectable(i)
             || self.is_line_widget_child(i)
             || (n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i)))

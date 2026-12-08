@@ -116,7 +116,7 @@ impl RuntimeCore {
 
     fn a11y_long_content_key(&self, i: usize) -> u64 {
         let n = &self.tree.nodes[i];
-        n.text.as_deref().and_then(|t| t.shape.map(|(_, k)| k))
+        n.text.as_deref().and_then(|t| t.shape().map(|(_, k)| k))
             .or_else(|| n.text_layout.as_ref().and_then(crate::text::TextLayout::content_key))
             .or_else(|| n.text_layout.as_ref().map(|tl| tl.address() as u64))
             .unwrap_or(0)

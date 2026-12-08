@@ -355,7 +355,7 @@ impl RuntimeCore {
             || h.takes_hit()
             || n.input.is_some()
             || n.role == "textbox"
-            || n.window_drag != crate::el::WindowDrag::None
+            || n.window_drag() != crate::el::WindowDrag::None
             || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some()))
     }

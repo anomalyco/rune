@@ -280,7 +280,7 @@ impl NodePrint {
             }), None),
             ("line fills", |t| key(|h| t.cold.line_fills.hash(h)), None),
             ("no-wrap ranges", |t| key(|h| t.cold.no_wrap_ranges.hash(h)), None),
-            ("text source", |t| key(|h| (t.case, t.cold.live.is_none().then_some(&t.source)).hash(h)), None),
+            ("text source", |t| key(|h| (t.case(), t.cold.live.is_none().then_some(&t.cold.source)).hash(h)), None),
             ("text case ranges", |t| key(|h| t.cold.case_ranges.hash(h)), None),
             ("concealed ranges", |t| key(|h| t.cold.concealed.hash(h)), None),
             ("replacement ranges", |t| key(|h| t.cold.replacements.hash(h)), None),

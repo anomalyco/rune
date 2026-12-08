@@ -93,24 +93,27 @@ fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
 fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect, target: [f32; 4]) -> Node {
     let mut cold = old.cold.clone();
     if let Some(c) = cold.get_mut_if_some() {
+        c.input = None;
+        c.focus = Default::default();
+        c.time_scale = 1.0;
         c.live.clear();
         (c.looping, c.above, c.above_boundary, c.span_y_of, c.resolved_anchor) = (None, None, None, None, None);
         (c.scroll, c.sticky, c.growth, c.glide, c.matched, c.matched_motion) = (None, None, None, None, None, None);
     }
+    let mut node_flags = types::NodeFlags::default();
+    node_flags.set(types::NodeFlags::INSTANT_CHANGES, true);
+    node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, true);
+    node_flags.set(types::NodeFlags::DIRECTED, old.directed());
+    node_flags.set_pin(old.pin());
+    node_flags.set(types::NodeFlags::IN_FLOW, old.in_flow());
     Node {
-        id, path: old.path.clone(), key: old.key.clone(), role: "group", parent, taffy: old.taffy,
-        text: old.text.clone(), text_layout: old.text_layout.clone(), elided: old.elided,
-        input: None, focus: Default::default(), handlers: Default::default(), cold,
-        vis: old.vis.clone(), vis_flags: old.vis_flags, hover_within: None, target, local,
-        inset: old.inset, motion: Spring::NONE, static_scale: old.static_scale, time_scale: 1.0,
-        in_row: RowLayout::Free, width_leads: false, instant_changes: true, animated_changes: false,
-        instant_entrances: true, streaming: false, whole: false, inert: true, selection_off: true,
-        flow: old.flow, directed: old.directed, pin: old.pin, scale_track: false, group_fade: false,
-        virtual_mount: false, virtual_list: false, virtual_items: false, selection_group: false,
-        window_drag: crate::el::WindowDrag::None, ime_cursor: false,
-        ime_option_as_alt: crate::OptionAsAlt::None, ime_purpose: crate::ImePurpose::Normal,
-        in_flow: old.in_flow, collapsing: false, moved_stub: false,
-        text_epoch: old.text_epoch, epoch: old.epoch,
+        id, path: old.path.clone(), key: old.key.clone(), role: "group", parent,
+        text: old.text.clone(), text_layout: old.text_layout.clone(),
+        handlers: Default::default(), cold,
+        vis: old.vis.clone(), hover_within: None, text_epoch: old.text_epoch,
+        target, local, inset: old.inset, motion: Spring::NONE, taffy: old.taffy, epoch: old.epoch,
+        flags: node_flags, vis_flags: old.vis_flags, inert: true, selection_off: true,
+        flow: old.flow,
     }
 }
 
@@ -240,7 +243,7 @@ impl RuntimeCore {
             node_index.insert(nodes[i].id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
             if i == 0 { l.x = 0.0; l.y = 0.0; }
-            if let Some(p) = nodes[i].parent.filter(|&p| nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin == crate::el::Pin::Flowing) {
+            if let Some(p) = nodes[i].parent.filter(|&p| nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing) {
                 l.x = nodes[p].local.w - l.x - l.w;
             }
             if nodes[i].flow == crate::el::Flow::Rtl { l.inset.swap(0, 2); }

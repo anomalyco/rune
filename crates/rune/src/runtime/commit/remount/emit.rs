@@ -36,11 +36,11 @@ impl ListPlan {
     pub(super) fn can_reuse_row(&self, nodes: &[Node], taffy: &LayoutEngine, key: &str, row_i: usize) -> bool {
         let Some(&(rs, _)) = self.mounted_rows.get(key) else { return false };
         if self.pinned_header == Some(row_i) {
-            !nodes[rs].in_flow
+            !nodes[rs].in_flow()
                 && taffy.style(nodes[rs].taffy).inset().top
                     == taffy::style::LengthPercentageAuto::length(self.pinned_top)
         } else {
-            nodes[rs].in_flow
+            nodes[rs].in_flow()
         }
     }
 }
@@ -66,7 +66,7 @@ impl Node {
         let mut n = std::mem::replace(slot, stub);
         if !n.text.as_ref().is_some_and(|t| t.cold.live.is_some()) {
             n.text_layout = None;
-            n.elided = None;
+            n.set_elided(None);
             n.clear_tabular_layout();
         }
         n.clear_run_layout();
@@ -96,9 +96,9 @@ fn move_slice(
         taffy.reuse_slot(slot.taffy, new_idx as u32);
         let old_parent = slot.parent;
         let mut n = Node::take_moved(slot);
-        n.scale_track = false;
-        n.group_fade = false;
-        n.virtual_mount = if k == 0 { root_virtual_mount.unwrap_or(false) } else { false };
+        n.set_scale_track(false);
+        n.set_group_fade(false);
+        n.set_virtual_mount(if k == 0 { root_virtual_mount.unwrap_or(false) } else { false });
         n.parent = old_parent.map(|p| old_to_new[p] as usize);
         n.target = [0.0; 4];
         n.local = MRect::ZERO;
@@ -173,14 +173,14 @@ impl EmitCtx<'_> {
         let slot = &mut self.old_nodes[old_idx];
         let old_parent = slot.parent;
         let mut n = Node::take_moved(slot);
-        n.scale_track = false;
-        n.group_fade = false;
-        n.virtual_mount = virtual_mount;
+        n.set_scale_track(false);
+        n.set_group_fade(false);
+        n.set_virtual_mount(virtual_mount);
         n.parent = old_parent.map(|p| self.old_to_new[p] as usize);
         n.target = [0.0; 4];
         n.local = MRect::ZERO;
         n.inset = [0.0; 4];
-        let info = (new_idx, n.id, n.taffy, n.motion, n.in_row);
+        let info = (new_idx, n.id, n.taffy, n.motion, n.in_row());
         self.nodes.push(n);
         self.reused.push(memo_reuse::ReusedSpan {
             new_start: new_idx,

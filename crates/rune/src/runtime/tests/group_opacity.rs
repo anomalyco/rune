@@ -127,7 +127,7 @@ fn a_dropped_group_opacity_leaves_nothing_once_it_lands() {
     }
     let left = |rt: &Runtime<(bool, bool)>| {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("act")).unwrap();
-        (n.vis.group_opacity, rt.scene.store().has(n.id, P_GROUP_REST), n.group_fade)
+        (n.vis.group_opacity, rt.scene.store().has(n.id, P_GROUP_REST), n.group_fade())
     };
     let mut rt = Runtime::new((true, false), view, (200.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);

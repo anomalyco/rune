@@ -217,13 +217,15 @@ impl Measurement<'_> {
                 // The new nodes lay their text out again; the cache then holds the only reference.
                 // A by-paragraph field's goes with it, to re-break its paragraphs from.
                 let kept = slot.text_layout.take().filter(|l| matches!(l, TextLayout::Paragraphs(_)));
-                let mut copy = Node { elided: None, virtual_mount: false, text_layout: kept, epoch: crate::runtime::paint_keep::next_epoch(), ..slot.clone() };
+                let mut copy = Node { text_layout: kept, epoch: crate::runtime::paint_keep::next_epoch(), ..slot.clone() };
+                copy.set_elided(None);
+                copy.set_virtual_mount(false);
                 copy.clear_run_layout();
                 copy.clear_tabular_layout();
                 nodes.push(copy);
             } else {
                 let mut n = Node::take_moved(slot);
-                n.virtual_mount = false;
+                n.set_virtual_mount(false);
                 nodes.push(n);
             }
         }
@@ -326,7 +328,8 @@ impl Measurement<'_> {
         for (path, v) in self.virtuals.iter_mut() {
             let Some(&list) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) else { continue };
             for n in nodes.iter_mut().skip(list + 1).take_while(|n| n.parent >= Some(list)).filter(|n| n.parent == Some(list)) {
-                n.virtual_mount = n.key.as_deref().and_then(|k| v.index_of(k)).is_some_and(|row| v.mounts_quietly(row, self.commits));
+                let q = n.key.as_deref().and_then(|k| v.index_of(k)).is_some_and(|row| v.mounts_quietly(row, self.commits));
+                n.set_virtual_mount(q);
             }
         }
     }
@@ -624,7 +627,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     let Some(spec) = &n.text else { return };
     if spec.positioned().is_some() {
         n.text_layout = None;
-        n.elided = None;
+        n.set_elided(None);
         n.text_epoch = text.text_epoch();
         return;
     }
@@ -657,7 +660,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
             col_h,
         ));
         n.text_layout = Some(TextLayout::Columns(col_layout));
-        n.elided = elided;
+        n.set_elided(elided);
         n.text_epoch = text.text_epoch();
         return;
     }
@@ -670,14 +673,14 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
             TextLayout::Single(l) => l,
             TextLayout::Columns(c) => {
                 n.text_layout = Some(TextLayout::Columns(c));
-                n.elided = None;
+                n.set_elided(None);
                 n.text_epoch = text.text_epoch();
                 return;
             }
             TextLayout::Paragraphs(mut p) => {
                 text.prepare_highlights(&mut p, &spec.cold.highlights);
                 n.text_layout = Some(TextLayout::Paragraphs(p));
-                n.elided = None;
+                n.set_elided(None);
                 n.text_epoch = text.text_epoch();
                 return;
             }
@@ -693,6 +696,6 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
         (layout, elided) = (cut, Some(e));
     }
     n.text_layout = Some(TextLayout::Single(layout));
-    n.elided = elided;
+    n.set_elided(elided);
     n.text_epoch = text.text_epoch();
 }

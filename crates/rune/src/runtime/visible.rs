@@ -168,7 +168,7 @@ impl RuntimeCore {
             let an = &self.tree.nodes[a];
             if let Some(&ad) = self.paint.drawn.get(a) {
                 let clips_box = an.scroll.is_some()
-                    || an.collapsing
+                    || an.collapsing()
                     || an.vis.cold.get().is_some_and(|vc| {
                         vc.clip.is_some() || vc.clip_radius.is_some() || vc.clip_corners.is_some()
                     });

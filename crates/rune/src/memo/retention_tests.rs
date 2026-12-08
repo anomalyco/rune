@@ -336,3 +336,154 @@ fn native_surface_memos_evict_immediately_on_unmount_without_marking_has_pixels(
     assert_eq!(rt.commit.memo_len(), 1, "every direct, nested, and wrapped NativeSurface memo evicts immediately on unmount");
     assert_eq!(rt.commit.memo_live_len(), 0);
 }
+
+#[test]
+fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
+    let enter_cache = |cache: MemoCache| {
+        enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            None,
+            LayoutRects::default(),
+        )
+    };
+    let big_tree = |n_children: usize, payload_bytes: usize| {
+        let s = "x".repeat(payload_bytes);
+        col().children((0..n_children).map(|_| text(s.clone())))
+    };
+
+    // 1. A single cold entry larger than max_cold_bytes drops immediately on unmount.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("huge", 0u32, || big_tree(4, 2048)));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 512, 4096);
+    assert!(cache.entries.contains_key("huge"), "live entry kept even when larger than cold budget");
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("tiny", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 512, 4096);
+    assert!(!cache.entries.contains_key("huge"), "oversized cold entry dropped immediately on unmount");
+    assert_eq!(cache.cold_bytes(), 0);
+
+    // 2. Oldest-first LRU eviction under byte cap when entry count is well below COLD_MAX_ENTRIES.
+    let mut cache = MemoCache::default();
+    let budget = 12 * 1024;
+    for id in ["old", "mid", "new"] {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo(id, 0u32, || big_tree(2, 2048)));
+        cache = g.finish().0;
+        cache.keep_since_with_byte_budget(since, 32, 512, budget);
+    }
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("cur", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 512, budget);
+    assert!(cache.cold_bytes() <= budget, "cold bytes {} within budget {budget}", cache.cold_bytes());
+    assert!(!cache.entries.contains_key("old"), "oldest large cold entry evicted under byte budget");
+    assert!(cache.entries.contains_key("new"), "newest cold entry retained within byte budget");
+    assert!(cache.entries.contains_key("cur"), "live entry kept");
+
+    // 3. Same-commit tie breaks parent before nested child so evicted children are not pinned by parent.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("tab", 0u32, || {
+        col().children([
+            memo("c0", 0u32, || big_tree(1, 2048)),
+            memo("c1", 0u32, || big_tree(1, 2048)),
+        ])
+    }));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 512, 64 * 1024);
+    let c0_weak = std::rc::Rc::downgrade(&cache.entries["tab/c0"].built);
+    let c1_weak = std::rc::Rc::downgrade(&cache.entries["tab/c1"].built);
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("other", 0u32, el));
+    cache = g.finish().0;
+    // Budget fits at most one ~2.5 KiB child memo, not parent + both children.
+    cache.keep_since_with_byte_budget(since, 32, 512, 3500);
+    assert!(!cache.entries.contains_key("tab"), "enclosing parent evicted before its children");
+    let dropped_count = usize::from(c0_weak.upgrade().is_none()) + usize::from(c1_weak.upgrade().is_none());
+    assert!(dropped_count >= 1, "at least one evicted child Built actually dropped without parent pinning it");
+    assert!(cache.cold_bytes() <= 3500);
+
+    // 4. Nested oversized child memo evicts its small enclosing cold parent so allocation drops.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("shell", 0u32, || {
+        col().child(memo("mid", 0u32, || {
+            col().child(memo("big", 0u32, || big_tree(4, 2048)))
+        }))
+    }));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 512, 4096);
+    let big_weak = std::rc::Rc::downgrade(&cache.entries["shell/mid/big"].built);
+    let big_shared_weak = std::rc::Rc::downgrade(&cache.entries["shell/mid/big"].built.children);
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("other", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 512, 4096);
+    assert!(!cache.entries.contains_key("shell/mid/big"), "oversized nested child dropped");
+    assert!(!cache.entries.contains_key("shell/mid"), "enclosing mid parent dropped with oversized child");
+    assert!(!cache.entries.contains_key("shell"), "enclosing root parent dropped with oversized child");
+    assert!(big_weak.upgrade().is_none(), "oversized nested Built actually released");
+    assert!(big_shared_weak.upgrade().is_none(), "oversized nested Shared children actually released");
+
+    // 5. Direct-wrapper memo (`memo("outer", || memo("inner", || big))`) also drops on unmount.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("outer", 0u32, || {
+        memo("inner", 0u32, || big_tree(4, 2048))
+    }));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 512, 4096);
+    let inner_shared_weak = std::rc::Rc::downgrade(&cache.entries["outer/inner"].built.children);
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("other", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 512, 4096);
+    assert!(!cache.entries.contains_key("outer/inner"), "oversized inner memo dropped");
+    assert!(!cache.entries.contains_key("outer"), "direct wrapper dropped so shared Rc releases");
+    assert!(inner_shared_weak.upgrade().is_none(), "direct-wrapped Shared allocation actually released");
+
+    // 6. Large TextCold tooltip string capacity counts toward cold byte cap.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("tip-heavy", 0u32, || {
+        text("hi").text_help(0..2, "t".repeat(8192))
+    }));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 512, 4096);
+    let tip_weak = std::rc::Rc::downgrade(&cache.entries["tip-heavy"].built);
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("other", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 512, 4096);
+    assert!(!cache.entries.contains_key("tip-heavy"), "memo with oversized TextCold tooltip dropped");
+    assert!(tip_weak.upgrade().is_none(), "oversized TextCold memo actually released");
+}

@@ -166,7 +166,7 @@ impl RuntimeCore {
                         }
                     }
                 }
-                if let Some(input) = node.input.as_mut() {
+                if let Some(input) = node.input_mut() {
                     input.clear_pixel_closures();
                 }
             }

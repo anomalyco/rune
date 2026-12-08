@@ -47,14 +47,14 @@ impl El {
         if let Some(t) = &mut self.text {
             let next = if enabled {
                 TextDir::ByteOrder
-            } else if t.dir == TextDir::ByteOrder {
+            } else if t.dir() == TextDir::ByteOrder {
                 TextDir::Auto
             } else {
-                t.dir
+                t.dir()
             };
-            if t.dir != next {
-                t.dir = next;
-                t.shape = None;
+            if t.dir() != next {
+                t.set_dir(next);
+                t.clear_shape();
             }
         }
         self
@@ -110,7 +110,7 @@ pub(crate) enum DirEvent<'a> {
 impl<'a> DirEvent<'a> {
     pub(crate) fn of(el: &'a El) -> DirEvent<'a> {
         // Byte-order text/fields stay strictly LTR regardless of ancestor direction or Ctrl+Shift.
-        if el.text.as_ref().is_some_and(|t| t.dir == TextDir::ByteOrder)
+        if el.text.as_ref().is_some_and(|t| t.dir() == TextDir::ByteOrder)
             || el.cold.input.as_ref().is_some_and(|i| i.edit.is_byte_order())
         {
             return DirEvent::Set(Flow::Ltr);
@@ -166,7 +166,7 @@ fn first_strong(el: &El) -> Option<Direction> {
     // lines, each mention pill (a `dir="auto"` span) skipped, and none while it's empty (its
     // placeholder is another element).
     if let (Some(t), Some(_)) = (&el.text, el.cold.input.as_ref())
-        && matches!(t.dir, TextDir::Plaintext(_))
+        && matches!(t.dir(), TextDir::Plaintext(_))
     {
         let mut at = 0;
         for p in t.cold.pills.iter().map(|p| (p.start as usize, p.end as usize)).chain([(t.content.len(), t.content.len())]) {

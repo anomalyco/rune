@@ -169,7 +169,7 @@ impl RuntimeCore {
                 let node = self.tree.path_ids.get(path)
                     .and_then(|id| self.tree.node_index.get(id))
                     .and_then(|&i| self.tree.nodes.get(i));
-                if !node.is_some_and(|n| n.virtual_list) {
+                if !node.is_some_and(|n| n.virtual_list()) {
                     detached.push((path.clone(), node.is_some()));
                 }
             }
@@ -187,7 +187,7 @@ impl RuntimeCore {
                 tree.path_ids.get(path)
                     .and_then(|id| tree.node_index.get(id))
                     .and_then(|&i| tree.nodes.get(i))
-                    .is_some_and(|n| !n.virtual_list)
+                    .is_some_and(|n| !n.virtual_list())
             });
         }
         if !self.commit.virtual_items.is_empty() {
@@ -196,7 +196,7 @@ impl RuntimeCore {
                 tree.path_ids.get(path)
                     .and_then(|id| tree.node_index.get(id))
                     .and_then(|&i| tree.nodes.get(i))
-                    .is_some_and(|n| n.virtual_items)
+                    .is_some_and(|n| n.virtual_items())
             });
         }
         if !self.edit.input_scroll.is_empty() {

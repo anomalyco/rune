@@ -362,7 +362,7 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
     d.push(("line-height", line_height_css));
     if s.tracking != 0.0 { d.push(("letter-spacing", px(s.tracking))); }
     if s.italic { d.push(("font-style", "italic".into())); }
-    if let Some(tt) = crate::runtime::web_a11y::text_transform_name(spec.case) {
+    if let Some(tt) = crate::runtime::web_a11y::text_transform_name(spec.case()) {
         d.push(("text-transform", tt.into()));
     }
     d.push(("color", color(spec.color)));
@@ -416,7 +416,7 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
         d.push(("text-overflow", "ellipsis".into()));
     } else {
         d.push(("white-space", if spec.wrap { "pre-wrap" } else { "pre" }.into()));
-        if spec.wrap_anywhere { d.push(("overflow-wrap", "anywhere".into())); }
+        if spec.wrap_anywhere() { d.push(("overflow-wrap", "anywhere".into())); }
         if spec.pretty() { d.push(("text-wrap-style", "pretty".into())); }
     }
     if spec.cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS
@@ -430,7 +430,7 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
 pub(super) fn text_html(spec: &TextSpec) -> String {
     let content = spec.content_str();
-    if content.is_empty() && spec.source.is_some() {
+    if content.is_empty() && spec.cold.source.is_some() {
         return spec
             .extract_slice(0, 0, crate::el::Extract::EXPORT)
             .map(|t| escape(&t))
@@ -483,7 +483,7 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
         let piece = escape(&text);
         let mut style = String::new();
         if let Some(&(_, _, range_case)) = spec.cold.case_ranges.iter().rev().find(|&&(s, e, _)| (s as usize) <= a && b <= e as usize)
-            && Some(range_case) != spec.case
+            && Some(range_case) != spec.case()
             && let Some(tt) = crate::runtime::web_a11y::text_transform_name(Some(range_case))
         {
             style.push_str("text-transform:");

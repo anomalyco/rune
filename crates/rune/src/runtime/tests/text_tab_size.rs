@@ -46,23 +46,23 @@ fn mono_tab_columns_builder_avoids_cold_alloc_for_default_and_clears_shape_key()
 
     let mut el = text("\tlet x = 1;");
     el.text.as_mut().unwrap().key_shape(1.0);
-    assert!(el.text.as_ref().unwrap().shape.is_some());
+    assert!(el.text.as_ref().unwrap().shape().is_some());
 
     // Setting the already-active default keeps the cached shape key.
     el.set_mono_tab_columns(nz(4));
-    assert!(el.text.as_ref().unwrap().shape.is_some());
+    assert!(el.text.as_ref().unwrap().shape().is_some());
 
     // Changing to 2 allocates cold state and drops the stale shape key.
     el.set_mono_tab_columns(nz(2));
     let spec = el.text.as_ref().unwrap();
     assert_eq!(spec.cold.mono_tab_columns, nz(2));
-    assert!(spec.shape.is_none());
+    assert!(spec.shape().is_none());
 
     // Re-key and reset back to 4; shape key drops again.
     el.text.as_mut().unwrap().key_shape(1.0);
     el.set_mono_tab_columns(nz(4));
     assert_eq!(el.text.as_ref().unwrap().cold.mono_tab_columns, nz(4));
-    assert!(el.text.as_ref().unwrap().shape.is_none());
+    assert!(el.text.as_ref().unwrap().shape().is_none());
 }
 
 #[test]

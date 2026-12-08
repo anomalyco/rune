@@ -55,8 +55,8 @@ impl RuntimeCore {
             self.motion.stacks.remove(&cid);
             return;
         }
-        let instant = instant || nodes[c].instant_changes;
-        let cut = cut || nodes[c].instant_changes;
+        let instant = instant || nodes[c].instant_changes();
+        let cut = cut || nodes[c].instant_changes();
         // A reader away from the tail is anchored using measured row heights. Land those
         // heights with the anchor correction, unless `keep_on_screen` or `scroll_into_view`
         // is driving this viewport across the commit. A reveal left from an earlier commit
@@ -90,7 +90,7 @@ impl RuntimeCore {
         for (j, node) in nodes.iter().enumerate().skip(c + 1) {
             if node.parent.is_none_or(|p| p < c) { break; }
             if node.parent != Some(c) { continue; }
-            if is_virtual && !node.in_flow {
+            if is_virtual && !node.in_flow() {
                 pinned_id = Some(node.id);
                 continue;
             }
@@ -173,8 +173,8 @@ impl RuntimeCore {
             let mut h = nodes[j].target[3] - nodes[j].target[1];
             stack.closing.remove(&id);
             stack.tops.insert(id, nodes[j].target[1] - ctop);
-            let streaming = nodes[j].streaming;
-            let whole = nodes[j].whole && !streaming;
+            let streaming = nodes[j].streaming();
+            let whole = nodes[j].whole() && !streaming;
             let g_moving = self.motion.grows.get(&id).is_some_and(|g| g.moving()) || stack.pending_heights.contains_key(&id);
             let entering = revealed_now && reader && !self.motion.grows.contains_key(&id);
             let row_reading = (reading && !(revealing && g_moving)) || entering;
@@ -193,11 +193,11 @@ impl RuntimeCore {
                 // lend its unfilled last line.
                 let last_visible = (j..end).rev().find(|&k| {
                     let n = &nodes[k];
-                    n.in_flow && !n.is_moved_stub() && n.target[3] - n.target[1] > 0.25
+                    n.in_flow() && !n.is_moved_stub() && n.target[3] - n.target[1] > 0.25
                 });
                 if let Some(k) = last_visible
                     && (nodes[j].target[3] - nodes[k].target[3]).abs() <= 8.0
-                    && nodes[k].text.as_ref().is_some_and(|t| t.wrap && !t.wrap_anywhere && t.reveal >= 0.0)
+                    && nodes[k].text.as_ref().is_some_and(|t| t.wrap && !t.wrap_anywhere() && t.reveal >= 0.0)
                     && let Some(laid) = &nodes[k].text_layout
                 {
                     let n = &nodes[k];
@@ -207,9 +207,9 @@ impl RuntimeCore {
             }
             let (duration, glide) = (tx.motion.map_or(0.0, |m| m.spring().duration * 1.15), nodes[j].glide.map(|s| (s, self.fold_limit(id, j, &mut scratch.old_finder))));
             let hidden = if glide.is_some() { self.fold_hidden_above(nodes, j, h) } else { None };
-            if existed && !cut && !nodes[j].virtual_mount && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
+            if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let g = self.motion.grows.entry(id).or_insert_with(|| {
-                if existed && (!cut || live) && !nodes[j].virtual_mount { GrowTrack::settled(0.0).with_duration(duration) } else { GrowTrack::settled(h) }
+                if existed && (!cut || live) && !nodes[j].virtual_mount() { GrowTrack::settled(0.0).with_duration(duration) } else { GrowTrack::settled(h) }
             });
             g.set_kind(streaming, whole, glide);
             let snap_change = ((instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
@@ -282,7 +282,7 @@ impl RuntimeCore {
         stack.tops.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
         let animates = existed && (!instant || live_rows.is_some()) && !tx.relayout && !self.reduced_motion;
         stack.reorder.measure(animates, &stack.order, &order, stack.gap, |id| self.motion.grows.get(&id).map(|g| g.h));
-        if first || self.reduced_motion || concealing || resized || reader || nodes[c].instant_changes || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
+        if first || self.reduced_motion || concealing || resized || reader || nodes[c].instant_changes() || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
         // A row that only resizes in place keeps its siblings' order but still carries its
         // contents' exits and paint as it moves.
         if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(&nodes[c].path) && (stack.order != order || stack.moving || ink) {

@@ -689,7 +689,7 @@ impl RuntimeCore {
     /// moves the window, and a secondary click opens the window menu.
     pub(in crate::runtime) fn bare_drag_region(&self, t: usize) -> bool {
         let n = &self.tree.nodes[t];
-        n.window_drag == crate::el::WindowDrag::Drag && n.handlers.on_press.is_none() && n.handlers.on_double_press.is_none() && n.handlers.on_drag.is_none()
+        n.window_drag() == crate::el::WindowDrag::Drag && n.handlers.on_press.is_none() && n.handlers.on_double_press.is_none() && n.handlers.on_drag.is_none()
             && n.handlers.drag_out.is_none() && self.textbox_input(t).is_none()
     }
 
@@ -698,7 +698,7 @@ impl RuntimeCore {
     /// matching resize cursor unless overridden.
     pub(in crate::runtime) fn bare_resize_edge(&self, t: usize) -> Option<crate::ResizeEdge> {
         let n = &self.tree.nodes[t];
-        let crate::el::WindowDrag::Resize(edge) = n.window_drag else { return None };
+        let crate::el::WindowDrag::Resize(edge) = n.window_drag() else { return None };
         (n.handlers.on_press.is_none()
             && n.handlers.on_double_press.is_none()
             && n.handlers.on_drag.is_none()

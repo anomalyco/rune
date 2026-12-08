@@ -268,7 +268,7 @@ impl RuntimeCore {
                     crate::render::pack_fade(fade, fade_origin, instance.clip)
                 };
             }
-            let text_clip = if self.tree.nodes[i].collapsing && self.tree.nodes[i].vis.clip.is_none() && self.tree.nodes[i].scroll.is_none() {
+            let text_clip = if self.tree.nodes[i].collapsing() && self.tree.nodes[i].vis.clip.is_none() && self.tree.nodes[i].scroll.is_none() {
                 intersect(clip, r)
             } else {
                 clip
@@ -306,7 +306,7 @@ impl RuntimeCore {
                 inherit_fade(&mut fade, &mut fade_origin, origin, own);
                 let root_inh = self.root_inh();
                 self.paint.note_slide(&self.tree.nodes, &self.motion, &self.scene, self.instances.len(), s, self.viewport, self.reduced_motion, root_inh, i, outer, rect_pt, rs, (if unscaled { 1.0 } else { sc }, sc));
-            } else if n.collapsing {
+            } else if n.collapsing() {
                 clip = intersect(r, clip);
             }
             if self.paint.row_mask[i] >= 0.0 && self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
@@ -632,7 +632,7 @@ impl RuntimeCore {
             if any_turned && (self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0) {
                 return true;
             }
-            if self.tree.nodes[i].window_drag == crate::el::WindowDrag::Drag && r[2] > r[0] && r[3] > r[1] {
+            if self.tree.nodes[i].window_drag() == crate::el::WindowDrag::Drag && r[2] > r[0] && r[3] > r[1] {
                 has_drag = true;
                 bounds[0] = bounds[0].min(r[0]);
                 bounds[1] = bounds[1].min(r[1]);

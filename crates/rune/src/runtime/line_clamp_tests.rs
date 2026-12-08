@@ -140,7 +140,7 @@ const TOKEN: &str = "line_clamp_measures_the_whole_identifier_before_it_decides_
 /// The drawn last line's width and the element's, in points.
 fn widths(rt: &Runtime<S>) -> (f32, f32) {
     let n = node(rt);
-    (last_line_width(n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap(), n.text.as_ref().unwrap().max_lines.max(1)) / 2.0, n.target[2] - n.target[0])
+    (last_line_width(n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap(), (n.text.as_ref().unwrap().max_lines as usize).max(1)) / 2.0, n.target[2] - n.target[0])
 }
 
 #[test]
@@ -503,7 +503,7 @@ fn max_lines_elide_edges_empty_zero_narrow_huge_live_and_text_input() {
     // text_input ignores elide_middle / elide_head.
     for key in ["inp_mid", "inp_head"] {
         let n = find(&rt, key);
-        assert!(n.elided.is_none() && n.text.as_ref().unwrap().elide == crate::el::Elide::End, "{key}");
+        assert!(n.elided.is_none() && n.text.as_ref().unwrap().elide() == crate::el::Elide::End, "{key}");
     }
 
     // live_text with max_lines(2).elide_middle() elides without polluting elision cache.

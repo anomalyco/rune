@@ -119,9 +119,9 @@ impl GridRow {
     pub fn byte_order(mut self, enabled: bool) -> GridRow {
         self.byte_order = enabled;
         let dir = if enabled { crate::el::TextDir::ByteOrder } else { crate::el::TextDir::Fixed(crate::el::Flow::Ltr) };
-        self.line.dir = dir;
+        self.line.set_dir(dir);
         for c in &mut self.cells {
-            c.spec.dir = dir;
+            c.spec.set_dir(dir);
         }
         self
     }
@@ -176,11 +176,12 @@ impl GridRow {
 /// in an element whose flow is right to left unless `byte_order` is enabled).
 fn spec_of(e: El, byte_order: bool) -> TextSpec {
     let mut spec = e.text.map(crate::cold::SharedBox::into_inner).expect("a text element has a spec");
-    spec.dir = if byte_order {
+    let next_dir = if byte_order {
         crate::el::TextDir::ByteOrder
     } else {
-        crate::el::step_text_dir(spec.dir, crate::el::TextDirEvent::Flatten(Some(crate::el::Flow::Ltr)))
+        crate::el::step_text_dir(spec.dir(), crate::el::TextDirEvent::Flatten(Some(crate::el::Flow::Ltr)))
     };
+    spec.set_dir(next_dir);
     spec
 }
 

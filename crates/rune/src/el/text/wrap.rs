@@ -41,7 +41,7 @@ impl El {
     pub fn set_nowrap(&mut self) -> &mut Self {
         if let Some(t) = &mut self.text {
             t.wrap = false;
-            t.wrap_anywhere = false;
+            t.set_wrap_anywhere(false);
         }
         self
     }
@@ -55,7 +55,7 @@ impl El {
         }
         if let Some(t) = &mut self.text {
             t.wrap = true;
-            t.wrap_anywhere = true;
+            t.set_wrap_anywhere(true);
         }
         self
     }
@@ -118,7 +118,7 @@ impl El {
                     false
                 }
             });
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }
@@ -221,7 +221,7 @@ impl El {
         if self.cold.input.is_some() { return self; }
         self.set_one_line(|t| {
             t.truncate = true;
-            t.elide = Elide::Middle;
+            t.set_elide(Elide::Middle);
             t.truncate_fade = false;
             set_middle_truncate_cold(t, options);
         });
@@ -238,7 +238,7 @@ impl El {
         if self.cold.input.is_some() { return; }
         self.set_one_line(|t| {
             t.truncate = true;
-            t.elide = elide;
+            t.set_elide(elide);
             t.truncate_fade = false;
             clear_middle_truncate_cold(t);
         });
@@ -251,7 +251,7 @@ impl El {
     fn set_one_line(&mut self, cut: impl FnOnce(&mut TextSpec)) {
         if let Some(t) = &mut self.text {
             t.wrap = false;
-            t.wrap_anywhere = false;
+            t.set_wrap_anywhere(false);
             t.max_lines = 0;
             cut(t);
         }
@@ -273,7 +273,7 @@ impl El {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
             t.wrap = true;
-            t.max_lines = lines;
+            t.max_lines = lines.min(u32::MAX as usize) as u32;
             t.truncate = false;
             t.truncate_fade = false;
         }
@@ -297,7 +297,7 @@ impl El {
     pub fn elide_middle(mut self) -> Self {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
-            t.elide = Elide::Middle;
+            t.set_elide(Elide::Middle);
             clear_middle_truncate_cold(t);
         }
         self
@@ -311,7 +311,7 @@ impl El {
     pub fn elide_middle_with(mut self, options: crate::text::MiddleTruncate) -> Self {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
-            t.elide = Elide::Middle;
+            t.set_elide(Elide::Middle);
             set_middle_truncate_cold(t, options);
         }
         self
@@ -334,7 +334,7 @@ impl El {
     pub fn elide_head(mut self) -> Self {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
-            t.elide = Elide::Head;
+            t.set_elide(Elide::Head);
             clear_middle_truncate_cold(t);
         }
         self
@@ -394,10 +394,10 @@ impl El {
             dropped.extend(i.line_widgets.drain(..).map(|w| w.child as usize));
             if let Some(t) = &mut self.text {
                 t.wrap = false;
-                t.wrap_anywhere = false;
+                t.set_wrap_anywhere(false);
                 if !t.cold.line_widgets.is_empty() {
                     t.cold.line_widgets.clear();
-                    t.shape = None;
+                    t.clear_shape();
                 }
                 if i.edit.is_masked() {
                     t.replace_content(i.edit.display().0);

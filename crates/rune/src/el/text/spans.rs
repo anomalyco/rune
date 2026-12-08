@@ -65,11 +65,11 @@ impl El {
                     && !cold.concealed.is_empty()
                 {
                     cold.concealed.clear();
-                    t.shape = None;
+                    t.clear_shape();
                 }
             } else {
                 t.cold.concealed = canon;
-                t.shape = None;
+                t.clear_shape();
             }
         }
         self
@@ -109,7 +109,7 @@ impl El {
                 if !in_order {
                     crate::text::CaseSource::sort_dedup_replacements(reps);
                 }
-                t.shape = None;
+                t.clear_shape();
             }
         }
         self
@@ -160,11 +160,11 @@ impl El {
                     && !cold.replacements.is_empty()
                 {
                     cold.replacements.clear();
-                    t.shape = None;
+                    t.clear_shape();
                 }
             } else {
                 t.cold.replacements = canon;
-                t.shape = None;
+                t.clear_shape();
             }
         }
         self
@@ -235,7 +235,7 @@ impl El {
             }
             let at = t.cold.span_boxes.partition_point(|b| b.start < start);
             t.cold.span_boxes.insert(at, crate::text::SpanBoxRun { start, end, style });
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }
@@ -538,7 +538,7 @@ impl El {
             added = true;
         }
         if added {
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }
@@ -552,7 +552,7 @@ impl El {
             added = true;
         }
         if added {
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }

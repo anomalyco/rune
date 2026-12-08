@@ -306,7 +306,7 @@ fn precheck_nested(
     let outer_idx = m.committed_node(outer.path)?;
     let outer_node = m.nodes.get(outer_idx)?;
     if outer_node.is_moved_stub()
-        || !outer_node.virtual_list
+        || !outer_node.virtual_list()
         || outer_node.path != outer.path
         || m.layout.mounted_node_index(outer_node.id.0) != Some(outer_idx)
     {
@@ -318,7 +318,7 @@ fn precheck_nested(
     }
     let inner_node = m.nodes.get(inner_idx)?;
     if inner_node.is_moved_stub()
-        || !inner_node.virtual_list
+        || !inner_node.virtual_list()
         || inner_node.path != inner_path
         || m.layout.mounted_node_index(inner_node.id.0) != Some(inner_idx)
     {
@@ -451,7 +451,7 @@ fn ancestor_chain_valid(
         let p = m.nodes[child].parent?;
         let pn = m.nodes.get(p)?;
         if pn.is_moved_stub()
-            || pn.virtual_items
+            || pn.virtual_items()
             || m.layout.mounted_node_index(pn.id.0) != Some(p)
         {
             return None;
@@ -461,7 +461,7 @@ fn ancestor_chain_valid(
         if first_scroll.is_none() && pn.scroll.is_some() {
             first_scroll = Some(p);
         }
-        if pn.virtual_list {
+        if pn.virtual_list() {
             let row_key = m.nodes[child].key.as_deref()?;
             let pv = m.virtuals.get(&pn.path)?;
             if !pv.shown.contains(row_key)

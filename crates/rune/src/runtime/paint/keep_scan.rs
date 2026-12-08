@@ -127,7 +127,7 @@ pub(super) fn mark_focus_dirty(
             if let Some(vc) = node.vis.cold.get()
                 && vc.group_focus.is_some()
                 && vc.group_motion.is_none()
-                && (node.group_fade || vc.group_opacity.is_some() || vc.group_fill.is_some() || vc.group_border.is_some())
+                && (node.group_fade() || vc.group_opacity.is_some() || vc.group_fill.is_some() || vc.group_border.is_some())
                 && crate::runtime::motion::props::group_focused(old_kb, old_focus, node)
                     != crate::runtime::motion::props::group_focused(new_kb, cur_focus, node)
             {
@@ -412,13 +412,13 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && !tc.pills.iter().any(crate::text::PillChip::has_image)
     });
     n.input.is_none()
-        && !n.ime_cursor
+        && !n.ime_cursor()
         && n.live.is_empty()
         && n.vis.surface.is_none()
         && !n.vis_flags.cache()
         && !n.vis_flags.raise()
         && n.static_scale == 1.0
-        && !n.scale_track
+        && !n.scale_track()
         && n.vis.mark == 0
         && node_cold_ok
         && vis_cold_ok

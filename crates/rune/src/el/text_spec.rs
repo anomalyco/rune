@@ -7,87 +7,170 @@ use crate::tok::TextStyle;
 
 mod decorations;
 mod ranges;
+mod style_ref;
 
 pub use decorations::{LineFill, TextShadow, TextStroke};
 pub(crate) use decorations::{Elide, MAX_TEXT_SHADOW_BLUR, MAX_TEXT_STROKE_WIDTH};
 pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_links, wipe_string};
+pub use style_ref::StyleBox;
+pub(crate) use style_ref::StyleRef;
 
-/// A text element's record. What most texts set stays inline; what few set (links, rings,
-/// pills, copy rules, a run to measure in, live text) waits behind `cold`, allocated on the
-/// first write, so building a plain text allocates one small block.
+/// A text element's record. Hot fields stay inline (112 bytes on 64-bit, so `Rc<TextSpec>` fits
+/// in two 64-byte cache lines); the 88-byte `TextStyle` is shared through an interned `StyleRef`
+/// (accessible as `spec.style` via `Deref`), and rarely set extras (links, rings, pills, copy
+/// rules, authored `source`, live text) wait behind `cold`, allocated on the first write.
 #[derive(Clone)]
 pub struct TextSpec {
     pub content: String,
-    pub style: TextStyle,
-    pub color: Color,
     pub spans: Vec<Span>,
-    /// Wrapped lines shown before "…" ends the last (see [`El::max_lines`](crate::El::max_lines)); 0 for all.
-    pub(crate) max_lines: usize,
-    /// The scale's bits and [`crate::text::shape_key`] at it, once the content is final (see
-    /// [`TextSpec::key_shape`]).
-    pub(crate) shape: Option<(u32, u64)>,
-    /// The authored string once `case` has replaced `content` with the drawn one.
-    pub(crate) source: Option<Box<crate::text::CaseSource>>,
+    /// Interned `TextStyle` (`None` = `BODY`), read as `spec.style` via `Deref<Target = StyleBox>`.
+    pub(crate) style_ref: StyleRef,
     pub(crate) cold: Cold<TextCold>,
+    /// Cached [`crate::text::shape_key`] when `flags.has(TextFlags::SHAPE_KEYED)` is set.
+    pub(crate) shape_key: u64,
+    pub color: Color,
+    /// Display scale bits matching `shape_key` when `TextFlags::SHAPE_KEYED` is set.
+    pub(crate) shape_scale: u32,
     /// Streaming word reveal: words that arrive after mount fade in over this many seconds
     /// (negative: no reveal tracking).
     pub reveal: f32,
+    /// Wrapped lines shown before "…" ends the last (see [`El::max_lines`](crate::El::max_lines)); 0 for all.
+    pub(crate) max_lines: u32,
+    /// Packed internal booleans and small enums (`elide`, `case`, `dir`), keeping `TextSpec` at
+    /// 112 bytes without allocating `TextCold` on plain text.
+    pub(crate) flags: TextFlags,
     pub align: Align,
-    /// `color` came from [`El::color`](crate::El::color); without it the text takes the
-    /// window's foreground ([`Cx::foreground`](crate::Cx::foreground)) when the view sets one.
-    pub(crate) inked: bool,
     /// Wrap at the element's width (its height follows the text).
     pub wrap: bool,
     /// One line, cut with an ellipsis when wider than the element.
     pub truncate: bool,
-    /// Which part `truncate` or `max_lines` cuts (see [`El::elide_middle`](crate::El::elide_middle)).
-    pub(crate) elide: Elide,
     /// Fade the overflowing trailing edge rather than replacing text with an ellipsis.
     pub truncate_fade: bool,
     /// Spread wrapped lines to fill the width (see [`El::justify`](crate::El::justify)).
     pub justify: bool,
-    /// See [`El::text_case`](crate::El::text_case); applied when the element is laid out.
-    pub(crate) case: Option<crate::TextCase>,
     /// See [`El::selectable`](crate::El::selectable).
     pub(crate) selectable: bool,
     pub(crate) redacted: bool,
-    pub(crate) wrap_anywhere: bool,
-    /// Packed internal booleans (`GREEDY`, `SELECTABLE_CURSOR`), keeping `TextSpec` at 224 bytes
-    /// without allocating `TextCold` on plain selectable text.
-    pub(crate) flags: TextFlags,
     /// See [`El::exact_lines`](crate::El::exact_lines): the height is its lines' own, unrounded,
     /// unless [`El::rounded_lines`](crate::El::rounded_lines) rounds it to device pixels.
     pub(crate) exact_lines: bool,
     /// See [`El::by_line`](crate::El::by_line): one shaped [`Layout`](crate::text::Layout) per line.
     pub(crate) by_line: bool,
-    /// The paragraph direction it lays out in (see [`TextDir`]).
-    pub(crate) dir: TextDir,
 }
 
-/// Packed internal booleans on [`TextSpec`] (one bit each).
+impl std::ops::Deref for TextSpec {
+    type Target = StyleBox;
+    #[inline(always)]
+    fn deref(&self) -> &StyleBox {
+        self.style_ref.as_box()
+    }
+}
+
+/// Packed internal booleans and tiny enums on [`TextSpec`].
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct TextFlags(u8);
+pub(crate) struct TextFlags(u16);
 
 impl TextFlags {
     /// See [`El::wrap_greedy`](crate::El::wrap_greedy).
-    pub(crate) const GREEDY: u8 = 1 << 0;
+    pub(crate) const GREEDY: u16 = 1 << 0;
     /// [`El::selectable`](crate::El::selectable) gave the element its `Cursor::Text`, which an
     /// [`El::selection_enabled`](crate::El::selection_enabled)`(false)` subtree takes back.
-    pub(crate) const SELECTABLE_CURSOR: u8 = 1 << 1;
+    pub(crate) const SELECTABLE_CURSOR: u16 = 1 << 1;
     /// [`El::link_menu`](crate::El::link_menu)`(false)`: suppress Rune's default Open Link / Copy Link
     /// context menu on inline [`Link`] spans.
-    pub(crate) const NO_LINK_MENU: u8 = 1 << 2;
+    pub(crate) const NO_LINK_MENU: u16 = 1 << 2;
     /// [`El::caret_blink`](crate::El::caret_blink)`(false)`: keep the caret steady instead of blinking.
-    pub(crate) const NO_CARET_BLINK: u8 = 1 << 3;
+    pub(crate) const NO_CARET_BLINK: u16 = 1 << 3;
     /// See [`El::justify_total_fit`](crate::El::justify_total_fit).
-    pub(crate) const TOTAL_FIT: u8 = 1 << 4;
+    pub(crate) const TOTAL_FIT: u16 = 1 << 4;
+    /// Whether `TextSpec::shape_scale` and `TextSpec::shape_key` hold a valid shape key.
+    pub(crate) const SHAPE_KEYED: u16 = 1 << 5;
+    /// `color` came from [`El::color`](crate::El::color); without it the text takes the
+    /// window's foreground ([`Cx::foreground`](crate::Cx::foreground)) when the view sets one.
+    pub(crate) const INKED: u16 = 1 << 6;
+    /// See [`El::wrap_anywhere`](crate::El::wrap_anywhere).
+    pub(crate) const WRAP_ANYWHERE: u16 = 1 << 7;
+
+    const ELIDE_SHIFT: u32 = 8;
+    const ELIDE_MASK: u16 = 0b11 << Self::ELIDE_SHIFT;
+    const CASE_SHIFT: u32 = 10;
+    const CASE_MASK: u16 = 0b11 << Self::CASE_SHIFT;
+    const DIR_SHIFT: u32 = 12;
+    const DIR_MASK: u16 = 0b111 << Self::DIR_SHIFT;
 
     #[inline(always)]
-    pub(crate) const fn has(self, bit: u8) -> bool { self.0 & bit != 0 }
+    pub(crate) const fn has(self, bit: u16) -> bool { self.0 & bit != 0 }
 
     #[inline(always)]
-    pub(crate) fn set(&mut self, bit: u8, on: bool) {
+    pub(crate) fn set(&mut self, bit: u16, on: bool) {
         if on { self.0 |= bit; } else { self.0 &= !bit; }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn elide(self) -> Elide {
+        match (self.0 & Self::ELIDE_MASK) >> Self::ELIDE_SHIFT {
+            1 => Elide::Middle,
+            2 => Elide::Head,
+            _ => Elide::End,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_elide(&mut self, elide: Elide) {
+        let bits = match elide {
+            Elide::End => 0,
+            Elide::Middle => 1,
+            Elide::Head => 2,
+        };
+        self.0 = (self.0 & !Self::ELIDE_MASK) | (bits << Self::ELIDE_SHIFT);
+    }
+
+    #[inline(always)]
+    pub(crate) const fn case(self) -> Option<crate::TextCase> {
+        match (self.0 & Self::CASE_MASK) >> Self::CASE_SHIFT {
+            1 => Some(crate::TextCase::Uppercase),
+            2 => Some(crate::TextCase::Lowercase),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_case(&mut self, case: Option<crate::TextCase>) {
+        let bits = match case {
+            None => 0,
+            Some(crate::TextCase::Uppercase) => 1,
+            Some(crate::TextCase::Lowercase) => 2,
+        };
+        self.0 = (self.0 & !Self::CASE_MASK) | (bits << Self::CASE_SHIFT);
+    }
+
+    #[inline(always)]
+    pub(crate) const fn dir(self) -> TextDir {
+        use crate::el::Flow;
+        match (self.0 & Self::DIR_MASK) >> Self::DIR_SHIFT {
+            1 => TextDir::ByteOrder,
+            2 => TextDir::Fixed(Flow::Ltr),
+            3 => TextDir::Fixed(Flow::Rtl),
+            4 => TextDir::Plaintext(None),
+            5 => TextDir::Plaintext(Some(Flow::Ltr)),
+            6 => TextDir::Plaintext(Some(Flow::Rtl)),
+            _ => TextDir::Auto,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_dir(&mut self, dir: TextDir) {
+        use crate::el::Flow;
+        let bits = match dir {
+            TextDir::Auto => 0,
+            TextDir::ByteOrder => 1,
+            TextDir::Fixed(Flow::Ltr) => 2,
+            TextDir::Fixed(Flow::Rtl) => 3,
+            TextDir::Plaintext(None) => 4,
+            TextDir::Plaintext(Some(Flow::Ltr)) => 5,
+            TextDir::Plaintext(Some(Flow::Rtl)) => 6,
+        };
+        self.0 = (self.0 & !Self::DIR_MASK) | (bits << Self::DIR_SHIFT);
     }
 }
 
@@ -135,6 +218,8 @@ pub(crate) struct TrailingLastLine {
 /// What few texts set: written through `TextSpec::cold`, which allocates it on the first write.
 #[derive(Clone)]
 pub(crate) struct TextCold {
+    /// The authored string once `case`, `conceal`, or `replace_range` replaced `content`.
+    pub(crate) source: Option<Box<crate::text::CaseSource>>,
     /// Plain live run. Layout is measured from the authored placeholder before latching it.
     pub(crate) live: Option<crate::LiveText>,
     /// Caller site of `El::live_text`, used by debug warnings when an incompatible binding is dropped.
@@ -273,6 +358,7 @@ impl TextCold {
 
 impl Empty for TextCold {
     const EMPTY: &'static Self = &TextCold {
+        source: None,
         live: None,
         #[cfg(debug_assertions)]
         live_source: None,
@@ -337,37 +423,116 @@ impl Empty for TextCold {
 }
 
 // Every text carries one of these: a field few texts set goes in `TextCold`, not here.
+// 112 bytes on 64-bit so `Rc<TextSpec>` (+16-byte header) fits cleanly in two 64-byte cache lines.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<TextSpec>() == 224);
+const _: () = assert!(std::mem::size_of::<TextSpec>() == 112);
 
 impl TextSpec {
     /// A plain text showing `content`, in the body style.
     pub(crate) fn new(content: String) -> TextSpec {
         TextSpec {
             content,
-            style: crate::tok::type_::BODY,
-            color: Color::WHITE,
             spans: Vec::new(),
-            max_lines: 0,
-            shape: None,
-            source: None,
+            style_ref: StyleRef::NONE,
             cold: Cold::NONE,
+            shape_key: 0,
+            color: Color::WHITE,
+            shape_scale: 0,
             reveal: -1.0,
+            max_lines: 0,
+            flags: TextFlags::default(),
             align: Align::Start,
-            inked: false,
             wrap: false,
             truncate: false,
-            elide: Elide::End,
             truncate_fade: false,
             justify: false,
-            case: None,
             selectable: false,
             redacted: false,
-            wrap_anywhere: false,
-            flags: TextFlags::default(),
             exact_lines: true,
             by_line: false,
-            dir: TextDir::Auto,
+        }
+    }
+
+    /// Whether two text specs share the exact same interned style allocation (or both use `BODY`).
+    #[inline(always)]
+    pub(crate) fn style_ptr_eq(a: &Self, b: &Self) -> bool {
+        StyleRef::ptr_eq(&a.style_ref, &b.style_ref)
+    }
+
+    /// Replaces this text's style, sharing repeated or default (`BODY`) styles via `StyleRef`.
+    #[inline]
+    pub(crate) fn set_style(&mut self, style: TextStyle) {
+        if !style_ref::style_bits_eq(self.style, style) {
+            self.style_ref = StyleRef::from_style(style);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn shape(&self) -> Option<(u32, u64)> {
+        if self.flags.has(TextFlags::SHAPE_KEYED) {
+            Some((self.shape_scale, self.shape_key))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_shape(&mut self, shape: Option<(u32, u64)>) {
+        match shape {
+            Some((scale, key)) => {
+                self.shape_scale = scale;
+                self.shape_key = key;
+                self.flags.set(TextFlags::SHAPE_KEYED, true);
+            }
+            None => self.clear_shape(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_shape(&mut self) {
+        self.flags.set(TextFlags::SHAPE_KEYED, false);
+        self.shape_scale = 0;
+        self.shape_key = 0;
+    }
+
+    #[inline(always)]
+    pub(crate) const fn inked(&self) -> bool { self.flags.has(TextFlags::INKED) }
+    #[inline(always)]
+    pub(crate) fn set_inked(&mut self, on: bool) { self.flags.set(TextFlags::INKED, on); }
+
+    #[inline(always)]
+    pub(crate) const fn wrap_anywhere(&self) -> bool { self.flags.has(TextFlags::WRAP_ANYWHERE) }
+    #[inline(always)]
+    pub(crate) fn set_wrap_anywhere(&mut self, on: bool) { self.flags.set(TextFlags::WRAP_ANYWHERE, on); }
+
+    #[inline(always)]
+    pub(crate) const fn elide(&self) -> Elide { self.flags.elide() }
+    #[inline(always)]
+    pub(crate) fn set_elide(&mut self, elide: Elide) { self.flags.set_elide(elide); }
+
+    #[inline(always)]
+    pub(crate) const fn case(&self) -> Option<crate::TextCase> { self.flags.case() }
+    #[inline(always)]
+    pub(crate) fn set_case(&mut self, case: Option<crate::TextCase>) { self.flags.set_case(case); }
+
+    #[inline(always)]
+    pub(crate) const fn dir(&self) -> TextDir { self.flags.dir() }
+    #[inline(always)]
+    pub(crate) fn set_dir(&mut self, dir: TextDir) { self.flags.set_dir(dir); }
+
+    #[inline]
+    pub(crate) fn take_source(&mut self) -> Option<Box<crate::text::CaseSource>> {
+        if self.cold.get().is_some_and(|c| c.source.is_some()) {
+            self.cold.source.take()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_source(&mut self) {
+        if self.cold.get().is_some_and(|c| c.source.is_some()) {
+            self.cold.source = None;
         }
     }
 
@@ -401,7 +566,7 @@ impl TextSpec {
     /// `El::text_case_range`, or static-text `El::conceal` / `El::replace_range`).
     #[inline]
     pub(crate) fn has_display_projection(&self) -> bool {
-        self.case.is_some()
+        self.case().is_some()
             || self.cold.get().is_some_and(|c| {
                 !c.case_ranges.is_empty() || !c.concealed.is_empty() || !c.replacements.is_empty()
             })
@@ -428,13 +593,13 @@ impl TextSpec {
             line_layouts: &self.cold.line_layouts,
             style: self.style,
             shape_key: self.shape_key(scale),
-            wrap_anywhere: self.wrap_anywhere,
+            wrap_anywhere: self.wrap_anywhere(),
             pretty: self.pretty(),
             total_fit: self.total_fit(),
             redacted: self.redacted,
             by_line: self.by_line,
             by_paragraph: self.by_paragraph(input),
-            dir: self.dir,
+            dir: self.dir(),
         }
     }
 
@@ -446,12 +611,13 @@ impl TextSpec {
     /// Hashes what shaping depends on once, so measuring and laying the text out at each width
     /// this commit reuses it. Secure text keeps no content-derived key.
     pub(crate) fn key_shape(&mut self, scale: f32) {
-        self.shape = (!self.redacted).then(|| (scale.to_bits(), self.fresh_shape_key(scale)));
+        let next = (!self.redacted).then(|| (scale.to_bits(), self.fresh_shape_key(scale)));
+        self.set_shape(next);
     }
 
     /// The key [`Self::key_shape`] kept at `scale`.
     pub(crate) fn shape_key(&self, scale: f32) -> Option<u64> {
-        let (_, key) = self.shape.filter(|s| s.0 == scale.to_bits())?;
+        let (_, key) = self.shape().filter(|s| s.0 == scale.to_bits())?;
         debug_assert_eq!(key, self.fresh_shape_key(scale), "a text changed after its shape key was taken");
         Some(key)
     }
@@ -468,7 +634,7 @@ impl TextSpec {
 
     /// [`crate::text::shape_key`] of this text in its direction.
     pub(crate) fn fresh_shape_key(&self, scale: f32) -> u64 {
-        let key = crate::text::shape_key(&self.content, &self.spans, self.style, scale, self.wrap_anywhere, &self.cold.pills);
+        let key = crate::text::shape_key(&self.content, &self.spans, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
         let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
         let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
         let key = crate::text::mix_line_widgets(key, &self.cold.line_widgets);
@@ -478,12 +644,12 @@ impl TextSpec {
         let key = crate::text::mix_mono_tab_columns(key, self.cold.mono_tab_columns);
         let key = crate::text::mix_line_height_mode(key, self.cold.line_height_mode);
         let key = if self.total_fit() { key ^ 0x7475_7466_6974_0001 } else { key };
-        crate::text::byte_ordered(crate::text::directed(key, self.base()), self.dir == TextDir::ByteOrder)
+        crate::text::byte_ordered(crate::text::directed(key, self.base()), self.dir() == TextDir::ByteOrder)
     }
 
     /// The paragraph direction it lays out in as one layout.
     pub(crate) fn base(&self) -> parley::BaseDirection {
-        match self.dir {
+        match self.dir() {
             TextDir::Fixed(flow) => flow.base(),
             TextDir::ByteOrder => parley::BaseDirection::Ltr,
             TextDir::Auto => parley::BaseDirection::Auto,
@@ -506,7 +672,7 @@ impl TextSpec {
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
             && !self.cold.text_columns.is_active()
-            && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
+            && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
 }
 

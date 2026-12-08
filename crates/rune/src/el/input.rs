@@ -363,10 +363,10 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     e.cold_mut().a11y.secure = edit.is_secure();
     if let Some(t) = &mut e.text {
         t.wrap = true;
-        t.wrap_anywhere = edit.is_secure();
+        t.set_wrap_anywhere(edit.is_secure());
         t.redacted = edit.is_secure();
         if edit.is_byte_order() {
-            t.dir = TextDir::ByteOrder;
+            t.set_dir(TextDir::ByteOrder);
         }
     }
     e.cold_mut().input = Some(Box::new(InputSpec {
@@ -514,7 +514,7 @@ impl El {
                 text.replace_content(input.edit.display().0);
                 text.redacted = true;
                 if !single {
-                    text.wrap_anywhere = true;
+                    text.set_wrap_anywhere(true);
                 }
             }
             if !dropped.is_empty() {

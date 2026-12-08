@@ -309,7 +309,7 @@ impl timer_wake::FrameState {
                     let seen = &mut cold.live_text_seen;
                     if let Some(live_text) = live.read(seen) && spec.source_text() != &*live_text {
                         if cold.live_placeholder.is_none() {
-                            let single_line_size = (!spec.wrap && node.elided.is_none())
+                            let single_line_size = (!spec.wrap && cold.elided.is_none())
                                 .then(|| {
                                     let TextLayout::Single(l) = node.text_layout.as_ref()? else { return None };
                                     Some((
@@ -322,7 +322,7 @@ impl timer_wake::FrameState {
                                 .flatten();
                             cold.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
                                 content: spec.content.clone(),
-                                shape: spec.shape,
+                                shape: spec.shape(),
                                 inline_boxes: spec.cold.inline_boxes.clone(),
                                 single_line_size,
                             }));
@@ -334,7 +334,7 @@ impl timer_wake::FrameState {
                         has_inline_boxes = !spec.cold.inline_boxes.is_empty();
                         if !spec.wrap && !spec.truncate && spec.max_lines == 0 && !has_inline_boxes && spec.cold.font_features.is_empty() && spec.cold.mono_tab_columns == crate::text::DEFAULT_MONO_TAB_COLUMNS && spec.cold.line_height_mode == crate::text::LineHeightMode::Relative {
                             let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none() && spec.cold.line_layouts.is_empty()
-                                && spec.dir != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
+                                && spec.dir() != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
                             if tabular_ok {
                                 let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);
                                 node.text_layout = Some(TextLayout::Single(layout));

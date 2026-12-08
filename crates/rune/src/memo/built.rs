@@ -95,7 +95,7 @@ fn prekey_text_shapes(el: &mut El, scale: f32) {
         && !t.redacted
         && !t.has_display_projection()
         && t.cold.rings.is_empty()
-        && t.shape.is_none_or(|s| s.0 != scale.to_bits())
+        && t.shape().is_none_or(|s| s.0 != scale.to_bits())
         && let Some(t) = &mut el.text
     {
         t.key_shape(scale);
@@ -137,6 +137,82 @@ fn el_has_surface(el: &El) -> bool {
         || el.children.iter().any(el_has_surface)
 }
 
+/// Returns `(own_heap_bytes, max_nested_subtree_bytes)` for `el` and its non-memoized descendants.
+/// Excludes `size_of::<El>()` for `el` itself (already counted by the enclosing `Vec<El>` or
+/// `Built`) and does not add nested `el.memo` subtrees into `own_heap_bytes` so totals across
+/// `MemoCache::entries` never double-count; nested `Built::max_subtree_bytes` propagates upward
+/// so enclosing cold parents of an oversized memo drop alongside it.
+fn own_el_heap_and_max_subtree(el: &El) -> (usize, usize) {
+    let mut bytes = el.children.capacity().saturating_mul(std::mem::size_of::<El>());
+    let mut max_sub = el.memo.as_ref().map_or(0, |b| b.max_subtree_bytes);
+    if let Some(k) = el.key.as_deref() {
+        bytes = bytes.saturating_add(k.len());
+    }
+    if let Some(t) = el.text.as_deref() {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<crate::el::TextSpec>())
+            .saturating_add(t.content.capacity())
+            .saturating_add(t.spans.capacity().saturating_mul(std::mem::size_of::<crate::text::Span>()));
+        if let Some(tc) = t.cold.get() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(tc))
+                .saturating_add(tc.helps.capacity().saturating_mul(std::mem::size_of::<crate::el::TextHelp>()))
+                .saturating_add(tc.links.capacity().saturating_mul(std::mem::size_of::<crate::text::Link>()))
+                .saturating_add(tc.replacements.capacity().saturating_mul(std::mem::size_of::<(u32, u32, String)>()))
+                .saturating_add(tc.a11y_replacements.capacity().saturating_mul(std::mem::size_of::<(u32, u32, String)>()))
+                .saturating_add(tc.source_a11y_replacements.capacity().saturating_mul(std::mem::size_of::<(u32, u32, String)>()));
+            if let Some(src) = &tc.source {
+                bytes = bytes
+                    .saturating_add(std::mem::size_of_val(src.as_ref()))
+                    .saturating_add(src.text.capacity());
+            }
+            for h in &tc.helps {
+                bytes = bytes.saturating_add(h.text.capacity());
+            }
+            for l in &tc.links {
+                bytes = bytes
+                    .saturating_add(l.id.capacity())
+                    .saturating_add(l.href.as_ref().map_or(0, String::capacity))
+                    .saturating_add(l.label.as_ref().map_or(0, String::capacity))
+                    .saturating_add(l.help.as_ref().map_or(0, String::capacity));
+            }
+            for (_, _, s) in tc.replacements.iter().chain(&tc.a11y_replacements).chain(&tc.source_a11y_replacements) {
+                bytes = bytes.saturating_add(s.capacity());
+            }
+        }
+    }
+    if let Some(vb) = el.vis.box_paint.get() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(vb));
+    }
+    if let Some(vc) = el.vis.cold.get() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(vc));
+    }
+    if let Some(h) = el.handlers.get() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(h));
+    }
+    if let Some(c) = el.cold.get() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(c));
+        if let Some(lbl) = &c.label {
+            bytes = bytes.saturating_add(lbl.len());
+        }
+        if let Some(help) = &c.help {
+            bytes = bytes.saturating_add(help.capacity());
+        }
+        if let Some(target) = &c.help_cut_target {
+            bytes = bytes.saturating_add(target.capacity());
+        }
+        if let Some(anchor) = &c.help_anchor {
+            bytes = bytes.saturating_add(anchor.capacity());
+        }
+    }
+    for child in &el.children {
+        let (cb, cm) = own_el_heap_and_max_subtree(child);
+        bytes = bytes.saturating_add(cb);
+        max_sub = max_sub.max(cm);
+    }
+    (bytes, max_sub)
+}
+
 /// Whether `el` or anything under it is a focused field.
 pub(crate) fn has_focused_input(el: &El) -> bool {
     el.cold.input.as_ref().is_some_and(|i| i.edit.focused)
@@ -158,6 +234,13 @@ pub(crate) struct Built {
     /// Built by a [`region`](super::region): what it shows is what it read, so its virtual lists'
     /// rows can be kept with it while their reads hold.
     pub(crate) region: bool,
+    /// Approximate heap bytes owned directly by this `Built` (excluding nested memo entries so
+    /// summing across `MemoCache::entries` does not double-count shared subtrees).
+    pub(crate) own_bytes: usize,
+    /// Largest single `own_bytes` across this `Built` and every nested or directly wrapped `Built`
+    /// it holds an `Rc` to, so enclosing cold parents of an oversized memo evict with it instead
+    /// of pinning its allocation at zero counted bytes.
+    pub(crate) max_subtree_bytes: usize,
     pub(crate) root: El,
     pub(crate) children: Rc<Shared>,
 }
@@ -168,9 +251,11 @@ impl Built {
     pub(super) fn new(mut el: El, scale: f32, region: bool) -> (Rc<Built>, Option<String>) {
         let key = el.key.take_string();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
-        let shared = if el.children.is_empty() && let Some(built) = el.memo.take() {
+        let (shared, shared_bytes, child_max_sub) = if el.children.is_empty() && let Some(built) = el.memo.take() {
             prekey_text_shapes(&mut el, scale);
-            built.children.clone()
+            // Shares an inner memo's `Rc<Shared>`; keep `shared_bytes = 0` to avoid double-counting
+            // while propagating `max_subtree_bytes` so the wrapper drops if the inner memo is oversized.
+            (built.children.clone(), 0, built.max_subtree_bytes)
         } else {
             el.expand_memo();
             prekey_text_shapes(&mut el, scale);
@@ -182,15 +267,40 @@ impl Built {
             let has_path_bind = children.iter().any(has_path_bind);
             let has_pixels = children.iter().any(el_has_pixels);
             let has_surface = children.iter().any(el_has_surface);
-            Rc::new(Shared { children, focused_input, duplicate_keys, has_virtual, reusable, has_path_bind, has_pixels, has_surface })
+            let (kids_bytes, kids_max_sub) = children.iter().fold((0usize, 0usize), |(sum, mx), c| {
+                let (cb, cm) = own_el_heap_and_max_subtree(c);
+                (sum.saturating_add(cb), mx.max(cm))
+            });
+            let own_bytes = std::mem::size_of::<Shared>()
+                .saturating_add(children.capacity().saturating_mul(std::mem::size_of::<El>()))
+                .saturating_add(kids_bytes);
+            (
+                Rc::new(Shared {
+                    children, focused_input, duplicate_keys, has_virtual, reusable,
+                    has_path_bind, has_pixels, has_surface,
+                }),
+                own_bytes,
+                kids_max_sub,
+            )
         };
         el.flags.set(ElFlags::HAS_VIRTUAL, el.cold.virtual_estimate.is_some() || el.cold.virtual_items.is_some());
         let reusable = shared.reusable && !shared.duplicate_keys && el_flatten_reusable(&el);
         let has_path_bind = shared.has_path_bind || el.cold.get().is_some_and(|c| c.on_path.is_some());
         let has_pixels = shared.has_pixels || own_has_pixels(&el);
         let has_surface = shared.has_surface || own_has_surface(&el);
+        let (root_bytes, root_max_sub) = own_el_heap_and_max_subtree(&el);
+        let own_bytes = std::mem::size_of::<Built>()
+            .saturating_add(root_bytes)
+            .saturating_add(shared_bytes);
+        let max_subtree_bytes = own_bytes.max(root_max_sub).max(child_max_sub);
         let id = NEXT_BUILT_ID.fetch_add(1, Ordering::Relaxed);
-        (Rc::new(Built { id, reusable, has_path_bind, has_pixels, has_surface, region, root: el, children: shared }), key)
+        (
+            Rc::new(Built {
+                id, reusable, has_path_bind, has_pixels, has_surface, region,
+                own_bytes, max_subtree_bytes, root: el, children: shared,
+            }),
+            key,
+        )
     }
 
     /// The root, with its children shared rather than copied.

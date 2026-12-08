@@ -251,7 +251,7 @@ impl RuntimeCore {
 
     /// The selection group node `i` is in: its nearest `El::selection_group` ancestor.
     pub(in crate::runtime) fn group_of(&self, i: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent).find(|&p| self.tree.nodes[p].selection_group)
+        std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent).find(|&p| self.tree.nodes[p].selection_group())
     }
 
     /// Node `j` is a selectable text of group `g` (not of a group inside it).

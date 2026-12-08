@@ -107,7 +107,7 @@ impl RuntimeCore {
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let content_bottom = (s + 1..nodes.len())
             .take_while(|&k| nodes[k].parent >= Some(s))
-            .filter(|&k| nodes[k].parent == Some(s) && nodes[k].in_flow && !self.is_exiting(nodes[k].id))
+            .filter(|&k| nodes[k].parent == Some(s) && nodes[k].in_flow() && !self.is_exiting(nodes[k].id))
             .map(|k| {
                 if k == c {
                     nodes[c].target[1] + stack_h

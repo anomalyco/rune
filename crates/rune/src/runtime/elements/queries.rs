@@ -250,7 +250,7 @@ impl RuntimeCore {
         if self.commit.virtuals.is_empty() { return None; }
         let i = self.live_named(None, key)?;
         let n = &self.tree.nodes[i];
-        if !n.virtual_list { return None; }
+        if !n.virtual_list() { return None; }
         let v = self.commit.virtuals.get(&n.path)?;
         let scroll_offset = self.tree.id_of_path(&v.scroll_path)
             .and_then(|id| self.scroll.scrolls.get(&id))

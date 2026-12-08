@@ -496,7 +496,7 @@ impl RuntimeCore {
                     .map(|_| self.tree.nodes[j].path.clone())
             })?;
         let list_node = self.live(&list_path)?;
-        let g_path = if self.tree.nodes[root].selection_group {
+        let g_path = if self.tree.nodes[root].selection_group() {
             Some(self.tree.nodes[root].path.clone())
         } else {
             self.group_of(root).map(|g| self.tree.nodes[g].path.clone())
@@ -638,7 +638,7 @@ impl RuntimeCore {
                     self.select_span_ends(first, last);
                     return;
                 }
-                if self.tree.nodes[i].selection_group {
+                if self.tree.nodes[i].selection_group() {
                     let members = self.group_texts(i);
                     if let (Some(&first), Some(&last)) = (members.first(), members.last()) {
                         self.select_span(first, last);

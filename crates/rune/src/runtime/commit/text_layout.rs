@@ -209,7 +209,7 @@ pub(in crate::runtime) fn release_kept_layouts(
         {
             next.text_layout = Some(l);
         }
-        if let (Some((_, shape)), Some(now)) = (was.shape, next.text.as_deref()) && now.shape != was.shape && edited(&was.content, &now.content) {
+        if let (Some((_, shape)), Some(now)) = (was.shape(), next.text.as_deref()) && now.shape() != was.shape() && edited(&was.content, &now.content) {
             text.supersede(shape);
         }
     }
@@ -338,7 +338,7 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
                     break_w,
                     track_w,
                     col_h,
-                    spec.max_lines,
+                    spec.max_lines as usize,
                     parley::Alignment::Start,
                 ))
             } else {
@@ -402,7 +402,7 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
 /// The height (device px) of `l` as `spec` shows it: its first `max_lines` lines when set.
 pub(in crate::runtime) fn clamped_height(l: &Layout<Ink>, spec: &TextSpec, scale: f32) -> f32 {
     let full = crate::text::spec_height_with_mode(l, spec.style, scale, spec.exact_lines, spec.cold.line_height_mode);
-    match spec.max_lines.checked_sub(1).and_then(|last| l.lines().nth(last)).filter(|_| l.len() > spec.max_lines) {
+    match (spec.max_lines as usize).checked_sub(1).and_then(|last| l.lines().nth(last)).filter(|_| l.len() > spec.max_lines as usize) {
         Some(line) => line.metrics().block_max_coord.ceil().min(full),
         None => full,
     }

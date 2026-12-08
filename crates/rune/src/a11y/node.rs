@@ -128,7 +128,7 @@ impl RuntimeCore {
         let long_field = self.a11y_uses_long_field(i);
         (secure, long_field).hash(&mut h);
         let long_key = long_field.then(|| {
-            n.text.as_deref().and_then(|t| t.shape.map(|(_, k)| k))
+            n.text.as_deref().and_then(|t| t.shape().map(|(_, k)| k))
                 .or_else(|| n.text_layout.as_ref().and_then(crate::text::TextLayout::content_key))
         }).flatten();
         if let Some(t) = n.text.as_deref() {
@@ -144,7 +144,7 @@ impl RuntimeCore {
                         Some(k) => (k, t.content.len()).hash(&mut h),
                         None => {
                             t.content.hash(&mut h);
-                            if t.source.is_some() { t.source_text().hash(&mut h); }
+                            if t.cold.source.is_some() { t.source_text().hash(&mut h); }
                         }
                     }
                 }

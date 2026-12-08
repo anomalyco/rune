@@ -7,9 +7,21 @@ use crate::El;
 fn elements_and_nodes_stay_small() {
     let (el, node) = (std::mem::size_of::<El>(), std::mem::size_of::<Node>());
     eprintln!(
-        "SIZES El={el} Node={node} Visual={} CompactStyle={}",
+        "SIZES El={el} Node={node} NodeCold={} TextSpec={} TextCold={} TextStyle={} TextDir={} Visual={} CompactStyle={} PaintRec={}",
+        std::mem::size_of::<super::types::NodeCold>(),
+        std::mem::size_of::<crate::el::TextSpec>(),
+        std::mem::size_of::<crate::el::TextCold>(),
+        std::mem::size_of::<crate::TextStyle>(),
+        std::mem::size_of::<crate::text::TextDir>(),
         std::mem::size_of::<crate::el::Visual>(),
         std::mem::size_of::<rune_taffy::CompactStyle>(),
+        std::mem::size_of::<super::paint::keep::PaintRec>(),
     );
-    assert!(el <= 800 && node <= 512, "El is {el} bytes and Node {node}");
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(el, 192, "El must stay 192 bytes");
+        assert_eq!(node, 256, "Node must stay packed at 256 bytes (4 cache lines)");
+        assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112, "TextSpec must stay packed at 112 bytes");
+    }
+    assert!(el <= 192 && node <= 256, "El is {el} bytes and Node {node}");
 }

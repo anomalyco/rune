@@ -456,7 +456,7 @@ impl RuntimeCore {
         if f.keyboard {
             let vc = n.vis.cold.get();
             let tracks_group = vc.is_none_or(|c| c.group_motion.is_none())
-                && (n.group_fade
+                && (n.group_fade()
                     || vc.is_some_and(|c| {
                         c.group_opacity.is_some()
                             || c.group_fill.is_some()
