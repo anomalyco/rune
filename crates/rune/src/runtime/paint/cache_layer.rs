@@ -7,6 +7,28 @@ use crate::machine::Effects;
 #[path = "cache_layer_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "cache_layer_scope_tests.rs"]
+mod scope_tests;
+
+const CACHE_TAG_NODE: u8 = 1;
+const CACHE_TAG_FOCUS: u8 = 2;
+const CACHE_TAG_SEL: u8 = 3;
+const CACHE_TAG_MARK: u8 = 4;
+const CACHE_TAG_BROWSE: u8 = 5;
+const CACHE_TAG_SCROLL: u8 = 6;
+const CACHE_TAG_INPUT_SCROLL: u8 = 7;
+
+#[derive(Clone, Copy)]
+struct FocusFrame<'a> {
+    default_ring: Option<usize>,
+    keyboard: bool,
+    entered_by_keys: bool,
+    force_rings: bool,
+    path: &'a str,
+    last_seg: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::runtime) enum ScaleSettle {
     Still(f32),
@@ -150,7 +172,12 @@ impl NodeCache {
 }
 
 impl RuntimeCore {
-    pub(in crate::runtime) fn prepare_cache_layers(&mut self, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)]) -> u64 {
+    pub(in crate::runtime) fn prepare_cache_layers(
+        &mut self,
+        sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+        default_ring: Option<usize>,
+    ) -> u64 {
         let (s, n_nodes) = (self.env.scale, self.tree.nodes.len());
         self.paint.cache_live_scratch.clear();
         self.paint.cache_check_scratch.clear();
@@ -160,45 +187,24 @@ impl RuntimeCore {
         if self.tree.has_cache {
             use std::hash::{Hash, Hasher};
             let mut h = rune_motion::Fx::default();
-            self.pointer.hovered.hash(&mut h);
-            self.pointer.hover_within.hash(&mut h);
-            self.kbd.focus.path().hash(&mut h);
-            self.kbd.focus.keyboard().hash(&mut h);
-            self.kbd.focus.hovered().hash(&mut h);
+            // Window-global visual state only; hover, focus, selection, marks, caret-browse,
+            // scroll offsets, and input_scroll fold strictly into the cached subtrees that read
+            // them so unrelated interactions preserve `RasterPass::Elide`.
             self.commit.defaults.force_focus_rings.hash(&mut h);
-            if let Some(ring) = self.commit.defaults.focus_ring {
-                let c = ring.color;
-                [ring.width, ring.offset, c.r, c.g, c.b, c.a].map(f32::to_bits).hash(&mut h);
-            }
-            (self.paint.srgb_blend, self.text.smoothing, self.text.families(), crate::text::icon::swap_id(), self.host.system_reduced_transparency).hash(&mut h);
+            let ring = self.default_focus_ring();
+            let c = ring.color;
+            [ring.width, ring.offset, c.r, c.g, c.b, c.a].map(f32::to_bits).hash(&mut h);
+            (
+                self.paint.srgb_blend,
+                self.text.smoothing,
+                self.text.families(),
+                crate::text::icon::swap_id(),
+                self.host.system_reduced_transparency,
+                self.env.system_dark,
+            )
+                .hash(&mut h);
             h.write_u32(s.to_bits());
             h.write_u64(self.frame.live_layout_gen);
-            sel_ranges.hash(&mut h);
-            self.caret_browse_focus_in(&self.tree.nodes)
-                .map(|(fi, b, aff)| (fi, b, matches!(aff, parley::Affinity::Upstream)))
-                .hash(&mut h);
-            // A selection's colours follow the window's focus (`El::selection_style`).
-            if !sel_ranges.is_empty() {
-                self.caret_window_focused().hash(&mut h);
-            }
-            mark_ranges.hash(&mut h);
-            let mut scroll_mix = 0u64;
-            for (&id, st) in &self.scroll.scrolls {
-                let mut sh = rune_motion::Fx::default();
-                sh.write_u64(id.0);
-                sh.write_u64(st.offset.to_bits());
-                sh.write_u64(st.x.offset.to_bits());
-                sh.write_u32(st.held as u32);
-                sh.write_u32(st.slack.height().to_bits());
-                scroll_mix = scroll_mix.wrapping_add(sh.finish());
-            }
-            for (path, &off) in &self.edit.input_scroll {
-                let mut sh = rune_motion::Fx::default();
-                path.hash(&mut sh);
-                sh.write_u32(off.to_bits());
-                scroll_mix = scroll_mix.wrapping_add(sh.finish());
-            }
-            h.write_u64(scroll_mix);
             paint_state_hash = h.finish();
 
             self.paint.cache_live_scratch.resize(n_nodes, false);
@@ -210,6 +216,18 @@ impl RuntimeCore {
                 let n = &self.tree.nodes[i];
                 self.paint.cache_inside_scratch[i] = n.vis_flags.cache() || n.parent.is_some_and(|p| self.paint.cache_inside_scratch[p]);
             }
+            self.fold_scoped_cache_state(sel_ranges, mark_ranges);
+            let focus_frame = self.kbd.focus.path().map(|path| {
+                let keyboard = self.kbd.focus.keyboard();
+                FocusFrame {
+                    default_ring,
+                    keyboard,
+                    entered_by_keys: self.kbd.focus.entered_by_keys(),
+                    force_rings: self.commit.defaults.force_focus_rings,
+                    path,
+                    last_seg: keyboard.then(|| path.rsplit('/').next()).flatten(),
+                }
+            });
             let store = self.scene.store();
             for i in (0..n_nodes).rev() {
                 if !self.paint.cache_inside_scratch[i] { continue; }
@@ -281,6 +299,7 @@ impl RuntimeCore {
                 };
                 if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
                     let mut ph = rune_motion::Fx::default();
+                    ph.write_u8(CACHE_TAG_NODE);
                     ph.write_u64(n.id.0);
                     for prop in [P_HOVER, P_GROUP_LIT, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS] {
                         ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
@@ -290,7 +309,17 @@ impl RuntimeCore {
                         ph.write_u64(splitmix64(rev ^ n.id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
                     }
                     // Avalanche before additive sibling folding so shared revisions/high bits cannot cancel.
-                    self.paint.cache_paint_scratch[i] = self.paint.cache_paint_scratch[i].wrapping_add(splitmix64(ph.finish()));
+                    fold_cache_hash(&mut self.paint.cache_paint_scratch, i, ph.finish());
+                }
+                if let Some(focus) = focus_frame {
+                    let mask = self.focus_paint_mask(i, focus);
+                    if mask != 0 {
+                        let mut fh = rune_motion::Fx::default();
+                        fh.write_u8(CACHE_TAG_FOCUS);
+                        fh.write_u64(n.id.0);
+                        fh.write_u8(mask);
+                        fold_cache_hash(&mut self.paint.cache_paint_scratch, i, fh.finish());
+                    }
                 }
                 if let Some(p) = n.parent {
                     self.paint.cache_paint_scratch[p] = self.paint.cache_paint_scratch[p].wrapping_add(self.paint.cache_paint_scratch[i]);
@@ -302,6 +331,142 @@ impl RuntimeCore {
         }
         paint_state_hash
     }
+
+    /// Folds sparse node-scoped selection, marks, collapsed caret-browsing cursor, scroll offsets,
+    /// and single-line `input_scroll` offsets into `cache_paint_scratch` strictly for nodes inside
+    /// `El::cache` subtrees; the bottom-up walk in [`Self::prepare_cache_layers`] propagates them
+    /// up into each enclosing cached layer.
+    fn fold_scoped_cache_state(
+        &mut self,
+        sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
+        use std::hash::{Hash, Hasher};
+        if !sel_ranges.is_empty() {
+            // A selection's colours follow the window's focus (`El::selection_style`).
+            let win_focused = self.caret_window_focused();
+            for &(idx, a, b) in sel_ranges {
+                if self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
+                    let mut sh = rune_motion::Fx::default();
+                    sh.write_u8(CACHE_TAG_SEL);
+                    sh.write_u64(self.tree.nodes[idx].id.0);
+                    (a, b, win_focused).hash(&mut sh);
+                    fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, sh.finish());
+                }
+            }
+        } else if self
+            .edit
+            .selectable
+            .phase
+            .selection()
+            .is_some_and(|sel| sel.far.is_none() && sel.anchor == sel.focus)
+            && let Some((fi, byte, aff)) = self.caret_browse_focus_in(&self.tree.nodes)
+            && self.paint.cache_inside_scratch.get(fi).copied().unwrap_or(false)
+        {
+            let blink_armed = self.caret_blink_eligible() && self.host.system_caret_blink.is_some();
+            let mut sh = rune_motion::Fx::default();
+            sh.write_u8(CACHE_TAG_BROWSE);
+            sh.write_u64(self.tree.nodes[fi].id.0);
+            (byte, matches!(aff, parley::Affinity::Upstream), blink_armed).hash(&mut sh);
+            sh.write_u32(self.edit.caret_blink.alpha().to_bits());
+            fold_cache_hash(&mut self.paint.cache_paint_scratch, fi, sh.finish());
+        }
+        for &(idx, a, b) in mark_ranges {
+            if self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
+                let mut sh = rune_motion::Fx::default();
+                sh.write_u8(CACHE_TAG_MARK);
+                sh.write_u64(self.tree.nodes[idx].id.0);
+                (a, b).hash(&mut sh);
+                fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, sh.finish());
+            }
+        }
+        for (&id, st) in &self.scroll.scrolls {
+            let Some(&idx) = self.tree.node_index.get(&id) else { continue };
+            if !self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false)
+                || self.tree.nodes.get(idx).is_none_or(|n| n.id != id)
+            {
+                continue;
+            }
+            let mut sh = rune_motion::Fx::default();
+            sh.write_u8(CACHE_TAG_SCROLL);
+            sh.write_u64(id.0);
+            sh.write_u64(st.offset.to_bits());
+            sh.write_u64(st.x.offset.to_bits());
+            sh.write_u32(u32::from(st.held) | (u32::from(st.pinned()) << 1));
+            sh.write_u32(st.slack.height().to_bits());
+            fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, sh.finish());
+        }
+        for (path, &off) in &self.edit.input_scroll {
+            let Some(idx) = self.tree.index_of_path(path) else { continue };
+            if !self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let mut sh = rune_motion::Fx::default();
+            sh.write_u8(CACHE_TAG_INPUT_SCROLL);
+            sh.write_u64(self.tree.nodes[idx].id.0);
+            sh.write_u32(off.to_bits());
+            fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, sh.finish());
+        }
+    }
+
+    /// Bitmask of focus-driven paint states currently active on node `i`, mirroring `build.rs`,
+    /// `build/primitives.rs`, and `build/finish.rs`. Evaluates to `0` whenever `i`'s painted
+    /// output does not depend on the active focus, including focus movement among unrelated nodes.
+    #[inline]
+    fn focus_paint_mask(&self, i: usize, f: FocusFrame<'_>) -> u8 {
+        let n = &self.tree.nodes[i];
+        let mut mask = u8::from(f.default_ring == Some(i));
+        if let Some(fc) = n.focus.get() {
+            if fc.ring.is_some() {
+                if let Some(key) = fc.ring_for.as_deref() {
+                    if f.last_seg.is_some_and(|seg| element_path::segment_matches_key(seg, key)) {
+                        mask |= 1 << 1;
+                    }
+                } else if fc.within {
+                    if self.focus_within(i) && (!fc.within_keyboard || f.entered_by_keys) {
+                        mask |= 1 << 2;
+                    }
+                } else if !f.force_rings && f.keyboard && self.focus_ring_visible(i) {
+                    mask |= 1 << 4;
+                }
+            }
+            if fc.flat_within && self.focus_within(i) {
+                mask |= 1 << 3;
+            }
+            if mask & (1 << 4) == 0
+                && !f.force_rings
+                && f.keyboard
+                && (fc.fill.is_some() || fc.border.is_some())
+                && self.focus_ring_visible(i)
+            {
+                mask |= 1 << 4;
+            }
+            if fc.highlight.is_some() && self.highlight_visible(i) {
+                mask |= 1 << 5;
+            }
+        }
+        if f.keyboard {
+            let vc = n.vis.cold.get();
+            let tracks_group = vc.is_none_or(|c| c.group_motion.is_none())
+                && (n.group_fade
+                    || vc.is_some_and(|c| {
+                        c.group_opacity.is_some()
+                            || c.group_fill.is_some()
+                            || c.group_border.is_some()
+                            || c.group_color.is_some()
+                    }));
+            if tracks_group && crate::runtime::motion::props::group_focused(true, Some(f.path), n) {
+                mask |= 1 << 6;
+            }
+        }
+        mask
+    }
+}
+
+#[inline]
+fn fold_cache_hash(scratch: &mut [u64], idx: usize, raw: u64) {
+    let mixed = splitmix64(raw);
+    scratch[idx] = scratch[idx].wrapping_add(if mixed == 0 { 1 } else { mixed });
 }
 
 #[inline]

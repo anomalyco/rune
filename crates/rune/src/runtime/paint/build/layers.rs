@@ -577,6 +577,15 @@ impl RuntimeCore {
                     h.write_u64(self.paint.cache_paint_scratch[i]);
                     h.write_u32(pinh.group.to_bits());
                     h.write_u32(pcold.brightness.to_bits());
+                    h.write_u32(pcold.pressed.to_bits());
+                    if let Some(c) = pcold.press_to {
+                        h.write_u8(1);
+                        for ch in [c.r, c.g, c.b, c.a] {
+                            h.write_u32(ch.to_bits());
+                        }
+                    } else {
+                        h.write_u8(0);
+                    }
                     h.finish()
                 };
                 let (scale, pass, frame) =

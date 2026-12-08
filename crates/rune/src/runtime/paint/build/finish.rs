@@ -185,7 +185,8 @@ impl RuntimeCore {
         self.begin_versioned_shape_frame();
         self.prepare_dissolve();
 
-        let paint_state_hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges);
+        let default_ring = self.default_ring_owner();
+        let paint_state_hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges, default_ring);
 
         self.place_growth_rows();
         if self.tree.has_above { self.tree.prepare_key_index(self.commit.commit_gen(), 0); }
@@ -193,7 +194,6 @@ impl RuntimeCore {
         let flying = !self.motion.flying.is_empty();
         let tree_order = self.paint.needs_tree_order(&self.tree, &self.scene, flying);
         self.paint.fast.begin_build(tree_order);
-        let default_ring = self.default_ring_owner();
         self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
         let active_cache: Option<ActiveCache> = None;
         self.paint.pixel_snap.begin_frame(self.t, [vp[2], vp[3]]);
