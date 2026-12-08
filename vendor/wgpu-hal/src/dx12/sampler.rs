@@ -107,8 +107,12 @@ impl SamplerHeap {
     ) -> Result<Self, crate::DeviceError> {
         profiling::scope!("SamplerHeap::new");
 
-        // WARP can report this as 2M or more. We clamp it to 64k to be safe.
-        const SAMPLER_HEAP_SIZE_CLAMP: u32 = 64 * 1024;
+        // Rune: clamp to the D3D12 Tier 1-3 baseline ceiling (2048 unique descriptors) instead of
+        // 64k. `SamplerHeap` deduplicates identical sampler descriptors via a refcounted map, so
+        // 2048 unique samplers exceeds UI needs while avoiding oversized shader-visible sampler
+        // heaps (4080..65536 descriptors, up to 4 MiB on WARP) and a 256 KiB Rust freelist on
+        // `D3D12_OPTIONS19` adapters.
+        const SAMPLER_HEAP_SIZE_CLAMP: u32 = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
 
         let max_unique_samplers = private_caps
             .max_sampler_descriptor_heap_size

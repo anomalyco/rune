@@ -2427,6 +2427,25 @@ index 285d635..9d01311 100644
          Ok(())
      }
  }
+diff --git a/src/dx12/sampler.rs b/src/dx12/sampler.rs
+index 4b58a0b..bebe3ee 100644
+--- a/src/dx12/sampler.rs
++++ b/src/dx12/sampler.rs
+@@ -107,8 +107,12 @@ impl SamplerHeap {
+     ) -> Result<Self, crate::DeviceError> {
+         profiling::scope!("SamplerHeap::new");
+ 
+-        // WARP can report this as 2M or more. We clamp it to 64k to be safe.
+-        const SAMPLER_HEAP_SIZE_CLAMP: u32 = 64 * 1024;
++        // Rune: clamp to the D3D12 Tier 1-3 baseline ceiling (2048 unique descriptors) instead of
++        // 64k. `SamplerHeap` deduplicates identical sampler descriptors via a refcounted map, so
++        // 2048 unique samplers exceeds UI needs while avoiding oversized shader-visible sampler
++        // heaps (4080..65536 descriptors, up to 4 MiB on WARP) and a 256 KiB Rust freelist on
++        // `D3D12_OPTIONS19` adapters.
++        const SAMPLER_HEAP_SIZE_CLAMP: u32 = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
+ 
+         let max_unique_samplers = private_caps
+             .max_sampler_descriptor_heap_size
 diff --git a/src/dx12/shader_compilation.rs b/src/dx12/shader_compilation.rs
 index ff41e50..dcb167c 100644
 --- a/src/dx12/shader_compilation.rs
@@ -2470,6 +2489,123 @@ index ff41e50..dcb167c 100644
                  .map_err(|e| GetContainerError::FailedToLoad(FxcLib::PATH, e))?;
              let d3dcompile_fn: D3DCompileFn = *lib.get::<D3DCompileFn>(c"D3DCompile".to_bytes())?;
  
+diff --git a/src/dx12/suballocation.rs b/src/dx12/suballocation.rs
+index 89c7dc4..16f7ea0 100644
+--- a/src/dx12/suballocation.rs
++++ b/src/dx12/suballocation.rs
+@@ -27,8 +27,8 @@ enum AllocationInner {
+     /// suballocated heap. We store an approximate size, so we can manage our counters
+     /// correctly.
+     ///
+-    /// This is only used for Intel Xe drivers, which have a bug that
+-    /// prevents suballocation from working correctly.
++    /// Used on adapters where suballocation is disabled (such as Intel Xe drivers)
++    /// and for host-visible buffers (`CpuToGpu` / `GpuToCpu`).
+     Committed { size: u64 },
+ }
+ 
+@@ -61,11 +61,24 @@ impl Allocation {
+     }
+ }
+ 
++/// Returns `true` when a D3D12 buffer should be placed inside a `gpu-allocator` heap.
++///
++/// Rune: allocate host-visible buffers (`CpuToGpu` write-combined and `GpuToCpu` write-back)
++/// via `CreateCommittedResource` instead of `gpu-allocator` placed `ID3D12Heap` blocks. WDDM and
++/// display drivers already suballocate committed host buffers at page granularity and decommit
++/// freed pages back to the OS after a short idle delay (~5-8s), whereas `gpu-allocator` adds a
++/// second 4-8 MiB heap layer that scans blocks in reverse (`.rev()`, letting long-lived tiny
++/// internal sampler index buffers pin transient peak 8 MiB burst blocks) and refuses to free the
++/// last general block even at zero live bytes. `GpuOnly` VRAM resources stay placed.
++#[inline]
++fn use_placed_buffer(suballocation_supported: bool, location: MemoryLocation) -> bool {
++    suballocation_supported && location == MemoryLocation::GpuOnly
++}
++
+ #[derive(Clone)]
+ pub(crate) struct Allocator {
+     inner: Arc<Mutex<gpu_allocator::d3d12::Allocator>>,
+     device_memblock_size: u64,
+-    host_memblock_size: u64,
+     pub memory_budget_thresholds: wgt::MemoryBudgetThresholds,
+ }
+ 
+@@ -77,7 +90,6 @@ impl Allocator {
+     ) -> Result<Self, crate::DeviceError> {
+         let allocation_sizes = AllocationSizes::from_memory_hints(memory_hints);
+         let device_memblock_size = allocation_sizes.min_device_memblock_size;
+-        let host_memblock_size = allocation_sizes.min_host_memblock_size;
+ 
+         let allocator_desc = gpu_allocator::d3d12::AllocatorCreateDesc {
+             device: gpu_allocator::d3d12::ID3D12DeviceVersion::Device(raw.clone()),
+@@ -92,7 +104,6 @@ impl Allocator {
+         Ok(Self {
+             inner: Arc::new(Mutex::new(allocator)),
+             device_memblock_size,
+-            host_memblock_size,
+             memory_budget_thresholds,
+         })
+     }
+@@ -183,11 +194,12 @@ impl<'a> DeviceAllocationContext<'a> {
+         let allocation_info =
+             self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
+ 
+-        let (resource, allocation) = if self.shared.private_caps.suballocation_supported {
+-            self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
+-        } else {
+-            self.create_committed_buffer(raw_desc, location)?
+-        };
++        let (resource, allocation) =
++            if use_placed_buffer(self.shared.private_caps.suballocation_supported, location) {
++                self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
++            } else {
++                self.create_committed_buffer(raw_desc, location)?
++            };
+ 
+         if let Some(label) = desc.label {
+             resource.set_name(label)?;
+@@ -582,13 +594,15 @@ impl<'a> DeviceAllocationContext<'a> {
+             .adapter
+             .query_video_memory_info(memory_segment_group)?;
+ 
+-        let memblock_size = match location {
+-            MemoryLocation::Unknown => unreachable!(),
+-            MemoryLocation::GpuOnly => self.mem_allocator.device_memblock_size,
+-            MemoryLocation::CpuToGpu | MemoryLocation::GpuToCpu => {
+-                self.mem_allocator.host_memblock_size
+-            }
+-        };
++        // Only placed `GpuOnly` allocations grow `gpu-allocator` by `device_memblock_size`;
++        // committed allocations (host-visible buffers, or all resources when suballocation is
++        // disabled) consume only `allocation_info.SizeInBytes`.
++        let memblock_size =
++            if use_placed_buffer(self.shared.private_caps.suballocation_supported, location) {
++                self.mem_allocator.device_memblock_size
++            } else {
++                0
++            };
+ 
+         if info
+             .CurrentUsage
+@@ -601,3 +615,18 @@ impl<'a> DeviceAllocationContext<'a> {
+         Ok(allocation_info)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_gpu_only_buffers_use_placed_suballocation() {
++        assert!(use_placed_buffer(true, MemoryLocation::GpuOnly));
++        assert!(!use_placed_buffer(true, MemoryLocation::CpuToGpu));
++        assert!(!use_placed_buffer(true, MemoryLocation::GpuToCpu));
++        assert!(!use_placed_buffer(false, MemoryLocation::GpuOnly));
++        assert!(!use_placed_buffer(false, MemoryLocation::CpuToGpu));
++        assert!(!use_placed_buffer(false, MemoryLocation::GpuToCpu));
++    }
++}
 diff --git a/src/gles/adapter.rs b/src/gles/adapter.rs
 index 47b8115..2f1e0e8 100644
 --- a/src/gles/adapter.rs

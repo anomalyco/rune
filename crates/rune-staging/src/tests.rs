@@ -292,8 +292,8 @@ fn oversized_pool_bounds_and_2x_slack_limit() {
     assert_eq!(kept_oversized(&st), (2, 17 << 20));
 }
 
-/// Oversized chunks evict after `OVERSIZED_IDLE_FLUSHES` (60) non-oversized flushes and on
-/// `trim_oversized()`, while normal <= 4 MiB chunks stay kept.
+/// Oversized chunks evict after `OVERSIZED_IDLE_FLUSHES` (30) non-oversized flushes and on
+/// `trim_oversized()`, while small warm chunks stay kept.
 #[test]
 fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     let Some((device, queue)) = gpu() else { return };
@@ -550,4 +550,91 @@ fn grow_buffer_past_the_largest_power_of_two_saturates() {
     let err = block_on(scope.pop());
     assert_eq!(grow.capacity(), count);
     assert!(err.is_some(), "a buffer of saturated size is refused");
+}
+
+/// `trim_oversized()` trims large 2-4 MiB normal free chunks down to `IDLE_KEEP_CHUNKS` /
+/// `IDLE_KEEP_BYTES` (keeping the smallest chunks first) so the next small frame still allocates
+/// zero chunks, even when a 4 MiB chunk was already sitting in `free` ahead of a returning 128 KiB
+/// chunk in `returned`.
+#[test]
+fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
+    let Some((device, queue)) = gpu() else { return };
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging idle trim buf"),
+        size: 4 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let big_4m = vec![0xAAu8; 4 << 20];
+    let med_512k = vec![0xBBu8; 512 << 10];
+    let small_4k = vec![0xCCu8; 4096];
+
+    // Case 1: 4 MiB already in `free`, plus a 128 KiB chunk waiting in `returned`.
+    let st = Staging::new(&device, &queue);
+    let mut enc1 = device.create_command_encoder(&Default::default());
+    st.write_buffer(&buf, 0, &big_4m);
+    st.flush(&mut enc1);
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    st.write_buffer(&buf, 0, &small_4k);
+    st.flush(&mut enc2);
+    queue.submit([enc1.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    // Move the 4 MiB chunk into `free` before the 128 KiB chunk returns.
+    assert_eq!(kept_normal_bytes(&st), 4 << 20);
+    queue.submit([enc2.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    st.trim_oversized();
+    assert_eq!(kept_normal_bytes(&st), CHUNK, "4 MiB chunk dropped while returning 128 KiB chunk stays warm");
+    let before = st.stats().chunks;
+    st.write_buffer(&buf, 0, &small_4k);
+    flush_and_wait(&device, &queue, &st);
+    assert_eq!(st.stats().chunks, before, "next small write reuses warm 128 KiB chunk with 0 allocs");
+
+    // Case 2: three small/medium chunks (128 KiB + 512 KiB + 512 KiB = 1.125 MiB) trim to the
+    // two smallest (128 KiB + 512 KiB = 640 KiB <= IDLE_KEEP_BYTES, 2 <= IDLE_KEEP_CHUNKS).
+    let st2 = Staging::new(&device, &queue);
+    let mut e1 = device.create_command_encoder(&Default::default());
+    st2.write_buffer(&buf, 0, &med_512k);
+    st2.flush(&mut e1);
+    let mut e2 = device.create_command_encoder(&Default::default());
+    st2.write_buffer(&buf, 0, &med_512k);
+    st2.flush(&mut e2);
+    let mut e3 = device.create_command_encoder(&Default::default());
+    st2.write_buffer(&buf, 0, &small_4k);
+    st2.flush(&mut e3);
+    queue.submit([e1.finish(), e2.finish(), e3.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    st2.trim_oversized();
+    let (count, bytes) = {
+        let s = st2.lock();
+        (s.free.len(), s.free.iter().map(|c| c.buffer.size()).sum::<u64>())
+    };
+    assert_eq!((count, bytes), (2, CHUNK + (512 << 10)));
+}
+
+/// Back-to-back `write_texture_rect` calls start at 512-byte aligned buffer offsets
+/// (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`), even when the prior texture upload is only
+/// 256 bytes (one padded row), avoiding temporary D3D12 intermediate copy buffers.
+#[test]
+fn write_texture_rect_aligns_buffer_offsets_to_512_bytes() {
+    let Some((device, queue)) = gpu() else { return };
+    let tex = texture(&device, 64, 4);
+    let one_row = vec![0x5Au8; 64 * 4]; // 256 bytes (ROW_ALIGN, not 512)
+    let st = Staging::new(&device, &queue);
+    st.write_texture_rect(&tex, 0, 0, 64, 1, &one_row);
+    st.write_texture_rect(&tex, 0, 1, 64, 1, &one_row);
+    st.write_texture_rect(&tex, 0, 2, 64, 1, &one_row);
+    {
+        let s = st.lock();
+        assert_eq!(s.pending.len(), 3);
+        assert_eq!(s.pending[0].offset, 0);
+        assert_eq!(s.pending[1].offset, 512);
+        assert_eq!(s.pending[2].offset, 1024);
+        for p in &s.pending {
+            assert_eq!(p.offset % TEX_OFFSET_ALIGN, 0);
+        }
+    }
+    flush_and_wait(&device, &queue, &st);
 }
