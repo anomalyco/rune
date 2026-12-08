@@ -422,7 +422,7 @@ impl OverlayCore {
                 self.backoff_step(event);
             }
             app.set_live_visible(true);
-            self.ensure_pacing();
+            self.rebuild_pacing();
         }
     }
 
@@ -458,10 +458,20 @@ impl OverlayCore {
     pub(in crate::overlay) fn ensure_pacing(&mut self) {
         let (Some(live), Some(wake)) = (self.surface.live_mut(), &self.frame_wake) else { return };
         let Backing::Window(window) = &live.backing;
-        match &mut live.pacing {
-            Some(pacing) => pacing.update_display(window),
-            None => live.pacing = crate::platform::display_link::DisplayLink::new(window, wake.clone()),
+        if live.pacing.is_some() {
+            crate::platform::display_link::DisplayLink::update_slot(&mut live.pacing, window);
+        } else {
+            live.pacing = crate::platform::display_link::DisplayLink::new(window, wake.clone());
         }
+    }
+
+    /// Unconditionally rebuilds an existing display link after uncover / display wake (even when
+    /// `CGDirectDisplayID` and `NSView*` are unchanged), or creates one if missing.
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn rebuild_pacing(&mut self) {
+        let (Some(live), Some(wake)) = (self.surface.live_mut(), &self.frame_wake) else { return };
+        let Backing::Window(window) = &live.backing;
+        crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut live.pacing, window, wake, |p| p);
     }
 
 }

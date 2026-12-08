@@ -15,15 +15,20 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::{CVDisplayLink, CVGetCurrentHostTime, CVGetHostClockFrequency, CVOptionFlags, CVReturn, CVTime, CVTimeFlags, CVTimeStamp, CVTimeStampFlags};
 use winit::{platform::macos::MonitorHandleExtMacOS, window::Window};
 
+use crate::time::Instant;
 use super::display_link_machine::{DisplayLinkCore, LinkEffect, ThermalState, pacing_of, power_poll_due, tick_is_fresh};
 pub(crate) use super::display_link_machine::Opportunity;
+use super::macos::display_link_recovery::{
+    AttachmentEffect, AttachmentEvent, AttachmentState, DisplayWakeObserver, WakeSignal, retry_due,
+    step_attachment,
+};
 use super::promotion::{PromotionHint, compute_promotion_range, effective_refresh_hz, screen_max_refresh_hz};
 
 const INITIAL_PERIOD_NS: u64 = 1_000_000_000 / 60;
@@ -117,9 +122,13 @@ impl Callback {
 }
 
 pub(crate) struct DisplayLink {
-    link: CFRetained<CVDisplayLink>,
-    // Stable allocation, retained until stop has joined the callback thread.
+    observers: Option<DisplayWakeObserver>,
+    link: Option<CFRetained<CVDisplayLink>>,
+    // Stable heap allocation; `link` is always stopped, callback-detached, and dropped before
+    // `callback` is freed.
     callback: Box<Callback>,
+    wake_signal: Arc<WakeSignal>,
+    attachment: AttachmentState,
     core: DisplayLinkCore,
     display: Option<u32>,
     screen_max_hz: Option<f64>,
@@ -128,17 +137,66 @@ pub(crate) struct DisplayLink {
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
-/// The last creation's CoreVideo status (0 once one succeeds), and when it failed.
+/// The last creation or `start()` failure's CoreVideo status (cleared once one succeeds), and when it failed.
 static LAST_FAILURE: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
-/// How long after a failed creation `retry` tries again.
-const RETRY: Duration = Duration::from_secs(1);
 
-/// Why the last display link couldn't be made, while no creation has succeeded since.
+fn record_failure(what: &str, status: i32, now: Instant) {
+    if !CREATE_FAILED.swap(true, Ordering::Relaxed) {
+        eprintln!("display link {what} failed: {status}");
+    }
+    *crate::sync::lock_unpoisoned(&LAST_FAILURE) = Some((status, now));
+}
+
+fn clear_failure() {
+    if CREATE_FAILED.swap(false, Ordering::Relaxed) {
+        eprintln!("display link created once a display woke");
+    }
+    *crate::sync::lock_unpoisoned(&LAST_FAILURE) = None;
+}
+
+fn create_cv_link(callback: &Callback) -> Result<CFRetained<CVDisplayLink>, (&'static str, i32)> {
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: valid out pointer; the Create Rule transfers one retained reference on status == 0.
+    let status = unsafe { CVDisplayLink::create_with_active_cg_displays(NonNull::from(&mut raw)) };
+    if status != 0 {
+        return Err(("creation", status));
+    }
+    let Some(raw) = NonNull::new(raw) else {
+        return Err(("creation", -1));
+    };
+    // SAFETY: `create_with_active_cg_displays` succeeded (`status == 0`), so non-null `raw` is a
+    // +1 retained `CVDisplayLink` per the Create Rule.
+    let link = unsafe { CFRetained::from_raw(raw) };
+    // SAFETY: `tick` matches `CVDisplayLinkOutputCallback`, and `callback` stays at a stable heap
+    // address (accessed only through interior-mutable atomics) until `detach_cv_link` stops
+    // `link`, clears its output callback, and releases `link`.
+    let status = unsafe {
+        link.set_output_callback(Some(tick), std::ptr::from_ref(callback).cast_mut().cast())
+    };
+    if status != 0 {
+        return Err(("callback", status));
+    }
+    Ok(link)
+}
+
+fn detach_cv_link(link: &CVDisplayLink) {
+    // Unconditionally stop even when `DisplayLinkCore` believes the link is already `Stopped` so
+    // CoreVideo joins any active callback thread before we detach `tick` and free `Box<Callback>`.
+    link.stop();
+    // SAFETY: passing `None` and null user info detaches the output callback so CoreVideo cannot
+    // invoke `tick` with a dangling `Callback` pointer while releasing `CFRetained<CVDisplayLink>`.
+    unsafe {
+        link.set_output_callback(None, std::ptr::null_mut());
+    }
+}
+
+/// Why the last display link couldn't be made or started, while no creation has succeeded since.
 pub(crate) fn failure() -> Option<i32> { crate::sync::lock_unpoisoned(&LAST_FAILURE).map(|(status, _)| status) }
 
 /// How a surface's frames are paced, from its display link (or the lack of one).
 pub(crate) fn pacing(link: Option<&DisplayLink>, moving: bool) -> crate::frame::surface_stats::Pacing {
-    pacing_of(link.map(|link| link.core.state()), failure(), moving)
+    let status = link.and_then(|l| l.attachment.failure_status()).or_else(failure);
+    pacing_of(link.filter(|l| !l.is_broken()).map(|link| link.core.state()), status, moving)
 }
 
 /// Reads macOS Low Power Mode and thermal pressure (`NSProcessInfo`), applying to both
@@ -215,21 +273,13 @@ impl DisplayLink {
         self.promotion.sync(desired);
     }
 
+    /// Whether a non-zero CoreVideo status broke this handle and its `Option<DisplayLink>` slot
+    /// should be cleared to `None` so `DisplayLink::retry` recreates it.
+    pub(crate) fn is_broken(&self) -> bool { self.attachment.is_broken() }
+
     pub(crate) fn new(window: &Window, wake: crate::runtime::Waker) -> Option<Self> {
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: valid out pointer; the create rule transfers one retained reference.
-        let status = unsafe { CVDisplayLink::create_with_active_cg_displays(NonNull::from(&mut raw)) };
-        // Every display asleep fails this until one wakes, so say so once per sleep.
-        if status != 0 {
-            if !CREATE_FAILED.swap(true, Ordering::Relaxed) { eprintln!("display link creation failed: {status}"); }
-            *crate::sync::lock_unpoisoned(&LAST_FAILURE) = Some((status, crate::time::now()));
-            return None;
-        }
-        if CREATE_FAILED.swap(false, Ordering::Relaxed) { eprintln!("display link created once a display woke"); }
-        *crate::sync::lock_unpoisoned(&LAST_FAILURE) = None;
-        // SAFETY: `create_with_active_cg_displays` succeeded (`status == 0`), so non-null `raw` is a +1 retained `CVDisplayLink` per the Create Rule.
-        let link = unsafe { CFRetained::from_raw(NonNull::new(raw)?) };
-        let mut callback = Box::new(Callback {
+        let observer_wake = Arc::clone(&wake);
+        let callback = Box::new(Callback {
             seq: AtomicU64::new(0),
             consumed_seq: AtomicU64::new(0),
             target: AtomicU64::new(0),
@@ -240,43 +290,255 @@ impl DisplayLink {
             wake,
             host_frequency: CVGetHostClockFrequency(),
         });
-        // SAFETY: `tick` matches `CVDisplayLinkOutputCallback`, and `callback` stays at a stable heap address until `DisplayLink::drop` stops the link.
-        let status = unsafe { link.set_output_callback(Some(tick), (&mut *callback as *mut Callback).cast()) };
-        if status != 0 { eprintln!("display link callback failed: {status}"); return None; }
+        let link = match create_cv_link(&callback) {
+            Ok(link) => {
+                clear_failure();
+                link
+            }
+            Err((what, status)) => {
+                record_failure(what, status, crate::time::now());
+                return None;
+            }
+        };
+        let wake_signal = Arc::new(WakeSignal::default());
+        let observers = DisplayWakeObserver::new(Arc::clone(&wake_signal), observer_wake);
         let mut pacing = Self {
-            link,
+            observers,
+            link: Some(link),
             callback,
+            wake_signal,
+            attachment: AttachmentState::Attached,
             core: DisplayLinkCore::new(Duration::from_nanos(INITIAL_PERIOD_NS)),
             display: None,
             screen_max_hz: None,
             last_power_check: None,
             promotion: PromotionHint::new(window),
         };
-        pacing.update_display(window);
+        pacing.apply_display(window);
         Some(pacing)
     }
 
-    /// A surface presenting without a display link (its creation failed while the displays
-    /// slept) tries again after each present, at most once a `RETRY` across surfaces.
+    /// A surface presenting without a display link (its creation or `start()` failed while the
+    /// displays slept) tries again after each present, at most once per `RETRY_COOLDOWN`.
     pub(crate) fn retry(window: &Window, wake: crate::runtime::Waker) -> Option<Self> {
-        if crate::sync::lock_unpoisoned(&LAST_FAILURE).is_some_and(|(_, at)| at.elapsed() < RETRY) { return None; }
+        if !retry_due(*crate::sync::lock_unpoisoned(&LAST_FAILURE), crate::time::now()) { return None; }
         Self::new(window, wake)
     }
 
+    /// Updates the display binding on move/resize/scale changes, or rebuilds if a sleep/wake or
+    /// screen-parameter notification marked the link stale. Clears `*slot` on failure.
+    pub(crate) fn update_slot(slot: &mut Option<Self>, window: &Window) {
+        let Some(pacing) = slot.as_mut() else { return };
+        pacing.update_display(window);
+        if pacing.is_broken() {
+            *slot = None;
+        }
+    }
+
+    /// Unconditionally rebuilds an existing link on uncover / `WindowEvent::Occluded(false)` (even
+    /// when `CGDirectDisplayID` and `NSView*` are unchanged), or creates a new link if missing.
+    pub(crate) fn rebuild_or_create_slot(
+        slot: &mut Option<Self>,
+        window: &Window,
+        wake: &crate::runtime::Waker,
+        configure: impl FnOnce(Self) -> Self,
+    ) {
+        if let Some(pacing) = slot.as_mut() {
+            if !pacing.rebuild(window) {
+                *slot = None;
+            }
+        } else {
+            *slot = Self::new(window, Arc::clone(wake)).map(configure);
+        }
+    }
+
+    /// Rebuilds the link if a sleep/wake or screen-parameter notification marked it stale. Clears
+    /// `*slot` on failure and returns `true` when a previously active link broke so the host draws
+    /// a fallback turn and arms `TIMER_FRAME` backoff.
+    pub(crate) fn refresh_stale_slot(slot: &mut Option<Self>, window: &Window) -> bool {
+        let Some(pacing) = slot.as_mut() else { return false };
+        if !pacing.wake_signal.take_stale() {
+            return false;
+        }
+        let was_active = pacing.core.paced();
+        if !pacing.rebuild(window) {
+            *slot = None;
+            return was_active;
+        }
+        false
+    }
+
+    /// Refreshes if stale, invokes `before_claim`, claims the next display opportunity, and clears
+    /// `*slot` to `None` if `CVDisplayLinkStart` fails so `DisplayLink::retry` recovers it.
+    pub(crate) fn next_frame_slot(
+        slot: &mut Option<Self>,
+        window: &Window,
+        before_claim: impl FnOnce(&mut Self),
+    ) -> Opportunity {
+        let Some(pacing) = slot.as_mut() else { return Opportunity::Now };
+        if pacing.wake_signal.take_stale() && !pacing.rebuild(window) {
+            *slot = None;
+            return Opportunity::Now;
+        }
+        before_claim(pacing);
+        let opp = pacing.next_frame();
+        if pacing.is_broken() {
+            *slot = None;
+        }
+        opp
+    }
+
+    /// Starts a previously deferred quiet-timer frame's link, clearing `*slot` on failure.
+    pub(crate) fn start_deferred_slot(slot: &mut Option<Self>, window: &Window) {
+        drop(Self::next_frame_slot(slot, window, |_| {}));
+    }
+
+    /// Refreshes if stale and starts/resumes the link, clearing `*slot` on failure.
+    pub(crate) fn start_slot(slot: &mut Option<Self>, window: &Window) -> bool {
+        let Some(pacing) = slot.as_mut() else { return false };
+        if pacing.wake_signal.take_stale() && !pacing.rebuild(window) {
+            *slot = None;
+            return false;
+        }
+        if pacing.start() {
+            true
+        } else {
+            if pacing.is_broken() {
+                *slot = None;
+            }
+            false
+        }
+    }
+
+    fn stop_and_detach_link(&mut self) {
+        if let Some(link) = self.link.take() {
+            detach_cv_link(&link);
+            drop(link);
+        }
+        self.callback.reset();
+        self.wake_signal.set_hw_running(false);
+        self.promotion.invalidate();
+    }
+
+    fn reset_core_for_rebuild(&mut self) {
+        for effect in self.core.stop() {
+            if effect == LinkEffect::StopLink
+                && let Some(link) = &self.link
+            {
+                link.stop();
+            }
+        }
+        self.core.reset_display_drain();
+    }
+
+    fn record_attachment_failure(&mut self, what: &str, status: i32) {
+        let now = crate::time::now();
+        for effect in step_attachment(&mut self.attachment, AttachmentEvent::Failed { status }) {
+            match effect {
+                AttachmentEffect::StopAndDetachLink => self.stop_and_detach_link(),
+                AttachmentEffect::ResetCore => {
+                    self.core.start_failed();
+                    drop(self.core.take_urgent());
+                    self.core.reset_display_drain();
+                }
+                AttachmentEffect::RecordFailure { status } => record_failure(what, status, now),
+                AttachmentEffect::ClearFailure
+                | AttachmentEffect::CreateLink { .. }
+                | AttachmentEffect::RestartLink => {}
+            }
+        }
+    }
+
+    fn detach(&mut self) {
+        for effect in step_attachment(&mut self.attachment, AttachmentEvent::Detach) {
+            if effect == AttachmentEffect::StopAndDetachLink {
+                self.stop_and_detach_link();
+            }
+        }
+        // Defensive guarantee: even after a mid-transition unwind, no `CVDisplayLink` can
+        // outlive `Drop::drop` with a callback referencing `self.callback`.
+        self.stop_and_detach_link();
+    }
+
+    /// Unconditionally stops and detaches the current `CVDisplayLink`, invalidates
+    /// `PromotionHint`'s `CADisplayLink`, and recreates `CVDisplayLink` for `window`'s current
+    /// display — even when `CGDirectDisplayID` and `NSView*` are unchanged after sleep/wake.
+    fn rebuild(&mut self, window: &Window) -> bool {
+        drop(self.wake_signal.take_stale());
+        let was_active = self.core.paced();
+        let mut create_restart = None;
+        for effect in step_attachment(&mut self.attachment, AttachmentEvent::Rebuild { was_active }) {
+            match effect {
+                AttachmentEffect::StopAndDetachLink => self.stop_and_detach_link(),
+                AttachmentEffect::ResetCore => self.reset_core_for_rebuild(),
+                AttachmentEffect::CreateLink { restart } => create_restart = Some(restart),
+                AttachmentEffect::ClearFailure
+                | AttachmentEffect::RestartLink
+                | AttachmentEffect::RecordFailure { .. } => {}
+            }
+        }
+        let Some(restart) = create_restart else {
+            return self.attachment.is_attached();
+        };
+        match create_cv_link(&self.callback) {
+            Ok(new_link) => {
+                self.link = Some(new_link);
+                self.display = None;
+                let mut should_restart = false;
+                for effect in step_attachment(&mut self.attachment, AttachmentEvent::Rebuilt { restart }) {
+                    match effect {
+                        AttachmentEffect::ClearFailure => clear_failure(),
+                        AttachmentEffect::RestartLink => should_restart = true,
+                        AttachmentEffect::StopAndDetachLink
+                        | AttachmentEffect::ResetCore
+                        | AttachmentEffect::CreateLink { .. }
+                        | AttachmentEffect::RecordFailure { .. } => {}
+                    }
+                }
+                self.apply_display(window);
+                if should_restart {
+                    return self.start();
+                }
+                true
+            }
+            Err((what, status)) => {
+                self.record_attachment_failure(what, status);
+                false
+            }
+        }
+    }
+
     /// AppKit monitor lookup is only needed on creation and display/visibility changes.
-    pub(crate) fn update_display(&mut self, window: &Window) {
+    fn update_display(&mut self, window: &Window) {
+        if self.wake_signal.take_stale() {
+            drop(self.rebuild(window));
+            return;
+        }
+        self.apply_display(window);
+    }
+
+    fn apply_display(&mut self, window: &Window) {
         self.promotion.set_view(window);
         self.screen_max_hz = screen_max_refresh_hz(window);
         let monitor = window.current_monitor();
         let display = monitor.as_ref().map(|m| m.native_id());
         let changed = display != self.display;
+        let nominal = if let Some(link) = &self.link {
+            if changed && let Some(display) = display {
+                link.set_current_cg_display(display);
+            }
+            (changed || !self.core.hardware_running())
+                .then(|| nominal_period_ns(link.nominal_output_video_refresh_period()))
+                .flatten()
+        } else {
+            None
+        };
         if changed {
-            if let Some(display) = display { self.link.set_current_cg_display(display); }
             self.display = display;
             self.core.reset_display_drain();
         }
         if (changed || !self.core.hardware_running())
-            && let Some(ns) = nominal_period_ns(self.link.nominal_output_video_refresh_period())
+            && let Some(ns) = nominal
                 .or_else(|| monitor.as_ref().and_then(|m| m.refresh_rate_millihertz()).and_then(millihertz_period_ns))
         {
             self.callback.period_ns.store(ns, Ordering::Relaxed);
@@ -293,19 +555,27 @@ impl DisplayLink {
         self.sync_promotion(now);
     }
 
-    /// Starts or resumes the link into `Active`; false if Core Video refused `CVDisplayLinkStart`.
+    /// Starts or resumes the link into `Active`; false if Core Video refused `CVDisplayLinkStart`
+    /// or this handle is already broken/detached.
     pub(crate) fn start(&mut self) -> bool {
+        if !self.attachment.is_attached() {
+            return false;
+        }
         self.sync_period();
         for effect in self.core.start() {
             match effect {
                 LinkEffect::StartLink => {
+                    let Some(link) = &self.link else {
+                        self.record_attachment_failure("start", -1);
+                        return false;
+                    };
                     self.callback.arm_active();
-                    let status = self.link.start();
+                    let status = link.start();
                     if status != 0 {
-                        eprintln!("display link start failed: {status}");
-                        self.core.start_failed();
+                        self.record_attachment_failure("start", status);
                         return false;
                     }
+                    self.wake_signal.set_hw_running(true);
                     // Power and thermal state can change while idle; each burst rechecks them.
                     self.refresh_power_state(crate::time::now());
                 }
@@ -441,7 +711,10 @@ impl DisplayLink {
         let mut stopped = false;
         for effect in self.core.stop_if_expired(expired) {
             if effect == LinkEffect::StopLink {
-                self.link.stop();
+                if let Some(link) = &self.link {
+                    link.stop();
+                }
+                self.wake_signal.set_hw_running(false);
                 self.callback.reset();
                 self.promotion.sync(None);
                 stopped = true;
@@ -454,10 +727,13 @@ impl DisplayLink {
     /// prewarm, device loss, or drop).
     pub(crate) fn stop(&mut self) {
         for effect in self.core.stop() {
-            if effect == LinkEffect::StopLink {
-                self.link.stop();
+            if effect == LinkEffect::StopLink
+                && let Some(link) = &self.link
+            {
+                link.stop();
             }
         }
+        self.wake_signal.set_hw_running(false);
         self.callback.reset();
         self.promotion.sync(None);
     }
@@ -465,8 +741,8 @@ impl DisplayLink {
 
 impl Drop for DisplayLink {
     fn drop(&mut self) {
-        self.stop();
-        self.promotion.invalidate();
+        drop(self.observers.take());
+        self.detach();
     }
 }
 
@@ -494,7 +770,6 @@ fn target_time(now: Instant, host_now: u64, host_target: u64, frequency: f64) ->
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use super::*;
 
     #[test]
@@ -601,5 +876,28 @@ mod tests {
         let _ = failure();
         let _ = pacing(None, true);
         LAST_FAILURE.clear_poison();
+    }
+
+    #[test]
+    fn detach_cv_link_is_safe_and_idempotent_while_stopped() {
+        let cb = Box::new(Callback {
+            seq: AtomicU64::new(0),
+            consumed_seq: AtomicU64::new(0),
+            target: AtomicU64::new(0),
+            fired_at: AtomicU64::new(0),
+            period_ns: AtomicU64::new(INITIAL_PERIOD_NS),
+            coast: AtomicU8::new(MODE_ACTIVE),
+            wake_pending: AtomicBool::new(false),
+            wake: Arc::new(|| {}),
+            host_frequency: CVGetHostClockFrequency(),
+        });
+        let Ok(link) = create_cv_link(&cb) else {
+            // Headless Mac / all displays asleep: CoreVideo has no active CGDisplay to attach.
+            return;
+        };
+        detach_cv_link(&link);
+        detach_cv_link(&link);
+        drop(link);
+        drop(cb);
     }
 }

@@ -40,6 +40,9 @@ pub(crate) mod linux_color_scheme;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/display_link_recovery.rs"]
+pub(crate) mod macos_display_link_recovery;
+#[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/launch_policy.rs"]
 pub(crate) mod macos_launch_policy;
 #[cfg(target_vendor = "apple")]

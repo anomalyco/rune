@@ -12,6 +12,7 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 pub mod appearance;
 pub(crate) mod aspect_ratio;
 pub(crate) mod cursor;
+pub(crate) mod display_link_recovery;
 pub(crate) mod document;
 pub(crate) mod drop;
 mod geometry;

@@ -9,7 +9,7 @@ impl Host {
         if let Some(w) = self.win.as_mut() {
             let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
             #[cfg(target_os = "macos")]
-            if let Some(pacing) = &mut w.native.pacing { pacing.update_display(&w.window); }
+            crate::platform::display_link::DisplayLink::update_slot(&mut w.native.pacing, &w.window);
             let size = w.window.inner_size();
             let scale = w.window.scale_factor() as f32;
             if size.width > 0 && size.height > 0 {

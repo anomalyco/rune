@@ -299,6 +299,52 @@ fn promotion_native_source_uses_linked_common_modes_and_runtime_guards() {
     );
 }
 
+#[test]
+fn wake_invalidation_forces_recreate_from_paused_and_is_idempotent() {
+    let r120 = range(80.0, 120.0, 120.0);
+    let mut state = PromotionState::default();
+
+    // Attach on a 120 Hz display, then pause as the display sleeps / occludes.
+    assert_eq!(
+        step(&mut state, PromotionEvent::Sync(Some(r120))),
+        Effects::one(PromotionEffect::Create { range: r120 }),
+    );
+    assert_eq!(step(&mut state, PromotionEvent::Attached { range: r120 }), Effects::none());
+    assert_eq!(
+        step(&mut state, PromotionEvent::Sync(None)),
+        Effects::one(PromotionEffect::SetPaused(true)),
+    );
+    assert_eq!(state, PromotionState::Paused { last_range: Some(r120) });
+
+    // On Occluded(false) / wake with an unchanged NSView*, invalidate discards the stale
+    // CADisplayLink so the next active frame emits Create instead of SetPaused(false).
+    assert_eq!(
+        step(&mut state, PromotionEvent::Invalidate),
+        Effects::one(PromotionEffect::Invalidate),
+    );
+    assert_eq!(state, PromotionState::Uninitialized);
+
+    // Repeated Invalidate (for example rebuild followed by Drop) is strictly idempotent.
+    assert_eq!(step(&mut state, PromotionEvent::Invalidate), Effects::none());
+    assert_eq!(state, PromotionState::Uninitialized);
+
+    // Sync(None) stays Uninitialized; Sync(Some(r120)) recreates a fresh CADisplayLink.
+    assert_eq!(step(&mut state, PromotionEvent::Sync(None)), Effects::none());
+    assert_eq!(
+        step(&mut state, PromotionEvent::Sync(Some(r120))),
+        Effects::one(PromotionEffect::Create { range: r120 }),
+    );
+    assert_eq!(step(&mut state, PromotionEvent::Attached { range: r120 }), Effects::none());
+    assert_eq!(state, PromotionState::Active { range: r120 });
+
+    // Invalidate while Active also resets cleanly and is idempotent on repeat.
+    assert_eq!(
+        step(&mut state, PromotionEvent::Invalidate),
+        Effects::one(PromotionEffect::Invalidate),
+    );
+    assert_eq!(step(&mut state, PromotionEvent::Invalidate), Effects::none());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_promotion_target_and_encoding_smoke() {

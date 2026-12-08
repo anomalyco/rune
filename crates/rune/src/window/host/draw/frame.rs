@@ -94,15 +94,16 @@ impl FrameHost for WindowFrame<'_> {
         } else if self.resizing {
             if let Some(pacing) = &mut l.native.pacing { pacing.consume_urgent(); }
             (None, false)
-        } else if let Some(pacing) = &mut l.native.pacing {
-            if l.native.prime.presumes() && !pacing.paced() {
-                pacing.consume_urgent();
+        } else if l.native.pacing.is_some() {
+            if l.native.prime.presumes() && l.native.pacing.as_ref().is_some_and(|p| !p.paced()) {
+                if let Some(pacing) = &mut l.native.pacing { pacing.consume_urgent(); }
                 (None, false)
             } else {
                 let opp = {
                     let _dl = StageGuard::enter(FrameStage::DisplayLink);
-                    if let Some(log) = l.native.present_log.as_ref() { log.poll_pacing(|seq, at| pacing.note_presented(seq, at)); }
-                    pacing.next_frame()
+                    crate::platform::display_link::DisplayLink::next_frame_slot(&mut l.native.pacing, &l.window, |p| {
+                        if let Some(log) = l.native.present_log.as_ref() { log.poll_pacing(|seq, at| p.note_presented(seq, at)); }
+                    })
                 };
                 let Some(target) = opp.target() else { return Gate::Skip };
                 (target, opp.urgent_admitted())
@@ -203,9 +204,9 @@ impl FrameHost for WindowFrame<'_> {
             Gate::QuietTimer
         } else {
             #[cfg(target_os = "macos")]
-            if self.state.deferred && let Some(pacing) = &mut l.native.pacing {
+            if self.state.deferred && l.native.pacing.is_some() {
                 let _dl = StageGuard::enter(FrameStage::DisplayLink);
-                let _ = pacing.next_frame();
+                crate::platform::display_link::DisplayLink::start_deferred_slot(&mut l.native.pacing, &l.window);
             }
             Gate::Draw
         }
@@ -324,9 +325,9 @@ impl FrameHost for WindowFrame<'_> {
         self.state.now = None;
         // It draws: the link starts, and still says draw at once.
         #[cfg(target_os = "macos")]
-        if self.state.deferred && let Some(l) = self.host.win.as_mut() && let Some(pacing) = &mut l.native.pacing {
+        if self.state.deferred && let Some(l) = self.host.win.as_mut() && l.native.pacing.is_some() {
             let _dl = StageGuard::enter(FrameStage::DisplayLink);
-            let _ = pacing.next_frame();
+            crate::platform::display_link::DisplayLink::start_deferred_slot(&mut l.native.pacing, &l.window);
         }
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
     }
@@ -761,7 +762,7 @@ impl FrameHost for WindowFrame<'_> {
             // Without a running display link, macOS hands out drawables faster than the
             // display shows them, so a timer paces the next frame instead of the loop.
             #[cfg(target_os = "macos")]
-            if !l.native.pacing.as_mut().is_some_and(|p| p.start()) { l.backoff_step(BackoffEvent::At(now + TIMER_FRAME)); }
+            if !crate::platform::display_link::DisplayLink::start_slot(&mut l.native.pacing, &l.window) { l.backoff_step(BackoffEvent::At(now + TIMER_FRAME)); }
             #[cfg(not(target_os = "macos"))]
             l.request_redraw();
             self.host.meter.set_pacing(l.pacing_state(true));

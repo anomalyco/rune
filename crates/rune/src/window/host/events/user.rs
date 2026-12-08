@@ -77,7 +77,13 @@ impl Host {
             WakeEvent::DisplayTick(_) => {
                 #[cfg(target_os = "macos")]
                 self.sync_macos_full_screen_if_changed();
-                if self.win.as_ref().is_some_and(Win::paced) {
+                #[cfg(target_os = "macos")]
+                let fallback_draw = self.win.as_mut().is_some_and(|w| {
+                    crate::platform::display_link::DisplayLink::refresh_stale_slot(&mut w.native.pacing, &w.window)
+                });
+                #[cfg(not(target_os = "macos"))]
+                let fallback_draw = false;
+                if fallback_draw || self.win.as_ref().is_some_and(Win::paced) {
                     self.redraw();
                     self.shell(event_loop);
                 } else {

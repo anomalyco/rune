@@ -161,7 +161,11 @@ impl AnyHost for OverlayHost {
         }
         #[cfg(target_os = "macos")]
         if matches!(event, WakeEvent::DisplayTick(_)) {
-            if self.core.surface.live().and_then(|l| l.pacing.as_ref()).is_some_and(|p| p.paced()) {
+            let fallback_draw = self.core.surface.live_mut().is_some_and(|live| {
+                let Backing::Window(window) = &live.backing;
+                crate::platform::display_link::DisplayLink::refresh_stale_slot(&mut live.pacing, window)
+            });
+            if fallback_draw || self.core.surface.live().and_then(|l| l.pacing.as_ref()).is_some_and(|p| p.paced()) {
                 self.core.draw(&mut *self.app, Some(event_loop));
             } else if let Some(pacing) = self.core.surface.live_mut().and_then(|l| l.pacing.as_mut()) {
                 pacing.stop_expired();
@@ -204,17 +208,22 @@ impl AnyHost for OverlayHost {
             }
         }
         #[cfg(target_os = "macos")]
-        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(_))
-            && let Some(live) = core.surface.live_mut() && let Some(pacing) = &mut live.pacing {
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(true))
+            && let Some(live) = core.surface.live_mut()
+        {
             let Backing::Window(window) = &live.backing;
-            pacing.update_display(window);
+            crate::platform::display_link::DisplayLink::update_slot(&mut live.pacing, window);
         }
         // The panel's own state, which winit's source window forwards; kept while hidden too.
         #[cfg(target_os = "macos")]
         if let WindowEvent::Occluded(occluded) = event {
             let occluded = core.panel.as_ref().map_or(occluded, |p| p.occluded());
             let occluded = core.occlusion_reading(occluded);
+            let was_occluded = core.presence.occluded();
             core.occluded(app, occluded);
+            if !occluded && !was_occluded && core.presence.drawing() {
+                core.rebuild_pacing();
+            }
             return;
         }
         if let WindowEvent::Focused(focused) = &event {
