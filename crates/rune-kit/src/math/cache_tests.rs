@@ -266,7 +266,7 @@ fn collect_pops_frame_when_closure_unwinds() {
 }
 
 #[test]
-fn trim_stale_drops_only_old_ready_bitmaps_and_updates_gauge() {
+fn math_gauge_tracks_ready_bitmap_bytes_across_insert_remove_and_clear() {
     let mk_ready = |id: u64, byte_len: usize| {
         CacheEntry::Ready(RenderedMath {
             id,
@@ -280,15 +280,18 @@ fn trim_stale_drops_only_old_ready_bitmaps_and_updates_gauge() {
     };
     let mut c = MathCache::default();
     c.commit = 1;
-    c.insert(key("old_ready"), mk_ready(1, 4_096));
-    c.insert(key("old_pending"), CacheEntry::Pending);
-    c.commit = 25;
-    c.insert(key("fresh_ready"), mk_ready(2, 2_048));
+    c.insert(key("first"), mk_ready(1, 4_096));
+    c.insert(key("pending"), CacheEntry::Pending);
+    c.insert(key("second"), mk_ready(2, 2_048));
     assert_eq!(c.gauge_bytes(), 6_144);
+    if procwatch::gauges_enabled() {
+        assert!(super::cache::MATH_GAUGE.get() >= 6_144);
+    }
 
-    c.trim_stale();
-    assert!(!c.entries.contains_key(&key("old_ready")), "stale ready bitmap dropped");
-    assert!(c.entries.contains_key(&key("old_pending")), "pending render preserved");
-    assert!(c.entries.contains_key(&key("fresh_ready")), "recent ready bitmap preserved");
+    c.remove_entry(&key("first"));
     assert_eq!(c.gauge_bytes(), 2_048);
+
+    c.clear_bitmaps();
+    assert_eq!(c.gauge_bytes(), 0);
+    assert!(c.entries.contains_key(&key("pending")), "pending render preserved");
 }

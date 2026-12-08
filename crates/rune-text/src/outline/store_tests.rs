@@ -189,7 +189,9 @@ fn outline_gauge_tracks_texel_capacity_across_grow_and_release() {
     let expected = store.texels.capacity() * std::mem::size_of::<[u32; 4]>();
     assert!(expected > 0);
     assert_eq!(store.gauge.bytes(), expected);
-    assert!(OUTLINE_GAUGE.get() >= expected as i64);
+    if procwatch::gauges_enabled() {
+        assert!(OUTLINE_GAUGE.get() >= expected as i64);
+    }
 
     store.release();
     assert_eq!(store.gauge.bytes(), 0);

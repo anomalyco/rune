@@ -378,14 +378,6 @@ impl DiffState {
         self.rev += 1;
     }
 
-    /// Drops cached highlighted diff chunks and releases sparse table capacity; visible chunks
-    /// rebuild on demand on the next draw. Safe to call during active periodic memory sweeps.
-    pub fn trim_chunks(&self) {
-        if let Ok(mut chunks) = self.chunks.try_borrow_mut() {
-            chunks.trim();
-        }
-    }
-
     pub fn collapsed(&self, file: usize) -> bool {
         self.ui.get(file).is_some_and(|u| u.collapsed)
     }

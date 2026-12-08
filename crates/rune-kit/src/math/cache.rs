@@ -10,7 +10,7 @@ use rune::Color;
 
 use super::{MathKey, RenderedMath};
 
-static MATH_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.kit.math");
+pub(super) static MATH_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.math");
 
 /// Cached entries (ready + failed) kept for rows that aren't showing them; what the last two commits
 /// drew and what is still rendering are never evicted, so a screen of math may go over it.
@@ -174,28 +174,6 @@ impl MathCache {
             self.remove_entry(&oldest);
         }
         self.gauge.set(self.total_bytes);
-    }
-
-    /// Drops completed math bitmaps unused for more than `KEEP_COMMITS` commits and shrinks sparse
-    /// tables without disturbing pending renders or recently drawn equations.
-    pub(super) fn trim_stale(&mut self) {
-        let stale: Vec<MathKey> = self
-            .entries
-            .iter()
-            .filter(|(k, v)| matches!(v.entry, CacheEntry::Ready(_)) && self.evictable(k))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in &stale {
-            self.remove_entry(k);
-        }
-        let cap = (self.entries.len().saturating_mul(2)).max(8);
-        if self.entries.capacity() > cap {
-            self.entries.shrink_to(cap);
-        }
-        let src_cap = (self.rendered_srcs.len().saturating_mul(2)).max(8);
-        if self.rendered_srcs.capacity() > src_cap {
-            self.rendered_srcs.shrink_to(src_cap);
-        }
     }
 
     pub(super) fn clear_bitmaps(&mut self) {

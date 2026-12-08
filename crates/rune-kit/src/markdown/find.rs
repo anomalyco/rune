@@ -148,7 +148,7 @@ struct SupportedMemo {
 #[cfg(feature = "mermaid")]
 impl SupportedMemo {
     fn new() -> Self {
-        crate::budget::register_rest_hook(rest_supported);
+        rune::register_thread_rest_hook(rest_supported);
         Self { map: HashMap::new(), bytes: 0, clock: 0 }
     }
 

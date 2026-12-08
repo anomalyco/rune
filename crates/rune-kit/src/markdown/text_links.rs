@@ -184,7 +184,7 @@ struct TextLinksCache {
 
 impl TextLinksCache {
     fn new() -> Self {
-        crate::budget::register_rest_hook(rest_cache);
+        rune::register_thread_rest_hook(rest_cache);
         Self {
             blocks: Budget::with_gauge(BLOCK_CACHE_BYTES, &super::cache::MARKDOWN_GAUGE),
             rows: Budget::with_gauge(ROW_CACHE_BYTES, &super::cache::MARKDOWN_GAUGE),

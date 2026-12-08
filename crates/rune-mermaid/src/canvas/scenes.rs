@@ -7,7 +7,7 @@
 //! long a line runs it never pushes out the line before it, which each of its strings holds to.
 //! At thread rest it keeps only what the last commit used.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -18,7 +18,7 @@ use crate::error::MermaidError;
 use crate::layout::steady;
 use crate::{DiagramStyle, Hover, try_scene};
 
-static SCENES_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.mermaid.scenes");
+static SCENES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.mermaid.scenes");
 
 /// Scenes kept at most.
 pub(crate) const CACHE_LEN: usize = 24;
@@ -135,7 +135,6 @@ impl Default for Cache {
 
 impl Cache {
     fn new() -> Self {
-        SCENES_INIT.set(true);
         rune::register_thread_rest_hook(rest_scenes);
         Cache::default()
     }
@@ -232,14 +231,6 @@ fn rest_scenes() {
         .ok();
 }
 
-/// Drops cached Mermaid scenes not used in the last commit on the current thread without
-/// initializing the cache if this thread has not rendered a diagram.
-pub(crate) fn trim_stale() {
-    if SCENES_INIT.try_with(Cell::get).unwrap_or(false) {
-        rest_scenes();
-    }
-}
-
 fn points(op: &Op) -> &[[f32; 2]] {
     match op {
         Op::Fill(points, _) | Op::Stroke { points, .. } => points,
@@ -262,7 +253,6 @@ fn built_bytes(src: &str, built: &Built) -> usize {
 }
 
 thread_local! {
-    static SCENES_INIT: Cell<bool> = const { Cell::new(false) };
     pub(crate) static SCENES: RefCell<Cache> = RefCell::new(Cache::new());
 }
 

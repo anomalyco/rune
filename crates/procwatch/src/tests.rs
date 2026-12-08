@@ -626,6 +626,35 @@ fn json_parses_and_subtracts_heap_and_gauges() {
 }
 
 #[test]
+fn unaccounted_subtracts_only_external_gauges_not_heap_gauges() {
+    static EXT: Gauge = Gauge::new("test.unaccounted.external");
+    static HEAP: Gauge = Gauge::heap("test.unaccounted.heap_cache");
+    assert_eq!(EXT.kind(), GaugeKind::External);
+    assert_eq!(HEAP.kind(), GaugeKind::Heap);
+    if !gauges_enabled() {
+        return;
+    }
+    let _ext = EXT.track(200);
+    let _heap = HEAP.track(150);
+    // Both appear in gauges(); only External appears in external_gauges().
+    let all = gauges();
+    assert!(all.contains(&("test.unaccounted.external", 200)));
+    assert!(all.contains(&("test.unaccounted.heap_cache", 150)));
+    let ext_only = external_gauges();
+    assert!(ext_only.contains(&("test.unaccounted.external", 200)));
+    assert!(!ext_only.iter().any(|(n, _)| *n == "test.unaccounted.heap_cache"));
+
+    let s = Snapshot {
+        footprint: 1000,
+        heap: Some(alloc::Heap { live: 300, ..Default::default() }),
+        gauges: vec![("test.unaccounted.external", 200), ("test.unaccounted.heap_cache", 150)],
+        ..Default::default()
+    };
+    // 1000 - 300 (heap.live) - 200 (external) = 500; heap_cache (150) is NOT double-subtracted.
+    assert_eq!(s.unaccounted(), Some(500));
+}
+
+#[test]
 fn warnings_name_where_the_memory_is() {
     let mut w = Watcher::new(Config { report: None, ..Config::release("t") });
     let s = Snapshot {

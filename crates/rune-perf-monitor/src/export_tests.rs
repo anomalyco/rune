@@ -559,4 +559,56 @@ fn memory_breakdown_captures_positive_procwatch_gauges_and_merges_app_rows() {
 
     drop(lease);
     assert!(!gauge_breakdown().iter().any(|(k, _)| *k == "test.perf_monitor.cache"));
+
+    // Refreshing with `with_procwatch_gauges()` removes gauges that dropped to 0 while keeping
+    // caller-supplied manual rows intact.
+    let refreshed = exp.with_procwatch_gauges();
+    let refreshed_json = JsonParser::parse(&refreshed.to_json_string()).unwrap();
+    let rbd = refreshed_json.get("memory").get("breakdown");
+    assert_eq!(rbd.get("transcripts").as_f64(), 32_768.0);
+    assert!(!rbd.as_obj().contains_key("test.perf_monitor.cache"));
+}
+
+#[test]
+fn gauge_breakdown_sums_duplicate_static_names_without_duplicate_json_keys() {
+    static DUP_A: procwatch::Gauge = procwatch::Gauge::heap("test.perf_monitor.dup");
+    static DUP_B: procwatch::Gauge = procwatch::Gauge::heap("test.perf_monitor.dup");
+
+    let _la = DUP_A.track(1_500);
+    let _lb = DUP_B.track(2_500);
+
+    let snap = gauge_breakdown();
+    let matches: Vec<u64> = snap.iter().filter(|(k, _)| *k == "test.perf_monitor.dup").map(|(_, v)| *v).collect();
+    assert_eq!(matches, vec![4_000]);
+
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let raw = mon.capture_export_at(rune::time::now(), ExportMeta::default(), None, "active").to_json_string();
+    let parsed = JsonParser::parse(&raw).expect("duplicate gauge names summed into single JSON key");
+    assert_eq!(parsed.get("memory").get("breakdown").get("test.perf_monitor.dup").as_f64(), 4_000.0);
+}
+
+#[test]
+fn frozen_capture_exports_gauge_breakdown_from_freeze_instant() {
+    static FROZEN_G: procwatch::Gauge = procwatch::Gauge::heap("test.perf_monitor.frozen");
+
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+
+    let mut lease = procwatch::Lease::empty(&FROZEN_G);
+    lease.set(8_192);
+    mon.control(Control::Freeze, base);
+
+    // Mutate and drop gauge AFTER freeze; exported capture must reflect the freeze-time snapshot.
+    lease.set(65_536);
+    drop(lease);
+
+    let frozen_exp = mon.capture_export_at(base + Duration::from_secs(5), ExportMeta::default(), None, "active");
+    let parsed = JsonParser::parse(&frozen_exp.to_json_string()).unwrap();
+    assert_eq!(parsed.get("memory").get("breakdown").get("test.perf_monitor.frozen").as_f64(), 8_192.0);
+
+    // Resuming returns to live gauge reads (now dropped to 0).
+    mon.control(Control::Resume, base + Duration::from_secs(6));
+    let live_exp = mon.capture_export_at(base + Duration::from_secs(7), ExportMeta::default(), None, "active");
+    assert!(!live_exp.memory_breakdown().iter().any(|(k, _)| *k == "test.perf_monitor.frozen"));
 }

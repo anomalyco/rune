@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use super::*;
 
-pub(super) static MARKDOWN_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.kit.markdown");
+pub(super) static MARKDOWN_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.markdown");
 
 /// Estimated bytes of parsed documents kept beyond those on screen (see [`budget`]).
 const CACHE_BYTES: usize = 8 << 20;
@@ -118,7 +118,7 @@ pub(super) struct Cache {
 
 impl Cache {
     fn new(bytes: usize) -> Self {
-        crate::budget::register_rest_hook(rest_caches);
+        rune::register_thread_rest_hook(rest_caches);
         Cache { docs: Budget::with_gauge(bytes, &MARKDOWN_GAUGE), recent: VecDeque::new(), max_len: 0 }
     }
 

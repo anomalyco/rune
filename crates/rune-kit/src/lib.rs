@@ -443,22 +443,6 @@ pub fn over(top: Color, bottom: Color) -> Color {
     Color { r: mix(top.r, bottom.r), g: mix(top.g, bottom.g), b: mix(top.b, bottom.b), a }
 }
 
-/// Trims stale thread-local component caches on the calling thread (markdown parsed/streamed
-/// documents, link and table caches, syntax highlights and stream lexers, code-editor wrap/span
-/// caches, chart plot widths, and—when their features are enabled—stale display-math bitmaps and
-/// Mermaid scenes).
-///
-/// Entries touched in the latest commit stay warm (and display math preserves pending renders and
-/// recently drawn equations), so apps can invoke this from periodic active sweeps even while
-/// continuous streaming or animation defers idle `App::on_rest`.
-pub fn trim_stale_thread_caches() {
-    budget::run_rest_hooks();
-    #[cfg(feature = "math")]
-    math::trim_stale_bitmaps();
-    #[cfg(feature = "mermaid")]
-    rune_mermaid::trim_stale_thread_caches();
-}
-
 #[cfg(test)]
 #[path = "headless_parity_tests.rs"]
 mod headless_parity_tests;

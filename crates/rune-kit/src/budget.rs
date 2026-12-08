@@ -4,42 +4,8 @@
 #![cfg_attr(not(feature = "markdown"), allow(dead_code))]
 
 use std::borrow::Borrow;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
-
-thread_local! {
-    static KIT_REST_HOOKS: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Registers a thread-local cache rest hook with both Rune's idle rest runner and `rune-kit`'s
-/// own active-sweep list ([`crate::trim_stale_thread_caches`]). Deduplicated by function pointer.
-pub(crate) fn register_rest_hook(hook: fn()) {
-    rune::register_thread_rest_hook(hook);
-    KIT_REST_HOOKS
-        .try_with(|hooks| {
-            if let Ok(mut list) = hooks.try_borrow_mut()
-                && !list.iter().any(|&f| std::ptr::fn_addr_eq(f, hook))
-            {
-                list.push(hook);
-            }
-        })
-        .ok();
-}
-
-/// Runs every `rune-kit` thread-local rest hook initialized on the calling thread.
-pub(crate) fn run_rest_hooks() {
-    let mut i = 0;
-    loop {
-        let hook = KIT_REST_HOOKS
-            .try_with(|hooks| hooks.try_borrow().ok().and_then(|list| list.get(i).copied()))
-            .ok()
-            .flatten();
-        let Some(f) = hook else { break };
-        f();
-        i += 1;
-    }
-}
 
 struct Slot<V> {
     value: V,
@@ -133,6 +99,11 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.gauge.as_ref().map_or(0, procwatch::Lease::bytes)
     }
 
     /// Iterates over currently cached keys without counting them as used.
@@ -302,24 +273,33 @@ mod tests {
 
     #[test]
     fn budget_with_gauge_tracks_insert_remove_rest_and_drop() {
-        static TEST_G: procwatch::Gauge = procwatch::Gauge::new("test.kit.budget");
+        static TEST_G: procwatch::Gauge = procwatch::Gauge::heap("test.kit.budget");
         let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
         rt.invalidate();
         rt.frame(0.01);
+        let check_global = |expected: i64| {
+            if procwatch::gauges_enabled() {
+                assert_eq!(TEST_G.get(), expected);
+            }
+        };
         {
             let mut b = Budget::with_gauge(512, &TEST_G);
             b.insert("a", (), 120);
             b.insert("b", (), 80);
-            assert_eq!(TEST_G.get(), 200);
+            assert_eq!(b.gauge_bytes(), 200);
+            check_global(200);
             assert!(b.remove("a"));
-            assert_eq!(TEST_G.get(), 80);
+            assert_eq!(b.gauge_bytes(), 80);
+            check_global(80);
             rt.invalidate();
             rt.frame(0.01);
             b.rest();
-            assert_eq!(TEST_G.get(), 0);
+            assert_eq!(b.gauge_bytes(), 0);
+            check_global(0);
             b.insert("c", (), 50);
-            assert_eq!(TEST_G.get(), 50);
+            assert_eq!(b.gauge_bytes(), 50);
+            check_global(50);
         }
-        assert_eq!(TEST_G.get(), 0);
+        check_global(0);
     }
 }

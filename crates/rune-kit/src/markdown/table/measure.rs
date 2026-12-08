@@ -107,11 +107,11 @@ fn rest_table_caches() {
 
 thread_local! {
     static WIDTHS: RefCell<Budget<(u64, u64), Rc<Columns>>> = {
-        crate::budget::register_rest_hook(rest_table_caches);
+        rune::register_thread_rest_hook(rest_table_caches);
         RefCell::new(Budget::with_gauge(WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE))
     };
     static ROW_WIDTHS: RefCell<Budget<(u64, u64), Rc<RowWidths>>> = {
-        crate::budget::register_rest_hook(rest_table_caches);
+        rune::register_thread_rest_hook(rest_table_caches);
         RefCell::new(Budget::with_gauge(ROW_WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE))
     };
 }

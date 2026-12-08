@@ -27,8 +27,11 @@ pub mod gauge;
 mod usage;
 
 pub use gauge::Gauge;
+pub use gauge::GaugeKind;
 pub use gauge::Lease;
+pub use gauge::external_gauges;
 pub use gauge::gauges;
+pub use gauge::gauges_enabled;
 pub use usage::Usage;
 pub use usage::usage;
 
@@ -76,12 +79,19 @@ impl Snapshot {
         (self.cpu_s - self.threads.iter().map(|t| t.cpu_s).sum::<f64>()).max(0.0)
     }
 
-    /// Footprint minus the counted Rust heap and every gauge; `None` without
-    /// [`alloc::Counting`]. It has a floor (code, stacks, allocator overhead, system
-    /// libraries), so watch it grow rather than reading it alone.
+    /// Footprint minus the counted Rust heap and every external ([`Gauge::new`]) gauge; `None`
+    /// without [`alloc::Counting`]. Rust-heap breakdown gauges ([`Gauge::heap`]) are already
+    /// inside `heap.live` and are not subtracted again. It has a floor (code, stacks, allocator
+    /// overhead, system libraries), so watch it grow rather than reading it alone.
     pub fn unaccounted(&self) -> Option<i64> {
         let heap = self.heap.as_ref()?;
-        Some(self.footprint as i64 - heap.live.max(0) - self.gauges.iter().map(|(_, b)| b).sum::<i64>())
+        let external: i64 = self
+            .gauges
+            .iter()
+            .filter(|(name, _)| !gauge::is_heap(name))
+            .map(|(_, b)| *b)
+            .sum();
+        Some(self.footprint as i64 - heap.live.max(0) - external)
     }
 
     pub fn to_json(&self) -> String {

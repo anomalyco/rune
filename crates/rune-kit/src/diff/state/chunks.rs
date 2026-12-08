@@ -9,7 +9,7 @@ use crate::diff::model::Side;
 /// File, side and chunk index.
 pub(super) type ChunkKey = (u32, Side, u32);
 
-static DIFF_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.kit.diff");
+static DIFF_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.diff");
 
 const MAX_ENTRIES: usize = 512;
 const MAX_BYTES: usize = 4 << 20;
@@ -70,16 +70,6 @@ impl ChunkCache {
         self.order.clear();
         self.bytes = 0;
         self.gauge.set(0);
-    }
-
-    pub(super) fn trim(&mut self) {
-        self.clear();
-        if self.map.capacity() > 16 {
-            self.map.shrink_to(0);
-        }
-        if self.order.capacity() > 16 {
-            self.order.shrink_to(0);
-        }
     }
 
     #[cfg(test)]

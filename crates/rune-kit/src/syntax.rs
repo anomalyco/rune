@@ -400,7 +400,7 @@ impl CachedStream {
 #[cfg(feature = "syntax")]
 thread_local! {
     static LEXERS: RefCell<Lexers> = {
-        crate::budget::register_rest_hook(rest_syntax_cache);
+        rune::register_thread_rest_hook(rest_syntax_cache);
         RefCell::new(Lexers::default())
     };
 }
@@ -668,7 +668,7 @@ fn tidy(mut v: Vec<Highlight>, src: &str) -> Vec<Highlight> {
     v
 }
 
-pub(crate) static SYNTAX_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.kit.syntax");
+pub(crate) static SYNTAX_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.syntax");
 
 /// Estimated bytes of highlights kept beyond those on screen (see [`Budget`]).
 const CACHE_BYTES: usize = 2 << 20;
@@ -692,7 +692,7 @@ fn rest_syntax_cache() {
 
 thread_local! {
     static CACHE: RefCell<Budget<u64, Entry>> = {
-        crate::budget::register_rest_hook(rest_syntax_cache);
+        rune::register_thread_rest_hook(rest_syntax_cache);
         RefCell::new(Budget::with_gauge(CACHE_BYTES, &SYNTAX_GAUGE))
     };
 }

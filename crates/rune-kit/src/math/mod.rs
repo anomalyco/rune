@@ -160,16 +160,6 @@ impl Client {
     }
 }
 
-/// Drops completed display-math bitmaps outside the recent active commit window without
-/// initializing the math worker or touching pending renders.
-pub(crate) fn trim_stale_bitmaps() {
-    if let Some(c) = CACHE.get()
-        && let Ok(mut guard) = c.lock()
-    {
-        guard.trim_stale();
-    }
-}
-
 type PendingMath = Vec<(Arc<str>, u64)>;
 
 thread_local! {

@@ -376,40 +376,32 @@ fn single_line_start_ltr_layout_reuses_rc_and_id_across_wider_widths_and_rebreak
 }
 
 #[test]
-fn trim_stale_drops_only_old_unheld_layouts_and_updates_gauge() {
+fn layouts_gauge_tracks_active_and_rest_bytes_precisely() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    let held = text.layout_rich("mounted held layout", &[], style, 1.0, None);
-    let _ = text.layout_rich("old unheld layout", &[], style, 1.0, None);
+    assert_eq!(text.layouts.gauge_bytes(), 0);
+    let _ = text.layout_rich("first layout entry", &[], style, 1.0, None);
+    let _ = text.layout_rich("second layout entry", &[], style, 1.0, None);
     text.end_commit();
 
-    let after_first = text.layouts.total_bytes();
+    let after_first = text.layouts.total_bytes() as usize;
     assert!(after_first > 0);
-    assert!(super::LAYOUTS_GAUGE.get() >= after_first as i64);
-
-    for i in 0..20u32 {
-        let _ = text.layout_rich(&format!("recent tick {i}"), &[], style, 1.0, None);
-        text.end_commit();
+    assert_eq!(text.layouts.gauge_bytes(), after_first);
+    if procwatch::gauges_enabled() {
+        assert!(super::LAYOUTS_GAUGE.get() >= after_first as i64);
     }
 
-    // Keeping <= 4 commits preserves the last 5 ticks plus the externally held `Rc`, dropping older ones.
-    text.trim_stale(4);
-    assert_eq!(text.cached_layout_count(), 6);
-    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    let _ = text.layout_rich("latest commit only", &[], style, 1.0, None);
+    text.end_commit();
+    let before_rest = text.layouts.total_bytes() as usize;
+    assert_eq!(text.layouts.gauge_bytes(), before_rest);
 
-    // Dropping the external `Rc` lets the next `trim_stale` reclaim it too.
-    drop(held);
-    text.trim_stale(4);
-    assert_eq!(text.cached_layout_count(), 5);
-
-    let before_rest = super::LAYOUTS_GAUGE.get();
-    let bytes_before_rest = text.layouts.total_bytes();
     text.rest();
-    let bytes_after_rest = text.layouts.total_bytes();
-    assert!(bytes_after_rest < bytes_before_rest);
-    assert!(
-        super::LAYOUTS_GAUGE.get() <= before_rest - (bytes_before_rest - bytes_after_rest) as i64
-            || super::LAYOUTS_GAUGE.get() >= bytes_after_rest as i64
-    );
+    let after_rest = text.layouts.total_bytes() as usize;
+    assert!(after_rest < before_rest);
+    assert_eq!(text.layouts.gauge_bytes(), after_rest);
+    if procwatch::gauges_enabled() {
+        assert!(super::LAYOUTS_GAUGE.get() >= after_rest as i64);
+    }
 }

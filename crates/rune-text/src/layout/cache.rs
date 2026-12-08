@@ -6,7 +6,7 @@ use rune_core::HashMap;
 
 use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
 
-static LAYOUTS_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.text.layouts");
+static LAYOUTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.layouts");
 
 /// Shaped text by hash, tracking the running sum of [`Entry::cost`] across every mutation so
 /// [`evict_to`] can skip scanning buckets while the whole cache fits inside its byte budget.
@@ -30,6 +30,10 @@ impl<T> Cache<T> {
 
     #[inline]
     pub(crate) fn total_bytes(&self) -> u64 { self.bytes }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
 
     #[inline]
     pub(crate) fn len(&self) -> usize { self.map.len() }
@@ -322,38 +326,6 @@ impl TextSystem {
         self.trim_caches(true);
     }
 
-    /// Drops stale shaped-layout entries unused for more than `max_age_commits` commits (always
-    /// keeping entries still held by a mounted node via `Rc::strong_count > 1`) and shrinks sparse
-    /// bucket capacity. Safe to call during active continuous drawing.
-    pub fn trim_stale(&mut self, max_age_commits: u32) {
-        if self.generation == 0 {
-            return;
-        }
-        let g = self.generation.wrapping_sub(1);
-        let layouts_before = self.layouts.len();
-        self.layouts.retain(|_, e| g.wrapping_sub(e.used) <= max_age_commits || Rc::strong_count(&e.value) > 1);
-        self.paragraphs.retain(|_, e| g.wrapping_sub(e.used) <= max_age_commits || Rc::strong_count(&e.value) > 1);
-        self.elisions.retain(|_, e| g.wrapping_sub(e.used) <= max_age_commits || Rc::strong_count(&e.value.layout) > 1);
-        self.runs.retain(|_, e| g.wrapping_sub(e.used) <= max_age_commits || Rc::strong_count(&e.value) > 1);
-        if self.layouts.len() < layouts_before {
-            retain_shapes(&mut self.shapes, &self.layouts);
-        }
-        fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {
-            let cap = (c.len().saturating_mul(2)).max(floor);
-            if c.capacity() > cap {
-                c.shrink_to(cap);
-            }
-        }
-        shrink_cache(&mut self.layouts, 64);
-        shrink_cache(&mut self.paragraphs, 32);
-        shrink_cache(&mut self.elisions, 32);
-        shrink_cache(&mut self.runs, 32);
-        let shapes_cap = (self.shapes.len().saturating_mul(2)).max(64);
-        if self.shapes.capacity() > shapes_cap {
-            self.shapes.shrink_to(shapes_cap);
-        }
-    }
-
     fn trim_caches(&mut self, keep_held: bool) {
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
             let cap = (m.len().saturating_mul(2)).max(floor);
@@ -420,7 +392,6 @@ impl TextSystem {
         shrink_map(&mut self.color_glyphs, 16);
         shrink_vec(&mut self.color_pixels, 16);
         shrink_vec(&mut self.color_used, 16);
-        self.sync_color_gauge();
         self.color_icons.trim();
         self.glyph_cache.drop_orphans();
         crate::measure::rest();

@@ -60,11 +60,11 @@ fn rest_code_caches() {
 
 thread_local! {
     static ASCII_METRICS: RefCell<HashMap<u64, AsciiMetrics>> = {
-        crate::budget::register_rest_hook(rest_code_caches);
+        rune::register_thread_rest_hook(rest_code_caches);
         RefCell::new(HashMap::new())
     };
     static OVERFLOW_CACHE: RefCell<OverflowCache> = {
-        crate::budget::register_rest_hook(rest_code_caches);
+        rune::register_thread_rest_hook(rest_code_caches);
         RefCell::new(OverflowCache::default())
     };
 }

@@ -2,7 +2,7 @@
 
 use super::{ATLAS_CPU_START_ROWS, ATLAS_SIZE, Atlas, union_rows};
 
-pub(crate) static ATLAS_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.text.atlas");
+pub(crate) static ATLAS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.atlas");
 
 pub(super) fn ensure_rows(data: &mut Vec<u8>, need_rows: u32) {
     let rows = need_rows.clamp(ATLAS_CPU_START_ROWS, ATLAS_SIZE).next_power_of_two().min(ATLAS_SIZE);

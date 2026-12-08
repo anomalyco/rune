@@ -10,7 +10,7 @@ use super::build::Built;
 #[path = "store_tests.rs"]
 mod store_tests;
 
-static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::new("rune.text.outline");
+static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outline");
 
 /// Texels per row of the store's texture.
 #[doc(hidden)]

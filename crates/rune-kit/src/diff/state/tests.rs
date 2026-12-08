@@ -494,8 +494,4 @@ fn chunk_cache_hits_reuse_the_chunk_and_new_files_or_highlighters_clear_it() {
     touch_chunk(&s, 0);
     s.set_files(vec![FileDiff::from_texts("b.txt", "a\n", "b\n")]);
     assert_eq!((s.chunks.borrow().len(), s.chunks.borrow().bytes()), (0, 0));
-    touch_chunk(&s, 0);
-    assert!(s.chunks.borrow().bytes() > 0);
-    s.trim_chunks();
-    assert_eq!((s.chunks.borrow().len(), s.chunks.borrow().bytes()), (0, 0));
 }

@@ -28,19 +28,44 @@ const ON: bool = cfg!(any(debug_assertions, feature = "release-gauges"));
 
 static REGISTRY: [AtomicPtr<Gauge>; GAUGES] = [const { AtomicPtr::new(std::ptr::null_mut()) }; GAUGES];
 
+/// Whether a [`Gauge`] tracks memory outside the Rust allocator or a breakdown of bytes already
+/// counted inside `heap.live`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GaugeKind {
+    /// Off-allocator native memory (pixel buffers, IOSurfaces, GPU textures, C allocations).
+    /// Subtracted alongside `heap.live` by [`crate::Snapshot::unaccounted`].
+    External,
+    /// Rust-allocator cache/subsystem bytes already counted inside `heap.live`. Reported in
+    /// [`gauges`] for breakdowns, and **not** subtracted by [`crate::Snapshot::unaccounted`].
+    Heap,
+}
+
 pub struct Gauge {
     name: &'static str,
+    kind: GaugeKind,
     bytes: AtomicI64,
     registered: AtomicBool,
 }
 
 impl Gauge {
+    /// Creates an external (off-allocator) byte gauge subtracted by
+    /// [`crate::Snapshot::unaccounted`].
     pub const fn new(name: &'static str) -> Gauge {
-        Gauge { name, bytes: AtomicI64::new(0), registered: AtomicBool::new(false) }
+        Gauge { name, kind: GaugeKind::External, bytes: AtomicI64::new(0), registered: AtomicBool::new(false) }
+    }
+
+    /// Creates a Rust-heap breakdown gauge included in [`gauges`] without being subtracted again
+    /// by [`crate::Snapshot::unaccounted`].
+    pub const fn heap(name: &'static str) -> Gauge {
+        Gauge { name, kind: GaugeKind::Heap, bytes: AtomicI64::new(0), registered: AtomicBool::new(false) }
     }
 
     pub fn name(&self) -> &'static str {
         self.name
+    }
+
+    pub const fn kind(&self) -> GaugeKind {
+        self.kind
     }
 
     /// Current bytes (0 when gauges are compiled out).
@@ -131,7 +156,13 @@ impl Drop for Lease {
     }
 }
 
-/// Every gauge used so far, biggest first.
+/// Whether [`Gauge`] recording is compiled in for this build (`debug_assertions` or the
+/// `release-gauges` feature).
+pub const fn gauges_enabled() -> bool {
+    ON
+}
+
+/// Every gauge used so far (both external and heap breakdown), biggest first.
 #[allow(unsafe_code)]
 pub fn gauges() -> Vec<(&'static str, i64)> {
     let mut out: Vec<(&'static str, i64)> = REGISTRY
@@ -142,8 +173,35 @@ pub fn gauges() -> Vec<(&'static str, i64)> {
         .map(|p| unsafe { &*p })
         .map(|g| (g.name, g.get()))
         .collect();
-    out.sort_by_key(|(_, bytes)| -bytes);
+    out.sort_by(|a, b| b.1.cmp(&a.1));
     out
+}
+
+/// Every external ([`Gauge::new`]) gauge used so far, biggest first.
+#[allow(unsafe_code)]
+pub fn external_gauges() -> Vec<(&'static str, i64)> {
+    let mut out: Vec<(&'static str, i64)> = REGISTRY
+        .iter()
+        .map(|slot| slot.load(Relaxed))
+        .take_while(|p| !p.is_null())
+        // SAFETY: only `&'static Gauge`s are ever stored.
+        .map(|p| unsafe { &*p })
+        .filter(|g| g.kind == GaugeKind::External)
+        .map(|g| (g.name, g.get()))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn is_heap(name: &str) -> bool {
+    REGISTRY
+        .iter()
+        .map(|slot| slot.load(Relaxed))
+        .take_while(|p| !p.is_null())
+        // SAFETY: only `&'static Gauge`s are ever stored.
+        .map(|p| unsafe { &*p })
+        .any(|g| g.name == name && g.kind == GaugeKind::Heap)
 }
 
 #[cfg(test)]
