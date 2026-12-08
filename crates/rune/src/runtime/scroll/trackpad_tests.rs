@@ -450,6 +450,33 @@ fn reduced_motion_disables_trackpad_coast_rubber_band_and_snaps_mid_coast() {
     assert!(!rt.frame(DT), "reduced motion mid-bounce must settle immediately");
     assert_eq!(scroll_offset(&rt, "list").0, 0.0);
 
+    // Enabling reduced motion mid-pan or while holding a caught rebound clamps trackpad overscroll.
+    rt.set_system_reduced_motion(false);
+    rt.frame(DT);
+    rt.wheel_event(WheelEvent::new(0.0, 120.0).at(150.0, 150.0).phase(GesturePhase::Began).precise(true));
+    rt.frame(DT);
+    assert!(scroll_offset(&rt, "list").0 < -5.0);
+    rt.set_system_reduced_motion(true);
+    assert!(!rt.frame(DT), "reduced motion mid-pan must clamp immediately");
+    assert_eq!(scroll_offset(&rt, "list").0, 0.0);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
+    assert!(!rt.frame(DT));
+
+    rt.set_system_reduced_motion(false);
+    rt.frame(DT);
+    rt.wheel_event(WheelEvent::new(0.0, 120.0).at(150.0, 150.0).phase(GesturePhase::Began).precise(true));
+    rt.frame(DT);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
+    assert!(rt.frame(DT));
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Began).precise(true));
+    rt.frame(DT);
+    assert!(scroll_offset(&rt, "list").0 < -5.0);
+    rt.set_system_reduced_motion(true);
+    assert!(!rt.frame(DT), "reduced motion during caught trackpad hold must clamp immediately");
+    assert_eq!(scroll_offset(&rt, "list").0, 0.0);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
+    assert!(!rt.frame(DT));
+
     // App-side Cx::reduced_motion() also disables trackpad coasting and rubber-band.
     fn cx_reduced(_: &(), cx: &mut Cx<()>) -> El {
         cx.reduced_motion(true);
