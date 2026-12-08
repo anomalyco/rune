@@ -77,18 +77,27 @@ impl I18n {
         crate::render(self.text(key), args)
     }
 
-    /// The message of plural base `key` for `count`'s CLDR category in the current locale: the
-    /// category's message, else `other`'s (each from the current locale, else the source locale).
-    /// Its placeholders are left for the caller, which usually passes `count` too.
+    /// The message of plural base `key` for `count`'s CLDR category in the current locale, falling
+    /// back through `(current, category)` -> `(current, other)` -> `(source, category)` ->
+    /// `(source, other)` -> plural base name. Its placeholders are left for the caller, which
+    /// usually passes `count` too.
     pub fn plural(&self, key: PluralKey, count: u64) -> &'static str {
         self.plural_form(key, self.plural_category(count))
     }
 
+    /// Resolves `category` for plural base `key` in order: `(current, category)` ->
+    /// `(current, other)` -> `(source, category)` -> `(source, other)` -> plural base name.
     pub fn plural_form(&self, key: PluralKey, category: PluralCategory) -> &'static str {
         let forms = self.catalog.plural_forms(key);
         let locale = self.locale();
-        let pick = |category: PluralCategory| forms[category.index()].and_then(|k| self.get(locale, k));
-        pick(category).or_else(|| pick(PluralCategory::Other)).unwrap_or_else(|| self.catalog.plural_name(key))
+        let pick = |locale: usize, cat: PluralCategory| forms[cat.index()].and_then(|k| self.get_in(locale, k));
+        let in_locale = |locale: usize| {
+            pick(locale, category)
+                .or_else(|| (category != PluralCategory::Other).then(|| pick(locale, PluralCategory::Other)).flatten())
+        };
+        in_locale(locale)
+            .or_else(|| (locale != 0).then(|| in_locale(0)).flatten())
+            .unwrap_or_else(|| self.catalog.plural_name(key))
     }
 
     /// The plural message for `count` with `{{count}}` and `args` filled in.
@@ -127,9 +136,12 @@ impl I18n {
         self.formats().list_or(items.iter().map(AsRef::as_ref))
     }
 
+    fn get_in(&self, locale: usize, key: usize) -> Option<&'static str> {
+        self.catalog.messages(locale).and_then(|messages| messages.get(key))
+    }
+
     fn get(&self, locale: usize, key: usize) -> Option<&'static str> {
-        let local = self.catalog.messages(locale).and_then(|messages| messages.get(key));
-        local.or_else(|| self.catalog.messages(0).and_then(|messages| messages.get(key)))
+        self.get_in(locale, key).or_else(|| (locale != 0).then(|| self.get_in(0, key)).flatten())
     }
 
     fn formats(&self) -> &Formats {

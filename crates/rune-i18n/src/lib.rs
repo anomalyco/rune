@@ -19,7 +19,7 @@
 //!   grouped and decimal numbers, and conjunction/disjunction lists (available directly via
 //!   [`LocaleFormats`] without a catalog, or through [`I18n`]).
 //! - **Locale detection**: [`system_languages`] reads the OS's preferred languages and
-//!   [`negotiate`] matches them to the supported locales by language and likely script.
+//!   [`negotiate`] matches them to the supported locales by language, likely script, and region.
 
 mod catalog;
 #[cfg(feature = "codegen")]

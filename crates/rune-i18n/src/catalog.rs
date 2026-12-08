@@ -4,6 +4,8 @@
 use core::cmp::Ordering;
 use std::sync::OnceLock;
 
+use crate::format::PluralCategory;
+
 /// One supported locale: the app's id for it (`zht`), its BCP 47 tag (`zh-Hant`), the name it
 /// shows in a language picker, in its own language (`繁體中文`), and whether it reads right to left.
 #[derive(Clone, Copy, Debug)]
@@ -88,16 +90,24 @@ pub(crate) type Isolate<'f, 's> = dyn Fn(&str) -> Option<&'s str> + 'f;
 /// The messages for `keys` concatenated, and a `(start, len)` little-endian `u32` pair per key,
 /// `start = u32::MAX` for a key `message` has none for: a locale's blob, made the same way at
 /// build time (`codegen`) and at run time (`Catalog::load_json`). With `isolate`, a key the
-/// locale lacks takes that locale's message between LRI and PDI instead: the message the lookup
-/// falls back to (a missing plural category included, which `I18n::plural_form` takes from the
-/// source before the locale's `other`).
-pub(crate) fn blob<'m, 's>(keys: &[&str], message: impl Fn(&str) -> Option<&'m str>,
-    isolate: Option<&Isolate<'_, 's>>) -> (String, Vec<u8>) {
+/// locale lacks takes the source locale's message between LRI and PDI instead, except for a
+/// missing non-`other` plural category whose base is in `plurals` and whose `other` message the
+/// locale already defines (left absent so `I18n::plural_form` resolves to the locale's own
+/// `other` before falling back to the source locale).
+pub(crate) fn blob<'m, 's>(
+    keys: &[&str],
+    plurals: &[&str],
+    message: impl Fn(&str) -> Option<&'m str>,
+    isolate: Option<&Isolate<'_, 's>>,
+) -> (String, Vec<u8>) {
     let mut text = String::new();
     let mut spans = Vec::with_capacity(keys.len() * 8);
     for key in keys {
         let own = message(key);
-        let isolated = isolate.filter(|_| own.is_none()).and_then(|source| source(key)).map(|m| format!("\u{2066}{m}\u{2069}"));
+        let isolated = isolate
+            .filter(|_| own.is_none() && !covered_by_local_other(key, plurals, &message))
+            .and_then(|source| source(key))
+            .map(|m| format!("\u{2066}{m}\u{2069}"));
         let (start, len) = match own.or(isolated.as_deref()) {
             Some(message) => {
                 let start = text.len() as u32;
@@ -110,6 +120,16 @@ pub(crate) fn blob<'m, 's>(keys: &[&str], message: impl Fn(&str) -> Option<&'m s
         spans.extend_from_slice(&len.to_le_bytes());
     }
     (text, spans)
+}
+
+fn covered_by_local_other<'m>(key: &str, plurals: &[&str], message: &impl Fn(&str) -> Option<&'m str>) -> bool {
+    let Some((base, suffix)) = key.rsplit_once('.') else {
+        return false;
+    };
+    suffix != PluralCategory::Other.suffix()
+        && PluralCategory::ALL.iter().any(|c| c.suffix() == suffix)
+        && find(plurals, base).is_some()
+        && message(&format!("{base}.{}", PluralCategory::Other.suffix())).is_some()
 }
 
 /// Everything `codegen::generate` emits, in one static.
@@ -165,7 +185,7 @@ impl Catalog {
         let source = |key: &str| find(self.keys, key).and_then(|k| self.messages.first()?.get(k));
         let rtl = self.locales.get(locale).is_some_and(LocaleInfo::rtl) && !self.locales.first().is_some_and(LocaleInfo::rtl);
         let isolate: Option<&Isolate<'_, 'static>> = if rtl { Some(&source) } else { None };
-        let (text, spans) = blob(self.keys, |key| map.get(key).and_then(serde_json::Value::as_str), isolate);
+        let (text, spans) = blob(self.keys, self.plurals, |key| map.get(key).and_then(serde_json::Value::as_str), isolate);
         messages.loaded.set((Box::leak(text.into_boxed_str()), Box::leak(spans.into_boxed_slice()))).ok();
         Ok(())
     }
