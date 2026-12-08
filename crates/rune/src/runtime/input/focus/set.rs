@@ -27,17 +27,33 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn set_focus_notifying_with_select(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, select_all: bool) -> (bool, bool) {
-        let old_path = self.kbd.focus.owned();
-        let moved = old_path.as_deref() != path.as_deref();
-        let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle, select_all);
-        let mut cb_changed = false;
-        if moved && let Some((dirty, cb_shared, mut cb_tx)) = self.notify_focus_change(app, old_path.as_deref(), None) {
-            cb_changed = dirty;
-            if dirty { self.commit.dirty = true; }
-            if cb_shared { app.notify_state_changed(); }
+        let (changed, cb_changed, cb_tx) = self.set_focus_collecting(app, path, keyboard, select_all);
+        if let Some(mut cb_tx) = cb_tx {
             self.finish_focus_tx(app, &mut cb_tx);
         }
         (changed, cb_changed)
+    }
+
+    /// Sets focus like [`Self::set_focus_notifying_with_select`], returning any callback
+    /// transaction instead of latching and merging it into `self.frame.pending`, so callers with
+    /// an active `Tx` (such as [`Self::focus_and_reveal`]) can inspect and fold it into the same
+    /// frame.
+    pub(super) fn set_focus_collecting(
+        &mut self,
+        app: &mut dyn AppDriver,
+        path: Option<String>,
+        keyboard: bool,
+        select_all: bool,
+    ) -> (bool, bool, Option<Tx>) {
+        let old_path = self.kbd.focus.owned();
+        let moved = old_path.as_deref() != path.as_deref();
+        let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle, select_all);
+        if moved && let Some((dirty, cb_shared, cb_tx)) = self.notify_focus_change(app, old_path.as_deref(), None) {
+            if dirty { self.commit.dirty = true; }
+            if cb_shared { app.notify_state_changed(); }
+            return (changed, dirty, Some(cb_tx));
+        }
+        (changed, false, None)
     }
 
     pub(super) fn finish_focus_tx(&mut self, app: &mut dyn AppDriver, cb_tx: &mut Tx) {
