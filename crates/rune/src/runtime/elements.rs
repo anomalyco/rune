@@ -2,7 +2,10 @@
 //! `text_offset_at`). Point picking lives in `runtime/pick.rs`.
 use super::*;
 
+mod occluders;
 mod queries;
+pub(in crate::runtime) use occluders::tooltip_occluder;
+pub use occluders::Occluder;
 pub use queries::ClickError;
 
 /// Resolved typography of a text element ([`ElementInfo::text_style`]).

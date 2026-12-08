@@ -65,6 +65,23 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> { self.core().presented(key) }
 
+    /// Visible surfaces drawn strictly on top of `key`'s subtree on the last built frame, in
+    /// paint order (back-to-front) and view points (convertible with [`Self::to_window`]).
+    ///
+    /// Follows Rune's true paint order ([`El::raise`](crate::El::raise),
+    /// [`El::paint_order`](crate::El::paint_order), sticky headers, anchored overlays, and
+    /// matched flights), followed by any painted [`El::help`](crate::El::help) tooltips and any
+    /// active in-app drag preview. Reports filled surfaces (fills, gradients, images,
+    /// video/native surfaces, `backdrop_blur`, `system_material`, `effect`, custom shaders, and
+    /// terminal grids) while skipping transparent containers, glyphs, icons, borders, outlines,
+    /// and shadows, and omits surfaces wholly contained inside an earlier opaque occluder.
+    ///
+    /// Intended for cutting out opaque overlays and tinting under translucent scrims on host
+    /// views placed above the canvas (such as a web DOM `<iframe>` from
+    /// [`App::on_frame_drawn`](crate::App::on_frame_drawn) or a native web view).
+    #[inline(always)]
+    pub fn drawn_above(&self, key: &str) -> Vec<Occluder> { self.core().drawn_above(key) }
+
     #[inline(always)]
     pub fn element_at(&self, x: f32, y: f32) -> Option<Picked> { self.core().element_at(x, y) }
 

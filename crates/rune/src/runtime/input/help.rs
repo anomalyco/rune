@@ -27,6 +27,8 @@ pub(in crate::runtime) struct HelpState {
     state: Tip,
     /// The tooltip showing this frame: its text and box in points.
     tip: Option<(String, [f32; 4])>,
+    /// Painted tooltip backgrounds this frame (leaving fade-out first, then active).
+    drawn_surfaces: [Option<crate::runtime::Occluder>; 2],
     /// The open tooltip as it last drew, for its fade out.
     drawn: Option<Drawn>,
     /// A closed tooltip fading out, and when (clock seconds) it closed.
@@ -135,6 +137,8 @@ impl capture::PointerState {
     pub(in crate::runtime) fn help_tooltip(&self) -> Option<(&str, [f32; 4])> {
         self.help.tip.as_ref().map(|(t, r)| (t.as_str(), *r))
     }
+    #[inline]
+    pub(in crate::runtime) fn help_occluders(&self) -> &[Option<crate::runtime::Occluder>; 2] { &self.help.drawn_surfaces }
 
     /// The open tooltip fades in, or a closed one fades out, so frames keep coming.
     #[inline]
@@ -430,6 +434,7 @@ impl RuntimeCore {
     /// After `build`'s hits: track the rest, show or hide the tooltip and draw it.
     pub(in crate::runtime) fn update_help(&mut self) {
         self.pointer.help.regions.clear();
+        self.pointer.help.drawn_surfaces = [None, None];
         if self.pointer.native_help(self.commit.defaults.help.is_some()) {
             // Nothing behind a modal, and only where nothing else is drawn over the element.
             let mut regions = Vec::new();
@@ -629,6 +634,9 @@ impl RuntimeCore {
             clip: NO_CLIP,
             fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
         });
+        if let Some(slot) = self.pointer.help.drawn_surfaces.iter_mut().find(|slot| slot.is_none()) {
+            *slot = crate::runtime::elements::tooltip_occluder(r, look.radius * k, look.fill, alpha, s);
+        }
         if look.arrow > 0.0 {
             let cr = (look.radius * s).min(full[2] * 0.5).min(full[3] * 0.5);
             let tri = match placed {
