@@ -30,7 +30,8 @@ use super::protocol::{
     encode_leave, encode_position, x11_offers_from_item,
 };
 use super::x11_ops::{
-    SessionSetup, cleanup_setup, find_xdnd_target, mods_from_mask, setup_session,
+    SessionSetup, cleanup_setup, find_xdnd_target, handle_xds_selection, mods_from_mask,
+    resolve_lazy_offer, setup_session,
 };
 use crate::drag_out::{DragImage, DragOutStart, DragOutcome};
 use crate::platform::wayland::pipe::timeout_ms;
@@ -227,12 +228,17 @@ pub(crate) fn begin_drag(
     let offered_ops = start.item.operations();
     let within_app = start.item.drops_within_app();
 
+    let single_promise = (start.item.promises().len() == 1
+        && start.item.paths().is_empty()
+        && start.item.data_for(super::protocol::TARGET_XDS).is_none())
+    .then(|| start.item.promises()[0].clone());
     let Some(setup) = setup_session(
         window,
         origin_window,
         screen_hint,
         offered_ops,
         &offers_raw,
+        single_promise,
         prepared_icon.as_ref(),
     ) else {
         report_done(done, DragOutcome::Cancelled);
@@ -547,17 +553,54 @@ fn handle_xevent(state: &mut machine::State, setup: &SessionSetup, ev: XEvent) -
                 Vec::new()
             }
         }
-        XEvent::SelectionRequest(sr) => machine::step(
-            state,
-            &setup.atoms,
-            Event::SelectionRequest {
-                requestor: sr.requestor,
-                selection: sr.selection,
-                target_atom: sr.target,
-                property: sr.property,
-                time: sr.time,
-            },
-        ),
+        XEvent::SelectionRequest(sr) => {
+            if handle_xds_selection(setup, &sr) {
+                return if state.dropped_target_version().is_some() {
+                    vec![Effect::ScheduleTimeout(machine::DROP_FINISH_TIMEOUT)]
+                } else {
+                    Vec::new()
+                };
+            }
+            let mut ran_lazy = false;
+            if sr.selection == setup.atoms.selection
+                && let Some(resolved) = resolve_lazy_offer(setup, sr.target)
+            {
+                ran_lazy = true;
+                match resolved {
+                    Some(bytes) => state.replace_offer_bytes(sr.target, bytes),
+                    None => {
+                        let mut out = vec![
+                            Effect::RefuseSelection {
+                                requestor: sr.requestor,
+                                selection: sr.selection,
+                                target_atom: sr.target,
+                                time: sr.time,
+                            },
+                            Effect::Flush,
+                        ];
+                        if state.dropped_target_version().is_some() {
+                            out.push(Effect::ScheduleTimeout(machine::DROP_FINISH_TIMEOUT));
+                        }
+                        return out;
+                    }
+                }
+            }
+            let mut out = machine::step(
+                state,
+                &setup.atoms,
+                Event::SelectionRequest {
+                    requestor: sr.requestor,
+                    selection: sr.selection,
+                    target_atom: sr.target,
+                    property: sr.property,
+                    time: sr.time,
+                },
+            );
+            if ran_lazy && state.dropped_target_version().is_some() {
+                out.push(Effect::ScheduleTimeout(machine::DROP_FINISH_TIMEOUT));
+            }
+            out
+        }
         XEvent::SelectionClear(sc) if sc.selection == setup.atoms.selection => {
             machine::step(state, &setup.atoms, Event::SelectionClear)
         }

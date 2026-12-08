@@ -4,16 +4,18 @@
 
 #![allow(unsafe_code)]
 
-use super::{DragImage, DragItem, DragOperation, DragOutStart, DragOutcome, path_text};
+use super::{DragImage, DragItem, DragOperation, DragOutStart, DragOutcome, PromisedFile, path_text};
 use std::cell::{Cell, RefCell};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
     runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject}};
 use objc2_app_kit::{NSApplication, NSDragOperation, NSDraggingContext, NSDraggingFormation, NSDraggingItem,
-    NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType, NSImage,
-    NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeURL,
-    NSPasteboardType, NSView, NSWindow};
+    NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType,
+    NSFilePromiseProvider, NSFilePromiseProviderDelegate, NSImage, NSPasteboardItem,
+    NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeURL, NSPasteboardWriting, NSView, NSWindow};
 use objc2_core_foundation::{CFRetained, CFString};
-use objc2_foundation::{NSArray, NSData, NSObject, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSLocalizedDescriptionKey, NSObject,
+    NSOperationQueue, NSPOSIXErrorDomain, NSPoint, NSRect, NSSize, NSString, NSURL};
 
 type Done = Box<dyn FnOnce(DragOutcome)>;
 type Muted = Vec<(Retained<NSWindow>, Retained<NSArray<NSPasteboardType>>)>;
@@ -155,10 +157,10 @@ pub(super) fn begin_in(
     // session through LIVE.
     unsafe {
         let (image, frame) = image_and_frame(&start, picture.as_ref());
-        let items = pasteboard_items(&start);
-        if items.is_empty() { return report(done, DragOutcome::Cancelled); }
-        let dragging: Vec<Retained<NSDraggingItem>> = items.iter().enumerate().map(|(i, item)| {
-            let d = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), ProtocolObject::from_ref(&**item));
+        let writers = dragging_writers(&start);
+        if writers.is_empty() { return report(done, DragOutcome::Cancelled); }
+        let dragging: Vec<Retained<NSDraggingItem>> = writers.iter().enumerate().map(|(i, writer)| {
+            let d = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &**writer);
             // Extra files trail a little behind the first, as Finder stacks them.
             let offset = (i.min(4) as f64) * 3.0;
             let f = NSRect::new(NSPoint::new(frame.origin.x + offset, frame.origin.y + offset), frame.size);
@@ -229,6 +231,7 @@ fn image_and_frame(start: &DragOutStart, picture: Option<&DragImage>) -> (Option
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
     static kUTTagClassMIMEType: *const CFString;
+    static kUTTagClassFilenameExtension: *const CFString;
     static kUTTypeData: *const CFString;
     fn UTTypeCreatePreferredIdentifierForTag(
         in_tag_class: *const CFString,
@@ -329,6 +332,187 @@ fn pasteboard_items(start: &DragOutStart) -> Vec<Retained<NSPasteboardItem>> {
         }
         out
     }
+}
+
+struct PromiseDelegateIvars {
+    promise: PromisedFile,
+    queue: Retained<NSOperationQueue>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = AnyThread]
+    #[name = "RuneFilePromiseDelegate"]
+    #[ivars = PromiseDelegateIvars]
+    struct PromiseDelegate;
+
+    // SAFETY: `PromiseDelegate` inherits from `NSObject`, which implements `NSObjectProtocol`.
+    unsafe impl NSObjectProtocol for PromiseDelegate {}
+
+    // SAFETY: `PromiseDelegate` is `AnyThread` (`PromisedFile` and `NSOperationQueue` are
+    // `Send + Sync`), every method matches AppKit's `NSFilePromiseProviderDelegate` selector ABI,
+    // and every Rust callback boundary is guarded with `catch_unwind`.
+    unsafe impl NSFilePromiseProviderDelegate for PromiseDelegate {
+        #[unsafe(method_id(filePromiseProvider:fileNameForType:))]
+        fn file_name_for_type(
+            &self,
+            _provider: &NSFilePromiseProvider,
+            _file_type: &NSString,
+        ) -> Retained<NSString> {
+            let name = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.ivars().promise.name().to_owned()
+            }))
+            .unwrap_or_else(|_| "file".to_owned());
+            NSString::from_str(&name)
+        }
+
+        #[unsafe(method(filePromiseProvider:writePromiseToURL:completionHandler:))]
+        fn write_promise_to_url(
+            &self,
+            _provider: &NSFilePromiseProvider,
+            url: &NSURL,
+            completion_handler: &block2::DynBlock<dyn Fn(*mut NSError)>,
+        ) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let path = url.to_file_path().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "promised file destination URL is not a file path",
+                    )
+                })?;
+                self.ivars().promise.fulfill_to(&path)
+            }));
+            let err = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(io_error_to_nserror(&e)),
+                Err(_) => Some(io_error_to_nserror(&std::io::Error::other(
+                    "promised file writer panicked",
+                ))),
+            };
+            let ptr = err
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |e| Retained::as_ptr(e) as *mut NSError);
+            completion_handler.call((ptr,));
+        }
+
+        #[unsafe(method_id(operationQueueForFilePromiseProvider:))]
+        fn operation_queue(
+            &self,
+            _provider: &NSFilePromiseProvider,
+        ) -> Retained<NSOperationQueue> {
+            self.ivars().queue.clone()
+        }
+    }
+);
+
+fn io_error_to_nserror(err: &std::io::Error) -> Retained<NSError> {
+    let code = err.raw_os_error().map_or(5isize, |c| c as isize);
+    let desc = NSString::from_str(&err.to_string());
+    let desc_obj: &AnyObject = &desc;
+    // SAFETY: `NSLocalizedDescriptionKey` and `NSPOSIXErrorDomain` are immutable Foundation
+    // statics, and `user_info` maps `NSString` key to `NSString` value as documented by Cocoa.
+    unsafe {
+        let user_info = NSDictionary::from_slices(&[NSLocalizedDescriptionKey], &[desc_obj]);
+        NSError::errorWithDomain_code_userInfo(NSPOSIXErrorDomain, code, Some(&user_info))
+    }
+}
+
+fn ext_to_uti(ext: &str) -> Option<Retained<NSPasteboardType>> {
+    ext_to_uti_uttype(ext).or_else(|| ext_to_uti_core_services(ext))
+}
+
+fn ext_to_uti_uttype(ext: &str) -> Option<Retained<NSPasteboardType>> {
+    let cls = AnyClass::get(c"UTType")?;
+    let ns_ext = NSString::from_str(ext);
+    let data_id = NSString::from_str("public.data");
+    // SAFETY: `UTType` is Apple's `UniformTypeIdentifiers` class; `typeWithIdentifier:` and
+    // `typeWithFilenameExtension:conformingToType:` return a `UTType` or nil, and `identifier`
+    // returns an `NSString`.
+    unsafe {
+        let data_type: Option<Retained<AnyObject>> = msg_send![cls, typeWithIdentifier: &*data_id];
+        let ut: Option<Retained<AnyObject>> = msg_send![cls, typeWithFilenameExtension: &*ns_ext, conformingToType: data_type.as_deref()];
+        let ut = ut?;
+        let id: Retained<NSString> = msg_send![&ut, identifier];
+        (id.length() > 0).then_some(id)
+    }
+}
+
+fn ext_to_uti_core_services(ext: &str) -> Option<Retained<NSPasteboardType>> {
+    let tag = CFString::from_str(ext);
+    // SAFETY: `UTTypeCreatePreferredIdentifierForTag` follows the Create Rule, returning either
+    // null or a +1 retained `CFString` which `CFRetained` releases on drop.
+    let uti = unsafe {
+        let raw = UTTypeCreatePreferredIdentifierForTag(
+            kUTTagClassFilenameExtension,
+            (&*tag) as *const CFString,
+            kUTTypeData,
+        );
+        CFRetained::from_raw(std::ptr::NonNull::new(raw)?)
+    };
+    let s = uti.to_string();
+    (!s.is_empty()).then(|| NSString::from_str(&s))
+}
+
+/// Resolves the AppKit UTI advertised by `NSFilePromiseProvider`: explicit MIME hint first, then
+/// the sanitized filename's extension, falling back to `public.data`.
+fn promise_uti(promise: &PromisedFile) -> Retained<NSString> {
+    if let Some(mime) = promise.mime_type()
+        && let Some(uti) = mime_to_uti(mime)
+    {
+        return uti;
+    }
+    if let Some(ext) = std::path::Path::new(promise.name()).extension().and_then(|e| e.to_str())
+        && !ext.is_empty()
+        && let Some(uti) = ext_to_uti(ext)
+    {
+        return uti;
+    }
+    NSString::from_str("public.data")
+}
+
+fn promise_provider(
+    promise: &PromisedFile,
+    queue: Retained<NSOperationQueue>,
+) -> Retained<NSFilePromiseProvider> {
+    let alloc = PromiseDelegate::alloc().set_ivars(PromiseDelegateIvars {
+        promise: promise.clone(),
+        queue,
+    });
+    // SAFETY: `PromiseDelegate` inherits directly from `NSObject`; `super.init` initializes it.
+    let delegate: Retained<PromiseDelegate> = unsafe { msg_send![super(alloc), init] };
+    let file_type = promise_uti(promise);
+    let proto = ProtocolObject::from_ref(&*delegate);
+    let provider = NSFilePromiseProvider::initWithFileType_delegate(
+        NSFilePromiseProvider::alloc(),
+        &file_type,
+        proto,
+    );
+    // SAFETY: `NSFilePromiseProvider.delegate` is weak while `userInfo` is a strong property.
+    // `PromiseDelegate` holds no reference to `provider`, so storing `delegate` in `userInfo`
+    // keeps it alive for the full lifetime of the promise (including async writes after
+    // `draggingSession:endedAtPoint:operation:`) with no retain cycle.
+    unsafe {
+        provider.setUserInfo(Some(proto.as_ref()));
+    }
+    provider
+}
+
+/// Pasteboard writers handed to `NSDraggingItem`: eager `NSPasteboardItem`s followed by one lazy
+/// `NSFilePromiseProvider` per promised file.
+fn dragging_writers(
+    start: &DragOutStart,
+) -> Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
+    let mut out: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = pasteboard_items(start)
+        .into_iter()
+        .map(ProtocolObject::from_retained)
+        .collect();
+    if !start.item.promises().is_empty() {
+        let queue = NSOperationQueue::new();
+        for promise in start.item.promises() {
+            out.push(ProtocolObject::from_retained(promise_provider(promise, queue.clone())));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -472,5 +656,106 @@ mod tests {
             assert!(second.stringForType(NSPasteboardTypeFileURL).is_some());
             assert!(second.dataForType(&kde_uti).is_none(), "custom data rides on the first item only");
         }
+    }
+
+    #[test]
+    fn promise_uti_resolves_mime_extension_and_fallback() {
+        let by_mime = PromisedFile::bytes("blob.bin", || Ok(Vec::new())).mime("application/pdf");
+        assert_eq!(promise_uti(&by_mime).to_string(), "com.adobe.pdf");
+
+        let by_ext = PromisedFile::bytes("photo.png", || Ok(Vec::new()));
+        assert_eq!(promise_uti(&by_ext).to_string(), "public.png");
+
+        let fallback = PromisedFile::bytes("README", || Ok(Vec::new()));
+        assert_eq!(promise_uti(&fallback).to_string(), "public.data");
+    }
+
+    #[test]
+    fn promise_provider_delegate_selectors_lazy_cancel_write_and_error() {
+        use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+
+        // 1. Cancelled drag (dropped provider) never invokes writer.
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let cancel_calls_c = Arc::clone(&cancel_calls);
+        let cancel_promise = PromisedFile::bytes("../../never.txt", move || {
+            cancel_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(b"nope".to_vec())
+        });
+        let queue = NSOperationQueue::new();
+        let provider = promise_provider(&cancel_promise, queue.clone());
+        let delegate = provider.delegate().expect("delegate retained via userInfo");
+        assert!(delegate.respondsToSelector(sel!(filePromiseProvider:fileNameForType:)));
+        assert!(delegate.respondsToSelector(sel!(filePromiseProvider:writePromiseToURL:completionHandler:)));
+        assert!(delegate.respondsToSelector(sel!(operationQueueForFilePromiseProvider:)));
+        let uti = provider.fileType();
+        // SAFETY: invoking our own `NSFilePromiseProviderDelegate` selectors with live objects.
+        let reported_name: Retained<NSString> = unsafe {
+            msg_send![&*delegate, filePromiseProvider: &*provider, fileNameForType: &*uti]
+        };
+        assert_eq!(reported_name.to_string(), "never.txt");
+        drop(delegate);
+        drop(provider);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 0, "cancel must never invoke writer");
+
+        // 2. Write succeeds lazily once and passes null NSError to completionHandler.
+        let tmp = std::env::temp_dir().join(format!("rune-mac-promise-ok-{}.txt", std::process::id()));
+        std::fs::remove_file(&tmp).ok();
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let write_calls_c = Arc::clone(&write_calls);
+        let ok_promise = PromisedFile::new("ok.txt", move |dest| {
+            write_calls_c.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(dest, b"hello mac")
+        });
+        let provider = promise_provider(&ok_promise, queue.clone());
+        let delegate = provider.delegate().expect("delegate");
+        let dest_url = NSURL::fileURLWithPath(&NSString::from_str(&tmp.to_string_lossy()));
+        let got_err: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let got_err_c = Arc::clone(&got_err);
+        let block = block2::RcBlock::new(move |err: *mut NSError| {
+            *got_err_c.lock().unwrap() = Some(!err.is_null());
+        });
+        // SAFETY: calling our delegate's write selector with a live file URL and completion block.
+        unsafe {
+            let _: () = msg_send![&*delegate, filePromiseProvider: &*provider, writePromiseToURL: &*dest_url, completionHandler: &*block];
+        }
+        assert_eq!(*got_err.lock().unwrap(), Some(false));
+        assert_eq!(write_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"hello mac");
+        std::fs::remove_file(&tmp).ok();
+
+        // 3. Failing writer reports non-null NSError and calls on_error once.
+        let err_logged = Arc::new(AtomicUsize::new(0));
+        let err_logged_c = Arc::clone(&err_logged);
+        let fail_promise = PromisedFile::new("fail.txt", |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .on_error(move |_| {
+            err_logged_c.fetch_add(1, Ordering::SeqCst);
+        });
+        let provider = promise_provider(&fail_promise, queue);
+        let delegate = provider.delegate().expect("delegate");
+        let got_err2: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let got_err2_c = Arc::clone(&got_err2);
+        let block2 = block2::RcBlock::new(move |err: *mut NSError| {
+            // SAFETY: when non-null, `err` points to the live `NSError` created by our delegate.
+            let msg = unsafe { err.as_ref().map(|e| e.localizedDescription().to_string()) };
+            *got_err2_c.lock().unwrap() = msg;
+        });
+        // SAFETY: calling our delegate's write selector with a live file URL and completion block.
+        unsafe {
+            let _: () = msg_send![&*delegate, filePromiseProvider: &*provider, writePromiseToURL: &*dest_url, completionHandler: &*block2];
+        }
+        assert!(got_err2.lock().unwrap().as_deref().is_some_and(|s| s.contains("denied")));
+        assert_eq!(err_logged.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dragging_writers_include_promised_files_alongside_eager_items() {
+        let item = DragItem::new()
+            .text("caption")
+            .promise_bytes("first.pdf", || Ok(b"1".to_vec()))
+            .promise_bytes("second.txt", || Ok(b"2".to_vec()));
+        let writers = dragging_writers(&start_for(item));
+        assert_eq!(writers.len(), 3, "1 pasteboard item + 2 file promise providers");
     }
 }

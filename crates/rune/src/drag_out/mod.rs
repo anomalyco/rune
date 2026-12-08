@@ -29,9 +29,13 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod macos;
+pub(crate) mod promise;
 mod snapshot;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+mod windows_promise;
+pub use promise::PromisedFile;
 #[cfg(not(target_arch = "wasm32"))]
 mod start;
 pub(crate) use snapshot::encode_png;
@@ -116,6 +120,7 @@ pub(crate) fn past_threshold(from: (f32, f32), to: (f32, f32), threshold: f32) -
 #[derive(Clone, Debug, PartialEq)]
 pub struct DragItem {
     files: Vec<PathBuf>,
+    promises: Vec<PromisedFile>,
     png: Option<Vec<u8>>,
     text: Option<String>,
     custom: Vec<(String, Arc<[u8]>)>,
@@ -128,7 +133,7 @@ pub struct DragItem {
 
 impl Default for DragItem {
     fn default() -> Self {
-        Self { files: Vec::new(), png: None, text: None, custom: Vec::new(), image: None, operations: DragOperation::Copy.bit(), backing: None, within_app: false, on_image: ImageSink::default() }
+        Self { files: Vec::new(), promises: Vec::new(), png: None, text: None, custom: Vec::new(), image: None, operations: DragOperation::Copy.bit(), backing: None, within_app: false, on_image: ImageSink::default() }
     }
 }
 
@@ -162,6 +167,38 @@ impl DragItem {
     /// and System Settings' privacy lists accept an app bundle.
     pub fn file(mut self, path: impl Into<PathBuf>) -> Self {
         self.files.push(path.into());
+        self
+    }
+
+    /// Promise a file named `name` whose contents are written lazily to the destination path
+    /// after the user drops the drag; repeat for several files.
+    ///
+    /// `name` is sanitized to a safe single leaf filename (see [`PromisedFile`]). The writer runs
+    /// at most once off the UI thread where supported, and is never called if the drag is
+    /// cancelled. Use [`DragItem::promised_file`] to attach optional MIME/size hints or an error
+    /// callback.
+    pub fn promise(
+        self,
+        name: impl AsRef<str>,
+        write: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+    ) -> Self {
+        self.promised_file(PromisedFile::new(name, write))
+    }
+
+    /// Promise a file named `name` whose contents are produced lazily as bytes after the user
+    /// drops the drag; repeat for several files.
+    pub fn promise_bytes(
+        self,
+        name: impl AsRef<str>,
+        produce: impl FnOnce() -> std::io::Result<Vec<u8>> + Send + 'static,
+    ) -> Self {
+        self.promised_file(PromisedFile::bytes(name, produce))
+    }
+
+    /// Attach a configured [`PromisedFile`] (for example with [`PromisedFile::mime`],
+    /// [`PromisedFile::size_hint`], or [`PromisedFile::on_error`]); repeat for several files.
+    pub fn promised_file(mut self, file: PromisedFile) -> Self {
+        self.promises.push(file);
         self
     }
 
@@ -312,6 +349,9 @@ impl DragItem {
     }
 
     pub fn paths(&self) -> &[PathBuf] { &self.files }
+    /// Promised files attached via [`DragItem::promise`], [`DragItem::promise_bytes`], or
+    /// [`DragItem::promised_file`], in insertion order.
+    pub fn promises(&self) -> &[PromisedFile] { &self.promises }
     pub fn png_data(&self) -> Option<&[u8]> { self.png.as_deref() }
     pub fn plain_text(&self) -> Option<&str> { self.text.as_deref() }
 
@@ -352,7 +392,7 @@ impl DragItem {
     /// The colour the drag image is shown over, from [`DragItem::opaque`].
     pub fn backing(&self) -> Option<Color> { self.backing }
     /// Carries nothing a target could receive.
-    pub fn is_empty(&self) -> bool { self.files.is_empty() && self.png.is_none() && self.text.is_none() && self.custom.is_empty() }
+    pub fn is_empty(&self) -> bool { self.files.is_empty() && self.promises.is_empty() && self.png.is_none() && self.text.is_none() && self.custom.is_empty() }
 }
 
 /// What a drag lets the target do with the data. A drag offers [`DragOperation::Copy`] unless
@@ -466,7 +506,7 @@ pub struct DragImage {
 
 /// Whether `mime` is non-empty, <= 255 bytes, printable ASCII without leading/trailing
 /// whitespace, NUL, or control characters (< 0x20 or 0x7F).
-fn valid_mime(mime: &str) -> bool {
+pub(super) fn valid_mime(mime: &str) -> bool {
     let bytes = mime.as_bytes();
     if bytes.is_empty() || bytes.len() > 255 { return false; }
     if bytes[0] == b' ' || bytes[bytes.len() - 1] == b' ' { return false; }
@@ -678,5 +718,7 @@ pub(crate) fn picture(item: &DragItem, snapshot: Option<DragImage>) -> Option<Dr
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn path_text(path: &Path) -> String { path.to_string_lossy().into_owned() }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod promise_tests;
 #[cfg(test)]
 mod tests;

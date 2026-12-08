@@ -157,6 +157,17 @@ impl State {
             _ => None,
         }
     }
+
+    /// Replaces the stored byte payload for an already-offered target atom (used after lazily
+    /// materializing promised files for `text/uri-list`).
+    #[cfg_attr(not(x11), allow(dead_code))]
+    pub(crate) fn replace_offer_bytes(&mut self, atom: u32, bytes: Arc<[u8]>) {
+        if let Some(data) = session_data_mut(self)
+            && let Some((_, slot)) = data.offers.iter_mut().find(|(a, _)| *a == atom)
+        {
+            *slot = bytes;
+        }
+    }
 }
 
 /// Inputs stepping [`State`].
