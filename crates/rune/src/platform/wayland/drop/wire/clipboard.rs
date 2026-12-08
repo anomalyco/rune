@@ -417,6 +417,7 @@ impl QueueState {
             self.offers.entry(offer_id).or_insert(offer);
             offer_id
         });
+        let has_offer = offer_id.is_some();
         let old = match offer_id {
             Some(offer_id) => self.selection.insert(seat_name, offer_id),
             None => self.selection.remove(&seat_name),
@@ -424,6 +425,7 @@ impl QueueState {
         if let Some(old) = old.filter(|old| Some(*old) != offer_id) {
             self.destroy_offer(old);
         }
+        crate::clipboard::watch::notify_wayland_focused_selection(seat_name, has_offer);
     }
 
     /// A peer asked for the selection we own in `mime`: resolved and written on a worker thread,
@@ -542,7 +544,11 @@ impl Controller {
     }
 
     pub(super) fn needs_clipboard_wake(&self) -> bool {
-        !self.is_dead() && self.state.clipboard.is_some() && self.watch.is_none()
+        !self.is_dead()
+            && self.watch.is_none()
+            && (self.state.clipboard.is_some()
+                || (!self.clipboard_holds.is_empty()
+                    && crate::clipboard::watch::is_wayland_focused_active()))
     }
 
     pub(super) fn has_pending_clipboard_events(&self) -> bool {

@@ -85,6 +85,10 @@ pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
             out.push(Ev { t, kind: Kind::Reopen, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if e["clipboard_change"].as_bool() == Some(true) {
+            out.push(Ev { t, kind: Kind::ClipboardChange, pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if let Some(power) = e["power"].as_str() {
             let event = match power {
                 "sleep" | "will-sleep" | "will_sleep" => crate::PowerEvent::WillSleep,

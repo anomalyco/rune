@@ -376,6 +376,7 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
         rests: u32,
         reopens: Vec<bool>,
         power: Vec<crate::PowerEvent>,
+        clipboard_changes: u32,
         urls: Vec<String>,
         files: Vec<Vec<std::path::PathBuf>>,
     }
@@ -398,6 +399,7 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
         .on_rest(|s, _| { panics_once(); s.rests += 1; true })
         .on_reopen(|s, vis, _| { panics_once(); s.reopens.push(vis); true })
         .on_power(|s, ev, _| { panics_once(); s.power.push(ev); })
+        .on_clipboard_change(|s, _| { panics_once(); s.clipboard_changes += 1; })
         .on_open_url(|s, url, _| { panics_once(); s.urls.push(url.to_owned()); })
         .on_open_files(|s, paths, _| { panics_once(); s.files.push(paths.to_vec()); });
 
@@ -453,6 +455,11 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     assert!(win.queue_on_power(crate::PowerEvent::DidWake { user: true }));
     for f in win.shared.take_updates() { win.rt.update_if(f); }
     assert_eq!((win.rt.state.power.as_slice(), CALLS.get()), (&[crate::PowerEvent::DidWake { user: true }][..], 2), "on_power");
+
+    CALLS.set(0);
+    assert!(win.queue_on_clipboard_change());
+    for f in win.shared.take_updates() { win.rt.update_if(f); }
+    assert_eq!((win.rt.state.clipboard_changes, CALLS.get()), (1, 2), "on_clipboard_change");
 
     CALLS.set(0);
     inbox.receive("myapp://open?id=1".into());

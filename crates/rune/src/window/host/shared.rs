@@ -203,6 +203,7 @@ impl Host {
             keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
+            on_clipboard_change: None,
             on_open_args: None,
             on_spotlight_open: None,
             on_services: Default::default(),
