@@ -224,14 +224,59 @@ fn merge_cost(a: [i32; 4], b: [i32; 4], area_a: u64) -> (i128, u64) {
     (waste, union_area)
 }
 
+const PREBIN_GRID: usize = 8;
+const PREBIN_CELLS: usize = PREBIN_GRID * PREBIN_GRID;
+
+/// Pre-bins more than `PREBIN_CELLS` (64) non-empty rectangles into an `8 × 8` stack grid over
+/// their overall bounding box by rectangle center, unioning each cell so the subsequent exact
+/// pairwise minimum-waste merge always operates on `<= 64` boxes (`O(N)` pre-pass, zero heap
+/// allocation, 100% input coverage). Uses `abs_diff` + `u128` doubled offsets so negative and
+/// full-range `[i32::MIN, i32::MAX]` coordinates and degenerate zero-span axes never overflow.
+fn prebin_grid(rects: &mut Vec<[i32; 4]>) {
+    let Some(&first) = rects.first() else { return };
+    let mut bounds = first;
+    for &r in &rects[1..] {
+        bounds = [
+            bounds[0].min(r[0]),
+            bounds[1].min(r[1]),
+            bounds[2].max(r[2]),
+            bounds[3].max(r[3]),
+        ];
+    }
+    let span_x2 = u128::from(bounds[2].abs_diff(bounds[0])) * 2;
+    let span_y2 = u128::from(bounds[3].abs_diff(bounds[1])) * 2;
+    let bin = |lo: i32, hi: i32, min: i32, span2: u128| -> usize {
+        if span2 == 0 {
+            return 0;
+        }
+        let offset2 = u128::from(lo.abs_diff(min)) + u128::from(hi.abs_diff(min));
+        ((offset2 * PREBIN_GRID as u128) / span2).min((PREBIN_GRID - 1) as u128) as usize
+    };
+    let mut buckets: [Option<[i32; 4]>; PREBIN_CELLS] = [None; PREBIN_CELLS];
+    for &r in rects.iter() {
+        let bx = bin(r[0], r[2], bounds[0], span_x2);
+        let by = bin(r[1], r[3], bounds[1], span_y2);
+        let slot = &mut buckets[by * PREBIN_GRID + bx];
+        *slot = Some(slot.map_or(r, |b| rect_union(b, r)));
+    }
+    rects.clear();
+    rects.extend(buckets.into_iter().flatten());
+}
+
 /// Coalesces `rects` down to at most `max` non-empty rectangles by repeatedly merging the pair
-/// with the smallest wasted-area delta `area(union(a, b)) - area(a) - area(b)`. Any remaining
-/// rectangle completely contained inside a newly merged union is absorbed at zero area cost.
+/// with the smallest wasted-area delta `area(union(a, b)) - area(a) - area(b)`. When more than
+/// `64` rectangles must be reduced (`rects.len() > 64 && rects.len() > max`), `prebin_grid` first
+/// bounds the pairwise loop to `<= 64` spatial buckets to prevent `O(K^3)` frame stalls. Any
+/// remaining rectangle completely contained inside a newly merged union is absorbed at zero area
+/// cost.
 fn merge_min_waste(rects: &mut Vec<[i32; 4]>, max: usize) {
     rects.retain(|r| !rect_empty(r));
     if max == 0 {
         rects.clear();
         return;
+    }
+    if rects.len() > PREBIN_CELLS && rects.len() > max {
+        prebin_grid(rects);
     }
     while rects.len() > max {
         let mut best_a = 0usize;

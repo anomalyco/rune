@@ -470,3 +470,52 @@ fn gather_bounds_and_merge_min_waste_avoid_u32_and_i32_area_overflow() {
     assert_eq!(clamped, vec![[i32::MAX - 22, 0, i32::MAX, 12]]);
     assert_all_covered(&inputs, &clamped, (u32::MAX, u32::MAX));
 }
+
+#[test]
+fn gather_bounds_and_merge_min_waste_prebin_1000_disjoint_rects_with_full_coverage() {
+    // 40 x 25 = 1,000 disjoint 10x10 rects spaced 100 px apart (> 8 px near threshold after +2 pad).
+    let size = (4000u32, 2500u32);
+    let mut grid = Vec::with_capacity(1000);
+    for row in 0..25i32 {
+        for col in 0..40i32 {
+            let x = col * 100 + 10;
+            let y = row * 100 + 10;
+            grid.push([x, y, x + 10, y + 10]);
+        }
+    }
+    let out = gather_bounds(grid.iter().copied(), size);
+    assert!(!out.is_empty() && out.len() <= MAX_RECTS, "expected 1..={MAX_RECTS} rects, got {}", out.len());
+    assert_all_covered(&grid, &out, size);
+
+    // Direct merge_min_waste with negative & full-range [i32::MIN, i32::MAX] coords (> 64 rects),
+    // including a huge rect spanning all cells: zero overflow and 100% coverage.
+    let mut extreme = Vec::with_capacity(81);
+    for i in 0..80i64 {
+        let x = (i64::from(i32::MIN) + i * 50_000_000) as i32;
+        let y = (-1_000_000 + i * 25_000) as i32;
+        extreme.push([x, y, x + 100, y + 100]);
+    }
+    extreme.push([i32::MIN, i32::MIN, i32::MAX, i32::MAX]);
+    let extreme_inputs = extreme.clone();
+    merge_min_waste(&mut extreme, MAX_RECTS);
+    assert!(extreme.len() <= MAX_RECTS);
+    for r in &extreme_inputs {
+        assert!(extreme.iter().any(|o| rect_contains(o, r)), "missed extreme rect {r:?}");
+    }
+
+    // Collinear vertical column (1-px wide shared x span) + max >= 64 preservation check.
+    let mut col_rects: Vec<[i32; 4]> = (0..80i32).map(|i| [42, i * 30, 43, i * 30 + 10]).collect();
+    let col_inputs = col_rects.clone();
+    merge_min_waste(&mut col_rects, 80);
+    assert_eq!(col_rects.len(), 80, "must not pre-bin when len <= max");
+    merge_min_waste(&mut col_rects, 64);
+    assert!(col_rects.len() <= 64);
+    for r in &col_inputs {
+        assert!(col_rects.iter().any(|o| rect_contains(o, r)), "missed collinear rect {r:?}");
+    }
+    merge_min_waste(&mut col_rects, MAX_RECTS);
+    assert!(col_rects.len() <= MAX_RECTS);
+    for r in &col_inputs {
+        assert!(col_rects.iter().any(|o| rect_contains(o, r)), "missed collinear rect after cap {r:?}");
+    }
+}
