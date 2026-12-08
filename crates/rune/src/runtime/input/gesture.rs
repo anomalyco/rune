@@ -58,7 +58,8 @@ impl RuntimeCore {
     /// every ancestor past scroll views; what none takes scrolls as [`Self::wheel_xy`] does.
     pub fn wheel_event(&mut self, ev: WheelEvent) {
         let (x, y) = self.locked_point(ev.x, ev.y);
-        let ev = WheelEvent { x, y, ..ev };
+        let time = ev.time.filter(|t| t.is_finite()).unwrap_or_else(|| self.event_time_for(ev.touch));
+        let ev = WheelEvent { x, y, time: Some(time), ..ev };
         if ev.touch {
             self.touch_wheel_event_at(ev, (x, y));
             return;
@@ -236,7 +237,8 @@ impl RuntimeCore {
     /// accepting `Began` `on_wheel` handler until `Ended`, never falling through to scroll views
     /// or mutating `WheelLock`.
     pub(in crate::runtime) fn touch_wheel_event_at(&mut self, ev: WheelEvent, hit: (f32, f32)) {
-        let ev = WheelEvent { touch: true, ..ev };
+        let time = ev.time.filter(|t| t.is_finite()).unwrap_or_else(|| self.event_time_for(true));
+        let ev = WheelEvent { touch: true, time: Some(time), ..ev };
         self.offer_phased_gesture(
             PhasedChannel::TouchWheel,
             ev.phase,
