@@ -465,6 +465,7 @@ fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
         (GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY, PortalKey::TextScalingFactor),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY, PortalKey::CursorBlink),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY, PortalKey::CursorBlinkTime),
+        (GNOME_INTERFACE_NAMESPACE, OVERLAY_SCROLLING_KEY, PortalKey::OverlayScrolling),
         (MOUSE_NAMESPACE, DOUBLE_CLICK_KEY, PortalKey::DoubleClick),
         (WM_NAMESPACE, BUTTON_LAYOUT_KEY, PortalKey::ButtonLayout),
     ];
@@ -565,4 +566,28 @@ fn parse_portal_accent_unwraps_variants_and_rejects_invalid_structures() {
             .unwrap(),
     );
     assert_eq!(parse_portal_accent(&ints), None);
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[test]
+fn portal_overlay_scrolling_unwraps_bool_variants_and_ignores_invalid_types() {
+    use zbus::zvariant::Value;
+    use crate::platform::scroll_bars::{PortalOverlayScrolling, ScrollBars};
+
+    let slot = PortalOverlayScrolling::new();
+    let direct_false = Value::Bool(false);
+    let read_one_true = Value::Value(Box::new(Value::Bool(true)));
+    let read_v1_false = Value::Value(Box::new(Value::Value(Box::new(Value::Bool(false)))));
+
+    assert_eq!(dbus::bool_value(&direct_false).map(|v| slot.record_portal(v)), Some(true));
+    assert_eq!(slot.bars(), ScrollBars::Always);
+
+    assert_eq!(dbus::bool_value(&read_one_true).map(|v| slot.record_portal(v)), Some(true));
+    assert_eq!(slot.bars(), ScrollBars::WhenScrolling);
+
+    assert_eq!(dbus::bool_value(&read_v1_false).map(|v| slot.record_portal(v)), Some(true));
+    assert_eq!(slot.bars(), ScrollBars::Always);
+
+    assert_eq!(dbus::bool_value(&Value::U32(0)), None);
+    assert_eq!(dbus::bool_value(&Value::from("false")), None);
 }
