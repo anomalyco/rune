@@ -182,7 +182,7 @@ impl RuntimeCore {
     /// `path`'s drag, if it still holds the press, hears the pointer again.
     fn send_press_repeat(&mut self, path: &str) {
         let Some(held) = self.pointer.press.held().filter(|h| h.path == path) else { return };
-        let (d, at, button, activation) = (held.drag, held.at, held.button, held.activation);
+        let (d, at, button, activation, velocity) = (held.drag, held.at, held.button, held.activation, self.sample_drag_velocity(&held.vel));
         let (x, y) = self.pointer.pos.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
         let [lx, ly] = if let Some(i) = self.live_index(path) {
@@ -192,7 +192,7 @@ impl RuntimeCore {
         } else {
             return;
         };
-        self.frame.queue.push_press(Action::DragRepeat(path.to_owned(), Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), ..d }, button), activation);
+        self.frame.queue.push_press(Action::DragRepeat(path.to_owned(), Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, ..d }, button), activation);
     }
 }
 

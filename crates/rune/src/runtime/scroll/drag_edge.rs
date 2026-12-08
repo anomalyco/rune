@@ -422,7 +422,7 @@ impl RuntimeCore {
         if held.drag_handler.is_none() {
             return false;
         }
-        let (path, d, at, button, activation) = (held.path.clone(), held.drag, held.at, held.button, held.activation);
+        let (path, d, at, button, activation, velocity) = (held.path.clone(), held.drag, held.at, held.button, held.activation, self.sample_drag_velocity(&held.vel));
         let (dx, dy) = (x - at.0, y - at.1);
         let [lx, ly] = if let Some(i) = self.live_index(&path) {
             if !self.drags_with(i, button) {
@@ -442,6 +442,7 @@ impl RuntimeCore {
             dy,
             window: [x, y],
             screen: self.screen_at(x, y),
+            velocity,
             ..d
         };
         self.frame.queue.push_press(Action::Drag(path, drag, button), activation);

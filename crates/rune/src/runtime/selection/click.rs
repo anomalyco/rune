@@ -408,7 +408,7 @@ impl RuntimeCore {
         let jn = &self.tree.nodes[ji];
         let path = jn.path.clone();
         let d = self.down_drag(ji, x, y, clicks, touch);
-        let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link).activation(activation);
+        let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link).activation(activation).velocity(self.start_drag_velocity(touch));
         held.touch = touch;
         self.pointer.hold_press(held);
     }

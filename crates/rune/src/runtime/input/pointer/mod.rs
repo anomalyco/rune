@@ -7,6 +7,7 @@ mod cursor;
 mod drag;
 mod map;
 mod press;
+pub(in crate::runtime) mod velocity;
 mod wheel;
 
 /// How far (points, per axis) a click may travel and still pair into a double click.

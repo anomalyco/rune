@@ -20,6 +20,7 @@ pub(in crate::runtime) struct ActiveEdge {
     pub(in crate::runtime) origin: (f32, f32),
     pub(in crate::runtime) pos: (f32, f32),
     pub(in crate::runtime) last_drag: Drag,
+    pub(in crate::runtime) vel: Box<super::pointer::velocity::DragVelocity>,
     pub(in crate::runtime) handler: crate::el::DragFn,
 }
 
@@ -101,6 +102,7 @@ impl RuntimeCore {
         cancelled: bool,
         escaped: bool,
         press_mods: crate::Mods,
+        velocity: [f32; 2],
     ) -> Drag {
         let n = &self.tree.nodes[i];
         let r = n.target;
@@ -128,6 +130,7 @@ impl RuntimeCore {
             screen: self.screen_at(x, y),
             edge: Some(edge),
             press_mods,
+            velocity,
         }
     }
 
@@ -149,7 +152,11 @@ impl RuntimeCore {
                 let handler = handler.clone();
                 let path = self.tree.nodes[i].path.clone();
                 let press_mods = self.pointer.touch.down_mods;
-                let d = self.build_edge_drag(i, edge, Phase::Down, origin, pos, false, false, press_mods);
+                let runtime_now = self.input_clock();
+                let vel = self.pointer.touch.pending_edge_vel.take().unwrap_or_else(|| {
+                    Box::new(super::pointer::velocity::DragVelocity::new(self.pointer.touch.down_time, runtime_now, true))
+                });
+                let d = self.build_edge_drag(i, edge, Phase::Down, origin, pos, false, false, press_mods, [0.0; 2]);
                 self.pointer.touch.active_edge = Some(ActiveEdge {
                     node: id,
                     path: path.clone(),
@@ -157,6 +164,7 @@ impl RuntimeCore {
                     origin,
                     pos,
                     last_drag: d,
+                    vel,
                     handler,
                 });
                 self.frame.queue.push(Action::EdgeDrag(path, d));
@@ -170,7 +178,14 @@ impl RuntimeCore {
                     self.cancel_edge_drag();
                     return;
                 };
-                let d = self.build_edge_drag(i, edge, Phase::Move, origin, pos, false, false, press_mods);
+                let (event_time, runtime_now) = (self.pointer.touch.event_time, self.input_clock());
+                let velocity = if let Some(active) = self.pointer.touch.active_edge.as_mut() {
+                    active.vel.record(event_time, runtime_now, pos.0 - origin.0, pos.1 - origin.1);
+                    active.vel.velocity(event_time, runtime_now)
+                } else {
+                    [0.0; 2]
+                };
+                let d = self.build_edge_drag(i, edge, Phase::Move, origin, pos, false, false, press_mods, velocity);
                 if let Some(active) = self.pointer.touch.active_edge.as_mut() {
                     active.pos = pos;
                     active.last_drag = d;
@@ -178,12 +193,19 @@ impl RuntimeCore {
                 self.frame.queue.push(Action::EdgeDrag(path, d));
             }
             Phase::Up => {
-                let Some(active) = self.pointer.touch.active_edge.take() else { return };
+                let Some(mut active) = self.pointer.touch.active_edge.take() else { return };
                 let live = self.live_index(&active.path).filter(|&i| {
                     self.allowed(i) && self.tree.nodes[i].handlers.edge_drags.as_deref().is_some_and(|e| e.get(active.edge).is_some())
                 });
+                let velocity = if cancelled {
+                    [0.0; 2]
+                } else {
+                    let (event_time, runtime_now) = (self.pointer.touch.event_time, self.input_clock());
+                    active.vel.record(event_time, runtime_now, pos.0 - active.origin.0, pos.1 - active.origin.1);
+                    active.vel.velocity(event_time, runtime_now)
+                };
                 let d = match live {
-                    Some(i) => self.build_edge_drag(i, active.edge, Phase::Up, active.origin, pos, cancelled, false, active.last_drag.press_mods),
+                    Some(i) => self.build_edge_drag(i, active.edge, Phase::Up, active.origin, pos, cancelled, false, active.last_drag.press_mods, velocity),
                     None => {
                         let (dx, dy) = (pos.0 - active.origin.0, pos.1 - active.origin.1);
                         Drag {
@@ -196,6 +218,7 @@ impl RuntimeCore {
                             escaped: false,
                             window: [pos.0, pos.1],
                             screen: self.screen_at(pos.0, pos.1),
+                            velocity: [0.0; 2],
                             ..active.last_drag
                         }
                     }
@@ -230,7 +253,7 @@ impl RuntimeCore {
         let pos = active.pos;
         let d = match live {
             Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id) => {
-                self.build_edge_drag(i, active.edge, Phase::Up, active.origin, pos, true, escaped, active.last_drag.press_mods)
+                self.build_edge_drag(i, active.edge, Phase::Up, active.origin, pos, true, escaped, active.last_drag.press_mods, [0.0; 2])
             }
             _ => {
                 let (dx, dy) = (pos.0 - active.origin.0, pos.1 - active.origin.1);
@@ -244,6 +267,7 @@ impl RuntimeCore {
                     escaped,
                     window: [pos.0, pos.1],
                     screen: self.screen_at(pos.0, pos.1),
+                    velocity: [0.0; 2],
                     ..active.last_drag
                 }
             }
