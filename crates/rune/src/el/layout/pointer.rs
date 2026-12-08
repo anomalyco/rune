@@ -152,9 +152,10 @@ impl El {
     }
 
     /// Wheel, trackpad scroll, and canvas pinch/rotate hit-testing skips this element and falls
-    /// through to whatever lies beneath it (mirroring [`El::hover_passes_below`]), while pointer
-    /// clicks, extra mouse buttons, middle-click autoscroll, edge drags, and hover remain blocked
-    /// when this element takes hits (e.g. via [`El::hit`], [`El::on_press`], or [`El::on_hover`]).
+    /// through to whatever lies beneath it (mirroring [`El::hover_passes_below`]), while hover,
+    /// secondary/extra mouse buttons, middle-click autoscroll, and edge drags remain blocked for
+    /// hit elements (e.g. via [`El::hit`]), and primary clicks remain blocked when this element
+    /// takes primary input (e.g. via [`El::on_press`] or [`El::on_hover`]).
     ///
     /// Useful for floating toolbars, HUDs, inspector overlays, and non-dismissing backdrops that
     /// should stop clicks and hover without swallowing scrolling over whichever scroll viewport or

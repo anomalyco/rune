@@ -171,6 +171,7 @@ fn stacked_overlays_and_raised_anchored_layers_pass_wheel_until_blocking_layer()
     struct S {
         under_press: u32,
         top_press: u32,
+        popover_press: u32,
     }
 
     fn view(_: &S, _: &mut Cx<S>) -> El {
@@ -232,6 +233,7 @@ fn stacked_overlays_and_raised_anchored_layers_pass_wheel_until_blocking_layer()
                     .fill(Color::WHITE)
                     .anchored("anchor", Side::Bottom, Align::Start, 0.0)
                     .hit()
+                    .on_press(|s: &mut S| s.popover_press += 1)
                     .wheel_passes_below(),
             )
             // Non-opted-in sibling menu covering (160..240, 100..180): must still block wheel.
@@ -266,11 +268,12 @@ fn stacked_overlays_and_raised_anchored_layers_pass_wheel_until_blocking_layer()
     rt.frame(1.0 / 60.0);
     assert_eq!(scroll_offset(&rt, "list"), (50.0, 0.0));
 
-    // Over anchored popover with wheel_passes_below stacked over backdrop: scrolls, blocks clicks.
+    // Over anchored popover with wheel_passes_below stacked over backdrop: scrolls, takes clicks.
     rt.pointer_down(30.0, 130.0);
     rt.pointer_up(30.0, 130.0);
     rt.wheel(30.0, 130.0, -30.0);
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.popover_press, 1);
     assert_eq!(rt.state.under_press, 0);
     assert_eq!(scroll_offset(&rt, "list"), (80.0, 0.0));
 
@@ -315,7 +318,7 @@ fn canvas_wheel_magnify_and_rotate_pass_through_and_memo_toggle_updates() {
                     }),
             )
             .child(crate::memo("hud", passes, move || {
-                let mut hud = el().key("hud-box").absolute(0.0, 0.0).size(200.0, 200.0).hit();
+                let mut hud = el().absolute(0.0, 0.0).size(200.0, 200.0).hit();
                 if passes {
                     hud = hud.wheel_passes_below();
                 }
@@ -344,11 +347,13 @@ fn canvas_wheel_magnify_and_rotate_pass_through_and_memo_toggle_updates() {
     assert!((rt.state.magnify_delta - 0.75).abs() < 1e-4, "got {}", rt.state.magnify_delta);
     assert_eq!(rt.state.rotate_deg, 12.0);
 
-    // Toggle back off: gestures are blocked again immediately.
+    // Toggle back off: immediate hit queries block on the next frame, and a fresh unphased wheel
+    // gesture (past WHEEL_IDLE = 0.1 s so WheelLock releases canvas's owner latch) is blocked too.
     rt.update(|s, _| s.passes = false);
     rt.frame(1.0 / 60.0);
     assert!(!rt.core().has_magnify_or_rotate(50.0, 50.0));
     assert!(!rt.core_mut().pinch_wheel(50.0, 50.0, 100.0, None));
+    rt.frame(0.2);
     rt.wheel_event(WheelEvent::new(0.0, -30.0).at(50.0, 50.0));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.wheel_dy, -15.0);
