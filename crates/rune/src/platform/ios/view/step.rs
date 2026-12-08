@@ -19,18 +19,47 @@ use crate::platform::main_queue;
 #[cfg(feature = "accessibility")]
 use crate::platform::ios::accessibility::{self, PendingNotification};
 use crate::platform::ios::display_link::WakeSlot;
-use crate::platform::ios::files::{self, SecurityScopedGuard};
+use crate::platform::ios::files::{self, ActivePicker, SecurityScopedGuard};
 use crate::platform::ios::machine::{self, Effect, Event};
 use crate::platform::ios::pacing;
-use crate::platform::ios::picker::IosPickRequest;
+use crate::platform::ios::photos::{self, ActivePhotoPicker};
+use crate::platform::ios::picker::IosModalPick;
 use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
 
 use super::{ViewCell, ViewInner, cell_ptr, lifecycle, retain_live_view, selection, share, uiview};
 
+pub(super) enum ActiveModalPicker {
+    Document(ActivePicker),
+    Photos(ActivePhotoPicker),
+}
+
+impl ActiveModalPicker {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Document(p) => p.id,
+            Self::Photos(p) => p.id,
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        match self {
+            Self::Document(p) => p.is_pending(),
+            Self::Photos(p) => p.is_pending(),
+        }
+    }
+
+    fn dismiss_and_cleanup(self) {
+        match self {
+            Self::Document(p) => p.dismiss_and_cleanup(),
+            Self::Photos(p) => p.dismiss_and_cleanup(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct PendingModal {
-    pick: Option<(Arc<WakeSlot>, IosPickRequest)>,
+    pick: Option<(Arc<WakeSlot>, IosModalPick)>,
     share: Option<crate::share::Shown>,
 }
 
@@ -87,9 +116,18 @@ pub(in crate::platform::ios) unsafe fn step_view_retained(
     // Present any pending document picker or share sheet after releasing both `cell.pump` and
     // `cell.inner` so UIKit re-entrancy during modal presentation can never double-borrow or block.
     if let Some((slot, req)) = pending.pick {
-        let id = req.id;
-        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
-        match unsafe { files::present_picker(&**view, slot, req) } {
+        let id = req.id();
+        let presented = match req {
+            IosModalPick::Document(doc) => {
+                // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+                unsafe { files::present_picker(&**view, slot, doc) }.map(ActiveModalPicker::Document)
+            }
+            IosModalPick::Photos(photo) => {
+                // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+                unsafe { photos::present_photo_picker(&**view, slot, photo) }.map(ActiveModalPicker::Photos)
+            }
+        };
+        match presented {
             Ok(active) => {
                 if active.is_pending() {
                     // SAFETY: `cell` remains owned by `view` on the main thread.
@@ -140,7 +178,7 @@ pub(in crate::platform::ios) unsafe fn deliver_file_dialog_answer(
         let Some(inner) = guard.as_mut() else {
             return;
         };
-        if inner.active_picker.as_ref().is_some_and(|p| p.id == id) {
+        if inner.active_picker.as_ref().is_some_and(|p| p.id() == id) {
             inner.active_picker = None;
         }
         for scope in path_guards {

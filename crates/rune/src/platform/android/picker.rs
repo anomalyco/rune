@@ -76,6 +76,10 @@ const ERR_PATH_UNSUPPORTED: &str =
 /// Claims the next pending file dialog from `rt`, refusing path-based and folder dialogs and
 /// translating handle-based open/save dialogs into a [`PickRequest`].
 pub(crate) fn take_pick(rt: &mut RuntimeCore) -> PickStep {
+    if let Some((id, _)) = rt.take_photo_picker() {
+        rt.answer_file_dialog(id, Ok(DialogAnswer::Unsupported));
+        return PickStep::Refused;
+    }
     let Some((kind, _)) = rt.file_dialog() else {
         return PickStep::None;
     };

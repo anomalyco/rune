@@ -29,7 +29,7 @@ use super::keys::MappedKey;
 use super::lifecycle;
 
 
-use super::picker::{self, IosPickRequest};
+use super::picker::{self, IosModalPick};
 use super::text::session::{self as text_session, SessionSnapshot};
 
 #[inline]
@@ -100,7 +100,7 @@ pub(super) trait IosApp {
     fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
     #[cfg(feature = "accessibility")]
     fn send_escape(&mut self) -> bool;
-    fn take_file_dialog(&mut self) -> Option<IosPickRequest>;
+    fn take_file_dialog(&mut self) -> Option<IosModalPick>;
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown>;
@@ -635,9 +635,9 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         true
     }
 
-    fn take_file_dialog(&mut self) -> Option<IosPickRequest> {
+    fn take_file_dialog(&mut self) -> Option<IosModalPick> {
         let host = self.host.as_mut()?;
-        picker::take_pick(host.runtime_mut().core_mut())
+        picker::take_modal_pick(host.runtime_mut().core_mut())
     }
 
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome) {

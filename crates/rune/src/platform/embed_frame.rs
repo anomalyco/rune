@@ -280,7 +280,7 @@ pub(crate) fn flush_requests_with(rt: &mut RuntimeCore, app: &mut dyn AppDriver,
         rt.cancel_non_text_popups(app);
     }
     if !rt.host.file_dialogs {
-        rt.refuse_file_dialog("native file dialogs are unsupported in embedded views");
+        rt.refuse_file_dialog_unsupported("native file dialogs are unsupported in embedded views");
     }
     if !rt.host.share_sheets {
         rt.refuse_share("share sheets are unsupported in embedded views");

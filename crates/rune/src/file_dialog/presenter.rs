@@ -7,14 +7,14 @@ use std::task::{Context, Poll};
 
 use crate::runtime::Waker;
 
-use super::{DialogOutcome, FileDialogKind, FileDialogOptions};
+use super::{DialogAnswer, DialogOutcome, FileDialogKind, FileDialogOptions};
 #[cfg(not(feature = "native-file-dialog"))]
 use super::FileDialogError;
 #[cfg(all(
     feature = "native-file-dialog",
     not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
 ))]
-use super::{DialogAnswer, native, native_files, native_save};
+use super::{native, native_files, native_save};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 use super::portal_show_outcome;
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
@@ -74,6 +74,10 @@ impl Presenter {
         window: Option<&winit::window::Window>,
     ) -> bool {
         let Some(window) = window.filter(|_| self.showing.is_none()) else { return false };
+        if let Some((id, _)) = rt.take_photo_picker() {
+            rt.answer_file_dialog(id, Ok(DialogAnswer::Unsupported));
+            return true;
+        }
         let Some((id, kind, multiple, options)) = rt.take_file_dialog() else { return false };
         #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
         {
