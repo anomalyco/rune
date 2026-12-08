@@ -292,7 +292,7 @@ pub(super) fn prepare_window_render(
         } else if host.app.compositor_draws_own() && !host.app.compositor_partial_frames() {
             Some("compositor")
         } else {
-            None
+            gpu.whole_frames_reason()
         };
         // A compositor that opted in to partial frames: its `draw_with` takes what's armed, and
         // its effect slots, unchanged (`Frame::effects_unchanged`), don't stop the arming.
@@ -505,7 +505,8 @@ pub(super) fn submit_and_present_window(
         l.native.materials.present(draws, scale, || gpu.queue.present(frame));
     }
     #[cfg(target_os = "windows")]
-    if let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
+    if !gpu.forces_whole_frames()
+        && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
         // SAFETY: only names the rectangles the next present changed.
         && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() } {
         let mut buf = [windows::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 }; crate::render::MAX_RECTS];

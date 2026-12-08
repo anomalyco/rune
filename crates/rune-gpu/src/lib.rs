@@ -30,6 +30,7 @@ mod naga_override_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pick;
 pub mod power;
+pub mod present_policy;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
 pub mod springs;

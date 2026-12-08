@@ -233,11 +233,22 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_surface_setup_software<'w, T>(
         wanted: wgpu::Features,
+        make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
+        setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
+        Self::for_surface_setup_software_on(Self::instance_for(wanted), wanted, make_surface, setup)
+    }
+
+    /// Like [`Self::for_surface_setup_software`], on a caller-supplied `wgpu::Instance` (such as
+    /// `Gpu::wgpu_dx12_hwnd_instance` for Windows WARP plain-HWND swap chains).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_surface_setup_software_on<'w, T>(
+        instance: wgpu::Instance,
+        wanted: wgpu::Features,
         mut make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         mut setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
         use crate::gpu::fallback::Failure;
-        let instance = Self::instance_for(wanted);
         let surface = make_surface(&instance)
             .map_err(|message| SurfaceSetupError { kind: Failure::SurfaceCreate, message })?;
         gpu_events::starting();
@@ -706,7 +717,11 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     fn log_surface_gpu(gpu: &Gpu) {
         if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") {
-            eprintln!("rune: a surface draws with {}", crate::gpu::backend::describe(&gpu.device));
+            let label = crate::gpu::backend::describe(&gpu.device);
+            match gpu.whole_frames_reason() {
+                Some(reason) => eprintln!("rune: a surface draws with {label} (whole frames: {reason})"),
+                None => eprintln!("rune: a surface draws with {label}"),
+            }
         }
     }
 

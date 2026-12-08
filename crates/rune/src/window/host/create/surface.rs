@@ -105,15 +105,31 @@ impl Host {
                 setup_surface,
             )
             .map_err(|e| ReattachError::other(format_window_setup_error(e)))?,
-            crate::gpu::fallback::GpuMode::Software => Gpu::for_surface_setup_software(
-                features,
-                make_surface,
-                setup_surface,
-            )
-            .map_err(|e| ReattachError {
-                no_software: e.kind == crate::gpu::fallback::Failure::SurfaceUnsupported,
-                message: format_window_setup_error(e),
-            })?,
+            crate::gpu::fallback::GpuMode::Software => {
+                #[cfg(target_os = "windows")]
+                let software = if visual.is_none()
+                    && !transparent
+                    && handover::should_prefer_warp_hwnd_handover(
+                        Gpu::env_fallback_policy(),
+                        wgpu::Dx12SwapchainKind::from_env(),
+                    )
+                {
+                    Gpu::for_surface_setup_software_on(
+                        Gpu::wgpu_dx12_hwnd_instance(),
+                        features,
+                        make_surface,
+                        setup_surface,
+                    )
+                } else {
+                    Gpu::for_surface_setup_software(features, make_surface, setup_surface)
+                };
+                #[cfg(not(target_os = "windows"))]
+                let software = Gpu::for_surface_setup_software(features, make_surface, setup_surface);
+                software.map_err(|e| ReattachError {
+                    no_software: e.kind == crate::gpu::fallback::Failure::SurfaceUnsupported,
+                    message: format_window_setup_error(e),
+                })?
+            }
         };
         self.meter.configured();
         let gpu = Arc::new(gpu);

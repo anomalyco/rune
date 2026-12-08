@@ -570,3 +570,58 @@ fn count_drift_uses_dib_dimensions_when_smaller_or_larger_than_readback() {
     assert_eq!(drift_large.differ, 0);
     assert_eq!(drift_large.max, 0);
 }
+
+#[test]
+fn warp_hwnd_handover_policy_skips_dcomp_only_for_automatic_warp_without_visual_override() {
+    use super::{
+        should_prefer_warp_hwnd_handover, should_retry_warp_on_hwnd,
+        should_start_warp_hwnd_directly,
+    };
+    use crate::gpu::fallback::Policy;
+    use wgpu::{AdapterInfo, Backend, DeviceType, Dx12SwapchainKind};
+
+    // Automatic selection prefers HWND for WARP unless WGPU_DX12_PRESENTATION_SYSTEM=visual.
+    assert!(should_prefer_warp_hwnd_handover(Policy::Automatic, None));
+    assert!(should_prefer_warp_hwnd_handover(Policy::Automatic, Some(Dx12SwapchainKind::DxgiFromHwnd)));
+    assert!(!should_prefer_warp_hwnd_handover(Policy::Automatic, Some(Dx12SwapchainKind::DxgiFromVisual)));
+
+    // Pinned adapter (WGPU_ADAPTER_NAME) never triggers automatic WARP HWND swap.
+    assert!(!should_prefer_warp_hwnd_handover(Policy::Pinned, None));
+    assert!(!should_prefer_warp_hwnd_handover(Policy::Pinned, Some(Dx12SwapchainKind::DxgiFromHwnd)));
+    assert!(!should_prefer_warp_hwnd_handover(Policy::Pinned, Some(Dx12SwapchainKind::DxgiFromVisual)));
+
+    // Direct HWND start applies only when escalating out of SoftwareDeferred on DxgiFromVisual.
+    assert!(should_start_warp_hwnd_directly(true, Dx12SwapchainKind::DxgiFromVisual, Policy::Automatic, None));
+    assert!(!should_start_warp_hwnd_directly(false, Dx12SwapchainKind::DxgiFromVisual, Policy::Automatic, None));
+    assert!(!should_start_warp_hwnd_directly(true, Dx12SwapchainKind::DxgiFromHwnd, Policy::Automatic, Some(Dx12SwapchainKind::DxgiFromHwnd)));
+    assert!(!should_start_warp_hwnd_directly(true, Dx12SwapchainKind::DxgiFromVisual, Policy::Automatic, Some(Dx12SwapchainKind::DxgiFromVisual)));
+    assert!(!should_start_warp_hwnd_directly(true, Dx12SwapchainKind::DxgiFromVisual, Policy::Pinned, None));
+
+    let warp = AdapterInfo {
+        name: "Microsoft Basic Render Driver".into(),
+        vendor: 0x1414,
+        device: 0x008C,
+        driver: "10.0.19041.3636".into(),
+        ..AdapterInfo::new(DeviceType::Cpu, Backend::Dx12)
+    };
+    assert!(should_retry_warp_on_hwnd(true, true, &warp));
+    assert!(!should_retry_warp_on_hwnd(false, true, &warp));
+    assert!(!should_retry_warp_on_hwnd(true, false, &warp));
+
+    // Modern Intel Xe/Arc, NVIDIA, AMD, and Intel Haswell hardware GPUs stay on DirectComposition.
+    for (vendor, device, name, driver) in [
+        (0x8086, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        (0x8086, 0x0412, "Intel(R) HD Graphics 4600", "20.19.15.5126"),
+        (0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", "32.0.15.6636"),
+        (0x1002, 0x744C, "AMD Radeon RX 7900 XTX", "32.0.11037.4004"),
+    ] {
+        let hw = AdapterInfo {
+            name: name.into(),
+            vendor,
+            device,
+            driver: driver.into(),
+            ..AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Dx12)
+        };
+        assert!(!should_retry_warp_on_hwnd(true, true, &hw), "{name} must keep DirectComposition");
+    }
+}

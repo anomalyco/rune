@@ -138,6 +138,47 @@ pub(crate) const fn should_defer_prepared_adapter(
     defer_software && matches!(device_type, wgpu::DeviceType::Cpu)
 }
 
+/// Whether an automatic Windows `Cpu -> Gpu` handover (or opaque `Software` reattach without a
+/// committed DirectComposition visual) should use a plain HWND swap chain (`DxgiFromHwnd`) when
+/// resolving to software WARP instead of DirectComposition (`DxgiFromVisual`).
+///
+/// Only applies under `Policy::Automatic` (leaving `WGPU_ADAPTER_NAME`-pinned adapters and
+/// `pick_software`'s refusal under `Policy::Pinned` unchanged) and honors an explicit
+/// `WGPU_DX12_PRESENTATION_SYSTEM=visual` override.
+pub(crate) const fn should_prefer_warp_hwnd_handover(
+    policy: Policy,
+    env_override: Option<wgpu::Dx12SwapchainKind>,
+) -> bool {
+    matches!(policy, Policy::Automatic)
+        && rune_gpu::present_policy::warp_handover_prefers_hwnd(env_override)
+}
+
+/// Whether `prepare` should start directly on `Gpu::wgpu_dx12_hwnd_instance()` without opening an
+/// uncommitted DirectComposition `Handover` (mid-session escalation from `SoftwareDeferred`).
+pub(crate) const fn should_start_warp_hwnd_directly(
+    from_software_deferred: bool,
+    swapchain_kind: wgpu::Dx12SwapchainKind,
+    policy: Policy,
+    env_override: Option<wgpu::Dx12SwapchainKind>,
+) -> bool {
+    from_software_deferred
+        && matches!(swapchain_kind, wgpu::Dx12SwapchainKind::DxgiFromVisual)
+        && should_prefer_warp_hwnd_handover(policy, env_override)
+}
+
+/// Whether `prepare` (having opened an uncommitted DirectComposition `Handover`) should drop the
+/// visual before configuring a swap chain and rebuild on a plain HWND swap chain because the
+/// selected adapter is DX12 WARP.
+pub(crate) fn should_retry_warp_on_hwnd(
+    has_dcomp_handover: bool,
+    prefer_warp_hwnd: bool,
+    info: &wgpu::AdapterInfo,
+) -> bool {
+    has_dcomp_handover
+        && prefer_warp_hwnd
+        && rune_gpu::present_policy::is_dx12_warp(info)
+}
+
 /// Whether `gpu_ready` should defer attaching an already-built GPU while the view animates.
 /// Handovers started or escalated by `NeedsGpu` (`urgent == true`) bypass `QUIET_WAIT` (0 ms).
 pub(crate) fn should_defer_quiet_wait(

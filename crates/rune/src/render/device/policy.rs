@@ -241,6 +241,71 @@ pub(crate) fn reopen_prewarm() {
     prewarm::reopen();
 }
 
+impl super::Gpu {
+    /// Why this adapter requires whole-frame rendering and presentation (skipping partial-damage
+    /// redraws and DX12 `Present1` `pDirtyRects`), or `None` when partial presentation is safe.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn whole_frames_reason(&self) -> Option<&'static str> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.whole_frames_reason
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    /// Whether this adapter forces whole-frame rendering and presentation.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn forces_whole_frames(&self) -> bool {
+        self.whole_frames_reason().is_some()
+    }
+
+    /// Cached DX12 `wgpu::Instance` configured with `Dx12SwapchainKind::DxgiFromHwnd`, used on
+    /// Windows when automatic `Cpu -> Gpu` handover (or opaque `Software` reattach) lands on WARP.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn wgpu_dx12_hwnd_instance() -> wgpu::Instance {
+        let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+        static MADE: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> =
+            std::sync::Mutex::new(Vec::new());
+        let backends = Self::default_backends();
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::gpu::health::cached_instance(
+            &mut made,
+            backends,
+            false,
+            crate::gpu::health::instance_is_current,
+            || {
+                let mut desc = Self::instance_descriptor(backends, false);
+                desc.backend_options.dx12.presentation_system =
+                    wgpu::Dx12SwapchainKind::DxgiFromHwnd;
+                (wgpu::Instance::new(desc), false)
+            },
+        )
+    }
+
+    /// Whether `self.instance` borrows the same DX12 `IDXGIFactory4` instance as `other`.
+    #[cfg(target_os = "windows")]
+    #[allow(unsafe_code)]
+    pub(crate) fn shares_dx12_instance(&self, other: &wgpu::Instance) -> bool {
+        use windows::core::Interface;
+        // SAFETY: borrows wgpu's DX12 HAL instance only to read its `IDXGIFactory4` pointer.
+        let a = unsafe { self.instance.as_hal::<wgpu::hal::api::Dx12>() }.map(|hal| {
+            // SAFETY: `hal` is a live DX12 instance borrowed for the duration of this closure.
+            unsafe { hal.raw_factory4() }.as_raw()
+        });
+        // SAFETY: borrows `other`'s DX12 HAL instance only to read its `IDXGIFactory4` pointer.
+        let b = unsafe { other.as_hal::<wgpu::hal::api::Dx12>() }.map(|hal| {
+            // SAFETY: `hal` is a live DX12 instance borrowed for the duration of this closure.
+            unsafe { hal.raw_factory4() }.as_raw()
+        });
+        matches!((a, b), (Some(pa), Some(pb)) if pa == pb)
+    }
+}
+
 #[cfg(test)]
 #[path = "experimental_tests.rs"]
 mod experimental_tests;
