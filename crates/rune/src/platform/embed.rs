@@ -70,6 +70,10 @@ pub(crate) unsafe fn android_gpu_and_surface(
 
 /// Warms the shared Metal device and compiles the default `Bgra8Unorm` uber pipeline on a
 /// background thread so the first embedded `LayerHost` opens without shader-compile latency.
+///
+/// Safe and cheap to call multiple times (only the first call starts background work). On iOS,
+/// `App::run` calls this automatically before `UIApplicationMain` unless skipped by
+/// `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or `App::with_gpu`.
 #[cfg(target_vendor = "apple")]
 pub fn prewarm() {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -86,7 +90,10 @@ pub fn prewarm() {
 /// renderer on a background thread so the first Android page or embedded `LayerHost` avoids
 /// cold pipeline-compile latency when its `ANativeWindow` arrives.
 ///
-/// Safe to call multiple times (only the first call starts background work) and panic-safe.
+/// Safe and cheap to call multiple times (only the first call starts background work) and
+/// panic-safe. `App::run` and `run_windows` call this automatically inside `nativeInit` (after
+/// Android's cache directory is captured) unless skipped by `CpuFirst::Only` /
+/// `RUNE_CPU_FIRST=only` or `App::with_gpu`.
 #[cfg(target_os = "android")]
 pub fn prewarm() {
     crate::platform::android::prewarm::start();

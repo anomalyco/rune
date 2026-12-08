@@ -124,6 +124,11 @@ impl AnyWindowSpec {
     }
 
     #[cfg(any(target_os = "android", test))]
+    pub(crate) fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool {
+        self.0.wants_mobile_prewarm(env_cpu_first)
+    }
+
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn into_android_page(self) -> crate::platform::android::stack::PageEntry {
         self.0.into_android_page()
     }
@@ -161,6 +166,8 @@ trait ErasedWindow {
     fn has_dev_state(&self) -> bool;
     #[cfg(not(target_arch = "wasm32"))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
+    #[cfg(any(target_os = "android", test))]
+    fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool;
     #[cfg(any(target_os = "android", test))]
     fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry;
     #[cfg(target_arch = "wasm32")]
@@ -229,6 +236,14 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         let inherited = secondary_args(self.secondary, &self.spec.key, inherited);
         crate::window::start(self.spec, self.handle, !self.secondary, inherited, cx)
+    }
+    #[cfg(any(target_os = "android", test))]
+    fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool {
+        self.spec
+            .app
+            .cpu_first
+            .resolve(env_cpu_first)
+            .mobile_auto_prewarm(self.spec.app.gpu.is_some())
     }
     #[cfg(any(target_os = "android", test))]
     fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry {
@@ -307,6 +322,10 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         let inherited = secondary_args(true, &self.spec.key, inherited);
         crate::window::start_shared(self.spec, self.shared_state, self.handle, inherited, cx)
+    }
+    #[cfg(any(target_os = "android", test))]
+    fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool {
+        crate::CpuFirst::Auto.resolve(env_cpu_first).mobile_auto_prewarm(false)
     }
     #[cfg(any(target_os = "android", test))]
     fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry {

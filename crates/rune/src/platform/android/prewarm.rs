@@ -1,12 +1,16 @@
 //! Background GPU and default-format `Renderer` prewarm state machine for Android
 //! (`platform::embed::prewarm()`).
 //!
-//! Apps call [`crate::platform::embed::prewarm`] ahead of `surfaceCreated` (mirroring Apple's
-//! `embed::prewarm()`). A single background worker creates a surfaceless shared `Gpu` (reusing
-//! `ANDROID_SHARED_GPU` if the UI thread already created one) and builds the default
-//! `Rgba8Unorm` [`WarmRenderer`](crate::render::warmup::WarmRenderer).
+//! `App::run` and `run_windows` start [`crate::platform::embed::prewarm`] automatically inside
+//! `nativeInit` (after `capture_cache_dir_from_view` captures Android's cache directory and unless
+//! skipped by `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or `App::with_gpu`), and apps may still
+//! call it earlier ahead of `surfaceCreated` (mirroring Apple's `embed::prewarm()`). A single
+//! background worker creates a surfaceless shared `Gpu` (reusing `ANDROID_SHARED_GPU` if the UI
+//! thread already created one) and builds the default `Rgba8Unorm`
+//! [`WarmRenderer`](crate::render::warmup::WarmRenderer).
 //!
-//! - **Idempotent:** repeated calls to `begin_start` / `prewarm()` spawn at most one worker.
+//! - **Idempotent:** repeated calls to `begin_start` / `prewarm()` hit a lock-free atomic fast
+//!   path and spawn at most one worker.
 //! - **Zero deadlock:** [`PrewarmSlot`] never holds its mutex across GPU/renderer creation or
 //!   while dropping `G`/`R` values, so wgpu drop callbacks cannot invert locks.
 //! - **Panic-safe:** the worker catches unwinds and carries an RAII drop guard that transitions
@@ -15,11 +19,32 @@
 //!   only when `target_format == DEFAULT_FORMAT` and the `Gpu` identity matches; any format or
 //!   device mismatch cancels immediately without blocking and drops the late result when done.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// Default render target format on Android (`Rgba8UnormSrgb` swapchain with default
 /// `srgb_blend = true` -> `Rgba8Unorm` blend target).
 pub(crate) const DEFAULT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Whether Android `App::run` should start `embed::prewarm()` before `surfaceCreated`.
+pub(crate) fn should_auto_prewarm(
+    cpu_first: crate::CpuFirst,
+    env_cpu_first: Option<&str>,
+    has_gpu: bool,
+) -> bool {
+    cpu_first.resolve(env_cpu_first).mobile_auto_prewarm(has_gpu)
+}
+
+/// Whether Android `run_windows` should start `embed::prewarm()` for `specs`.
+///
+/// Returns `true` when at least one initial window permits automatic GPU prewarm (not
+/// `CpuFirst::Only` after `RUNE_CPU_FIRST` override and without a caller-supplied `App::with_gpu`).
+pub(crate) fn should_auto_prewarm_specs(
+    specs: &[crate::windows::AnyWindowSpec],
+    env_cpu_first: Option<&str>,
+) -> bool {
+    specs.iter().any(|spec| spec.wants_mobile_prewarm(env_cpu_first))
+}
 
 enum GpuStage {
     Idle,
@@ -43,6 +68,7 @@ struct PrewarmState<G, R> {
 
 /// Thread-safe, one-shot two-stage prewarm slot (`Gpu` -> `WarmRenderer`).
 pub(crate) struct PrewarmSlot<G, R> {
+    started: AtomicBool,
     state: Mutex<PrewarmState<G, R>>,
     cvar: Condvar,
 }
@@ -50,6 +76,7 @@ pub(crate) struct PrewarmSlot<G, R> {
 impl<G, R> PrewarmSlot<G, R> {
     pub(crate) const fn new() -> Self {
         Self {
+            started: AtomicBool::new(false),
             state: Mutex::new(PrewarmState {
                 gpu: GpuStage::Idle,
                 renderer: RendererStage::Idle,
@@ -59,13 +86,19 @@ impl<G, R> PrewarmSlot<G, R> {
         }
     }
 
-    /// Transitions the slot from `Idle` to `Building` once. Subsequent calls return `false`.
+    /// Transitions the slot from `Idle` to `Building` once. Subsequent calls return `false`
+    /// via a lock-free atomic check so repeat `embed::prewarm()` calls are near-free.
     pub(crate) fn begin_start(&self) -> bool {
+        if self.started.load(Ordering::Acquire) {
+            return false;
+        }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(s.gpu, GpuStage::Idle) || s.cancelled {
+            self.started.store(true, Ordering::Release);
             return false;
         }
         s.gpu = GpuStage::Building;
+        self.started.store(true, Ordering::Release);
         true
     }
 
@@ -216,6 +249,7 @@ impl<G, R> PrewarmSlot<G, R> {
                         s = self.cvar.wait(s).unwrap_or_else(|e| e.into_inner());
                     } else {
                         s.cancelled = true;
+                        self.started.store(true, Ordering::Release);
                         let prev = std::mem::replace(&mut s.renderer, RendererStage::Done);
                         self.cvar.notify_all();
                         drop(s);
@@ -229,6 +263,7 @@ impl<G, R> PrewarmSlot<G, R> {
                             s = self.cvar.wait(s).unwrap_or_else(|e| e.into_inner());
                         } else {
                             s.cancelled = true;
+                            self.started.store(true, Ordering::Release);
                             s.renderer = RendererStage::Done;
                             self.cvar.notify_all();
                             return None;
@@ -248,6 +283,7 @@ impl<G, R> PrewarmSlot<G, R> {
         let dropped_renderer = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.cancelled = true;
+            self.started.store(true, Ordering::Release);
             if matches!(s.gpu, GpuStage::Ready) {
                 s.gpu = GpuStage::Failed;
             }

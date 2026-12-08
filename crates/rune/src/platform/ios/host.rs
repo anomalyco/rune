@@ -61,6 +61,15 @@ pub(super) fn should_assign_default_scene_delegate(
     !has_delegate_class && role == Some(APP_WINDOW_SCENE_ROLE)
 }
 
+/// Whether iOS `App::run` should start `embed::prewarm()` before launching `UIApplicationMain`.
+pub(super) fn should_auto_prewarm(
+    cpu_first: crate::CpuFirst,
+    env_cpu_first: Option<&str>,
+    has_gpu: bool,
+) -> bool {
+    cpu_first.resolve(env_cpu_first).mobile_auto_prewarm(has_gpu)
+}
+
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod native {
@@ -610,9 +619,20 @@ mod native {
     }
 
     /// Starts UIKit's `UIApplicationMain` event loop hosting `app` in a full-screen `RuneView`.
+    ///
+    /// Starts `embed::prewarm()` before `BoxedApp::new` (`init`) and `UIApplicationMain` unless
+    /// opted out via `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or a caller-supplied `App::with_gpu`.
     pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
         if MainThreadMarker::new().is_none() {
             return Err("rune: iOS apps must call rune::run / App::run on the main thread".into());
+        }
+        let env_cpu_first = crate::env::var("RUNE_CPU_FIRST");
+        if super::should_auto_prewarm(
+            app.cpu_first,
+            env_cpu_first.as_deref(),
+            app.gpu.is_some(),
+        ) {
+            crate::platform::embed::prewarm();
         }
         crate::open_url::incoming::prepare();
         crate::app::remote_notification::prepare();

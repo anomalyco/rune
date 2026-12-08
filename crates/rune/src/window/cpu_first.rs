@@ -248,6 +248,17 @@ impl CpuFirst {
         reason.is_degradable()
     }
 
+    /// Whether `App::run` / `run_windows` on Android and iOS should automatically start
+    /// `embed::prewarm()` before the native surface arrives.
+    ///
+    /// Returns `true` under `CpuFirst::Auto` (the default) and `CpuFirst::Off` when the app did
+    /// not supply its own GPU (`App::with_gpu`), and `false` under `CpuFirst::Only` (or
+    /// `RUNE_CPU_FIRST=only`) or when `has_gpu` is `true` so speculative GPU work is skipped.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) const fn mobile_auto_prewarm(self, has_gpu: bool) -> bool {
+        !has_gpu && !matches!(self, Self::Only)
+    }
+
     /// Resolves how a web page's frames start from this effective mode and page layout flags.
     ///
     /// Document and inline embedded canvases always start on the GPU; full-window apps follow
