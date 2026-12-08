@@ -5,8 +5,14 @@
 #![allow(unsafe_code)]
 
 mod transparency;
+#[cfg(any(test, target_os = "windows"))]
+mod windows_dark;
 
 pub(crate) use transparency::reduced_transparency_preset;
+#[cfg(target_os = "windows")]
+pub(crate) use windows_dark::{follow as follow_windows_dark, on_setting_change as on_windows_setting_change};
+#[cfg(test)]
+pub(crate) use windows_dark::{WindowsSystemDarkCache, apps_use_light_theme_is_dark};
 #[cfg(any(test, target_os = "android"))]
 pub(crate) use transparency::android_cross_window_blur_is_reduced;
 #[cfg(target_os = "android")]
@@ -783,46 +789,37 @@ pub(crate) fn dark() -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn dark() -> Option<bool> { Some(crate::platform::macos::appearance::system_dark()) }
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_arch = "wasm32")))]
+#[cfg(target_os = "windows")]
+pub(crate) fn dark() -> Option<bool> { windows_dark::current() }
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows", target_arch = "wasm32")))]
 pub(crate) fn dark() -> Option<bool> { None }
 
-/// Re-samples the OS light/dark preference on macOS (`AppleInterfaceStyle`), or returns [`dark`].
+/// Re-samples the OS light/dark preference on macOS/Windows, or returns [`dark`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reread_dark() -> Option<bool> {
-    #[cfg(target_os = "macos")]
-    { Some(crate::platform::macos::appearance::reread_system_dark()) }
-    #[cfg(not(target_os = "macos"))]
-    { dark() }
+    #[cfg(target_os = "macos")] { Some(crate::platform::macos::appearance::reread_system_dark()) }
+    #[cfg(target_os = "windows")] { windows_dark::reread() }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))] { dark() }
 }
 
-/// Resolves the Linux desktop's dark preference from an optional `--theme` override and the
-/// sampled portal/fallback preference, defaulting to dark (`true`) when unknown.
+/// Resolves Linux's dark preference from `--theme` and the sampled portal/fallback value.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn resolve_linux_dark(theme_arg: Option<&str>, desktop_dark: Option<bool>) -> bool {
     crate::window::resolve_window_dark(theme_arg, desktop_dark, None)
 }
-
 #[cfg(target_os = "linux")]
-pub(crate) fn resolved_linux_dark(theme_arg: Option<&str>) -> bool {
-    resolve_linux_dark(theme_arg, dark())
-}
+pub(crate) fn resolved_linux_dark(theme_arg: Option<&str>) -> bool { resolve_linux_dark(theme_arg, dark()) }
 
-/// [`dark`] for platforms whose OS appearance Rune tracks independently of `Window::theme`
-/// (Linux CSD/X11, and macOS where `Window::theme` echoes `NSWindow`/`NSApplication` overrides).
+/// [`dark`] for platforms tracked independently of `Window::theme` (Linux, macOS, Windows).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn desktop_dark(window: &winit::window::Window) -> Option<bool> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let _ = window;
-        dark()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    { dark().filter(|_| window.theme().is_none()) }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))] { let _ = window; dark() }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))] { dark().filter(|_| window.theme().is_none()) }
 }
 
 /// A new window's appearance: `--theme` when given, else the platform's OS theme ([`dark`] on
-/// Linux and macOS, decoupled from `ColorScheme` overrides; `Window::theme` on Windows), else dark.
+/// Linux, macOS, and Windows, decoupled from `ColorScheme` overrides; falling back to
+/// `Window::theme` when unavailable), else dark.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme: Option<&str>) -> bool {
     #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -831,6 +828,8 @@ pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme:
     follow_fallback(window);
     #[cfg(target_os = "macos")]
     crate::platform::macos::appearance::follow_system_dark(window);
+    #[cfg(target_os = "windows")]
+    windows_dark::follow(window);
     crate::platform::text_scale::follow(window);
     crate::platform::accent::follow(window);
     crate::platform::scroll_bars::follow(window);
@@ -838,7 +837,9 @@ pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme:
     { resolved_linux_dark(theme) }
     #[cfg(target_os = "macos")]
     { crate::window::resolve_window_dark(theme, Some(crate::platform::macos::appearance::reread_system_dark()), None) }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    { crate::window::resolve_window_dark(theme, windows_dark::reread(), window.theme()) }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     { crate::window::resolve_window_dark(theme, desktop_dark(window), window.theme()) }
 }
 

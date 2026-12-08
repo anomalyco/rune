@@ -631,3 +631,150 @@ fn macos_per_window_and_app_color_scheme_overrides_never_corrupt_cx_system_dark(
         assert_eq!(rt.surface_dark(), !initial_os_dark);
     }
 }
+
+#[test]
+fn windows_restart_with_explicit_color_scheme_preserves_os_system_dark_and_follows_flips() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::platform::preferences::{WindowsSystemDarkCache, apps_use_light_theme_is_dark};
+
+    for (initial_dword, initial_os_dark, launch_scheme) in [
+        (0u32, true, ColorScheme::Light),
+        (1u32, false, ColorScheme::Dark),
+    ] {
+        let cache = WindowsSystemDarkCache::new();
+        let sampled = apps_use_light_theme_is_dark(Some(initial_dword));
+        assert_eq!(sampled, Some(initial_os_dark));
+        assert_eq!(cache.refresh(sampled), (Some(initial_os_dark), false));
+
+        // On Windows restart with an explicit ColorScheme, winit initializes Window::theme() to
+        // that override; authoritative AppsUseLightTheme prevents poisoning env.system_dark.
+        let winit_reported = window_theme_for_platform(
+            launch_scheme,
+            ColorScheme::System,
+            ThemePlatform::Windows,
+        );
+        assert_eq!(winit_reported, launch_scheme.winit_theme());
+        let init_dark = resolve_window_dark(
+            None,
+            cache.get_or_init(|| unreachable!()),
+            winit_reported,
+        );
+        assert_eq!(init_dark, initial_os_dark);
+
+        // Absent registry key falls back cleanly to Window::theme().
+        assert_eq!(
+            resolve_window_dark(None, apps_use_light_theme_is_dark(None), winit_reported),
+            launch_scheme == ColorScheme::Dark,
+        );
+
+        let seen_dark = Rc::new(Cell::new(init_dark));
+        let mut rt = crate::Runtime::new(
+            (launch_scheme, seen_dark.clone()),
+            |s: &(ColorScheme, Rc<Cell<bool>>), cx| {
+                s.1.set(cx.system_dark());
+                crate::el().size(100.0, 24.0)
+            },
+            (160.0, 80.0),
+            crate::Env::new(init_dark, 1.0),
+        );
+        rt.core_mut().host.set_color_scheme(launch_scheme);
+        rt.frame(0.0);
+        assert_eq!(seen_dark.get(), initial_os_dark);
+        assert_eq!(rt.surface_dark(), launch_scheme == ColorScheme::Dark);
+
+        // Switching to System immediately adopts the live OS dark mode (never stuck on launch override).
+        assert_eq!(
+            window_theme_for_platform(ColorScheme::System, ColorScheme::System, ThemePlatform::Windows),
+            None,
+        );
+        rt.update(|s, tx| {
+            s.0 = ColorScheme::System;
+            tx.set_color_scheme(ColorScheme::System);
+        });
+        rt.frame(0.016);
+        assert_eq!(seen_dark.get(), initial_os_dark);
+        assert_eq!(rt.surface_dark(), initial_os_dark);
+
+        // Subsequent OS flip while in System updates both cache and runtime via ThemeChanged.
+        let flipped_dword = if initial_dword == 0 { 1 } else { 0 };
+        let flipped_os = apps_use_light_theme_is_dark(Some(flipped_dword));
+        assert_eq!(cache.refresh(flipped_os), (Some(!initial_os_dark), true));
+        let event_theme = if !initial_os_dark { Theme::Dark } else { Theme::Light };
+        rt.set_system_dark(resolve_theme_changed_dark(flipped_os, event_theme));
+        rt.frame(0.032);
+        assert_eq!(seen_dark.get(), !initial_os_dark);
+        assert_eq!(rt.surface_dark(), !initial_os_dark);
+
+        // Re-applying an explicit override and flipping the OS back keeps surface_dark pinned
+        // while Cx::system_dark() updates live and switching back to System restores it.
+        rt.update(|s, tx| {
+            s.0 = launch_scheme;
+            tx.set_color_scheme(launch_scheme);
+        });
+        rt.frame(0.048);
+        assert_eq!(rt.surface_dark(), launch_scheme == ColorScheme::Dark);
+
+        let restored_os = apps_use_light_theme_is_dark(Some(initial_dword));
+        assert_eq!(cache.refresh(restored_os), (Some(initial_os_dark), true));
+        rt.set_system_dark(resolve_theme_changed_dark(restored_os, event_theme));
+        rt.frame(0.064);
+        assert_eq!(seen_dark.get(), initial_os_dark);
+        assert_eq!(rt.surface_dark(), launch_scheme == ColorScheme::Dark);
+
+        rt.update(|s, tx| {
+            s.0 = ColorScheme::System;
+            tx.set_color_scheme(ColorScheme::System);
+        });
+        rt.frame(0.080);
+        assert_eq!(seen_dark.get(), initial_os_dark);
+        assert_eq!(rt.surface_dark(), initial_os_dark);
+    }
+}
+
+#[test]
+fn vendored_winit_windows_set_theme_updates_preferred_and_current_theme_and_patch_matches() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let window_rs = std::fs::read_to_string(
+        manifest.join("../../vendor/winit/src/platform_impl/windows/window.rs"),
+    )
+    .expect("read vendor/winit windows/window.rs");
+
+    let start = window_rs
+        .find("pub fn set_theme(&self, theme: Option<Theme>)")
+        .expect("find Windows Window::set_theme");
+    let body = &window_rs[start..window_rs.len().min(start + 500)];
+    let try_pos = body
+        .find("let current_theme = try_theme(self.window, theme);")
+        .expect("set_theme must call try_theme outside window_state_lock()");
+    let lock_pos = body
+        .find("let mut window_state = self.window_state_lock();")
+        .expect("set_theme must acquire window_state_lock() after try_theme");
+    assert!(
+        try_pos < lock_pos,
+        "try_theme must run before acquiring window_state_lock() to avoid re-entrant deadlock",
+    );
+    assert!(
+        body.contains("window_state.preferred_theme = theme;"),
+        "set_theme must update preferred_theme so WM_SETTINGCHANGE resumes after set_theme(None)",
+    );
+    assert!(
+        body.contains("window_state.current_theme = current_theme;"),
+        "set_theme must update current_theme so Window::theme() and ThemeChanged stay accurate",
+    );
+
+    let patch = std::fs::read_to_string(manifest.join("../../vendor/winit.patch"))
+        .expect("read vendor/winit.patch");
+    for needle in [
+        "+        let current_theme = try_theme(self.window, theme);",
+        "+        let mut window_state = self.window_state_lock();",
+        "+        window_state.preferred_theme = theme;",
+        "+        window_state.current_theme = current_theme;",
+    ] {
+        assert!(
+            patch.contains(needle),
+            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves the fix",
+        );
+    }
+}

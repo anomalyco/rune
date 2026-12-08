@@ -239,8 +239,8 @@ impl MacSystemDarkCache {
 }
 
 /// Resolves a window's initial `system_dark` value from `--theme`, an authoritative OS
-/// appearance reading (used on Linux and macOS so `ColorScheme` overrides never mask the OS
-/// preference), and winit's `Window::theme` fallback (Windows), defaulting to dark (`true`).
+/// appearance reading (used on Linux, macOS, and Windows so `ColorScheme` overrides never mask
+/// the OS preference), and winit's `Window::theme` fallback when unavailable, defaulting to dark (`true`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resolve_window_dark(
     theme_arg: Option<&str>,
@@ -255,9 +255,9 @@ pub(crate) fn resolve_window_dark(
 }
 
 /// Resolves `system_dark` when winit emits `WindowEvent::ThemeChanged(event_theme)`.
-/// When the platform provides an authoritative `os_dark` reading (macOS `AppleInterfaceStyle`),
-/// it takes precedence over `event_theme` so app/window `ColorScheme` overrides that fire
-/// AppKit KVO never overwrite `Cx::system_dark()`.
+/// When the platform provides an authoritative `os_dark` reading (macOS `AppleInterfaceStyle`
+/// or Windows `AppsUseLightTheme`), it takes precedence over `event_theme` so app/window
+/// `ColorScheme` overrides never overwrite `Cx::system_dark()`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn resolve_theme_changed_dark(
     os_dark: Option<bool>,

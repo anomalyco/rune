@@ -3,12 +3,14 @@
 use super::*;
 
 impl Host {
-    #[cfg(target_os = "macos")]
-    fn sync_macos_system_dark(&mut self) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn sync_os_system_dark(&mut self) {
         if self.args.theme.is_some() {
             return;
         }
-        let dark = crate::platform::macos::appearance::reread_system_dark();
+        let Some(dark) = crate::platform::preferences::reread_dark() else {
+            return;
+        };
         let rt = self.app.rt_mut();
         let changed = rt.env.system_dark != dark;
         rt.set_system_dark(dark);
@@ -20,8 +22,8 @@ impl Host {
     pub(in crate::window) fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
         self.color_scheme = scheme;
         self.app.rt_mut().host.set_color_scheme(scheme);
-        #[cfg(target_os = "macos")]
-        self.sync_macos_system_dark();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.sync_os_system_dark();
         self.apply_window_color_scheme();
     }
 
@@ -358,15 +360,23 @@ impl Host {
         }
     }
 
+    pub(in crate::window) fn sync_app_color_scheme(&mut self) {
+        #[cfg(target_os = "windows")]
+        self.sync_os_system_dark();
+        self.apply_window_color_scheme();
+    }
+
     pub(in crate::window) fn set_app_color_scheme(&mut self, scheme: crate::ColorScheme) {
         crate::window::set_app_color_scheme_state(scheme);
         #[cfg(target_os = "macos")]
         {
             crate::platform::macos::appearance::set_app_appearance(scheme);
-            self.sync_macos_system_dark();
+            self.sync_os_system_dark();
         }
         #[cfg(not(target_os = "macos"))]
         {
+            #[cfg(target_os = "windows")]
+            self.sync_os_system_dark();
             self.apply_window_color_scheme();
             self.native_handle.send(|_| crate::window::WakeEvent::AppColorScheme);
         }

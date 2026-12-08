@@ -173,7 +173,7 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         if self.args.theme.is_none() {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 let dark = crate::window::resolve_theme_changed_dark(
                     crate::platform::preferences::reread_dark(),
@@ -186,7 +186,7 @@ impl Host {
                     l.request_redraw();
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
                 let dark = crate::window::resolve_theme_changed_dark(None, theme);
                 app.rt_mut().set_system_dark(dark);
@@ -194,9 +194,9 @@ impl Host {
             }
             #[cfg(target_os = "windows")]
             {
-                // winit's `set_theme` does not update `preferred_theme`, so
-                // `WM_SETTINGCHANGE` resets a runtime `ColorScheme::Light`/`Dark`
-                // override to the OS theme; restore the explicit override if one is set.
+                // Vendored winit updates `preferred_theme` in `set_theme`, so `WM_SETTINGCHANGE`
+                // skips overridden windows; keep the restore in case a queued `ThemeChanged`
+                // raced `set_theme`.
                 if let Some(explicit) = self
                     .color_scheme
                     .effective_for_window(crate::window::app_color_scheme())

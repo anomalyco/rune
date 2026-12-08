@@ -98,9 +98,11 @@ impl OverlayCore {
         );
         crate::platform::accent::follow(&window);
         crate::platform::scroll_bars::follow(&window);
-        self.dark = window.theme().map_or_else(
-            || crate::platform::preferences::desktop_dark(&window).unwrap_or(true),
-            |t| t == winit::window::Theme::Dark,
+        crate::platform::preferences::follow_windows_dark(&window);
+        self.dark = crate::window::resolve_window_dark(
+            None,
+            crate::platform::preferences::reread_dark(),
+            window.theme(),
         );
         app.rt_mut().set_system_dark(self.dark);
         if self.cursor.is_none() {
