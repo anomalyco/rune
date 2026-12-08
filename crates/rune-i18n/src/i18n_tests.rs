@@ -200,3 +200,330 @@ fn rtl_load_json_keeps_current_locale_other_without_isolating_missing_plural_one
     assert_eq!(i18n.plural_form(files, PluralCategory::Few), "\u{2066}{{count}} files\u{2069}");
     assert_eq!(i18n.plural_form(files, PluralCategory::Other), "\u{2066}{{count}} files\u{2069}");
 }
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+fn parse_dec(s: &str) -> crate::Decimal {
+    s.parse().expect("valid test decimal")
+}
+
+#[test]
+fn i18n_is_send_sync_and_const_constructible() {
+    assert_send_sync::<I18n>();
+    static EMPTY: Catalog = Catalog::new(&[], &[], &[], &[], &[]);
+    static TRANSLATOR: I18n = I18n::new(&EMPTY);
+    assert_eq!(TRANSLATOR.locale_untracked(), 0);
+    assert_eq!(TRANSLATOR.locale_revision(), 0);
+}
+
+#[test]
+fn empty_catalog_signed_decimal_and_invalidation_do_not_panic() {
+    static EMPTY: Catalog = Catalog::new(&[], &[], &[], &[], &[]);
+    let i18n = I18n::new(&EMPTY);
+    let root = Formats::root();
+    let d = parse_dec("1.50");
+
+    assert_eq!(i18n.plural_category_i64(-1), root.plural_i64(-1));
+    assert_eq!(i18n.plural_category_i64(i64::MIN), root.plural_i64(i64::MIN));
+    assert_eq!(i18n.plural_category_decimal(&d), root.plural_decimal(&d));
+    assert_eq!(i18n.plural_i64(PluralKey(0), -1), "");
+    assert_eq!(i18n.plural_decimal(PluralKey(0), &d), "");
+    assert_eq!(i18n.plural_format_i64(PluralKey(0), -1, &[]), "");
+    assert_eq!(i18n.plural_format_decimal(PluralKey(0), &d, &[]), "");
+    assert_eq!(i18n.format_decimal(&d), root.format_decimal(&d));
+
+    assert_eq!(i18n.locale_revision(), 0);
+    assert!(!i18n.set_locale(0));
+    assert_eq!(i18n.locale_revision(), 0);
+    i18n.invalidate();
+    assert_eq!(i18n.locale_revision(), 1);
+}
+
+#[test]
+fn reactive_reads_invalidate_on_locale_change_for_every_locale_dependent_method() {
+    static KEYS: [&str; 3] = ["greeting", "items.one", "items.other"];
+    static PLURALS: [&str; 1] = ["items"];
+    static FORMS: [[u32; 6]; 1] = [[u32::MAX, 1, u32::MAX, u32::MAX, u32::MAX, 2]];
+    static LOCALES: [LocaleInfo; 2] = [
+        LocaleInfo::new("en", "en-US", "English", false),
+        LocaleInfo::new("de", "de-DE", "Deutsch", false),
+    ];
+    static EN_TEXT: &str = "Hello {{name}}{{count}} item{{count}} items";
+    static EN_SPANS: [[u8; 8]; 3] = [span(0, 14), span(14, 14), span(28, 15)];
+    static DE_TEXT: &str = "Hallo {{name}}{{count}} Teil{{count}} Teile";
+    static DE_SPANS: [[u8; 8]; 3] = [span(0, 14), span(14, 14), span(28, 15)];
+    static MESSAGES: [Messages; 2] = [
+        Messages::new(EN_TEXT, EN_SPANS.as_flattened()),
+        Messages::new(DE_TEXT, DE_SPANS.as_flattened()),
+    ];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &PLURALS, &FORMS, &LOCALES, &MESSAGES);
+
+    let greeting = Key::named(&KEYS, "greeting");
+    let items = PluralKey::named(&PLURALS, "items");
+    let d = parse_dec("1.50");
+
+    let cases: [(&str, fn(&I18n, Key, PluralKey, &crate::Decimal)); 19] = [
+        ("locale", |i, _, _, _| { assert!(i.locale() < 2); }),
+        ("info", |i, _, _, _| { assert!(!i.info().tag().is_empty()); }),
+        ("text", |i, g, _, _| { assert!(!i.text(g).is_empty()); }),
+        ("format", |i, g, _, _| { assert!(!i.format(g, &[("name", &"Ada")]).is_empty()); }),
+        ("plural", |i, _, p, _| { assert!(!i.plural(p, 1).is_empty()); }),
+        ("plural_i64", |i, _, p, _| { assert!(!i.plural_i64(p, -1).is_empty()); }),
+        ("plural_decimal", |i, _, p, d| { assert!(!i.plural_decimal(p, d).is_empty()); }),
+        ("plural_form", |i, _, p, _| { assert!(!i.plural_form(p, PluralCategory::One).is_empty()); }),
+        ("plural_format", |i, _, p, _| { assert!(!i.plural_format(p, 1, &[]).is_empty()); }),
+        ("plural_format_i64", |i, _, p, _| { assert!(!i.plural_format_i64(p, -1, &[]).is_empty()); }),
+        ("plural_format_decimal", |i, _, p, d| { assert!(!i.plural_format_decimal(p, d, &[]).is_empty()); }),
+        ("plural_category", |i, _, _, _| { assert_eq!(i.plural_category(1), PluralCategory::One); }),
+        ("plural_category_i64", |i, _, _, _| { assert_eq!(i.plural_category_i64(-1), PluralCategory::One); }),
+        ("plural_category_decimal", |i, _, _, d| { assert_eq!(i.plural_category_decimal(d), PluralCategory::Other); }),
+        ("integer", |i, _, _, _| { assert!(!i.integer(1234).is_empty()); }),
+        ("decimal", |i, _, _, _| { assert!(!i.decimal(1.5, 2).is_empty()); }),
+        ("format_decimal", |i, _, _, d| { assert!(!i.format_decimal(d).is_empty()); }),
+        ("list", |i, _, _, _| { assert!(!i.list(&["a", "b"]).is_empty()); }),
+        ("list_or", |i, _, _, _| { assert!(!i.list_or(&["a", "b"]).is_empty()); }),
+    ];
+
+    for (name, op) in cases {
+        let i18n = I18n::new(&CATALOG);
+        let ((), reads) = rune_core::tracked_reads(|| op(&i18n, greeting, items, &d));
+        assert!(!reads.changed(), "{name}: unchanged before set_locale");
+        assert!(!i18n.set_locale(0), "{name}: same locale is a no-op");
+        assert!(!reads.changed(), "{name}: same locale must not invalidate");
+        assert!(!i18n.set_locale(99), "{name}: out-of-bounds locale is a no-op");
+        assert!(!reads.changed(), "{name}: out-of-bounds locale must not invalidate");
+        assert_eq!(i18n.locale_revision(), 0, "{name}: no-op calls must not bump revision");
+
+        assert!(i18n.set_locale(1), "{name}: switching locale returns true");
+        assert_eq!(i18n.locale_revision(), 1, "{name}: revision bumps on change");
+        assert!(reads.changed(), "{name}: must invalidate on set_locale");
+    }
+}
+
+#[test]
+fn untracked_and_static_queries_do_not_record_reactive_reads() {
+    static KEYS: [&str; 1] = ["hello"];
+    static LOCALES: [LocaleInfo; 2] = [
+        LocaleInfo::new("en", "en", "English", false),
+        LocaleInfo::new("fr", "fr", "Français", false),
+    ];
+    static EN_SPANS: [[u8; 8]; 1] = [span(0, 5)];
+    static FR_SPANS: [[u8; 8]; 1] = [span(0, 7)];
+    static MESSAGES: [Messages; 2] = [
+        Messages::new("Hello", EN_SPANS.as_flattened()),
+        Messages::new("Bonjour", FR_SPANS.as_flattened()),
+    ];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &[], &[], &LOCALES, &MESSAGES);
+    let hello = Key::named(&KEYS, "hello");
+    let i18n = I18n::new(&CATALOG);
+
+    let (token, reads) = rune_core::tracked_reads(|| {
+        assert_eq!(i18n.catalog().keys().len(), 1);
+        assert_eq!(i18n.locales().len(), 2);
+        assert_eq!(i18n.locale_untracked(), 0);
+        assert_eq!(i18n.locale_revision(), 0);
+        assert_eq!(i18n.find_locale("fr"), Some(1));
+        assert_eq!(i18n.negotiate(["fr"]), 1);
+        assert_eq!(i18n.text_in(0, hello), "Hello");
+        i18n.locale_token()
+    });
+
+    assert_eq!(token.version(), 0);
+    assert!(i18n.set_locale(1));
+    assert_eq!(i18n.locale_revision(), 1);
+    assert_eq!(token.version(), 1);
+    assert!(!reads.changed(), "untracked/static methods must not subscribe to locale changes");
+
+    // Explicit subscription via TrackedToken::record does invalidate.
+    let ((), explicit_reads) = rune_core::tracked_reads(|| token.record());
+    assert!(!explicit_reads.changed());
+    assert!(i18n.set_locale(0));
+    assert_eq!(token.version(), 2);
+    assert!(explicit_reads.changed());
+}
+
+#[test]
+fn reactive_derived_cache_set_locale_before_subscribe_and_drop() {
+    static KEYS: [&str; 1] = ["greeting"];
+    static LOCALES: [LocaleInfo; 2] = [
+        LocaleInfo::new("en", "en", "English", false),
+        LocaleInfo::new("fr", "fr", "Français", false),
+    ];
+    static EN_SPANS: [[u8; 8]; 1] = [span(0, 14)];
+    static FR_SPANS: [[u8; 8]; 1] = [span(0, 16)];
+    static MESSAGES: [Messages; 2] = [
+        Messages::new("Hello {{name}}", EN_SPANS.as_flattened()),
+        Messages::new("Bonjour {{name}}", FR_SPANS.as_flattened()),
+    ];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &[], &[], &LOCALES, &MESSAGES);
+    let greeting = Key::named(&KEYS, "greeting");
+
+    let i18n = I18n::new(&CATALOG);
+    // Switch before any reactive read initializes the tracked cell.
+    assert!(i18n.set_locale(1));
+    assert_eq!(i18n.locale_revision(), 1);
+
+    let cache = rune_core::Derived::new();
+    let first = cache.get(|| i18n.format(greeting, &[("name", &"Ada")]));
+    assert_eq!(&*first, "Bonjour Ada");
+    let cached = cache.get(|| panic!("Derived cache must hit while locale is unchanged"));
+    assert!(std::rc::Rc::ptr_eq(&first, &cached));
+
+    assert!(i18n.set_locale(0));
+    assert_eq!(i18n.locale_revision(), 2);
+    let updated = cache.get(|| i18n.format(greeting, &[("name", &"Ada")]));
+    assert_eq!(&*updated, "Hello Ada");
+
+    // Dropping a non-static I18n invalidates scopes that read from it.
+    let ((), before_drop) = rune_core::tracked_reads(|| {
+        assert_eq!(i18n.text(greeting), "Hello {{name}}");
+    });
+    assert!(!before_drop.changed());
+    drop(i18n);
+    assert!(before_drop.changed());
+}
+
+#[test]
+fn invalidate_refreshes_lazy_loaded_locale_and_cross_thread_switch() {
+    static KEYS: [&str; 1] = ["greeting"];
+    static LOCALES: [LocaleInfo; 2] = [
+        LocaleInfo::new("en", "en", "English", false),
+        LocaleInfo::new("fr", "fr", "Français", false),
+    ];
+    static EN_SPANS: [[u8; 8]; 1] = [span(0, 5)];
+    static MESSAGES: [Messages; 2] = [Messages::new("Hello", EN_SPANS.as_flattened()), Messages::later()];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &[], &[], &LOCALES, &MESSAGES);
+    static SHARED: I18n = I18n::new(&CATALOG);
+    let greeting = Key::named(&KEYS, "greeting");
+
+    assert!(SHARED.set_locale(1));
+    let (before_load, reads) = rune_core::tracked_reads(|| SHARED.text(greeting));
+    assert_eq!(before_load, "Hello");
+    assert!(!reads.changed());
+
+    CATALOG.load_json(1, r#"{"greeting": "Bonjour"}"#).expect("load fr");
+    assert!(!SHARED.set_locale(1), "already on locale 1");
+    assert!(!reads.changed());
+
+    let rev_before = SHARED.locale_revision();
+    SHARED.invalidate();
+    assert_eq!(SHARED.locale_revision(), rev_before + 1);
+    assert!(reads.changed());
+    let (after_load, reads2) = rune_core::tracked_reads(|| SHARED.text(greeting));
+    assert_eq!(after_load, "Bonjour");
+    assert!(!reads2.changed());
+
+    // A locale switch performed on another thread bumps the atomic revision; calling
+    // `invalidate` on the UI thread propagates that change to this thread's reactive scopes.
+    let rev_before_thread = SHARED.locale_revision();
+    std::thread::spawn(|| {
+        assert!(SHARED.set_locale(0));
+    })
+    .join()
+    .expect("worker thread join");
+    assert_eq!(SHARED.locale_untracked(), 0);
+    assert_eq!(SHARED.locale_revision(), rev_before_thread + 1);
+    SHARED.invalidate();
+    assert!(reads2.changed());
+    assert_eq!(SHARED.text(greeting), "Hello");
+}
+
+#[test]
+fn i18n_signed_and_decimal_plurals_select_and_format_across_locales() {
+    // Keys (sorted): 0 = temp.few, 1 = temp.many, 2 = temp.one, 3 = temp.other, 4 = temp.two, 5 = temp.zero
+    static KEYS: [&str; 6] = ["temp.few", "temp.many", "temp.one", "temp.other", "temp.two", "temp.zero"];
+    static PLURALS: [&str; 1] = ["temp"];
+    // [Zero, One, Two, Few, Many, Other]
+    static FORMS: [[u32; 6]; 1] = [[5, 2, 4, 0, 1, 3]];
+    static LOCALES: [LocaleInfo; 4] = [
+        LocaleInfo::new("en", "en-US", "English", false),
+        LocaleInfo::new("fr", "fr-FR", "Français", false),
+        LocaleInfo::new("ru", "ru-RU", "Русский", false),
+        LocaleInfo::new("ar", "ar", "العربية", true),
+    ];
+
+    static EN_TEXT: &str = "one:{{count}} {{unit}}other:{{count}} {{unit}}";
+    static EN_SPANS: [[u8; 8]; 6] = [MISSING, MISSING, span(0, 22), span(22, 24), MISSING, MISSING];
+
+    static FR_TEXT: &str = "fr-many:{{count}}fr-one:{{count}}fr-other:{{count}}";
+    static FR_SPANS: [[u8; 8]; 6] = [MISSING, span(0, 17), span(17, 16), span(33, 18), MISSING, MISSING];
+
+    static RU_TEXT: &str = "ru-few:{{count}}ru-many:{{count}}ru-one:{{count}}ru-other:{{count}}";
+    static RU_SPANS: [[u8; 8]; 6] = [span(0, 16), span(16, 17), span(33, 16), span(49, 18), MISSING, MISSING];
+
+    static AR_TEXT: &str = "ar-few:{{count}}ar-many:{{count}}ar-one:{{count}}ar-other:{{count}}ar-two:{{count}}ar-zero:{{count}}";
+    static AR_SPANS: [[u8; 8]; 6] = [
+        span(0, 16),
+        span(16, 17),
+        span(33, 16),
+        span(49, 18),
+        span(67, 16),
+        span(83, 17),
+    ];
+
+    static MESSAGES: [Messages; 4] = [
+        Messages::new(EN_TEXT, EN_SPANS.as_flattened()),
+        Messages::new(FR_TEXT, FR_SPANS.as_flattened()),
+        Messages::new(RU_TEXT, RU_SPANS.as_flattened()),
+        Messages::new(AR_TEXT, AR_SPANS.as_flattened()),
+    ];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &PLURALS, &FORMS, &LOCALES, &MESSAGES);
+
+    let temp = PluralKey::named(&PLURALS, "temp");
+    let i18n = I18n::new(&CATALOG);
+
+    let d1 = parse_dec("1");
+    let d1_0 = parse_dec("1.0");
+    let d1_5 = parse_dec("1.5");
+    let d_neg1_0 = parse_dec("-1.0");
+    let d_million = parse_dec("1000000");
+    let d_million_0 = parse_dec("1000000.0");
+
+    // English: -1 -> One, 1 -> One, 1.0 -> Other, -1.0 -> Other, i64::MIN -> Other
+    assert_eq!(i18n.plural_format_i64(temp, -1, &[("unit", &"°C")]), "one:-1 °C");
+    assert_eq!(i18n.plural_format_i64(temp, -2, &[("unit", &"°C")]), "other:-2 °C");
+    assert_eq!(
+        i18n.plural_format_i64(temp, i64::MIN, &[("unit", &"°C")]),
+        format!("other:{} °C", i64::MIN)
+    );
+    // Caller-supplied "count" overrides default Display
+    let formatted_min = i18n.integer(-1234);
+    assert_eq!(
+        i18n.plural_format_i64(temp, -1234, &[("count", &formatted_min), ("unit", &"°C")]),
+        "other:-1,234 °C"
+    );
+    assert_eq!(i18n.plural_format_decimal(temp, &d1, &[("unit", &"°C")]), "one:1 °C");
+    assert_eq!(i18n.plural_format_decimal(temp, &d1_0, &[("unit", &"°C")]), "other:1.0 °C");
+    assert_eq!(i18n.plural_format_decimal(temp, &d_neg1_0, &[("unit", &"°C")]), "other:-1.0 °C");
+    assert_eq!(i18n.plural_format_decimal(temp, &d1_5, &[("unit", &"°C")]), "other:1.5 °C");
+
+    // French: 1, 1.0, 1.5 -> One; 1_000_000 -> Many; 1_000_000.0 -> Other
+    assert!(i18n.set_locale(1));
+    assert_eq!(i18n.plural_format_i64(temp, -1, &[]), "fr-one:-1");
+    assert_eq!(i18n.plural_format_decimal(temp, &d1, &[]), "fr-one:1");
+    assert_eq!(i18n.plural_format_decimal(temp, &d1_0, &[]), "fr-one:1.0");
+    assert_eq!(i18n.plural_format_decimal(temp, &d1_5, &[]), "fr-one:1.5");
+    assert_eq!(i18n.plural_format_decimal(temp, &d_million, &[]), "fr-many:1000000");
+    assert_eq!(i18n.plural_format_decimal(temp, &d_million_0, &[]), "fr-other:1000000.0");
+    let fr_d1_5 = i18n.format_decimal(&d1_5);
+    assert_eq!(fr_d1_5, "1,5");
+    assert_eq!(i18n.plural_format_decimal(temp, &d1_5, &[("count", &fr_d1_5)]), "fr-one:1,5");
+
+    // Russian: -1 -> One, -2 -> Few, i64::MIN -> Many, 1.0 -> Other, 1.5 -> Other
+    assert!(i18n.set_locale(2));
+    assert_eq!(i18n.plural_format_i64(temp, -1, &[]), "ru-one:-1");
+    assert_eq!(i18n.plural_format_i64(temp, -2, &[]), "ru-few:-2");
+    assert_eq!(i18n.plural_format_i64(temp, i64::MIN, &[]), format!("ru-many:{}", i64::MIN));
+    assert_eq!(i18n.plural_format_decimal(temp, &d1, &[]), "ru-one:1");
+    assert_eq!(i18n.plural_format_decimal(temp, &d1_0, &[]), "ru-other:1.0");
+    assert_eq!(i18n.plural_format_decimal(temp, &d1_5, &[]), "ru-other:1.5");
+
+    // Arabic: 0 -> Zero, 1 and 1.0 -> One, 1.5 -> Other, -2 -> Two, i64::MIN -> Few
+    assert!(i18n.set_locale(3));
+    assert_eq!(i18n.plural_format_i64(temp, 0, &[]), "ar-zero:0");
+    assert_eq!(i18n.plural_format_i64(temp, -2, &[]), "ar-two:-2");
+    assert_eq!(i18n.plural_format_i64(temp, i64::MIN, &[]), format!("ar-few:{}", i64::MIN));
+    assert_eq!(i18n.plural_format_decimal(temp, &d1, &[]), "ar-one:1");
+    assert_eq!(i18n.plural_format_decimal(temp, &d1_0, &[]), "ar-one:1.0");
+    assert_eq!(i18n.plural_format_decimal(temp, &d1_5, &[]), "ar-other:1.5");
+}
