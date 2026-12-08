@@ -175,6 +175,13 @@ pub(crate) use surface::damage;
 pub(crate) use surface::native::Prime;
 #[cfg(target_os = "macos")]
 pub(crate) use surface::{HiddenDrawable, HiddenDrawableEffect, HiddenDrawableEvent};
+#[cfg(target_vendor = "apple")]
+pub(crate) use surface::{
+    MetalCopySrc, frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire,
+    upgrade_metal_copy_src,
+};
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use surface::COPY_SRC_IDLE_FRAMES;
 #[cfg(test)]
 pub(crate) use surface::{
     ConfigureErrorKind, classify_scope_error,

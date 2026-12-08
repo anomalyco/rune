@@ -92,7 +92,15 @@ pub(crate) enum ReacquireReason {
     /// reconfigure its surface before re-acquiring so the new content presents in the same frame.
     #[cfg(not(target_arch = "wasm32"))]
     ContentResize,
+    /// A Metal surface needs `TextureUsages::COPY_SRC` enabled for a mid-frame backdrop copy or
+    /// staged frame capture introduced during the runtime step; reconfigure before re-acquiring.
+    #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+    SurfaceUsage,
 }
+
+/// Upper bound on post-step drawable re-acquisitions per frame (one each for content resize,
+/// native materials, blend switch, and Metal `COPY_SRC` lazy upgrade).
+pub(crate) const MAX_POST_STEP_REACQUIRES: u8 = 4;
 
 /// Result of [`FrameHost::post_step_check`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,7 +232,7 @@ pub(crate) enum Effect {
 ///
 /// The `stepped` flag carried by `PreReblending` and `Acquiring` guarantees that a frame missed
 /// after a quiet pre-step or after a post-step reconfiguration never runs the runtime a second
-/// time. `PostStepChecking` caps re-acquisition to two passes (native materials and blend switch).
+/// time. `PostStepChecking` caps re-acquisition to `MAX_POST_STEP_REACQUIRES` passes.
 #[inline(always)]
 pub(crate) fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
     match (*phase, event) {
@@ -288,7 +296,7 @@ pub(crate) fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
             *phase = Phase::Syncing;
             Effects::one(Effect::Sync)
         }
-        (Phase::PostStepChecking { reacquired }, Event::PostStepReacquire(reason)) if reacquired < 2 => {
+        (Phase::PostStepChecking { reacquired }, Event::PostStepReacquire(reason)) if reacquired < MAX_POST_STEP_REACQUIRES => {
             *phase = Phase::Reacquiring { reacquired: reacquired + 1 };
             Effects::one(Effect::DropAndReacquire(reason))
         }

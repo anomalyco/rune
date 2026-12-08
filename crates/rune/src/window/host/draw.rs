@@ -25,7 +25,10 @@ use crate::window::surface::{
     reblend_core,
 };
 #[cfg(target_os = "macos")]
-use crate::window::surface::{RedrawEvent, TIMER_FRAME, configure};
+use crate::window::surface::{
+    RedrawEvent, TIMER_FRAME, configure, frame_needs_drawable_copy_src,
+    sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
+};
 #[cfg(target_os = "windows")]
 use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 #[cfg(target_os = "windows")]
@@ -241,6 +244,8 @@ struct FrameState {
     frame_time: Option<Instant>,
     #[cfg(target_os = "macos")]
     transactional: bool,
+    #[cfg(target_os = "macos")]
+    used_copy_src: bool,
     only_loops: bool,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
@@ -272,6 +277,118 @@ impl WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         if ok { l.note_surface_configured(); }
         ok
+    }
+
+    #[cfg(target_os = "macos")]
+    fn frame_needs_copy_src(&self) -> bool {
+        let Some(l) = self.host.win.as_ref() else { return false };
+        let rt = self.host.app.rt();
+        frame_needs_drawable_copy_src(
+            &rt.instances,
+            (l.config.width, l.config.height),
+            self.host.app.has_compositor(),
+            rt.has_pending_frame_captures(),
+            l.alpha.is_some(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_macos_acquire(&mut self) -> bool {
+        if let Some(l) = self.host.win.as_mut() {
+            l.restore_hidden_drawable();
+            if !self.state.hidden && self.host.app.rt().has_pending_after_presented() {
+                l.ensure_after_presented_hook();
+            }
+        }
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return true;
+        };
+        if !l.surface_ok {
+            return true;
+        }
+        let Some(surface) = l.surface.as_ref() else { return true };
+        let rt = self.host.app.rt();
+        let has_compositor = self.host.app.has_compositor();
+        let size = (l.config.width, l.config.height);
+        let has_alpha = l.alpha.is_some();
+        match sync_metal_copy_src_before_acquire(
+            surface,
+            gpu,
+            &mut l.config,
+            &mut l.native.copy_src,
+            || frame_needs_drawable_copy_src(&rt.instances, size, has_compositor, rt.has_pending_frame_captures(), has_alpha),
+            Some(&mut self.host.meter),
+        ) {
+            Ok(true) => {
+                l.damage.reset();
+                l.note_surface_configured();
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                eprintln!("rune: could not reconfigure a Metal surface for COPY_SRC: {error}");
+                l.surface_ok = false;
+                self.host.meter.failed(Missed::Unconfigured);
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn needs_copy_src_upgrade(&self) -> bool {
+        self.host.gpu.as_ref().is_some_and(|(gpu, _)| gpu.backend() == wgpu::Backend::Metal)
+            && self.host.win.as_ref().is_some_and(|l| l.native.copy_src.needs_post_step_check())
+            && self.frame_needs_copy_src()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn upgrade_copy_src(&mut self) -> bool {
+        let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
+            return false;
+        };
+        let Some(surface) = l.surface.as_ref() else { return false };
+        match upgrade_metal_copy_src(surface, gpu, &mut l.config, &mut l.native.copy_src, Some(&mut self.host.meter)) {
+            Ok(true) => {
+                l.damage.reset();
+                l.note_surface_configured();
+                true
+            }
+            Ok(false) => true,
+            Err(error) => {
+                eprintln!("rune: could not upgrade a Metal surface for COPY_SRC: {error}");
+                l.surface_ok = false;
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn record_copy_src_usage(&mut self) {
+        self.state.used_copy_src = self.host.win.as_ref().is_some_and(|l| l.native.copy_src.tracks_presented())
+            && self.frame_needs_copy_src();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn settle_launch_drawables(&mut self, now: Instant) {
+        let Some(l) = self.host.win.as_mut() else { return };
+        if self.state.hidden { return; }
+        let Some(latency) = l.native.launch_drawables.settle(self.host.idle, now) else { return };
+        l.config.desired_maximum_frame_latency = latency;
+        let configured = match (l.surface.as_ref(), self.host.gpu.as_ref()) {
+            (Some(surface), Some((gpu, _))) => Some(configure(surface, gpu, &l.config)),
+            _ => None,
+        };
+        match configured {
+            Some(Ok(())) => {
+                l.note_surface_configured();
+                self.host.meter.configured();
+            }
+            Some(Err(error)) => {
+                eprintln!("rune: a window's surface refused its frame latency: {error}");
+                l.surface_ok = false;
+            }
+            None => {}
+        }
     }
 }
 

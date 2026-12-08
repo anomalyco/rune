@@ -78,6 +78,10 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
     if overlay.needs_reblend() {
         return PostStepCheck::Reacquire(ReacquireReason::Reblend);
     }
+    #[cfg(target_os = "macos")]
+    if overlay.needs_copy_src_upgrade() {
+        return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
+    }
     PostStepCheck::Keep
 }
 
@@ -128,6 +132,23 @@ pub(in crate::overlay) fn prepare_reacquire(overlay: &mut OverlayFrame<'_>, reas
                 .take()
                 .is_none_or(|next| overlay.core.apply_content_resize_gpu(overlay.app, overlay.event_loop, next))
         }
+        #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+        ReacquireReason::SurfaceUsage => {
+            #[cfg(target_os = "macos")]
+            {
+                let ok = overlay.upgrade_copy_src();
+                if !ok && overlay.core.is_terminal_gpu_policy() {
+                    overlay.core.latch_terminal_loss_latch(
+                        overlay.app,
+                        crate::render::loss_latch::GpuFailureKind::SurfaceFailed,
+                        "its GPU surface refused COPY_SRC reconfiguration",
+                    );
+                }
+                ok
+            }
+            #[cfg(not(target_os = "macos"))]
+            { true }
+        }
     }
 }
 
@@ -159,6 +180,8 @@ pub(in crate::overlay) fn sync_after_step(overlay: &mut OverlayFrame<'_>, info: 
     overlay.core.sync_ime(overlay.app);
     // Publish the geometry just rendered, never a layout cached from the preceding frame.
     overlay.core.publish_regions(overlay.app.rt());
+    #[cfg(target_os = "macos")]
+    overlay.record_copy_src_usage();
 }
 
 
@@ -473,6 +496,8 @@ pub(in crate::overlay) fn settle(overlay: &mut OverlayFrame<'_>, submitted: Inst
     overlay.core.dirty = false;
 
     let gpu_live = overlay.core.gpu.as_ref().is_some_and(|g| !g.is_lost());
+    #[cfg(target_os = "macos")]
+    if gpu_live { overlay.settle_copy_src(); }
     let Some(live) = overlay.core.surface.live_mut() else {
         overlay.more = false;
         return;

@@ -34,6 +34,8 @@ pub(in crate::window) mod retries;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod setup;
 #[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) mod usage;
+#[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod win;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +75,15 @@ pub(crate) use pacing::{
 pub(crate) use presented::Presented;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use setup::{SurfaceParams, alpha_pass, build_renderer, configure_surface};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use usage::initial_surface_usage;
+#[cfg(target_vendor = "apple")]
+pub(crate) use usage::{
+    MetalCopySrc, frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire,
+    upgrade_metal_copy_src,
+};
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use usage::COPY_SRC_IDLE_FRAMES;
 #[cfg(test)]
 pub(in crate::window) use presented::composing;
 #[cfg(not(target_arch = "wasm32"))]
@@ -354,13 +365,12 @@ pub(crate) fn surface_config_with(
         alpha_mode: wgpu::CompositeAlphaMode::Auto,
         view_formats,
     };
-    // Backdrop copies read the drawable mid-frame (`ActivePass::split`: backdrop blur, effect
-    // backdrops, rune-fx blend modes). On Metal it costs `framebufferOnly`, but without it they
-    // quietly fall back.
-    config.usage |= caps.usages & wgpu::TextureUsages::COPY_SRC;
-    // A frame that redrew part of itself is copied in whole from the one the renderer keeps
-    // (`render::damaged`).
-    config.usage |= caps.usages & wgpu::TextureUsages::COPY_DST;
+    // On Metal, omit dead `COPY_DST` (retained damage restores through the fullscreen `Blit`
+    // pipeline on Metal, #4136) and defer `COPY_SRC` so `CAMetalLayer.framebufferOnly` starts
+    // `true` (preserving Apple Silicon AFBC compression, #4388). Hosts lazily upgrade `COPY_SRC`
+    // only when a frame needs backdrop sampling (`ActivePass::split`) or staged frame capture.
+    // Other backends keep eager `COPY_SRC | COPY_DST` as advertised by `caps.usages`.
+    config.usage = initial_surface_usage(caps.usages, adapter.get_info().backend);
     config.present_mode = present_mode_with(&caps.present_modes, frame_callback_paced, vsync, ALLOW_NO_VSYNC);
     config.desired_maximum_frame_latency = FRAME_LATENCY;
     Some((config, crate::render::translucency::mode_of(&caps, adapter)))

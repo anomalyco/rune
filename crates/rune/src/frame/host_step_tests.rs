@@ -571,11 +571,31 @@ fn post_step_reacquire_miss_reports_stepped_true() {
 }
 
 #[test]
-fn post_step_reacquire_is_capped_at_two_passes() {
-    let mut phase = Phase::PostStepChecking { reacquired: 2 };
+fn post_step_reacquire_is_capped_at_max_passes() {
+    let mut phase = Phase::PostStepChecking { reacquired: MAX_POST_STEP_REACQUIRES };
     let effects = step(&mut phase, Event::PostStepReacquire(ReacquireReason::Reblend));
     assert_eq!(phase, Phase::Syncing);
     assert_eq!(effects, Effects::one(Effect::Sync));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn post_step_surface_usage_upgrade_presents_even_after_other_reacquires() {
+    let start = crate::time::now();
+    let mut host = FakeHost::new(start);
+    host.acquires = VecDeque::from([Ok(()), Ok(()), Ok(()), Ok(()), Ok(())]);
+    host.post_checks = VecDeque::from([
+        PostStepCheck::Reacquire(ReacquireReason::ContentResize),
+        PostStepCheck::Reacquire(ReacquireReason::NativeMaterials),
+        PostStepCheck::Reacquire(ReacquireReason::Reblend),
+        PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage),
+        PostStepCheck::Keep,
+    ]);
+    assert_eq!(run(&mut host), Outcome::Presented);
+    let log = host.events();
+    assert!(log.iter().any(|e| e == "prepare_reacquire:SurfaceUsage:true"));
+    assert!(log.iter().any(|e| e == "submit_and_present:5"));
+    assert_eq!(log.iter().filter(|e| e.starts_with("drop_drawable:")).count(), 4);
 }
 
 #[test]

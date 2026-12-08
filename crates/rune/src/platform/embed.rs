@@ -112,19 +112,11 @@ pub struct EmbedFrame {
     pub cpu_us: u64,
 }
 
-const _: fn() = || {
-    fn assert_copy<T: Copy>() {}
-    assert_copy::<EmbedFrame>();
-};
+const _: fn() = || { fn assert_copy<T: Copy>() {} assert_copy::<EmbedFrame>(); };
 
 impl From<FrameSummary> for EmbedFrame {
     fn from(s: FrameSummary) -> Self {
-        Self {
-            drew: s.drew,
-            animating: s.animating,
-            wake_after_secs: s.wake_after_secs,
-            cpu_us: s.cpu_us,
-        }
+        Self { drew: s.drew, animating: s.animating, wake_after_secs: s.wake_after_secs, cpu_us: s.cpu_us }
     }
 }
 
@@ -139,6 +131,8 @@ pub(crate) struct PreparedEmbedFrame {
 struct AttachedSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    #[cfg(target_vendor = "apple")]
+    copy_src: crate::window::MetalCopySrc,
 }
 
 struct LayerHostCore {
@@ -198,7 +192,7 @@ impl LayerHostCore {
         let now = crate::time::now();
         let core = Self {
             gpu,
-            surface: Some(AttachedSurface { surface, config }),
+            surface: Some(AttachedSurface { surface, config, #[cfg(target_vendor = "apple")] copy_src: Default::default() }),
             renderer,
             clock: FrameClock::new(now),
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
@@ -309,7 +303,7 @@ impl LayerHostCore {
         };
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
-        self.surface = Some(AttachedSurface { surface, config });
+        self.surface = Some(AttachedSurface { surface, config, #[cfg(target_vendor = "apple")] copy_src: Default::default() });
         self.surface_health.step(EmbedSurfaceEvent::Resized);
         self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
         rt.set_viewport((px_w as f32 / scale, px_h as f32 / scale), scale);
@@ -749,6 +743,14 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     fn rt_srgb_blend(&self) -> bool { self.rt.core().srgb_blend() }
     fn reblend(&mut self) -> bool { self.core.reblend(self.rt.core_mut()) }
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> { self.core.acquire() }
+    #[cfg(target_vendor = "apple")]
+    fn sync_copy_src_before_acquire(&mut self) -> bool { embed_frame::sync_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src)), &self.rt.core().instances, self.compositor.is_some()) }
+    #[cfg(target_vendor = "apple")]
+    fn needs_copy_src_upgrade(&self) -> bool { embed_frame::embed_needs_copy_src_upgrade(&self.core.gpu, self.core.surface.as_ref().map(|a| (&a.config, a.copy_src)), &self.rt.core().instances, self.compositor.is_some()) }
+    #[cfg(target_vendor = "apple")]
+    fn upgrade_copy_src(&mut self) -> bool { embed_frame::upgrade_embed_copy_src(&self.core.gpu, self.core.surface.as_mut().map(|a| (&a.surface, &mut a.config, &mut a.copy_src))) }
+    #[cfg(target_vendor = "apple")]
+    fn settle_copy_src(&mut self) { embed_frame::settle_embed_copy_src(self.core.surface.as_mut().map(|a| (&a.config, &mut a.copy_src)), &self.rt.core().instances, self.compositor.is_some()); }
     fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedEmbedFrame {
         self.core.prepare_draw(self.rt.core_mut(), drawable)
     }

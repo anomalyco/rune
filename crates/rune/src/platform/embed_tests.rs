@@ -191,3 +191,72 @@ fn layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode() {
     drop(layer1);
 }
 
+#[test]
+fn layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur() {
+    use objc2::runtime::Bool;
+
+    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    let framebuffer_only = || -> bool {
+        // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
+        let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
+        on.as_bool()
+    };
+    let view = |blur: &bool, _: &mut Cx<bool>| -> El {
+        let root = col().size(120.0, 80.0);
+        if *blur {
+            root.child(crate::el().size(60.0, 40.0).backdrop_blur(4.0))
+        } else {
+            root
+        }
+    };
+    let spec = AppSpec::new("embed-fb-only", (120.0, 80.0), || false, view);
+    // SAFETY: `layer` outlives `host` (dropped before `layer`).
+    let host = unsafe {
+        LayerHost::from_core_animation_layer(
+            Retained::as_ptr(&layer) as *mut std::ffi::c_void,
+            &spec,
+            false,
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+        )
+    };
+    let Ok(mut host) = host else { return };
+
+    // Steady state without backdrop blur keeps framebufferOnly = YES and omits COPY_DST / COPY_SRC.
+    assert!(framebuffer_only(), "initial LayerHost surface should keep framebufferOnly = YES");
+    assert_eq!(
+        host.core.surface.as_ref().expect("attached").config.usage,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    assert!(host.frame().drew);
+    assert!(framebuffer_only(), "plain frame should keep framebufferOnly = YES");
+
+    // Turning on backdrop_blur upgrades lazily inside the same frame without dropping it.
+    host.runtime_mut().update(|blur, _| *blur = true);
+    assert!(host.frame().drew, "frame introducing backdrop_blur must still present");
+    assert_eq!(
+        host.core.surface.as_ref().expect("attached").config.usage,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    assert!(!framebuffer_only(), "backdrop_blur frame requires framebufferOnly = NO");
+
+    // Turning backdrop_blur off holds COPY_SRC through cooldown, then restores framebufferOnly = YES.
+    host.runtime_mut().update(|blur, _| *blur = false);
+    for _ in 0..crate::window::COPY_SRC_IDLE_FRAMES {
+        assert!(host.frame().drew);
+        assert!(!framebuffer_only(), "cooldown prevents immediate drawable pool thrash");
+    }
+    assert!(host.frame().drew);
+    assert_eq!(
+        host.core.surface.as_ref().expect("attached").config.usage,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    assert!(framebuffer_only(), "LayerHost should restore framebufferOnly = YES after idle cooldown");
+
+    drop(host);
+    drop(layer);
+}
+
