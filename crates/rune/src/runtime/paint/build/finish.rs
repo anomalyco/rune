@@ -113,7 +113,7 @@ impl RuntimeCore {
                 }
             }
         }
-        if let Some(after) = self.text.begin_frame_pinned(pinned_pages) {
+        if !self.paint.is_snapshot() && let Some(after) = self.text.begin_frame_pinned(pinned_pages) {
             self.schedule_wakes([after]);
         }
         self.marks.clear();
@@ -148,6 +148,7 @@ impl RuntimeCore {
         self.motion.clear_loop_wake();
         self.hit.overlay_hits.clear();
         let n_nodes = self.tree.nodes.len();
+        self.paint.snapshot_reset_pass(n_nodes);
         self.paint.inh_scratch.clear();
         self.paint.inh_cold.clear();
         self.paint.turn_scratch.clear();
@@ -251,7 +252,8 @@ impl RuntimeCore {
                 (pcold.brightness * own_b).max(0.0)
             };
             if (eff_brightness - 1.0).abs() > 1e-6 {
-                blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend);
+                if self.paint.is_snapshot() { self.snapshot_apply_brightness(i, eff_brightness); }
+                else { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
                 self.paint.keep.cycles.drop_slot_for(i);
             }
             if self.paint.keep.cycles.has_open_cycle() {
@@ -296,6 +298,7 @@ impl RuntimeCore {
             if self.tree.has_versioned_shapes() {
                 self.finish_versioned_shape_slot(i, eff_brightness, fade, fade_origin, clip, rounded.map(|(_, rad)| rad), mark, isolate, own_faded, in_open_layer);
             }
+            let (pre_child_clip, mut own_child_fade) = (clip, [0.0f32; 4]);
             let n = &self.tree.nodes[i];
             // A scroll viewport clips its content with a hard edge unless it sets soft ones.
             if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
@@ -304,6 +307,7 @@ impl RuntimeCore {
                 let rs = self.paint.slide_anchor(&self.tree.nodes, &self.motion, &self.scene, s, self.reduced_motion, i, rect_pt, r_paint_exact, r, if unscaled { 1.0 } else { sc });
                 clip = intersect(rs, clip);
                 let (own, origin) = self.scroll_edge_fade(i, f, rs, sc * s, p.rect.edges()[3]);
+                own_child_fade = own;
                 inherit_fade(&mut fade, &mut fade_origin, origin, own);
                 let root_inh = self.root_inh();
                 self.paint.note_slide(&self.tree.nodes, &self.motion, &self.scene, self.instances.len(), s, self.viewport, self.reduced_motion, root_inh, i, outer, rect_pt, rs, (if unscaled { 1.0 } else { sc }, sc));
@@ -370,6 +374,7 @@ impl RuntimeCore {
                 cover_offset = [dx - plain[0], dy - plain[1]];
                 outer = Some([pinh.clip, pcold.fade, pcold.fade_origin]);
             }
+            if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, n.key.as_deref(), pre_child_clip, clip, own_child_fade, skip_paint, effective_opacity, s); }
             inherit_fade(&mut hit_fade, &mut hit_origin, fade_origin, fade);
             let full_clip = intersect(hit_clip, clip);
             if node_turn.is_some() {
@@ -514,7 +519,7 @@ impl RuntimeCore {
         let held = self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y));
         self.frame.queue.observe_since(queued);
         self.update_help();
-        self.paint_app_drag_preview();
+        if self.paint.is_snapshot() { self.snapshot_drag_preview(); } else { self.paint_app_drag_preview(); }
         self.paint.layer_scratch = layers;
         let was_built = self.tree.built && self.tree.built_matches();
         self.update_hit_geom_gens(was_built);

@@ -245,7 +245,8 @@ impl RuntimeCore {
     /// ([`crate::el::PassiveShapeMode::Hold`]) when every input to the paint pass is identical
     /// to the last completed build.
     pub(super) fn try_skip_idle_build(&mut self, motion_clean: bool) -> bool {
-        if self.paint.passive_shape_mode != crate::el::PassiveShapeMode::Hold
+        if self.paint.is_snapshot()
+            || self.paint.passive_shape_mode != crate::el::PassiveShapeMode::Hold
             || !self.paint.fast.frame_quiet
             || !motion_clean
             || !self.frame.queue.is_empty()
@@ -281,7 +282,8 @@ impl RuntimeCore {
 
     /// Updates the cached [`IdlePaintStamp`] after a full [`RuntimeCore::build`] completes.
     pub(in crate::runtime) fn record_idle_paint_stamp(&mut self, animating: bool, build_anim: bool) {
-        self.paint.fast.idle_stamp = if !animating
+        self.paint.fast.idle_stamp = if !self.paint.is_snapshot()
+            && !animating
             && !build_anim
             && self.frame.queue.is_empty()
             && !self.has_dirty_active_shape()

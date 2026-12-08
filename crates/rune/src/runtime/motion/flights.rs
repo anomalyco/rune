@@ -235,6 +235,10 @@ impl tracks::MotionState {
         let clip = [rect.x.max(clip[0]).max(0.0), rect.y.max(clip[1]).max(0.0),
             (rect.x + rect.w).min(clip[2]).min(viewport.0), (rect.y + rect.h).min(clip[3]).min(viewport.1)];
         if rect.w <= 0.0 || clip[2] <= clip[0] || clip[3] <= clip[1] { return; }
+        if paint.is_snapshot() {
+            self.flights.push(TextFlight::new(source, target, rect, clip, Vec::new(), scale, t));
+            return;
+        }
         paint.glyph_scratch.clear();
         text.set_glyph_inks(spec.color, &[]);
         // From outlines where text draws them, which a flight's zoom magnifies without blurring.

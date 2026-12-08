@@ -613,6 +613,10 @@ impl RuntimeCore {
         let at_k = |p: [f32; 2]| [pivot[0] + (p[0] - pivot[0]) * k, pivot[1] + (p[1] - pivot[1]) * k];
         let rect_k = |r: [f32; 4]| { let [x, y] = at_k([r[0], r[1]]); [x, y, r[2] * k, r[3] * k] };
         let r = rect_k(full);
+        if let Some(slot) = self.pointer.help.drawn_surfaces.iter_mut().find(|slot| slot.is_none()) {
+            *slot = crate::runtime::elements::tooltip_occluder(r, look.radius * k, look.fill, alpha, s);
+        }
+        if self.paint.is_snapshot() { return self.snapshot_tooltip(r, [x, y, w, h], look.radius * k, look.fill, look.ring, alpha, s, look.shadows.iter().flatten().any(|sh| sh.color.a > 0.0), look.arrow > 0.0, !rows.is_empty()); }
         let srgb = self.paint.srgb_blend;
         let radii = [look.radius * s * k; 4];
         let cast = super::shadow_paint::Caster {
@@ -634,9 +638,6 @@ impl RuntimeCore {
             clip: NO_CLIP,
             fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
         });
-        if let Some(slot) = self.pointer.help.drawn_surfaces.iter_mut().find(|slot| slot.is_none()) {
-            *slot = crate::runtime::elements::tooltip_occluder(r, look.radius * k, look.fill, alpha, s);
-        }
         if look.arrow > 0.0 {
             let cr = (look.radius * s).min(full[2] * 0.5).min(full[3] * 0.5);
             let tri = match placed {
