@@ -427,6 +427,7 @@ fn linux_preference_readers_return_defaults_without_io_when_left_to_app() {
     assert_eq!(read_double_click_fallback(), None);
     assert!(!read_increased_contrast_fallback());
     assert_eq!(crate::platform::linux_color_scheme::read_color_scheme_fallback(), None);
+    assert_eq!(crate::titlebar::linux::read_button_layout_fallback(), None);
     assert_eq!(crate::platform::text_scale::read_linux_fallback(), None);
     assert_eq!(
         crate::platform::caret_blink::read_linux_fallback(),

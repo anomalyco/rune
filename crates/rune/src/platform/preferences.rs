@@ -96,13 +96,14 @@ pub(crate) fn follow_fallback(window: &std::sync::Arc<winit::window::Window>) {
         || CACHED_DARK.late_changed()
         || crate::platform::text_scale::linux_fallback_late_changed()
         || crate::platform::caret_blink::linux_fallback_late_changed()
+        || crate::titlebar::linux::fallback_late_changed()
     {
         window.request_redraw();
     }
 }
 
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
-pub(super) fn redraw_fallback_windows() {
+pub(crate) fn redraw_fallback_windows() {
     let live: Vec<_> = {
         let mut windows = FALLBACK_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
         windows.retain(|w| w.strong_count() > 0);
@@ -167,7 +168,7 @@ enum CacheState<T> {
 /// spawns one short-lived worker thread per process, waits at most `FIRST_ANSWER` so launch does
 /// not stall, and notifies open windows if a non-default answer arrives after that wait expires.
 #[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
-pub(super) struct CachedPref<T: Copy + Eq + Send + Sync + 'static> {
+pub(crate) struct CachedPref<T: Copy + Eq + Send + Sync + 'static> {
     default: T,
     state: std::sync::Mutex<CacheState<T>>,
     ready: std::sync::Condvar,
@@ -175,9 +176,9 @@ pub(super) struct CachedPref<T: Copy + Eq + Send + Sync + 'static> {
 
 #[cfg(any(test, all(target_os = "linux", not(feature = "dbus"))))]
 impl<T: Copy + Eq + Send + Sync + 'static> CachedPref<T> {
-    pub(super) const FIRST_ANSWER: std::time::Duration = std::time::Duration::from_millis(100);
+    pub(crate) const FIRST_ANSWER: std::time::Duration = std::time::Duration::from_millis(100);
 
-    pub(super) const fn new(default: T) -> Self {
+    pub(crate) const fn new(default: T) -> Self {
         Self {
             default,
             state: std::sync::Mutex::new(CacheState::Unstarted),
@@ -185,7 +186,7 @@ impl<T: Copy + Eq + Send + Sync + 'static> CachedPref<T> {
         }
     }
 
-    pub(super) fn get_or_init_with(
+    pub(crate) fn get_or_init_with(
         &'static self,
         name: &'static str,
         wait: std::time::Duration,
@@ -237,7 +238,7 @@ impl<T: Copy + Eq + Send + Sync + 'static> CachedPref<T> {
         }
     }
 
-    pub(super) fn late_changed(&self) -> bool {
+    pub(crate) fn late_changed(&self) -> bool {
         matches!(
             *self.state.lock().unwrap_or_else(|e| e.into_inner()),
             CacheState::Ready { late_changed: true, .. }
@@ -404,7 +405,7 @@ fn resolve_double_click_fallback(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn is_kde_desktop() -> bool {
+pub(crate) fn is_kde_desktop() -> bool {
     rune_core::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().split(':').any(|d| d.eq_ignore_ascii_case("KDE"))
 }
 
@@ -454,7 +455,7 @@ pub(crate) fn read_double_click_fallback() -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) unsafe fn with_gsettings<T>(
+pub(crate) unsafe fn with_gsettings<T>(
     schema_id: &std::ffi::CStr,
     key: &std::ffi::CStr,
     read: impl FnOnce(&libloading::Library, *mut std::ffi::c_void, *const std::ffi::c_char) -> Option<T>,

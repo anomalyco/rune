@@ -4,7 +4,9 @@
 //! GNOME offers no server-side decorations (`xdg-decoration`), so winit would draw its own grey
 //! bar above the app's titlebar. Rune takes that bar away instead (the window opens without
 //! decorations), draws the caption buttons the desktop's button layout asks for
-//! (`org.gnome.desktop.wm.preferences` `button-layout`, through the settings portal) over the
+//! (`org.freedesktop.appearance` `button-placement`, falling back to
+//! `org.gnome.desktop.wm.preferences` `button-layout` through the settings portal, or off-portal
+//! GSettings / GTK `settings.ini` / KDE `kwinrc`) over the
 //! app's titlebar, and resizes the window from a band inside its edges (`caption::edges`). By
 //! default a compositor that draws the frame itself (KDE, Sway, Hyprland, niri) keeps it, as X11
 //! does; setting `Titlebar::own_frame(true)` suppresses native decorations and draws Rune's own
@@ -36,39 +38,97 @@ pub(crate) struct ButtonLayout {
 impl Default for ButtonLayout {
     /// Minimize, maximize and close at the right, when the desktop doesn't say.
     fn default() -> Self {
-        Self { buttons: CaptionButton::ALL.map(Some), leading: false }
+        Self::DEFAULT
+    }
+}
+
+fn parse_button_name(name: &str) -> Option<CaptionButton> {
+    match name.trim() {
+        "minimize" => Some(CaptionButton::Minimize),
+        "maximize" => Some(CaptionButton::Maximize),
+        "close" => Some(CaptionButton::Close),
+        _ => None,
+    }
+}
+
+fn button_index(button: CaptionButton) -> usize {
+    match button {
+        CaptionButton::Minimize => 0,
+        CaptionButton::Maximize => 1,
+        CaptionButton::Close => 2,
     }
 }
 
 impl ButtonLayout {
-    /// GNOME's `button-layout`: the left side's buttons, a colon, the right side's, each a
-    /// comma-separated list (`appmenu:close`, `close,minimize,maximize:`). Names that aren't
-    /// caption buttons (`appmenu`, `icon`, `spacer`) are skipped, and so is a button's second
-    /// mention. The buttons sit together on the side that holds close, else the side with more
-    /// of them: a layout that splits them across both sides draws that side's only.
-    pub(crate) fn parse(layout: &str) -> Self {
-        let side = |names: &str| -> Vec<CaptionButton> {
-            names.split(',').filter_map(|name| match name.trim() {
-                "minimize" => Some(CaptionButton::Minimize),
-                "maximize" => Some(CaptionButton::Maximize),
-                "close" => Some(CaptionButton::Close),
-                _ => None,
-            }).collect()
-        };
-        let (left, right) = layout.split_once(':').map_or((side(layout), Vec::new()), |(l, r)| (side(l), side(r)));
-        let close = |side: &[CaptionButton]| side.contains(&CaptionButton::Close);
-        let leading = close(&left) || (!close(&right) && left.len() > right.len());
+    /// Minimize, maximize and close at the right, when the desktop doesn't say.
+    pub(crate) const DEFAULT: Self = Self {
+        buttons: [
+            Some(CaptionButton::Minimize),
+            Some(CaptionButton::Maximize),
+            Some(CaptionButton::Close),
+        ],
+        leading: false,
+    };
+
+    /// Builds a layout from leading (left in LTR) and trailing (right in LTR) button name lists,
+    /// matching XDG `org.freedesktop.appearance` `button-placement` (`(asas)`) semantics: unknown
+    /// names are skipped and duplicate buttons across both sides keep only their first mention.
+    /// When buttons are split across both sides, the cluster sits on the side holding `close`,
+    /// else the side with more buttons.
+    pub(crate) fn from_sides<L, R>(leading_names: L, trailing_names: R) -> Self
+    where
+        L: IntoIterator,
+        L::Item: AsRef<str>,
+        R: IntoIterator,
+        R::Item: AsRef<str>,
+    {
+        Self::from_button_sides(
+            leading_names.into_iter().filter_map(|name| parse_button_name(name.as_ref())),
+            trailing_names.into_iter().filter_map(|name| parse_button_name(name.as_ref())),
+        )
+    }
+
+    fn from_button_sides(
+        leading_buttons: impl IntoIterator<Item = CaptionButton>,
+        trailing_buttons: impl IntoIterator<Item = CaptionButton>,
+    ) -> Self {
+        let mut seen = [false; 3];
+        let mut left = Vec::with_capacity(3);
+        for button in leading_buttons {
+            let idx = button_index(button);
+            if !seen[idx] {
+                seen[idx] = true;
+                left.push(button);
+            }
+        }
+        let mut right = Vec::with_capacity(3);
+        for button in trailing_buttons {
+            let idx = button_index(button);
+            if !seen[idx] {
+                seen[idx] = true;
+                right.push(button);
+            }
+        }
+        let has_close = |side: &[CaptionButton]| side.contains(&CaptionButton::Close);
+        let leading = has_close(&left) || (!has_close(&right) && left.len() > right.len());
         // The left side reads from the window's edge inwards.
         let order: Vec<CaptionButton> = if leading { left.into_iter().rev().collect() } else { right };
         let mut buttons = [None; 3];
-        let mut n = 0;
-        for button in order {
-            if !buttons.contains(&Some(button)) {
-                buttons[n] = Some(button);
-                n += 1;
-            }
+        for (slot, button) in buttons.iter_mut().zip(order) {
+            *slot = Some(button);
         }
         Self { buttons, leading }
+    }
+
+    /// GNOME/GTK's `button-layout` (`gtk-decoration-layout`): the left side's buttons, a colon,
+    /// the right side's, each a comma-separated list (`appmenu:close`, `close,minimize,maximize:`).
+    /// Names that aren't caption buttons (`appmenu`, `icon`, `spacer`) are skipped, and so is a
+    /// button's second mention. Without a colon, all names are placed on the left side.
+    pub(crate) fn parse(layout: &str) -> Self {
+        match layout.split_once(':') {
+            Some((left, right)) => Self::from_sides(left.split(','), right.split(',')),
+            None => Self::from_sides(layout.split(','), std::iter::empty::<&str>()),
+        }
     }
 }
 
@@ -104,23 +164,92 @@ pub(crate) struct WindowState {
     pub tiled: Sides,
 }
 
-/// The desktop's button layout, once the settings portal answered with one.
-static DESKTOP: Mutex<Option<ButtonLayout>> = Mutex::new(None);
-/// Incremented each time `set_desktop_layout` stores a different layout so X11 own-frame windows
-/// can refresh their caption on paint without polling X11 properties.
+/// Authority rank of the cached desktop button layout so lower-priority sources never overwrite a
+/// higher-priority answer: off-portal fallback < GNOME portal `button-layout` < standard XDG
+/// portal `org.freedesktop.appearance` `button-placement`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(all(target_os = "linux", feature = "dbus")), allow(dead_code))]
+pub(crate) enum LayoutSource {
+    None = 0,
+    Fallback = 1,
+    PortalGnome = 2,
+    PortalPlacement = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayoutSlot {
+    layout: Option<ButtonLayout>,
+    source: LayoutSource,
+}
+
+impl LayoutSlot {
+    const fn new() -> Self {
+        Self { layout: None, source: LayoutSource::None }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn record(&mut self, layout: ButtonLayout, source: LayoutSource) -> bool {
+        if source < self.source {
+            return false;
+        }
+        let prev = self.layout.unwrap_or_default();
+        self.source = source;
+        self.layout = Some(layout);
+        prev != layout
+    }
+
+    fn effective(self) -> ButtonLayout {
+        self.layout.unwrap_or_default()
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", feature = "dbus")), allow(dead_code))]
+    fn has_portal(self) -> bool {
+        self.source >= LayoutSource::PortalGnome
+    }
+}
+
+/// The desktop's button layout, once the settings portal or off-portal fallback answered with one.
+static DESKTOP: Mutex<LayoutSlot> = Mutex::new(LayoutSlot::new());
+/// Incremented each time `record_desktop_layout` stores a different layout so X11 own-frame
+/// windows can refresh their caption on paint without polling X11 properties.
 static DESKTOP_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Notes the desktop's `button-layout`, as the settings portal read or signalled it. Returns
-/// whether it is another layout than before: the windows then draw again.
-#[cfg_attr(not(feature = "dbus"), allow(dead_code))]
-pub(crate) fn set_desktop_layout(layout: &str) -> bool {
-    let layout = Some(ButtonLayout::parse(layout));
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn record_desktop_layout(layout: ButtonLayout, source: LayoutSource) -> bool {
     let mut desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
-    let changed = std::mem::replace(&mut *desktop, layout) != layout;
+    let changed = desktop.record(layout, source);
     if changed {
         DESKTOP_GENERATION.fetch_add(1, Ordering::Release);
     }
     changed
+}
+
+/// Notes the desktop's GNOME portal `button-layout`. Ignored if the higher-priority XDG
+/// `button-placement` key has already answered. Returns whether the effective layout changed.
+#[cfg_attr(not(all(target_os = "linux", feature = "dbus")), allow(dead_code))]
+pub(crate) fn set_desktop_layout(layout: &str) -> bool {
+    record_desktop_layout(ButtonLayout::parse(layout), LayoutSource::PortalGnome)
+}
+
+/// Notes the desktop's XDG `org.freedesktop.appearance` `button-placement` layout. Supersedes
+/// GNOME `button-layout` and off-portal fallback. Returns whether the effective layout changed.
+#[cfg_attr(not(all(target_os = "linux", feature = "dbus")), allow(dead_code))]
+pub(crate) fn set_desktop_layout_placement(layout: ButtonLayout) -> bool {
+    record_desktop_layout(layout, LayoutSource::PortalPlacement)
+}
+
+/// Notes an off-portal fallback button layout (GSettings, GTK `settings.ini`, or KDE `kwinrc`).
+/// Never overwrites an authoritative Settings portal answer. Returns whether the effective layout
+/// changed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn set_desktop_layout_fallback(layout: ButtonLayout) -> bool {
+    record_desktop_layout(layout, LayoutSource::Fallback)
+}
+
+/// Whether either Settings portal button-layout key has answered.
+#[cfg_attr(not(all(target_os = "linux", feature = "dbus")), allow(dead_code))]
+pub(crate) fn has_portal_desktop_layout() -> bool {
+    DESKTOP.lock().unwrap_or_else(|e| e.into_inner()).has_portal()
 }
 
 /// The current desktop button layout paired with its generation counter, read atomically under
@@ -128,7 +257,235 @@ pub(crate) fn set_desktop_layout(layout: &str) -> bool {
 pub(crate) fn desktop_layout_with_generation() -> (ButtonLayout, u64) {
     let desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     let generation = DESKTOP_GENERATION.load(Ordering::Acquire);
-    (desktop.unwrap_or_default(), generation)
+    (desktop.effective(), generation)
+}
+
+/// Unwraps a string-array field (`as`) from an XDG `button-placement` D-Bus struct. Rejects
+/// non-string arrays (including empty non-string arrays such as `au`).
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+fn dbus_string_array<'a>(value: &'a zbus::zvariant::Value<'_>) -> Option<Vec<&'a str>> {
+    use zbus::zvariant::{Signature, Value};
+    let Value::Array(arr) = value else { return None };
+    if arr.element_signature() != &Signature::Str {
+        return None;
+    }
+    arr.inner()
+        .iter()
+        .map(|item| match item {
+            Value::Str(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Unwraps an XDG `org.freedesktop.appearance` `button-placement` portal value (`(asas)`),
+/// recursively stripping nested `v` variants (`Read` wraps twice, `ReadOne` once).
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+pub(crate) fn parse_portal_button_placement(value: &zbus::zvariant::Value<'_>) -> Option<ButtonLayout> {
+    use zbus::zvariant::Value;
+    match value {
+        Value::Structure(structure) => {
+            let [left, right] = structure.fields() else { return None };
+            let left = dbus_string_array(left)?;
+            let right = dbus_string_array(right)?;
+            Some(ButtonLayout::from_sides(left, right))
+        }
+        Value::Value(inner) => parse_portal_button_placement(inner),
+        _ => None,
+    }
+}
+
+/// Parses KDE KWin's `kwinrc` (`[org.kde.kdecoration2]` `ButtonsOnLeft` / `ButtonsOnRight`).
+/// KWin uses single-letter codes (`I` = minimize, `A` = maximize, `X` = close; all other codes
+/// such as `M`, `N`, `S`, `H`, `F`, `B`, `E`, `_` are skipped) and omits keys that remain at
+/// their default (`ButtonsOnLeft=MSE`, `ButtonsOnRight=HIAX`). Returns `None` when neither key is
+/// present under `[org.kde.kdecoration2]`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_kwinrc_button_layout(contents: &str) -> Option<ButtonLayout> {
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let mut in_section = false;
+    let mut left = None;
+    let mut right = None;
+    for line in contents.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_section = section.trim() == "org.kde.kdecoration2";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k.trim() {
+            "ButtonsOnLeft" => left = Some(v.trim()),
+            "ButtonsOnRight" => right = Some(v.trim()),
+            _ => {}
+        }
+    }
+    if left.is_none() && right.is_none() {
+        return None;
+    }
+    fn decode(codes: &str) -> impl Iterator<Item = CaptionButton> + '_ {
+        codes.chars().filter_map(|c| match c {
+            'I' => Some(CaptionButton::Minimize),
+            'A' => Some(CaptionButton::Maximize),
+            'X' => Some(CaptionButton::Close),
+            _ => None,
+        })
+    }
+    Some(ButtonLayout::from_button_sides(
+        decode(left.unwrap_or("")),
+        decode(right.unwrap_or("HIAX")),
+    ))
+}
+
+/// Parses GTK `settings.ini` (`gtk-4.0/settings.ini` or `gtk-3.0/settings.ini`), reading
+/// `gtk-decoration-layout` under `[Settings]`. Returns `None` when the key is absent.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_gtk_settings_ini_button_layout(contents: &str) -> Option<ButtonLayout> {
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let mut in_settings = false;
+    let mut raw = None;
+    for line in contents.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_settings = section.trim().eq_ignore_ascii_case("Settings");
+            continue;
+        }
+        if !in_settings {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case("gtk-decoration-layout") {
+            raw = Some(v.trim().trim_matches(['\'', '"']));
+        }
+    }
+    raw.map(ButtonLayout::parse)
+}
+
+/// Orders off-portal button-layout fallback sources so KDE does not misread an installed GNOME
+/// schema's default (`appmenu:close`) as removing minimize/maximize, while non-KDE desktops prefer
+/// GSettings, then GTK `settings.ini`, then `kwinrc`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn resolve_button_layout_fallback(
+    is_kde: bool,
+    kwinrc: impl FnOnce() -> Option<ButtonLayout>,
+    gsettings: impl FnOnce() -> Option<ButtonLayout>,
+    gtk_ini: impl FnOnce() -> Option<ButtonLayout>,
+) -> Option<ButtonLayout> {
+    if is_kde {
+        kwinrc().or_else(gtk_ini)
+    } else {
+        gsettings().or_else(gtk_ini).or_else(kwinrc)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_config_dir() -> Option<std::path::PathBuf> {
+    rune_core::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            rune_core::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn read_kwinrc_button_layout() -> Option<ButtonLayout> {
+    let contents = std::fs::read_to_string(xdg_config_dir()?.join("kwinrc")).ok()?;
+    parse_kwinrc_button_layout(&contents)
+}
+
+#[cfg(target_os = "linux")]
+fn read_gtk_settings_ini_button_layout() -> Option<ButtonLayout> {
+    let config = xdg_config_dir()?;
+    for dir in ["gtk-4.0", "gtk-3.0"] {
+        if let Ok(contents) = std::fs::read_to_string(config.join(dir).join("settings.ini"))
+            && let Some(layout) = parse_gtk_settings_ini_button_layout(&contents)
+        {
+            return Some(layout);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn gnome_wm_button_layout() -> Option<String> {
+    use std::ffi::{CStr, c_char, c_void};
+    // SAFETY: `g_settings_get_string` and `g_free` match GIO/GLib's C ABI; `g_free` is resolved
+    // before allocation so every non-null returned pointer is freed after copying into Rust.
+    unsafe {
+        crate::platform::preferences::with_gsettings(
+            c"org.gnome.desktop.wm.preferences",
+            c"button-layout",
+            |gio, settings, key_ptr| {
+                let get = gio
+                    .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>(
+                        b"g_settings_get_string\0",
+                    )
+                    .ok()?;
+                let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(b"g_free\0").ok()?;
+                let raw = get(settings, key_ptr);
+                if raw.is_null() {
+                    return None;
+                }
+                let value = CStr::from_ptr(raw).to_str().ok().map(str::to_owned);
+                free(raw.cast());
+                value
+            },
+        )
+    }
+}
+
+/// Off-UI-thread fallback button-layout read for Linux desktops whose XDG Settings portal answers
+/// neither `org.freedesktop.appearance` `button-placement` nor `org.gnome.desktop.wm.preferences`
+/// `button-layout`, or builds without the `dbus` feature. Never spawns a subprocess.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_button_layout_fallback() -> Option<ButtonLayout> {
+    if crate::platform::preferences::left_to_app() {
+        return None;
+    }
+    resolve_button_layout_fallback(
+        crate::platform::preferences::is_kde_desktop(),
+        read_kwinrc_button_layout,
+        || gnome_wm_button_layout().as_deref().map(ButtonLayout::parse),
+        read_gtk_settings_ini_button_layout,
+    )
+}
+
+#[cfg(all(target_os = "linux", not(feature = "dbus")))]
+static CACHED_FALLBACK_LAYOUT: crate::platform::preferences::CachedPref<ButtonLayout> =
+    crate::platform::preferences::CachedPref::new(ButtonLayout::DEFAULT);
+
+/// Starts the one-shot off-UI-thread fallback button-layout read on Linux builds without `dbus`,
+/// waiting at most `FIRST_ANSWER` (100 ms) so launch does not stall, and redrawing open windows if
+/// a non-default layout arrives later.
+#[cfg(all(target_os = "linux", not(feature = "dbus")))]
+pub(crate) fn ensure_fallback_layout() {
+    CACHED_FALLBACK_LAYOUT.get_or_init_with(
+        "rune-button-layout",
+        crate::platform::preferences::CachedPref::<ButtonLayout>::FIRST_ANSWER,
+        || match read_button_layout_fallback() {
+            Some(layout) => {
+                set_desktop_layout_fallback(layout);
+                layout
+            }
+            None => ButtonLayout::DEFAULT,
+        },
+        crate::platform::preferences::redraw_fallback_windows,
+    );
+}
+
+#[cfg(all(target_os = "linux", not(feature = "dbus")))]
+pub(crate) fn fallback_late_changed() -> bool {
+    CACHED_FALLBACK_LAYOUT.late_changed()
 }
 
 /// Monotonic generation bumped whenever `set_desktop_layout` changes the stored layout.

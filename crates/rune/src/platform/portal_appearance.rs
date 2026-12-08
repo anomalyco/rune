@@ -301,6 +301,7 @@ const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
 const COLOR_SCHEME_KEY: &str = "color-scheme";
 const CONTRAST_KEY: &str = "contrast";
 const REDUCED_MOTION_KEY: &str = "reduced-motion";
+const BUTTON_PLACEMENT_KEY: &str = "button-placement";
 const GNOME_INTERFACE_NAMESPACE: &str = "org.gnome.desktop.interface";
 const ENABLE_ANIMATIONS_KEY: &str = "enable-animations";
 const TEXT_SCALING_FACTOR_KEY: &str = "text-scaling-factor";
@@ -312,7 +313,7 @@ const WM_NAMESPACE: &str = "org.gnome.desktop.wm.preferences";
 const BUTTON_LAYOUT_KEY: &str = "button-layout";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PortalKey { ColorScheme, Contrast, ReducedMotion, EnableAnimations, TextScalingFactor, CursorBlink, CursorBlinkTime, DoubleClick, ButtonLayout }
+enum PortalKey { ColorScheme, Contrast, ReducedMotion, ButtonPlacement, EnableAnimations, TextScalingFactor, CursorBlink, CursorBlinkTime, DoubleClick, ButtonLayout }
 
 /// Maps a Settings portal `(namespace, key)` to the internal Rune preference it drives, returning
 /// `None` when `left_to_app` is enabled or for keys Rune does not track internally.
@@ -322,6 +323,7 @@ fn rune_key(namespace: &str, key: &str, left_to_app: bool) -> Option<PortalKey> 
         (APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY) => Some(PortalKey::ColorScheme),
         (APPEARANCE_NAMESPACE, CONTRAST_KEY) => Some(PortalKey::Contrast),
         (APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY) => Some(PortalKey::ReducedMotion),
+        (APPEARANCE_NAMESPACE, BUTTON_PLACEMENT_KEY) => Some(PortalKey::ButtonPlacement),
         (GNOME_INTERFACE_NAMESPACE, ENABLE_ANIMATIONS_KEY) => Some(PortalKey::EnableAnimations),
         (GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY) => Some(PortalKey::TextScalingFactor),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY) => Some(PortalKey::CursorBlink),
@@ -349,7 +351,7 @@ mod dbus {
     use zbus::{Connection, Proxy, zvariant::{OwnedValue, Value}};
 
     use super::{
-        APPEARANCE_NAMESPACE, BUTTON_LAYOUT_KEY, COLOR_SCHEME_KEY, CONTRAST_KEY, CURSOR_BLINK_KEY,
+        APPEARANCE_NAMESPACE, BUTTON_LAYOUT_KEY, BUTTON_PLACEMENT_KEY, COLOR_SCHEME_KEY, CONTRAST_KEY, CURSOR_BLINK_KEY,
         CURSOR_BLINK_TIME_KEY, DEFAULT_TEXT_SCALE, DOUBLE_CLICK_KEY, DOUBLE_CLICK_UNKNOWN,
         ENABLE_ANIMATIONS_KEY, GNOME_INTERFACE_NAMESPACE, MOUSE_NAMESPACE, PortalKey,
         REDUCED_MOTION_KEY, TEXT_SCALE_UNKNOWN, TEXT_SCALING_FACTOR_KEY, UNKNOWN, WM_NAMESPACE,
@@ -626,6 +628,12 @@ mod dbus {
     }
 
     /// The caption buttons a window with Rune's own frame draws (`titlebar::linux`).
+    fn store_button_placement(value: &Value<'_>) -> bool {
+        let Some(layout) = crate::titlebar::linux::parse_portal_button_placement(value) else { return false };
+        if crate::titlebar::linux::set_desktop_layout_placement(layout) { redraw_windows(); }
+        true
+    }
+
     fn store_button_layout(value: &Value<'_>) {
         let Some(layout) = string_value(value) else { return };
         if crate::titlebar::linux::set_desktop_layout(layout) { redraw_windows(); }
@@ -678,22 +686,17 @@ mod dbus {
                 if let Ok(v) = &blink_res { store_cursor_blink(v); }
                 let blink_time_res = read_setting(&portal, GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY).await;
                 if let Ok(v) = &blink_time_res { store_cursor_blink_time(v); }
-                // Both Wayland and X11 windows can draw Rune's own frame (`Titlebar::own_frame`,
-                // GNOME Wayland, or `RUNE_LINUX_FRAME=1`), so read the desktop's button layout
-                // whenever the settings portal exposes it.
-                if let Ok(v) = read_setting(&portal, WM_NAMESPACE, BUTTON_LAYOUT_KEY).await {
-                    store_button_layout(&v);
-                }
-                let read_ok = scheme_res.is_ok() || contrast_res.is_ok() || reduced_res.is_ok() || anim_res.is_ok() || dbl_res.is_ok() || text_scale_res.is_ok() || blink_res.is_ok() || blink_time_res.is_ok();
-                let unavailable = matches!(scheme_res, Err(true))
-                    && matches!(contrast_res, Err(true))
-                    && matches!(reduced_res, Err(true))
-                    && matches!(anim_res, Err(true))
-                    && matches!(dbl_res, Err(true))
-                    && matches!(text_scale_res, Err(true))
-                    && matches!(blink_res, Err(true))
-                    && matches!(blink_time_res, Err(true));
-                (read_ok, unavailable)
+                // Prefer standard XDG `button-placement` (`(asas)`); fall back to GNOME `button-layout`.
+                let placement_res = read_setting(&portal, APPEARANCE_NAMESPACE, BUTTON_PLACEMENT_KEY).await;
+                let layout_res = if placement_res.as_ref().is_ok_and(|v| store_button_placement(v)) {
+                    Err(false)
+                } else {
+                    let res = read_setting(&portal, WM_NAMESPACE, BUTTON_LAYOUT_KEY).await;
+                    if let Ok(v) = &res { store_button_layout(v); }
+                    res
+                };
+                let results = [&scheme_res, &contrast_res, &reduced_res, &anim_res, &dbl_res, &text_scale_res, &blink_res, &blink_time_res, &placement_res, &layout_res];
+                (results.iter().any(|r| r.is_ok()), results.iter().all(|r| matches!(r, Err(true))))
             };
             if !portal::should_watch_settings(read_ok, unavailable) {
                 conn.close().await.ok();
@@ -730,6 +733,10 @@ mod dbus {
                 if let Some(ms) = fb.cycle_ms { changed |= CURSOR_BLINK.record_fallback_time(ms); }
                 if changed { redraw_windows(); }
             }
+            if !crate::titlebar::linux::has_portal_desktop_layout()
+                && let Some(layout) = crate::titlebar::linux::read_button_layout_fallback()
+                && crate::titlebar::linux::set_desktop_layout_fallback(layout)
+            { redraw_windows(); }
             keep_now();
         }
         ready.send(()).ok();
@@ -764,6 +771,7 @@ mod dbus {
                     PortalKey::ColorScheme => { store_scheme(&value); keep_now(); }
                     PortalKey::Contrast => store_contrast(&value),
                     PortalKey::ReducedMotion => { store_reduced_motion(&value); keep_now(); }
+                    PortalKey::ButtonPlacement => { store_button_placement(&value); }
                     PortalKey::EnableAnimations => { store_enable_animations(&value); keep_now(); }
                     PortalKey::TextScalingFactor => store_text_scale(&value),
                     PortalKey::CursorBlink => store_cursor_blink(&value),
