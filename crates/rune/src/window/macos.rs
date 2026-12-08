@@ -245,6 +245,8 @@ mod live {
             } else {
                 native::Prime::Steady
             };
+            let materials = crate::system_material::macos::Materials::new();
+            let native_views = crate::native_view::macos::NativeViews::new(materials.present_flag());
             let native = Native {
                 // CPU windows pace animations with timer backoff rather than CVDisplayLink.
                 pacing: None,
@@ -253,7 +255,8 @@ mod live {
                 shadow: None,
                 aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
                 panel,
-                materials: crate::system_material::macos::Materials::new(),
+                materials,
+                native_views,
                 help: Default::default(),
                 full_screen,
                 edr_observer: None,
@@ -565,12 +568,15 @@ mod live {
 
         fn render(&mut self, prepared: &mut Option<Vec<[u32; 4]>>, _info: &StepInfo) -> bool {
             let Some(rects) = prepared.as_deref() else { return false };
+            let (nv_draws, nv_scale) = crate::native_view::present_draws(self.host.app.rt());
             let Some(l) = self.host.win.as_mut() else { return false };
-            let Some(cpu) = l.native.mode.cpu() else { return false };
+            let win_ref = &l.window;
+            let native = &mut l.native;
+            let Some(cpu) = native.mode.cpu() else { return false };
             let put = if self.owed { Put::All } else { Put::Rects(rects) };
             let _present =
                 crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
-            let sent = cpu.frames.present(put);
+            let sent = native.native_views.present_cpu(win_ref, nv_draws, nv_scale, || cpu.frames.present(put));
             if sent
                 && self.owed
                 && self.host.options.transparent

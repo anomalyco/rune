@@ -344,7 +344,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     }
     let first_surface_frame = !live.presented_once;
     #[cfg(target_os = "macos")]
-    let native_blocking = overlay.presume || live.materials.native();
+    let native_blocking = overlay.presume || live.materials.native() || live.native_views.requires_sync();
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     let native_blocking = live.materials.native();
     #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]

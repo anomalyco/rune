@@ -283,6 +283,7 @@ impl RuntimeCore {
                     // atlas slot, so identical image primitives do not imply identical raster contents.
                     || n.vis.pixels.is_some()
                     || n.vis.web_image.is_some()
+                    || n.native_view.is_some()
                     || n.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
                     || n.vis.surface.is_some()
                     // Native material views (macOS, opt-in Windows) and Wayland compositor blur

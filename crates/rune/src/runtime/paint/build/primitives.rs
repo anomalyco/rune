@@ -499,7 +499,7 @@ impl RuntimeCore {
                     && self.instances.len() == primitive_start && n.text.is_none() && n.vis.icon.is_none()
                     && n.vis.grid.is_none() && n.vis.outline.is_none() && n.input.is_none()
                     && !n.vis.has_shape() && n.vis.pixels.is_none() && n.vis.web_image.is_none() && n.vis.effect.is_none()
-                    && n.vis.backdrop_blur == 0.0 && n.material.is_none()
+                    && n.vis.backdrop_blur == 0.0 && n.material.is_none() && n.native_view.is_none()
                     && n.vis.cold.get().is_none_or(|c| c.shader.is_none()) && !n.vis_flags.cache()
                     && n.vis.shadows.is_empty() && n.handlers.get().is_none() && n.focus.get().is_none()
                     && !n.vis_flags.hit() && !turned && cover.is_none() && n.help.is_none()
@@ -583,6 +583,7 @@ impl RuntimeCore {
             clip
         };
         let has_web_image = n.vis.cold.get().is_some_and(|c| c.web_image.is_some());
+        let has_native_view = n.cold.get().is_some_and(|c| c.native_view.is_some());
         let web_border_inset = if border_a > 0.0005 || dashed.is_some() { padding } else { [0.0; 4] };
         let rot_has_children = next.is_some_and(|j| self.tree.nodes[j].parent == Some(i));
         let rot_in_layer = !rot_has_children && (isolate || in_cache || skip_paint || turned);
@@ -779,6 +780,10 @@ impl RuntimeCore {
         }
         if has_web_image {
             self.record_web_image(i, r, radii, web_border_inset, effective_opacity, pinh.clip, content_clip, turn_index);
+        }
+        if has_native_view {
+            let turned_clip = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)).map(|t| (t.bbox(r), t.outer_clip));
+            self.record_native_view_draw(i, r, radii, effective_opacity, pinh.clip, content_clip, vp, turned_clip);
         }
         (faded_slot, text_start)
     }

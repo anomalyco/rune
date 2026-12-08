@@ -164,7 +164,7 @@ impl RuntimeCore {
     /// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
     pub(crate) fn takes_focus(&self, n: &Node) -> bool {
         if n.focus.disabled || n.focus.opt_out { return false; }
-        n.focus.enabled || (self.commit.defaults.web_focus && n.handlers.on_press.is_some() && PRESSABLE_ROLES.contains(&n.role))
+        n.focus.enabled || n.native_view.as_ref().is_some_and(crate::NativeView::takes_tab_focus) || (self.commit.defaults.web_focus && n.handlers.on_press.is_some() && PRESSABLE_ROLES.contains(&n.role))
     }
 
     /// Whether a pointer press may focus non-textbox node `n`: false when marked

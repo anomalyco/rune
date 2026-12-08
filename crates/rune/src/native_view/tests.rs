@@ -1,0 +1,655 @@
+//! Deterministic cross-platform unit tests for [`NativeView`], [`El::native_view`],
+//! [`NativeViewDraw`], clipping, lifecycle, modals, `El::inert`, Tab order, `El::cache()`,
+//! drag-preview isolation, `Presented` diffing, and struct size invariants.
+
+use std::collections::HashSet;
+use std::mem::size_of;
+
+use crate::memo::memo;
+use crate::system_material::{PresentFlag, STATIC_SETTLE_FRAMES, material_sync_flag};
+use crate::{Color, Cx, El, Env, Key, KeyEvent, Mods, NativeView, Runtime, ScrollSpec, Tx, col, el};
+
+use super::{AppliedState, clip_and_inner_frames, dedup_last_indices, shown_matches_draws};
+
+fn test_env(scale: f32) -> Env {
+    Env::new(true, scale)
+}
+
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+}
+
+fn tab<S: 'static>(rt: &mut Runtime<S>) {
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+}
+
+fn shift_tab<S: 'static>(rt: &mut Runtime<S>) {
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods { shift: true, ..Mods::default() } });
+    rt.frame(0.0);
+}
+
+#[test]
+fn size_and_cold_allocation_invariants_hold() {
+    assert_eq!(size_of::<El>(), 192, "El must remain 192 bytes (3 cache lines)");
+    assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
+
+    let plain = el().size(10.0, 10.0);
+    assert!(plain.cold.is_empty(), "plain el() must not allocate ElCold");
+}
+
+#[test]
+fn handle_clone_identity_equality_hash_and_support() {
+    let a = NativeView::new();
+    let a_clone = a.clone();
+    let b = NativeView::default();
+
+    assert_eq!(a, a_clone);
+    assert_eq!(a.id(), a_clone.id());
+    assert_ne!(a.id().get(), 0);
+    assert_ne!(a, b);
+    assert_ne!(a.id(), b.id());
+
+    let mut set = HashSet::new();
+    assert!(set.insert(a.clone()));
+    assert!(!set.insert(a_clone));
+    assert!(set.insert(b));
+    assert_eq!(set.len(), 2);
+
+    let dbg = format!("{a:?}");
+    assert!(dbg.contains("NativeView"));
+    assert_eq!(NativeView::is_supported(), cfg!(any(target_os = "macos", target_os = "ios")));
+    assert!(!a.in_window());
+    assert!(!a.has_subviews());
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[test]
+fn unsupported_platform_stub_returns_unavailable_window_handle() {
+    use winit::raw_window_handle::{HandleError, HasWindowHandle};
+    let slot = NativeView::new();
+    assert!(!slot.is_backed());
+    assert!(!slot.in_window());
+    assert!(!slot.has_subviews());
+    assert!(matches!(slot.window_handle(), Err(HandleError::Unavailable)));
+}
+
+#[test]
+fn clip_and_inner_frames_preserves_full_unclipped_size_when_scrolled() {
+    // Unclipped: clip matches full rect, inner sits at (0, 0).
+    let (clip_f, inner_f) = clip_and_inner_frames([20.0, 30.0, 200.0, 120.0], None);
+    assert_eq!(clip_f, [20.0, 30.0, 200.0, 120.0]);
+    assert_eq!(inner_f, [0.0, 0.0, 200.0, 120.0]);
+
+    // Top-clipped by 25pt scroll: outer shrinks to visible 95pt, inner shifts up -25pt keeping full 120pt height.
+    let (clip_f, inner_f) =
+        clip_and_inner_frames([10.0, -25.0, 200.0, 120.0], Some([10.0, 0.0, 200.0, 95.0]));
+    assert_eq!(clip_f, [10.0, 0.0, 200.0, 95.0]);
+    assert_eq!(inner_f, [0.0, -25.0, 200.0, 120.0]);
+
+    // 2D clipped (left by 15pt, top by 10pt, bottom by 20pt).
+    let (clip_f, inner_f) =
+        clip_and_inner_frames([5.0, 10.0, 100.0, 80.0], Some([20.0, 20.0, 85.0, 50.0]));
+    assert_eq!(clip_f, [20.0, 20.0, 85.0, 50.0]);
+    assert_eq!(inner_f, [-15.0, -10.0, 100.0, 80.0]);
+}
+
+#[test]
+fn placement_reports_physical_pixels_and_points_helper_converts_by_scale() {
+    let slot = NativeView::new();
+    let mut rt = Runtime::new(
+        slot.clone(),
+        |s, _| {
+            el().size(300.0, 200.0).child(
+                el().key("host")
+                    .absolute(12.0, 24.0)
+                    .size(160.0, 80.0)
+                    .radius(14.0)
+                    .continuous_corners()
+                    .opacity(0.75)
+                    .native_view(s),
+            )
+        },
+        (300.0, 200.0),
+        test_env(2.0),
+    );
+    rt.frame(0.0);
+
+    assert_eq!(rt.native_views().len(), 1);
+    let draw = &rt.native_views()[0];
+    assert_eq!(draw.view_id, slot.id());
+    assert_eq!(draw.rect, [24.0, 48.0, 320.0, 160.0]);
+    assert_eq!(draw.clip, None);
+    assert_eq!(draw.radius, 28.0);
+    assert!(draw.continuous);
+    assert!((draw.opacity - 0.75).abs() < 1e-5);
+    assert!(!draw.inert);
+
+    let (rect_pt, clip_pt, radius_pt) = draw.points(rt.window_scale());
+    assert_eq!(rect_pt, [12.0, 24.0, 160.0, 80.0]);
+    assert_eq!(clip_pt, None);
+    assert_eq!(radius_pt, 14.0);
+
+    // Zero / negative scale is safely clamped without NaN or Inf.
+    let (clamped, _, r_clamped) = draw.points(0.0);
+    assert!(clamped.iter().all(|v| v.is_finite()));
+    assert!(r_clamped.is_finite());
+
+    // A native_view leaf counts as visible content, not a blank hit zone.
+    assert!(!rt.core().tree.blank_leaves().iter().any(|p| p.contains("host")));
+}
+
+#[test]
+fn scroll_viewport_clips_and_culls_native_views_every_frame() {
+    struct State {
+        a: NativeView,
+        b: NativeView,
+        c: NativeView,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().size(200.0, 100.0).scroll(ScrollSpec::default()).child(
+            col().w_full()
+                .child(el().key("top").size(80.0, 60.0).native_view(&s.a))
+                .child(el().key("mid").size(80.0, 60.0).native_view(&s.b))
+                .child(el().key("bot").size(80.0, 60.0).native_view(&s.c)),
+        )
+    }
+
+    let state = State { a: NativeView::new(), b: NativeView::new(), c: NativeView::new() };
+    let (id_a, id_b, id_c) = (state.a.id(), state.b.id(), state.c.id());
+    let mut rt = Runtime::new(state, view, (200.0, 100.0), test_env(2.0));
+    rt.frame(0.0);
+
+    // At scroll=0 (2x scale): top [0..120] unclipped, mid [120..240] clipped to [120..200], bot culled.
+    assert_eq!(rt.native_views().len(), 2);
+    assert_eq!(rt.native_views()[0].view_id, id_a);
+    assert_eq!(rt.native_views()[0].rect, [0.0, 0.0, 160.0, 120.0]);
+    assert_eq!(rt.native_views()[0].clip, None);
+    let mid_node = rt.native_views()[1].id;
+    assert_eq!(rt.native_views()[1].view_id, id_b);
+    assert_eq!(rt.native_views()[1].rect, [0.0, 120.0, 160.0, 120.0]);
+    assert_eq!(rt.native_views()[1].clip, Some([0.0, 120.0, 160.0, 80.0]));
+
+    // Scroll down 70pt: top culled, mid [-10..50]pt clipped to [0..50]pt, bot [50..110]pt clipped to [50..100]pt.
+    rt.wheel(50.0, 50.0, -70.0);
+    rt.frame(0.016);
+    assert_eq!(rt.native_views().len(), 2);
+    assert_eq!(rt.native_views()[0].id, mid_node, "NodeId must stay stable across scroll frames");
+    assert_eq!(rt.native_views()[0].view_id, id_b);
+    assert_eq!(
+        rt.native_views()[0].points(2.0),
+        ([0.0, -10.0, 80.0, 60.0], Some([0.0, 0.0, 80.0, 50.0]), 0.0)
+    );
+    assert_eq!(rt.native_views()[1].view_id, id_c);
+    assert_eq!(
+        rt.native_views()[1].points(2.0),
+        ([0.0, 50.0, 80.0, 60.0], Some([0.0, 50.0, 80.0, 50.0]), 0.0)
+    );
+}
+
+#[test]
+fn ancestor_clip_window_bounds_collapse_and_unmount_hide_view() {
+    struct State {
+        slot: NativeView,
+        shown: bool,
+        w: f32,
+        h: f32,
+        opacity: f32,
+        x: f32,
+        clip_w: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().size(200.0, 150.0);
+        if s.shown {
+            root = root.child(
+                el().key("clip")
+                    .absolute(0.0, 0.0)
+                    .size(s.clip_w, 150.0)
+                    .clip_soft(0.0)
+                    .child(
+                        el().key("host")
+                            .absolute(s.x, 10.0)
+                            .size(s.w, s.h)
+                            .opacity(s.opacity)
+                            .native_view(&s.slot),
+                    ),
+            );
+        }
+        root
+    }
+
+    let slot = NativeView::new();
+    let mut rt = Runtime::new(
+        State { slot: slot.clone(), shown: true, w: 100.0, h: 50.0, opacity: 1.0, x: 50.0, clip_w: 100.0 },
+        view,
+        (200.0, 150.0),
+        test_env(1.0),
+    );
+    rt.frame(0.0);
+    // Clipped horizontally by ancestor [0..100].
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].rect, [50.0, 10.0, 100.0, 50.0]);
+    assert_eq!(rt.native_views()[0].clip, Some([50.0, 10.0, 50.0, 50.0]));
+
+    // Widen ancestor beyond window, push host across window right edge [0..200].
+    rt.state.clip_w = 400.0;
+    rt.state.x = 160.0;
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].clip, Some([160.0, 10.0, 40.0, 50.0]));
+
+    // Completely outside window -> culled.
+    rt.state.x = 220.0;
+    rt.invalidate();
+    rt.frame(0.032);
+    assert!(rt.native_views().is_empty());
+
+    // Collapsed zero height -> culled.
+    rt.state.x = 10.0;
+    rt.state.h = 0.0;
+    rt.invalidate();
+    rt.frame(0.048);
+    assert!(rt.native_views().is_empty());
+
+    // Zero opacity -> culled.
+    rt.state.h = 50.0;
+    rt.state.opacity = 0.0;
+    rt.invalidate();
+    rt.frame(0.064);
+    assert!(rt.native_views().is_empty());
+
+    // Visible again -> restored.
+    rt.state.opacity = 1.0;
+    rt.invalidate();
+    rt.frame(0.080);
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].view_id, slot.id());
+
+    // Unmount element -> omitted, and slot drops cleanly to app-held clone count.
+    rt.state.shown = false;
+    rt.invalidate();
+    rt.frame(0.096);
+    assert!(rt.native_views().is_empty());
+    assert_eq!(slot.strong_count(), 2, "only `slot` and `rt.state.slot` should remain strong");
+}
+
+#[test]
+fn modal_hides_covered_host_while_inert_keeps_host_visible_and_noninteractive() {
+    struct State {
+        bg: NativeView,
+        modal_view: NativeView,
+        inert: bool,
+        modal_open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let bg_host = el().key("bg").absolute(0.0, 0.0).size(100.0, 60.0).native_view(&s.bg);
+        let bg_wrap = if s.inert { el().size(200.0, 200.0).inert().child(bg_host) } else { el().size(200.0, 200.0).child(bg_host) };
+        let mut root = el().size(200.0, 200.0).child(bg_wrap);
+        if s.modal_open {
+            root = root.child(
+                el().key("dialog")
+                    .absolute(20.0, 20.0)
+                    .size(160.0, 120.0)
+                    .modal(true, |_: &mut State| {})
+                    .child(el().key("inside").size(80.0, 40.0).native_view(&s.modal_view)),
+            );
+        }
+        root
+    }
+
+    let bg = NativeView::new();
+    let modal_view = NativeView::new();
+    let mut rt = Runtime::new(
+        State { bg: bg.clone(), modal_view: modal_view.clone(), inert: false, modal_open: false },
+        view,
+        (200.0, 200.0),
+        test_env(1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].view_id, bg.id());
+    assert!(!rt.native_views()[0].inert);
+
+    // Inside El::inert without a modal: remains visible with `inert == true`.
+    rt.state.inert = true;
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].view_id, bg.id());
+    assert!(rt.native_views()[0].inert);
+
+    // Behind an active modal: background host is hidden (omitted); host inside the modal stays visible.
+    rt.state.inert = false;
+    rt.state.modal_open = true;
+    rt.invalidate();
+    rt.frame(0.032);
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].view_id, modal_view.id());
+    assert!(!rt.native_views()[0].inert);
+
+    // Closing modal restores background host.
+    rt.state.modal_open = false;
+    rt.invalidate();
+    rt.frame(0.048);
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].view_id, bg.id());
+}
+
+#[test]
+fn tab_order_includes_occupied_host_and_skips_empty_inert_modal_disabled_and_negative() {
+    struct State {
+        slot: NativeView,
+        inert: bool,
+        disabled: bool,
+        opt_out: bool,
+        neg_tab: bool,
+        modal_open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut host = el().key("host").size(80.0, 24.0).native_view(&s.slot);
+        if s.disabled {
+            host = host.disabled(true);
+        }
+        if s.opt_out {
+            host = host.focusable(false);
+        }
+        if s.neg_tab {
+            host = host.tab_index(-1);
+        }
+        if s.inert {
+            host = el().inert().child(host);
+        }
+        let mut root = col().size(240.0, 200.0)
+            .child(el().key("before").role("button").label("before").size(80.0, 24.0).focusable(true))
+            .child(host)
+            .child(el().key("after").role("button").label("after").size(80.0, 24.0).focusable(true));
+        if s.modal_open {
+            root = root.child(
+                el().key("dialog")
+                    .size(160.0, 80.0)
+                    .modal(true, |_: &mut State| {})
+                    .child(el().key("mbtn").role("button").label("ok").size(60.0, 24.0).focusable(true)),
+            );
+        }
+        root
+    }
+
+    let slot = NativeView::new();
+    let mut rt = Runtime::new(
+        State { slot: slot.clone(), inert: false, disabled: false, opt_out: false, neg_tab: false, modal_open: false },
+        view,
+        (240.0, 200.0),
+        test_env(1.0),
+    );
+    rt.set_tab_visits_controls(true);
+    rt.frame(0.0);
+
+    // Empty host is skipped by Tab.
+    tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("before"));
+    tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"));
+
+    // Occupied host enters Tab order both forward and backward.
+    slot.set_test_occupied(true);
+    shift_tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("host"));
+    shift_tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("before"));
+    tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("host"));
+    tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"));
+
+    // Also admitted when tab_visits_controls is false (macOS text-boxes-and-lists mode).
+    rt.set_tab_visits_controls(false);
+    tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("host"));
+    rt.set_tab_visits_controls(true);
+
+    // Skipped inside El::inert.
+    rt.state.inert = true;
+    rt.invalidate();
+    rt.frame(0.016);
+    tab(&mut rt);
+    assert_ne!(focused_key(&rt).as_deref(), Some("host"));
+    tab(&mut rt);
+    assert_ne!(focused_key(&rt).as_deref(), Some("host"));
+    rt.state.inert = false;
+
+    // Skipped when disabled, focusable(false), or tab_index(-1).
+    for mode in 0..3 {
+        rt.state.disabled = mode == 0;
+        rt.state.opt_out = mode == 1;
+        rt.state.neg_tab = mode == 2;
+        rt.invalidate();
+        rt.frame(0.032 + mode as f64 * 0.016);
+        let mut visited = HashSet::new();
+        for _ in 0..3 {
+            tab(&mut rt);
+            let key = focused_key(&rt);
+            assert_ne!(key.as_deref(), Some("host"), "mode={mode} should exclude host from tab order");
+            if let Some(k) = key {
+                visited.insert(k);
+            }
+        }
+        assert!(visited.contains("before") && visited.contains("after"), "mode={mode} should still visit before and after");
+    }
+    rt.state.disabled = false;
+    rt.state.opt_out = false;
+    rt.state.neg_tab = false;
+
+    // Skipped behind an active modal.
+    rt.state.modal_open = true;
+    rt.invalidate();
+    rt.frame(0.080);
+    tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("mbtn"));
+    tab(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("mbtn"));
+}
+
+#[test]
+fn cache_layer_paint_keep_and_memo_swap_preserve_and_update_native_views() {
+    struct State {
+        slot: NativeView,
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let slot = s.slot.clone();
+        let key_id = slot.id().get();
+        el().size(200.0, 200.0)
+            .child(
+                el().key("cached").size(100.0, 100.0).cache().child(
+                    memo("nv-memo", key_id, move || {
+                        el().key("host").size(60.0, 40.0).native_view(&slot)
+                    }),
+                ),
+            )
+            .child(el().key("sibling").absolute(120.0, s.tick as f32).size(10.0, 10.0).fill(Color::WHITE))
+    }
+
+    let first = NativeView::new();
+    let second = NativeView::new();
+    let mut rt = Runtime::new(State { slot: first.clone(), tick: 0 }, view, (200.0, 200.0), test_env(1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].view_id, first.id());
+
+    // Moving an unrelated sibling keeps the cached native view live.
+    rt.state.tick = 16;
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].view_id, first.id());
+
+    // Swapping the NativeView inside the memo updates Runtime::native_views().
+    rt.state.slot = second.clone();
+    rt.invalidate();
+    rt.frame(0.032);
+    assert_eq!(rt.native_views().len(), 1);
+    assert_eq!(rt.native_views()[0].view_id, second.id());
+}
+
+#[test]
+fn paint_carry_isolates_nested_paint_passes_from_live_native_views() {
+    let slot = NativeView::new();
+    let mut rt = Runtime::new(
+        slot.clone(),
+        |s, _| el().size(120.0, 80.0).native_view(s),
+        (200.0, 200.0),
+        test_env(1.0),
+    );
+    rt.frame(0.0);
+    let baseline = rt.native_views().to_vec();
+    assert_eq!(baseline.len(), 1);
+
+    {
+        let mut guard = rt.core_mut().carry_paint(false);
+        let extra = baseline[0].clone();
+        guard.paint.push_native_view(extra);
+        assert_eq!(guard.paint.native_views().len(), 2);
+    }
+    assert_eq!(rt.native_views(), baseline.as_slice());
+}
+
+#[test]
+fn accessibility_tree_exposes_native_view_host_as_group() {
+    let slot = NativeView::new();
+    let mut rt = Runtime::new(
+        slot,
+        |s, _| el().size(200.0, 200.0).child(el().key("map").label("City map").size(120.0, 80.0).native_view(s)),
+        (200.0, 200.0),
+        test_env(1.0),
+    );
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    let found = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("City map"));
+    assert!(found.is_some(), "hosted native view node must appear in accessibility tree");
+    if let Some((_, node)) = found {
+        assert_eq!(node.role(), accesskit::Role::Group);
+    }
+}
+
+#[test]
+fn paint_order_dedup_matching_and_transaction_settle_gate() {
+    let a = NativeView::new();
+    let b = NativeView::new();
+    let mut rt = Runtime::new(
+        (a.clone(), b.clone(), false),
+        |s, _| {
+            let first = el().key("a").absolute(0.0, 0.0).size(50.0, 50.0).native_view(&s.0);
+            let first = if s.2 { first.raise() } else { first };
+            el().size(200.0, 200.0)
+                .child(first)
+                .child(el().key("b").absolute(20.0, 20.0).size(50.0, 50.0).native_view(&s.1))
+        },
+        (200.0, 200.0),
+        test_env(1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.native_views().len(), 2);
+    assert_eq!(rt.native_views()[0].view_id, a.id());
+    assert_eq!(rt.native_views()[1].view_id, b.id());
+
+    let shown: Vec<AppliedState> = rt.native_views().iter().map(|d| AppliedState::from_draw(d, 1.0)).collect();
+    assert!(shown_matches_draws(&shown, rt.native_views(), 1.0));
+
+    // Raising `a` flips paint order and invalidates `shown_matches_draws`.
+    rt.state.2 = true;
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(rt.native_views()[0].view_id, b.id());
+    assert_eq!(rt.native_views()[1].view_id, a.id());
+    assert!(!shown_matches_draws(&shown, rt.native_views(), 1.0));
+
+    // Duplicate slot in one frame: last draw wins in paint order.
+    let dup = vec![rt.native_views()[0].clone(), rt.native_views()[1].clone(), rt.native_views()[0].clone()];
+    assert_eq!(dedup_last_indices(&dup), vec![1, 2]);
+
+    // PresentFlag coordinates native_views independently from materials.
+    let mut flag = PresentFlag::default();
+    assert_eq!(flag.native_views(true), Some(true));
+    assert_eq!(flag.materials(true), None);
+    assert_eq!(flag.materials(false), None);
+    assert!(flag.written());
+    assert_eq!(flag.native_views(false), Some(false));
+    assert!(!flag.written());
+
+    // Static settle drops transactions after STATIC_SETTLE_FRAMES unchanged frames.
+    let mut static_frames = 0u8;
+    for _ in 1..STATIC_SETTLE_FRAMES {
+        assert_eq!(material_sync_flag(false, &mut static_frames), None);
+    }
+    assert_eq!(material_sync_flag(false, &mut static_frames), Some(false));
+    assert_eq!(material_sync_flag(true, &mut static_frames), Some(true));
+    assert_eq!(static_frames, 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn presented_detects_native_view_changes_without_retaining_slot() {
+    use crate::window::Presented;
+
+    let cfg = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        width: 200,
+        height: 100,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        view_formats: Vec::new(),
+    };
+    struct State {
+        slot: Option<NativeView>,
+        x: f32,
+        inert: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().size(200.0, 100.0);
+        if let Some(slot) = &s.slot {
+            let mut host = el().key("nv").absolute(s.x, 10.0).size(60.0, 40.0).native_view(slot);
+            if s.inert {
+                host = el().inert().child(host);
+            }
+            root = root.child(host);
+        }
+        root
+    }
+
+    let slot = NativeView::new();
+    let weak = slot.downgrade();
+    let mut rt = Runtime::new(State { slot: Some(slot), x: 10.0, inert: false }, view, (200.0, 100.0), test_env(1.0));
+    rt.frame(0.0);
+
+    let mut presented = None;
+    Presented::record(&mut presented, &rt, &cfg, false);
+    assert!(presented.as_ref().is_some_and(|p| p.unchanged(&rt, &cfg, false, None)));
+
+    // Moving the native view invalidates the idle snapshot even with zero GPU instances.
+    rt.state.x = 24.0;
+    rt.invalidate();
+    rt.frame(0.016);
+    assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));
+    Presented::record(&mut presented, &rt, &cfg, false);
+    assert!(presented.as_ref().is_some_and(|p| p.unchanged(&rt, &cfg, false, None)));
+
+    // Toggling `inert` invalidates the idle snapshot.
+    rt.state.inert = true;
+    rt.invalidate();
+    rt.frame(0.032);
+    assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));
+    Presented::record(&mut presented, &rt, &cfg, false);
+
+    // Dropping the last clone + unmounting releases NativeViewInner even while `presented` is kept.
+    rt.state.slot = None;
+    rt.invalidate();
+    rt.frame(0.048);
+    assert_eq!(weak.strong_count(), 0, "Presented must not keep a dropped NativeView alive");
+    assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));
+}

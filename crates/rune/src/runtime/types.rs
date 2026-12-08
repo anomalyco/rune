@@ -98,6 +98,7 @@ pub(crate) struct NodeCold {
     /// `El::aspect_fit`: the ratio and the element's own style, which the fitted size replaces.
     pub(super) aspect_fit: Option<Box<(f32, CompactStyle)>>,
     pub(super) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
+    pub(crate) native_view: Option<crate::NativeView>,
     /// `El::help`.
     pub(crate) help: Option<String>,
     /// Per-keycap icons for `El::help_keys`.
@@ -167,6 +168,7 @@ impl crate::cold::Empty for NodeCold {
         pixel_aspect: None,
         aspect_fit: None,
         material: None,
+        native_view: None,
         help: None,
         help_icons: Vec::new(),
         help_cut: false,

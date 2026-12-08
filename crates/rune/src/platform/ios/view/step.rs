@@ -318,6 +318,7 @@ unsafe fn run_event(
                 lifecycle::remove_observers(&mut inner.observers);
                 inner.scroll_top.teardown();
             }
+            inner.native_views.detach_all();
         }
         let is_wake = matches!(ev, Event::Wake);
         let effects = machine::step(&mut inner.state, ev);
@@ -365,6 +366,7 @@ unsafe fn run_event(
                     let _ = inner.app.take_haptics();
                     #[cfg(feature = "accessibility")]
                     inner.a11y.reset_throttle();
+                    inner.native_views.detach_all();
                     inner.app.detach_layer();
                 }
                 Effect::SetDark(dark) => inner.app.set_dark(dark),
@@ -453,6 +455,8 @@ unsafe fn run_event(
                         let haptics = inner.app.take_haptics();
                         // SAFETY: `view` is a live `RuneView` on UIKit's main thread.
                         unsafe { inner.haptics.flush(view, haptics, frame.drew) };
+                        let (nv_draws, nv_scale) = inner.app.native_view_draws();
+                        inner.native_views.sync(view, nv_draws, nv_scale);
                         #[cfg(feature = "accessibility")]
                         if let Some((rt, _)) = inner.app.runtime_core_mut() {
                             // SAFETY: `view` is a live `RuneView` on the main thread.

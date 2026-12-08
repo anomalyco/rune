@@ -121,6 +121,7 @@ impl RuntimeCore {
         self.surfaces.clear();
         self.paint.clear_materials();
         self.paint.clear_web_images();
+        self.paint.clear_native_views();
         self.hit.clear_frame_hits();
         self.clear_help_hits();
         self.clear_drop_hits();

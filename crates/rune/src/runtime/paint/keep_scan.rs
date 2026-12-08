@@ -395,6 +395,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
         c.scroll.is_none()
             && c.looping.is_none()
             && c.material.is_none()
+            && c.native_view.is_none()
             && c.sticky.is_none()
             && c.above.is_none()
             && c.matched.is_none()
@@ -639,6 +640,21 @@ impl state::PaintState {
         &self.web_images
     }
 
+    #[inline]
+    pub(in crate::runtime) fn clear_native_views(&mut self) {
+        self.native_views.clear();
+    }
+
+    #[inline]
+    pub(crate) fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) {
+        self.native_views.push(draw);
+    }
+
+    #[inline]
+    pub(crate) fn native_views(&self) -> &[crate::native_view::NativeViewDraw] {
+        &self.native_views
+    }
+
     pub(in crate::runtime) fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
         if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
             return false;
@@ -702,6 +718,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_vec(&mut ps.cache_inside_scratch, 32);
     shrink_vec(&mut ps.materials, 16);
     shrink_vec(&mut ps.web_images, 16);
+    shrink_vec(&mut ps.native_views, 16);
     shrink_vec(&mut ps.wayland_material_blurs, 16);
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     shrink_vec(&mut ps.windows_material_draws, 16);

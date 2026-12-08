@@ -543,11 +543,17 @@ impl OverlayCore {
             matches!(backing, Backing::Layer(_)),
             crate::window::damage::vulkan_present::presents_rects(&surface),
         );
+        #[cfg(target_os = "macos")]
+        let materials = crate::system_material::macos::Materials::new();
+        #[cfg(target_os = "macos")]
+        let native_views = crate::native_view::macos::NativeViews::new(materials.present_flag());
         Some(Live {
             #[cfg(target_os = "macos")]
             pacing,
             #[cfg(target_os = "macos")]
-            materials: crate::system_material::macos::Materials::new(),
+            materials,
+            #[cfg(target_os = "macos")]
+            native_views,
             #[cfg(target_os = "macos")]
             fn_key,
             #[cfg(target_os = "macos")]

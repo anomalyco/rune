@@ -502,7 +502,9 @@ pub(super) fn submit_and_present_window(
     #[cfg(target_os = "macos")]
     {
         let (draws, scale) = crate::system_material::present_draws(host.app.rt());
-        l.native.materials.present(draws, scale, || gpu.queue.present(frame));
+        let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
+        let native = &mut l.native;
+        native.native_views.present(nv_draws, scale, || native.materials.present(draws, scale, || gpu.queue.present(frame)));
     }
     #[cfg(target_os = "windows")]
     if let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())

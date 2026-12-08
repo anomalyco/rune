@@ -211,6 +211,7 @@ impl RuntimeCore {
         self.kbd.tab_visits_all()
             || option_tab
             || self.tree.nodes[i].input.is_some()
+            || self.tree.nodes[i].native_view.as_ref().is_some_and(crate::NativeView::takes_tab_focus)
             || self.tree.nodes[i].focus.key.is_some()
             || self.tree.nodes[i].focus.tab_always
             || self.is_caret_browsing_node(&self.tree.nodes[i])
