@@ -420,6 +420,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
             el().key(item_key(&build_list_key, &item_id)),
             tree,
             item.label.clone(),
+            item.description,
             is_selected,
             item.level,
             item.expanded,

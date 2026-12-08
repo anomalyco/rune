@@ -649,6 +649,9 @@ impl<S: 'static> SortableList<S> {
             .w_full()
             .gap(self.gap)
             .child(header_el);
+        if let Some(desc) = group.description {
+            group_col = group_col.description(desc);
+        }
         if let Some(items_el) = items_el {
             group_col = group_col.child(items_el);
         }
@@ -733,7 +736,7 @@ impl<S: 'static> SortableList<S> {
             );
 
             let mut slot = apply_item_slot_a11y(
-                el().key(item_key(&self.key, &item.id)), self.tree, item.label.clone(),
+                el().key(item_key(&self.key, &item.id)), self.tree, item.label.clone(), item.description,
                 item.selected, item.level, item.expanded, item.position_in_set, (index + 1, count),
             )
             .w_full()
