@@ -536,25 +536,31 @@ fn from_f32_and_bounds_handle_edge_floats_and_nans() {
 }
 
 #[test]
-fn kind_runs_matches_reference_across_valid_none_and_out_of_bounds_spans() {
-    let reference = |kinds: &[Option<Kind>], span: std::ops::Range<u32>| -> Vec<std::ops::Range<u32>> {
+fn pipeline_runs_matches_reference_across_valid_unknown_and_out_of_bounds_spans() {
+    use super::draw::{RunKind, RunPipeline, pipeline_runs};
+    let reference = |kinds: &[RunKind], span: std::ops::Range<u32>, pinned: [bool; 3], lcd: bool| -> Vec<(std::ops::Range<u32>, RunPipeline)> {
+        let slot = |at: u32| kinds.get(at as usize).copied().unwrap_or(RunKind::Unknown).pipeline(pinned, lcd);
         let mut at = span.start;
         let mut out = Vec::new();
         while at < span.end {
-            let kind = kinds.get(at as usize).copied();
+            let first = slot(at);
             let start = at;
-            while at < span.end && kinds.get(at as usize).copied() == kind { at += 1; }
-            out.push(start..at);
+            while at < span.end && slot(at) == first { at += 1; }
+            out.push((start..at, first));
         }
         out
     };
     let kinds = [
-        Some(Kind::Rect), Some(Kind::Rect), Some(Kind::Glyph), None, None,
-        Some(Kind::Shadow), Some(Kind::Rect), None,
+        RunKind::Rect, RunKind::Rect, RunKind::GrayGlyph, RunKind::LcdGlyph, RunKind::Unknown,
+        RunKind::Shadow, RunKind::Other, RunKind::Rect, RunKind::Unknown,
     ];
-    for span in [0..0, 0..1, 0..8, 2..6, 3..5, 6..12, 8..12, 10..10] {
-        let got: Vec<_> = kind_runs(&kinds, span.clone()).collect();
-        assert_eq!(got, reference(&kinds, span.clone()), "span {span:?}");
+    for lcd in [false, true] {
+        for pinned in [[true, true, true], [true, true, false], [true, false, false], [false, false, false]] {
+            for span in [0..0, 0..1, 0..9, 2..7, 3..6, 7..13, 9..13, 11..11] {
+                let got: Vec<_> = pipeline_runs(&kinds, span.clone(), pinned, lcd).collect();
+                assert_eq!(got, reference(&kinds, span.clone(), pinned, lcd), "lcd={lcd} pinned={pinned:?} span={span:?}");
+            }
+        }
     }
 }
 

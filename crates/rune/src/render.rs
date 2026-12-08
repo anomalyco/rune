@@ -71,6 +71,8 @@ mod abi_tests;
 #[cfg(test)]
 mod backdrop_tests;
 #[cfg(test)]
+mod draw_tests;
+#[cfg(test)]
 mod external_gpu_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod image_p3_tests;
@@ -93,6 +95,7 @@ mod warm_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod webgl_shader_tests;
 
+use draw::RunKind;
 use pass::{ActivePass, Backdrop};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -388,8 +391,8 @@ pub struct Renderer {
     /// The pinned pipelines being made on their thread (`variant::start_pinned`), for this format.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pinned_building: Option<(wgpu::TextureFormat, std::sync::mpsc::Receiver<Vec<Option<wgpu::RenderPipeline>>>)>,
-    /// Each instance's kind (`params[1]`), as batched: where a run of one kind starts and ends.
-    kinds: Vec<Option<Kind>>,
+    /// Each instance's pipeline-selection class, as batched: where a run of one pipeline starts and ends.
+    kinds: Vec<RunKind>,
     lcd_frame: bool,
     /// The window's wake, for work a frame starts on another thread (set_frame_wake).
     frame_wake: Option<std::sync::Arc<crate::live::Wake>>,
@@ -576,35 +579,4 @@ pub(crate) fn report_pinned() {
     if std::env::var_os("RUNE_PINNED").is_none() || frame % 60 != 0 { return; }
     let [whole, split] = [0, 1].map(|i| PINNED_DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     eprintln!("rune-pinned: {split} instances split into runs, {whole} drawn unsplit (frame {frame})");
-}
-
-/// Most runs a span is split into (`few_runs`), and fewest instances a run has on average.
-const MAX_RUNS: usize = 64;
-const MIN_RUN: usize = 8;
-
-/// Whether `span` splits into few enough runs of one kind to draw them with the pinned pipelines: one run,
-/// or at most `MAX_RUNS` of `MIN_RUN` instances or more on average.
-fn few_runs(kinds: &[Option<Kind>], span: std::ops::Range<u32>) -> bool {
-    let len = span.len();
-    let runs = kind_runs(kinds, span).take(MAX_RUNS + 1).count();
-    runs <= 1 || (runs <= MAX_RUNS && runs * MIN_RUN <= len)
-}
-
-/// `span` split into runs of instances of one kind (`kinds` by instance).
-fn kind_runs(kinds: &[Option<Kind>], span: std::ops::Range<u32>) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
-    let mut at = span.start as usize;
-    let end = span.end as usize;
-    let slice = &kinds[..end.min(kinds.len())];
-    std::iter::from_fn(move || {
-        if at >= end { return None; }
-        let start = at;
-        let Some(&first) = slice.get(at) else {
-            at = end;
-            return Some(start as u32..end as u32);
-        };
-        let mut cur = at + 1;
-        while let Some(&k) = slice.get(cur) && k == first { cur += 1; }
-        at = cur;
-        Some(start as u32..cur as u32)
-    })
 }
