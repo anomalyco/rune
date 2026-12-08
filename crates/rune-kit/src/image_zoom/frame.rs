@@ -79,7 +79,7 @@ impl<S: 'static> ControlsBind for FrameHandlers<S> {
 impl<S: 'static> FrameBind for FrameHandlers<S> {
     fn backdrop(&self, e: El) -> El {
         let backdrop_close = self.close.clone();
-        e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        e.on_background_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.focus(KEY, false);
             if let Some(c) = &backdrop_close {
                 c(s, tx);

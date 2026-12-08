@@ -547,3 +547,264 @@ fn preview_frame_preserves_percentage_sizing_and_selectable_text_without_closing
     rt.frame(0.21);
     assert!(!rt.state.open, "clicking backdrop left of sheet closes PreviewFrame");
 }
+
+fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v.get("key").and_then(|k| k.as_str()) == Some(key) {
+        return Some(v);
+    }
+    v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+fn collect_buttons<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    if matches!(v.get("role").and_then(|r| r.as_str()), Some("button" | "default-button")) {
+        out.push(v);
+    }
+    if let Some(children) = v.get("children").and_then(|c| c.as_array()) {
+        for child in children {
+            collect_buttons(child, out);
+        }
+    }
+}
+
+fn has_action(node: &serde_json::Value, action: &str) -> bool {
+    node.get("actions")
+        .and_then(|a| a.as_array())
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(action)))
+}
+
+fn click_point<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32, t: f64) {
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(t);
+    rt.pointer_up(x, y);
+    rt.frame(t + 0.01);
+}
+
+#[test]
+fn preview_controls_bar_and_flanks_expose_no_unnamed_buttons_and_block_backdrop_clicks() {
+    struct App {
+        zoom: ImageZoom,
+        open: bool,
+        downloads: u32,
+        with_flanks: bool,
+        web_focus: bool,
+    }
+
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        cx.press_cursor(rune::Cursor::Pointer);
+        if s.web_focus {
+            cx.web_focus();
+        }
+        let k = Kit::neutral(true);
+        let root = el().w_full().h_full();
+        if !s.open {
+            return root;
+        }
+        let mut preview = Preview::new(
+            |s: &mut App| &mut s.zoom,
+            [100.0, 100.0],
+            el().size(100.0, 100.0),
+        )
+        .on_close(|s: &mut App, _| s.open = false);
+        if s.with_flanks {
+            preview = preview
+                .leading(
+                    row()
+                        .key("counter")
+                        .size(76.0, 28.0)
+                        .fill(k.c.layer_01)
+                        .child(text("3 of 12")),
+                )
+                .trailing(
+                    crate::Button::new("Download")
+                        .on_press_tx(|s: &mut App, _| s.downloads += 1)
+                        .build(&k)
+                        .key("download-btn"),
+                );
+        }
+        root.child(preview.build(&s.zoom, &k, [800.0, 600.0], true))
+    }
+
+    let expected_zoom_out = rune::labels::label(rune::Label::ZoomOut);
+    let expected_fit = rune::labels::label(rune::Label::ZoomToFit);
+    let expected_zoom_in = rune::labels::label(rune::Label::ZoomIn);
+    let expected_close = rune::labels::label(rune::Label::Close);
+
+    for (with_flanks, web_focus) in [(false, false), (true, false), (true, true)] {
+        let mut rt = Runtime::new(
+            App { zoom: ImageZoom::new(), open: true, downloads: 0, with_flanks, web_focus },
+            view,
+            (800.0, 600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        let tree = rt.accessibility_json();
+        let controls = find_a11y(&tree, "image-preview-controls")
+            .expect("image-preview-controls must remain in AccessKit tree");
+        assert_eq!(
+            controls["role"], "group",
+            "with_flanks={with_flanks} web_focus={web_focus}: controls bar must be a group, not a button: {controls}",
+        );
+        assert!(
+            controls.get("actions").is_none(),
+            "with_flanks={with_flanks} web_focus={web_focus}: controls bar must not expose click/focus actions: {controls}",
+        );
+
+        let mut buttons = Vec::new();
+        collect_buttons(&tree, &mut buttons);
+        for btn in &buttons {
+            let name = btn.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            assert!(
+                !name.trim().is_empty(),
+                "with_flanks={with_flanks} web_focus={web_focus}: found unnamed button in Preview: {btn}",
+            );
+        }
+        let expected_count = if with_flanks { 5 } else { 4 };
+        assert_eq!(
+            buttons.len(),
+            expected_count,
+            "with_flanks={with_flanks} web_focus={web_focus}: unexpected button nodes: {buttons:?}",
+        );
+
+        for (key, expected_name) in [
+            ("image-preview-zoom-out", expected_zoom_out.as_str()),
+            ("image-preview-zoom-level", expected_fit.as_str()),
+            ("image-preview-zoom-in", expected_zoom_in.as_str()),
+            (CLOSE_KEY, expected_close.as_str()),
+        ] {
+            let btn = find_a11y(controls, key)
+                .unwrap_or_else(|| panic!("missing accessible button {key} inside controls: {controls}"));
+            assert_eq!(btn["role"], "button");
+            assert_eq!(btn["name"], expected_name);
+            assert!(has_action(btn, "click"), "{key} must expose click action");
+        }
+
+        // Hovering and clicking the 2 pt gap between buttons, left bar padding, and divider must
+        // neither show a pointer cursor nor dismiss the preview.
+        let bar_r = rect_of(&rt, "image-preview-controls");
+        let out_r = rect_of(&rt, "image-preview-zoom-out");
+        let level_r = rect_of(&rt, "image-preview-zoom-level");
+        assert!(out_r[0] + out_r[2] < level_r[0], "expected gap between zoom-out and zoom-level");
+        let gap_x = (out_r[0] + out_r[2] + level_r[0]) / 2.0;
+        let gap_y = center_y(bar_r);
+        rt.pointer_move(gap_x, gap_y);
+        assert_eq!(rt.cursor(), rune::Cursor::Default, "bar gap must not inherit press_cursor");
+        click_point(&mut rt, gap_x, gap_y, 0.1);
+        assert!(rt.state.open, "clicking gap between zoom buttons must not close preview");
+
+        click_point(&mut rt, bar_r[0] + 0.5, gap_y, 0.2);
+        assert!(rt.state.open, "clicking controls bar padding must not close preview");
+
+        click_center(&mut rt, "image-preview-divider", 0.3);
+        assert!(rt.state.open, "clicking divider inside zoom bar must not close preview");
+
+        if with_flanks {
+            let dl = find_a11y(&tree, "download-btn").expect("trailing interactive button");
+            assert_eq!(dl["role"], "button");
+            assert_eq!(dl["name"], "Download");
+            click_center(&mut rt, "counter", 0.35);
+            assert!(rt.state.open, "clicking static leading badge must not close preview");
+            click_center(&mut rt, "download-btn", 0.4);
+            assert!(rt.state.open, "clicking trailing button must not close preview");
+            assert_eq!(rt.state.downloads, 1, "trailing button click must fire its handler");
+
+            // Web a11y mirror exposes the trailing button and must not promote the static
+            // leading badge into a button.
+            let web_items: Vec<serde_json::Value> =
+                serde_json::from_str(&rt.a11y_json()).expect("valid web a11y json");
+            assert!(
+                web_items.iter().any(|item| {
+                    item.get("k").and_then(|k| k.as_str()) == Some("button")
+                        && item.get("t").and_then(|t| t.as_str()) == Some("Download")
+                }),
+                "expected trailing Download button in web a11y mirror: {web_items:?}",
+            );
+            assert!(
+                !web_items.iter().any(|item| {
+                    item.get("k").and_then(|k| k.as_str()) == Some("button")
+                        && item.get("t").and_then(|t| t.as_str()) == Some("3 of 12")
+                }),
+                "static leading badge must not mirror as a button: {web_items:?}",
+            );
+        }
+
+        // Real zoom button still works without dismissing.
+        let before_level = rt.state.zoom.level();
+        click_center(&mut rt, "image-preview-zoom-in", 0.5);
+        assert!(rt.state.open);
+        assert!(rt.state.zoom.level() > before_level, "zoom-in button must remain clickable");
+
+        // Pressing the backdrop outside the bar still closes the preview.
+        click_point(&mut rt, 20.0, 20.0, 0.6);
+        assert!(!rt.state.open, "clicking backdrop outside controls must close preview");
+    }
+}
+
+#[test]
+fn preview_frame_controls_and_backdrop_expose_no_unnamed_buttons() {
+    struct App {
+        open: bool,
+        zoom_pct: u32,
+    }
+
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        cx.web_focus();
+        let k = Kit::neutral(true);
+        let root = el().w_full().h_full();
+        if !s.open {
+            return root;
+        }
+        let frame = PreviewFrame::new(el().key("doc").size(320.0, 200.0).fill(k.c.bg_base))
+            .zoom(
+                format!("{}%", s.zoom_pct),
+                |s: &mut App, _| s.zoom_pct = s.zoom_pct.saturating_sub(25),
+                |s: &mut App, _| s.zoom_pct = 100,
+                |s: &mut App, _| s.zoom_pct += 25,
+            )
+            .leading(row().key("page-badge").size(64.0, 28.0).fill(k.c.layer_01).child(text("1 / 4")))
+            .trailing(row().key("kind-badge").size(48.0, 28.0).fill(k.c.layer_01).child(text("PDF")))
+            .on_close(|s: &mut App, _| s.open = false)
+            .build(&k);
+        root.child(frame)
+    }
+
+    let mut rt = Runtime::new(
+        App { open: true, zoom_pct: 100 },
+        view,
+        (900.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_json();
+    let controls = find_a11y(&tree, "image-preview-controls").expect("controls bar");
+    assert_eq!(controls["role"], "group");
+    assert!(controls.get("actions").is_none());
+
+    let backdrop = find_a11y(&tree, "image-preview-backdrop").expect("backdrop node");
+    assert_eq!(backdrop["role"], "group", "backdrop scrim must stay a group, not an unnamed button: {backdrop}");
+
+    let mut buttons = Vec::new();
+    collect_buttons(&tree, &mut buttons);
+    assert_eq!(buttons.len(), 4, "expected only the 4 real bar buttons: {buttons:?}");
+    for btn in &buttons {
+        let name = btn.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        assert!(!name.trim().is_empty(), "unnamed button in PreviewFrame: {btn}");
+    }
+
+    // Gap inside bar and static flanking badges block backdrop dismissal.
+    let bar_r = rect_of(&rt, "image-preview-controls");
+    let out_r = rect_of(&rt, "image-preview-zoom-out");
+    let level_r = rect_of(&rt, "image-preview-zoom-level");
+    click_point(&mut rt, (out_r[0] + out_r[2] + level_r[0]) / 2.0, center_y(bar_r), 0.1);
+    assert!(rt.state.open, "clicking gap in PreviewFrame controls must not close");
+    click_center(&mut rt, "page-badge", 0.2);
+    assert!(rt.state.open, "clicking leading badge in PreviewFrame must not close");
+    click_center(&mut rt, "kind-badge", 0.3);
+    assert!(rt.state.open, "clicking trailing badge in PreviewFrame must not close");
+
+    // Clicking the backdrop itself still closes PreviewFrame.
+    click_point(&mut rt, 20.0, 20.0, 0.4);
+    assert!(!rt.state.open, "clicking backdrop must close PreviewFrame");
+}

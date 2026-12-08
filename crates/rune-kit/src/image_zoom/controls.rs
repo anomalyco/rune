@@ -76,7 +76,10 @@ impl ControlsConfig {
             .center_y()
             .radius(8.0)
             .fill(fill)
-            .on_press_tx_any(|_| {});
+            // Primary hit target without a press handler: stops clicks on the pill background,
+            // gaps, and divider from dismissing the preview backdrop while keeping the bar a plain
+            // non-focusable `group` (never an unnamed `button` with a spurious click action).
+            .no_window_drag();
         if let Some(t) = self.controls {
             bar = bar.transition(t);
         }
@@ -132,8 +135,9 @@ impl ControlsConfig {
                 }
                 // Tight press-stopper wrapper: keeps presses on static badges (like a counter)
                 // from falling through to the preview backdrop without overwriting any `on_press`
-                // the caller attached to `e`.
-                el().on_press_tx_any(|_| {}).child(e)
+                // the caller attached to `e` and without exposing an unnamed wrapper `button` in
+                // the accessibility tree.
+                el().no_window_drag().child(e)
             })
         };
         let leading = flank(self.leading);
