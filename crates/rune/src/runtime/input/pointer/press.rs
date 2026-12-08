@@ -136,6 +136,7 @@ impl RuntimeCore {
         // one pointer on a layer-shell overlay, or a lost release) ends the held drag or press
         // cleanly before targeting the new one.
         self.cancel_edge_drag();
+        self.cancel_long_press();
         if self.pointer.press.is_held() {
             if self.edit.input_click.captured() {
                 self.edit.clear_input_click();
@@ -247,6 +248,7 @@ impl RuntimeCore {
                 if prev_pos.is_some_and(|p| p != (x, y)) {
                     self.refresh_hover(x, y);
                 }
+                self.arm_mouse_long_press((x, y), now, activation);
             }
             return true;
         }
@@ -278,6 +280,9 @@ impl RuntimeCore {
         if let Some(threshold) = app_drag_threshold {
             self.arm_app_drag(path, (x, y), threshold);
         }
+        if !touch {
+            self.arm_mouse_long_press((x, y), now, activation);
+        }
         true
     }
 
@@ -290,6 +295,7 @@ impl RuntimeCore {
         }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(crate::PointerButton::Primary);
+        self.pointer.long_press.disarm_mouse();
         if self.pointer.autoscroll_release(crate::PointerButton::Primary) { self.pointer.pos = Some((x, y)); return; }
         #[cfg(target_os = "linux")]
         self.primary_released();
@@ -300,6 +306,17 @@ impl RuntimeCore {
                 self.pointer.set_left(false);
             }
             self.leave_after_release(false);
+            return;
+        }
+        if let Some(left) = self.finish_long_press_drag_on_up(x, y) {
+            self.pointer.pos = Some((x, y));
+            if self.in_viewport(x, y) {
+                self.pointer.set_left(false);
+            }
+            if !left && !self.pointer.is_touch_input() {
+                self.refresh_hover(x, y);
+            }
+            self.leave_after_release(left);
             return;
         }
         if self.pointer.press.held().is_some_and(|h| h.button != crate::PointerButton::Primary) {
@@ -314,7 +331,8 @@ impl RuntimeCore {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn pointer_release_lost(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         self.pointer.note_button_up(crate::PointerButton::Primary);
-        if self.cancel_app_drag_with(false) {
+        self.pointer.long_press.disarm_mouse();
+        if self.cancel_app_drag_with(false) || self.cancel_long_press_drag_with(false) {
             self.pointer.pos = Some((x, y));
             self.leave_after_release(false);
             return;
@@ -383,6 +401,7 @@ impl RuntimeCore {
         self.select_step(selectable::phase::Event::Release);
         let input_following = self.edit.input_click.dragging_path().is_some();
         let input_capture = self.edit.input_click.end_press();
+        self.pointer.long_press.disarm_mouse();
         self.pointer.end_press_repeat();
         let now = self.now_clock();
         let interval = self.double_click_interval;

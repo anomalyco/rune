@@ -368,7 +368,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_focus_change,
         on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, touch_at_once, touch_drag_axis, claims_drag_axis,
-        edge_drags, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom,
+        edge_drags, long_press, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom,
         on_growth_settled, on_far_from_bottom, on_visible_rows, on_layout, on_screen_layout,
         on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, on_scroll_offset, selection_copy,
         selection_copy_html, virtual_document_copy, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
@@ -419,6 +419,11 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
             (Some(ea), Some(eb)) => ea.0.iter().zip(eb.0.iter()).all(|(x, y)| {
                 opt_f32_bits(x.as_ref().map(|(w, _)| *w), y.as_ref().map(|(w, _)| *w))
             }),
+            _ => false,
+        }
+        && match (&a.long_press, long_press) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => la.same_shape(lb),
             _ => false,
         }
         && a.press_on_down == *press_on_down

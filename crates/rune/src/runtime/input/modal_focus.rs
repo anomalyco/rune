@@ -283,6 +283,7 @@ impl RuntimeCore {
         for effect in effects {
             match effect {
                 ModalEffect::CancelGestures => {
+                    self.cancel_touch_hold();
                     if !self.cancel_drag() { self.drop_press(); }
                     self.pointer.clear_secondary();
                     self.pointer.hovered = None;

@@ -55,6 +55,15 @@ impl RuntimeCore {
                 self.drag_edge_scroll_moved(x, y);
             }
         }
+        if self.pointer.long_press.has_active_drag() {
+            if drag_move {
+                self.step_long_press_drag_move(x, y);
+            }
+            return;
+        }
+        if !self.pointer.is_touch_input() {
+            self.step_mouse_long_press_move(x, y);
+        }
         let Some(held) = self.pointer.press.held() else {
             if self.edit.selectable.phase.drag_active() {
                 self.selection_drag(x, y);
@@ -71,6 +80,7 @@ impl RuntimeCore {
         }
         let claimed = drag_move && self.try_claim_mouse_drag(x, y);
         if claimed {
+            self.pointer.long_press.disarm_mouse();
             self.refresh_hover(x, y);
         }
         let runtime_now = self.input_clock();
@@ -201,6 +211,7 @@ impl RuntimeCore {
             || self.pointer.drag_out_request.is_some()
             || self.pointer.autoscroll_armed()
             || self.pointer.touch_hold_deadline().is_some()
+            || self.pointer.long_press.is_active()
             || self.dragging_files()
             || !self.pointer.app_drag.is_idle()
             || self.pointer.app_drag.has_hover()
@@ -209,6 +220,7 @@ impl RuntimeCore {
 
     pub fn pointer_leave(&mut self) {
         if self.pointer_position_locked() { return; }
+        self.pointer.long_press.disarm_mouse();
         self.stop_drag_edge_scroll();
         self.wheel_lost();
         self.host.titlebar.leave();

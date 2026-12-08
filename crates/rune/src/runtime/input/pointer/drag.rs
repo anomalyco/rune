@@ -7,6 +7,7 @@ impl RuntimeCore {
         // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.release_pointer_lock();
         self.cancel_touch_hold();
+        self.cancel_long_press();
         self.host.titlebar.clear();
         self.pointer.autoscroll_cancel();
         self.cancel_drag();
@@ -46,6 +47,7 @@ impl RuntimeCore {
     fn cancel_drag_with(&mut self, escaped: bool) -> bool {
         if self.cancel_app_drag_with(escaped) { return true; }
         if self.cancel_edge_drag_with(escaped) { return true; }
+        if self.cancel_long_press_drag_with(escaped) { return true; }
         if self.cancel_drag_at_with(self.pointer.pos, escaped) { return true; }
         if !self.edit.selectable.phase.dragging() || !self.pointer.press.is_held() || self.edit.input_click.captured() { return false; }
         self.drop_press();
@@ -58,6 +60,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn drop_press(&mut self) -> Option<Box<capture::Held>> {
         self.select_step(selectable::phase::Event::Release);
         self.stop_drag_edge_scroll();
+        self.pointer.long_press.disarm_mouse();
         self.pointer.end_press_repeat();
         let held = self.pointer.press.drop_held();
         if held.is_some() {
@@ -154,6 +157,7 @@ impl RuntimeCore {
     /// its fallback handler from the new view.
     pub(in crate::runtime) fn sync_held_drag(&mut self) {
         self.sync_held_edge_drag();
+        self.sync_long_press();
         let Some((path, button)) = self.pointer.press.held()
             .filter(|h| h.drag_handler.is_some())
             .map(|h| (h.path.clone(), h.button))

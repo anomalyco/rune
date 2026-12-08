@@ -399,6 +399,7 @@ impl RuntimeCore {
     /// Cancels any armed hold timer or pending host confirmation without dropping an active
     /// `Mode::Menu` touch whose finger is still down.
     pub(in crate::runtime) fn cancel_touch_hold(&mut self) {
+        self.pointer.long_press.disarm_touch();
         let effects = step_hold(&mut self.pointer.touch.hold_seq, &mut self.pointer.touch.hold, HoldEvent::Cancel);
         let _ = self.apply_hold_effects(effects);
     }
@@ -556,14 +557,10 @@ impl RuntimeCore {
                 }
                 // `on_drag` without its own `on_secondary_press` (or any `touch_drags_at_once`)
                 // suppresses long-press context menus so apps can time long-press pickup themselves.
-                None => (Mode::Pending { scroll, edge, tap_focus }, !self.press_suppresses_hold()),
+                None => (Mode::Pending { scroll, edge, tap_focus }, self.touch_should_arm_hold(x, y)),
             }
         };
-        let hold_event = if start_hold {
-            HoldEvent::Start { now, event_time: time, policy, delay: self.touch_long_press() }
-        } else {
-            HoldEvent::Cancel
-        };
+        let hold_event = self.prepare_touch_hold(start_hold, matches!(mode, Mode::Pending { .. }), (x, y), now, time, policy);
         let hold_effects = step_hold(&mut self.pointer.touch.hold_seq, &mut self.pointer.touch.hold, hold_event);
         let _ = self.apply_hold_effects(hold_effects);
         self.pointer.touch.down_mods = self.kbd.held_mods;
@@ -653,7 +650,10 @@ impl RuntimeCore {
     /// fallback timer/confirmation, and ignores duplicate or post-lift events.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn host_touch_hold(&mut self, app: &dyn ViewDriver, id: u64) -> bool {
-        if !self.pointer.touch.state.single().is_some_and(|f| f.id == id && f.mode.hold_eligible()) || self.press_suppresses_hold() {
+        if !self.pointer.touch.state.single().is_some_and(|f| f.id == id && f.mode.hold_eligible())
+            || self.pointer.long_press.touch_uses_rune_timer()
+            || (!self.pointer.long_press.has_touch_armed() && self.press_suppresses_hold())
+        {
             return false;
         }
         let effects = step_hold(&mut self.pointer.touch.hold_seq, &mut self.pointer.touch.hold, HoldEvent::HostHold);
@@ -668,19 +668,14 @@ impl RuntimeCore {
     /// `drag_payload` / `on_drag_payload` source that yields `Some(payload)` (with a medium
     /// impact haptic tick), or otherwise into a secondary click where the finger went down.
     fn commit_touch_hold(&mut self, app: &dyn ViewDriver) {
-        let pending_pos = self
-            .pointer
-            .touch
-            .state
-            .single()
-            .and_then(|f| matches!(f.mode, Mode::Pending { .. }).then_some(f.pos));
-        let lift_drag = pending_pos.is_some_and(|at| self.try_lift_touch_app_drag(app, at));
-        let effects = step_touch(&mut self.pointer.touch.state, TouchInput::HoldFired { lift_drag });
+        let pending = self.pointer.touch.state.single().and_then(|f| matches!(f.mode, Mode::Pending { .. }).then_some(f.pos));
+        let (lift_drag, secondary) = self.resolve_touch_hold(app, pending);
+        let effects = step_touch(&mut self.pointer.touch.state, TouchInput::HoldFired { lift_drag, secondary });
         self.apply_touch_effects(app, effects);
     }
 
     /// Attempts to lift a pending in-app payload drag on touch long-press at `at`.
-    fn try_lift_touch_app_drag(&mut self, app: &dyn ViewDriver, at: (f32, f32)) -> bool {
+    pub(super) fn try_lift_touch_app_drag(&mut self, app: &dyn ViewDriver, at: (f32, f32)) -> bool {
         let Some(path) = self.pointer.app_drag.pending_path().map(str::to_owned) else {
             return false;
         };
@@ -773,7 +768,7 @@ impl RuntimeCore {
     /// Whether the held press suppresses touch long-press recognition: `El::touch_drags_at_once`
     /// (on `on_drag` or payload sources), or an `El::on_drag` element without its own
     /// `on_secondary_press`.
-    fn press_suppresses_hold(&self) -> bool {
+    pub(super) fn press_suppresses_hold(&self) -> bool {
         self.press_drag_source().is_some_and(|(h, on_drag, app_drag)| {
             (on_drag && (h.touch_at_once || h.on_secondary_press.is_none()))
                 || (app_drag && h.touch_at_once)

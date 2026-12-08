@@ -61,6 +61,8 @@ pub(in crate::runtime) enum Action {
     DragEnd(String, crate::DragOutcome),
     /// A phase of an `El::on_edge_drag` swipe (`runtime/input/edge_drag.rs`).
     EdgeDrag(String, Drag),
+    LongPress(String, PointerEvent),
+    LongPressDrag(String, Drag),
     /// A file drag from another app moved, left, or dropped (`drop_dispatch`).
     Files(drop_dispatch::FileEvent),
     /// An in-app typed payload drag started, hovered, dropped, or ended (`app_drag`).
@@ -480,6 +482,8 @@ impl RuntimeCore {
                 }
                 true
             }
+            Action::LongPress(path, point) => self.run_long_press(app, path, point, one),
+            Action::LongPressDrag(path, d) => self.run_long_press_drag(app, path, d, one),
             Action::DragStart(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_start.clone()) else { return false };
                 f(app.states(), one);
@@ -782,7 +786,7 @@ fn reads_text_layout(action: &Action) -> bool {
             Key::Modifier { .. } => false,
             _ => true,
         },
-        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragStart(..) => true,
+        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) => true,
         _ => false,
     }
 }

@@ -23,6 +23,7 @@ pub(super) mod hover;
 pub(super) mod hover_delay;
 pub(super) mod key_releases;
 pub(super) mod keys;
+pub(super) mod long_press;
 pub(super) mod modal_focus;
 pub(super) mod modifier_keys;
 pub(super) mod physical;

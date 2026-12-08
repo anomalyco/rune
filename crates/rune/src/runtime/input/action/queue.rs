@@ -82,6 +82,8 @@ impl RuntimeCore {
             | Action::DragRepeat(p, ..)
             | Action::DragStart(p)
             | Action::DragEnd(p, _)
+            | Action::LongPress(p, _)
+            | Action::LongPressDrag(p, _)
             | Action::EdgeDrag(p, _)
             | Action::Focus(p, ..)
             | Action::FieldMenu(p, ..)
@@ -156,6 +158,8 @@ impl Action {
             | Action::DragRepeat(..)
             | Action::DragStart(_)
             | Action::DragEnd(..)
+            | Action::LongPress(..)
+            | Action::LongPressDrag(..)
             | Action::EdgeDrag(..)
             | Action::Files(_)
             | Action::AppDrag(_)
@@ -272,6 +276,8 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Drag(..) | Action::DragRepeat(..) => "on_drag",
         Action::DragStart(_) => "on_drag_start",
         Action::DragEnd(..) => "on_drag_end",
+        Action::LongPress(..) => "on_long_press",
+        Action::LongPressDrag(..) => "on_long_press_drag",
         Action::EdgeDrag(..) => "on_edge_drag",
         Action::Key { .. } => "on_key",
         Action::KeyUp(_) => "on_key_up",
@@ -293,7 +299,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
     match action {
         Action::PointerMove(path, _) | Action::PointerLockMotion(path, _) | Action::DrawnLayout(path, ..) | Action::Layout(path, _) | Action::ScreenLayout(path, _) | Action::Hover(path) | Action::HoverChange(path, _) | Action::SelectionChange(path, _) | Action::Press(path, ..) | Action::DoublePress(path, ..) | Action::MiddlePress(path, ..) | Action::AnyPress(path, ..)
         | Action::Link(path, ..) | Action::LinkSecondary(path, ..) | Action::LinkHover(path, ..) | Action::SecondaryPress(path, _) | Action::Drag(path, ..) | Action::DragRepeat(path, ..) | Action::DragStart(path)
-        | Action::DragEnd(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) | Action::Intersection(path, _) => Some(path),
+        | Action::DragEnd(path, _) | Action::LongPress(path, _) | Action::LongPressDrag(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) | Action::Intersection(path, _) => Some(path),
         Action::Wheel { chain, .. } => chain.as_deref().and_then(|c| c.first()).map(String::as_str),
         Action::Gesture(chain, _) => chain.first().map(String::as_str),
         _ => None,
@@ -336,7 +342,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::SelectionChange(..) | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
         | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..) | Action::LinkHover(..)
         | Action::SecondaryPress(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_)
-        | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_)
+        | Action::DragEnd(..) | Action::LongPress(..) | Action::LongPressDrag(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_)
         | Action::Wheel { .. } | Action::WheelRepost(_) | Action::Gesture(..) => "a handler",
     })
 }
