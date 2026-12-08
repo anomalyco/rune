@@ -12,8 +12,9 @@
 
 use super::LayerSurface;
 use super::gpu::Device;
+use super::machine::{LayerColorSpace, layer_input_space};
 use super::mf::{self, Picture};
-use crate::native_surface::{Format, Matrix, Orient};
+use crate::native_surface::Orient;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -196,7 +197,7 @@ impl Layer {
             // No denoising, edge enhancement or other "improvements": the picture as decoded.
             c.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             c.VideoProcessorSetStreamColorSpace1(&processor, 0, input_space(&self.picture));
-            c.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            c.VideoProcessorSetOutputColorSpace1(&processor, OUTPUT_COLOR_SPACE);
             let source = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
             let target = RECT { left: 0, top: 0, right: self.buffer.0 as i32, bottom: self.buffer.1 as i32 };
             c.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&source));
@@ -209,6 +210,12 @@ impl Layer {
 
 /// `DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO | DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO`, as Chromium's.
 const SWAP_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO.0 | DXGI_SWAP_CHAIN_FLAG_FULLSCREEN_VIDEO.0);
+
+/// Display-referred SDR YCbCr color space configured on both the D3D11 video processor output and
+/// the DirectComposition NV12 swap chain. DWM composites `G22` onto the SDR desktop
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709`) without inverting the BT.709 camera OETF, matching
+/// the `Transfer::Srgb` assigned by `machine::mf_picture_color`.
+const OUTPUT_COLOR_SPACE: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
 
 /// An NV12 swap chain presenting to the composition surface `handle`.
 unsafe fn swap_chain(device: &Device, handle: HANDLE, size: (u32, u32)) -> Result<IDXGISwapChain3, String> {
@@ -232,19 +239,24 @@ unsafe fn swap_chain(device: &Device, handle: HANDLE, size: (u32, u32)) -> Resul
             .CreateSwapChainForCompositionSurfaceHandle(&device.device, Some(handle), &desc, None)
             .and_then(|s| s.cast())
             .map_err(|e| format!("video layer: {}", e.message()))?;
-        swap.SetColorSpace1(DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709).map_err(|e| format!("video layer colours: {}", e.message()))?;
+        swap.SetColorSpace1(OUTPUT_COLOR_SPACE).map_err(|e| format!("video layer colours: {}", e.message()))?;
         Ok(swap)
+    }
+}
+
+/// Converts a platform-independent SDR layer color-space tag to its DXGI constant.
+fn dxgi_color_space(space: LayerColorSpace) -> DXGI_COLOR_SPACE_TYPE {
+    match space {
+        LayerColorSpace::FullG22Bt709 => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+        LayerColorSpace::StudioG22Bt709 => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+        LayerColorSpace::FullG22Bt601 => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+        LayerColorSpace::StudioG22Bt601 => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
     }
 }
 
 /// The decoder's YCbCr encoding as DXGI names it.
 fn input_space(picture: &Picture) -> DXGI_COLOR_SPACE_TYPE {
-    match (picture.color.matrix, picture.format) {
-        (Matrix::Bt709, Format::Nv12Full) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
-        (Matrix::Bt709, _) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-        (Matrix::Bt601, Format::Nv12Full) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
-        (Matrix::Bt601, _) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
-    }
+    dxgi_color_space(layer_input_space(picture.color.matrix, picture.format))
 }
 
 /// NV12 needs even sides.

@@ -142,6 +142,67 @@ pub(crate) fn nv12_luma_rows(
     (total_rows.checked_mul(pitch)? <= avail).then_some(rows)
 }
 
+/// Platform-independent representation of the display-referred SDR `DXGI_COLOR_SPACE_TYPE`
+/// configured on Windows' DirectComposition NV12 video layer (`layer.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayerColorSpace {
+    StudioG22Bt601,
+    FullG22Bt601,
+    StudioG22Bt709,
+    FullG22Bt709,
+}
+
+/// Maps a decoded clip's YCbCr matrix and nominal-range format to the display-referred `G22`
+/// DXGI input color space for `ID3D11VideoContext1::VideoProcessorSetStreamColorSpace1`.
+pub(crate) const fn layer_input_space(
+    matrix: crate::native_surface::Matrix,
+    format: crate::native_surface::Format,
+) -> LayerColorSpace {
+    use crate::native_surface::{Format, Matrix};
+    match (matrix, format) {
+        (Matrix::Bt709, Format::Nv12Full) => LayerColorSpace::FullG22Bt709,
+        (Matrix::Bt709, _) => LayerColorSpace::StudioG22Bt709,
+        (Matrix::Bt601, Format::Nv12Full) => LayerColorSpace::FullG22Bt601,
+        (Matrix::Bt601, _) => LayerColorSpace::StudioG22Bt601,
+    }
+}
+
+/// Maps Media Foundation nominal-range (`MF_MT_VIDEO_NOMINAL_RANGE`) and YCbCr matrix
+/// (`MF_MT_YUV_MATRIX`) attributes to Rune's NV12 `Format` and display-referred SDR `ColorInfo`.
+///
+/// Windows' DirectComposition NV12 video layer (`layer.rs`) presents
+/// `DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709`, which DWM composites onto the SDR desktop
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709`) at display gamma without inverting the BT.709
+/// camera OETF (matching OS players and browsers). Tagging Windows Media Foundation SDR frames
+/// with `Transfer::Srgb` keeps the DirectComposition layer, `video.wgsl` (both `srgb_blend`
+/// and linear targets), and CPU `nv12` thumbnails at identical brightness while leaving explicit
+/// `Transfer::Bt709` `NativeSurface` callers untouched.
+pub(crate) fn mf_picture_color(
+    nominal_range: Option<u32>,
+    yuv_matrix: Option<i32>,
+    crop_height: u32,
+) -> (crate::native_surface::Format, crate::native_surface::ColorInfo) {
+    use crate::native_surface::{ColorInfo, Format, Matrix, Transfer};
+    // Checked against Windows SDK constants in `mf.rs`.
+    const MF_NOMINAL_RANGE_FULL: u32 = 1; // MFNominalRange_0_255
+    const MF_MATRIX_BT709: i32 = 1; // MFVideoTransferMatrix_BT709
+    const MF_MATRIX_BT601: i32 = 2; // MFVideoTransferMatrix_BT601
+
+    let format = if nominal_range == Some(MF_NOMINAL_RANGE_FULL) {
+        Format::Nv12Full
+    } else {
+        Format::Nv12Video
+    };
+    // Unknown matrices follow the picture's size, as browsers do: SD is BT.601.
+    let matrix = match yuv_matrix {
+        Some(MF_MATRIX_BT601) => Matrix::Bt601,
+        Some(MF_MATRIX_BT709) => Matrix::Bt709,
+        _ if crop_height < 720 => Matrix::Bt601,
+        _ => Matrix::Bt709,
+    };
+    (format, ColorInfo { matrix, transfer: Transfer::Srgb, gamut: rune_image::ColorGamut::Srgb })
+}
+
 pub(super) enum Event {
     /// A frame wants the clip's pictures and no decoder runs.
     Open { play: bool },
