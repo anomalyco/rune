@@ -170,7 +170,7 @@ impl AnimationStore {
     pub(super) fn apply_due(&mut self, t: usize, now: f64) {
         let l0 = self.t_lane0[t] as usize;
         let n = self.t_n[t] as usize;
-        let eps = self.t_meta[t].class.eps(self.pixel_scale);
+        let default_eps = self.t_meta[t].class.eps(self.pixel_scale);
         for l in l0..l0 + n {
             loop {
                 let p = self.l_pending[l];
@@ -182,6 +182,10 @@ impl AnimationStore {
                 self.pending[p as usize].next = self.pending_free;
                 self.pending_free = p;
                 let vel = if ev.velocity.is_nan() { None } else { Some(ev.velocity) };
+                let eps = ev
+                    .rest_within
+                    .and_then(crate::curve::sanitize_rest_within)
+                    .map_or(default_eps, Eps::from_pos);
                 self.start_lane(l, ev.at, ev.target, ev.curve, ev.blend, vel, eps);
             }
         }
@@ -293,7 +297,7 @@ impl AnimationStore {
         velocity: Option<f32>,
     ) {
         let l = self.t_lane0[t] as usize + lane;
-        self.push_pending(l, Pending { at, target, velocity: velocity.unwrap_or(f32::NAN), curve, blend, next: NONE });
+        self.push_pending(l, Pending { at, target, velocity: velocity.unwrap_or(f32::NAN), curve, blend, rest_within: None, next: NONE });
     }
 
     pub(crate) fn cancel_track_pending(&mut self, t: usize) {

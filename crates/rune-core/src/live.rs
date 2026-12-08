@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Weak, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use portable_atomic::AtomicU128;
-use rune_motion::{Anim, Spring};
+use rune_motion::{Anim, AnimExt, Spring};
 use crate::shape::Shape;
 use crate::sync::lock_unpoisoned;
 use crate::{Color, Waker};
@@ -26,7 +26,7 @@ impl<T: LiveValue> Tween<T> {
     }
 }
 impl<T: LiveValue> From<&Tween<T>> for Binding<T> {
-    fn from(tween: &Tween<T>) -> Self { Self { live: tween.live.clone(), enter: None, leave: None } }
+    fn from(tween: &Tween<T>) -> Self { Self { live: tween.live.clone(), enter: None, leave: None, rest_within: None } }
 }
 
 struct Linear {
@@ -391,7 +391,7 @@ impl<T: LiveValue> Live<T> {
     /// [`Self::smooth`] with any rune-motion animation, such as a CSS transition's
     /// `Curve::tween(0.2, Easing::EASE)`.
     pub fn smooth_with(&self, anim: impl Into<Anim>) -> Binding<T> {
-        Binding { live: self.clone(), enter: Some(anim.into()), leave: None }
+        Binding { live: self.clone(), enter: Some(anim.into()), leave: None, rest_within: None }
     }
 }
 
@@ -399,6 +399,7 @@ pub struct Binding<T: LiveValue> {
     live: Live<T>,
     enter: Option<Anim>,
     leave: Option<Anim>,
+    rest_within: Option<f32>,
 }
 impl<T: LiveValue> Binding<T> {
     /// Use `leave` when returning to a [`Live::pulse`]'s resting value or moving downward.
@@ -407,12 +408,24 @@ impl<T: LiveValue> Binding<T> {
     }
     /// [`Self::rest`] with any rune-motion animation.
     pub fn rest_with(mut self, leave: impl Into<Anim>) -> Self {
-        self.leave = Some(leave.into());
+        let mut anim = leave.into();
+        if anim.rest_within.is_none() { anim.rest_within = self.rest_within; }
+        self.leave = Some(anim);
+        self
+    }
+    /// Set the settle position threshold in property units (velocity threshold `pos * 10.0`).
+    /// Applies to `enter` and `leave` regardless of order relative to [`Self::rest`]; non-finite,
+    /// zero, or negative values restore the property class default. No-op when unsmoothed.
+    pub fn rest_within(mut self, pos: f32) -> Self {
+        let threshold = Anim::INSTANT.rest_within(pos).rest_within;
+        self.rest_within = threshold;
+        if let Some(a) = &mut self.enter { a.rest_within = threshold; }
+        if let Some(a) = &mut self.leave { a.rest_within = threshold; }
         self
     }
 }
 impl<T: LiveValue> From<&Live<T>> for Binding<T> {
-    fn from(live: &Live<T>) -> Self { Self { live: live.clone(), enter: None, leave: None } }
+    fn from(live: &Live<T>) -> Self { Self { live: live.clone(), enter: None, leave: None, rest_within: None } }
 }
 
 const KIND_MASK: u64 = 0b11;
@@ -687,6 +700,9 @@ impl Drop for Source {
     }
 }
 
+#[cfg(test)]
+#[path = "live/rest_within_tests.rs"]
+mod rest_within_tests;
 #[cfg(test)]
 #[path = "live/wake_tests.rs"]
 mod wake_tests;
