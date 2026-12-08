@@ -32,8 +32,10 @@ pub mod tracked;
 
 pub use color::Color;
 pub use color::oklch;
+pub use color::oklch_mapped;
 pub use color::oklch_wide;
 pub use color::oklcha;
+pub use color::oklcha_mapped;
 pub use color::oklcha_wide;
 pub use derived::Derived;
 pub use diagnostic::{Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, clear_diagnostic_hook, on_diagnostic, tap_diagnostics};

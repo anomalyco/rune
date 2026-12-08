@@ -20,6 +20,37 @@ pub fn oklcha(l: f32, c: f32, h: f32, a: f32) -> Color {
     Color::from_oklab([l, c * co, c * s, a])
 }
 
+/// OKLCH to linear sRGB `[0, 1]` using CSS Color 4 binary-search chroma-reduction gamut mapping
+/// (`JND = 0.02`, `ε = 0.0001`) instead of naive channel clamping. In-gamut colours match
+/// [`oklch`] bit-for-bit; out-of-gamut colours reduce chroma along constant lightness and hue.
+pub fn oklch_mapped(l: f32, c: f32, h: f32) -> Color {
+    oklcha_mapped(l, c, h, 1.0)
+}
+
+/// OKLCH with alpha to linear sRGB `[0, 1]` using CSS Color 4 binary-search chroma-reduction
+/// gamut mapping (`JND = 0.02`, `ε = 0.0001`). Negative chroma clamps to `0.0` per CSS Color 4;
+/// `l >= 1.0` maps to white and `l <= 0.0` maps to black with the clamped alpha.
+pub fn oklcha_mapped(l: f32, c: f32, h: f32, a: f32) -> Color {
+    let alpha = sanitize_alpha(a);
+    if l.is_nan() {
+        return Color { r: 0.0, g: 0.0, b: 0.0, a: alpha };
+    }
+    if l >= 1.0 {
+        return Color { r: 1.0, g: 1.0, b: 1.0, a: alpha };
+    }
+    if l <= 0.0 {
+        return Color { r: 0.0, g: 0.0, b: 0.0, a: alpha };
+    }
+    if c.is_nan() || c <= 0.0 || !h.is_finite() {
+        let [r, g, b] = oklab_to_linear([l, 0.0, 0.0]).map(|x| x.clamp(0.0, 1.0));
+        return Color { r, g, b, a: alpha };
+    }
+    let (s, co) = h.to_radians().sin_cos();
+    let c = c.min(GAMUT_MAP_MAX_CHROMA);
+    let [r, g, b] = map_oklab_to_gamut([l, c * co, c * s], TargetGamut::Srgb);
+    Color { r, g, b, a: alpha }
+}
+
 /// OKLCH to extended-range linear sRGB without clamping RGB channels to `[0, 1]`, so colours in
 /// wider gamuts such as Display P3 keep their full chroma on wide-color surfaces.
 pub fn oklch_wide(l: f32, c: f32, h: f32) -> Color {
@@ -51,6 +82,160 @@ pub fn linear_p3_to_srgb([r, g, b]: [f32; 3]) -> [f32; 3] {
         -0.042_056_955 * r + 1.042_057 * g,
         -0.019_637_555 * r - 0.078_636_05 * g + 1.098_273_6 * b,
     ]
+}
+
+/// CSS Color 4 extended-range linear sRGB to linear Display P3 (D65 white point; shared blue
+/// primary), the inverse of [`linear_p3_to_srgb`].
+#[inline]
+pub fn linear_srgb_to_p3([r, g, b]: [f32; 3]) -> [f32; 3] {
+    [
+        0.822_461_96 * r + 0.177_538_04 * g,
+        0.033_194_2 * r + 0.966_805_8 * g,
+        0.017_082_63 * r + 0.072_397_44 * g + 0.910_519_9 * b,
+    ]
+}
+
+/// CSS Color 4 §13.2 OKLab Just Noticeable Difference (`ΔE_OK`) threshold for chroma-reduction
+/// gamut mapping.
+const GAMUT_MAP_JND: f32 = 0.02;
+
+/// CSS Color 4 §13.2 binary-search convergence tolerance (`ε`) for OKLCH chroma reduction.
+const GAMUT_MAP_EPSILON: f32 = 0.0001;
+
+/// Upper bound for the OKLCH chroma binary search. Both sRGB (max `C ≈ 0.322`) and Display P3
+/// (max `C ≈ 0.369`) lie far below `1.0`, so any `C > 1.0` has `ΔE_OK > 0.63 >> JND` against
+/// every in-gamut colour; capping avoids `f32` cube overflow in `oklab_to_linear` and bounds
+/// convergence to at most 14 iterations.
+const GAMUT_MAP_MAX_CHROMA: f32 = 1.0;
+
+/// Fast-path tolerance for Display P3 gamut checks. Converting a Display P3 boundary primary to
+/// extended linear sRGB and back via `f32` 3×3 matrices incurs at most 1 ULP (`~1.2e-7`), so
+/// `1e-6` keeps every in-gamut `Color::p3` value bit-identical on [`Color::map_gamut_p3`].
+const P3_IN_GAMUT_TOL: f32 = 1e-6;
+
+#[derive(Clone, Copy)]
+enum TargetGamut {
+    Srgb,
+    DisplayP3,
+}
+
+impl TargetGamut {
+    #[inline]
+    fn contains_strict(self, rgb: [f32; 3]) -> bool {
+        let ch = match self {
+            Self::Srgb => rgb,
+            Self::DisplayP3 => linear_srgb_to_p3(rgb),
+        };
+        in_unit_range(ch)
+    }
+
+    #[inline]
+    fn clip(self, rgb: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Srgb => rgb.map(|c| c.clamp(0.0, 1.0)),
+            Self::DisplayP3 => linear_p3_to_srgb(linear_srgb_to_p3(rgb).map(|c| c.clamp(0.0, 1.0))),
+        }
+    }
+}
+
+#[inline]
+fn in_unit_range([r, g, b]: [f32; 3]) -> bool {
+    (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b)
+}
+
+#[inline]
+fn in_p3_range([r, g, b]: [f32; 3]) -> bool {
+    let lo = -P3_IN_GAMUT_TOL;
+    let hi = 1.0 + P3_IN_GAMUT_TOL;
+    (lo..=hi).contains(&r) && (lo..=hi).contains(&g) && (lo..=hi).contains(&b)
+}
+
+#[inline]
+fn delta_e_ok(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dl = a[0] - b[0];
+    let da = a[1] - b[1];
+    let db = a[2] - b[2];
+    (dl * dl + da * da + db * db).sqrt()
+}
+
+#[inline]
+fn sanitize_alpha(alpha: f32) -> f32 {
+    if alpha.is_nan() { 0.0 } else { alpha.clamp(0.0, 1.0) }
+}
+
+#[inline]
+fn sanitize_non_finite_rgb(c: Color) -> Color {
+    let clean = |x: f32| if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
+    Color { r: clean(c.r), g: clean(c.g), b: clean(c.b), a: c.a }
+}
+
+/// CSS Color 4 §13.2 binary-search OKLCH chroma-reduction gamut mapping from OKLab `[L, a, b]`
+/// into `target` (returned as linear sRGB; extended-range for [`TargetGamut::DisplayP3`]).
+fn map_oklab_to_gamut([l, a, b]: [f32; 3], target: TargetGamut) -> [f32; 3] {
+    if l.is_nan() {
+        return [0.0, 0.0, 0.0];
+    }
+    if l >= 1.0 {
+        return [1.0, 1.0, 1.0];
+    }
+    if l <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let achromatic = || oklab_to_linear([l, 0.0, 0.0]).map(|x| x.clamp(0.0, 1.0));
+    if !a.is_finite() || !b.is_finite() {
+        return achromatic();
+    }
+    let scale = a.abs().max(b.abs());
+    if scale == 0.0 {
+        return achromatic();
+    }
+    let (na, nb) = (a / scale, b / scale);
+    let norm = (na * na + nb * nb).sqrt();
+    let (ua, ub) = (na / norm, nb / norm);
+    let chroma = scale * norm;
+
+    if chroma <= GAMUT_MAP_MAX_CHROMA {
+        let rgb = oklab_to_linear([l, a, b]);
+        if target.contains_strict(rgb) {
+            return rgb;
+        }
+        let clipped = target.clip(rgb);
+        if delta_e_ok(linear_to_oklab(clipped[0], clipped[1], clipped[2]), [l, a, b]) < GAMUT_MAP_JND {
+            return clipped;
+        }
+    }
+
+    let mut low = 0.0_f32;
+    let mut high = chroma.min(GAMUT_MAP_MAX_CHROMA);
+    let mut low_in_gamut = true;
+    let mut best = achromatic();
+
+    while high - low > GAMUT_MAP_EPSILON {
+        let mid = (low + high) * 0.5;
+        if mid == low || mid == high {
+            break;
+        }
+        let current = [l, mid * ua, mid * ub];
+        let rgb = oklab_to_linear(current);
+        if low_in_gamut && target.contains_strict(rgb) {
+            low = mid;
+            best = rgb;
+            continue;
+        }
+        let clipped = target.clip(rgb);
+        let e = delta_e_ok(linear_to_oklab(clipped[0], clipped[1], clipped[2]), current);
+        if e < GAMUT_MAP_JND {
+            best = clipped;
+            if GAMUT_MAP_JND - e < GAMUT_MAP_EPSILON {
+                return clipped;
+            }
+            low_in_gamut = false;
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    best
 }
 
 /// An `f32`'s bits for hashing a type that compares its floats with `==`: `-0.0` hashes as
@@ -127,16 +312,23 @@ impl Color {
     /// Converts this linear sRGB colour into Display P3 components `[r, g, b, a]` using the sRGB
     /// transfer curve (the inverse of [`Self::p3a`]).
     pub fn to_p3(self) -> [f32; 4] {
-        // CSS Color 4 linear sRGB -> linear Display P3 (D65; shared blue primary).
-        let pr = 0.822_461_96 * self.r + 0.177_538_04 * self.g;
-        let pg = 0.033_194_2 * self.r + 0.966_805_8 * self.g;
-        let pb = 0.017_082_63 * self.r + 0.072_397_44 * self.g + 0.910_519_9 * self.b;
+        let [pr, pg, pb] = linear_srgb_to_p3([self.r, self.g, self.b]);
         [extended_srgb_encode(pr), extended_srgb_encode(pg), extended_srgb_encode(pb), self.a]
     }
 
+    /// OKLab `[L, a, b, alpha]` to linear sRGB `[0, 1]` by clamping out-of-gamut channels. For
+    /// perceptual CSS Color 4 chroma-reduction gamut mapping, use [`Self::from_oklab_mapped`].
     pub fn from_oklab([ll, aa, bb, alpha]: [f32; 4]) -> Color {
         let [r, g, b] = oklab_to_linear([ll, aa, bb]).map(|c| c.clamp(0.0, 1.0));
         Color { r, g, b, a: alpha.clamp(0.0, 1.0) }
+    }
+
+    /// OKLab `[L, a, b, alpha]` to linear sRGB `[0, 1]` using CSS Color 4 OKLCH binary-search
+    /// chroma-reduction gamut mapping (`JND = 0.02`, `ε = 0.0001`). In-gamut colours match
+    /// [`Self::from_oklab`] bit-for-bit; `L >= 1.0` maps to white and `L <= 0.0` maps to black.
+    pub fn from_oklab_mapped([ll, aa, bb, alpha]: [f32; 4]) -> Color {
+        let [r, g, b] = map_oklab_to_gamut([ll, aa, bb], TargetGamut::Srgb);
+        Color { r, g, b, a: sanitize_alpha(alpha) }
     }
 
     /// OKLab `[L, a, b, alpha]` to extended-range linear sRGB without clamping RGB channels to
@@ -144,6 +336,50 @@ impl Color {
     pub fn from_oklab_unclamped([ll, aa, bb, alpha]: [f32; 4]) -> Color {
         let [r, g, b] = oklab_to_linear([ll, aa, bb]);
         Color { r, g, b, a: alpha.clamp(0.0, 1.0) }
+    }
+
+    /// Projects this colour into the sRGB gamut (`[0, 1]` linear channels) using CSS Color 4
+    /// OKLCH binary-search chroma reduction (`JND = 0.02`, `ε = 0.0001`), preserving perceptual
+    /// lightness and hue more faithfully than naive channel clamping.
+    ///
+    /// Returns `self` unchanged (zero drift) when all RGB channels are already in `[0, 1]`.
+    /// Preserves `self.a`; non-finite RGB channels are sanitised to finite `[0, 1]` values
+    /// (`NaN` and `-∞` to `0.0`, `+∞` to `1.0`).
+    pub fn map_gamut_srgb(self) -> Color {
+        if in_unit_range([self.r, self.g, self.b]) {
+            return self;
+        }
+        if !self.r.is_finite() || !self.g.is_finite() || !self.b.is_finite() {
+            return sanitize_non_finite_rgb(self);
+        }
+        let lab = linear_to_oklab(self.r, self.g, self.b);
+        if lab[0].is_nan() {
+            return sanitize_non_finite_rgb(self);
+        }
+        let [r, g, b] = map_oklab_to_gamut(lab, TargetGamut::Srgb);
+        Color { r, g, b, a: self.a }
+    }
+
+    /// Projects this colour into the Display P3 gamut using CSS Color 4 OKLCH binary-search
+    /// chroma reduction (`JND = 0.02`, `ε = 0.0001`), returning extended-range linear sRGB whose
+    /// linear Display P3 channels lie within `[0, 1]`.
+    ///
+    /// Returns `self` unchanged (zero drift) when already inside Display P3 (including all in-gamut
+    /// sRGB colours and [`Color::p3`] values with channels in `[0, 1]`). Preserves `self.a`;
+    /// non-finite RGB channels are sanitised to finite `[0, 1]` sRGB values.
+    pub fn map_gamut_p3(self) -> Color {
+        if in_p3_range(linear_srgb_to_p3([self.r, self.g, self.b])) {
+            return self;
+        }
+        if !self.r.is_finite() || !self.g.is_finite() || !self.b.is_finite() {
+            return sanitize_non_finite_rgb(self);
+        }
+        let lab = linear_to_oklab(self.r, self.g, self.b);
+        if lab[0].is_nan() {
+            return sanitize_non_finite_rgb(self);
+        }
+        let [r, g, b] = map_oklab_to_gamut(lab, TargetGamut::DisplayP3);
+        Color { r, g, b, a: self.a }
     }
 
     /// Premultiplied linear RGBA.
