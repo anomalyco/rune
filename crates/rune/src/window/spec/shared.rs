@@ -32,6 +32,8 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
@@ -108,6 +110,8 @@ impl<S: 'static> SharedWindowSpec<S> {
             on_mods: None,
             on_visibility: None,
             on_ime: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            on_window_event: None,
             on_close_request: None,
             on_open_failed: None,
             on_close: None,
@@ -407,6 +411,20 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Handles IME events for a custom editor in this window.
     pub fn on_ime(mut self, f: fn(&mut S, &Ime, &mut Tx) -> bool) -> Self {
         self.on_ime = Some(f);
+        self
+    }
+
+    /// Intercepts native window events on this shared window before Rune's widget input pipeline,
+    /// using host-neutral [`WindowEvent`](crate::WindowEvent) values, like
+    /// [`App::on_window_event`](crate::App::on_window_event).
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn on_window_event(mut self, f: fn(&mut S, &crate::WindowEvent, &mut Tx) -> bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.on_window_event = Some(f);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = f;
         self
     }
 

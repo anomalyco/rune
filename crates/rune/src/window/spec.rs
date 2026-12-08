@@ -469,6 +469,10 @@ impl<S: 'static> WindowSpec<S> {
         on_window_released(f: impl FnMut(&crate::WindowHandle) + 'static);
         /// Called on the event thread after the first frame is ready, once per native creation.
         on_ready(f: impl FnMut(&crate::WindowHandle) + 'static);
+        /// Intercepts native window events before Rune's widget input pipeline using host-neutral
+        /// [`WindowEvent`](crate::WindowEvent) values, like
+        /// [`App::on_window_event`](crate::App::on_window_event).
+        on_window_event(f: fn(&mut S, &crate::WindowEvent, &mut crate::Tx) -> bool);
         /// Hears this window's applied content size, scale, output presence, and
         /// maximized/full-screen state, like
         /// [`App::on_window_geometry`](crate::App::on_window_geometry).

@@ -26,6 +26,8 @@ impl RuntimeCore {
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
             || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
+            || one.cold().is_some_and(|cold| cold.drag_window)
+            || one.cold().and_then(|cold| cold.cursor_override).is_some_and(|c| c != self.pointer.cursor_override)
             || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode())
             || (self.host.titlebar.caption.is_some()
                 && one.cold().and_then(|cold| cold.color_scheme).is_some_and(|scheme| {
@@ -298,6 +300,12 @@ impl RuntimeCore {
         if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }
         if tx.take_cold(|cold| &mut cold.recover_panic) { self.recover_panic_at(self.now_clock()); }
         if let Some(mode) = tx.pointer_mode_set.take() { self.set_pointer_mode(mode); }
+        if tx.take_cold(|cold| &mut cold.drag_window) {
+            self.host.titlebar.action = Some(crate::TitlebarAction::Drag);
+        }
+        if let Some(cursor) = tx.take_cold(|cold| &mut cold.cursor_override) {
+            self.pointer.cursor_override = cursor;
+        }
         if let Some(title) = tx.take_cold(|cold| &mut cold.title) { self.host.window_title.set(title); }
         if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.set_color_scheme(scheme); self.host.window_color_scheme = Some(scheme); }
         if let Some(backdrop) = tx.take_cold(|cold| &mut cold.window_backdrop) { self.host.window_backdrop_request = Some(backdrop); }
@@ -326,6 +334,18 @@ impl RuntimeCore {
             self.host.window_frame = Some(self.host.window_frame.unwrap_or_default().merge(request));
         }
         crate::clipboard::flush_memory(self);
+    }
+
+    /// Takes only the pending `Tx::drag_resize_window` edge from `host.window_frame` so
+    /// synchronous pre-dispatch callers leave concurrent size/center requests intact.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_window_resize_drag(&mut self) -> Option<crate::ResizeEdge> {
+        let req = self.host.window_frame.as_mut()?;
+        let edge = req.resize_drag.take()?;
+        if req.size.is_none() && !req.center {
+            self.host.window_frame = None;
+        }
+        Some(edge)
     }
 
     pub fn tracing(&self) -> bool { self.frame.tracing_channels() || self.scene.tracing() }

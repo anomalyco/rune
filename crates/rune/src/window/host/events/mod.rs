@@ -113,6 +113,15 @@ impl Host {
         // cannot take quiet-timer, loop-only, macOS satisfied-paint, or stale handover skips.
         self.idle = false;
         if let Some(l) = self.win.as_mut() {
+            let rt = self.app.rt_mut();
+            if let Some(action) = rt.take_titlebar_action() {
+                l.run_titlebar_action(rt, action);
+            }
+            if let Some(edge) = rt.take_window_resize_drag()
+                && l.drag_resize_window(edge)
+            {
+                rt.cancel_pointer();
+            }
             crate::window::Presented::invalidate(&mut l.presented);
             l.timer_frame.no_longer_quiet();
             l.loop_frame.touched();

@@ -129,6 +129,7 @@ impl Host {
         let SharedWindowSpec {
             size,
             min_size,
+            on_window_event,
             on_close_request,
             on_open_failed,
             on_close,
@@ -207,6 +208,7 @@ impl Host {
             on_open_args: None,
             on_spotlight_open: None,
             on_services: Default::default(),
+            on_window_event,
             on_geometry: None,
             on_placement,
             turn_scope,

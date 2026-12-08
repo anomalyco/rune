@@ -20,5 +20,6 @@ pub(crate) mod press_activation;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod secure_input;
 pub(crate) mod time;
+pub(crate) mod window_event;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) mod xkb_mods;

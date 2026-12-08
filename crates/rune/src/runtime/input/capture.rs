@@ -424,6 +424,8 @@ pub(in crate::runtime) struct PointerState {
     pub(in crate::runtime) last_interaction: Option<InteractionStamp>,
     /// Cached `Tx::hovered` / `Tx::is_hovered` snapshot keyed by pointer, capture, modal and build.
     pub(in crate::runtime) hover_cache: std::cell::RefCell<HoverCache>,
+    pub(in crate::runtime) cursor_override: Option<crate::Cursor>,
+    pub(in crate::runtime) hook_pointer: Option<(f32, f32)>,
 }
 
 impl PointerState {
@@ -476,6 +478,8 @@ impl PointerState {
             hover_dirty: true,
             last_interaction: None,
             hover_cache: std::cell::RefCell::new(HoverCache::default()),
+            cursor_override: None,
+            hook_pointer: None,
         }
     }
 
