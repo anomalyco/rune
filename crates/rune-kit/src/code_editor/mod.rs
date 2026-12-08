@@ -53,6 +53,8 @@ pub use self::anchor::{
 pub use self::brackets::find_matching_bracket as match_bracket;
 pub use self::edit::{IndentStyle, auto_indent_enter, indent_selection, outdent_selection};
 pub use self::fold::{FOLD_LANE_WIDTH, FoldMap, FoldRange, source_line_starts, toggle_fold};
+#[cfg(test)]
+pub(crate) use self::gutter::{GutterCaches, gutter_caches_slot};
 pub use self::gutter::{LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines};
 pub use self::highlight::HighlightSpanFn;
 pub use self::source::CodeView;

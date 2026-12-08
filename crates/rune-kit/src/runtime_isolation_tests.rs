@@ -7,7 +7,8 @@ use rune::{Cursor, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col, el}
 
 use crate::budget::Budget;
 use crate::chart::{PlotWidths, plot_widths_slot};
-use crate::{Dialog, FindBar, Kit, root};
+use crate::code_editor::{GutterCaches, gutter_caches_slot};
+use crate::{CodeLayoutHandle, CodeView, Dialog, FindBar, Kit, LineNumberGutter, root};
 
 fn key_ev(key: Key) -> KeyEvent {
     KeyEvent { key, mods: Mods::default() }
@@ -225,6 +226,146 @@ fn shared_budget_preserves_both_live_windows_and_evicts_dropped_window() {
         budget.rest();
         assert!(budget.peek("doc_a").is_none(), "dropped rt_a's entry is evicted at rest");
         assert!(budget.peek("doc_b_live").is_some(), "live rt_b's entry stays cached");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn code_editor_gutter_caches_isolate_rest_and_drop_per_runtime() {
+    struct GutterApp {
+        show: bool,
+        width: f32,
+        out: Rc<RefCell<Option<Weak<RefCell<GutterCaches>>>>>,
+    }
+
+    fn gutter_view(s: &GutterApp, _: &mut Cx<GutterApp>) -> El {
+        let slot = gutter_caches_slot();
+        if s.show {
+            let _updated = slot.borrow_mut().update_wrap_width(42, s.width);
+        }
+        *s.out.borrow_mut() = Some(Rc::downgrade(&slot));
+        if s.show {
+            LineNumberGutter::new("alpha beta gamma delta epsilon zeta eta theta")
+                .wrap_width(Some(48.0))
+                .build(&Kit::neutral(true))
+        } else {
+            el()
+        }
+    }
+
+    std::thread::spawn(|| {
+        let cap_a: Rc<RefCell<Option<Weak<RefCell<GutterCaches>>>>> = Rc::new(RefCell::new(None));
+        let cap_b: Rc<RefCell<Option<Weak<RefCell<GutterCaches>>>>> = Rc::new(RefCell::new(None));
+
+        let mut rt_a = Runtime::new(
+            GutterApp { show: true, width: 240.0, out: Rc::clone(&cap_a) },
+            gutter_view,
+            (200.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        let mut rt_b = Runtime::new(
+            GutterApp { show: true, width: 480.0, out: Rc::clone(&cap_b) },
+            gutter_view,
+            (200.0, 120.0),
+            Env::new(true, 1.0),
+        );
+
+        rt_a.frame(0.0);
+        rt_b.frame(0.0);
+        let wa = cap_a.borrow().clone().unwrap();
+        let wb = cap_b.borrow().clone().unwrap();
+        let sa = wa.upgrade().unwrap();
+        let sb = wb.upgrade().unwrap();
+        assert!(!Rc::ptr_eq(&sa, &sb), "each runtime must own a distinct GutterCaches slot");
+        assert_eq!(sa.borrow().wrap_width(42), Some(240.0));
+        assert_eq!(sb.borrow().wrap_width(42), Some(480.0));
+        assert!(sa.borrow().wrap_rows_bytes() > 0);
+        assert!(sb.borrow().wrap_rows_bytes() > 0);
+        drop(sa);
+        drop(sb);
+
+        // Hide gutter in rt_b and rest it: only rt_b's wrap_widths and stale wrap_rows clear.
+        rt_b.update(|s, _| s.show = false);
+        rt_b.frame(0.0);
+        rt_b.rest();
+        assert_eq!(wb.upgrade().unwrap().borrow().wrap_width(42), None);
+        assert_eq!(wb.upgrade().unwrap().borrow().wrap_rows_bytes(), 0);
+        assert_eq!(wa.upgrade().unwrap().borrow().wrap_width(42), Some(240.0));
+        assert!(wa.upgrade().unwrap().borrow().wrap_rows_bytes() > 0);
+
+        // Resting rt_a while its gutter is still live clears wrap_widths but retains live wrap_rows
+        // keyed by rt_a's own commit generation (even after rt_b advanced global commits).
+        rt_a.rest();
+        assert_eq!(wa.upgrade().unwrap().borrow().wrap_width(42), None);
+        assert!(wa.upgrade().unwrap().borrow().wrap_rows_bytes() > 0);
+
+        // Advancing rt_a without the gutter makes its wrap_rows stale so rest drops them.
+        rt_a.update(|s, _| s.show = false);
+        rt_a.frame(0.0);
+        rt_a.rest();
+        assert_eq!(wa.upgrade().unwrap().borrow().wrap_rows_bytes(), 0);
+
+        // Dropping each runtime frees its GutterCaches slot immediately.
+        drop(rt_a);
+        assert!(wa.upgrade().is_none());
+        assert!(wb.upgrade().is_some());
+        drop(rt_b);
+        assert!(wb.upgrade().is_none());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn code_view_on_layout_wrap_widths_isolate_across_runtimes() {
+    struct ViewApp {
+        handle: CodeLayoutHandle,
+    }
+
+    fn shared_view(s: &ViewApp, _: &mut Cx<ViewApp>) -> El {
+        CodeView::new("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda")
+            .wrap(true)
+            .layout_handle(&s.handle)
+            .build(&Kit::neutral(true))
+    }
+
+    std::thread::spawn(|| {
+        let narrow_handle = CodeLayoutHandle::new();
+        let wide_handle = CodeLayoutHandle::new();
+
+        let mut rt_narrow = Runtime::new(
+            ViewApp { handle: narrow_handle.clone() },
+            shared_view,
+            (180.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        let mut rt_wide = Runtime::new(
+            ViewApp { handle: wide_handle.clone() },
+            shared_view,
+            (520.0, 120.0),
+            Env::new(true, 1.0),
+        );
+
+        rt_narrow.frame(0.0);
+        rt_narrow.frame(0.0);
+        rt_wide.frame(0.0);
+        rt_wide.frame(0.0);
+
+        let w_narrow = narrow_handle.snapshot().and_then(|s| s.wrap_width()).expect("narrow wrap width");
+        let w_wide = wide_handle.snapshot().and_then(|s| s.wrap_width()).expect("wide wrap width");
+        assert!(
+            w_wide > w_narrow + 100.0,
+            "same-site CodeView widths must stay isolated across runtimes (narrow={w_narrow}, wide={w_wide})"
+        );
+
+        // Resting rt_wide and rebuilding rt_narrow must keep rt_narrow's cached wrap width intact.
+        rt_wide.rest();
+        rt_narrow.invalidate();
+        rt_narrow.frame(0.0);
+        assert!(narrow_handle.is_wrap_settled(), "resting rt_wide must not clear rt_narrow's cached wrap width");
+        let w_after = narrow_handle.snapshot().and_then(|s| s.wrap_width()).expect("narrow wrap width after rest");
+        assert!((w_after - w_narrow).abs() <= 0.5, "expected {w_narrow}, got {w_after}");
     })
     .join()
     .unwrap();

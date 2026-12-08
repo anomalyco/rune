@@ -17,8 +17,8 @@ use super::fold::{
     FoldMap, FoldRange, FoldToggleFn, erase_fold_toggle, resolve_line_starts, strip_byte_ranges,
 };
 use super::gutter::{
-    GutterOptions, GutterPlan, active_line_bg, build_gutter, cached_wrap_width,
-    resolve_gutter_width_with_folds, update_wrap_width,
+    GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot,
+    resolve_gutter_width_with_folds,
 };
 use super::highlight::{HighlightSource, resolve_spans};
 use super::view::wrap_scroll_content;
@@ -439,7 +439,6 @@ impl<'a> CodeView<'a> {
             self.language.as_deref(),
             self.width.map(f32::to_bits),
         ));
-        let runtime_id = rune::current_runtime_id();
         let explicit_wrap_width = self.wrap_width;
 
         let line_starts = self.line_starts.filter(|s| !s.is_empty());
@@ -467,11 +466,8 @@ impl<'a> CodeView<'a> {
             Vec::new()
         };
 
-        let cached_w = if self.wrap && explicit_wrap_width.is_none() {
-            cached_wrap_width(runtime_id, site_key)
-        } else {
-            None
-        };
+        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
+        let cached_w = gutter_slot.as_ref().and_then(|s| s.borrow().wrap_width(site_key));
         let wrap_width = if self.wrap && (self.line_numbers || self.active_line.is_some() || self.layout_handle.is_some()) {
             explicit_wrap_width.or(cached_w).or_else(|| {
                 let estimated_gutter = if self.line_numbers {
@@ -598,10 +594,10 @@ impl<'a> CodeView<'a> {
             if self.by_line {
                 code = code.by_line();
             }
-            if explicit_wrap_width.is_none() {
+            if let Some(slot) = gutter_slot {
                 let h = self.layout_handle.clone();
                 code = code.on_layout_any(move |rect, tx| {
-                    let changed = update_wrap_width(runtime_id, site_key, rect[2]);
+                    let changed = slot.borrow_mut().update_wrap_width(site_key, rect[2]);
                     if let Some(handle) = &h {
                         handle.record_text_rect(rect, !changed);
                     }

@@ -39,6 +39,12 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0, per_runtime: false, gauge: None }
     }
 
+    /// Creates an ungauged budget stamped with the active runtime's own commit generation
+    /// (`rune::runtime_commit_generation`) for caches stored inside `rune::runtime_slot`.
+    pub(crate) fn per_runtime(limit: usize) -> Self {
+        Budget { map: HashMap::new(), bytes: 0, limit, clock: 0, last_sweep: 0, per_runtime: true, gauge: None }
+    }
+
     pub(crate) fn with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
         Budget {
             map: HashMap::new(),

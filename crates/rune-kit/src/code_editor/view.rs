@@ -13,8 +13,8 @@ use super::brackets::find_matching_bracket;
 use super::edit::{EditOptions, handle_code_key};
 use super::fold::{FoldMap, resolve_line_starts};
 use super::gutter::{
-    GutterOptions, GutterPlan, active_line_bg, build_gutter, cached_wrap_width,
-    resolve_gutter_width_with_folds, update_wrap_width,
+    GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot,
+    resolve_gutter_width_with_folds,
 };
 use super::highlight::resolve_spans;
 use super::{CodeEditor, EditorScrollBar, PAD_X, PAD_Y};
@@ -66,7 +66,6 @@ impl CodeEditor {
             self.language.as_deref(),
             self.width.map(f32::to_bits),
         ));
-        let runtime_id = rune::current_runtime_id();
         let show_active_line = self.highlight_active_line && !disabled;
         let need_source_meta = !self.folds.is_empty() || self.layout_handle.is_some();
         let source_starts = need_source_meta.then(|| resolve_line_starts(&edit.text, None));
@@ -92,7 +91,8 @@ impl CodeEditor {
             Vec::new()
         };
 
-        let cached_w = self.wrap.then(|| cached_wrap_width(runtime_id, site_key)).flatten();
+        let gutter_slot = self.wrap.then(gutter_caches_slot);
+        let cached_w = gutter_slot.as_ref().and_then(|s| s.borrow().wrap_width(site_key));
         let resolve_wrap = |lc: usize| -> Option<f32> {
             if !self.wrap {
                 return None;
@@ -258,16 +258,18 @@ impl CodeEditor {
             if self.wrap_anywhere {
                 field = field.wrap_anywhere();
             }
-            let h = self.layout_handle.clone();
-            field = field.on_layout_any(move |rect, tx| {
-                let changed = update_wrap_width(runtime_id, site_key, rect[2]);
-                if let Some(handle) = &h {
-                    handle.record_text_rect(rect, !changed);
-                }
-                if !changed {
-                    tx.live_only();
-                }
-            });
+            if let Some(slot) = gutter_slot {
+                let h = self.layout_handle.clone();
+                field = field.on_layout_any(move |rect, tx| {
+                    let changed = slot.borrow_mut().update_wrap_width(site_key, rect[2]);
+                    if let Some(handle) = &h {
+                        handle.record_text_rect(rect, !changed);
+                    }
+                    if !changed {
+                        tx.live_only();
+                    }
+                });
+            }
         }
         if !spans.is_empty() {
             field = field.spans(spans);
