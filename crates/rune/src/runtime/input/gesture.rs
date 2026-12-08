@@ -579,6 +579,7 @@ impl RuntimeCore {
             PointerButton::Secondary => return self.secondary_down(x, y),
             _ => {}
         }
+        self.cancel_pending_keymap();
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }

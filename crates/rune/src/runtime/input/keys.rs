@@ -12,8 +12,7 @@ impl RuntimeCore {
     }
 
     fn route_key_inner(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> input::KeyOutcome {
-        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
-        let physical_key = one.physical_key;
+        use input::KeyOutcome::{Handled, Ignored};
         one.by_keys = true;
         self.refresh_tx_focus(one);
         if matches!(ev.key, crate::Key::Modifier { .. }) { return if !repeat && self.route_modifier(app, ev, one) { Handled } else { Ignored }; }
@@ -32,14 +31,36 @@ impl RuntimeCore {
         if key_releases::is_ime_key(&ev.key) && composing { return Handled; }
         // The window's keymap, before anything that has focus (`App::on_key_capture`).
         if app.has_on_key_capture() && !composing && !app.playground_typing() && Tx::took(app.on_key_capture(ev, one), one) {
+            self.cancel_pending_keymap();
             return Handled;
         }
         let active_layer = self.active_key_layer();
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
         if let Some(layer) = active_layer && layer_scope.is_none() && self.run_key_layer(app, layer, ev, one) {
+            self.cancel_pending_keymap();
             return Handled;
         }
-        if self.element_key_preview(app, ev, one, layer_scope) { return Handled; }
+        if self.element_key_preview(app, ev, one, layer_scope) { self.cancel_pending_keymap(); return Handled; }
+        if !composing && !app.playground_typing() && let Some(outcome) = self.route_keymap_key(app, ev, repeat, one, layer_scope) {
+            return outcome;
+        }
+        self.route_key_after_keymap(app, ev, repeat, one, layer_scope, shown, app_first)
+    }
+
+    /// Remainder of `route_key_inner` after the opt-in [`crate::Keymap`] engine, also called when
+    /// replaying buffered multi-keystroke prefix keys on mismatch or timeout (skipping keymap).
+    pub(in crate::runtime) fn route_key_after_keymap(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        one: &mut Tx,
+        layer_scope: Option<usize>,
+        shown: bool,
+        app_first: bool,
+    ) -> input::KeyOutcome {
+        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
+        let physical_key = one.physical_key;
         if self.element_key(app, ev, one, layer_scope) { return Handled; }
         one.physical_key = None;
         if self.default_button_key(app, ev, one, layer_scope) { return Handled; }

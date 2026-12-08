@@ -143,7 +143,7 @@ impl RuntimeCore {
             }
             // State may have requested focus on a newly mounted field. Resolve the new tree before
             // routing this frame's text, not after it has gone to the previous field.
-            let routed = matches!(&action, Action::Key { .. } | Action::KeyUp(_) | Action::Physical(..) | Action::Ime(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) | Action::Paste(..) | Action::Files(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_));
+            let routed = matches!(&action, Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Ime(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) | Action::Paste(..) | Action::Files(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_));
             if routed {
                 self.latch_playground(app, tx);
                 self.latch_focus(tx);
@@ -328,7 +328,7 @@ impl RuntimeCore {
                 !c.rt.commit.panic.caught_in_frame()
                     && (*c.handler_ran
                         || c.tx.request_poll
-                        || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty())
+                        || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some() || cold.cancel_pending_key_sequence)
                         || (c.rt.frame.queue.has_input() && !c.rt.files_held()))
             },
             |c, _| {
@@ -362,6 +362,7 @@ impl RuntimeCore {
                 for ev in c.tx.take_cold(|cold| &mut cold.keys) {
                     c.rt.key(ev);
                 }
+                c.rt.latch_keymap(c.tx);
                 let mut drag_cancelled = c.rt.flush_cancel_pointer(
                     c.app,
                     c.tx,

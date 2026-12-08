@@ -71,6 +71,7 @@ fn input_handler_mask(n: &Node) -> u32 {
         if h.on_a11y_action.is_some() || h.custom_a11y_actions.is_some() { mask |= 1 << 18; }
         if h.key_layer.is_some() || h.on_escape.is_some() || h.menu_bar_key.is_some() { mask |= 1 << 19; }
         if h.has_long_press() { mask |= 1 << 20; }
+        if h.keymap.as_deref().is_some_and(|k| k.is_active()) { mask |= 1 << 21; }
     }
     mask
 }

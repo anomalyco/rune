@@ -2,10 +2,10 @@
 use super::*;
 
 pub(super) mod display_features;
+mod keymap;
 pub(super) mod provided;
 pub(crate) mod viewport;
 mod window;
-
 #[derive(Clone, Copy, Debug)]
 pub struct Env {
     pub system_dark: bool,
@@ -143,6 +143,7 @@ pub(crate) struct CxCore {
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
     pub(super) popup_fallback_open: Rc<std::cell::Cell<bool>>,
+    pub(super) keymap: Rc<input::keymap::KeymapCxCell>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
@@ -176,13 +177,8 @@ impl CxCore {
         }
     }
 
-    pub(crate) fn set_env(&mut self, env: Env) {
-        self.env = env;
-    }
-
-    pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
-        self.window_size = size; self.viewport_metrics = viewport::ViewportMetrics::from_window_size(size);
-    }
+    pub(crate) fn set_env(&mut self, env: Env) { self.env = env; }
+    pub(crate) fn set_window_size(&mut self, size: (f32, f32)) { self.window_size = size; self.viewport_metrics = viewport::ViewportMetrics::from_window_size(size); }
 
     pub(crate) fn window_size(&self) -> (f32, f32) {
         self.window_size_read.set(true);

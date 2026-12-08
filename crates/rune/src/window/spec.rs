@@ -254,6 +254,8 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         media_keys();
+        /// Installs an opt-in declarative [`Keymap`](crate::Keymap) for this window, like [`App::keymap`](crate::App::keymap).
+        keymap(keymap: crate::Keymap);
         /// Tab visits every focusable control in this window, like `App::tab_visits_controls`.
         tab_visits_controls(on: bool);
         /// Release this window's GPU device and renderer when it closes, like `App::release_gpu_when_closed`.

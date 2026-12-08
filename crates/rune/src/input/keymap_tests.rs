@@ -1,0 +1,316 @@
+use std::time::Duration;
+
+use super::machine::{BufferedKey, ChordEffect, ChordEvent, ChordMachine, PendingScope};
+use super::{
+    Action, DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyContext, KeyPredicate, KeySequence, Keymap,
+    StrokeRef,
+};
+use crate::{Chord, ChordKey, ChordMod, Key, KeyEvent, KeyModifierState, KeyPlatform, Mods};
+
+struct SaveAction;
+impl Action for SaveAction {
+    const ID: &'static str = "file.save";
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent { key: Key::Command(c), mods: Mods { ctrl: true, ..Mods::default() } }
+}
+
+fn plain(c: char) -> KeyEvent {
+    KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() }
+}
+
+fn stroke(ev: &KeyEvent) -> StrokeRef<'_> {
+    StrokeRef {
+        ev,
+        key_base: None,
+        physical_key: None,
+        key_modifier_state: KeyModifierState::default(),
+    }
+}
+
+fn buffered(ev: KeyEvent, chord: &str) -> BufferedKey {
+    BufferedKey {
+        ev,
+        physical_key: None,
+        key_base: None,
+        key_modifier_state: KeyModifierState::default(),
+        key_fallback: None,
+        chord: Chord::parse(chord).unwrap(),
+    }
+}
+
+fn empty_scope() -> PendingScope {
+    PendingScope {
+        focus_gen: 1,
+        focus_path: Some("root/editor".into()),
+        layer_path: None,
+        modal_top: None,
+        context: KeyContext::new().with_tag("Editor"),
+    }
+}
+
+#[test]
+fn key_sequence_parses_space_comma_plus_and_three_strokes() {
+    let space = KeySequence::parse("ctrl+k ctrl+s").unwrap();
+    let comma = KeySequence::parse("Ctrl+K, Ctrl+S").unwrap();
+    let spaced_plus = KeySequence::parse("ctrl + k ctrl + s").unwrap();
+    assert_eq!(space, comma);
+    assert_eq!(space, spaced_plus);
+    assert_eq!(space.len(), 2);
+    assert!(!space.is_empty());
+    assert_eq!(space.to_string(), "ctrl+k ctrl+s");
+    assert_eq!(space.label_on(KeyPlatform::Windows), "Ctrl+K Ctrl+S");
+    assert_eq!(space.label_on(KeyPlatform::Mac), "⌃K ⌃S");
+
+    let three = KeySequence::parse("g c c").unwrap();
+    assert_eq!(three.len(), 3);
+    assert_eq!(three.to_string(), "g c c");
+
+    let three_comma = KeySequence::parse("ctrl+k, ctrl+w, ctrl+s").unwrap();
+    assert_eq!(three_comma.len(), 3);
+
+    let plus = KeySequence::parse("mod++ s").unwrap();
+    assert_eq!(plus.len(), 2);
+    assert_eq!(plus.chords()[0], Chord::new(ChordKey::Char('+')).with(ChordMod::Primary));
+    assert_eq!(plus.chords()[1], Chord::new(ChordKey::Char('s')));
+
+    let spaced_plus_key = KeySequence::parse("mod + + s").unwrap();
+    assert_eq!(spaced_plus_key, plus);
+
+    let bare_plus_seq = KeySequence::parse("+ s").unwrap();
+    assert_eq!(bare_plus_seq.len(), 2);
+    assert_eq!(bare_plus_seq.chords()[0], Chord::new(ChordKey::Char('+')));
+
+    let comma_key = KeySequence::parse("mod+comma mod+s").unwrap();
+    assert_eq!(comma_key.len(), 2);
+    assert_eq!(comma_key.chords()[0].key(), ChordKey::Char(','));
+
+    assert!(KeySequence::parse("").is_err());
+    assert!(KeySequence::parse("   ").is_err());
+    assert!(KeySequence::parse("ctrl+k, ").is_err());
+    assert!(KeySequence::parse("ctrl+k, , ctrl+s").is_err());
+    assert!(KeySequence::from_chords(Vec::new()).is_err());
+}
+
+#[test]
+fn key_context_inheritance_and_innermost_shadowing() {
+    let root = KeyContext::new()
+        .with_tag("Workspace")
+        .with_tag("Editor")
+        .with_kv("mode", "insert")
+        .with_kv("lang", "rust");
+    let pane = KeyContext::new()
+        .with_kv("mode", "normal")
+        .with_tag("FocusedPane");
+    let search = KeyContext::new()
+        .with_unset_tag("Editor")
+        .with_tag("Search");
+
+    // Innermost-to-root resolution.
+    let resolved = KeyContext::resolve([&search, &pane, &root]);
+    assert!(resolved.has_tag("Workspace"));
+    assert!(resolved.has_tag("FocusedPane"));
+    assert!(resolved.has_tag("Search"));
+    assert!(!resolved.has_tag("Editor"), "inner unset_tag must shadow outer tag");
+    assert_eq!(resolved.get("mode"), Some("normal"), "inner kv must shadow outer kv");
+    assert_eq!(resolved.get("lang"), Some("rust"), "unshadowed outer kv inherited");
+}
+
+#[test]
+fn key_predicate_parsing_precedence_quotes_and_errors() {
+    let ctx = KeyContext::new()
+        .with_tag("Editor")
+        .with_kv("mode", "normal")
+        .with_kv("title", "hello world")
+        .with_kv("flag_off", "false")
+        .with_kv("flag_empty", "");
+
+    let p = KeyPredicate::parse("Editor && mode == normal && !readonly").unwrap();
+    assert!(ctx.matches(&p));
+
+    // `&&` binds tighter than `||`.
+    let prec = KeyPredicate::parse("Editor || Terminal && mode == insert").unwrap();
+    assert!(ctx.matches(&prec));
+    let grouped = KeyPredicate::parse("(Editor || Terminal) && mode == insert").unwrap();
+    assert!(!ctx.matches(&grouped));
+
+    // Quoted values with spaces and single quotes.
+    assert!(ctx.matches(&KeyPredicate::parse(r#"title == "hello world""#).unwrap()));
+    assert!(ctx.matches(&KeyPredicate::parse("mode != 'insert'").unwrap()));
+    assert!(!ctx.matches(&KeyPredicate::parse("flag_off").unwrap()));
+    assert!(!ctx.matches(&KeyPredicate::parse("flag_empty").unwrap()));
+    assert!(ctx.matches(&KeyPredicate::parse("mode").unwrap()));
+    assert!(ctx.matches(&KeyPredicate::parse("!!Editor").unwrap()));
+    assert!(ctx.matches(&KeyPredicate::parse("true && !false").unwrap()));
+
+    // Display round-trip.
+    let rt = KeyPredicate::parse(&p.to_string()).unwrap();
+    assert_eq!(rt, p);
+
+    // Invalid expressions.
+    for bad in ["", "   ", "Editor &&", "&& Editor", "(Editor", "Editor)", "mode ==", r#"a == "unterminated"#] {
+        assert!(KeyPredicate::parse(bad).is_err(), "expected error for {bad:?}");
+    }
+
+    // Excessive nesting returns an error instead of overflowing the stack.
+    let deep = format!("{}Editor{}", "(".repeat(80), ")".repeat(80));
+    assert!(KeyPredicate::parse(&deep).is_err());
+}
+
+#[test]
+fn keymap_precedence_depth_specificity_override_priority_and_unbind() {
+    let root = KeyContext::new().with_tag("Workspace");
+    let editor = KeyContext::new().with_tag("Editor").with_kv("mode", "normal");
+    let resolved = KeyContext::resolve([&editor, &root]);
+    let root_to_leaf = [&root, &editor];
+
+    // Innermost context depth (`Editor` at depth 1) beats `Workspace` (depth 0) even when
+    // `Workspace` was registered later.
+    let km = Keymap::new()
+        .platform(KeyPlatform::Linux)
+        .bind("ctrl+s", "global.save")
+        .bind_when("ctrl+s", "Editor", "editor.save")
+        .bind_when("ctrl+s", "Workspace", "workspace.save");
+    let ev = ctrl('s');
+    let m = km.match_strokes(&[stroke(&ev)], &resolved, &root_to_leaf);
+    assert_eq!(
+        m.exact,
+        vec![
+            Some("editor.save".into()),
+            Some("workspace.save".into()),
+            Some("global.save".into()),
+        ]
+    );
+
+    // Higher predicate specificity beats fewer atoms at same depth.
+    let km_spec = km.clone().bind_when("ctrl+s", "Editor && mode == normal", "editor.normal_save");
+    let m = km_spec.match_strokes(&[stroke(&ev)], &resolved, &root_to_leaf);
+    assert_eq!(m.exact[0].as_deref(), Some("editor.normal_save"));
+
+    // Later registration overrides earlier binding of identical precedence (user override).
+    let km_user = km_spec.clone().bind_when("ctrl+s", "Editor && mode == normal", "user.save");
+    let m = km_user.match_strokes(&[stroke(&ev)], &resolved, &root_to_leaf);
+    assert_eq!(m.exact[0].as_deref(), Some("user.save"));
+
+    // Explicit higher priority beats everything else.
+    let km_prio = km_user.with_binding(
+        KeyBinding::new(KeySequence::new("ctrl+s"), "urgent.save").priority(10),
+    );
+    let m = km_prio.match_strokes(&[stroke(&ev)], &resolved, &root_to_leaf);
+    assert_eq!(m.exact[0].as_deref(), Some("urgent.save"));
+
+    // Explicit unbind suppresses a multi-stroke prefix continuation so `ctrl+k` does not hang.
+    let km_unbind = Keymap::new()
+        .platform(KeyPlatform::Linux)
+        .bind_action_when::<SaveAction>("ctrl+k ctrl+s", "Editor")
+        .unbind_when("ctrl+k ctrl+s", "Editor && mode == normal");
+    let k = ctrl('k');
+    let m = km_unbind.match_strokes(&[stroke(&k)], &resolved, &root_to_leaf);
+    assert!(!m.has_longer_prefix, "unbound longer chord must not enter pending state");
+
+    // Platform filter & shortcut_label lookup.
+    let km_plat = Keymap::new()
+        .platform(KeyPlatform::Mac)
+        .with_binding(KeyBinding::new(KeySequence::new("cmd+k cmd+s"), "file.save").platform(KeyPlatform::Mac))
+        .with_binding(KeyBinding::new(KeySequence::new("ctrl+k ctrl+s"), "file.save").platform(KeyPlatform::Windows));
+    assert_eq!(km_plat.shortcut_label("file.save", &resolved).as_deref(), Some("⌘K ⌘S"));
+    assert_eq!(km_plat.timeout(), Duration::from_secs_f64(DEFAULT_CHORD_TIMEOUT_SECS));
+    assert_eq!(km_plat.clone().chord_timeout(Duration::ZERO).timeout(), Duration::from_secs_f64(DEFAULT_CHORD_TIMEOUT_SECS));
+}
+
+#[test]
+fn chord_machine_attempt_fencing_and_exact_len_tracking() {
+    let mut machine = ChordMachine::default();
+    assert!(!machine.is_pending());
+    assert_eq!(machine.pending_deadline(), None);
+
+    let scope = empty_scope();
+    let e1: Vec<_> = machine
+        .step(ChordEvent::Buffer {
+            key: buffered(plain('g'), "g"),
+            has_exact_match: true,
+            scope: scope.clone(),
+            now: 1.0,
+            timeout_secs: 0.5,
+        })
+        .into_iter()
+        .collect();
+    assert_eq!(e1, vec![ChordEffect::WakeAt(1.5), ChordEffect::PendingChanged]);
+    let first_attempt = machine.pending_attempt().unwrap();
+
+    // Extending sequence mints a fresh attempt and extends the deadline.
+    let e2: Vec<_> = machine
+        .step(ChordEvent::Buffer {
+            key: buffered(plain('c'), "c"),
+            has_exact_match: false,
+            scope: scope.clone(),
+            now: 1.2,
+            timeout_secs: 0.5,
+        })
+        .into_iter()
+        .collect();
+    assert_eq!(e2, vec![ChordEffect::WakeAt(1.7), ChordEffect::PendingChanged]);
+    let second_attempt = machine.pending_attempt().unwrap();
+    assert_ne!(first_attempt, second_attempt);
+    assert_eq!(machine.pending_sequence().unwrap().to_string(), "g c");
+
+    // Stale first attempt firing at t=2.0 must be completely ignored.
+    let stale: Vec<_> = machine
+        .step(ChordEvent::Due { attempt: first_attempt, now: 2.0, scope_matches: true })
+        .into_iter()
+        .collect();
+    assert!(stale.is_empty());
+    assert!(machine.is_pending());
+
+    // Early firing of current attempt before due must be ignored.
+    let early: Vec<_> = machine
+        .step(ChordEvent::Due { attempt: second_attempt, now: 1.69, scope_matches: true })
+        .into_iter()
+        .collect();
+    assert!(early.is_empty());
+    assert!(machine.is_pending());
+
+    // Due firing of current attempt with matching scope flushes with exact_len = Some(1).
+    let due: Vec<_> = machine
+        .step(ChordEvent::Due { attempt: second_attempt, now: 1.7, scope_matches: true })
+        .into_iter()
+        .collect();
+    assert!(!machine.is_pending());
+    assert_eq!(due.len(), 2);
+    match &due[0] {
+        ChordEffect::Flush { keys, exact_len } => {
+            assert_eq!(keys.len(), 2);
+            assert_eq!(*exact_len, Some(1));
+        }
+        other => panic!("expected Flush, got {other:?}"),
+    }
+    assert_eq!(due[1], ChordEffect::PendingChanged);
+
+    // Cancel clears without Flush.
+    machine.step(ChordEvent::Buffer {
+        key: buffered(ctrl('k'), "ctrl+k"),
+        has_exact_match: false,
+        scope: scope.clone(),
+        now: 3.0,
+        timeout_secs: 1.0,
+    });
+    let cancel: Vec<_> = machine.step(ChordEvent::Cancel).into_iter().collect();
+    assert_eq!(cancel, vec![ChordEffect::PendingChanged]);
+    assert!(!machine.is_pending());
+
+    // Mismatch when scope changed drops buffered keys without Flush.
+    machine.step(ChordEvent::Buffer {
+        key: buffered(ctrl('k'), "ctrl+k"),
+        has_exact_match: false,
+        scope,
+        now: 4.0,
+        timeout_secs: 1.0,
+    });
+    let mismatch_changed: Vec<_> = machine
+        .step(ChordEvent::Mismatch { scope_matches: false })
+        .into_iter()
+        .collect();
+    assert_eq!(mismatch_changed, vec![ChordEffect::PendingChanged]);
+    assert!(!machine.is_pending());
+}

@@ -149,6 +149,7 @@ impl RuntimeCore {
         if !crate::compose::offscreen_refusal_keys_suppressed() {
             for ev in keys { self.key(ev); }
         }
+        self.latch_keymap(tx);
         self.latch_playground(app, tx);
         for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
         let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
@@ -360,6 +361,7 @@ impl RuntimeCore {
         tx.focused_link = focused_at
             .and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i]))
             .map(String::into_boxed_str);
+        self.attach_tx_keymap_snapshot(tx);
     }
 
     pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {

@@ -409,6 +409,7 @@ impl RuntimeCore {
     }
 
     fn touch_down(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
+        self.cancel_pending_keymap();
         self.pointer.touch.in_touch = true;
         self.pointer.touch.event_time = Some(time);
         self.touch_down_inner(app, id, x, y, time);

@@ -184,6 +184,8 @@ tx_cold_fields! {
             superseded_copy_images: Vec<CopyImageCallback>,
             /// `Tx::send_key`, in order.
             keys: Vec<crate::KeyEvent>,
+            /// `Tx::dispatch_action`, in order.
+            dispatch_actions: Vec<String>,
             playground: Vec<crate::playground::Request>,
             open_urls: Vec<crate::open_url::Link>,
             /// `Tx::haptic`, in order.
@@ -219,6 +221,8 @@ tx_cold_fields! {
             fonts_added: bool,
             /// `Tx::cancel_pointer`.
             cancel_pointer: bool,
+            /// `Tx::cancel_pending_key_sequence`.
+            cancel_pending_key_sequence: bool,
             /// `Tx::recover_panic`: clears this window's panic-recovery fallback state.
             recover_panic: bool,
             /// `Tx::register_remote_notifications`: calls `UIApplication.registerForRemoteNotifications` on iOS.
@@ -275,6 +279,8 @@ tx_cold_fields! {
             focus_window: Option<(std::num::NonZeroU64, String)>,
             /// `Tx::set_cursor`: `Some(Some(c))` overrides the window cursor, `Some(None)` clears.
             cursor_override: Option<Option<crate::Cursor>>,
+            /// `Tx::set_keymap` / `Tx::clear_keymap`; the last call in a turn wins.
+            keymap_op: Option<super::KeymapTxOp>,
         }
 
         custom {
@@ -336,6 +342,8 @@ tx_cold_fields! {
             /// `El::virtual_document_copy`) for `Tx::virtual_document_selection` and
             /// `Tx::text_selection`.
             virtual_selection: Option<Rc<crate::runtime::selectable::LazyVirtualSelection>>,
+            /// Active focus chain's keymap snapshot during handler execution.
+            keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
         }
     }
 

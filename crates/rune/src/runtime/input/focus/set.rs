@@ -238,6 +238,7 @@ impl RuntimeCore {
             match effect {
                 focus_machine::FocusEffect::Moved => {
                     self.kbd.focus_gen = self.kbd.focus_gen.wrapping_add(1);
+                    self.on_focus_moved_keymap();
                     self.ime_area = None;
                     // Only ask the host to cancel/restart IME when leaving an active composition,
                     // on Android (InputMethodManager caches the prior field's buffer), or on

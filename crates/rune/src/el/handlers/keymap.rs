@@ -1,0 +1,248 @@
+//! Keymap context annotations and focus-scoped action handlers on [`El`], stored cold behind
+//! `Option<Box<KeymapElSpec>>` inside `Cold<Handlers>` so `size_of::<El>()` stays 192 bytes.
+
+use std::fmt;
+use std::rc::Rc;
+
+use crate::el::{El, Tx, TxHandler};
+use crate::input::keymap::{Action, KeyContext};
+use crate::states::{StateAccess, States, downcast};
+
+pub(crate) type ActionFn = Rc<dyn Fn(States<'_>, &mut Tx) -> bool>;
+
+/// Opaque, cheaply cloneable single-`Rc` focus-scoped action handler with signature
+/// `(&mut S, &mut Tx) -> bool`.
+///
+/// Returning `true` consumes the action (and the triggering key sequence); returning `false`
+/// declines it (retracting `live_only` / `local_only`) and lets the action bubble to enclosing
+/// ancestors. Any [`TxHandler`] can convert into an always-consuming `ActionHandler` via `From`.
+#[derive(Clone)]
+pub struct ActionHandler(pub(crate) ActionFn);
+
+impl ActionHandler {
+    /// Creates an `ActionHandler` that downcasts the active state to `&mut S`, panicking on a
+    /// state type mismatch. Use [`Self::try_new`] to silently decline on mismatch instead.
+    #[inline]
+    pub fn new<S: 'static>(f: impl Fn(&mut S, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+    }
+
+    /// Creates an `ActionHandler` using a checked cast to `&mut S`, returning `false` when no
+    /// reachable state slot holds an `S`.
+    #[inline]
+    pub fn try_new<S: 'static>(f: impl Fn(&mut S, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, tx| s.cast::<S>().is_some_and(|s| f(s, tx))))
+    }
+
+    /// Creates a state-independent `ActionHandler` that works in any app.
+    #[inline]
+    pub fn any(f: impl Fn(&mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |_, tx| f(tx)))
+    }
+
+    /// Creates an `ActionHandler` operating directly on [`StateAccess`].
+    #[inline]
+    pub fn from_erased(f: impl Fn(StateAccess<'_>, &mut Tx) -> bool + 'static) -> Self {
+        Self(Rc::new(move |s, tx| f(StateAccess::new(s), tx)))
+    }
+
+    /// Invokes this handler using an active [`StateAccess`].
+    #[inline]
+    pub fn call(&self, state: StateAccess<'_>, tx: &mut Tx) -> bool {
+        (self.0)(state.into_inner(), tx)
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl From<TxHandler> for ActionHandler {
+    #[inline]
+    fn from(handler: TxHandler) -> Self {
+        let f = handler.0;
+        Self(Rc::new(move |s, tx| {
+            f(s, tx);
+            true
+        }))
+    }
+}
+
+impl fmt::Debug for ActionHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActionHandler").finish_non_exhaustive()
+    }
+}
+
+/// One registered action handler on an element.
+#[derive(Clone)]
+pub(crate) struct ActionEntry {
+    pub id: String,
+    pub handler: ActionFn,
+}
+
+/// Cold per-element keymap data (`El::key_context*` and `El::on_action*`), boxed inside
+/// `Cold<Handlers>` so elements without either pay one pointer inside `Handlers` and zero bytes
+/// on `El` itself.
+#[derive(Clone, Default)]
+pub(crate) struct KeymapElSpec {
+    pub context: KeyContext,
+    pub actions: Vec<ActionEntry>,
+}
+
+impl KeymapElSpec {
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        !self.context.is_empty() || !self.actions.is_empty()
+    }
+
+    pub(crate) fn set_action(&mut self, id: String, handler: ActionFn) {
+        if id.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.actions.iter_mut().find(|a| a.id == id) {
+            existing.handler = handler;
+        } else {
+            self.actions.push(ActionEntry { id, handler });
+        }
+    }
+
+    pub(crate) fn handler_for(&self, id: &str) -> Option<&ActionFn> {
+        self.actions.iter().find(|a| a.id == id).map(|a| &a.handler)
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.context == other.context
+            && self.actions.len() == other.actions.len()
+            && self
+                .actions
+                .iter()
+                .zip(&other.actions)
+                .all(|(a, b)| a.id == b.id && Rc::ptr_eq(&a.handler, &b.handler))
+    }
+
+    pub(crate) fn same_shape(&self, other: &Self) -> bool {
+        self.context == other.context
+            && self.actions.len() == other.actions.len()
+            && self.actions.iter().zip(&other.actions).all(|(a, b)| a.id == b.id)
+    }
+}
+
+impl El {
+    /// Adds a boolean keymap context tag (e.g. `"Editor"`, `"readonly"`) to this element.
+    ///
+    /// Context tags accumulate along the active focus path from the focused element to the root
+    /// (stopping at active modal / `El::key_layer` boundaries). Empty or whitespace-only tags are
+    /// ignored.
+    pub fn key_context(mut self, tag: impl Into<String>) -> Self {
+        let tag = tag.into();
+        if tag.trim().is_empty() {
+            return self;
+        }
+        self.handlers.keymap.get_or_insert_with(Default::default).context.insert_tag(tag);
+        self
+    }
+
+    /// Sets a key-value keymap context entry (e.g. `("mode", "normal")`) on this element,
+    /// shadowing any ancestor value for the same key. Empty or whitespace-only keys are ignored.
+    pub fn key_context_kv(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = key.into();
+        if key.trim().is_empty() {
+            return self;
+        }
+        self.handlers
+            .keymap
+            .get_or_insert_with(Default::default)
+            .context
+            .insert_kv(key, value);
+        self
+    }
+
+    /// Explicitly shadows an inherited keymap context tag to absent inside this subtree.
+    ///
+    /// For example, an inline search field inside an `"Editor"` pane can call
+    /// `.unset_key_context("Editor")` so editor-only shortcuts do not match while it holds focus.
+    pub fn unset_key_context(mut self, tag: impl Into<String>) -> Self {
+        let tag = tag.into();
+        if tag.trim().is_empty() {
+            return self;
+        }
+        self.handlers.keymap.get_or_insert_with(Default::default).context.unset_tag(tag);
+        self
+    }
+
+    /// Merges all tags, unsets, and key-value entries from `context` onto this element.
+    pub fn with_key_context(mut self, context: KeyContext) -> Self {
+        if context.is_empty() {
+            return self;
+        }
+        self.handlers.keymap.get_or_insert_with(Default::default).context.merge_from(&context);
+        self
+    }
+
+    /// Registers a focus-scoped handler for typed action `A` (`A::ID`).
+    ///
+    /// Handlers bubble from the focused element upward to the root (stopping at active modal /
+    /// `El::key_layer` boundaries and skipping disabled nodes). Return `true` to consume the
+    /// action, or `false` to decline and continue bubbling to ancestors. Replaces any prior
+    /// handler for `A::ID` on the same element.
+    pub fn on_action<S: 'static, A: Action>(
+        self,
+        f: impl Fn(&mut S, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.on_action_id(A::ID, f)
+    }
+
+    /// Registers a focus-scoped handler for string command ID `id` (aligning with `MenuItem::id`
+    /// and [`Keymap`](crate::Keymap) bindings).
+    ///
+    /// Return `true` to consume the action, or `false` to bubble to ancestors. Empty IDs are
+    /// ignored; registering the same `id` twice on one element replaces the previous handler.
+    pub fn on_action_id<S: 'static>(
+        mut self,
+        id: impl Into<String>,
+        f: impl Fn(&mut S, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        let id = id.into();
+        if id.is_empty() {
+            return self;
+        }
+        let handler: ActionFn = Rc::new(move |s, tx| f(downcast::<S>(s), tx));
+        self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler);
+        self
+    }
+
+    /// State-independent counterpart to [`El::on_action_id`] for reusable components.
+    pub fn on_action_any(
+        mut self,
+        id: impl Into<String>,
+        f: impl Fn(&mut Tx) -> bool + 'static,
+    ) -> Self {
+        let id = id.into();
+        if id.is_empty() {
+            return self;
+        }
+        let handler: ActionFn = Rc::new(move |_, tx| f(tx));
+        self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler);
+        self
+    }
+
+    /// [`El::on_action_id`] accepting a pre-erased [`ActionHandler`] without an extra `Rc`.
+    #[inline]
+    pub fn on_action_handler(mut self, id: impl Into<String>, handler: ActionHandler) -> Self {
+        let id = id.into();
+        if id.is_empty() {
+            return self;
+        }
+        self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler.0);
+        self
+    }
+
+    /// [`El::on_action`] accepting a pre-erased [`ActionHandler`] without an extra `Rc`.
+    #[inline]
+    pub fn on_typed_action_handler<A: Action>(self, handler: ActionHandler) -> Self {
+        self.on_action_handler(A::ID, handler)
+    }
+}

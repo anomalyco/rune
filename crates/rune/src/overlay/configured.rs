@@ -166,6 +166,8 @@ impl<T: 'static> ConfiguredOverlay<T> {
     /// let _ = overlay;
     /// ```
     pub fn media_keys(mut self) -> Self { self.runtime.media_keys = true; self }
+    /// Like [`App::keymap`](crate::App::keymap): install a declarative [`Keymap`](crate::Keymap) for this overlay.
+    pub fn keymap(mut self, keymap: crate::Keymap) -> Self { self.runtime.keymap = Some(keymap); self }
     /// Like `AppSpec::setup`: called once at startup (and re-run on live edits under `rune/hot`) with a waker other threads use when new data arrives
     /// (an `ImageCache` decode, a channel). It runs on the event thread when the event loop
     /// starts, before the overlay's first frame and before updates queued through its handle.
