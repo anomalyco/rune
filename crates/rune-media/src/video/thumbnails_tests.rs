@@ -943,3 +943,50 @@ fn rgba16float_thumbnail_encodes_linear_and_rejects_truncated() {
     let truncated = ByteFrame { planes: [vec![0u8; 15], Vec::new()], ..frame };
     assert!(byte_frame_to_rgba(&truncated, Orient::UP).is_err());
 }
+
+#[test]
+fn p010_and_bt2020_thumbnail_conversion_and_truncation() {
+    let pack = |words: &[u16]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    // 2x2 P010Video neutral black (64), neutral white (940), and pure BT.2020 red (294, 387, 960).
+    let color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Linear, gamut: rune_image::ColorGamut::Bt2020 };
+    let black = ByteFrame {
+        width: 2,
+        height: 2,
+        format: Format::P010Video,
+        color,
+        planes: [pack(&[64 << 6; 4]), pack(&[512 << 6, 512 << 6])],
+    };
+    assert_eq!(byte_frame_to_rgba(&black, Orient::UP).unwrap(), (2, 2, [0, 0, 0, 255].repeat(4)));
+
+    let white = ByteFrame {
+        planes: [pack(&[940 << 6; 4]), pack(&[512 << 6, 512 << 6])],
+        ..black
+    };
+    assert_eq!(byte_frame_to_rgba(&white, Orient::UP).unwrap(), (2, 2, [255, 255, 255, 255].repeat(4)));
+
+    // Full-range P010 white uses 1023 << 6 = 65472 (not 65535) and maps to exact 255.
+    let full_white = ByteFrame {
+        width: 2,
+        height: 2,
+        format: Format::P010Full,
+        color,
+        planes: [pack(&[1023 << 6; 4]), pack(&[512 << 6, 512 << 6])],
+    };
+    assert_eq!(byte_frame_to_rgba(&full_white, Orient::UP).unwrap(), (2, 2, [255, 255, 255, 255].repeat(4)));
+
+    // BT.2020 pure red clamps negative G/B to 0 and R (> 1.0) to 255 in sRGB RGBA8.
+    let red = ByteFrame {
+        width: 2,
+        height: 2,
+        format: Format::P010Video,
+        color,
+        planes: [pack(&[294 << 6; 4]), pack(&[387 << 6, 960 << 6])],
+    };
+    assert_eq!(byte_frame_to_rgba(&red, Orient::UP).unwrap(), (2, 2, [255, 0, 0, 255].repeat(4)));
+
+    // Truncated luma or chroma plane returns an error.
+    let bad_y = ByteFrame { width: 2, height: 2, format: Format::P010Video, color, planes: [vec![0u8; 7], vec![0u8; 4]] };
+    let bad_uv = ByteFrame { width: 2, height: 2, format: Format::P010Video, color, planes: [vec![0u8; 8], vec![0u8; 3]] };
+    assert!(byte_frame_to_rgba(&bad_y, Orient::UP).is_err());
+    assert!(byte_frame_to_rgba(&bad_uv, Orient::UP).is_err());
+}

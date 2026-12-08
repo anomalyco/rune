@@ -565,7 +565,12 @@ pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u
                 }
             }
         }
-        ColorGamut::DisplayP3 => {
+        ColorGamut::DisplayP3 | ColorGamut::Bt2020 => {
+            let to_srgb: fn([f32; 3]) -> [f32; 3] = if gamut == ColorGamut::Bt2020 {
+                rune_core::color::linear_bt2020_to_srgb
+            } else {
+                rune_core::color::linear_p3_to_srgb
+            };
             for p in out.as_chunks_mut::<4>().0 {
                 match p[3] {
                     0 => *p = [0; 4],
@@ -584,7 +589,7 @@ pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u
                                 srgb.decode[p[2] as usize] * inv_a,
                             ]
                         };
-                        let [sr, sg, sb] = rune_core::color::linear_p3_to_srgb(lin);
+                        let [sr, sg, sb] = to_srgb(lin);
                         p[0] = srgb.encode(sr, 255);
                         p[1] = srgb.encode(sg, 255);
                         p[2] = srgb.encode(sb, 255);
@@ -596,10 +601,7 @@ pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u
     out
 }
 
-/// Converts straight-alpha Display P3 RGBA8 pixels in place to clamped sRGB RGBA8 (for sRGB-only
-/// callers such as `png_rgba8` on `cICP`-tagged Display P3 PNGs and `Pixels::to_rgba` /
-/// `Pixels::with_copy_pixels` on Display P3 `Pixels` buffers).
-pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
+fn convert_straight_gamut_to_srgb(rgba: &mut [u8], to_srgb: fn([f32; 3]) -> [f32; 3]) {
     let srgb = &*SRGB;
     for p in rgba.as_chunks_mut::<4>().0 {
         let lin = [
@@ -607,11 +609,23 @@ pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
             srgb.decode[p[1] as usize],
             srgb.decode[p[2] as usize],
         ];
-        let [sr, sg, sb] = rune_core::color::linear_p3_to_srgb(lin);
+        let [sr, sg, sb] = to_srgb(lin);
         p[0] = srgb.encode(sr, 255);
         p[1] = srgb.encode(sg, 255);
         p[2] = srgb.encode(sb, 255);
     }
+}
+
+/// Converts straight-alpha Display P3 RGBA8 pixels in place to clamped sRGB RGBA8 (for sRGB-only
+/// callers such as `png_rgba8` on `cICP`-tagged Display P3 PNGs and `Pixels::to_rgba` /
+/// `Pixels::with_copy_pixels` on Display P3 `Pixels` buffers).
+pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
+    convert_straight_gamut_to_srgb(rgba, rune_core::color::linear_p3_to_srgb);
+}
+
+/// Converts straight-alpha BT.2020 RGBA8 pixels in place to clamped sRGB RGBA8.
+pub(super) fn convert_straight_bt2020_to_srgb(rgba: &mut [u8]) {
+    convert_straight_gamut_to_srgb(rgba, rune_core::color::linear_bt2020_to_srgb);
 }
 
 pub(super) fn byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 }

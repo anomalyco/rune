@@ -21,20 +21,27 @@ fn set_matrix(buffer: &PixelBuffer, value: Option<&CFString>) {
 fn ycbcr_matrix_5_and_6_map_to_bt601_and_other_codes_are_rejected() {
     let buffer = PixelBuffer::from_bytes(&synthetic(16, 16, 0)).unwrap();
 
-    // Named CoreVideo constants keep their existing mappings.
-    // SAFETY: both `kCVImageBufferYCbCrMatrix_*` statics are immutable CoreVideo constants.
+    // Named CoreVideo constants map to BT.601, BT.709, and BT.2020 (non-constant luminance).
+    // SAFETY: these `kCVImageBufferYCbCrMatrix_*` statics are immutable CoreVideo constants.
     unsafe {
         set_matrix(&buffer, Some(kCVImageBufferYCbCrMatrix_ITU_R_601_4));
         assert_eq!(buffer.info().unwrap().2.matrix, Matrix::Bt601);
         set_matrix(&buffer, Some(kCVImageBufferYCbCrMatrix_ITU_R_709_2));
         assert_eq!(buffer.info().unwrap().2.matrix, Matrix::Bt709);
+        set_matrix(&buffer, Some(kCVImageBufferYCbCrMatrix_ITU_R_2020));
+        assert_eq!(buffer.info().unwrap().2.matrix, Matrix::Bt2020);
     }
 
-    // Unnamed code-point strings for H.264 / H.273 matrix_coefficients 5 (BT.470BG) and 6 (SMPTE 170M).
-    for code in ["YCbCrMatrix#5", "YCbCrMatrix#6"] {
+    // Unnamed code-point strings for H.264 / H.273 matrix_coefficients 5 (BT.470BG), 6 (SMPTE 170M),
+    // and 9 (BT.2020 non-constant luminance).
+    for (code, expected) in [
+        ("YCbCrMatrix#5", Matrix::Bt601),
+        ("YCbCrMatrix#6", Matrix::Bt601),
+        ("YCbCrMatrix#9", Matrix::Bt2020),
+    ] {
         let tag = CFString::from_str(code);
         set_matrix(&buffer, Some(&tag));
-        assert_eq!(buffer.info().unwrap().2.matrix, Matrix::Bt601, "{code}");
+        assert_eq!(buffer.info().unwrap().2.matrix, expected, "{code}");
     }
 
     // Pushing a buffer tagged with "YCbCrMatrix#5" succeeds and records Matrix::Bt601 on the frame.
@@ -51,16 +58,14 @@ fn ycbcr_matrix_5_and_6_map_to_bt601_and_other_codes_are_rejected() {
     set_matrix(&hd, None);
     assert_eq!(hd.info().unwrap().2.matrix, Matrix::Bt709);
 
-    // Unsupported matrices (BT.2020, SMPTE 240M, FCC, unknown) stay rejected.
-    // SAFETY: both `kCVImageBufferYCbCrMatrix_*` statics are immutable CoreVideo constants.
+    // Unsupported matrices (SMPTE 240M, FCC, BT.2020 constant luminance #10, unknown) stay rejected.
+    // SAFETY: `kCVImageBufferYCbCrMatrix_SMPTE_240M_1995` is an immutable CoreVideo constant.
     unsafe {
-        for value in [kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrix_SMPTE_240M_1995] {
-            set_matrix(&buffer, Some(value));
-            let err = buffer.info().unwrap_err();
-            assert!(err.contains("unsupported YCbCr matrix"), "unexpected error: {err}");
-        }
+        set_matrix(&buffer, Some(kCVImageBufferYCbCrMatrix_SMPTE_240M_1995));
+        let err = buffer.info().unwrap_err();
+        assert!(err.contains("unsupported YCbCr matrix"), "unexpected error: {err}");
     }
-    for code in ["YCbCrMatrix#4", "YCbCrMatrix#7", "YCbCrMatrix#9", "unknown"] {
+    for code in ["YCbCrMatrix#4", "YCbCrMatrix#7", "YCbCrMatrix#10", "unknown"] {
         let tag = CFString::from_str(code);
         set_matrix(&buffer, Some(&tag));
         let err = buffer.info().unwrap_err();
@@ -85,8 +90,8 @@ fn set_primaries(buffer: &PixelBuffer, value: Option<&CFString>) {
 
 #[test]
 fn color_primaries_map_to_gamut_and_reject_unsupported_hdr() {
-    // set_color() / info() round-trip both Srgb and DisplayP3 through PixelBuffer::from_bytes().
-    for gamut in [ColorGamut::Srgb, ColorGamut::DisplayP3] {
+    // set_color() / info() round-trip Srgb, DisplayP3, and Bt2020 through PixelBuffer::from_bytes().
+    for gamut in [ColorGamut::Srgb, ColorGamut::DisplayP3, ColorGamut::Bt2020] {
         let mut frame = synthetic(16, 16, 0);
         frame.color.gamut = gamut;
         let pb = PixelBuffer::from_bytes(&frame).unwrap();
@@ -99,13 +104,20 @@ fn color_primaries_map_to_gamut_and_reject_unsupported_hdr() {
     set_primaries(&buffer, None);
     assert_eq!(buffer.info().unwrap().2.gamut, ColorGamut::Srgb);
 
-    // Display P3 (P3-D65) maps to ColorGamut::DisplayP3 and flows through NativeSurface::push().
-    // SAFETY: `kCVImageBufferColorPrimaries_P3_D65` is an immutable static CoreVideo constant.
-    unsafe { set_primaries(&buffer, Some(kCVImageBufferColorPrimaries_P3_D65)) };
-    assert_eq!(buffer.info().unwrap().2.gamut, ColorGamut::DisplayP3);
+    // Display P3 (P3-D65) and BT.2020 map to their respective ColorGamut values and flow through push().
     let surface = NativeSurface::new();
-    surface.push(buffer.clone(), 1).unwrap();
-    assert_eq!(surface.latest().unwrap().color.gamut, ColorGamut::DisplayP3);
+    // SAFETY: `kCVImageBufferColorPrimaries_P3_D65` and `_ITU_R_2020` are immutable CoreVideo constants.
+    unsafe {
+        for (tag, expected) in [
+            (kCVImageBufferColorPrimaries_P3_D65, ColorGamut::DisplayP3),
+            (kCVImageBufferColorPrimaries_ITU_R_2020, ColorGamut::Bt2020),
+        ] {
+            set_primaries(&buffer, Some(tag));
+            assert_eq!(buffer.info().unwrap().2.gamut, expected);
+            surface.push(buffer.clone(), 1).unwrap();
+            assert_eq!(surface.latest().unwrap().color.gamut, expected);
+        }
+    }
 
     // Standard SDR primaries map to ColorGamut::Srgb.
     // SAFETY: these `kCVImageBufferColorPrimaries_*` statics are immutable CoreVideo constants.
@@ -120,11 +132,10 @@ fn color_primaries_map_to_gamut_and_reject_unsupported_hdr() {
         }
     }
 
-    // Unsupported primaries (BT.2020/HDR, DCI-P3, P22, unknown) are rejected.
+    // Unsupported primaries (DCI-P3, P22, unknown) stay rejected.
     // SAFETY: these `kCVImageBufferColorPrimaries_*` statics are immutable CoreVideo constants.
     unsafe {
         for value in [
-            kCVImageBufferColorPrimaries_ITU_R_2020,
             kCVImageBufferColorPrimaries_DCI_P3,
             kCVImageBufferColorPrimaries_P22,
         ] {
@@ -237,11 +248,13 @@ fn rgba16float_64rgbahalf_info_and_transfer_defaults() {
             assert!(err.contains("unsupported transfer function"), "unexpected error: {err}");
         }
 
-        // Display P3 primaries are accepted; BT.2020 stays rejected.
+        // Display P3 and BT.2020 primaries are accepted; DCI-P3 stays rejected.
         set_transfer(&pb, Some(kCVImageBufferTransferFunction_Linear));
         set_primaries(&pb, Some(kCVImageBufferColorPrimaries_P3_D65));
         assert_eq!(pb.info().unwrap().2.gamut, ColorGamut::DisplayP3);
         set_primaries(&pb, Some(kCVImageBufferColorPrimaries_ITU_R_2020));
+        assert_eq!(pb.info().unwrap().2.gamut, ColorGamut::Bt2020);
+        set_primaries(&pb, Some(kCVImageBufferColorPrimaries_DCI_P3));
         assert!(pb.info().unwrap_err().contains("unsupported color primaries"));
         set_primaries(&pb, None);
     }
@@ -394,4 +407,223 @@ fn rgba16float_64rgbahalf_metal_import_roundtrip_wgpu() {
 fn rgba16float_64rgbahalf_metal_import_roundtrip_native_metal() {
     let Some(gpu) = super::super::gpu_tests::Gpu::try_new(rune_gpu::metal::instance()) else { return };
     assert_64rgbahalf_metal_import_roundtrip(gpu);
+}
+
+fn create_raw_p010_pixel_buffer(
+    width: usize,
+    height: usize,
+    pixel_format: u32,
+    y_code: u16,
+    cb_code: u16,
+    cr_code: u16,
+) -> CFRetained<CVPixelBuffer> {
+    let cv = create_raw_iosurface_pixel_buffer(width, height, pixel_format, None);
+    let y_word = (y_code << 6).to_le_bytes();
+    let cb_word = (cb_code << 6).to_le_bytes();
+    let cr_word = (cr_code << 6).to_le_bytes();
+    // SAFETY: `cv` is uniquely owned and locked for CPU writes; each plane's pointer and stride
+    // are validated before writing `width * 2` bytes per row.
+    unsafe {
+        assert_eq!(CVPixelBufferLockBaseAddress(&cv, CVPixelBufferLockFlags(0)), 0, "lock P010 CVPixelBuffer");
+        let y_ptr = CVPixelBufferGetBaseAddressOfPlane(&cv, 0).cast::<u8>();
+        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&cv, 0);
+        assert!(!y_ptr.is_null() && y_stride >= width * 2, "invalid P010 luma stride={y_stride}");
+        for y in 0..height {
+            let row = y_ptr.add(y * y_stride);
+            for x in 0..width {
+                std::ptr::copy_nonoverlapping(y_word.as_ptr(), row.add(x * 2), 2);
+            }
+        }
+        let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(&cv, 1).cast::<u8>();
+        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&cv, 1);
+        assert!(!uv_ptr.is_null() && uv_stride >= width * 2, "invalid P010 chroma stride={uv_stride}");
+        for y in 0..(height / 2) {
+            let row = uv_ptr.add(y * uv_stride);
+            for x in 0..(width / 2) {
+                std::ptr::copy_nonoverlapping(cb_word.as_ptr(), row.add(x * 4), 2);
+                std::ptr::copy_nonoverlapping(cr_word.as_ptr(), row.add(x * 4 + 2), 2);
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(&cv, CVPixelBufferLockFlags(0));
+    }
+    cv
+}
+
+#[test]
+fn p010_x420_xf20_info_and_bt2020_metadata_roundtrip() {
+    assert_eq!(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 0x7834_3230);
+    assert_eq!(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, 0x7866_3230);
+
+    for (fourcc, expected_fmt) in [
+        (kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, Format::P010Video),
+        (kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, Format::P010Full),
+    ] {
+        let raw = create_raw_p010_pixel_buffer(8, 6, fourcc, 294, 387, 960);
+        assert_eq!(CVPixelBufferGetPixelFormatType(&raw), fourcc);
+        assert_eq!(CVPixelBufferGetPlaneCount(&raw), 2);
+        // SAFETY: `raw` writes are finished and the buffer remains immutable.
+        let pb = unsafe { PixelBuffer::from_raw(CFRetained::as_ptr(&raw).as_ptr().cast()) }.unwrap();
+
+        // Absent transfer defaults to BT.709; absent primaries default to sRGB.
+        set_transfer(&pb, None);
+        set_primaries(&pb, None);
+        let (size, fmt, color) = pb.info().unwrap();
+        assert_eq!((size, fmt, color.transfer, color.gamut), ([8, 6], expected_fmt, Transfer::Bt709, ColorGamut::Srgb));
+
+        // BT.2020 matrix, BT.2020 primaries, and BT.2020 10-bit SDR transfer (H.273 code 14) map cleanly.
+        // SAFETY: all `kCVImageBuffer*` statics are immutable CoreVideo constants.
+        unsafe {
+            set_matrix(&pb, Some(kCVImageBufferYCbCrMatrix_ITU_R_2020));
+            set_primaries(&pb, Some(kCVImageBufferColorPrimaries_ITU_R_2020));
+            set_transfer(&pb, Some(kCVImageBufferTransferFunction_ITU_R_2020));
+            let (_, _, bt2020) = pb.info().unwrap();
+            assert_eq!(
+                bt2020,
+                ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 }
+            );
+
+            // PQ and HLG remain rejected (tracked in #4627).
+            for hdr in [kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunction_ITU_R_2100_HLG] {
+                set_transfer(&pb, Some(hdr));
+                let err = pb.info().unwrap_err();
+                assert!(err.contains("unsupported transfer function"), "unexpected error: {err}");
+            }
+            set_transfer(&pb, Some(kCVImageBufferTransferFunction_ITU_R_709_2));
+        }
+
+        let surface = NativeSurface::new();
+        surface.push(pb, 1).unwrap();
+        let latest = surface.latest().unwrap();
+        assert_eq!(
+            (latest.size, latest.format, latest.color),
+            ([8, 6], expected_fmt, ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 })
+        );
+
+        // PixelBuffer::from_bytes round-trips P010 + BT.2020 and rejects odd dimensions / NV12 sizes.
+        let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
+        let pb_bytes = PixelBuffer::from_bytes(&ByteFrame {
+            width: 8,
+            height: 6,
+            format: expected_fmt,
+            color: bt2020,
+            planes: [vec![0u8; 8 * 6 * 2], vec![0u8; 8 * 6]],
+        })
+        .unwrap();
+        assert_eq!(pb_bytes.info().unwrap(), ([8, 6], expected_fmt, bt2020));
+        assert!(
+            PixelBuffer::from_bytes(&ByteFrame {
+                width: 7,
+                height: 6,
+                format: expected_fmt,
+                color: bt2020,
+                planes: [vec![0u8; 7 * 6 * 2], vec![0u8; 7 * 6]],
+            })
+            .is_err()
+        );
+        assert!(
+            PixelBuffer::from_bytes(&ByteFrame {
+                width: 8,
+                height: 6,
+                format: expected_fmt,
+                color: bt2020,
+                planes: [vec![0u8; 8 * 6], vec![0u8; 8 * 6 / 2]],
+            })
+            .is_err()
+        );
+    }
+
+    // 8-bit 420v tagged with BT.2020 matrix and primaries is also accepted.
+    let mut nv12 = synthetic(8, 8, 0);
+    nv12.color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
+    let nv12_pb = PixelBuffer::from_bytes(&nv12).unwrap();
+    assert_eq!(nv12_pb.info().unwrap(), ([8, 8], Format::Nv12Video, nv12.color));
+}
+
+fn assert_p010_metal_import_roundtrip(device: &wgpu::Device, queue: &wgpu::Queue) {
+    let mut importer = SurfaceImporter::new(device);
+    let surface = NativeSurface::new();
+    let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
+
+    for (id, fourcc, expected_fmt, codes) in [
+        (60u64, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, Format::P010Video, [294u16, 387, 960]),
+        (61u64, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, Format::P010Full, [269u16, 369, 1023]),
+    ] {
+        let raw = create_raw_p010_pixel_buffer(8, 8, fourcc, codes[0], codes[1], codes[2]);
+        // SAFETY: `raw` is uniquely owned before handoff and CoreVideo attachment keys/values are static constants.
+        unsafe {
+            raw.set_attachment(
+                kCVImageBufferYCbCrMatrixKey,
+                kCVImageBufferYCbCrMatrix_ITU_R_2020.as_ref(),
+                CVAttachmentMode::ShouldPropagate,
+            );
+            raw.set_attachment(
+                kCVImageBufferColorPrimariesKey,
+                kCVImageBufferColorPrimaries_ITU_R_2020.as_ref(),
+                CVAttachmentMode::ShouldPropagate,
+            );
+            raw.set_attachment(
+                kCVImageBufferTransferFunctionKey,
+                kCVImageBufferTransferFunction_ITU_R_709_2.as_ref(),
+                CVAttachmentMode::ShouldPropagate,
+            );
+        }
+        // SAFETY: `raw` writes are finished and the buffer stays immutable while imported.
+        let buffer = unsafe { PixelBuffer::from_raw(CFRetained::as_ptr(&raw).as_ptr().cast()) }.unwrap();
+        surface.push(buffer, id).unwrap();
+
+        let imported = importer.import(queue, &surface).unwrap().expect("P010 CVPixelBuffer imported");
+        assert_eq!(imported.format(), expected_fmt);
+        assert_eq!(imported.color(), bt2020);
+        assert_eq!(imported.size(), [8, 8]);
+        assert_eq!(imported.frame_id(), id);
+        assert_eq!(imported.planes().len(), 2);
+        assert_eq!(imported.texture().format(), wgpu::TextureFormat::R16Unorm);
+        assert_eq!((imported.texture().width(), imported.texture().height()), (8, 8));
+        let chroma = imported.chroma().expect("P010 chroma plane");
+        assert_eq!(chroma.format(), wgpu::TextureFormat::Rg16Unorm);
+        assert_eq!((chroma.width(), chroma.height()), (4, 4));
+        assert_eq!(importer.live_planes(), 2);
+
+        let y_sample = super::super::importer_tests::sample_rgba16f_on(device, queue, imported.texture())[0];
+        let uv_sample = super::super::importer_tests::sample_rgba16f_on(device, queue, chroma);
+        let want_y = (codes[0] << 6) as f32 / 65_535.0;
+        let want_cb = (codes[1] << 6) as f32 / 65_535.0;
+        let want_cr = (codes[2] << 6) as f32 / 65_535.0;
+        assert!((y_sample - want_y).abs() < 5e-4, "{expected_fmt:?} Y: got {y_sample}, want {want_y}");
+        assert!((uv_sample[0] - want_cb).abs() < 5e-4, "{expected_fmt:?} Cb: got {}, want {want_cb}", uv_sample[0]);
+        assert!((uv_sample[1] - want_cr).abs() < 5e-4, "{expected_fmt:?} Cr: got {}, want {want_cr}", uv_sample[1]);
+
+        drop(imported);
+        surface.clear();
+        assert!(importer.import(queue, &surface).unwrap().is_none());
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        assert_eq!(importer.live_planes(), 0, "{expected_fmt:?} CVMetalTexture ownership leaked");
+    }
+}
+
+#[test]
+fn p010_x420_xf20_metal_import_roundtrip_wgpu() {
+    // A default wgpu Metal device without TEXTURE_FORMAT_16BIT_NORM returns a clear Err (no panic).
+    if let Some(plain) = super::super::gpu_tests::Gpu::headless_wgpu()
+        && !plain.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        let raw = create_raw_p010_pixel_buffer(4, 4, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 64, 512, 512);
+        // SAFETY: `raw` writes are finished and the buffer stays immutable.
+        let pb = unsafe { PixelBuffer::from_raw(CFRetained::as_ptr(&raw).as_ptr().cast()) }.unwrap();
+        let surface = NativeSurface::new();
+        surface.push(pb, 1).unwrap();
+        let mut importer = SurfaceImporter::new(&plain.device);
+        let err = importer.import(&plain.queue, &surface).unwrap_err();
+        assert!(err.contains("TEXTURE_FORMAT_16BIT_NORM"), "unexpected error: {err}");
+    }
+
+    let Some((device, queue)) = super::super::importer_tests::headless_wgpu_with_16bit_norm() else { return };
+    assert_p010_metal_import_roundtrip(&device, &queue);
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[test]
+fn p010_x420_xf20_metal_import_roundtrip_native_metal() {
+    let Some(gpu) = super::super::gpu_tests::Gpu::try_new(rune_gpu::metal::instance()) else { return };
+    assert_p010_metal_import_roundtrip(&gpu.device, &gpu.queue);
 }

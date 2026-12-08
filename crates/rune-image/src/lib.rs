@@ -113,6 +113,8 @@ pub enum ColorGamut {
     Srgb,
     /// Apple Display P3 primaries with the sRGB transfer curve (D65 white point).
     DisplayP3,
+    /// ITU-R BT.2020 (Rec. 2020) primaries (D65 white point).
+    Bt2020,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

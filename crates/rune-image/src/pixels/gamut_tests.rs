@@ -259,3 +259,15 @@ fn update_rects_preserves_display_p3_gamut_on_fast_and_cow_paths() {
     assert_eq!(px.gamut(), ColorGamut::DisplayP3);
     assert_eq!(atlas.place(&px, [2.0, 2.0]).unwrap().gamut, ColorGamut::DisplayP3);
 }
+
+#[test]
+fn bt2020_pixels_preserve_gamut_and_convert_to_clamped_srgb() {
+    let px = Pixels::new();
+    // Neutral white + BT.2020 warm orange (200, 120, 60) -> sRGB widens R and lowers G/B.
+    px.set_gamut(2, 1, vec![255, 255, 255, 255, 200, 120, 60, 255], ColorGamut::Bt2020);
+    assert_eq!(px.gamut(), ColorGamut::Bt2020);
+    let (w, h, srgb) = px.to_rgba().unwrap();
+    assert_eq!((w, h), (2, 1));
+    assert_eq!(&srgb[0..4], &[255, 255, 255, 255]);
+    assert!(srgb[4] > 200 && srgb[5] < 120 && srgb[6] < 60 && srgb[7] == 255, "{srgb:?}");
+}

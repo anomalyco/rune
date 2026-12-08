@@ -1,9 +1,10 @@
-//! Pure-Rust NV12/BGRA to upright sRGB RGBA8 conversion for video thumbnails.
+//! Pure-Rust NV12/P010/BGRA/Rgba16Float to upright sRGB RGBA8 conversion for video thumbnails.
 //!
-//! Colour equations (limited/full range, BT.601/BT.709 matrix, BT.709-to-sRGB transfer) and
-//! orientation mapping match `crates/rune-media/src/native_surface/video.wgsl`.
+//! Colour equations (8-bit NV12 and 10-bit left-aligned P010 limited/full range,
+//! BT.601/BT.709/BT.2020 NCL matrix, sRGB/BT.709/Linear transfer, sRGB/Display P3/BT.2020 gamut)
+//! match `native_surface::nv12_reference` / `p010_reference`.
 
-use crate::native_surface::{ByteFrame, Format, Matrix, Orient, Transfer};
+use crate::native_surface::{ByteFrame, ColorGamut, Format, Orient, Transfer, gamut_to_linear_srgb, matrix_kr_kb};
 use std::sync::LazyLock;
 
 const LUT_STEPS: usize = 4096;
@@ -45,6 +46,20 @@ fn encode_channel(v: f32, transfer: Transfer, lut: &[u8; LUT_STEPS + 1]) -> u8 {
 }
 
 #[inline]
+fn encode_rgb(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut, lut: &[u8; LUT_STEPS + 1]) -> [u8; 3] {
+    if gamut == ColorGamut::Srgb {
+        return [
+            encode_channel(rgb[0], transfer, lut),
+            encode_channel(rgb[1], transfer, lut),
+            encode_channel(rgb[2], transfer, lut),
+        ];
+    }
+    let lin = rgb.map(|c| crate::native_surface::linear(c.clamp(0.0, 1.0), transfer));
+    let srgb_lin = gamut_to_linear_srgb(lin, gamut);
+    srgb_lin.map(|c| (rune_core::color::srgb_encode(c.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+#[inline]
 fn source_coord(orient: Orient, bw: usize, bh: usize, x: usize, y: usize) -> (usize, usize) {
     let [m0, m1, m2, m3] = orient.0;
     let sx = match (m0, m1) {
@@ -64,8 +79,8 @@ fn source_coord(orient: Orient, bw: usize, bh: usize, x: usize, y: usize) -> (us
     (sx, sy)
 }
 
-/// Converts `frame` (NV12 limited/full or BGRA) into upright opaque sRGB RGBA8, applying
-/// `orient` (quarter-turns and flips) in one pass.
+/// Converts `frame` (NV12/P010 limited/full, BGRA, or Rgba16Float) into upright opaque sRGB RGBA8,
+/// applying `orient` (quarter-turns and flips) in one pass.
 pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u32, u32, Vec<u8>), String> {
     if frame.width == 0 || frame.height == 0 {
         return Err("decoded an empty frame".into());
@@ -75,6 +90,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
     let [uw_u32, uh_u32] = orient.upright([frame.width, frame.height]);
     let (uw, uh) = (uw_u32 as usize, uh_u32 as usize);
     let transfer = frame.color.transfer;
+    let gamut = frame.color.gamut;
     let lut = &*BT709_TO_SRGB;
 
     match frame.format {
@@ -88,10 +104,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
                 return Err("decoded NV12 buffer is truncated".into());
             }
             let limited = frame.format == Format::Nv12Video;
-            let (kr, kb) = match frame.color.matrix {
-                Matrix::Bt601 => (0.299f32, 0.114f32),
-                Matrix::Bt709 => (0.2126f32, 0.0722f32),
-            };
+            let (kr, kb) = matrix_kr_kb(frame.color.matrix);
             let kg = 1.0 - kr - kb;
             let r_cr = 2.0 * (1.0 - kr);
             let b_cb = 2.0 * (1.0 - kb);
@@ -113,10 +126,51 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
                     let r = yv + r_cr * cr;
                     let b = yv + b_cb * cb;
                     let g = (yv - kr * r - kb * b) / kg;
+                    let rgb = encode_rgb([r, g, b], transfer, gamut, lut);
                     let dst = row_off + x * 4;
-                    out[dst] = encode_channel(r, transfer, lut);
-                    out[dst + 1] = encode_channel(g, transfer, lut);
-                    out[dst + 2] = encode_channel(b, transfer, lut);
+                    out[dst..dst + 3].copy_from_slice(&rgb);
+                    out[dst + 3] = 255;
+                }
+            }
+            Ok((uw_u32, uh_u32, out))
+        }
+        Format::P010Video | Format::P010Full => {
+            let luma = &frame.planes[0];
+            let chroma = &frame.planes[1];
+            let luma_stride = bw.saturating_mul(2);
+            let chroma_w = bw.div_ceil(2);
+            let chroma_h = bh.div_ceil(2);
+            let chroma_stride = chroma_w.saturating_mul(4);
+            if luma.len() < luma_stride.saturating_mul(bh) || chroma.len() < chroma_stride.saturating_mul(chroma_h) {
+                return Err("decoded P010 buffer is truncated".into());
+            }
+            let limited = frame.format == Format::P010Video;
+            let (kr, kb) = matrix_kr_kb(frame.color.matrix);
+            let kg = 1.0 - kr - kb;
+            let r_cr = 2.0 * (1.0 - kr);
+            let b_cb = 2.0 * (1.0 - kb);
+
+            let mut out = vec![0u8; uw * uh * 4];
+            for y in 0..uh {
+                let row_off = y * uw * 4;
+                for x in 0..uw {
+                    let (sx, sy) = source_coord(orient, bw, bh, x, y);
+                    let yi = sy * luma_stride + sx * 2;
+                    let y_raw = u16::from_le_bytes([luma[yi], luma[yi + 1]]) as f32;
+                    let ci = (sy / 2) * chroma_stride + (sx / 2) * 4;
+                    let cb_raw = u16::from_le_bytes([chroma[ci], chroma[ci + 1]]) as f32;
+                    let cr_raw = u16::from_le_bytes([chroma[ci + 2], chroma[ci + 3]]) as f32;
+                    let (yv, cb, cr) = if limited {
+                        ((y_raw - 4096.0) / 56_064.0, (cb_raw - 32_768.0) / 57_344.0, (cr_raw - 32_768.0) / 57_344.0)
+                    } else {
+                        (y_raw / 65_472.0, (cb_raw - 32_768.0) / 65_472.0, (cr_raw - 32_768.0) / 65_472.0)
+                    };
+                    let r = yv + r_cr * cr;
+                    let b = yv + b_cb * cb;
+                    let g = (yv - kr * r - kb * b) / kg;
+                    let rgb = encode_rgb([r, g, b], transfer, gamut, lut);
+                    let dst = row_off + x * 4;
+                    out[dst..dst + 3].copy_from_slice(&rgb);
                     out[dst + 3] = 255;
                 }
             }
@@ -134,19 +188,20 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
                     let (sx, sy) = source_coord(orient, bw, bh, x, y);
                     let si = (sy * bw + sx) * 4;
                     let dst = row_off + x * 4;
-                    match transfer {
-                        Transfer::Srgb => {
-                            out[dst] = src[si + 2];
-                            out[dst + 1] = src[si + 1];
-                            out[dst + 2] = src[si];
-                            out[dst + 3] = 255;
-                        }
-                        Transfer::Bt709 | Transfer::Linear => {
-                            out[dst] = encode_channel(src[si + 2] as f32 / 255.0, transfer, lut);
-                            out[dst + 1] = encode_channel(src[si + 1] as f32 / 255.0, transfer, lut);
-                            out[dst + 2] = encode_channel(src[si] as f32 / 255.0, transfer, lut);
-                            out[dst + 3] = 255;
-                        }
+                    if transfer == Transfer::Srgb && gamut == ColorGamut::Srgb {
+                        out[dst] = src[si + 2];
+                        out[dst + 1] = src[si + 1];
+                        out[dst + 2] = src[si];
+                        out[dst + 3] = 255;
+                    } else {
+                        let rgb = encode_rgb(
+                            [src[si + 2] as f32 / 255.0, src[si + 1] as f32 / 255.0, src[si] as f32 / 255.0],
+                            transfer,
+                            gamut,
+                            lut,
+                        );
+                        out[dst..dst + 3].copy_from_slice(&rgb);
+                        out[dst + 3] = 255;
                     }
                 }
             }
@@ -167,9 +222,8 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
                     let r = f16_to_f32(u16::from_le_bytes([src[si], src[si + 1]]));
                     let g = f16_to_f32(u16::from_le_bytes([src[si + 2], src[si + 3]]));
                     let b = f16_to_f32(u16::from_le_bytes([src[si + 4], src[si + 5]]));
-                    out[dst] = encode_channel(r, transfer, lut);
-                    out[dst + 1] = encode_channel(g, transfer, lut);
-                    out[dst + 2] = encode_channel(b, transfer, lut);
+                    let rgb = encode_rgb([r, g, b], transfer, gamut, lut);
+                    out[dst..dst + 3].copy_from_slice(&rgb);
                     out[dst + 3] = 255;
                 }
             }

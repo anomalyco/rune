@@ -508,3 +508,18 @@ fn rgba16float_and_linear_color_uniform_mapping() {
     assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, true, 0.25), [0.0, 1.0, 2.0, 0.25]);
     assert_eq!(color_uniform(Format::Rgba16Float, bt601_srgb, false, 1.0), [0.0, 0.0, 0.0, 1.0]);
 }
+
+#[test]
+fn p010_and_bt2020_color_uniform_mapping() {
+    let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
+    let bt601_srgb = ColorInfo { matrix: Matrix::Bt601, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+    let bt2020_p3 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::DisplayP3 };
+
+    // Until video.wgsl adds 10-bit range + BT.2020 shader coefficients (#4627), P010Video/P010Full
+    // map to limited/full codes 1.0/2.0, Matrix::Bt2020 to bit 0 (1.0), and ColorGamut::Bt2020 leaves
+    // Display P3 bit 1 clear (0.0).
+    assert_eq!(color_uniform(Format::P010Video, bt2020, false, 1.0), [1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(color_uniform(Format::P010Full, bt2020, true, 0.5), [2.0, 1.0, 3.0, 0.5]);
+    assert_eq!(color_uniform(Format::P010Video, bt601_srgb, false, 1.0), [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(color_uniform(Format::Nv12Video, bt2020_p3, false, 1.0), [1.0, 3.0, 1.0, 1.0]);
+}
