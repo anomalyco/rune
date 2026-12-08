@@ -7,6 +7,7 @@ mod layers;
 pub(in crate::runtime) mod pose;
 mod primitives;
 pub(in crate::runtime) mod scaled;
+mod scroll_pose;
 pub(in crate::runtime) mod subtree;
 
 impl RuntimeCore {
@@ -96,8 +97,7 @@ impl RuntimeCore {
                 pinh.opacity *= shown;
                 pinh.paint_opacity *= shown;
             }
-            pinh.dy += self.paint.row_dy[i];
-            pinh.grow_rigid(self.paint.row_dy[i]);
+            scroll_pose::apply_row_dy(&mut pinh, &mut pcold_buf, &self.paint, self.paint.row_dy[i], s);
             if let Some(a) = self.tree.nodes[i].above.as_ref() {
                 if let Some(j) = anchor_index_live_in(&self.tree.nodes, self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()), i, a, |idx| self.subtree_exiting(idx)) {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
@@ -470,25 +470,18 @@ impl RuntimeCore {
                 }
                 self.paint.offset_snap_now[i] = Some(off_d_now);
             }
-            // A node the visibility test below culls paints nothing, and any clip it hands down is
-            // off screen too, so it keeps its exact edges.
-            let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), pixel_snap::quantize_px(pinh.rigid[1] * s + pcold.snap_phase)];
+            let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), scroll_pose::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, s)];
             let exact_snap = !snap_disabled && (off_d_rest != [0.0; 2] || pcold.in_scroll);
-            let r_paint_exact = if !exact_snap {
-                r_exact
-            } else if unscaled && !is_flight && let Some(exact) = self.scene.exact_rect(n.id) {
-                let sz = [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)];
-                pose::paint_exact_rect(
-                    exact, Some([r_exact[0], r_exact[2]]), [pinh.dx, pinh.dy], self.paint.row_h[i],
-                    n.vis.origin, size_frac, sz, off_d_rest, pinh.rigid[1], rigid[1],
-                    pcold.in_scroll, pcold.snap_phase_exact, s,
-                )
-            } else {
-                [r_exact[0] + off_d_rest[0], r_exact[1] + off_d_rest[1], r_exact[2] + off_d_rest[0], r_exact[3] + off_d_rest[1]]
-            };
+            let sz = [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)];
+            let sp = scroll_pose::resolve_scroll_pose_y(
+                &self.scene, n.id, r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], self.paint.row_h[i],
+                n.vis.origin, size_frac, sz, off_d_rest, &pinh, &pcold, rigid[1],
+                self.paint.pixel_snap.layer_rigid_y(pcold.snap_layer), own_sc, sc, unscaled, snap_disabled, is_flight, s,
+            );
+            let r_paint_exact = sp.r_paint_exact;
             let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));
             let snap_layer = if can_snap && opens_snap_layer {
-                self.paint.pixel_snap.layer(n.id, (r_paint_exact, raw_edges.map(snap_px)), rigid, pinh.in_cache() || n.vis_flags.cache())
+                self.paint.pixel_snap.layer(n.id, (r_paint_exact, sp.unscaled_px), rigid, pcold.snap_shift_int, pinh.in_cache() || n.vis_flags.cache())
             } else {
                 pcold.snap_layer
             };
@@ -516,9 +509,11 @@ impl RuntimeCore {
                         [snap_px(x0), snap_px(x1)]
                     });
                     frac_applied = true;
-                    let r_rest_paint = pose::paint_exact_rect(
-                        exact_rest, rest_x, [pinh.dx, pinh.dy], -1.0, n.vis.origin, rf, rsz,
-                        off_d_rest, pinh.rigid[1], rigid[1], pcold.in_scroll, pcold.snap_phase_exact, s,
+                    let rest_y64 = self.scene.exact_rest_y_f64(n.id).unwrap_or_else(|| f64::from(exact_rest.y));
+                    let r_rest_paint = scroll_pose::paint_exact_rect(
+                        exact_rest, rest_y64, rest_x, [pinh.dx, pinh.dy], -1.0, n.vis.origin, rf, rsz,
+                        off_d_rest, pinh.rigid[1], pcold.scroll_dy_err, pcold.scroll_rigid_err,
+                        rigid[1], pcold.in_scroll, pcold.snap_phase_exact, s,
                     );
                     Some(pixel_snap::motion_from_px(r_paint_exact, r_rest_paint, rest_key, growth_row))
                 } else {
@@ -530,7 +525,7 @@ impl RuntimeCore {
                 } else {
                     motion
                 };
-                let raw = if unscaled { r_paint_exact } else { raw_edges.map(snap_px) };
+                let raw = if unscaled { r_paint_exact } else { sp.unscaled_px };
                 let snap_ctx = pixel_snap::RigidSnap {
                     rigid,
                     self_origin: self_origin_px,
@@ -564,7 +559,8 @@ impl RuntimeCore {
             // The layer takes the clips from above; the node's own clips apply inside, upright.
             let own_turn = p.transform.rotate;
             let own_turn = (own_turn != 0.0 && own_turn.is_finite() && own_turn.abs() > 1e-6).then_some(own_turn);
-            let turn_pivot = pose::turn_pivot(flight_dest, n.vis.origin, rect_pt, centre_to, s);
+            let mut turn_pivot = pose::turn_pivot(flight_dest, n.vis.origin, rect_pt, centre_to, s);
+            if flight_dest.is_none() && let Some(py) = sp.pivot_y_px { turn_pivot[1] = py; }
             let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {
@@ -786,7 +782,8 @@ impl RuntimeCore {
                 off_d_rest, un_snapped_offset, direct_shape_turn, clip, fade, fade_origin, rounded,
                 hit_clip, hit_fade, hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
                 group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
-                hit_press_off, press_off_by, anchor, anchor_to, blur, m, visible, isolate,
+                hit_press_off, press_off_by, anchor, anchor_to,
+                exact_anchor: sp.has_exact_anchor.then_some([sp.exact_anchor_y, sp.exact_anchor_to_y]), blur, m, visible, isolate,
                 in_cache, open_cache, skip_paint, is_flight, raised, own_scale_moving,
                 scale_motion, cover, own_turn, node_turn, turn_index, growth_bottom,
                 in_open_layer: !layers.is_empty(), own_faded: paint_own < 1.0 || cycle_iso,

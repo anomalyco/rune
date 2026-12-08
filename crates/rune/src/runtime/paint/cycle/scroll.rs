@@ -211,6 +211,7 @@ impl RuntimeCore {
             if vinh.scale != 1.0 || vinh.turn != 0 || vinh.in_cache() || vinh.skip_paint() || vinh.anchor_hidden()
                 || vcold.anchor != vcold.anchor_to || vcold.rounded.is_some() || vcold.blur != 0.0
                 || vcold.snap_layer != 0 || vcold.cover != [0.0; 2] || vcold.press_off_by != [0.0; 2]
+                || vcold.scroll_dy_err != 0.0 || vcold.scroll_rigid_err != 0.0
                 || vcold.snap_parent.is_some_and(|p| p.left_moving())
                 || vinh.paint_clip.iter().any(|e| e.abs() >= 1e6)
             {

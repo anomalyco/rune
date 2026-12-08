@@ -332,7 +332,7 @@ impl RuntimeCore {
                 && (cur_cold.in_scroll || cur_cold.snap_phase != 0.0 || cur_cold.snap_phase_exact != 0.0)
             {
                 let pc = pcold_buf.get_or_insert_with(|| *cur_cold);
-                (pc.snap_phase, pc.snap_phase_exact, pc.in_scroll) = (0.0, 0.0, false);
+                pc.clear_scroll_snap();
             }
             let slot = match edge {
                 crate::el::StickyEdge::Left => 0,
@@ -628,56 +628,3 @@ pub(super) fn own_scale_lands_at_one(
     (rest_k - 1.0).abs() <= 1e-5
 }
 
-#[inline]
-fn quantize_px_f64(v: f64) -> f32 {
-    if v.abs() < 131_072.0 { ((v * 64.0).round() / 64.0) as f32 + 0.0 } else { v as f32 }
-}
-
-/// Builds `r_paint_exact` (device px) from an unquantized `Scene` rect so paint-only offset snap
-/// (`off_d_rest`) and inherited vertical scroll reflow phase (`snap_phase_exact`) are applied
-/// BEFORE 1/64-px quantization, avoiding ±1/64-px rounding jumps between a reflowed subtree and an
-/// unreflowed control at fractional scales.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_exact_rect(
-    exact: rune_motion::Rect,
-    fallback_x: Option<[f32; 2]>,
-    dxy: [f32; 2],
-    row_h: f32,
-    origin: Option<[f32; 2]>,
-    size_frac: [Option<f32>; 2],
-    local_size: [f32; 2],
-    off_d_rest: [f32; 2],
-    rigid_pt_y: f32,
-    rigid_px_y: f32,
-    in_scroll: bool,
-    snap_phase_exact: f64,
-    scale: f32,
-) -> [f32; 4] {
-    let mut edges = exact.edges();
-    if row_h >= 0.0 {
-        edges[3] = edges[1] + row_h;
-    }
-    edges = apply_size_frac(edges, origin, size_frac);
-    let apply_scroll =
-        in_scroll && scale > 0.0 && scale.is_finite() && edges[1].is_finite() && edges[3].is_finite();
-    let mut px = if off_d_rest == [0.0; 2] && apply_scroll && let Some(fx) = fallback_x {
-        [fx[0], 0.0, fx[1], 0.0]
-    } else {
-        let shifted = [edges[0] + dxy[0], edges[1] + dxy[1], edges[2] + dxy[0], edges[3] + dxy[1]];
-        pixel_snap::offset_snap_rect(shifted, off_d_rest, local_size, scale)
-    };
-    if off_d_rest[0] == 0.0 && let Some(fx) = fallback_x {
-        (px[0], px[2]) = (fx[0], fx[1]);
-    }
-    if apply_scroll {
-        let s64 = f64::from(scale);
-        let free_dy = f64::from(dxy[1]) - f64::from(rigid_pt_y);
-        let off_y = f64::from(off_d_rest[1]);
-        let u0 = quantize_px_f64((f64::from(edges[1]) + free_dy) * s64 + off_y - snap_phase_exact);
-        let u1 = quantize_px_f64((f64::from(edges[3]) + free_dy) * s64 + off_y - snap_phase_exact);
-        let target_px = quantize_px_f64(f64::from(local_size[1]) * s64);
-        let u1 = if ((u1 - u0) - target_px).abs() < 1.0 / 32.0 { u0 + target_px } else { u1 };
-        (px[1], px[3]) = (u0 + rigid_px_y, u1 + rigid_px_y);
-    }
-    px
-}
