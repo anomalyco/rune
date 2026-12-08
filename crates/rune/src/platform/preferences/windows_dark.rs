@@ -88,7 +88,7 @@ pub(super) fn current() -> Option<bool> {
 
 #[cfg(target_os = "windows")]
 pub(super) fn reread() -> Option<bool> {
-    SYSTEM_DARK.refresh(read_registry).0
+    SYSTEM_DARK.refresh(read_registry()).0
 }
 
 /// Registers `window` to redraw when Windows broadcasts `WM_SETTINGCHANGE` with a changed
@@ -107,7 +107,7 @@ pub(crate) fn follow(window: &Arc<winit::window::Window>) {
 /// redraws on tracked windows when it changed.
 #[cfg(target_os = "windows")]
 pub(crate) fn on_setting_change() {
-    if SYSTEM_DARK.refresh(read_registry).1 {
+    if SYSTEM_DARK.refresh(read_registry()).1 {
         let live: Vec<_> = {
             let mut windows = THEME_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
             windows.retain(|w| w.strong_count() > 0);
