@@ -30,7 +30,7 @@ impl RuntimeCore {
         if let Some(read) = primary_pointer_read { self.host.primary_pointer_read = read; }
         if let Some(read) = edr_headroom_read { self.host.edr_headroom_read = read; }
         if let Some(read) = app_drag_read { self.pointer.app_drag.preview.note_view_commit(read.mask, read.drag); }
-        let reduced_motion_unchanged = reduced_motion == self.reduced_motion;
+        let reduced_motion_unchanged = reduced_motion == self.reduced_motion && self.scene.store().reduced_motion() == reduced_motion;
         if !reduced_motion_unchanged {
             self.reduced_motion = reduced_motion;
             self.scene.set_reduced_motion(reduced_motion);

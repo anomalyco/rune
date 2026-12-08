@@ -100,6 +100,7 @@ mod text_range_projection;
 mod text_rebreak;
 mod text_tab_size;
 mod thought_sticky;
+mod tier1_accessors;
 mod titlebar_press;
 mod trailing_last_line;
 mod transparent;

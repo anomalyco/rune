@@ -65,7 +65,9 @@ fn cycles_share_deadlines_and_sleep_when_hidden_by_hover_groups() {
     assert_eq!(rt.wake_deadline(), None);
     rt.set_live_visible(true); rt.frame(0.0);
     assert!(rt.wake_deadline().is_some());
-    rt.reduced_motion = true; rt.frame(0.0);
+    rt.set_system_reduced_motion(true); rt.frame(0.0);
+    assert!(rt.reduced_motion());
+    assert!(rt.scene.store().reduced_motion());
     assert_eq!(rt.wake_deadline(), None);
 }
 
