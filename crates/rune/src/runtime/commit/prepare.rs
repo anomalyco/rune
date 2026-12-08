@@ -130,6 +130,7 @@ impl RuntimeCore {
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
+            edr_headroom_read: false,
             app_drag_pointer: None,
             app_drag_read: 0,
             // The rects the window last laid out, as its next frame reads them, so a view that

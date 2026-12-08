@@ -26,6 +26,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) help: crate::platform::macos::help::NativeHelp,
     /// Redraws on full screen changes.
     pub(in crate::window) full_screen: crate::window::chrome::mac::FullScreenWatch,
+    /// Coalesced observer for screen-parameter and window-screen EDR headroom shifts.
+    pub(in crate::window) edr_observer: Option<crate::platform::macos::edr::EdrObserver>,
     /// Fn presses, which winit doesn't send, while the app wants modifier keys.
     pub(in crate::window) fn_key: Option<crate::input::fn_key::FnKey>,
     /// Hardware media keys (`NSEventTypeSystemDefined`), while the app opts into `App::media_keys`.

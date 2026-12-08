@@ -53,6 +53,10 @@ pub(crate) trait WindowApp {
     fn watches_placement(&self) -> bool;
     /// Queues `App::on_placement` as an update for the next drain.
     fn queue_on_placement(&mut self, placement: crate::WindowPlacement);
+    /// Whether the app set `App::on_edr_headroom`.
+    fn watches_edr(&self) -> bool;
+    /// Runs `App::on_edr_headroom` synchronously right before a frame's commit.
+    fn run_on_edr(&mut self, headroom: crate::EdrHeadroom);
     fn drain_startup(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard);
     fn drain_window(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool);
     fn has_updates(&self) -> bool;
@@ -187,6 +191,7 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         on_window_event: None,
         on_geometry: None,
         on_placement: None,
+        on_edr: None,
         turn_scope: None,
         turn_scope_key: None,
         keep_layout: None,
@@ -221,6 +226,7 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
     pub(super) on_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
     pub(super) on_placement: Option<crate::window::placement::OnPlacement<S>>,
+    pub(super) on_edr: Option<crate::window::displays::edr::OnEdrHeadroom<S>>,
     pub(super) turn_scope: Option<TurnScope<S>>,
     pub(super) turn_scope_key: Option<std::rc::Rc<str>>,
     /// `App::layout_seed`'s keeper, and the seed it was last given (or the launch's own).
@@ -257,6 +263,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_window_event: None,
             on_geometry: None,
             on_placement: None,
+            on_edr: None,
             turn_scope: None,
             turn_scope_key: None,
             keep_layout: None,
@@ -318,6 +325,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_window_event: spec.on_window_event,
             on_geometry: None,
             on_placement: spec.placement.on_placement,
+            on_edr: spec.on_edr_headroom,
             turn_scope,
             turn_scope_key: None,
             keep_layout: None,
@@ -338,6 +346,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let on_window_event = app.on_window_event;
         let on_geometry = app.on_window_geometry;
         let on_placement = app.placement.on_placement;
+        let on_edr = app.on_edr_headroom;
         let comp = app.compositor.take();
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
         #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -354,7 +363,7 @@ impl<S: 'static> TypedWindowApp<S> {
         };
         let turn_scope = rt.take_turn_scope();
         Self {
-            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_services, on_window_event, on_geometry, on_placement, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -624,6 +633,16 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             #[cfg(not(feature = "hot"))]
             f(s, placement, tx)
         }));
+    }
+
+    fn watches_edr(&self) -> bool { self.on_edr.is_some() }
+
+    fn run_on_edr(&mut self, headroom: crate::EdrHeadroom) {
+        let Some(f) = self.on_edr else { return };
+        #[cfg(feature = "hot")]
+        self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_edr_headroom", f, s, headroom, tx));
+        #[cfg(not(feature = "hot"))]
+        self.rt.update_if(|s, tx| f(s, headroom, tx));
     }
 
     fn drain_startup(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) {

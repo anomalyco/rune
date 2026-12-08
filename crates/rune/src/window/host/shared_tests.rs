@@ -249,6 +249,7 @@ fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_sh
         on_window_event: None,
         on_geometry: None,
         on_placement: None,
+        on_edr: None,
         turn_scope: None,
         turn_scope_key: None,
         keep_layout: None,

@@ -35,6 +35,8 @@ pub(super) enum Read {
     /// A `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read: its live shared flag
     /// and the open state it returned.
     PopupOpen(Rc<Cell<bool>>, bool),
+    /// A `Cx::edr_headroom` read: its live shared cell and the sanitized headroom it returned.
+    EdrHeadroom(Rc<Cell<crate::EdrHeadroom>>, crate::EdrHeadroom),
 }
 
 impl PartialEq for Read {
@@ -50,6 +52,7 @@ impl PartialEq for Read {
             (Read::UnoccludedViewportSize(a), Read::UnoccludedViewportSize(b)) => a == b,
             (Read::KeyboardResizesViewport(a), Read::KeyboardResizesViewport(b)) => a == b,
             (Read::PopupOpen(a, x), Read::PopupOpen(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::EdrHeadroom(a, x), Read::EdrHeadroom(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -77,6 +80,7 @@ impl Seen {
             Read::UnoccludedViewportSize(size) => self.viewport_metrics.unoccluded == *size,
             Read::KeyboardResizesViewport(resizes) => self.viewport_metrics.keyboard_resizes == *resizes,
             Read::PopupOpen(flag, open) => flag.get() == *open,
+            Read::EdrHeadroom(cell, value) => cell.get() == *value,
         }
     }
 }
@@ -105,6 +109,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             | Read::UnoccludedViewportSize(_)
             | Read::KeyboardResizesViewport(_) => replayed.window_size = true,
             Read::PopupOpen(..) => {}
+            Read::EdrHeadroom(..) => replayed.edr_headroom = true,
         }
     }
 }
@@ -132,6 +137,7 @@ pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u64, u64)
 pub(crate) struct Replayed {
     pub(crate) caret: bool,
     pub(crate) window_size: bool,
+    pub(crate) edr_headroom: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
 }
 
@@ -159,6 +165,11 @@ pub(crate) fn read_keyboard_resizes_viewport(resizes: bool) {
 /// building, if any.
 pub(crate) fn read_popup_open(flag: &Rc<Cell<bool>>, open: bool) {
     record(|| Read::PopupOpen(Rc::clone(flag), open));
+}
+
+/// Records a `Cx::edr_headroom` read for the memo building, if any.
+pub(crate) fn read_edr_headroom(cell: &Rc<Cell<crate::EdrHeadroom>>, value: crate::EdrHeadroom) {
+    record(|| Read::EdrHeadroom(Rc::clone(cell), value));
 }
 
 /// Records a `Cx::caret` read for the memo building, if any.

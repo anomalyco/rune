@@ -416,6 +416,7 @@ impl FrameHost for WindowFrame<'_> {
         if self.state.hidden && self.host.win.as_ref().is_some_and(|l| l.first_frame.settles()) {
             self.host.app.rt_mut().settle_reveal();
         }
+        if self.host.flush_edr_for_frame() { self.state.only_loops = false; }
         let stepped = if self.state.only_loops && !self.host.inspect.virtual_clock_enabled() { loop_step(&mut self.host.clock, self.host.app.rt_mut(), frame_time) } else { Err("") };
         if let Err(why) = stepped && !why.is_empty() { self.state.profile.set_loop_why(why); }
         let (animating, dt) = if self.state.hidden {
@@ -438,6 +439,7 @@ impl FrameHost for WindowFrame<'_> {
         self.state.profile.take_loop_check(self.host.app.rt_mut());
         let _ = self.host.app.rt_mut().take_urgent_frame();
         let _ = self.host.app.rt_mut().take_hold_frame();
+        self.host.ensure_edr_observer();
         let _ = self.host.poll_gpu_loss();
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: self.state.target }
     }

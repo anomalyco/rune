@@ -80,6 +80,7 @@ impl Host {
         }
         #[cfg(target_os = "windows")]
         self.sync_subpixel_order();
+        self.note_edr_screen_change();
     }
 
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
@@ -258,5 +259,6 @@ impl Host {
         }
         #[cfg(any(target_os = "windows", all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
         self.sync_subpixel_order();
+        self.note_edr_screen_change();
     }
 }

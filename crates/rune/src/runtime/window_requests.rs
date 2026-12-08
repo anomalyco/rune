@@ -157,6 +157,10 @@ pub(crate) struct HostState {
     pub(in crate::runtime) popup_fallback_seq: u64,
     /// Live flag mirroring `popup_fallback.is_open()` for `Cx::popup_menu_fallback_open`.
     pub(in crate::runtime) popup_fallback_open: Rc<std::cell::Cell<bool>>,
+    /// Hosting display EDR headroom (`Cx::edr_headroom`, `Frame::edr_headroom`, `Runtime::edr_headroom`).
+    pub(crate) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
+    /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::edr_headroom`.
+    pub(crate) edr_headroom_read: bool,
     /// Shared `PopupMenuRequest::is_open` flag for the currently open fallback pop-up menu.
     pub(in crate::runtime) popup_fallback_request_open: Option<Rc<std::cell::Cell<bool>>>,
     /// Test-only seam forcing `App::on_popup_menu` even where `popup_menu_supported()` is true.
@@ -327,6 +331,8 @@ impl HostState {
             popup_fallback: Default::default(),
             popup_fallback_seq: 0,
             popup_fallback_open: Rc::new(std::cell::Cell::new(false)),
+            edr_headroom: Rc::new(std::cell::Cell::new(crate::EdrHeadroom::SDR)),
+            edr_headroom_read: false,
             popup_fallback_request_open: None,
             #[cfg(test)]
             force_popup_menu_fallback: false,

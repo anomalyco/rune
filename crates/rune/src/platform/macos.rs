@@ -15,6 +15,7 @@ pub(crate) mod cursor;
 pub(crate) mod display_link_recovery;
 pub(crate) mod document;
 pub(crate) mod drop;
+pub(crate) mod edr;
 mod geometry;
 pub(crate) mod haptics;
 mod hold;

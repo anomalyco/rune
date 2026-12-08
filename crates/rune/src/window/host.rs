@@ -122,6 +122,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) geometry_watch: super::geometry::GeometryWatch,
     /// Coalesced dirty watcher for `App::on_placement`.
     pub(in crate::window) placement_watch: super::placement::PlacementWatch,
+    /// Frame-paced coalesced watcher for display EDR headroom (`Cx::edr_headroom`, `App::on_edr_headroom`).
+    pub(in crate::window) edr_watch: super::displays::edr::EdrWatch,
     pub(in crate::window) args: Args,
     pub(in crate::window) keep_running: bool,
     /// True for windows opened dynamically (`open_window` / `open_shared_window`): a failed first

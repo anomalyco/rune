@@ -257,6 +257,7 @@ impl Host {
         if let Some(w) = &self.win {
             sync_chrome_core(self.app.rt_mut(), w, self.chrome, self.titlebar);
         }
+        self.init_edr_headroom();
         // After `on_window`, which may resize it, and before its first focus and frame.
         self.creation_geometry();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

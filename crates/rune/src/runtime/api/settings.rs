@@ -570,4 +570,26 @@ impl<S: 'static> Runtime<S> {
     pub fn set_keyboard_resizes_viewport(&mut self, resizes: bool) {
         self.core_mut().set_keyboard_resizes_viewport(resizes);
     }
+
+    /// Current Extended Dynamic Range (EDR) headroom of the display hosting this window, matching
+    /// [`Cx::edr_headroom`](crate::Cx::edr_headroom) and
+    /// [`Frame::edr_headroom`](crate::compose::Frame::edr_headroom). Defaults to
+    /// [`EdrHeadroom::SDR`](crate::EdrHeadroom::SDR) (`1.0`) on SDR displays, unsupported
+    /// platforms, and headless runs until set with [`Self::set_edr_headroom`].
+    #[inline(always)]
+    pub fn edr_headroom(&self) -> crate::EdrHeadroom {
+        self.core().edr_headroom()
+    }
+
+    /// Overrides the [`EdrHeadroom`](crate::EdrHeadroom) reported by
+    /// [`Cx::edr_headroom`](crate::Cx::edr_headroom),
+    /// [`Frame::edr_headroom`](crate::compose::Frame::edr_headroom), and [`Self::edr_headroom`]
+    /// (for headless tests or custom embedding hosts). Non-finite and sub-`1.0` values sanitize
+    /// to `1.0`, `potential` clamps to at least `current`, and non-positive or non-finite
+    /// `reference` normalizes to `None`. Marks the view dirty only when changed and the last
+    /// commit read [`Cx::edr_headroom`](crate::Cx::edr_headroom).
+    #[inline(always)]
+    pub fn set_edr_headroom(&mut self, headroom: crate::EdrHeadroom) {
+        self.core_mut().set_edr_headroom(headroom);
+    }
 }
