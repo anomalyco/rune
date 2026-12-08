@@ -61,12 +61,23 @@ pub enum Matrix {
 pub enum Transfer {
     Srgb,
     Bt709,
+    Linear,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Bgra,
+    Rgba16Float,
     Nv12Video,
     Nv12Full,
+}
+impl Format {
+    pub(crate) const fn packed_bpp(self) -> Option<usize> {
+        match self {
+            Self::Bgra => Some(4),
+            Self::Rgba16Float => Some(8),
+            Self::Nv12Video | Self::Nv12Full => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorInfo {
@@ -330,9 +341,9 @@ impl NativeSurface {
             return Err("video size must be 1..16384".into());
         }
         let n = w as usize * h as usize;
-        let sizes = match frame.format {
-            Format::Bgra => [n * 4, 0],
-            _ => {
+        let sizes = match frame.format.packed_bpp() {
+            Some(bpp) => [n * bpp, 0],
+            None => {
                 if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
                     return Err("NV12 requires even dimensions".into());
                 }
@@ -603,6 +614,7 @@ pub fn linear(x: f32, transfer: Transfer) -> f32 {
                 ((x + 0.099) / 1.099).powf(1.0 / 0.45)
             }
         }
+        Transfer::Linear => x,
     }
 }
 

@@ -1,6 +1,6 @@
 use super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, bgra_ramp, draw, pixel, render};
 use super::super::*;
-use super::frame::{UNIFORM_BYTES, UniformCache};
+use super::frame::{UNIFORM_BYTES, UniformCache, color_uniform};
 use super::TIMING_SLOTS;
 
 fn solid_bgra(width: u32, height: u32, bgra: [u8; 4]) -> ByteFrame {
@@ -489,4 +489,22 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle() {
 fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on_metal() {
     let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
     image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu);
+}
+
+#[test]
+fn rgba16float_and_linear_color_uniform_mapping() {
+    let bt601_srgb = ColorInfo { matrix: Matrix::Bt601, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+    let bt709_p3 = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::DisplayP3 };
+    let linear_srgb = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Linear, gamut: ColorGamut::Srgb };
+
+    // Existing SDR format/transfer codes remain bit-identical.
+    assert_eq!(color_uniform(Format::Bgra, bt601_srgb, false, 1.0), [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(color_uniform(Format::Bgra, bt601_srgb, true, 0.5), [0.0, 0.0, 2.0, 0.5]);
+    assert_eq!(color_uniform(Format::Nv12Video, bt709_p3, false, 1.0), [1.0, 3.0, 1.0, 1.0]);
+    assert_eq!(color_uniform(Format::Nv12Full, bt709_p3, true, 0.75), [2.0, 3.0, 3.0, 0.75]);
+
+    // Rgba16Float uses single-plane RGB format code 0.0; Transfer::Linear selects passthrough code 2.0.
+    assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, false, 1.0), [0.0, 1.0, 2.0, 1.0]);
+    assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, true, 0.25), [0.0, 1.0, 2.0, 0.25]);
+    assert_eq!(color_uniform(Format::Rgba16Float, bt601_srgb, false, 1.0), [0.0, 0.0, 0.0, 1.0]);
 }

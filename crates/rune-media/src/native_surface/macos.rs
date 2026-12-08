@@ -30,7 +30,7 @@ impl PixelBuffer {
     /// Wrap an IOSurface without copying. The new CVPixelBuffer retains the surface.
     ///
     /// # Safety
-    /// `raw` must be a live IOSurfaceRef containing complete BGRA/420v/420f pixels. It must
+    /// `raw` must be a live IOSurfaceRef containing complete BGRA/64RGBAHalf/420v/420f pixels. It must
     /// remain immutable through all GPU uses, including through aliases in other processes.
     pub unsafe fn from_iosurface(raw: *mut std::ffi::c_void, color: ColorInfo) -> Result<Self, String> {
         if raw.is_null() {
@@ -65,6 +65,7 @@ impl PixelBuffer {
                 match color.transfer {
                     Transfer::Srgb => kCVImageBufferTransferFunction_sRGB,
                     Transfer::Bt709 => kCVImageBufferTransferFunction_ITU_R_709_2,
+                    Transfer::Linear => kCVImageBufferTransferFunction_Linear,
                 }
                 .as_ref(),
                 CVAttachmentMode::ShouldPropagate,
@@ -86,15 +87,16 @@ impl PixelBuffer {
         let b = &self.0;
         let format = match CVPixelBufferGetPixelFormatType(b) {
             kCVPixelFormatType_32BGRA => Format::Bgra,
+            kCVPixelFormatType_64RGBAHalf => Format::Rgba16Float,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => Format::Nv12Video,
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => Format::Nv12Full,
-            other => return Err(format!("unsupported CVPixelBuffer format {other:#x}; use BGRA, 420v or 420f")),
+            other => return Err(format!("unsupported CVPixelBuffer format {other:#x}; use BGRA, RGhA, 420v or 420f")),
         };
         let size = [CVPixelBufferGetWidth(b) as u32, CVPixelBufferGetHeight(b) as u32];
         if size.contains(&0) || size.iter().any(|v| *v > 16384) {
             return Err("invalid video dimensions".into());
         }
-        if format != Format::Bgra
+        if format.packed_bpp().is_none()
             && (!size[0].is_multiple_of(2) || !size[1].is_multiple_of(2) || CVPixelBufferGetPlaneCount(b) != 2)
         {
             return Err("NV12 requires two planes and even dimensions".into());
@@ -131,18 +133,18 @@ impl PixelBuffer {
         // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferTransferFunctionKey` is a static `CFString` constant.
         let transfer = unsafe { b.attachment(kCVImageBufferTransferFunctionKey, null_mut()) };
         let transfer = match transfer {
-            None => {
-                if format == Format::Bgra {
-                    Transfer::Srgb
-                } else {
-                    Transfer::Bt709
-                }
-            }
+            None => match format {
+                Format::Bgra => Transfer::Srgb,
+                Format::Rgba16Float => Transfer::Linear,
+                Format::Nv12Video | Format::Nv12Full => Transfer::Bt709,
+            },
             // SAFETY: `kCVImageBufferTransferFunction_sRGB` is an immutable static `CFString` constant.
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_sRGB) } => Transfer::Srgb,
             // SAFETY: `kCVImageBufferTransferFunction_ITU_R_709_2` is an immutable static `CFString` constant.
             Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_ITU_R_709_2) } => Transfer::Bt709,
-            _ => return Err("unsupported transfer function; use sRGB or BT.709 (HDR is not supported)".into()),
+            // SAFETY: `kCVImageBufferTransferFunction_Linear` is an immutable static `CFString` constant.
+            Some(v) if unsafe { cf_equal(&v, kCVImageBufferTransferFunction_Linear) } => Transfer::Linear,
+            _ => return Err("unsupported transfer function; use sRGB, BT.709 or Linear (HDR is not supported)".into()),
         };
         // SAFETY: `b` is a live `CVPixelBuffer` and `kCVImageBufferColorPrimariesKey` is a static `CFString` constant.
         let primaries = unsafe { b.attachment(kCVImageBufferColorPrimariesKey, null_mut()) };
@@ -178,11 +180,12 @@ impl PixelBuffer {
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err("invalid dimensions".into());
         }
-        let nv12 = frame.format != Format::Bgra;
+        let packed_bpp = frame.format.packed_bpp();
+        let nv12 = packed_bpp.is_none();
         if nv12 && (!w.is_multiple_of(2) || !h.is_multiple_of(2)) {
             return Err("odd NV12 dimensions".into());
         }
-        if frame.planes[0].len() != w * h * if nv12 { 1 } else { 4 }
+        if frame.planes[0].len() != w * h * packed_bpp.unwrap_or(1)
             || frame.planes[1].len() != if nv12 { w * h / 2 } else { 0 }
         {
             return Err("invalid plane length".into());
@@ -197,6 +200,7 @@ impl PixelBuffer {
         };
         let format = match frame.format {
             Format::Bgra => kCVPixelFormatType_32BGRA,
+            Format::Rgba16Float => kCVPixelFormatType_64RGBAHalf,
             Format::Nv12Video => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             Format::Nv12Full => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
         };
@@ -207,9 +211,10 @@ impl PixelBuffer {
         // SAFETY: `CVPixelBufferCreate` returned 0 and transferred ownership of a retained `CVPixelBuffer` in `raw`.
         let buffer = Self(unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null created pixel buffer")?) });
         // SAFETY: `buffer` is uniquely owned and locked for CPU writes; `frame.planes` lengths match `w`/`h` (checked above)
-        // and each row fits within the plane's stride.
+        // and each plane's non-null base address and stride >= row_bytes are verified before copying.
         unsafe {
             check(CVPixelBufferLockBaseAddress(&buffer.0, CVPixelBufferLockFlags(0)), "lock synthetic buffer")?;
+            let mut copy_err = None;
             for plane in 0..if nv12 { 2 } else { 1 } {
                 let (ptr, stride) = if nv12 {
                     (
@@ -219,7 +224,11 @@ impl PixelBuffer {
                 } else {
                     (CVPixelBufferGetBaseAddress(&buffer.0), CVPixelBufferGetBytesPerRow(&buffer.0))
                 };
-                let row_bytes = w * if nv12 { 1 } else { 4 };
+                let row_bytes = w * packed_bpp.unwrap_or(1);
+                if ptr.is_null() || stride < row_bytes {
+                    copy_err = Some("invalid CVPixelBuffer plane mapping".to_string());
+                    break;
+                }
                 let rows = if plane == 1 { h / 2 } else { h };
                 for row in 0..rows {
                     std::ptr::copy_nonoverlapping(
@@ -230,6 +239,9 @@ impl PixelBuffer {
                 }
             }
             CVPixelBufferUnlockBaseAddress(&buffer.0, CVPixelBufferLockFlags(0));
+            if let Some(err) = copy_err {
+                return Err(err);
+            }
         }
         buffer.set_color(frame.color);
         Ok(buffer)
@@ -355,14 +367,19 @@ impl Importer {
                 self.device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal, &desc, wgpu::TextureUses::RESOURCE)
             })
         };
-        if format == Format::Bgra {
-            let a = plane(0, size[0], size[1], MTLPixelFormat::BGRA8Unorm, wgpu::TextureFormat::Bgra8Unorm)?;
-            Ok([a.clone(), a])
-        } else {
-            Ok([
+        match format {
+            Format::Bgra => {
+                let a = plane(0, size[0], size[1], MTLPixelFormat::BGRA8Unorm, wgpu::TextureFormat::Bgra8Unorm)?;
+                Ok([a.clone(), a])
+            }
+            Format::Rgba16Float => {
+                let a = plane(0, size[0], size[1], MTLPixelFormat::RGBA16Float, wgpu::TextureFormat::Rgba16Float)?;
+                Ok([a.clone(), a])
+            }
+            Format::Nv12Video | Format::Nv12Full => Ok([
                 plane(0, size[0], size[1], MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm)?,
                 plane(1, size[0] / 2, size[1] / 2, MTLPixelFormat::RG8Unorm, wgpu::TextureFormat::Rg8Unorm)?,
-            ])
+            ]),
         }
     }
 }
