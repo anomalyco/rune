@@ -467,8 +467,8 @@ fn code_view_folds_hide_body_keep_source_numbers_align_wrapped_buttons_and_toggl
     assert_eq!(rt.state.toggles, vec![0]);
     assert!(rt.state.folds[0].collapsed);
     assert!(find(&rt, "fold-1").is_none(), "nested fold header hidden when outer collapsed");
-    let nums_after: Vec<&str> =
-        find_text(&rt, "gutter-numbers").lines().filter(|l| !l.is_empty()).collect();
+    let nums_after_raw = find_text(&rt, "gutter-numbers");
+    let nums_after: Vec<&str> = nums_after_raw.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(nums_after, vec!["10", "15"]);
     let h_after = find(&rt, "code").unwrap().rect[3];
     assert!(

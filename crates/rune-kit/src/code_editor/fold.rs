@@ -601,7 +601,7 @@ pub(super) fn build_fold_controls(
 pub(super) fn erase_fold_toggle<S: 'static>(
     f: impl Fn(&mut S, usize, &mut Tx) + 'static,
 ) -> FoldToggleFn {
-    Rc::new(move |mut s: StateAccess<'_>, line, tx| {
+    Rc::new(move |s: StateAccess<'_>, line, tx| {
         if let Some(state) = s.cast::<S>() {
             f(state, line, tx);
         }
