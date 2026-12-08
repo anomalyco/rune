@@ -679,7 +679,7 @@ pub(in crate::runtime) fn glyph_or_image(q: &GlyphQuad, text: &TextSystem, image
         g.params[3] = text.coverage_exponent(fill);
         return Some(g);
     }
-    let image = images.place(text.color_glyph(q.color), [q.rect[2], q.rect[3]])?;
+    let image = images.place(text.color_glyph_opt(q.color)?, [q.rect[2], q.rect[3]])?;
     Some(Instance {
         rect: q.rect,
         radii: [0.0; 4],

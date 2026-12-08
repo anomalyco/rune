@@ -16,6 +16,20 @@ impl TextSystem {
         self.color_pixels.get((color as usize).checked_sub(1)?)
     }
 
+    /// Marks the colour glyph slot at 1-based `color` as drawn this frame in O(1) so
+    /// frame-boundary eviction retains actively replayed emoji without hashing `color_glyphs`.
+    #[inline]
+    pub(crate) fn touch_color_glyph(&mut self, color: u32) {
+        if let Some(i) = (color as usize).checked_sub(1) {
+            if let Some(u) = self.color_used.get_mut(i) {
+                *u = true;
+            } else if i < self.color_pixels.len() {
+                self.color_used.resize(self.color_pixels.len(), false);
+                self.color_used[i] = true;
+            }
+        }
+    }
+
     /// The colours the next glyphs draw in (`spans` by `Ink`). On macOS they choose each
     /// glyph's dilation and on Windows its gamma table, so glyphs in light and dark inks
     /// rasterize separately.
@@ -49,7 +63,7 @@ impl TextSystem {
     pub fn emit_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rune_motion::Fx::default();
-        (self.atlas.clock, self.shaped_epoch, self.smoothing, self.apple.pipeline(), self.atlas.lcd).hash(&mut h);
+        (self.atlas.clock, self.color_epoch, self.shaped_epoch, self.smoothing, self.apple.pipeline(), self.atlas.lcd).hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);
         self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
         h.finish()

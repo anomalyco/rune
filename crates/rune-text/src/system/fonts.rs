@@ -195,8 +195,14 @@ impl TextSystem {
             color_glyphs: GlyphMap::default(),
             color_faces: Default::default(),
             color_pixels: Vec::new(),
+            color_used: Vec::new(),
+            color_epoch: 0,
             color_bytes: 0,
             color_placed: 0,
+            #[cfg(test)]
+            color_lookups: 0,
+            #[cfg(test)]
+            color_replays: 0,
             color_icons: ColorIcons::default(),
             animated_icons: AnimatedIcons::default(),
             shaped: 0,

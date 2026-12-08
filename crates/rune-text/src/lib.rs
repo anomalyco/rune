@@ -465,10 +465,20 @@ pub struct TextSystem {
     /// The faces the platform draws colour glyphs from (`raster::color_glyph`), a bounded few.
     color_faces: raster::color_glyph::ColorFaces,
     color_pixels: Vec<rune_image::pixels::Pixels>,
+    /// Per-slot drawn-this-frame flags parallel to `color_pixels`, touched in O(1) by `GlyphCache`
+    /// replays without hashing `color_glyphs`.
+    color_used: Vec<bool>,
+    /// Monotonic counter bumped whenever `color_pixels` indices compact or clear, invalidating
+    /// cached colour glyph slots in `GlyphCache`.
+    color_epoch: u64,
     color_bytes: usize,
     /// Colour glyphs placed so far, painted or from the mask cache: with the atlas's count, a
     /// change the cache's next write must carry.
     color_placed: u64,
+    #[cfg(test)]
+    color_lookups: u64,
+    #[cfg(test)]
+    color_replays: u64,
     color_icons: ColorIcons,
     animated_icons: AnimatedIcons,
     /// Layouts shaped, a running count (shaping work counter for perf gates).

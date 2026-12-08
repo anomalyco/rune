@@ -25,7 +25,20 @@ const UNFLAT: u32 = u32::MAX;
 const UNKNOWN: u8 = 0;
 const PLACED: u8 = 1;
 const EMPTY: u8 = 2;
+const COLOR: u8 = 3;
 const NO_MASK: AtlasGlyph = AtlasGlyph { page: 0, x: 0, y: 0, w: 0, h: 0, left: 0, top: 0, lcd: false };
+
+/// Packs a `ColorGlyph` into `Glyph::mask` without growing `size_of::<Glyph>()`.
+#[inline]
+fn color_as_mask(c: ColorGlyph) -> AtlasGlyph {
+    AtlasGlyph { page: 0, x: c.index, y: 0, w: c.w, h: c.h, left: c.left, top: c.top, lcd: false }
+}
+
+/// Unpacks a `ColorGlyph` stored when `Glyph::state == COLOR`.
+#[inline]
+fn mask_as_color(m: AtlasGlyph) -> ColorGlyph {
+    ColorGlyph { index: m.x, used: true, left: m.left, top: m.top, w: m.w, h: m.h }
+}
 
 #[derive(Default)]
 #[doc(hidden)]
@@ -56,6 +69,8 @@ struct Entry {
     k: u32,
     /// The atlas clock the masks below were looked up under.
     clock: u64,
+    /// The `TextSystem::color_epoch` the colour glyphs below were looked up under.
+    color_epoch: u64,
     used: u64,
     /// Per line, its glyphs' range (`UNFLAT` until it first paints).
     lines: Vec<(u32, u32)>,
@@ -271,7 +286,7 @@ impl TextSystem {
                 e.layout = Rc::downgrade(layout);
                 e.inks.clear();
                 e.inks.extend_from_slice(inks);
-                (e.k, e.clock, e.used) = (k.to_bits(), self.atlas.clock, frame);
+                (e.k, e.clock, e.color_epoch, e.used) = (k.to_bits(), self.atlas.clock, self.color_epoch, frame);
                 e.clear(layout.len());
                 (v.insert(e), 0)
             }
@@ -283,7 +298,7 @@ impl TextSystem {
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
         if !fits || entry.glyphs.len() * size_of::<Glyph>() > ENTRY_BYTES {
-            (entry.k, entry.inks) = (k.to_bits(), inks.to_vec());
+            (entry.k, entry.inks, entry.clock, entry.color_epoch) = (k.to_bits(), inks.to_vec(), self.atlas.clock, self.color_epoch);
             entry.clear(layout.len());
         }
         entry.used = frame;
@@ -306,14 +321,27 @@ impl TextSystem {
     /// Line `i`'s quads from `entry`, positioned as [`Self::glyphs_in_band`] positions them.
     #[allow(clippy::too_many_arguments)]
     fn replay(&mut self, entry: &mut Entry, i: usize, origin: [f32; 2], k: f32, bytes: bool, cursor: &mut usize, out: &mut Vec<GlyphQuad>) {
+        if entry.color_epoch != self.color_epoch {
+            // Colour glyphs compacted or cleared: re-resolve only colour glyph indices.
+            entry.color_epoch = self.color_epoch;
+            for g in &mut entry.glyphs {
+                if g.state == COLOR {
+                    g.state = UNKNOWN;
+                }
+            }
+        }
         let (start, end) = entry.lines[i];
         let (mut face, mut baseline, mut size) = (None, 0.0, 0.0);
         let quarters = self.quarter_pens();
         for gi in start as usize..end as usize {
             if entry.clock != self.atlas.clock {
-                // A page went: every mask is looked up again.
+                // A page went: every alpha-atlas mask is looked up again; colour glyphs live outside it.
                 entry.clock = self.atlas.clock;
-                for g in &mut entry.glyphs { g.state = UNKNOWN; }
+                for g in &mut entry.glyphs {
+                    if g.state != COLOR {
+                        g.state = UNKNOWN;
+                    }
+                }
             }
             let g = entry.glyphs[gi];
             let f = &entry.faces[g.face as usize];
@@ -322,9 +350,17 @@ impl TextSystem {
             }
             let at = if k == 1.0 { [origin[0] + g.rel + g.x, baseline + g.y] }
                 else { [origin[0] + (g.rel + g.x) * k, baseline + g.y * k] };
-            let ([fx, fy], sub) = place(at, size, self.glide, quarters);
             let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(g.byte, cursor) };
             let out_byte = if bytes { g.byte } else { 0 };
+            if g.state == COLOR {
+                let c = mask_as_color(g.mask);
+                self.touch_color_glyph(c.index);
+                #[cfg(test)]
+                { self.color_replays += 1; }
+                out.push(c.quad(at[0], at[1], self.glide, ink, out_byte));
+                continue;
+            }
+            let ([fx, fy], sub) = place(at, size, self.glide, quarters);
             let bucket = entry.inks.get(ink as usize).or(entry.inks.first()).copied().unwrap_or(0);
             if g.sub == sub && g.bucket == bucket && g.state == PLACED {
                 self.atlas.touch(g.mask.page, g.mask.w * g.mask.h);
@@ -339,6 +375,7 @@ impl TextSystem {
             (g.state, g.sub, g.bucket, g.mask) = match placed {
                 Placed::Atlas(mask, sub) => (PLACED, sub, bucket, mask),
                 Placed::Empty(sub) => (EMPTY, sub, bucket, NO_MASK),
+                Placed::Color(c) => (COLOR, [0; 2], 0, color_as_mask(c)),
                 Placed::Other => (UNKNOWN, [0; 2], 0, NO_MASK),
             };
         }
