@@ -436,13 +436,13 @@ impl RuntimeCore {
         // fields' drawn-line containers update, with zero work proportional to tree size.
         let scrolled_only = !tree.full && !tree.held
             && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, text_fills: stamp.text_fills, ..s.clone() } == stamp);
-        // Pure focus move without text inputs or queued announcements: no node in the tree can
-        // change, so return the new focus id in O(1) without walking.
+        // Pure focus move without inputs, descendant-targeted truncation tooltips, live geometry
+        // bindings, or queued announcements: return the new focus id and skip the full walk.
         let focus_only = !scrolled_only
             && !tree.full
             && !tree.held
             && !stamp.animating
-            && !tree.cache.has_any_input()
+            && tree.cache.allows_focus_only()
             && tree.cache.matches_nodes_gen(self.tree.nodes_gen())
             && !self.host.announcement.has_queued()
             && tree.stamp.as_ref().is_some_and(|s| !s.animating && Stamp { focus: stamp.focus, ..s.clone() } == stamp)

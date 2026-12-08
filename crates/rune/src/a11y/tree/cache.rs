@@ -36,7 +36,7 @@ pub(crate) struct A11yWalkStats {
     pub(crate) nodes_skipped: usize,
     /// Maximal clean subtrees reused without walking their descendants.
     pub(crate) subtrees_skipped: usize,
-    /// Whether the update took the `O(1)` focus-only fast path without running `a11y_walk`.
+    /// Whether the update took the focus-only fast path skipping the full `a11y_walk`.
     pub(crate) focus_only: bool,
 }
 
@@ -82,8 +82,6 @@ impl CachedNode {
         scrollers: Span(0, 0), sticky: Span(0, 0), modal_live: Span(0, 0), outer_slot: NONE,
         top_set_size: None, first_proxy_focus: None,
     };
-
-
 }
 
 #[derive(Default)]
@@ -192,7 +190,7 @@ pub(super) struct WalkCache {
     prev_caret_sel_hash: u64,
     prev_modal_active: bool,
     prev_has_exiting: bool,
-    has_any_input: bool,
+    has_focus_only_blocker: bool,
     old: Vec<u32>,
     end: Vec<u32>,
     own_clean: Vec<bool>,
@@ -218,7 +216,7 @@ pub(super) struct WalkCache {
 #[inline] fn clear_cap<T>(v: &mut Vec<T>, max_cap: usize) { v.clear(); cap_vec(v, max_cap); }
 
 impl WalkCache {
-    #[inline] pub(super) fn has_any_input(&self) -> bool { self.has_any_input }
+    #[inline] pub(super) fn allows_focus_only(&self) -> bool { !self.has_focus_only_blocker }
     #[inline] pub(super) fn matches_nodes_gen(&self, nodes_gen: u64) -> bool { !self.prev.nodes.is_empty() && self.prev_nodes_gen == nodes_gen }
 
     pub(super) fn as_view(&self) -> WalkView<'_> {
@@ -260,7 +258,7 @@ impl WalkCache {
 
     /// Reuses a clean cached subtree rooted at `o` into `self.next` starting at `i`, remapping
     /// element and slot indices in place without visiting descendants.
-    fn copy_subtree(&mut self, i: usize, o: usize, len: usize, cur_slot: usize) -> CachedNode {
+    fn copy_subtree(&mut self, i: usize, o: usize, len: usize, cur_slot: usize, root_up: u32) -> CachedNode {
         let r = self.prev.nodes[o];
         let (outer, old_ss, new_ss) = (r.outer_slot as usize, r.slots.0 as usize, self.next.slots.len());
         let (new_ks, new_scs, new_sts, new_ms) = (
@@ -296,6 +294,7 @@ impl WalkCache {
         let new_ss_u32 = new_ss as u32;
         for rel in 0..len {
             let mut rec = self.prev.nodes[o + rel];
+            if rel == 0 { rec.up = root_up; }
             rec.end = (i + (rec.end as usize - o)) as u32;
             rec.slots = rec.slots.rebase(r.slots.0, new_ss_u32);
             rec.kids = rec.kids.rebase(r.kids.0, new_ks);
@@ -487,7 +486,7 @@ impl RuntimeCore {
 
         // Step 1: Match `old[i]`, compute contiguous subtree `end[i]`, scalar `geom_hash[i]`, and node flags.
         cache.reset_scan_scratch(n_nodes);
-        let (mut cursor, mut has_any_input, mut has_any_exiting, mut has_non_contiguous) = (0usize, false, false, false);
+        let (mut cursor, mut has_focus_blocker, mut has_any_exiting, mut has_non_contiguous) = (0usize, false, false, false);
         for (i, n) in nodes.iter().enumerate() {
             let parent = n.parent;
             while let Some(&r) = cache.open.last() && parent.is_none_or(|p| r > p) {
@@ -507,12 +506,13 @@ impl RuntimeCore {
             }
             cache.open.push(i);
             let is_input = n.input.is_some();
-            has_any_input |= is_input;
+            let has_help_cut_target = n.has_help_cut_target();
+            has_focus_blocker |= is_input || has_help_cut_target || n.has_live_geometry();
             let is_exiting = self.is_exiting(n.id);
             has_any_exiting |= is_exiting;
 
             let mut flags = 0u16;
-            if is_input || n.has_live_range() || n.has_help_cut_target() { flags |= F_DYNAMIC; }
+            if is_input || n.has_live_range() || has_help_cut_target { flags |= F_DYNAMIC; }
             if node_has_relation(n) { flags |= F_HAS_RELATION; }
             if !is_input && self.is_caret_browsing_node(n) { flags |= F_CARET_BROWSE; }
             if has_virtuals {
@@ -606,7 +606,8 @@ impl RuntimeCore {
             {
                 let (o, end, cur_slot) = (o as usize, cache.end[i] as usize, entering.walk.slot);
                 let len = end - i;
-                let r = cache.copy_subtree(i, o, len, cur_slot);
+                let root_up = n.parent.map_or(0, |p| (i - p) as u32);
+                let r = cache.copy_subtree(i, o, len, cur_slot, root_up);
                 if let Some(incoming) = r.top_set_size {
                     merge_set_size(&mut cache.next.slots[cur_slot].set_size, incoming);
                     propagate_set_size(&cache.open, &mut cache.next.nodes, cur_slot, incoming);
@@ -700,7 +701,7 @@ impl RuntimeCore {
         cache.prev_caret_sel_hash = caret_sel_hash;
         cache.prev_modal_active = modal_active;
         cache.prev_has_exiting = has_any_exiting;
-        cache.has_any_input = has_any_input;
+        cache.has_focus_only_blocker = has_focus_blocker;
 
         A11yWalkOutcome { #[cfg(test)] stats }
     }

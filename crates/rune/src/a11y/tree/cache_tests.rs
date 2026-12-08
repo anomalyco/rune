@@ -832,3 +832,134 @@ fn modal_live_mute_scroll_bounds_and_announce_queue_preserved() {
     assert_eq!(ann2.live(), Some(Live::Polite));
     assert_eq!(rt.core().a11y_last_walk_stats().content_hashed, 0);
 }
+#[test]
+fn help_cut_target_and_live_offset_bypass_focus_only() {
+    struct HelpState;
+    fn view_help(_: &HelpState, _: &mut Cx<HelpState>) -> El {
+        let mut root = col().key("root").size(320.0, 400.0);
+        for i in 0..6 {
+            root = root.child(memo(format!("hc-bg-{i}"), 1u64, move || make_card(i, "steady")));
+        }
+        root.child(
+            row()
+                .key("tab-card")
+                .role("tab")
+                .label("Tab")
+                .focusable(true)
+                .hover_group()
+                .size(120.0, 44.0)
+                .help_when_descendant_truncated("title", "Full tab tooltip", None)
+                .child(
+                    col()
+                        .key("title")
+                        .size(40.0, 40.0)
+                        .child(
+                            text("Ok")
+                                .key("rest-lbl")
+                                .truncate()
+                                .size(40.0, 18.0)
+                                .group_opacity(1.0, 0.0)
+                                .group_focus_within("tab-card"),
+                        )
+                        .child(
+                            text("A very long truncated title string that overflows 40pt")
+                                .key("foc-lbl")
+                                .truncate()
+                                .size(40.0, 18.0)
+                                .group_opacity(0.0, 1.0)
+                                .group_focus_within("tab-card"),
+                        ),
+                ),
+        )
+    }
+    let mut rt = Runtime::new(HelpState, view_help, (320.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+    assert_eq!(mirror.by_key("tab-card").unwrap().1.description(), None);
+
+    let commits = rt.stats.commits;
+    rt.update_if(|_, tx| { tx.focus("tab-card", true); false });
+    step_and_assert(&mut rt, &mut link, &mut mirror, "focus flips help_cut_target opacity");
+    assert_eq!(rt.stats.commits, commits);
+    let st = rt.core().a11y_last_walk_stats();
+    assert!(!st.focus_only, "help_cut_target must bypass focus_only: {st:?}");
+    assert!(st.subtrees_skipped >= 6, "sibling cards still skipped: {st:?}");
+    assert_eq!(mirror.by_key("tab-card").unwrap().1.description(), Some("Full tab tooltip"));
+
+    // Unsmoothed live_offset + focus move must update AccessKit bounds (not take focus_only).
+    struct LiveState {
+        offset: LiveValue<[f32; 2]>,
+    }
+    fn view_live(s: &LiveState, _: &mut Cx<LiveState>) -> El {
+        let mut root = col().key("root").size(320.0, 400.0);
+        for i in 0..6 {
+            root = root.child(memo(format!("lo-bg-{i}"), 1u64, move || make_card(i, "steady")));
+        }
+        root.child(row().key("btn-a").role("button").label("A").focusable(true).size(60.0, 20.0))
+            .child(row().key("btn-b").role("button").label("B").focusable(true).size(60.0, 20.0))
+            .child(row().key("mover").role("button").label("Mover").size(80.0, 20.0).live_offset(&s.offset))
+    }
+    let offset = LiveValue::new([0.0_f32, 0.0]);
+    let mut rt_lo = Runtime::new(LiveState { offset: offset.clone() }, view_live, (320.0, 400.0), Env::new(true, 1.0));
+    rt_lo.frame(0.0);
+    let (mut link_lo, mut mirror_lo) = activate_mirror(&mut rt_lo);
+    let before_bounds = mirror_lo.by_key("mover").unwrap().1.bounds().expect("initial bounds");
+
+    let lo_commits = rt_lo.stats.commits;
+    offset.set([50.0, 12.0]);
+    rt_lo.update_if(|_, tx| { tx.focus("btn-b", false); false });
+    step_and_assert(&mut rt_lo, &mut link_lo, &mut mirror_lo, "live_offset + focus move");
+    assert_eq!(rt_lo.stats.commits, lo_commits);
+    let lo_st = rt_lo.core().a11y_last_walk_stats();
+    assert!(!lo_st.focus_only, "live geometry binding must bypass focus_only: {lo_st:?}");
+    assert!(lo_st.subtrees_skipped >= 6, "unmoved sibling cards still skipped: {lo_st:?}");
+    let after_bounds = mirror_lo.by_key("mover").unwrap().1.bounds().expect("moved bounds");
+    assert!((after_bounds.x0 - (before_bounds.x0 + 50.0)).abs() < 1e-6);
+    assert!((after_bounds.y0 - (before_bounds.y0 + 12.0)).abs() < 1e-6);
+}
+
+#[test]
+fn copied_subtree_rebases_root_up_so_parent_reuses_on_next_commit() {
+    struct S {
+        extra_child: bool,
+        outside: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut head = col().key("fixed-head").size(260.0, 40.0);
+        if s.extra_child {
+            head = head.child(el().key("extra").size(10.0, 10.0));
+        }
+        col()
+            .key("root")
+            .size(320.0, 240.0)
+            .child(
+                col()
+                    .key("wrapper")
+                    .role("region")
+                    .label("Wrapper")
+                    .size(280.0, 120.0)
+                    .child(head)
+                    .child(memo("stable-card", 1u64, || make_card(0, "fixed"))),
+            )
+            .child(text(format!("outside={}", s.outside)).key("outside").size(100.0, 16.0))
+    }
+    let mut rt = Runtime::new(S { extra_child: false, outside: 0 }, view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // Commit 1: `fixed-head` grows in node count (same 40pt height), shifting `stable-card`'s
+    // `i - wrapper` offset while `stable-card` itself stays clean and is reused via `copy_subtree`.
+    rt.update(|s, _| s.extra_child = true);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "shift clean child offset under wrapper");
+    let st1 = rt.core().a11y_last_walk_stats();
+    assert!(st1.nodes_skipped >= 9, "stable-card must be copied on shift: {st1:?}");
+
+    // Commit 2: mutate only an unrelated sibling outside `wrapper`. With `stable-card.up` rebased,
+    // `wrapper` (12 nodes total) must now skip as a single clean subtree.
+    rt.update(|s, _| s.outside = 1);
+    step_and_assert(&mut rt, &mut link, &mut mirror, "parent wrapper skips after child up rebase");
+    let st2 = rt.core().a11y_last_walk_stats();
+    assert_eq!(st2.subtrees_skipped, 1, "entire wrapper subtree must skip as one: {st2:?}");
+    assert_eq!(st2.nodes_skipped, 12, "all 12 wrapper nodes must be skipped: {st2:?}");
+    assert_eq!(st2.nodes_visited, 2, "only root and outside should be visited: {st2:?}");
+}
