@@ -307,7 +307,7 @@ fn inherit_hover_within_slow(
 
 #[inline(always)]
 fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
-    let base = meta.trace_namespace.is_some() || meta.pixel_aspect.is_some() || meta.aspect_fit.is_some()
+    let base = meta.trace_namespace.is_some() || meta.memo.is_some() || meta.pixel_aspect.is_some() || meta.aspect_fit.is_some()
         || meta.input.is_some() || !meta.focus.is_empty()
         || meta.static_scale.to_bits() != 1.0f32.to_bits()
         || meta.time_scale.to_bits() != 1.0f32.to_bits()
@@ -344,6 +344,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
         a11y: crate::el::A11y::EMPTY, pixel_aspect: meta.pixel_aspect, aspect_fit: meta.aspect_fit,
         material: None, help: None, help_icons: Vec::new(), help_cut: false, help_cut_target: None, help_cut_rest: 0, help_side: None, help_delay: None, help_anchor: None, help_open: false, data: Vec::new(),
         trailing_space_on_double_click: None,
+        memo: meta.memo,
         #[cfg(debug_assertions)]
         scroll_source: None,
     }
@@ -384,6 +385,7 @@ macro_rules! node_cold_from {
             help: take_field!($mode, $c.help), help_icons: take_field!($mode, $c.help_icons), help_cut: $c.help_cut, help_cut_target: take_field!($mode, $c.help_cut_target), help_cut_rest: $c.help_cut_rest, help_side, help_delay: $c.help_delay, help_anchor: take_field!($mode, $c.help_anchor), help_open: $c.help_open,
             data: take_field!($mode, $c.data),
             trailing_space_on_double_click: $c.trailing_space_on_double_click,
+            memo: $m.memo,
             #[cfg(debug_assertions)]
             scroll_source: $c.scroll_source,
         }
@@ -483,6 +485,11 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || (parent.is_some_and(|p| t.nodes[p].instant_changes()) && !animated_changes);
     let instant_entrances = el_ref.cold.instant_entrances || parent.is_some_and(|p| t.nodes[p].instant_entrances());
     let trace_namespace = el_ref.cold.trace_namespace.or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
+    let memo = el_ref.memo.as_ref().and_then(|b| b.identity.clone()).or_else(|| {
+        el_ref.cold.get().and_then(|c| {
+            c.expanded_memo.as_ref().and_then(|b| b.identity.clone()).or_else(|| c.memo_identity.clone())
+        })
+    });
     let parent_flow = parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow);
     let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
     let directed = flags.dir().is_some() || parent.is_some_and(|p| t.nodes[p].directed());
@@ -629,6 +636,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     };
     let cold = if E::cold_is_empty(&cold)
         && trace_namespace.is_none()
+        && memo.is_none()
         && pixel_aspect.is_none()
         && aspect_fit.is_none()
         && input.is_none()
@@ -638,7 +646,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     {
         crate::cold::Cold::default()
     } else {
-        E::pack_cold(cold, ColdMeta { trace_namespace, mirror, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale })
+        E::pack_cold(cold, ColdMeta { trace_namespace, memo, mirror, pixel_aspect, aspect_fit, input, focus, static_scale, time_scale })
     };
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
@@ -659,6 +667,8 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     node_flags.set_ime_option_as_alt(option_as_alt);
     node_flags.set_ime_purpose(ime_purpose);
     node_flags.set(types::NodeFlags::IN_FLOW, in_flow);
+    node_flags.set(types::NodeFlags::REBUILT, true);
+    node_flags.set(types::NodeFlags::REPAINTED, true);
     t.nodes.push(Node {
         id, path, key, role, parent, text, text_layout: None,
         handlers, cold, vis, hover_within, text_epoch: 0,

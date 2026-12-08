@@ -363,6 +363,15 @@ impl Drop for Guard {
     }
 }
 
+/// Strips internal `\0`-prefixed `cached()` path segments so `ElementInfo::memo` only shows public `memo` / `region` paths.
+fn public_memo_id(id: &Rc<str>) -> Rc<str> {
+    if !id.contains('\0') {
+        return id.clone();
+    }
+    let clean: Vec<&str> = id.split('/').filter(|seg| !seg.starts_with('\0')).collect();
+    clean.join("/").into()
+}
+
 pub(crate) fn hash_of(v: &impl Hash) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
     v.hash(&mut h);
@@ -547,7 +556,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         if !store {
             return el;
         }
-        let (built, key) = Built::new(el, s.scale, region);
+        let (built, key) = Built::new(el, s.scale, region, Some((public_memo_id(&id), version)));
         let el = built.placeholder(key.clone());
         let pass = s.cache.pass;
         let virtual_row = s.virtual_row;
@@ -723,7 +732,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         {
             s.cache.builds += 1;
         }
-        let (built, key) = Built::new(el, s.scale, false);
+        let (built, key) = Built::new(el, s.scale, false, None);
         let el = built.placeholder(key.clone());
         let pass = s.cache.pass;
         let virtual_row = s.virtual_row;

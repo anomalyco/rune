@@ -457,6 +457,7 @@ fn clone_reused_node(
     if old.input.is_some() {
         n.epoch = crate::runtime::paint_keep::next_epoch();
     }
+    n.clear_commit_marks();
     n.set_scale_track(false);
     n.set_group_fade(false);
     n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });

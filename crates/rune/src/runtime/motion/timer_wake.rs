@@ -125,6 +125,7 @@ pub(crate) struct FrameState {
     pub(in crate::runtime) live_size_prev: Vec<(MRect, [f32; 4])>,
     pub(in crate::runtime) live_size_springs: bool,
     pub(in crate::runtime) cache_counts: crate::FrameCacheCounts,
+    pub(in crate::runtime) last_damage: crate::runtime::elements::LastDamage,
     last_dt: f64,
     /// Record `events` without a trace: headless runs. Live hosts turn it off.
     record_events: bool,
@@ -161,6 +162,7 @@ impl FrameState {
             poll_capped: false,
             compositor_redraw: false,
             cache_counts: crate::FrameCacheCounts::default(),
+            last_damage: crate::runtime::elements::LastDamage::default(),
             idle_meter: Default::default(),
             last_dt: 0.0,
             scene_setup: None,

@@ -23,14 +23,7 @@ pub(super) struct PreparedWindowFrame {
     pub(super) target_format: wgpu::TextureFormat,
     pub(super) size: (u32, u32),
     pub(super) part: Option<Vec<[i32; 4]>>,
-    #[cfg_attr(
-        not(any(
-            target_os = "windows",
-            all(unix, not(target_vendor = "apple"), not(target_os = "android")),
-            feature = "frame-profile",
-        )),
-        allow(dead_code)
-    )]
+    pub(super) whole_why: Option<&'static str>,
     pub(super) present_rect: Option<Vec<[i32; 4]>>,
     pub(super) capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
@@ -289,7 +282,7 @@ pub(super) fn prepare_window_render(
     // Only what changed is redrawn (and on Windows, presented) (`damage`): the renderer's `draw`
     // takes the armed rectangles when nothing but the instances draws there, a compositor's
     // `Frame::draw_ui` included. A loop-only frame knows what changed.
-    let part = {
+    let (part, whole_why) = {
         let rt = host.app.rt();
         let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
         let whole = if l.alpha.is_some() {
@@ -321,13 +314,13 @@ pub(super) fn prepare_window_render(
         });
         if let Some((p, present)) = armed {
             l.damage.patched(&rt.instances, p);
-            Some(present)
+            (Some(present), None)
         } else {
             match l.damage.plan(&rt.instances, size, rt.clear_color(), swap, atlas, whole.is_none()) {
-                damage::Plan::All(why) => { profile.set_whole_why(whole.unwrap_or(why)); None }
+                damage::Plan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
                 damage::Plan::Part { draw, present } => {
                     renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &draw, rt.clear_color(), size, l.config.format, copy_dst);
-                    Some(present)
+                    (Some(present), None)
                 }
             }
         }
@@ -339,6 +332,7 @@ pub(super) fn prepare_window_render(
         target_format,
         size,
         part,
+        whole_why,
         present_rect: None,
         capture: None,
     })
@@ -378,9 +372,9 @@ pub(super) fn render_window_frame(
     let preserve_present = prepared.part.as_deref().is_some_and(|part| renderer.can_present_whole_as_partial(part, prepared.size));
     match (renderer.damage_drawn(), prepared.part.take()) {
         (Ok(crate::render::KeptDraw::Partial), part) => prepared.present_rect = part,
-        (Ok(crate::render::KeptDraw::Whole), Some(_)) => profile.set_whole_why("kept behind"),
-        (Err(why), Some(part)) if preserve_present => { prepared.present_rect = Some(part); profile.set_whole_why(why); }
-        (Err(why), Some(_)) => profile.set_whole_why(why),
+        (Ok(crate::render::KeptDraw::Whole), Some(_)) => { prepared.whole_why = Some("kept behind"); profile.set_whole_why("kept behind"); }
+        (Err(why), Some(part)) if preserve_present => { prepared.present_rect = Some(part); prepared.whole_why = Some(why); profile.set_whole_why(why); }
+        (Err(why), Some(_)) => { prepared.whole_why = Some(why); profile.set_whole_why(why); }
         (Ok(crate::render::KeptDraw::Whole) | Err(_), None) => {}
     }
     // A client-side frame's rounded bottom corners: faded off the premultiplied composition,
@@ -438,11 +432,7 @@ pub(super) fn submit_and_present_window(
         view,
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         mut encoder,
-        #[cfg(any(
-            target_os = "windows",
-            all(unix, not(target_vendor = "apple"), not(target_os = "android")),
-            feature = "frame-profile",
-        ))]
+        whole_why,
         present_rect,
         mut capture,
         ..
@@ -662,6 +652,7 @@ pub(super) fn submit_and_present_window(
         renderer.warm_effects(&gpu.device);
         #[cfg(target_os = "linux")] crate::render::flush_pipeline_cache_async(&gpu.device);
         submit_gpu_subtree_captures(host);
+        host.app.rt_mut().record_gpu_present_damage(present_rect.as_deref(), whole_why);
     } else {
         host.subtree_readbacks.fail_all(host.app.rt_mut(), "GPU device lost");
     }

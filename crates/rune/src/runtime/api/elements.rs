@@ -10,6 +10,14 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn elements(&self) -> Vec<ElementInfo> { self.core().elements() }
 
+    /// Snapshot of the element paths rebuilt/repainted by the last commit and the damage
+    /// rectangles redrawn by the last presented window frame (in logical window points).
+    ///
+    /// Callable directly (including inside [`App::on_frame_drawn`](crate::App::on_frame_drawn));
+    /// from handlers and `poll`, use [`Tx::read_frame_damage`](crate::Tx::read_frame_damage).
+    #[inline(always)]
+    pub fn frame_damage(&self) -> FrameDamage { self.core().frame_damage() }
+
     #[inline(always)]
     pub fn matched_handovers(&self) -> Vec<MatchedHandover> { self.core().matched_handovers() }
 

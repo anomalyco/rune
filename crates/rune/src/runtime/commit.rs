@@ -174,7 +174,7 @@ pub(crate) struct CommitState {
     pub(crate) defaults: cx::ViewDefaults,
     reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
-    memo: crate::memo::MemoCache,
+    pub(in crate::runtime) memo: crate::memo::MemoCache,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
     /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.

@@ -69,6 +69,7 @@ impl Node {
             n.set_elided(None);
             n.clear_tabular_layout();
         }
+        n.clear_commit_marks();
         n.clear_run_layout();
         n
     }

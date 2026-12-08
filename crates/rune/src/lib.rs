@@ -572,6 +572,7 @@ pub use rune_spell as spell;
 pub use runtime::ClickError;
 pub use runtime::{Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use runtime::ElementInfo;
+pub use runtime::elements::inspect::{FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage};
 pub use runtime::Env;
 pub use runtime::HelpLook;
 pub use runtime::HighlightAnchor;

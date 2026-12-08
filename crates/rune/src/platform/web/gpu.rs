@@ -414,6 +414,8 @@ pub(super) struct PreparedGpu {
     encoder: wgpu::CommandEncoder,
     size: (u32, u32),
     armed_cycle: bool,
+    part: Option<Vec<[i32; 4]>>,
+    whole_why: Option<&'static str>,
     readback: bool,
     copy: Option<Readback>,
     capture: Option<(crate::frame::capture::GpuCaptureBatch, Option<wgpu::Device>)>,
@@ -460,30 +462,48 @@ pub(super) fn prepare_gpu_frame(
             side.config.format,
             copy_dst,
         ).is_ok();
-    if armed_cycle {
+    let (part, whole_why) = if armed_cycle {
         side.damage.patched(&rt.instances, &slots);
-    } else if let crate::window::damage::Plan::Part { draw, .. } = side.damage.plan(
-        &rt.instances,
-        size,
-        rt.clear_color(),
-        swap,
-        atlas,
-        in_place,
-    ) {
-        side.renderer.arm_damage_culled(
-            &side.gpu.device,
-            &side.gpu.queue,
-            &rt.instances,
-            &draw,
-            rt.clear_color(),
-            size,
-            side.config.format,
-            copy_dst,
-        );
-    }
+        let rects = slots.iter().filter_map(|&slot| {
+            let [x, y, w, h] = rt.instances.get(slot as usize)?.rect;
+            (w > 0.0 && h > 0.0).then(|| [
+                x.floor().max(0.0) as i32,
+                y.floor().max(0.0) as i32,
+                (x + w).ceil().min(size.0 as f32) as i32,
+                (y + h).ceil().min(size.1 as f32) as i32,
+            ])
+        }).collect();
+        (Some(rects), None)
+    } else {
+        match side.damage.plan(&rt.instances, size, rt.clear_color(), swap, atlas, in_place) {
+            crate::window::damage::Plan::All(why) => {
+                let reason = if images_changed {
+                    "image"
+                } else if compositor_draws_own {
+                    "compositor"
+                } else {
+                    why
+                };
+                (None, Some(reason))
+            }
+            crate::window::damage::Plan::Part { draw, present } => {
+                side.renderer.arm_damage_culled(
+                    &side.gpu.device,
+                    &side.gpu.queue,
+                    &rt.instances,
+                    &draw,
+                    rt.clear_color(),
+                    size,
+                    side.config.format,
+                    copy_dst,
+                );
+                (Some(present), None)
+            }
+        }
+    };
     side.renderer.next_instances(paint, armed_cycle.then_some(slots));
     let encoder = side.gpu.device.create_command_encoder(&Default::default());
-    PreparedGpu { frame, encoder, size, armed_cycle, readback, copy: None, capture: None }
+    PreparedGpu { frame, encoder, size, armed_cycle, part, whole_why, readback, copy: None, capture: None }
 }
 
 /// Encodes the UI or custom compositor pass (plus optional hand-over drift readback copy) into
@@ -565,7 +585,13 @@ pub(super) fn encode_gpu_frame(
         }
     }
     // Every frame: one drawn whole leaves the kept frame behind.
-    side.renderer.damage_drawn().ok();
+    let (present_rect, whole_why) = match (side.renderer.damage_drawn(), prepared.part.take()) {
+        (Ok(crate::render::KeptDraw::Partial), part) => (part, prepared.whole_why),
+        (Ok(crate::render::KeptDraw::Whole), Some(_)) => (None, Some("kept behind")),
+        (Err(why), Some(_)) => (None, Some(why)),
+        (Ok(crate::render::KeptDraw::Whole) | Err(_), None) => (None, prepared.whole_why),
+    };
+    app.rt_mut().record_gpu_present_damage(present_rect.as_deref(), whole_why);
     comp_animating
 }
 

@@ -2,8 +2,11 @@
 //! `text_offset_at`). Point picking lives in `runtime/pick.rs`.
 use super::*;
 
+pub(crate) mod inspect;
 mod occluders;
 mod queries;
+pub use inspect::{FlexAlign, FlexInfo, FlexJustify, FrameDamage, PresentedDamage};
+pub(in crate::runtime) use inspect::LastDamage;
 pub(in crate::runtime) use occluders::tooltip_occluder;
 pub use occluders::Occluder;
 pub use queries::ClickError;
@@ -72,6 +75,17 @@ pub struct ElementInfo {
     pub text_style: Option<ResolvedTextStyle>,
     /// Padding plus border `[left, top, right, bottom]` in window points: text draws inside it.
     pub inset: [f32; 4],
+    /// Authored margin `[left, top, right, bottom]` resolved to window points (`[0.0; 4]` on
+    /// exiting or synthetic entries). Matches [`Self::inset`]'s edge order, with horizontal edges
+    /// swapped for flowing children inside an RTL parent.
+    pub margin: [f32; 4],
+    /// Authored flex layout properties for live `Display::Flex` elements; `None` for grid, block,
+    /// hidden, exiting, and synthetic entries.
+    pub layout: Option<FlexInfo>,
+    /// Innermost enclosing [`memo`](crate::memo) or [`region`](crate::region) full nested path
+    /// (e.g. `"outer/inner"`) and env-mixed version hash. Internal `cached()` wrappers are omitted;
+    /// `None` outside any memo/region or on synthetic entries.
+    pub memo: Option<(String, u64)>,
     /// Laid-out text `[width, height]` in window points (`None` for non-text elements and secure text).
     pub text_size: Option<[f32; 2]>,
     /// Whether this text element wraps lines ([`El::wrap`]).
@@ -453,6 +467,15 @@ impl RuntimeCore {
                     let h = l.spec_height_with_mode(spec.style, s, spec.exact_lines, spec.cold.line_height_mode) / s;
                     Some([w, h])
                 }).flatten();
+                let layout_info = if !exiting
+                    && i < self.commit.memo.present_len
+                    && self.commit.layout.mounted_node_index(n.id.0).is_some()
+                {
+                    let parent_node = n.parent.and_then(|pi| self.tree.nodes.get(pi));
+                    inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, self.viewport.0)
+                } else {
+                    ([0.0; 4], None)
+                };
                 Some(ElementInfo {
                     trace_name: n.trace_name,
                     trace_namespace: n.trace_namespace,
@@ -507,6 +530,9 @@ impl RuntimeCore {
                         }
                     }),
                     inset: n.inset,
+                    margin: layout_info.0,
+                    layout: layout_info.1,
+                    memo: inspect::innermost_memo(&self.tree.nodes, i),
                     text_size,
                     wrap: n.text.as_ref().is_some_and(|t| t.wrap),
                     truncate: n.text.as_ref().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
@@ -559,7 +585,7 @@ impl RuntimeCore {
                 key: Some(path.clone()), test_id: None, path, role: "text", label: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
                 opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,
-                inset: [0.0; 4], text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
+                inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None, text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
                 hover: 0.0, press: 0.0, moving: true, parent: None,
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
                     (r.edges()[3].min(c[3]) - r.y.max(c[1])).max(0.0)],
@@ -575,6 +601,7 @@ impl RuntimeCore {
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         self.capture_highlight_read_anchors(tx);
         let mut elements: Option<Vec<ElementInfo>> = None;
+        let mut frame_damage: Option<FrameDamage> = None;
         let mut ran_shared = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
             // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
@@ -602,6 +629,9 @@ impl RuntimeCore {
                 }
                 crate::el::PickRead::Elements { f } => {
                     if let Some(f) = f.take() { let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out); this.commit.dirty = true; }
+                }
+                crate::el::PickRead::FrameDamage { f } => {
+                    if let Some(f) = f.take() { let dmg = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), dmg, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::Layout { key, f } => {
                     if let Some(f) = f.take() { let rect = this.window_layout_now(&key); f(app.states(), rect, out); this.commit.dirty = true; }
