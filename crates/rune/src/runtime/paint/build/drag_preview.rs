@@ -101,7 +101,7 @@ fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect
         c.time_scale = 1.0;
         c.live.clear();
         (c.looping, c.above, c.above_boundary, c.span_y_of, c.resolved_anchor) = (None, None, None, None, None);
-        (c.scroll, c.sticky, c.growth, c.glide, c.matched, c.matched_motion) = (None, None, None, None, None, None);
+        (c.scroll, c.sticky, c.growth, c.glide, c.matched, c.matched_motion, c.native_view) = (None, None, None, None, None, None, None);
     }
     let mut node_flags = types::NodeFlags::default();
     node_flags.set(types::NodeFlags::INSTANT_CHANGES, true);

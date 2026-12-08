@@ -319,7 +319,7 @@ fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || c.above.is_some() || c.above_boundary.is_some() || c.span_y_of.is_some() || c.growth.is_some() || c.sticky.is_some()
         || c.trace_name.is_some() || c.ride_bottom.is_some() || c.looping.is_some() || c.loop_times.is_some() || c.frame_motion.is_some() || c.opacity_motion.is_some()
         || c.transition_motion.is_some() || c.transition_opacity_motion.is_some() || c.enter_in_instant || c.matched_motion.is_some()
-        || c.lead.is_some() || c.glide.is_some() || c.material.is_some()
+        || c.lead.is_some() || c.glide.is_some() || c.material.is_some() || c.native_view.is_some()
         || c.help_cut || c.help_cut_target.is_some() || c.help_cut_rest != 0 || c.help_side.is_some() || c.help_delay.is_some() || c.help_anchor.is_some() || c.help_open || !c.data.is_empty()
         || c.trailing_space_on_double_click.is_some()
         || c.scroll_axes != crate::el::ScrollAxes::Y
@@ -343,7 +343,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
         transition: None, transition_motion: None, transition_opacity_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, span_y_of: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
         scroll_edges: crate::el::ScrollEdges::default(), wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None, sticky: None, growth: None, glide: None,
         a11y: crate::el::A11y::EMPTY, pixel_aspect: meta.pixel_aspect, aspect_fit: meta.aspect_fit,
-        material: None, help: None, help_icons: Vec::new(), help_cut: false, help_cut_target: None, help_cut_rest: 0, help_side: None, help_delay: None, help_anchor: None, help_open: false, data: Vec::new(),
+        material: None, native_view: None, help: None, help_icons: Vec::new(), help_cut: false, help_cut_target: None, help_cut_rest: 0, help_side: None, help_delay: None, help_anchor: None, help_open: false, data: Vec::new(),
         trailing_space_on_double_click: None,
         memo: meta.memo,
         #[cfg(debug_assertions)]
@@ -383,7 +383,7 @@ macro_rules! node_cold_from {
             scroll_snap: take_field!($mode, $c.scroll_snap),
             sticky: take_field!($mode, $c.sticky), growth: take_field!($mode, $c.growth),
             glide: $c.glide, a11y: take_field!($mode, $c.a11y),
-            pixel_aspect: $m.pixel_aspect, aspect_fit: $m.aspect_fit, material: $c.material,
+            pixel_aspect: $m.pixel_aspect, aspect_fit: $m.aspect_fit, material: $c.material, native_view: take_field!($mode, $c.native_view),
             help: take_field!($mode, $c.help), help_icons: take_field!($mode, $c.help_icons), help_cut: $c.help_cut, help_cut_target: take_field!($mode, $c.help_cut_target), help_cut_rest: $c.help_cut_rest, help_side, help_delay: $c.help_delay, help_anchor: take_field!($mode, $c.help_anchor), help_open: $c.help_open,
             data: take_field!($mode, $c.data),
             trailing_space_on_double_click: $c.trailing_space_on_double_click,

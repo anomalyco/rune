@@ -66,7 +66,7 @@ impl RuntimeCore {
                 && n.a11y.explicit_group
                 && more.and_then(|m| m.role_description.as_deref()).is_some_and(|s| !s.trim().is_empty());
             let viewport = n.role == "group" && more.is_some_and(|m| m.proxy.clip || m.proxy.scroll_y.is_some());
-            (input.is_some() || self.can_focus(i) || explicit_group_rd || has_custom_actions || viewport).then_some(Role::Group)
+            (input.is_some() || self.can_focus(i) || explicit_group_rd || has_custom_actions || viewport || n.native_view.is_some()).then_some(Role::Group)
         })
     }
 

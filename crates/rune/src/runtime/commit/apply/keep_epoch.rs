@@ -487,7 +487,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         live_text_seen, live_placeholder, looping, loop_times, frame_motion, opacity_motion, lead,
         transition, transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion, above,
         above_boundary, span_y_of, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky,
-        growth, glide, a11y, pixel_aspect, aspect_fit, material, help, help_icons, help_cut,
+        growth, glide, a11y, pixel_aspect, aspect_fit, material, native_view, help, help_icons, help_cut,
         help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, data, trailing_space_on_double_click,
         memo: _,
         #[cfg(debug_assertions)]
@@ -539,6 +539,7 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && opt_f32_bits(a.pixel_aspect, *pixel_aspect)
         && a.aspect_fit == *aspect_fit
         && a.material == *material
+        && a.native_view == *native_view
         && a.help == *help
         && a.help_icons == *help_icons
         && a.help_cut == *help_cut

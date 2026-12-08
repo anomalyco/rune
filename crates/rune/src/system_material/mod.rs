@@ -468,6 +468,7 @@ pub(crate) fn materials_require_sync(
 pub(crate) struct PresentFlag {
     moving: bool,
     materials: bool,
+    native_views: bool,
     live: bool,
     launch: bool,
     written: bool,
@@ -492,6 +493,12 @@ impl PresentFlag {
         self.write()
     }
 
+    /// Hosted `El::native_view` containers synced with the drawable switched on or off.
+    pub(crate) fn native_views(&mut self, on: bool) -> Option<bool> {
+        self.native_views = on;
+        self.write()
+    }
+
     /// The user started or stopped dragging the window's edge. The value to write, when it changed.
     pub(crate) fn live(&mut self, on: bool) -> Option<bool> {
         self.live = on;
@@ -506,7 +513,7 @@ impl PresentFlag {
     }
 
     fn write(&mut self) -> Option<bool> {
-        let on = self.moving || self.materials || self.live || self.launch;
+        let on = self.moving || self.materials || self.native_views || self.live || self.launch;
         (on != self.written).then(|| { self.written = on; on })
     }
 }

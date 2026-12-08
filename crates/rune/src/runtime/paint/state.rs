@@ -132,6 +132,8 @@ pub(crate) struct PaintState {
     pub(super) materials: Vec<crate::system_material::MaterialDraw>,
     /// `El::web_image` / `El::web_image_fit` elements built this frame, in paint order.
     pub(super) web_images: Vec<crate::web_image::WebImageDraw>,
+    /// `El::native_view` elements built this frame, in paint order.
+    pub(super) native_views: Vec<crate::native_view::NativeViewDraw>,
     /// Whether the built tree contains any `El::system_material` element this frame, including
     /// elements that painted nothing (0 opacity, dimmed out, clipped away, or opaque fill).
     pub(super) has_materials: bool,
@@ -241,6 +243,7 @@ impl PaintState {
             gradient_glyphs: super::content::GradientGlyphCache::new(),
             materials: Vec::new(),
             web_images: Vec::new(),
+            native_views: Vec::new(),
             has_materials: false,
             has_compositor_markers: false,
             wayland_material_blurs: Vec::new(),

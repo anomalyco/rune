@@ -97,6 +97,9 @@ impl Materials {
         Materials { mode: Mode::from_env(), active: false, view: None, host: None, metal: None, flag: Rc::default(), live_end: None, slots: Vec::new(), static_frames: 0 }
     }
 
+    /// Shared `presentsWithTransaction` coordinator for sibling native view hosts.
+    pub(crate) fn present_flag(&self) -> Rc<Cell<PresentFlag>> { self.flag.clone() }
+
     fn matches(&self, draws: &[MaterialDraw], scale: f32) -> bool {
         if self.host.is_none() {
             return false;

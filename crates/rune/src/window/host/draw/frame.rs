@@ -161,7 +161,7 @@ impl FrameHost for WindowFrame<'_> {
         let app_wake_pending = self.host.app_woken.is_pending();
         if untouched && app_wake_pending { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
         #[cfg(target_os = "macos")]
-        let native_blocking = macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync());
+        let native_blocking = macos_native_blocking(self.state.shown.is_some(), l.native.materials.requires_sync() || l.native.native_views.requires_sync());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
         #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
@@ -461,9 +461,13 @@ impl FrameHost for WindowFrame<'_> {
         if !self.state.materials_checked {
             self.state.materials_checked = true;
             let (draws, scale) = crate::system_material::present_draws(self.host.app.rt());
+            let (nv_draws, _) = crate::native_view::present_draws(self.host.app.rt());
             let transparent = self.host.app.rt().transparent;
             if let Some(l) = self.host.win.as_mut()
-                && l.surface.as_ref().is_some_and(|surface| l.native.materials.update_draws(transparent, draws, scale, &l.window, surface))
+                && l.surface.as_ref().is_some_and(|surface| {
+                    l.native.materials.update_draws(transparent, draws, scale, &l.window, surface)
+                        | l.native.native_views.update_draws(nv_draws, scale, &l.window, surface)
+                })
             {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }

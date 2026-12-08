@@ -97,6 +97,7 @@ pub(super) trait IosApp {
     /// UIKit wakes the app in the background for a silent push or APNs token callback).
     fn drain_background_remote_notifications(&mut self);
     fn take_haptics(&mut self) -> Vec<Haptic>;
+    fn native_view_draws(&self) -> (&[crate::NativeViewDraw], f32);
     #[cfg(feature = "accessibility")]
     fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
     #[cfg(feature = "accessibility")]
@@ -637,6 +638,10 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn take_haptics(&mut self) -> Vec<Haptic> {
         self.host.as_mut().map_or_else(Vec::new, LayerHost::take_haptics)
+    }
+
+    fn native_view_draws(&self) -> (&[crate::NativeViewDraw], f32) {
+        self.host.as_ref().map_or((&[], 1.0), |h| crate::native_view::present_draws(h.runtime().core()))
     }
 
     #[cfg(feature = "accessibility")]

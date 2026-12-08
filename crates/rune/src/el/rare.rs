@@ -181,6 +181,7 @@ pub(crate) struct ElCold {
     /// `El::help_open`: the tooltip shows whatever the pointer does.
     pub(crate) help_open: bool,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
+    pub(crate) native_view: Option<crate::NativeView>,
     /// `El::aspect_fit`'s width over height; 0 when unset.
     pub(crate) aspect_fit: f32,
     /// Outside disc: logical ascent, descent and line height; resolved with this commit's scale.
@@ -275,6 +276,7 @@ impl Empty for ElCold {
         help_anchor: None,
         help_open: false,
         material: None,
+        native_view: None,
         aspect_fit: 0.0,
         list_disc: None,
         a11y: A11y::EMPTY,

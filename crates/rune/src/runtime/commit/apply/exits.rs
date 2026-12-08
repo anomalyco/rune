@@ -580,7 +580,7 @@ pub(super) fn retire_removed_nodes(
             scene.remove(old.id);
         }
         old.parent = old_parent_id.and_then(|pid| node_index.get(&pid).copied());
-        if let Some(cold) = old.cold.get_mut_if_some() { cold.live.clear(); }
+        if let Some(cold) = old.cold.get_mut_if_some() { cold.live.clear(); cold.native_view = None; }
         // Exit visuals outlive their model. Never call an accessor captured by
         // a deleted row while normalizing a later focus change.
         if old.cold.get().is_some_and(|c| c.input.is_some()) {

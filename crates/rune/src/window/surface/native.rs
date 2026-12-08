@@ -23,6 +23,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) panel: Option<crate::platform::macos::Panel>,
     /// `El::system_material` views behind the Metal layer.
     pub(in crate::window) materials: crate::system_material::macos::Materials,
+    /// Hosted `El::native_view` containers above the Metal layer.
+    pub(in crate::window) native_views: crate::native_view::macos::NativeViews,
     pub(in crate::window) help: crate::platform::macos::help::NativeHelp,
     /// Redraws on full screen changes.
     pub(in crate::window) full_screen: crate::window::chrome::mac::FullScreenWatch,

@@ -219,7 +219,7 @@ impl types::TreeState {
         }
         self.nodes.iter().enumerate().filter(|&(i, n)| {
             let v = &n.vis;
-            !parents[i] && n.text.is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none()
+            !parents[i] && n.text.is_none() && n.input.is_none() && !n.focus.enabled && n.material.is_none() && n.native_view.is_none()
                 && v.fill.a == 0.0 && (v.border_width() == 0.0 || v.border().a == 0.0 && v.border_bottom.is_none_or(|c| c.a == 0.0) && n.focus.border.is_none_or(|c| c.a == 0.0))
                 && v.shadows.is_empty() && v.surface.is_none() && v.icon.is_none() && v.gradient.is_none() && v.radial.is_none()
                 && v.outline.is_none() && !v.has_shape() && v.grid.is_none() && v.pixels.is_none() && v.web_image.is_none() && v.effect.is_none()

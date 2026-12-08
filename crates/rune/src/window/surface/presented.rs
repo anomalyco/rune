@@ -18,6 +18,7 @@ pub(crate) struct Presented {
     instances: Vec<crate::render::Instance>,
     surfaces: Vec<crate::native_surface::SurfaceStamp>,
     materials: Vec<crate::system_material::MaterialDraw>,
+    native_views: Vec<crate::native_view::NativeViewStamp>,
     clear: [f32; 4],
     size: (u32, u32),
     format: wgpu::TextureFormat,
@@ -46,6 +47,7 @@ impl Presented {
             p.instances.clear();
             p.surfaces.clear();
             p.materials.clear();
+            p.native_views.clear();
         }
     }
 
@@ -84,19 +86,21 @@ impl Presented {
             (rt.clear_color(), (config.width, config.height), rt.srgb_blend(), rt.env.scale, rt.window_scale(), rt.transparent);
         let (atlas_rasterized, atlas_resets) = (rt.text.atlas.rasterized(), rt.text.atlas.resets());
         let p = this.get_or_insert_with(|| Self {
-            valid: true, instances: Vec::new(), surfaces: Vec::new(), materials: Vec::new(),
+            valid: true, instances: Vec::new(), surfaces: Vec::new(), materials: Vec::new(), native_views: Vec::new(),
             clear, size, format: config.format, srgb, scale, window_scale, transparent, composed,
             atlas_rasterized, atlas_resets,
         });
         p.valid = true;
         p.surfaces.clear();
         p.materials.clear();
+        p.native_views.clear();
         if composed {
             p.instances.clear();
         } else {
             p.instances.clone_from(&rt.instances);
             p.surfaces.extend(rt.surfaces.iter().map(crate::native_surface::SurfaceDraw::stamp));
             p.materials.extend_from_slice(rt.paint.materials());
+            p.native_views.extend(rt.paint.native_views().iter().map(crate::native_view::NativeViewDraw::stamp));
         }
         (p.clear, p.size, p.format, p.srgb, p.scale, p.window_scale, p.transparent, p.composed, p.atlas_rasterized, p.atlas_resets) =
             (clear, size, config.format, srgb, scale, window_scale, transparent, composed, atlas_rasterized, atlas_resets);
@@ -135,6 +139,8 @@ impl Presented {
         self.valid && !self.composed && self.size == (config.width, config.height) && self.format == config.format && self.srgb == rt.srgb_blend()
             && self.scale == rt.env.scale && self.window_scale == rt.window_scale() && self.clear == rt.clear_color() && self.transparent == rt.transparent
             && self.materials.as_slice() == rt.paint.materials()
+            && self.native_views.len() == rt.paint.native_views().len()
+            && self.native_views.iter().zip(rt.paint.native_views()).all(|(shown, draw)| *shown == draw.stamp())
             && self.surfaces.len() == rt.surfaces.len()
             && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
             && self.atlas_rasterized == atlas.rasterized() && self.atlas_resets == atlas.resets()

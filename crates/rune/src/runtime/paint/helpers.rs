@@ -572,7 +572,7 @@ pub(in crate::runtime) fn can_direct_rotate_leaf(
         && v.cold.get().is_none_or(|c| {
             c.web_image.is_none() && c.shader.is_none() && c.clip_corners.is_none() && c.growth_card.is_none()
         })
-        && n.text.is_none() && n.input.is_none() && n.material.is_none() && n.sticky.is_none()
+        && n.text.is_none() && n.input.is_none() && n.material.is_none() && n.native_view.is_none() && n.sticky.is_none()
         && n.focus.get().is_none_or(|f| {
             !f.enabled && f.fill.is_none() && f.highlight.is_none() && f.border.is_none()
                 && f.ring.is_none() && f.ring_for.is_none() && !f.within

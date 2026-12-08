@@ -442,6 +442,10 @@ impl Host {
         #[cfg(target_os = "macos")]
         let prime = if visible && panel.is_none() { native::Prime::launching() } else { native::Prime::Steady };
         #[cfg(target_os = "macos")]
+        let materials = crate::system_material::macos::Materials::new();
+        #[cfg(target_os = "macos")]
+        let native_views = crate::native_view::macos::NativeViews::new(materials.present_flag());
+        #[cfg(target_os = "macos")]
         let native = Native {
             // A window whose first frame is drawn here, at once (`prime`), gets its display link
             // after that frame. `RUNE_PACING_BEFORE_FRAME` keeps the old order.
@@ -451,7 +455,8 @@ impl Host {
             shadow,
             aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
             panel,
-            materials: crate::system_material::macos::Materials::new(),
+            materials,
+            native_views,
             help: Default::default(),
             full_screen,
             edr_observer: None,

@@ -1,0 +1,499 @@
+//! Hosted platform views (`El::native_view`, [`NativeView`]): place an app-owned native view
+//! (`NSView` on macOS, `UIView` on iOS) inside Rune's layout.
+//!
+//! Apps create a cloneable [`NativeView`] slot in state with [`NativeView::new`], place it in the
+//! view tree with [`El::native_view`](crate::El::native_view), and attach their own platform view
+//! (such as a `WKWebView`, `MKMapView`, `NSTextField`, or camera preview) as a subview of the
+//! slot's empty container obtained through [`winit::raw_window_handle::HasWindowHandle`].
+//!
+//! - **Ownership:** Rune owns only the empty host container. Every direct subview added to it is
+//!   automatically sized to the container's bounds. Unmounting the [`El`](crate::El) only hides
+//!   the container (preserving web view / GPU state and [`NativeView::in_window`]); dropping the
+//!   last clone detaches the container from its window and releases it. Closing a window detaches
+//!   containers from that window without destroying live [`NativeView`] slots.
+//! - **Synchronization:** On macOS, frame, rectangular scroll/ancestor clip, corner radius,
+//!   opacity, hit-test gating, paint order, and hide transitions commit inside the same
+//!   `CATransaction` as the Metal drawable (sharing `presentsWithTransaction` with
+//!   `El::system_material` and dropping it automatically once settled). On iOS, container frames
+//!   and clips commit inside an action-disabled `CATransaction` each drawn frame.
+//! - **Modals and `El::inert`:** Because native subviews composite above `CAMetalLayer`, a host
+//!   behind an active [`El::modal`](crate::El::modal) is omitted from [`Runtime::native_views`]
+//!   and hidden until the modal closes (and skipped in Tab order). A host inside an
+//!   [`El::inert`](crate::El::inert) subtree without a modal stays visible with hit-testing
+//!   disabled (`inert: true`) and is skipped in Tab order.
+//! - **Cross-platform:** Off macOS and iOS (or when created off the main thread in headless
+//!   tests), [`NativeView`] stays a lightweight cloneable token whose
+//!   [`HasWindowHandle::window_handle`] returns `Err(HandleError::Unavailable)` and whose
+//!   [`NativeView::in_window`] returns `false`, while layout, clipping, and
+//!   [`Runtime::native_views`] remain identical so apps compile without `#[cfg]` clutter.
+
+#[cfg(target_os = "ios")]
+pub(crate) mod ios;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+mod paint;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+mod stub;
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+use std::cell::Cell;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rune_motion::NodeId;
+use winit::raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
+
+#[cfg(target_os = "ios")]
+use self::ios::Backend;
+#[cfg(target_os = "macos")]
+use self::macos::Backend;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+use self::stub::Backend;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Stable process-unique identifier for a [`NativeView`] slot.
+///
+/// Every clone of a [`NativeView`] shares the same [`NativeViewId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NativeViewId(u64);
+
+impl NativeViewId {
+    fn next() -> Self {
+        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Raw numeric identifier (always non-zero).
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) struct NativeViewInner {
+    pub(crate) id: NativeViewId,
+    pub(crate) backend: Backend,
+    #[cfg(test)]
+    test_occupied: Cell<bool>,
+}
+
+/// A cloneable slot that hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS)
+/// inside Rune's layout via [`El::native_view`](crate::El::native_view).
+///
+/// Build your platform view into the slot's container using
+/// [`winit::raw_window_handle::HasWindowHandle`] once [`Self::in_window`] is `true` (or on first
+/// frame when embedding a plain `NSView`/`UIView`). Clones share one underlying container view;
+/// the handle is single-threaded (`!Send`, `!Sync`) so platform views are never accessed or
+/// released off the UI thread.
+///
+/// ```
+/// use rune::{Env, NativeView, Runtime, el};
+///
+/// let slot = NativeView::new();
+/// let same = slot.clone();
+/// assert_eq!(slot, same);
+/// assert_eq!(slot.id(), same.id());
+///
+/// let mut rt = Runtime::new(
+///     slot,
+///     |s, _| el().size(320.0, 200.0).radius(12.0).native_view(s),
+///     (400.0, 300.0),
+///     Env::default(),
+/// );
+/// rt.frame(0.0);
+/// assert_eq!(rt.native_views().len(), 1);
+/// assert_eq!(rt.native_views()[0].rect, [0.0, 0.0, 320.0, 200.0]);
+/// ```
+#[derive(Clone)]
+pub struct NativeView {
+    inner: Rc<NativeViewInner>,
+}
+
+impl NativeView {
+    /// Creates a new empty native view container slot.
+    ///
+    /// On macOS and iOS, calling this on the main thread allocates an empty host container
+    /// (`NSView` or `UIView`) that automatically resizes its direct subviews to its bounds.
+    /// Off the main thread or on platforms without native view hosting yet, returns an unbacked
+    /// slot whose [`HasWindowHandle::window_handle`] returns `Err(HandleError::Unavailable)`.
+    pub fn new() -> Self {
+        Self {
+            inner: Rc::new(NativeViewInner {
+                id: NativeViewId::next(),
+                backend: Backend::new(),
+                #[cfg(test)]
+                test_occupied: Cell::new(false),
+            }),
+        }
+    }
+
+    /// Whether the current target supports native view hosting (`true` on macOS and iOS).
+    #[inline]
+    pub const fn is_supported() -> bool {
+        cfg!(any(target_os = "macos", target_os = "ios"))
+    }
+
+    /// Stable process-unique identifier shared across all clones of this slot.
+    #[inline]
+    pub fn id(&self) -> NativeViewId {
+        self.inner.id
+    }
+
+    /// Whether this slot currently owns a live platform container view.
+    ///
+    /// Always `false` on unsupported targets, when created off the main thread, or when queried
+    /// off the main thread.
+    #[inline]
+    pub fn is_backed(&self) -> bool {
+        self.inner.backend.is_backed()
+    }
+
+    /// Whether the host container is currently attached to a live OS window.
+    ///
+    /// Useful before constructing child views such as `WKWebView` / `wry` that require a parent
+    /// view inside a window. Stays `true` while an unmounted element is merely hidden in its
+    /// window, and becomes `false` when the window closes or before the first frame presents.
+    #[inline]
+    pub fn in_window(&self) -> bool {
+        self.inner.backend.in_window()
+    }
+
+    /// Whether the app has added at least one child platform view inside this container.
+    ///
+    /// Empty slots are skipped in keyboard Tab navigation.
+    #[inline]
+    pub fn has_subviews(&self) -> bool {
+        self.inner.backend.has_subviews()
+    }
+
+    /// Whether this slot participates in Rune's Tab order (occupied by at least one subview).
+    #[inline]
+    pub(crate) fn takes_tab_focus(&self) -> bool {
+        #[cfg(test)]
+        if self.inner.test_occupied.get() {
+            return true;
+        }
+        self.inner.backend.has_subviews()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_occupied(&self, occupied: bool) {
+        self.inner.test_occupied.set(occupied);
+    }
+
+    #[inline]
+    pub(crate) fn downgrade(&self) -> Weak<NativeViewInner> {
+        Rc::downgrade(&self.inner)
+    }
+
+    #[cfg(any(test, target_os = "macos", target_os = "ios"))]
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn strong_count(&self) -> usize {
+        Rc::strong_count(&self.inner)
+    }
+}
+
+impl Default for NativeView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for NativeView {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for NativeView {}
+
+impl Hash for NativeView {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.inner.id.hash(state);
+    }
+}
+
+impl fmt::Debug for NativeView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeView")
+            .field("id", &self.inner.id.0)
+            .field("backed", &self.is_backed())
+            .field("in_window", &self.in_window())
+            .finish()
+    }
+}
+
+impl HasWindowHandle for NativeView {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        self.inner.backend.window_handle()
+    }
+}
+
+/// One visible [`El::native_view`](crate::El::native_view) element as built this frame, in paint
+/// order and in the window's physical pixels (divide by the window scale for points via
+/// [`Self::points`]).
+///
+/// Elements that are unmounted, zero-sized, dimmed out (`opacity <= 0.001`), wholly clipped by a
+/// scroll view, clipping ancestor, or window edge, or covered by an active
+/// [`El::modal`](crate::El::modal) are omitted so the platform host hides their container.
+/// Elements inside an [`El::inert`](crate::El::inert) subtree without a modal remain listed with
+/// [`Self::inert`] set to `true` so the container stays visible while ignoring hit tests.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct NativeViewDraw {
+    /// The element's identity, stable across frames while it stays mounted.
+    pub id: NodeId,
+    /// The hosted [`NativeView`] slot's unique identity.
+    pub view_id: NativeViewId,
+    /// Full unclipped element frame `[x, y, width, height]` from the window's top left, in
+    /// physical pixels.
+    pub rect: [f32; 4],
+    /// Visible rectangular clip `[x, y, width, height]` from the window's top left, in physical
+    /// pixels, when enclosing clips or the window bounds cut into [`Self::rect`], or `None` when
+    /// wholly visible.
+    pub clip: Option<[f32; 4]>,
+    /// Corner radius in physical pixels (largest corner), clamped to half the shorter side of
+    /// [`Self::rect`].
+    pub radius: f32,
+    /// Continuous corners (`El::continuous_corners`).
+    pub continuous: bool,
+    /// Effective opacity in `0.0..=1.0`, ancestors included.
+    pub opacity: f32,
+    /// Inside an [`El::inert`](crate::El::inert) subtree: container stays visible, hit-testing is
+    /// disabled, and Tab skips it.
+    pub inert: bool,
+    /// Weak handle to the slot so the frame draw list never extends a dropped [`NativeView`]'s
+    /// lifetime.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+    pub(crate) weak: Weak<NativeViewInner>,
+}
+
+impl NativeViewDraw {
+    /// The element's full frame, optional visible clip rect, and corner radius in window points,
+    /// given the window backing scale (`Runtime::window_scale`).
+    pub fn points(&self, scale: f32) -> ([f64; 4], Option<[f64; 4]>, f64) {
+        let s = f64::from(scale.max(1e-3));
+        (
+            self.rect.map(|v| f64::from(v) / s),
+            self.clip.map(|c| c.map(|v| f64::from(v) / s)),
+            f64::from(self.radius) / s,
+        )
+    }
+
+    /// Compact `Copy` fingerprint for idle-frame comparison (`window::surface::Presented`) without
+    /// retaining any reference to the [`NativeView`] allocation.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn stamp(&self) -> NativeViewStamp {
+        NativeViewStamp {
+            id: self.id,
+            view_id: self.view_id,
+            rect: self.rect,
+            clip: self.clip,
+            radius: self.radius,
+            continuous: self.continuous,
+            opacity: self.opacity,
+            inert: self.inert,
+        }
+    }
+
+    /// Upgrades the slot if at least one strong [`NativeView`] clone is still alive.
+    #[cfg(any(target_os = "macos", target_os = "ios", test))]
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn upgrade_inner(&self) -> Option<Rc<NativeViewInner>> {
+        self.weak.upgrade()
+    }
+}
+
+impl PartialEq for NativeViewDraw {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.view_id == other.view_id
+            && self.rect == other.rect
+            && self.clip == other.clip
+            && self.radius == other.radius
+            && self.continuous == other.continuous
+            && self.opacity == other.opacity
+            && self.inert == other.inert
+    }
+}
+
+impl fmt::Debug for NativeViewDraw {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeViewDraw")
+            .field("id", &self.id)
+            .field("view_id", &self.view_id)
+            .field("rect", &self.rect)
+            .field("clip", &self.clip)
+            .field("radius", &self.radius)
+            .field("continuous", &self.continuous)
+            .field("opacity", &self.opacity)
+            .field("inert", &self.inert)
+            .finish()
+    }
+}
+
+/// `Copy` snapshot of a [`NativeViewDraw`] stored by `window::surface::Presented` so resting
+/// frames never pin `NativeView` allocations and still detect every geometry or state change.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NativeViewStamp {
+    pub(crate) id: NodeId,
+    pub(crate) view_id: NativeViewId,
+    pub(crate) rect: [f32; 4],
+    pub(crate) clip: Option<[f32; 4]>,
+    pub(crate) radius: f32,
+    pub(crate) continuous: bool,
+    pub(crate) opacity: f32,
+    pub(crate) inert: bool,
+}
+
+impl crate::El {
+    /// Hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS) at this element's
+    /// laid-out box using a cloneable [`NativeView`] slot.
+    ///
+    /// The slot's container is positioned, clipped to enclosing rectangular clips and the window,
+    /// rounded to this element's corner radius, faded to its effective opacity, stacked above
+    /// Rune's GPU content in paint order, hidden while unmounted or behind an active
+    /// [`El::modal`](Self::modal), and made non-hit-testable inside [`El::inert`](Self::inert).
+    ///
+    /// On targets without native view hosting yet (Windows, Linux, Android, web) and in headless
+    /// runs, the element lays out normally, draws its own fill and border, and reports its
+    /// placement through [`Runtime::native_views`](crate::Runtime::native_views).
+    ///
+    /// ```
+    /// use rune::{NativeView, el};
+    ///
+    /// let slot = NativeView::new();
+    /// let _host = el().size(320.0, 200.0).radius(8.0).native_view(&slot);
+    /// ```
+    pub fn native_view(mut self, view: &NativeView) -> Self {
+        self.cold_mut().native_view = Some(view.clone());
+        self
+    }
+}
+
+impl<S: 'static> crate::Runtime<S> {
+    /// The visible [`El::native_view`](crate::El::native_view) elements of the last built frame,
+    /// in paint order and physical pixels ([`NativeViewDraw`]).
+    ///
+    /// ```
+    /// # use rune::{Env, NativeView, Runtime, el};
+    /// let slot = NativeView::new();
+    /// let mut rt = Runtime::new(
+    ///     slot,
+    ///     |s, _| el().size(120.0, 80.0).radius(10.0).native_view(s),
+    ///     (200.0, 200.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// let draw = &rt.native_views()[0];
+    /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 120.0, 80.0], None, 10.0));
+    /// ```
+    pub fn native_views(&self) -> &[NativeViewDraw] {
+        self.core().paint.native_views()
+    }
+}
+
+/// The native view draws and window backing scale to hand to the platform host.
+///
+/// `NativeViewDraw` rects, clips, and radii are in physical device pixels while `NSView`/`UIView`
+/// frames live in window points, so this uses `window_scale()` rather than `env.scale`
+/// (`window_scale * zoom`).
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn present_draws(rt: &crate::runtime::RuntimeCore) -> (&[NativeViewDraw], f32) {
+    (rt.paint.native_views(), rt.window_scale())
+}
+
+/// Splits a draw's window-point full `rect` and optional visible `clip` into:
+/// - `clip_frame`: outer clipping container frame in the host view's top-left point coordinates;
+/// - `inner_frame`: inner container frame relative to `clip_frame`, preserving the full unclipped
+///   width/height so scrolled subviews are clipped rather than resized.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn clip_and_inner_frames(rect: [f64; 4], clip: Option<[f64; 4]>) -> ([f64; 4], [f64; 4]) {
+    match clip {
+        Some(c) => (
+            [c[0], c[1], c[2].max(0.0), c[3].max(0.0)],
+            [rect[0] - c[0], rect[1] - c[1], rect[2].max(0.0), rect[3].max(0.0)],
+        ),
+        None => (
+            [rect[0], rect[1], rect[2].max(0.0), rect[3].max(0.0)],
+            [0.0, 0.0, rect[2].max(0.0), rect[3].max(0.0)],
+        ),
+    }
+}
+
+/// Last-applied point-space properties for one visible hosted native view slot.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AppliedState {
+    pub(crate) view_id: NativeViewId,
+    pub(crate) clip_frame: [f64; 4],
+    pub(crate) inner_frame: [f64; 4],
+    pub(crate) radius: f64,
+    pub(crate) continuous: bool,
+    pub(crate) alpha: f64,
+    pub(crate) hit_enabled: bool,
+}
+
+impl AppliedState {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn from_draw(draw: &NativeViewDraw, scale: f32) -> Self {
+        let (rect, clip, radius) = draw.points(scale);
+        let (clip_frame, inner_frame) = clip_and_inner_frames(rect, clip);
+        Self {
+            view_id: draw.view_id,
+            clip_frame,
+            inner_frame,
+            radius,
+            continuous: draw.continuous,
+            alpha: f64::from(draw.opacity.clamp(0.0, 1.0)),
+            hit_enabled: !draw.inert,
+        }
+    }
+}
+
+/// Deduplicates `draws` by [`NativeViewId`] in painter's order (last draw wins if the same slot
+/// appears twice in one frame), preserving relative z-order of each winner.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn dedup_last_indices(draws: &[NativeViewDraw]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(draws.len());
+    for (idx, draw) in draws.iter().enumerate() {
+        if !draws[idx + 1..].iter().any(|later| later.view_id == draw.view_id) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+/// Whether `shown` (currently visible slots in front-to-back paint order) exactly matches `draws`
+/// at `scale`, including order, geometry, clip, corner radius/curve, alpha, and hit-test state.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn shown_matches_draws(
+    shown: &[AppliedState],
+    draws: &[NativeViewDraw],
+    scale: f32,
+) -> bool {
+    let winners = dedup_last_indices(draws);
+    if shown.len() != winners.len() {
+        return false;
+    }
+    shown
+        .iter()
+        .zip(winners)
+        .all(|(cur, idx)| *cur == AppliedState::from_draw(&draws[idx], scale))
+}

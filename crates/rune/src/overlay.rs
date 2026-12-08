@@ -271,6 +271,9 @@ struct Live {
     /// `El::system_material` views behind the Metal layer.
     #[cfg(target_os = "macos")]
     materials: crate::system_material::macos::Materials,
+    /// Hosted `El::native_view` containers above the Metal layer.
+    #[cfg(target_os = "macos")]
+    native_views: crate::native_view::macos::NativeViews,
     /// Fn presses, which winit doesn't send, while the overlay wants modifier keys.
     #[cfg(target_os = "macos")]
     fn_key: Option<crate::input::fn_key::FnKey>,
