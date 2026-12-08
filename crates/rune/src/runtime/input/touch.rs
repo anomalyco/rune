@@ -582,14 +582,15 @@ impl RuntimeCore {
             held.vel.record(Some(time), runtime_now, dx, dy);
         }
         let slop = self.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
-            let press_drags = self.press_drags();
+            let (press_drags, drag_axis) = (self.press_drags(), self.press_drag_axis());
             let across = horizontal_bias.then(|| self.scroll_at_axis(origin.0, origin.1, true)).flatten();
             let same_axis_scroll = if horizontal_bias { across } else { scroll };
+            let can_claim = !press_drags || drag_axis == Some(!horizontal_bias);
             SlopResolution {
                 press_drags,
-                drag_axis: self.press_drag_axis(),
+                drag_axis,
                 across,
-                claim: (!press_drags).then(|| self.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten(),
+                claim: can_claim.then(|| self.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten(),
             }
         });
         let effects = step_touch(&mut self.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
@@ -780,7 +781,7 @@ impl RuntimeCore {
     }
 
     /// Touch drag axis constraint (`El::touch_drag_axis`) on the held drag or payload source.
-    fn press_drag_axis(&self) -> Option<bool> {
+    pub(super) fn press_drag_axis(&self) -> Option<bool> {
         let (h, on_drag, app_drag) = self.press_drag_source()?;
         (on_drag || app_drag).then_some(h.touch_drag_axis).flatten()
     }

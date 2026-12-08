@@ -182,7 +182,8 @@ impl RuntimeCore {
 
     /// Resolves the innermost live, allowed [`El::claims_drag_axis`] ancestor for `horizontal`
     /// when a touch finger leaves `TOUCH_SLOP`, yielding to `same_axis_scroll` if that scroll
-    /// viewport sits strictly inside the claiming ancestor.
+    /// viewport sits strictly inside the claiming ancestor. A draggable descendant with an
+    /// orthogonal [`El::touch_drag_axis`] (`!horizontal`) yields so the ancestor can claim.
     pub(in crate::runtime) fn touch_drag_claim(
         &self,
         horizontal: bool,
@@ -190,7 +191,6 @@ impl RuntimeCore {
     ) -> Option<NodeId> {
         let held = self.pointer.press.held()?;
         if held.button != crate::PointerButton::Primary
-            || held.drag_handler.is_some()
             || held.drag_out.is_some()
             || held.hit == capture::Hit::Cancelled
         {
@@ -198,7 +198,13 @@ impl RuntimeCore {
         }
         let i = self.live_index(&held.path)?;
         let n = &self.tree.nodes[i];
-        if n.handlers.on_drag.is_some() || self.drags_out(n) || n.handlers.app_drag.is_some() {
+        if self.drags_out(n) {
+            return None;
+        }
+        let yields_axis = self.press_drag_axis() == Some(!horizontal);
+        if !yields_axis
+            && (held.drag_handler.is_some() || n.handlers.on_drag.is_some() || n.handlers.app_drag.is_some())
+        {
             return None;
         }
         let mut p = n.parent;
@@ -219,9 +225,33 @@ impl RuntimeCore {
         None
     }
 
+    /// Queues one cancelled `Phase::Up` for an active descendant `on_drag` without dropping the
+    /// held press, used when an orthogonal `touch_drag_axis` child yields to a claiming ancestor.
+    fn queue_cancelled_held_drag(&mut self) {
+        let Some(held) = self.pointer.press.held() else { return };
+        let Some(fallback) = held.drag_handler.clone() else { return };
+        let live = self.node_index(&held.path).filter(|&i| self.drags_with(i, held.button));
+        let handler = live.and_then(|i| self.tree.nodes[i].handlers.on_drag.clone()).unwrap_or(fallback);
+        let (path, at, button, activation, prev_drag) =
+            (held.path.clone(), held.at, held.button, held.activation, held.drag);
+        let (x, y) = self.pointer.pos.unwrap_or(at);
+        let (dx, dy) = (x - at.0, y - at.1);
+        let [lx, ly] = match live {
+            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id) => self.to_local(i, x, y),
+            _ => [prev_drag.start_x + dx, prev_drag.start_y + dy],
+        };
+        let screen = self.screen_at(x, y);
+        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped: false, window: [x, y], screen, ..prev_drag };
+        self.stop_drag_edge_scroll();
+        self.pointer.push_drag_gone(path.clone(), handler);
+        self.frame.queue.push_press(Action::Drag(path, d, button), activation);
+    }
+
     /// Transfers the held primary press from its pressed descendant to claiming ancestor `node`:
-    /// drops the descendant's press without firing `on_press` or changing focus, clears its
-    /// pressed visual state, and queues `Phase::Down` at the original press origin.
+    /// cancels any active descendant `on_drag` (delivering one cancelled `Phase::Up`) or pending
+    /// in-app payload drag, drops the descendant's press without firing `on_press` or changing
+    /// focus, clears its pressed visual state, and queues `Phase::Down` at the original press
+    /// origin.
     pub(in crate::runtime) fn claim_press_drag(&mut self, node: NodeId, horizontal: bool) -> bool {
         let Some(&ai) = self.tree.node_index.get(&node) else { return false };
         if self.subtree_exiting(ai)
@@ -234,6 +264,10 @@ impl RuntimeCore {
         }
         let Some((at, touch, activation, press_mods)) = self.pointer.press.held().map(|h| (h.at, h.touch, h.activation, h.drag.press_mods)) else { return false };
         let Some(handler) = self.tree.nodes[ai].handlers.on_drag.clone() else { return false };
+        if self.pointer.app_drag.is_pending() {
+            self.cancel_app_drag_with(false);
+        }
+        self.queue_cancelled_held_drag();
         let path = self.tree.nodes[ai].path.clone();
         let down = Drag { press_mods, ..self.down_drag(ai, at.0, at.1, 1, touch) };
         let Some(held) = self.pointer.press.held_mut() else { return false };
