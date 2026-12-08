@@ -10,7 +10,7 @@ use super::{Blend, LayerSpec, layer_blur};
 mod bounds;
 mod place;
 
-pub(crate) use bounds::{LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds, unturn_point_2x3};
+pub(crate) use bounds::{LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, unturn_point_2x3};
 
 /// Constants and ABI parameters parsed directly from `crates/rune/src/shaders/*.wgsl` by `build.rs`.
 #[allow(clippy::excessive_precision, reason = "the generated constants keep the digits the WGSL source wrote")]

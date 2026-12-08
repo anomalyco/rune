@@ -722,7 +722,7 @@ impl RuntimeCore {
             let paint_visible = if in_cache {
                 let cr = direct_shape_turn.map_or_else(
                     || paint_content::clip::expand_text_line_layout_x(n, r, sc, s),
-                    |(a, pv)| Turn::about(a, pv, [r[0], r[1], w, h], NO_CLIP).bbox(r),
+                    |(angle, pivot)| Turn::from_layer(crate::render::LayerTransform::Rotate { angle, pivot }, [r[0], r[1], w, h], NO_CLIP).bbox(r),
                 );
                 cr[2] >= clip[0] - filter_margin - 2.0
                     && cr[0] <= clip[2] + filter_margin + 2.0

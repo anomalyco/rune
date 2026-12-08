@@ -139,7 +139,9 @@ pub(crate) use instance::effect_mark;
 pub(crate) use instance::end_layer;
 pub(crate) use instance::pack_u64_f32;
 pub(crate) use instance::shader_consts;
-pub(crate) use instance::{LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds, unturn_point_2x3};
+pub(crate) use instance::{LayerTransform, affine_bounds, invert_affine_2x3, unturn_point_2x3};
+#[cfg(test)]
+pub(crate) use instance::LAYER_AFFINE_PARAM;
 pub(crate) use instance::unpack_u64_f32;
 pub(crate) use instance::word;
 pub(crate) use element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
