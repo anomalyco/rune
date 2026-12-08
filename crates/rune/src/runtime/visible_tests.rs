@@ -430,7 +430,7 @@ fn intersection_multiple_thresholds_fire_strictly_on_crossings() {
         )
     }
 
-    let step = |rt: &mut Runtime<State>, y: f64| {
+    let step = |rt: &mut Runtime<State>, y: f32| {
         rt.update(|_, tx| tx.scroll_to_y("scroller", y));
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);

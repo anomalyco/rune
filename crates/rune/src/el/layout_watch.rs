@@ -454,7 +454,9 @@ impl El {
         spec: IntersectionSpec,
         f: impl Fn(&mut S, IntersectionEntry, &mut Tx) + 'static,
     ) -> Self {
-        let handler = Rc::new(move |s, entry, tx| f(downcast::<S>(s), entry, tx));
+        let handler: IntersectionFn = Rc::new(move |s: crate::states::States<'_>, entry: IntersectionEntry, tx: &mut Tx| {
+            f(downcast::<S>(s), entry, tx)
+        });
         self.handlers.on_intersection = Some(Box::new(spec.into_observer(handler)));
         self
     }
@@ -465,7 +467,9 @@ impl El {
         spec: IntersectionSpec,
         f: impl Fn(IntersectionEntry, &mut Tx) + 'static,
     ) -> Self {
-        let handler = Rc::new(move |_, entry, tx| f(entry, tx));
+        let handler: IntersectionFn = Rc::new(move |_: crate::states::States<'_>, entry: IntersectionEntry, tx: &mut Tx| {
+            f(entry, tx)
+        });
         self.handlers.on_intersection = Some(Box::new(spec.into_observer(handler)));
         self
     }
