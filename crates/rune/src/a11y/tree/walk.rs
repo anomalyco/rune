@@ -9,7 +9,7 @@ use crate::runtime::{Node, RuntimeCore};
 
 /// Own-node text/label hash folded bottom-up by `a11y_content_prints`.
 #[inline]
-pub(super) fn own_content_print(n: &Node) -> u64 {
+pub(in crate::a11y) fn own_content_print(n: &Node) -> u64 {
     if n.a11y.hidden || n.role == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
         0
     } else if let Some(l) = n.label.as_deref() {

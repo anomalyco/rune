@@ -83,14 +83,7 @@ impl CachedNode {
         top_set_size: None, first_proxy_focus: None,
     };
 
-    #[inline]
-    fn close(&mut self, buf: &WalkBuf) {
-        self.slots.1 = buf.slots.len() as u32;
-        self.kids.1 = buf.kids.len() as u32;
-        self.scrollers.1 = buf.scrollers.len() as u32;
-        self.sticky.1 = buf.sticky.len() as u32;
-        self.modal_live.1 = buf.modal_live.len() as u32;
-    }
+
 }
 
 #[derive(Default)]
@@ -104,6 +97,16 @@ struct WalkBuf {
 }
 
 impl WalkBuf {
+    #[inline]
+    fn close_node(&mut self, r: usize) {
+        let rec = &mut self.nodes[r];
+        rec.slots.1 = self.slots.len() as u32;
+        rec.kids.1 = self.kids.len() as u32;
+        rec.scrollers.1 = self.scrollers.len() as u32;
+        rec.sticky.1 = self.sticky.len() as u32;
+        rec.modal_live.1 = self.modal_live.len() as u32;
+    }
+
     fn clear_for_walk(&mut self, n_nodes: usize, root_walk: Walk) {
         self.nodes.clear();
         self.nodes.resize(n_nodes, CachedNode::EMPTY);
@@ -408,7 +411,7 @@ impl RuntimeCore {
         if n.scroll.is_some() {
             if let Some(st) = self.scroll.scrolls.get(&n.id) {
                 let c2w = self.content_to_window(i, [st.drawn_x, st.drawn.y()]);
-                (1u8, [st.offset, st.max, st.x.offset, st.x.max, st.drawn_x, st.drawn.y(), c2w[0], c2w[1]].map(f32::to_bits)).hash(&mut h);
+                (1u8, [st.offset.to_bits(), st.max.to_bits(), st.x.offset.to_bits(), st.x.max.to_bits()], [st.drawn_x, st.drawn.y(), c2w[0], c2w[1]].map(f32::to_bits)).hash(&mut h);
             } else {
                 0u8.hash(&mut h);
             }
@@ -591,7 +594,7 @@ impl RuntimeCore {
         let (mut focus, mut proxy_focus, mut i) = (ROOT, None, 0usize);
         while i < n_nodes {
             while let Some(&r) = cache.open.last() && (cache.end[r] as usize) <= i {
-                cache.next.nodes[r].close(&cache.next);
+                cache.next.close_node(r);
                 cache.open.pop();
             }
             let n = &nodes[i];
@@ -675,7 +678,7 @@ impl RuntimeCore {
             i += 1;
         }
         while let Some(r) = cache.open.pop() {
-            cache.next.nodes[r].close(&cache.next);
+            cache.next.close_node(r);
         }
 
         // Step 5: Finalize root and newly visited slots (copied slots keep their final pre-mute print).
