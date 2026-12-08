@@ -208,6 +208,7 @@ impl DiffState {
             }
         }
         self.rows = rows;
+        self.prune_cursor();
     }
 
     /// A row's identity tuple: identical for an unchanged or removed line in both modes, so

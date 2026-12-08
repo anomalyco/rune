@@ -15,5 +15,5 @@ mod words;
 
 pub use model::{DiffOptions, FileDiff, FileStatus, Hunk, Line, LineKind, Side, parse};
 pub use pairs::SplitRow;
-pub use state::{Annotation, DiffLine, DiffMode, DiffState, EXPAND_STEP, Expand, LineRange, LineRef};
+pub use state::{Annotation, DiffAction, DiffLine, DiffMode, DiffState, EXPAND_STEP, Expand, LineRange, LineRef};
 pub use view::{DiffLabel, DiffLook, DiffView, FoldRow, Mark};
