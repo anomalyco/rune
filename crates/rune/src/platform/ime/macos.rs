@@ -19,7 +19,7 @@ use objc2_foundation::{NSAttributedString, NSRange, NSString};
 use winit::platform::macos::{OptionAsAlt, WindowExtMacOS};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use super::{DirectCommit, KeyDown};
+use super::{DirectCommit, KeyDown, MacosImeSlot, MacosImeSyncOp};
 use crate::edit::{Clause, ImeText};
 
 type KeyDownImp = unsafe extern "C" fn(*mut AnyObject, Sel, *mut NSEvent);
@@ -30,8 +30,8 @@ static ORIG_KEY_DOWN: OnceLock<usize> = OnceLock::new();
 static ORIG_INSERT_TEXT: OnceLock<usize> = OnceLock::new();
 
 thread_local! {
-    /// Where the published text starts in its field, in bytes.
-    static START: Cell<usize> = const { Cell::new(0) };
+    /// Owning `ns_view` pointer and byte start offset for winit's global `ime_text` slot.
+    static SLOT: Cell<MacosImeSlot> = const { Cell::new(MacosImeSlot::Idle) };
     static DIRECT: RefCell<DirectCommit> = const { RefCell::new(DirectCommit::new()) };
     /// Views (`ns_view` pointer) that currently have a non-`None` `OptionAsAlt` mode.
     static OPTION_AS_ALT: RefCell<HashMap<usize, crate::OptionAsAlt>> = RefCell::new(HashMap::new());
@@ -45,10 +45,59 @@ impl Drop for KeyDownGuard {
     }
 }
 
-fn view_ptr(window: &winit::window::Window) -> Option<usize> {
+fn raw_view(window: &winit::window::Window) -> Option<*mut AnyObject> {
     let Ok(handle) = window.window_handle() else { return None };
     let RawWindowHandle::AppKit(h) = handle.as_raw() else { return None };
-    Some(h.ns_view.as_ptr() as usize)
+    Some(h.ns_view.as_ptr().cast::<AnyObject>())
+}
+
+fn view_ptr(window: &winit::window::Window) -> Option<usize> {
+    raw_view(window).map(|view| view as usize)
+}
+
+/// Queries the view's live hosting window (`NSWindow` or reparented `NSPanel`) for `isKeyWindow`.
+pub(super) fn view_is_key(view: *mut AnyObject) -> bool {
+    if view.is_null() {
+        return false;
+    }
+    // SAFETY: `view` is a live `NSView` (or test stub) responding to `window`, returning its
+    // hosting `NSWindow`/`NSPanel` (or nil), which responds to `isKeyWindow` with `BOOL`.
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        if ns_window.is_null() {
+            return false;
+        }
+        let key: Bool = msg_send![ns_window, isKeyWindow];
+        key.as_bool()
+    }
+}
+
+fn clear_pending_clauses() {
+    let _clauses = winit::platform::macos::take_ime_clauses("");
+}
+
+fn clear_pending_replacement() {
+    let _replacement = winit::platform::macos::take_ime_replacement();
+}
+
+fn apply_sync_op(op: MacosImeSyncOp) {
+    match op {
+        MacosImeSyncOp::Ignore => {}
+        MacosImeSyncOp::Set { text, selection, owner_changed } => {
+            if owner_changed {
+                clear_pending_clauses();
+                clear_pending_replacement();
+            }
+            winit::platform::macos::set_ime_text(Some((text, selection)));
+        }
+        MacosImeSyncOp::Clear { clear_clauses } => {
+            winit::platform::macos::set_ime_text(None);
+            clear_pending_replacement();
+            if clear_clauses {
+                clear_pending_clauses();
+            }
+        }
+    }
 }
 
 fn install() {
@@ -149,32 +198,78 @@ fn from_winit_option_as_alt(opt: OptionAsAlt) -> crate::OptionAsAlt {
     }
 }
 
-pub(crate) fn sync(window: &winit::window::Window, text: Option<ImeText>) {
-    install();
-    START.set(text.as_ref().map_or(0, |t| t.start));
-    if let Some(view) = view_ptr(window) {
-        let mode = from_winit_option_as_alt(window.option_as_alt());
-        OPTION_AS_ALT.with_borrow_mut(|views| {
-            if mode == crate::OptionAsAlt::None {
-                views.remove(&view);
-            } else {
-                views.insert(view, mode);
-            }
-        });
-    }
-    winit::platform::macos::set_ime_text(text.map(|t| (t.text.clone(), t.selection.clone())));
+pub(super) fn sync_for_view(view: usize, is_key: bool, text: Option<ImeText>) {
+    let op = SLOT.with(|cell| {
+        let mut slot = cell.get();
+        let op = slot.sync(view, is_key, text);
+        cell.set(slot);
+        op
+    });
+    apply_sync_op(op);
 }
 
-pub(crate) fn take_clauses(_window: &winit::window::Window, preedit: &str) -> Vec<Clause> {
+pub(super) fn release_view(view: usize) {
+    let op = SLOT.with(|cell| {
+        let mut slot = cell.get();
+        let op = slot.release(view);
+        cell.set(slot);
+        op
+    });
+    apply_sync_op(op);
+}
+
+pub(super) fn take_clauses_for_view(view: usize, is_key: bool, preedit: &str) -> Vec<Clause> {
+    if !SLOT.with(|cell| cell.get().can_take_clauses(view, is_key)) {
+        return Vec::new();
+    }
     winit::platform::macos::take_ime_clauses(preedit).into_iter().map(|(range, target)| {
         let clause = Clause::new(range);
         if target { clause.target() } else { clause }
     }).collect()
 }
 
-pub(crate) fn take_select(_window: &winit::window::Window) -> Option<Range<usize>> {
-    let start = START.get();
-    winit::platform::macos::take_ime_replacement().map(|r| start + r.start..start + r.end)
+pub(super) fn take_select_for_view(view: usize) -> Option<Range<usize>> {
+    let start = SLOT.with(|cell| cell.get().select_start(view))?;
+    winit::platform::macos::take_ime_replacement()
+        .and_then(|r| Some(start.checked_add(r.start)?..start.checked_add(r.end)?))
+}
+
+#[cfg(test)]
+pub(super) fn current_slot() -> MacosImeSlot {
+    SLOT.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn reset_slot() {
+    SLOT.with(|cell| cell.set(MacosImeSlot::Idle));
+    winit::platform::macos::set_ime_text(None);
+    clear_pending_clauses();
+    clear_pending_replacement();
+}
+
+pub(crate) fn sync(window: &winit::window::Window, text: Option<ImeText>) {
+    install();
+    let Some(view) = raw_view(window) else { return };
+    let key = view as usize;
+    let mode = from_winit_option_as_alt(window.option_as_alt());
+    OPTION_AS_ALT.with_borrow_mut(|views| {
+        if mode == crate::OptionAsAlt::None {
+            views.remove(&key);
+        } else {
+            views.insert(key, mode);
+        }
+    });
+    sync_for_view(key, view_is_key(view), text);
+}
+
+pub(crate) fn take_clauses(window: &winit::window::Window, preedit: &str) -> Vec<Clause> {
+    let Some(view) = raw_view(window) else { return Vec::new() };
+    take_clauses_for_view(view as usize, view_is_key(view), preedit)
+}
+
+pub(crate) fn take_select(window: &winit::window::Window) -> Option<Range<usize>> {
+    let view = view_ptr(window)?;
+    take_select_for_view(view)
 }
 
 pub(crate) fn take_direct_commit(window: &winit::window::Window) -> Option<String> {
