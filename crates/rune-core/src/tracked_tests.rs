@@ -199,3 +199,95 @@ fn tracked_token_works_with_derived_cache() {
     });
     assert_eq!(*fifth, 100);
 }
+
+#[test]
+fn tracked_partial_eq_records_reads_on_both_sides() {
+    let mut a = Tracked::new(1u32);
+    let mut b = Tracked::new(1u32);
+    let mut unrelated = Tracked::new(99u32);
+
+    // Equal comparison records both `a` and `b`.
+    let (same, reads_eq) = tracked_reads(|| a == b);
+    assert!(same);
+    *unrelated = 100;
+    assert!(!reads_eq.changed(), "unrelated cell must not invalidate a == b");
+    *a = 2;
+    assert!(reads_eq.changed(), "mutating lhs must invalidate a == b");
+
+    // Unequal comparison still records both `a` and `b`.
+    let (same_after, reads_lhs) = tracked_reads(|| a == b);
+    assert!(!same_after);
+    *b = 2;
+    assert!(reads_lhs.changed(), "mutating rhs must invalidate a == b");
+
+    // `!=` delegates to `eq` and records both cells.
+    let (diff, reads_ne) = tracked_reads(|| a != b);
+    assert!(!diff);
+    *b = 3;
+    assert!(reads_ne.changed(), "mutating rhs must invalidate a != b");
+
+    // Struct with derived PartialEq records reads on compared Tracked fields.
+    #[derive(PartialEq)]
+    struct Pair {
+        first: Tracked<u32>,
+        second: Tracked<u32>,
+    }
+    let left = Pair { first: Tracked::new(5), second: Tracked::new(6) };
+    let mut right = Pair { first: Tracked::new(5), second: Tracked::new(6) };
+    let (pairs_equal, pair_reads) = tracked_reads(|| left == right);
+    assert!(pairs_equal);
+    assert!(!pair_reads.changed());
+    *right.second = 7;
+    assert!(pair_reads.changed(), "derived PartialEq must record compared Tracked fields");
+
+    // Derived cache invalidates when either side of `==` changes.
+    let cache = crate::Derived::new();
+    let mut x = Tracked::new(10u32);
+    let mut y = Tracked::new(10u32);
+    assert!(*cache.get(|| x == y));
+    assert!(*cache.get(|| panic!("unchanged operands should hit Derived cache")));
+    *x = 11;
+    assert!(!*cache.get(|| x == y));
+    *y = 11;
+    assert!(*cache.get(|| x == y));
+}
+
+#[test]
+fn tracked_serialize_records_read() {
+    let mut label = Tracked::new(String::from("alpha"));
+    let mut unrelated = Tracked::new(0u32);
+
+    let (json, reads) = tracked_reads(|| serde_json::to_string(&label).expect("serialize string"));
+    assert_eq!(json, "\"alpha\"");
+    *unrelated = 1;
+    assert!(!reads.changed(), "unrelated cell must not invalidate Serialize read");
+    *label = String::from("beta");
+    assert!(reads.changed(), "mutating serialized Tracked must invalidate recorded reads");
+
+    // Compound serialization records every serialized Tracked cell.
+    let a = Tracked::new(3u32);
+    let mut b = Tracked::new(4u32);
+    let (pair_json, pair_reads) =
+        tracked_reads(|| serde_json::to_string(&(&a, &b)).expect("serialize tuple"));
+    assert_eq!(pair_json, "[3,4]");
+    assert!(!pair_reads.changed());
+    *b = 5;
+    assert!(pair_reads.changed(), "mutating second serialized element must invalidate reads");
+
+    // Derived cache invalidates when a serialized Tracked value changes.
+    let cache = crate::Derived::new();
+    let mut count = Tracked::new(7u32);
+    assert_eq!(
+        cache.get(|| serde_json::to_string(&count).expect("serialize count")).as_str(),
+        "7"
+    );
+    assert_eq!(
+        cache.get(|| panic!("unchanged serialized Tracked should hit Derived cache")).as_str(),
+        "7"
+    );
+    *count = 8;
+    assert_eq!(
+        cache.get(|| serde_json::to_string(&count).expect("serialize updated count")).as_str(),
+        "8"
+    );
+}

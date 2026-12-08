@@ -197,9 +197,10 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Tracked<T> {
     }
 }
 
+/// `a == b`: compares both values, recording reads on both cells.
 impl<T: PartialEq> PartialEq for Tracked<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.value == other.value
+        **self == **other
     }
 }
 
@@ -248,9 +249,10 @@ impl<T> From<T> for Tracked<T> {
     }
 }
 
+/// Serializes the value, recording a read.
 impl<T: serde::Serialize> serde::Serialize for Tracked<T> {
     fn serialize<Z: serde::Serializer>(&self, s: Z) -> Result<Z::Ok, Z::Error> {
-        self.value.serialize(s)
+        (**self).serialize(s)
     }
 }
 
