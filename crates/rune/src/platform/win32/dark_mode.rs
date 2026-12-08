@@ -417,6 +417,7 @@ unsafe extern "system" fn theme_subclass(
     }
     if refresh_theme {
         with_system_theme_query_and_flush(|| {
+            crate::platform::preferences::on_windows_setting_change();
             crate::platform::accent::on_windows_setting_change();
             // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
             unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }

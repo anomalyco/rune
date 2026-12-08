@@ -205,7 +205,7 @@ impl AnyHost for Host {
     }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
-    fn apply_app_color_scheme(&mut self) { self.apply_window_color_scheme(); }
+    fn apply_app_color_scheme(&mut self) { self.sync_app_color_scheme(); }
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     fn on_material_policy_changed(&mut self) { self.in_turn(Self::on_material_policy_changed_in_turn) }
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) { self.in_turn(|h| h.new_events_in_turn(event_loop, cause)) }

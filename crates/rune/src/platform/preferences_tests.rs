@@ -461,3 +461,61 @@ fn android_cross_window_blur_maps_to_reduced_transparency() {
     assert!(!android_cross_window_blur_is_reduced(Some(true)));
     assert!(!android_cross_window_blur_is_reduced(None));
 }
+
+#[test]
+fn windows_apps_use_light_theme_decodes_dword_and_missing() {
+    assert_eq!(apps_use_light_theme_is_dark(Some(0)), Some(true));
+    assert_eq!(apps_use_light_theme_is_dark(Some(1)), Some(false));
+    assert_eq!(apps_use_light_theme_is_dark(Some(2)), Some(false));
+    assert_eq!(apps_use_light_theme_is_dark(Some(u32::MAX)), Some(false));
+    assert_eq!(apps_use_light_theme_is_dark(None), None);
+}
+
+#[test]
+fn windows_system_dark_cache_initializes_once_and_tracks_none_light_dark() {
+    use std::cell::Cell;
+
+    let cache = WindowsSystemDarkCache::new();
+    let reads = Cell::new(0u32);
+    assert_eq!(
+        cache.get_or_init(|| {
+            reads.set(reads.get() + 1);
+            Some(true)
+        }),
+        Some(true),
+    );
+    assert_eq!(
+        cache.get_or_init(|| {
+            reads.set(reads.get() + 1);
+            Some(false)
+        }),
+        Some(true),
+    );
+    assert_eq!(reads.get(), 1);
+
+    assert_eq!(cache.refresh(Some(true)), (Some(true), false));
+    assert_eq!(cache.refresh(Some(false)), (Some(false), true));
+    assert_eq!(cache.refresh(Some(false)), (Some(false), false));
+    assert_eq!(cache.refresh(None), (None, true));
+    assert_eq!(cache.refresh(None), (None, false));
+    assert_eq!(cache.refresh(Some(true)), (Some(true), true));
+
+    // Missing-key (`None`) first reads are also cached without re-querying.
+    let missing = WindowsSystemDarkCache::new();
+    let missing_reads = Cell::new(0u32);
+    assert_eq!(
+        missing.get_or_init(|| {
+            missing_reads.set(missing_reads.get() + 1);
+            None
+        }),
+        None,
+    );
+    assert_eq!(missing.get_or_init(|| unreachable!()), None);
+    assert_eq!(missing_reads.get(), 1);
+
+    // Refreshing an uninitialized cache seeds it without flagging a spurious change.
+    let fresh = WindowsSystemDarkCache::new();
+    assert_eq!(fresh.refresh(Some(false)), (Some(false), false));
+    assert_eq!(fresh.get_or_init(|| unreachable!()), Some(false));
+    assert_eq!(fresh.refresh(Some(true)), (Some(true), true));
+}

@@ -954,7 +954,12 @@ impl Window {
 
     #[inline]
     pub fn set_theme(&self, theme: Option<Theme>) {
-        try_theme(self.window, theme);
+        // Call `try_theme` outside `window_state_lock()` so synchronous Win32 messages from
+        // `SetWindowTheme` / `SetWindowCompositionAttribute` cannot deadlock the mutex.
+        let current_theme = try_theme(self.window, theme);
+        let mut window_state = self.window_state_lock();
+        window_state.preferred_theme = theme;
+        window_state.current_theme = current_theme;
     }
 
     #[inline]
