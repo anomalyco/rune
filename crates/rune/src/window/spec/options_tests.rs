@@ -297,19 +297,25 @@ fn mac_window_options_restorable_state_normalizes_and_survives_overlays() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn macos_defers_initial_show_only_for_ordinary_windows_with_restorable_state() {
+fn macos_defers_initial_show_for_ordinary_windows_with_restorable_state_or_tabbing() {
     use crate::window::host::create::macos_defers_initial_show;
     use crate::window::state::{ReopenState, apply_create_plan};
     use crate::windows::OpenAs;
     use winit::dpi::{LogicalPosition, Position};
 
-    assert!(!macos_defers_initial_show(false, false));
-    assert!(macos_defers_initial_show(false, true));
-    assert!(!macos_defers_initial_show(true, false));
-    assert!(!macos_defers_initial_show(true, true));
+    // Ordinary windows defer when either restorable_state or explicit tabbing config is present.
+    assert!(!macos_defers_initial_show(false, false, false));
+    assert!(macos_defers_initial_show(false, true, false));
+    assert!(macos_defers_initial_show(false, false, true));
+    assert!(macos_defers_initial_show(false, true, true));
+    // Non-activating panels always keep their own hidden-creation path.
+    assert!(!macos_defers_initial_show(true, false, false));
+    assert!(!macos_defers_initial_show(true, true, false));
+    assert!(!macos_defers_initial_show(true, false, true));
+    assert!(!macos_defers_initial_show(true, true, true));
 
     // Deferring open_as preserves explicit position and size while withholding maximized and
-    // fullscreen until after `restoreStateWithCoder:` runs on the hidden NSWindow.
+    // fullscreen until after `restoreStateWithCoder:` and tabbing setup run on the hidden NSWindow.
     let mut reopen = ReopenState::new(OpenAs::FullScreen { maximized: true });
     reopen.seed_initial(
         Some(Position::Logical(LogicalPosition::new(120.0, 80.0))),
@@ -321,6 +327,127 @@ fn macos_defers_initial_show_only_for_ordinary_windows_with_restorable_state() {
     assert_eq!(deferred.position, Some(Position::Logical(LogicalPosition::new(120.0, 80.0))));
     assert!(!deferred.maximized);
     assert!(deferred.fullscreen.is_none());
+}
+
+#[test]
+fn mac_tabbing_mode_defaults_and_raw_round_trip() {
+    assert_eq!(MacTabbingMode::default(), MacTabbingMode::Automatic);
+    assert_eq!(MacTabbingMode::Automatic.to_raw(), 0);
+    assert_eq!(MacTabbingMode::Preferred.to_raw(), 1);
+    assert_eq!(MacTabbingMode::Disallowed.to_raw(), 2);
+
+    assert_eq!(MacTabbingMode::from_raw(0), Some(MacTabbingMode::Automatic));
+    assert_eq!(MacTabbingMode::from_raw(1), Some(MacTabbingMode::Preferred));
+    assert_eq!(MacTabbingMode::from_raw(2), Some(MacTabbingMode::Disallowed));
+    assert_eq!(MacTabbingMode::from_raw(-1), None);
+    assert_eq!(MacTabbingMode::from_raw(3), None);
+    assert_eq!(MacTabbingMode::from_raw(isize::MAX), None);
+}
+
+#[test]
+fn mac_window_options_tabbing_normalizes_and_propagates_across_builders() {
+    let default = MacWindowOptions::default();
+    assert_eq!(default.tabbing_identifier, None);
+    assert_eq!(default.tabbing_mode, None);
+    assert!(!default.has_tabbing_config());
+
+    // Blank and whitespace-only identifiers clear to None.
+    let blank = MacWindowOptions::default().tabbing_identifier("");
+    assert_eq!(blank.tabbing_identifier, None);
+    assert!(!blank.has_tabbing_config());
+    let spaces = MacWindowOptions::default().tabbing_identifier("   \t\n ");
+    assert_eq!(spaces.tabbing_identifier, None);
+    assert!(!spaces.has_tabbing_config());
+
+    // Identifier trims surrounding whitespace without forcing tabbing_mode to Preferred.
+    let id_only = MacWindowOptions::default().tabbing_identifier("  com.example.docs  ");
+    assert_eq!(id_only.tabbing_identifier.as_deref(), Some("com.example.docs"));
+    assert_eq!(id_only.tabbing_mode, None);
+    assert!(id_only.has_tabbing_config());
+
+    // Mode alone flags has_tabbing_config so NSWindow.setTabbingMode runs before order-in.
+    let mode_only = MacWindowOptions::default().tabbing_mode(MacTabbingMode::Disallowed);
+    assert_eq!(mode_only.tabbing_identifier, None);
+    assert_eq!(mode_only.tabbing_mode, Some(MacTabbingMode::Disallowed));
+    assert!(mode_only.has_tabbing_config());
+
+    // Clearing a previously set identifier restores None.
+    let cleared = id_only.clone().tabbing_identifier("   ");
+    assert_eq!(cleared.tabbing_identifier, None);
+    assert!(!cleared.has_tabbing_config());
+
+    // Both together survive overlays and ConfiguredWindowOptions amendments.
+    let opts = MacWindowOptions::default()
+        .tabbing_identifier("com.example.workspace")
+        .tabbing_mode(MacTabbingMode::Preferred);
+    let overlaid = opts
+        .with_portable_exclude(Some(true))
+        .with_runtime_document(None, Some(&true));
+    assert_eq!(overlaid.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(overlaid.tabbing_mode, Some(MacTabbingMode::Preferred));
+
+    let amended = WindowOptions::default()
+        .macos(opts.clone())
+        .macos(|m| m.tabbing_mode(MacTabbingMode::Automatic));
+    assert_eq!(amended.native.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(amended.native.tabbing_mode, Some(MacTabbingMode::Automatic));
+
+    // Propagates cleanly through App, WindowSpec, and SharedWindowSpec.
+    let make_spec = || crate::AppSpec::new("Doc", (640.0, 480.0), || (), |_, _| crate::el());
+    let app = crate::App::new(make_spec()).macos_window(opts.clone());
+    assert_eq!(app.macos_window.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(app.macos_window.tabbing_mode, Some(MacTabbingMode::Preferred));
+
+    let from_app = crate::WindowSpec::from_app("doc-1", app);
+    assert_eq!(from_app.app.macos_window.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(from_app.app.macos_window.tabbing_mode, Some(MacTabbingMode::Preferred));
+
+    let via_spec = crate::WindowSpec::new("doc-2", make_spec()).macos_window(opts.clone());
+    assert_eq!(via_spec.app.macos_window.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(via_spec.app.macos_window.tabbing_mode, Some(MacTabbingMode::Preferred));
+    let reset_spec = via_spec.options(WindowOptions::default());
+    assert_eq!(reset_spec.app.macos_window.tabbing_identifier, None);
+    assert_eq!(reset_spec.app.macos_window.tabbing_mode, None);
+
+    let shared = crate::SharedWindowSpec::<()>::new("shared-1", "Shared", (640.0, 480.0), |_, _| crate::el())
+        .macos_window(opts.clone());
+    assert_eq!(shared.macos_window.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(shared.macos_window.tabbing_mode, Some(MacTabbingMode::Preferred));
+
+    let shared_cfg = crate::SharedWindowSpec::<()>::new("shared-2", "Shared 2", (640.0, 480.0), |_, _| crate::el())
+        .configured_options(WindowOptions::default().macos(opts));
+    assert_eq!(shared_cfg.macos_window.tabbing_identifier.as_deref(), Some("com.example.workspace"));
+    assert_eq!(shared_cfg.macos_window.tabbing_mode, Some(MacTabbingMode::Preferred));
+    let shared_reset = shared_cfg.options(WindowOptions::default());
+    assert_eq!(shared_reset.macos_window.tabbing_identifier, None);
+    assert_eq!(shared_reset.macos_window.tabbing_mode, None);
+}
+
+#[test]
+fn tabbing_eligibility_rejects_panels_borderless_disallowed_and_self() {
+    let auto = TabbingEligibility { is_panel: false, is_titled: true, mode: Some(MacTabbingMode::Automatic) };
+    let pref = TabbingEligibility { is_panel: false, is_titled: true, mode: Some(MacTabbingMode::Preferred) };
+    let unknown = TabbingEligibility { is_panel: false, is_titled: true, mode: None };
+    let disallowed = TabbingEligibility { is_panel: false, is_titled: true, mode: Some(MacTabbingMode::Disallowed) };
+    let borderless = TabbingEligibility { is_panel: false, is_titled: false, mode: Some(MacTabbingMode::Preferred) };
+    let panel = TabbingEligibility { is_panel: true, is_titled: true, mode: Some(MacTabbingMode::Preferred) };
+
+    assert!(auto.allows_action());
+    assert!(pref.allows_action());
+    assert!(unknown.allows_action());
+    assert!(!disallowed.allows_action());
+    assert!(!borderless.allows_action());
+    assert!(!panel.allows_action());
+
+    assert!(can_add_tabbed_window(false, auto, pref));
+    assert!(can_add_tabbed_window(false, pref, unknown));
+    assert!(!can_add_tabbed_window(true, pref, pref));
+    assert!(!can_add_tabbed_window(false, disallowed, pref));
+    assert!(!can_add_tabbed_window(false, pref, disallowed));
+    assert!(!can_add_tabbed_window(false, borderless, pref));
+    assert!(!can_add_tabbed_window(false, pref, borderless));
+    assert!(!can_add_tabbed_window(false, panel, pref));
+    assert!(!can_add_tabbed_window(false, pref, panel));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

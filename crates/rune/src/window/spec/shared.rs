@@ -188,6 +188,13 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
+    /// AppKit native window policy, like [`App::macos_window`](crate::App::macos_window).
+    /// Retained across native recreation and ignored on other platforms.
+    pub fn macos_window(mut self, options: MacWindowOptions) -> Self {
+        self.macos_window = options;
+        self
+    }
+
     /// Reopens this window at a previously saved [`WindowPlacement`] (from
     /// [`Self::on_placement`] or [`WindowHandle::placement`](crate::WindowHandle::placement)),
     /// like [`WindowSpec::window_placement`](crate::WindowSpec::window_placement).

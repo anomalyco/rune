@@ -738,6 +738,7 @@ pub use windows::AnyWindowSpec;
 pub use windows::ConfiguredWindowOptions;
 pub use windows::Display;
 pub use windows::MacColorSpace;
+pub use windows::MacTabbingMode;
 pub use windows::MacWindowOptions;
 pub use windows::ResizeAnchor;
 pub use windows::ResizeEdge;
