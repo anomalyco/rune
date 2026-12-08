@@ -12,7 +12,7 @@ use crate::fonts::{language, system_weight};
 use crate::raster::synthetic_bold;
 use crate::{
     Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, LineHeightMode, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextInput, TextSystem, Trak,
-    family_list, font_trak, mono_tab_stops, named_list, shape_key,
+    font_trak, mono_tab_stops, shape_key,
 };
 use rune_core::tok::{Family, OpticalSize, TextStyle};
 
@@ -24,12 +24,6 @@ use super::{hash, inline_fit, justify, line_break};
 /// `line-break: auto`, which lets them start one. Native Japanese readers decide which reads
 /// better; this is the one place to change.
 const LINE_BREAK: parley::LineBreak = parley::LineBreak::Strict;
-
-/// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
-#[cfg(target_arch = "wasm32")]
-const PLATFORM_FAMILY: &[&str] = crate::fonts::platform_face::FAMILY;
-#[cfg(not(target_arch = "wasm32"))]
-const PLATFORM_FAMILY: &[&str] = &[];
 
 use super::shape_styles::resolve_variations as variations;
 
@@ -388,32 +382,11 @@ impl TextSystem {
         let resolved_styles = if has_resolved {
             self.resolve_span_and_script_styles(text, spans, &flat_styles, &script_runs, style, &features, &unligated, None, mono_style, &mono_spans)
         } else { Default::default() };
+        let (sans_stack, mono_stack) = self.resolve_base_family_stacks(style.family, has_mono_span);
+        let sans = sans_stack.as_slice();
+        let mono = mono_stack.as_ref().map_or(&[][..], super::shape_styles::FamilyStack::as_slice);
         let math = self.math.as_deref().unwrap_or(&[]);
         let emoji = self.emoji.as_slice();
-        let system = self.system_mono.as_deref().unwrap_or_default();
-        let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
-        let with_symbols = |collection: &mut parley::fontique::Collection, primary, extra: &[&'static str]| {
-            let mut resolved = self.family_aliases.resolve_family_names(collection, family_list(primary, system, self.sans.as_str()));
-            resolved.reserve(extra.len() + self.symbol_families.len() + math.len() + PLATFORM_FAMILY.len());
-            resolved.extend(extra.iter().chain(self.symbol_families.iter()).chain(math).chain(PLATFORM_FAMILY).map(|name| FontFamilyName::named(name)));
-            resolved
-        };
-        let sans = match style.family {
-            Family::Sans => with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]),
-            Family::Mono => with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts),
-            Family::Named(list) => {
-                let mut families = with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]);
-                let named = self.family_aliases.resolve_family_names(&mut self.font_cx.collection, named_list(list, system));
-                families.splice(0..0, named);
-                families
-            }
-            Family::SystemMono => {
-                let mut families = with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts);
-                families.splice(0..0, system.iter().map(|name| FontFamilyName::named(name)));
-                families
-            }
-        };
-        let mono = if has_mono_span { with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts) } else { Vec::new() };
         // Routed clusters try their preferred font(s) first, then the run's own stack (mono spans
         // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
         // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
@@ -429,7 +402,7 @@ impl TextSystem {
                     }
                     let stack = mono_span as usize;
                     stacks[stack].get_or_insert_with(|| {
-                        let base = if mono_span { &mono } else { &sans };
+                        let base = if mono_span { mono } else { sans };
                         resolved_styles
                             .math_script
                             .iter()
@@ -447,7 +420,7 @@ impl TextSystem {
                     }
                     let stack = 2 + mono_span as usize;
                     stacks[stack].get_or_insert_with(|| {
-                        let base = if mono_span { &mono } else { &sans };
+                        let base = if mono_span { mono } else { sans };
                         preferred_emoji
                             .iter()
                             .map(|name| FontFamilyName::named(name.as_str()))
@@ -479,7 +452,7 @@ impl TextSystem {
         let span_ls = super::shape_styles::SpanLetterSpacings::new(&resolved_styles.letter_spacings, style.tracking, |at| given_map.get(at).unwrap_or(base_spacing));
         // `exact` overrides the predicted spacing with each run's own, by byte range.
         type Spacings = [(std::ops::Range<usize>, f32)];
-        let build = |lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, bold: &[(std::ops::Range<usize>, u32)]| {
+        let build_into = |layout: &mut Layout<Ink>, lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, bold: &[(std::ops::Range<usize>, u32)]| {
             let mut b = lcx.ranged_builder(fcx, text, scale, true);
             b.set_base_direction(base);
             // Lines break where Chromium breaks them: after every run of spaces, even before a
@@ -488,7 +461,7 @@ impl TextSystem {
             if !no_wrap_analysis {
                 b.set_line_break_override(Some(parley::CHROMIUM_LINE_BREAK_OVERRIDE));
             }
-            b.push_default(FontFamily::from(sans.as_slice()));
+            b.push_default(FontFamily::from(sans));
             b.push_default(StyleProperty::Locale(language));
             b.push_default(StyleProperty::FontSize(style.size));
             b.push_default(StyleProperty::FontWeight(FontWeight::new(style.weight)));
@@ -549,7 +522,7 @@ impl TextSystem {
                 let brush = if layout_span < synthetic_bold::SYNTHETIC_BOLD { layout_span } else { 0 };
                 b.push(StyleProperty::Brush(Ink(brush)), r.clone());
                 if s.mono {
-                    b.push(FontFamily::from(mono.as_slice()), r.clone());
+                    b.push(FontFamily::from(mono), r.clone());
                     b.push(StyleProperty::FontFeatures(unligated.as_ref().into()), r.clone());
                 }
                 if let Some(w) = s.weight {
@@ -690,11 +663,14 @@ impl TextSystem {
                     vertical_align,
                 });
             }
-            let mut layout: Layout<Ink> = parley_engine::with_byte_order_ltr(byte_order, || parley_engine::with_no_wrap_analysis(no_wrap_analysis, || b.build(text)));
-            break_lines(&mut layout);
-            layout
+            parley_engine::with_byte_order_ltr(byte_order, || parley_engine::with_no_wrap_analysis(no_wrap_analysis, || b.build_into(layout, text)));
+            break_lines(layout);
         };
-        let mut layout = build(&mut self.layout_cx, &mut self.font_cx, &[], &widen, &[], &[], &[]);
+        // Reuse one `Layout<Ink>` across the initial pass and up-to-3 retry passes so Parley's
+        // internal glyph, cluster, run, line, and style buffers grow in place instead of being
+        // discarded and reallocated on every correction pass.
+        let mut layout = Layout::default();
+        build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &[], &[], &[]);
         // On Windows, system faces as DirectWrite picks them for each run's weight, as Chromium.
         let system = cfg!(target_os = "windows") && !self.font_files.is_empty();
         let weight_map = if system {
@@ -709,7 +685,7 @@ impl TextSystem {
             Vec::new()
         };
         if !weights.is_empty() {
-            layout = build(&mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &[], &[]);
+            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &[], &[]);
         }
         // Inline code keeps inside the line box its text sets, as a browser's does.
         let mut fits = if line_height_mode == LineHeightMode::Relative {
@@ -726,7 +702,7 @@ impl TextSystem {
             Vec::new()
         };
         if !fits.is_empty() || !bold.is_empty() {
-            layout = build(&mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &fits, &bold);
+            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &fits, &bold);
         }
         // The spacing each run got, against the spacing its own font needs.
         let given = |at: usize| given_map.get(at).unwrap_or(base_spacing);
@@ -756,7 +732,7 @@ impl TextSystem {
                     }
                 }
             }
-            layout = build(&mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &bold);
+            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &bold);
         }
         layout.align(align, justify::alignment(fit));
         if !self.has_unresolved_fallback && layout_has_notdef(&layout) {

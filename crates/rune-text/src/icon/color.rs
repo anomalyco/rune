@@ -30,6 +30,7 @@ pub(crate) struct ColorIcons {
     /// scale; None when it can't rasterize.
     images: FxMap<(usize, u32, Paint, u16), Entry>,
     bytes: usize,
+    gauge: crate::layout::cache::CacheLease,
 }
 
 /// What an image's colours depend on beside the icon, as 8-bit sRGB.
@@ -97,16 +98,23 @@ impl ColorIcons {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
+    }
+
     /// Frees rasterized colour icon images while keeping icon classifications (`kinds`).
     pub(crate) fn release_images(&mut self) {
         self.images = FxMap::default();
         self.bytes = 0;
+        self.gauge.set(0);
     }
 
     pub(crate) fn begin_frame(&mut self) {
         if self.bytes > BUDGET || self.images.len() > MAX_IMAGES {
             self.images.retain(|_, e| e.used);
             self.bytes = self.images.values().filter_map(|e| e.pixels.as_ref()).map(bytes_of).sum();
+            self.gauge.set(self.bytes);
         }
         self.images.values_mut().for_each(|e| e.used = false);
     }
@@ -162,7 +170,7 @@ impl TextSystem {
         stroke_scale: f32,
     ) -> Option<&Pixels> {
         let (icon, at, k) = self.kind_cached(icon);
-        let ColorIcons { images, bytes, .. } = &mut self.color_icons;
+        let ColorIcons { images, bytes, gauge, .. } = &mut self.color_icons;
         let paint = match k {
             Kind::Mono | Kind::AnimatedMono => return None,
             _ if one => Paint::One(srgb8(color)),
@@ -174,6 +182,7 @@ impl TextSystem {
             let one = matches!(paint, Paint::One(_)).then_some(color);
             let pixels = rasterize(icon, px, &paint.current(), one, scale);
             *bytes += pixels.as_ref().map_or(0, bytes_of);
+            gauge.set(*bytes);
             Entry { pixels, used: false }
         });
         entry.used = true;

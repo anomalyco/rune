@@ -164,6 +164,7 @@ pub(crate) struct MemoCache {
     keep_epoch: u64,
     pub(crate) hits: u64,
     pub(crate) misses: u64,
+    gauges: retention::MemoGauges,
     #[cfg(test)]
     pub(crate) builds: usize,
 }
@@ -175,6 +176,7 @@ impl MemoCache {
         self.flattened_lists.clear();
         self.present_len = 0;
         self.last_since = 0;
+        self.gauges.clear();
     }
 
     pub(crate) fn has_pixels(&self) -> bool {
@@ -206,6 +208,7 @@ impl MemoCache {
         if self.entries.len() < before {
             self.prune_flattened();
             self.flattened_lists.clear();
+            self.sync_gauges();
         }
     }
 }
@@ -341,7 +344,7 @@ pub(crate) fn enter_partial(
     for e in cache.entries.values_mut() {
         if e.pass >= live_since && (e.virtual_row == 0 || kept_rows.contains(&e.virtual_row)) {
             e.pass = next;
-            e.cold_since = 0;
+            retention::revive_entry(&mut cache.gauges, e);
             nested.extend(e.nested.iter().map(|id| (id.clone(), e.virtual_row)));
         }
     }
@@ -499,7 +502,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
                     && e.reads.holds(Some(&s.seen));
                 if hit {
                     e.pass = pass;
-                    e.cold_since = 0;
+                    retention::revive_entry(&mut s.cache.gauges, e);
                     e.virtual_row = s.virtual_row;
                     e.reads.replay_cx(&mut s.replayed);
                     note_reads(&mut s.reads, &e.reads.cx, &e.reads.states, &e.reads.deferred);
@@ -573,7 +576,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         let virtual_row = s.virtual_row;
         let entry_id = id.clone();
         let provided = s.provided.clone();
-        s.cache.entries.insert(id, Entry { id: entry_id, version, provided, built, key, reads, nested, pass, cold_since: 0, virtual_row });
+        s.cache.insert_entry(id, Entry { id: entry_id, version, provided, built, key, reads, nested, pass, cold_since: 0, virtual_row });
         el
     })
 }
@@ -699,7 +702,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
             && e.reads.holds(Some(&s.seen))
         {
             e.pass = pass;
-            e.cold_since = 0;
+            retention::revive_entry(&mut s.cache.gauges, e);
             e.virtual_row = s.virtual_row;
             e.reads.replay_cx(&mut s.replayed);
             note_reads(&mut s.reads, &e.reads.cx, &e.reads.states, &e.reads.deferred);
@@ -753,7 +756,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         let virtual_row = s.virtual_row;
         let entry_id = id.clone();
         let provided = s.provided.clone();
-        s.cache.entries.insert(id, Entry { id: entry_id, version, provided, built, key, reads, nested, pass, cold_since: 0, virtual_row });
+        s.cache.insert_entry(id, Entry { id: entry_id, version, provided, built, key, reads, nested, pass, cold_since: 0, virtual_row });
         el
     })
 }
@@ -765,7 +768,7 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(Rc<str>, u64)>, pass: 
             && e.pass != pass
         {
             e.pass = pass;
-            e.cold_since = 0;
+            retention::revive_entry(&mut cache.gauges, e);
             e.virtual_row = virtual_row;
             ids.extend(e.nested.iter().map(|nested| (nested.clone(), virtual_row)));
         }
@@ -793,7 +796,7 @@ pub(crate) fn keep_rows(tags: impl Iterator<Item = u64>) {
         let live_since = s.cache.last_since;
         for e in s.cache.entries.values_mut().filter(|e| e.pass >= live_since && tags.contains(&e.virtual_row)) {
             e.pass = pass;
-            e.cold_since = 0;
+            retention::revive_entry(&mut s.cache.gauges, e);
             nested.extend(e.nested.iter().map(|id| (id.clone(), e.virtual_row)));
         }
         keep_nested_rows(&mut s.cache, &mut nested, pass);

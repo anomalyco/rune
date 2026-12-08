@@ -176,6 +176,7 @@ pub(crate) struct CommitState {
     pub(crate) defaults: cx::ViewDefaults,
     reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
+    layout_gauge: procwatch::Lease,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
@@ -220,8 +221,10 @@ impl CommitState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
+        static LAYOUT_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.layout");
         Self {
             layout: LayoutEngine::new(),
+            layout_gauge: procwatch::Lease::empty(&LAYOUT_GAUGE),
             memo: Default::default(),
             memo_since: 0,
             apply_scratch: Default::default(),
@@ -347,12 +350,20 @@ impl CommitState {
     pub(in crate::runtime) fn trim_unused(&mut self) {
         self.memo.trim_unused();
         self.shrink_tables();
+        self.sync_layout_gauge();
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
         self.memo.rest();
         self.recent_virtuals.clear();
         self.shrink_tables();
+        self.sync_layout_gauge();
+    }
+
+    /// Syncs `rune.runtime.layout` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
+    #[inline]
+    pub(in crate::runtime) fn sync_layout_gauge(&mut self) {
+        if procwatch::gauges_enabled() { self.layout_gauge.set(self.layout.storage_stats().total_retained_bytes); }
     }
 
     fn shrink_tables(&mut self) {
@@ -769,6 +780,7 @@ impl RuntimeCore {
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
         self.commit.memo.keep_since(self.commit.memo_since);
+        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.commit.sync_layout_gauge(); }
         self.track_focused_rows();
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }

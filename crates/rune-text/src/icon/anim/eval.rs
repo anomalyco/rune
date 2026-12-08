@@ -45,6 +45,16 @@ impl LayerPool {
         self.depth
     }
 
+    pub(super) fn trim(&mut self) {
+        self.slots = Vec::new();
+        self.depth = 0;
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<(Vec<u8>, f32)>()
+            + self.slots.iter().map(|(v, _)| v.capacity()).sum::<usize>()
+    }
+
     /// Pushes a zeroed layer of length `len` and opacity `alpha`, reusing any pooled buffer at
     /// `slots[depth]` without allocating when capacity suffices.
     pub(super) fn push(&mut self, len: usize, alpha: f32) {
@@ -106,6 +116,11 @@ pub(super) struct NodeOverrides {
 }
 
 impl NodeOverrides {
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.transforms.capacity() * std::mem::size_of::<(Transform, bool)>()
+    }
+
     fn clear(&mut self) {
         if self.has_any {
             self.nums = [None; 18];

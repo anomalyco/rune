@@ -25,7 +25,7 @@ pub(crate) mod pretty;
 pub(crate) mod rich;
 pub(crate) mod run;
 mod shape;
-mod shape_styles;
+pub(crate) mod shape_styles;
 pub(crate) mod span;
 #[cfg(test)]
 mod span_style_tests;

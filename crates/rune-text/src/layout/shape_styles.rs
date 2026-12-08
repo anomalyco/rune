@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::rc::Rc;
 
 use parley::{FontFamilyName, FontFeature};
 use rune_core::tok::{Family, TextStyle};
@@ -22,6 +23,137 @@ fn into_owned_family(f: FontFamilyName<'_>) -> FontFamilyName<'static> {
         FontFamilyName::Named(name) => FontFamilyName::Named(Cow::Owned(name.into_owned())),
         FontFamilyName::Generic(g) => FontFamilyName::Generic(g),
     }
+}
+
+/// Base family stack returned for a single shaping call without allocating on cache hits.
+#[derive(Clone)]
+pub(crate) enum FamilyStack {
+    Shared(Rc<[FontFamilyName<'static>]>),
+    Owned(Vec<FontFamilyName<'static>>),
+}
+
+impl FamilyStack {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[FontFamilyName<'static>] {
+        match self {
+            Self::Shared(s) => s,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+/// Cached resolved `with_symbols` family stacks for `Family::Sans`, `Family::Mono`, and
+/// `Family::SystemMono`, keyed by exact input equality plus monotonic alias/epoch counters.
+/// Cleared in `TextSystem::trim_caches` so idle rest holds zero extra bytes.
+#[derive(Default)]
+pub(crate) struct FamilyStackCache {
+    valid: bool,
+    sans_key: String,
+    mono_key: String,
+    system_mono_key: Vec<String>,
+    symbol_key: Vec<&'static str>,
+    math_key: Vec<&'static str>,
+    mono_scripts_key: Vec<&'static str>,
+    alias_len: usize,
+    shaped_epoch: u64,
+    sans: Option<Rc<[FontFamilyName<'static>]>>,
+    mono: Option<Rc<[FontFamilyName<'static>]>>,
+    system_mono: Option<Rc<[FontFamilyName<'static>]>>,
+    #[cfg(test)]
+    pub(crate) builds: usize,
+}
+
+impl FamilyStackCache {
+    pub(crate) fn clear(&mut self) {
+        self.valid = false;
+        self.sans_key = String::new();
+        self.mono_key = String::new();
+        self.system_mono_key = Vec::new();
+        self.symbol_key = Vec::new();
+        self.math_key = Vec::new();
+        self.mono_scripts_key = Vec::new();
+        self.sans = None;
+        self.mono = None;
+        self.system_mono = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync(
+        &mut self,
+        sans: &str,
+        mono: &str,
+        system_mono: &[String],
+        symbols: &[&'static str],
+        math: &[&'static str],
+        mono_scripts: &[&'static str],
+        alias_len: usize,
+        shaped_epoch: u64,
+    ) {
+        if self.valid
+            && self.alias_len == alias_len
+            && self.shaped_epoch == shaped_epoch
+            && self.sans_key == sans
+            && self.mono_key == mono
+            && self.symbol_key.as_slice() == symbols
+            && self.math_key.as_slice() == math
+            && self.mono_scripts_key.as_slice() == mono_scripts
+            && self.system_mono_key.as_slice() == system_mono
+        {
+            return;
+        }
+        self.valid = true;
+        self.sans_key.clear();
+        self.sans_key.push_str(sans);
+        self.mono_key.clear();
+        self.mono_key.push_str(mono);
+        self.system_mono_key.clear();
+        self.system_mono_key.extend_from_slice(system_mono);
+        self.symbol_key.clear();
+        self.symbol_key.extend_from_slice(symbols);
+        self.math_key.clear();
+        self.math_key.extend_from_slice(math);
+        self.mono_scripts_key.clear();
+        self.mono_scripts_key.extend_from_slice(mono_scripts);
+        self.alias_len = alias_len;
+        self.shaped_epoch = shaped_epoch;
+        self.sans = None;
+        self.mono = None;
+        self.system_mono = None;
+    }
+}
+
+fn build_with_symbols(
+    aliases: &crate::fonts::aliases::FamilyAliases,
+    collection: &mut parley::fontique::Collection,
+    primary: &str,
+    system: &[String],
+    sans: &str,
+    extra: &[&'static str],
+    symbols: &[&'static str],
+    math: &[&'static str],
+) -> (Vec<FontFamilyName<'static>>, bool) {
+    let raw = family_list(primary, system, sans);
+    let raw_snapshot: Vec<FontFamilyName<'static>> = if aliases.len() > 0 {
+        raw.iter().cloned().map(into_owned_family).collect()
+    } else {
+        Vec::new()
+    };
+    let resolved = aliases.resolve_family_names(collection, raw);
+    let had_alias = !raw_snapshot.is_empty()
+        && resolved.iter().zip(&raw_snapshot).any(|(a, b)| a != b);
+    let mut out = Vec::with_capacity(
+        resolved.len() + extra.len() + symbols.len() + math.len() + PLATFORM_FAMILY.len(),
+    );
+    out.extend(resolved.into_iter().map(into_owned_family));
+    out.extend(
+        extra
+            .iter()
+            .chain(symbols.iter())
+            .chain(math)
+            .chain(PLATFORM_FAMILY)
+            .map(|&name| FontFamilyName::Named(Cow::Borrowed(name))),
+    );
+    (out, had_alias)
 }
 
 /// Pre-resolved family stacks and OpenType feature lists ready to push onto Parley's
@@ -97,6 +229,122 @@ impl TextSystem {
                 self.load_installed(&name);
             }
         }
+    }
+
+    /// Returns the resolved base family stack for `family` and, when `has_mono_span` is true,
+    /// the resolved `Family::Mono` stack, reusing cached `Rc<[FontFamilyName<'static>]>` slices
+    /// across cold shape misses while font inputs remain unchanged.
+    pub(super) fn resolve_base_family_stacks(
+        &mut self,
+        family: Family,
+        has_mono_span: bool,
+    ) -> (FamilyStack, Option<FamilyStack>) {
+        let math = self.math.as_deref().unwrap_or(&[]);
+        let system = self.system_mono.as_deref().unwrap_or_default();
+        let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
+        self.family_stacks.sync(
+            self.sans.as_str(),
+            self.mono.as_str(),
+            system,
+            &self.symbol_families,
+            math,
+            mono_scripts,
+            self.family_aliases.len(),
+            self.shaped_epoch,
+        );
+        let get_sans = |ts: &mut Self| -> FamilyStack {
+            if let Some(cached) = &ts.family_stacks.sans {
+                return FamilyStack::Shared(Rc::clone(cached));
+            }
+            #[cfg(test)]
+            { ts.family_stacks.builds += 1; }
+            let math = ts.math.as_deref().unwrap_or(&[]);
+            let system = ts.system_mono.as_deref().unwrap_or_default();
+            let (out, had_alias) = build_with_symbols(
+                &ts.family_aliases,
+                &mut ts.font_cx.collection,
+                ts.sans.as_str(),
+                system,
+                ts.sans.as_str(),
+                &[],
+                &ts.symbol_families,
+                math,
+            );
+            if had_alias {
+                FamilyStack::Owned(out)
+            } else {
+                let rc: Rc<[FontFamilyName<'static>]> = Rc::from(out);
+                ts.family_stacks.sans = Some(Rc::clone(&rc));
+                FamilyStack::Shared(rc)
+            }
+        };
+        let get_mono = |ts: &mut Self| -> FamilyStack {
+            if let Some(cached) = &ts.family_stacks.mono {
+                return FamilyStack::Shared(Rc::clone(cached));
+            }
+            #[cfg(test)]
+            { ts.family_stacks.builds += 1; }
+            let math = ts.math.as_deref().unwrap_or(&[]);
+            let system = ts.system_mono.as_deref().unwrap_or_default();
+            let mono_scripts = ts.mono_scripts.as_deref().unwrap_or(&[]);
+            let (out, had_alias) = build_with_symbols(
+                &ts.family_aliases,
+                &mut ts.font_cx.collection,
+                ts.mono.as_str(),
+                system,
+                ts.sans.as_str(),
+                mono_scripts,
+                &ts.symbol_families,
+                math,
+            );
+            if had_alias {
+                FamilyStack::Owned(out)
+            } else {
+                let rc: Rc<[FontFamilyName<'static>]> = Rc::from(out);
+                ts.family_stacks.mono = Some(Rc::clone(&rc));
+                FamilyStack::Shared(rc)
+            }
+        };
+        let primary = match family {
+            Family::Sans => get_sans(self),
+            Family::Mono => get_mono(self),
+            Family::Named(list) => {
+                let tail = get_sans(self);
+                let system = self.system_mono.as_deref().unwrap_or_default();
+                let named = self.family_aliases.resolve_family_names(&mut self.font_cx.collection, named_list(list, system));
+                let mut out = Vec::with_capacity(named.len() + tail.as_slice().len());
+                out.extend(named.into_iter().map(into_owned_family));
+                out.extend(tail.as_slice().iter().cloned());
+                FamilyStack::Owned(out)
+            }
+            Family::SystemMono => {
+                if let Some(cached) = &self.family_stacks.system_mono {
+                    FamilyStack::Shared(Rc::clone(cached))
+                } else {
+                    let tail = get_mono(self);
+                    let system = self.system_mono.as_deref().unwrap_or_default();
+                    let mut out = Vec::with_capacity(system.len() + tail.as_slice().len());
+                    out.extend(system.iter().map(|n| FontFamilyName::Named(Cow::Owned(n.clone()))));
+                    out.extend(tail.as_slice().iter().cloned());
+                    match tail {
+                        FamilyStack::Shared(_) => {
+                            let rc: Rc<[FontFamilyName<'static>]> = Rc::from(out);
+                            self.family_stacks.system_mono = Some(Rc::clone(&rc));
+                            FamilyStack::Shared(rc)
+                        }
+                        FamilyStack::Owned(_) => FamilyStack::Owned(out),
+                    }
+                }
+            }
+        };
+        let mono = if !has_mono_span {
+            None
+        } else if family == Family::Mono {
+            Some(primary.clone())
+        } else {
+            Some(get_mono(self))
+        };
+        (primary, mono)
     }
 
     /// Builds the own-family prefix (without `mono_scripts`, `symbol_families`, `math`, or

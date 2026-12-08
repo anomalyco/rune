@@ -40,9 +40,9 @@ keys-overlay = ["tooling"]
 # dictionaries either way. Other native platforms always link the word dictionaries.
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
-frame-profile = ["tooling", "dep:procwatch"]
+frame-profile = ["tooling"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
-alloc-sites = ["dep:procwatch", "procwatch/alloc-sites", "wgpu/counters"]
+alloc-sites = ["procwatch/alloc-sites", "wgpu/counters"]
 # Native Open, Save and folder dialogs: rfd / AppKit NSOpenPanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over zbus on Linux.
 native-file-dialog = ["dep:rfd", "dbus"]
 hot = ["dep:subsecond", "dep:dioxus-devtools"]
@@ -170,7 +170,7 @@ text-compare = []
 [dependencies]
 # The accessibility tree's types; the platform adapters below come with `accessibility`.
 accesskit = "0.25.2"
-procwatch = { workspace = true, optional = true }
+procwatch = { workspace = true }
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
 rune-core = { workspace = true }

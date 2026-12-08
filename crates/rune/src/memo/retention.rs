@@ -6,6 +6,53 @@ use crate::El;
 
 use super::{Built, MemoCache};
 
+pub(super) static MEMO_LIVE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.memo.live");
+pub(super) static MEMO_COLD_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.memo.cold");
+
+/// Per-`MemoCache` byte leases feeding `rune.runtime.memo.live` and `rune.runtime.memo.cold`.
+pub(super) struct MemoGauges {
+    live: procwatch::Lease,
+    cold: procwatch::Lease,
+}
+
+impl Default for MemoGauges {
+    fn default() -> Self {
+        Self {
+            live: procwatch::Lease::empty(&MEMO_LIVE_GAUGE),
+            cold: procwatch::Lease::empty(&MEMO_COLD_GAUGE),
+        }
+    }
+}
+
+impl MemoGauges {
+    #[inline]
+    pub(super) fn set(&mut self, live: u64, cold: u64) {
+        self.live.set(live.min(usize::MAX as u64) as usize);
+        self.cold.set(cold.min(usize::MAX as u64) as usize);
+    }
+
+    #[inline]
+    pub(super) fn revive_cold(&mut self, bytes: u64) {
+        let cold = (self.cold.bytes() as u64).saturating_sub(bytes);
+        let live = (self.live.bytes() as u64).saturating_add(bytes);
+        self.set(live, cold);
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.live.set(0);
+        self.cold.set(0);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn live_bytes(&self) -> usize { self.live.bytes() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn cold_bytes(&self) -> usize { self.cold.bytes() }
+}
+
 /// Number of consecutive unmounted commits an image-free, non-secure memo entry stays cached
 /// before age eviction drops it.
 pub(crate) const COLD_GRACE_COMMITS: u64 = 32;
@@ -16,6 +63,18 @@ pub(crate) const COLD_MAX_ENTRIES: usize = 512;
 /// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
 /// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
 pub(crate) const COLD_MAX_BYTES: u64 = 8 << 20;
+
+/// Marks `e` live (`cold_since = 0`), transferring its bytes from `cold` to `live` when
+/// gauges are enabled and it was previously cold.
+#[inline]
+pub(super) fn revive_entry(gauges: &mut MemoGauges, e: &mut super::Entry) {
+    if e.cold_since != 0 {
+        e.cold_since = 0;
+        if procwatch::gauges_enabled() {
+            gauges.revive_cold(entry_cold_bytes(e));
+        }
+    }
+}
 
 #[inline]
 fn entry_cold_bytes(e: &super::Entry) -> u64 {
@@ -57,6 +116,45 @@ impl MemoCache {
         self.live_ids_scratch.clear();
     }
 
+    /// Recomputes both `rune.runtime.memo.live` and `rune.runtime.memo.cold` leases from
+    /// `self.entries` using `Built::own_bytes` + entry overhead.
+    pub(super) fn sync_gauges(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        let (mut live, mut cold) = (0u64, 0u64);
+        for e in self.entries.values() {
+            let b = entry_cold_bytes(e);
+            if e.cold_since != 0 {
+                cold = cold.saturating_add(b);
+            } else {
+                live = live.saturating_add(b);
+            }
+        }
+        self.gauges.set(live, cold);
+    }
+
+    /// Inserts a live entry into `self.entries` and updates `rune.runtime.memo.{live,cold}`.
+    pub(super) fn insert_entry(&mut self, id: std::rc::Rc<str>, entry: super::Entry) {
+        if !procwatch::gauges_enabled() {
+            self.entries.insert(id, entry);
+            return;
+        }
+        let added = entry_cold_bytes(&entry);
+        let prev = self.entries.insert(id, entry);
+        let mut live = self.gauges.live.bytes() as u64;
+        let mut cold = self.gauges.cold.bytes() as u64;
+        if let Some(old) = prev {
+            let pb = entry_cold_bytes(&old);
+            if old.cold_since != 0 {
+                cold = cold.saturating_sub(pb);
+            } else {
+                live = live.saturating_sub(pb);
+            }
+        }
+        self.gauges.set(live.saturating_add(added), cold);
+    }
+
     /// Immediately drops every entry not used by the last applied commit (`e.pass < last_since`).
     /// Live entries stay intact so hidden image-free `rest()` does not force a rebuild on show.
     pub(crate) fn flush_cold(&mut self) {
@@ -69,6 +167,7 @@ impl MemoCache {
         if self.entries.len() < before {
             self.prune_flattened();
         }
+        self.sync_gauges();
     }
 
     /// Keeps memos used since pass `since` (live) and retains eligible unmounted memos within the
@@ -98,12 +197,16 @@ impl MemoCache {
         self.keep_epoch = self.keep_epoch.wrapping_add(1).max(1);
         let epoch = self.keep_epoch;
         let before = self.entries.len();
+        let mut live_bytes = 0u64;
         let mut cold_count = 0usize;
         let mut cold_bytes = 0u64;
         let mut oversized_ids: Option<std::collections::HashSet<std::rc::Rc<str>>> = None;
         self.entries.retain(|_, e| {
             if e.pass >= since {
                 e.cold_since = 0;
+                if procwatch::gauges_enabled() {
+                    live_bytes = live_bytes.saturating_add(entry_cold_bytes(e));
+                }
                 return true;
             }
             if grace == 0 || max_cold == 0 || max_cold_bytes == 0 || e.built.has_pixels || e.built.has_surface {
@@ -169,7 +272,11 @@ impl MemoCache {
                     self.cold_evict_scratch.select_nth_unstable_by_key(excess, |&(cs, p, ref id)| (cs, p, id.len()));
                 }
                 for (_, _, id) in self.cold_evict_scratch.drain(..excess) {
-                    self.entries.remove(&id);
+                    if let Some(removed) = self.entries.remove(&id)
+                        && procwatch::gauges_enabled()
+                    {
+                        cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
+                    }
                 }
             } else {
                 self.cold_evict_scratch.sort_unstable_by_key(|&(cs, p, ref id)| (cs, p, id.len()));
@@ -187,6 +294,9 @@ impl MemoCache {
         }
         if self.entries.len() < before {
             self.prune_flattened();
+        }
+        if procwatch::gauges_enabled() {
+            self.gauges.set(live_bytes, cold_bytes);
         }
     }
 

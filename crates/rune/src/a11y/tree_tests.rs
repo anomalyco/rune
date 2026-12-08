@@ -848,3 +848,25 @@ fn a_merged_cells_row_and_column_spans_reach_accesskit_and_follow_changes() {
     mirror.apply(link.service(&mut rt, "Window").expect("the span changed"));
     assert_eq!(mirror.by_key("merged").unwrap().1.row_span(), Some(3));
 }
+
+#[test]
+fn a11y_gauge_tracks_activation_and_releases_on_drop() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 200.0).child(text("accessible content")).child(crate::el().key("btn").role("button").label("Save").size(80.0, 32.0))
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().host.a11y().is_none(), "inactive runtime allocates no A11yTree");
+
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let _ = link.service(&mut rt, "Window").expect("initial update");
+    let leased = rt.core().host.a11y().expect("activated").gauge_bytes();
+    if procwatch::gauges_enabled() {
+        assert!(leased > 0, "activated A11yTree reports positive rune.runtime.a11y bytes");
+        assert!(procwatch::gauges().iter().any(|&(name, bytes)| name == "rune.runtime.a11y" && bytes >= leased as i64));
+    }
+    rt.a11y_deactivate();
+    assert!(rt.core().host.a11y().is_none(), "a11y_deactivate drops A11yTree and releases its lease");
+}
