@@ -1,0 +1,554 @@
+//! Headless batch playground snapshot runner (`--plan FILE.json|-`).
+//!
+//! Captures a JSON array of playground shots inside one process, reusing a single app instance,
+//! font collection/atlas, GPU device, renderer, and optional [`crate::Compositor`]. Consecutive
+//! shots that share the same staged story configuration and advance monotonically in `at` step
+//! the already-open stage forward instead of restarting from `t = 0`.
+
+use std::sync::Arc;
+
+use crate::frame::host_step::{draw_ui, prepare_gpu_resources};
+use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
+use crate::tooling::{Args, StartError, crop, strip};
+
+// Loaded by `#[path = "headless/plan.rs"]`, so child paths are relative to `headless/`.
+#[path = "plan/parse.rs"]
+mod parse;
+
+use parse::{
+    BaselineDefaults, PlanCrop, ResolvedShot, ShotSizing, normalize_out_path, parse_plan_json,
+    read_plan_source, resolve_shots,
+};
+
+use super::HeadlessWake;
+use super::app::HeadlessRenderArgs;
+use super::capture::clamped_dims_px;
+use super::frame::{SETTLE_PASSES, SettleReadyOutcome, SettleSummary};
+use super::windows::HostedWindow;
+use super::{paint_traffic_lights, report_traffic_light_overlaps};
+
+/// Poll interval while `--settle` waits on `App::settle_ready`.
+const SETTLE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Identity key for continuing an already-open stage across consecutive monotone `at` shots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StageKey {
+    story: String,
+    variant: Option<String>,
+    size_bits: (u32, u32),
+    scale_bits: u32,
+    dark: bool,
+    reduce_motion: bool,
+    reduce_transparency: bool,
+    increase_contrast: bool,
+    text_scale_bits: u32,
+    fps_bits: u64,
+}
+
+struct GpuSurface {
+    wp: u32,
+    hp: u32,
+    format: wgpu::TextureFormat,
+    target: Offscreen,
+    readback: crate::tooling::record::Readback<()>,
+    alpha: Option<crate::render::surface_alpha::AlphaSurface>,
+}
+
+impl GpuSurface {
+    fn new(device: &wgpu::Device, wp: u32, hp: u32, format: wgpu::TextureFormat, transparent: bool) -> Self {
+        let target = Offscreen::with_format(device, wp, hp, format);
+        let readback = crate::tooling::record::Readback::new(device, &target, 1);
+        let alpha = transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(device, format, (wp, hp)));
+        Self { wp, hp, format, target, readback, alpha }
+    }
+}
+
+struct CachedFrame {
+    stage: StageKey,
+    frame: usize,
+    settled: bool,
+    wp: u32,
+    hp: u32,
+    px: Vec<u8>,
+}
+
+/// Executes a headless `--plan` batch capture on `app`, reusing one app, font set, GPU device,
+/// renderer, and optional compositor across every shot in the plan.
+pub(super) fn run<S: 'static>(
+    key: String,
+    app: crate::app::App<S>,
+    options: crate::WindowOptions,
+    handle: Option<crate::WindowHandle>,
+    secondary: bool,
+    args: Args,
+    scale: f32,
+) -> Result<(), StartError> {
+    let plan_path = args.plan.clone().ok_or_else(|| StartError::Headless("missing --plan path".into()))?;
+    let raw_text = read_plan_source(&plan_path).map_err(StartError::Headless)?;
+    let raw_shots = parse_plan_json(&raw_text).map_err(StartError::Headless)?;
+
+    let has_playground = app.playground.as_ref().is_some_and(crate::Playground::is_enabled)
+        && app.attach_playground.is_some();
+    if !has_playground {
+        return Err(StartError::Headless("--plan requires an enabled App::playground".into()));
+    }
+
+    let wall = crate::time::now();
+    crate::tooling::interaction::gate::headless();
+
+    let default_size = args.size.unwrap_or(app.spec.size);
+    let default_scale = args.scale.unwrap_or(scale);
+    let default_dark = args.theme.as_deref() != Some("light");
+
+    let mut init_args = args.clone();
+    init_args.plan = None;
+    init_args.playground = Some(None);
+    init_args.variant = None;
+    init_args.size = Some(default_size);
+    init_args.stage = None;
+
+    let wake = HeadlessWake::default();
+    let mut win = HostedWindow::from_app(
+        key, app, options, handle, secondary, &init_args, true, true, default_scale, default_dark, wake.clone(),
+    )?;
+
+    let base = BaselineDefaults {
+        size: default_size,
+        stage: args.stage,
+        scale: default_scale,
+        dark: default_dark,
+        reduce_motion: win.app.rt().host.system_reduced_motion(),
+        reduce_transparency: win.app.rt().host.system_reduced_transparency(),
+        increase_contrast: win.app.rt().system_increased_contrast(),
+        text_scale: win.app.rt().system_text_scale(),
+        at: args.at.unwrap_or(0.0),
+        fps: args.fps,
+        whole_window: args.whole_window,
+        settle: args.settle,
+        time_scale: win.app.rt().time_scale,
+    };
+    let shots = resolve_shots(raw_shots, &args, base).map_err(StartError::Headless)?;
+
+    // Validate every (story, variant) pair before spinning up the GPU or writing any PNGs.
+    validate_stories(&mut win, &shots).map_err(StartError::Headless)?;
+
+    let initial_srgb = win.app.rt().srgb_blend();
+    let mut target_format = if initial_srgb { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
+    let (gpu, mut renderer) = init_gpu_and_renderer(&mut win, target_format)?;
+    renderer.attach_gpu(&gpu);
+    renderer.set_srgb_blend(initial_srgb);
+    renderer.attach_text(&mut win.app.rt_mut().text.atlas);
+
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
+    let has_comp = win.app.has_compositor();
+    let transparent = win.transparent;
+    let mut surface: Option<GpuSurface> = None;
+    let mut cached: Option<CachedFrame> = None;
+    let mut in_flight = crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH);
+    let mut writer = crate::tooling::record::Writer::new((1, 1));
+    let mut settle_summary = SettleSummary::default();
+    let mut total_frames_stepped: usize = 0;
+
+    for shot in &shots {
+        let size = resolve_shot_size(&mut win, shot.sizing, base)?;
+        let (wp, hp) = clamped_dims_px(size, shot.scale, max_dim);
+        let stage_key = StageKey {
+            story: shot.story.clone(),
+            variant: shot.variant.clone(),
+            size_bits: (size.0.to_bits(), size.1.to_bits()),
+            scale_bits: shot.scale.to_bits(),
+            dark: shot.dark,
+            reduce_motion: shot.reduce_motion,
+            reduce_transparency: shot.reduce_transparency,
+            increase_contrast: shot.increase_contrast,
+            text_scale_bits: shot.text_scale.to_bits(),
+            fps_bits: shot.fps.to_bits(),
+        };
+
+        let same_stage = cached.as_ref().is_some_and(|c| c.stage == stage_key);
+        let can_reuse_pixels = same_stage
+            && cached.as_ref().is_some_and(|c| c.frame == shot.target_frame && (c.settled || !shot.settle));
+
+        if !can_reuse_pixels {
+            let dt = 1.0 / shot.fps;
+            let start_k = if same_stage && let Some(prev) = cached.as_ref() && shot.target_frame > prev.frame {
+                prev.frame + 1
+            } else {
+                apply_shot_host_state(&mut win, shot, size, base.time_scale)
+                    .map_err(|e| StartError::Headless(format!("shot #{}: {e}", shot.index)))?;
+                0
+            };
+
+            let mut final_px = None;
+            for k in start_k..=shot.target_frame {
+                let step = if k == 0 { 0.0 } else { dt };
+                let frame_start = crate::time::now();
+                win.shortcuts.drain();
+                win.menus.drain();
+                win.app.drain_updates(&mut win.menus);
+                win.app.frame(step);
+                if k == shot.target_frame && shot.settle {
+                    settle_shot_frame(&mut win, &wake, k, shot.at, &mut settle_summary);
+                }
+                win.app.open_popup_headless();
+                total_frames_stepped += 1;
+
+                let is_capture = k == shot.target_frame;
+                if is_capture || has_comp || win.app.rt().has_pending_frame_captures() {
+                    sync_srgb_blend(&gpu.device, &mut renderer, win.app.rt_mut(), &mut target_format, &mut surface);
+                    if surface.as_ref().is_some_and(|s| s.wp != wp || s.hp != hp || s.format != target_format) {
+                        surface = None;
+                    }
+                    let surf = surface.get_or_insert_with(|| GpuSurface::new(&gpu.device, wp, hp, target_format, transparent));
+                    let update_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+                    let px = render_and_maybe_readback(
+                        &mut win, &gpu, &mut renderer, surf, &mut in_flight, has_comp, step, update_ms, shot.scale, is_capture,
+                    )
+                    .map_err(|e| StartError::Headless(format!("shot #{}: {e}", shot.index)))?;
+                    if is_capture {
+                        final_px = px;
+                    }
+                }
+            }
+
+            let mut px = final_px.ok_or_else(|| StartError::Headless(format!("shot #{}: missing readback frame", shot.index)))?;
+            if args.chrome_overlay
+                && let Some(lights) = win.app.rt().headless_chrome_current().traffic_light_rects_in(size.0, crate::labels::rtl())
+            {
+                paint_traffic_lights(&mut px, wp, hp, shot.scale, &lights);
+                report_traffic_light_overlaps(win.app.rt(), &lights);
+            }
+            cached = Some(CachedFrame { stage: stage_key, frame: shot.target_frame, settled: shot.settle, wp, hp, px });
+        }
+
+        let Some(frame) = cached.as_ref() else {
+            return Err(StartError::Headless(format!("shot #{}: missing cached frame", shot.index)));
+        };
+
+        let rect = resolve_crop_rect(win.app.rt(), shot, (frame.wp, frame.hp))
+            .map_err(|e| StartError::Headless(format!("shot #{}: {e}", shot.index)))?;
+        let out_path = normalize_out_path(&shot.out);
+        match rect {
+            Some(r) => {
+                let cropped = crop::crop(&frame.px, frame.wp, r);
+                writer.set_size((r[2], r[3]));
+                writer.png(out_path, cropped).map_err(StartError::Headless)?;
+            }
+            None => {
+                writer.set_size((frame.wp, frame.hp));
+                writer.png(out_path, frame.px.clone()).map_err(StartError::Headless)?;
+            }
+        }
+    }
+
+    win.app.rt_mut().interaction_flush();
+    writer.finish().map_err(StartError::Headless)?;
+    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+
+    if let Some(last) = shots.last() {
+        let last_size = resolve_shot_size(&mut win, last.sizing, base).unwrap_or(default_size);
+        crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun {
+            script: None,
+            events: Vec::new(),
+            scale: last.scale,
+            fps: last.fps,
+            size: last_size,
+            start: 0.0,
+            frames: total_frames_stepped,
+            end: last.at,
+            desktop: None,
+            windows: Default::default(),
+        });
+    }
+
+    report_summary(&mut win, &gpu, &settle_summary, shots.len(), wall);
+    Ok(())
+}
+
+fn init_gpu_and_renderer(
+    win: &mut HostedWindow,
+    target_format: wgpu::TextureFormat,
+) -> Result<(Arc<Gpu>, Renderer), StartError> {
+    let features = win.app.compositor_features();
+    match win.initial_gpu.take() {
+        Some(gpu) => {
+            if gpu.is_lost() {
+                return Err(StartError::Headless(
+                    "the provided GPU device was lost before headless rendering started".into(),
+                ));
+            }
+            let renderer = Renderer::try_new_classified(&gpu.device, target_format)
+                .map_err(|e| StartError::Headless(e.message))?;
+            Ok((gpu, renderer))
+        }
+        None => {
+            let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+                Renderer::try_new_classified(&gpu.device, target_format)
+                    .map_err(crate::render::SurfaceSetupError::from_shader)
+            })
+            .map_err(|e| StartError::Headless(e.message))?;
+            Ok((Arc::new(gpu), renderer))
+        }
+    }
+}
+
+fn report_summary(
+    win: &mut HostedWindow,
+    gpu: &Gpu,
+    settle_summary: &SettleSummary,
+    shot_count: usize,
+    wall: crate::time::Instant,
+) {
+    if let Some(line) = settle_summary.timeout_summary_line() {
+        eprintln!("{line}");
+    }
+    if let Some(summary) = win.app.compositor_summary(&gpu.device) {
+        eprintln!("{summary}");
+    }
+    for url in win.app.rt_mut().host.take_url_requests() {
+        eprintln!("rune: open_url {url} (headless: not opened)");
+    }
+    for req in win.app.rt_mut().host.take_path_requests() {
+        eprintln!("rune: {} {} (headless: not opened)", req.action.verb(), req.path.display());
+    }
+    let elapsed = wall.elapsed().as_secs_f64();
+    let plural = if shot_count == 1 { "" } else { "s" };
+    eprintln!("rune: wrote {shot_count} plan shot{plural} in {elapsed:.2} s wall");
+}
+
+fn validate_stories(win: &mut HostedWindow, shots: &[ResolvedShot]) -> Result<(), String> {
+    let mut err = None;
+    win.app.with_driver(&mut |_, driver| {
+        let Some(pg) = driver.playground() else {
+            err = Some("--plan requires an enabled App::playground".to_owned());
+            return;
+        };
+        for shot in shots {
+            if let Err(msg) = pg.check_story(&shot.story, shot.variant.as_deref()) {
+                err = Some(format!("shot #{}: {msg}", shot.index));
+                return;
+            }
+        }
+    });
+    match err {
+        Some(msg) => Err(msg),
+        None => Ok(()),
+    }
+}
+
+fn resolve_shot_size(win: &mut HostedWindow, sizing: ShotSizing, base: BaselineDefaults) -> Result<(f32, f32), StartError> {
+    let stage = match sizing {
+        ShotSizing::Window(size) => return Ok(size),
+        ShotSizing::Stage(stage) => stage,
+        ShotSizing::Default => match base.stage {
+            Some(stage) => stage,
+            None => return Ok(base.size),
+        },
+    };
+    let mut out = None;
+    win.app.with_driver(&mut |_, driver| {
+        out = driver.playground().map(|p| p.window_size_for_stage(stage));
+    });
+    out.ok_or_else(|| StartError::Headless("--plan requires an enabled App::playground".into()))
+}
+
+fn apply_shot_host_state(
+    win: &mut HostedWindow,
+    shot: &ResolvedShot,
+    size: (f32, f32),
+    base_time_scale: f32,
+) -> Result<(), String> {
+    let mut result = Ok(());
+    win.app.with_driver(&mut |rt, driver| {
+        rt.set_system_dark(shot.dark);
+        rt.set_system_reduced_motion(shot.reduce_motion);
+        rt.set_system_reduced_transparency(shot.reduce_transparency);
+        rt.set_system_increased_contrast(shot.increase_contrast);
+        rt.set_system_text_scale(shot.text_scale);
+        rt.set_viewport(size, shot.scale);
+        result = rt.prepare_plan_shot(driver, &shot.story, shot.variant.as_deref());
+        rt.time_scale = base_time_scale;
+    });
+    win.size = size;
+    result
+}
+
+fn settle_shot_frame(
+    win: &mut HostedWindow,
+    wake: &HeadlessWake,
+    k: usize,
+    real_t: f64,
+    summary: &mut SettleSummary,
+) {
+    win.app.settle_layout_passes(SETTLE_PASSES);
+    let Some(timeout) = win.app.settle_ready_timeout() else { return };
+    let start = crate::time::now();
+    if win.app.is_settle_ready() {
+        summary.record(SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 });
+        return;
+    }
+    let deadline = start.checked_add(timeout);
+    loop {
+        let remaining = deadline.map(|d| d.saturating_duration_since(crate::time::now()));
+        match remaining {
+            Some(r) if r.is_zero() => {}
+            Some(r) => { wake.wait_timeout(r.min(SETTLE_POLL_STEP)); }
+            None => { wake.wait_timeout(SETTLE_POLL_STEP); }
+        }
+        win.shortcuts.drain();
+        win.menus.drain();
+        win.app.drain_updates(&mut win.menus);
+        let ready_before = win.app.is_settle_ready();
+        win.app.frame(0.0);
+        win.app.settle_layout_passes(SETTLE_PASSES);
+        if ready_before || win.app.is_settle_ready() {
+            if !ready_before {
+                win.shortcuts.drain();
+                win.menus.drain();
+                win.app.drain_updates(&mut win.menus);
+                win.app.frame(0.0);
+                win.app.settle_layout_passes(SETTLE_PASSES);
+            }
+            summary.record(SettleReadyOutcome {
+                ready: true,
+                timed_out: false,
+                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+            return;
+        }
+        if deadline.is_some_and(|d| crate::time::now() >= d) {
+            let wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "rune: --settle timed out on frame {k} (t={real_t:.3}s) after {wait_ms:.1} ms waiting for settle_ready (capture may be incomplete)"
+            );
+            summary.record(SettleReadyOutcome { ready: false, timed_out: true, wait_ms });
+            return;
+        }
+    }
+}
+
+fn sync_srgb_blend(
+    device: &wgpu::Device,
+    renderer: &mut Renderer,
+    rt: &mut crate::runtime::RuntimeCore,
+    target_format: &mut wgpu::TextureFormat,
+    surface: &mut Option<GpuSurface>,
+) {
+    let rt_srgb = rt.srgb_blend();
+    if renderer.srgb_blend() == rt_srgb {
+        return;
+    }
+    *target_format = if rt_srgb { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
+    crate::window::rebuild_renderer_core(device, renderer, *target_format, rt);
+    *surface = None;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_and_maybe_readback(
+    win: &mut HostedWindow,
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    surf: &mut GpuSurface,
+    in_flight: &mut crate::tooling::record::InFlight,
+    has_comp: bool,
+    step: f64,
+    update_ms: f64,
+    scale: f32,
+    read_pixels: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let (wp, hp) = (surf.wp, surf.hp);
+    prepare_gpu_resources(renderer, gpu, win.app.rt_mut(), (wp, hp), false);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let view = surf.alpha.as_ref().map_or(&surf.target.view, |a| &a.view);
+    if has_comp {
+        let _comp_animating = win.app.render_compositor(HeadlessRenderArgs {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: view,
+            format: surf.format,
+            size: (wp, hp),
+            dt: step,
+            update_ms,
+            ui: renderer,
+        });
+    } else {
+        let rt = win.app.rt_mut();
+        let clear = rt.clear_color();
+        draw_ui(renderer, gpu, &mut encoder, view, rt, (wp, hp), clear);
+    }
+    let captures = win.app.rt_mut().take_frame_captures();
+    let pending_capture = if !captures.is_empty() {
+        let src_texture = surf.alpha.as_ref().map_or(surf.target.texture(), |a| a.texture());
+        crate::frame::capture::encode_gpu_captures(
+            &gpu.device,
+            &mut encoder,
+            src_texture,
+            true,
+            surf.format,
+            (wp, hp),
+            scale,
+            captures,
+            &mut |id, res| win.app.rt_mut().answer_frame_capture(id, res),
+        )
+    } else {
+        None
+    };
+    if let Some(alpha) = &surf.alpha {
+        alpha.draw(&mut encoder, &surf.target.view);
+    }
+    if read_pixels {
+        let _drained = surf.readback.try_make_room(&gpu.device)?;
+        surf.readback.copy(&mut encoder, &surf.target, ());
+    }
+    let submission = renderer.submit(&gpu.queue, encoder);
+    in_flight.push(submission);
+    if read_pixels {
+        surf.readback.submitted();
+    }
+    if let Some(batch) = pending_capture {
+        for (id, res) in batch.finish_blocking(&gpu.device) {
+            win.app.rt_mut().answer_frame_capture(id, res);
+        }
+    }
+    let rt = win.app.rt_mut();
+    for id in rt.take_after_presented() {
+        rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
+    }
+    if read_pixels {
+        let mut done = surf.readback.try_finish(&gpu.device)?;
+        in_flight.clear();
+        Ok(done.pop().map(|(_, px)| px))
+    } else {
+        in_flight.pace(&gpu.device);
+        Ok(None)
+    }
+}
+
+fn resolve_crop_rect(
+    rt: &crate::runtime::RuntimeCore,
+    shot: &ResolvedShot,
+    size_px: (u32, u32),
+) -> Result<Option<[u32; 4]>, String> {
+    match &shot.crop {
+        None => crop::snap_rect_for(rt, true, shot.whole_window, None, shot.scale, size_px),
+        Some(PlanCrop::Key(key)) => {
+            crop::snap_rect_for(rt, true, shot.whole_window, Some(key), shot.scale, size_px)
+        }
+        Some(PlanCrop::Rect(rect)) => {
+            let base = if shot.whole_window {
+                [0, 0, size_px.0, size_px.1]
+            } else {
+                crop::snap_rect_for(rt, true, false, None, shot.scale, size_px)?
+                    .unwrap_or([0, 0, size_px.0, size_px.1])
+            };
+            let rel = strip::crops_px(&[*rect], shot.scale, (base[2], base[3]))?;
+            let Some(&r) = rel.first() else { return Ok(None) };
+            Ok(Some([base[0] + r[0], base[1] + r[1], r[2], r[3]]))
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "plan/tests.rs"]
+mod tests;

@@ -17,6 +17,7 @@ mod clip;
 mod chrome;
 #[path = "headless/frame.rs"]
 mod frame;
+#[path = "headless/plan.rs"] mod plan;
 #[path = "headless/shared.rs"]
 mod shared;
 #[path = "headless/timeline.rs"]
@@ -144,11 +145,12 @@ pub(crate) fn headless_window_spec_keyed<S: 'static>(
             return crate::tooling::html::export(app, &key, &args);
         }
         if super::discovery::list(&mut app, &args).map_err(StartError::Headless)? { return Ok(()); }
+        if args.plan.is_some() { return plan::run(key, app, options, handle, secondary, args, scale); }
         #[cfg(feature = "hot")]
         if args.snap_on_patch.is_some() {
             return crate::hot::snap_window(app, args).map_err(StartError::Headless);
         }
-    } else if args.html.is_some() || args.list_scenes || args.list_stories.is_some() {
+    } else if args.html.is_some() || args.list_scenes || args.list_stories.is_some() || args.plan.is_some() {
         return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
     }
     let initial_size = args.size.unwrap_or(app.spec.size);
@@ -161,7 +163,7 @@ pub(crate) fn headless_window_spec_keyed<S: 'static>(
 /// a window opened dynamically via `rune::open_window`.
 pub(crate) fn run_headless_windows(windows: Vec<crate::AnyWindowSpec>, args: Args, scale: f32) -> Result<(), StartError> {
     let _opened = OpenedGuard::new();
-    if args.html.is_some() || args.list_scenes || args.list_stories.is_some() {
+    if args.html.is_some() || args.list_scenes || args.list_stories.is_some() || args.plan.is_some() {
         return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
     }
     let initial_size = args.size.unwrap_or((800.0, 600.0));

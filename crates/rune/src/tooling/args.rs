@@ -9,6 +9,9 @@ pub struct Args {
     #[cfg(feature = "hot")]
     pub(crate) hot_control: Option<PathBuf>,
     pub snap: Option<PathBuf>,
+    /// `--plan FILE.json|-`: capture a JSON array of playground snapshot specs in one process
+    /// (`-` reads from stdin), reusing one app, font set, GPU device, renderer, and compositor.
+    pub(crate) plan: Option<PathBuf>,
     pub scene: Option<String>,
     pub at: Option<f64>,
     pub size: Option<(f32, f32)>,
@@ -305,6 +308,7 @@ impl Args {
                 #[cfg(feature = "hot")]
                 Some(FlagId::HotControl) => a.hot_control = Some(val(&mut i)?.into()),
                 Some(FlagId::Snap) => a.snap = Some(val(&mut i)?.into()),
+                Some(FlagId::Plan) => a.plan = Some(val(&mut i)?.into()),
                 Some(FlagId::Scene) => a.scene = Some(val(&mut i)?),
                 Some(FlagId::Playground) => a.playground = Some(crate::playground::arg(&argv, &mut i)),
                 Some(FlagId::Variant) => a.variant = Some(val(&mut i)?),
@@ -411,8 +415,51 @@ impl Args {
     }
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.plan.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err("--plan needs a non-empty file path or - for stdin");
+        }
+        if self.plan.is_some() && (self.playground.is_some() || self.variant.is_some()) {
+            return Err("--plan specifies story and variant per shot; drop --playground and --variant");
+        }
+        #[cfg(feature = "hot")]
+        let plan_hot_conflict = self.snap_on_patch.is_some() || self.hot_control.is_some();
+        #[cfg(not(feature = "hot"))]
+        let plan_hot_conflict = false;
+        if self.plan.is_some()
+            && (self.snap.is_some()
+                || self.video.is_some()
+                || self.out.is_some()
+                || self.strip.is_some()
+                || self.tree.is_some()
+                || self.trace.is_some()
+                || self.html.is_some()
+                || self.desktop.is_some()
+                || self.script.is_some()
+                || self.clip_out.is_some()
+                || self.list_scenes
+                || self.list_stories.is_some()
+                || self.list_windows
+                || self.first_pixels
+                || self.frames.is_some()
+                || self.duration.is_some()
+                || self.until_idle.is_some()
+                || self.max_duration.is_some()
+                || self.at_mark.is_some()
+                || self.start_mark.is_some()
+                || self.native
+                || self.realtime
+                || plan_hot_conflict)
+        {
+            return Err("--plan cannot be combined with single-run capture, script, or listing flags");
+        }
+        if self.plan.is_some() && self.at.is_some_and(|t| !t.is_finite() || t < 0.0) {
+            return Err("--at must be finite and non-negative");
+        }
+        if self.plan.is_some() && self.theme.as_deref().is_some_and(|t| !matches!(t, "dark" | "light")) {
+            return Err("--theme is dark or light");
+        }
         if self.variant.is_some() && self.playground.is_none() { return Err("--variant needs --playground"); }
-        if self.stage.is_some() && self.playground.is_none() { return Err("--stage needs --playground"); }
+        if self.stage.is_some() && self.playground.is_none() && self.plan.is_none() { return Err("--stage needs --playground"); }
         if self.stage.is_some() && self.size.is_some() { return Err("--stage conflicts with --size"); }
         if self.stage.is_some_and(|(w, h)| !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0) {
             return Err("--stage must be finite and above zero");
@@ -420,7 +467,7 @@ impl Args {
         if self.text_scale.is_some_and(|v| !v.is_finite() || v <= 0.0) {
             return Err("--text-scale must be finite and above zero");
         }
-        let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some();
+        let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some() || self.plan.is_some();
         let frame_range = self.frames.is_some() || self.duration.is_some() || self.until_idle.is_some() || self.max_duration.is_some();
         let crop_target = pixels || frame_range;
         if self.crop_key.is_some() && !crop_target { return Err("--crop KEY needs --snap, --video, --out, --strip or a frame range"); }
@@ -466,6 +513,7 @@ impl Args {
         #[cfg(feature = "hot")]
         if self.snap_on_patch.is_some() { return true; }
         self.snap.is_some()
+            || self.plan.is_some()
             || self.tree.is_some()
             || self.html.is_some()
             || (!self.native

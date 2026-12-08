@@ -18,6 +18,9 @@ use crate::states::{States, StatesRef};
 /// playground vtable or UI code.
 pub(crate) trait PlaygroundDriver {
     fn is_open(&self) -> bool;
+    fn check_story(&self, story: &str, variant: Option<&str>) -> Result<(), String>;
+    fn window_size_for_stage(&self, stage: (f32, f32)) -> (f32, f32);
+    fn reset_for_plan_shot(&mut self, story: &str, variant: Option<&str>) -> Result<(), String>;
     fn is_shortcut(&self, ev: &KeyEvent) -> bool;
     fn request(&mut self, requests: Vec<Request>);
     fn has_pending(&self) -> bool;

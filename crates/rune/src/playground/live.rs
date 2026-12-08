@@ -632,10 +632,46 @@ impl<S: 'static> Live<S> {
     pub(crate) fn driver_mut(&mut self) -> &mut dyn crate::runtime::driver::PlaygroundDriver {
         (self.as_driver_mut)(self)
     }
+
+    /// Resets any open stage without calling `Playground::keep` (so real app state `S` stays
+    /// isolated across headless `--plan` shots), selects `story`/`variant`, and queues open.
+    fn reset_for_plan_shot(&mut self, story: &str, variant: Option<&str>) -> Result<(), String> {
+        let (idx, variant_idx) = self.core.check_story(story, variant)?;
+        if let Some(own) = self.core.own_slot_mut(self.core.selected)
+            && let Some(stage) = own.stage.as_mut()
+        {
+            own.story.stop(stage.as_mut());
+        }
+        self.stage.scene = None;
+        for own in self.core.owned.iter_mut().flatten() { own.stage = None; }
+        self.core.open = false;
+        self.core.header = None;
+        self.core.dark = None;
+        self.core.size = 0;
+        self.core.reduce_motion = false;
+        self.core.time.reset();
+        self.core.pressed.clear();
+        self.core.pending.clear();
+        self.core.pending_scene_setup = None;
+        self.core.controls.filter = crate::TextEdit::default();
+        self.core.variant.fill(0);
+        self.core.variant[idx] = variant_idx;
+        self.core.pending.push(Request::Open(Some(story.to_owned())));
+        Ok(())
+    }
 }
 
 impl<S: 'static> crate::runtime::driver::PlaygroundDriver for Live<S> {
     fn is_open(&self) -> bool { self.core.is_open() }
+    fn check_story(&self, story: &str, variant: Option<&str>) -> Result<(), String> {
+        self.core.check_story(story, variant).map(|_| ())
+    }
+    fn window_size_for_stage(&self, stage: (f32, f32)) -> (f32, f32) {
+        self.core.window_size_for_stage(stage)
+    }
+    fn reset_for_plan_shot(&mut self, story: &str, variant: Option<&str>) -> Result<(), String> {
+        Live::reset_for_plan_shot(self, story, variant)
+    }
     fn is_shortcut(&self, ev: &KeyEvent) -> bool { self.core.is_shortcut(ev) }
     fn request(&mut self, requests: Vec<Request>) { self.core.request(requests); }
     fn has_pending(&self) -> bool { self.core.has_pending() }
