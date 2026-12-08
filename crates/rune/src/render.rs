@@ -189,6 +189,7 @@ pub use instance::KIND_TRIANGLE;
 pub use instance::Kind;
 pub use instance::NO_CLIP;
 pub(crate) use instance::STOP_FADE_BIAS;
+pub(crate) use instance::f16_bits_to_f32;
 pub use instance::pack_clip_radii;
 pub use instance::pack_fade;
 pub use instance::unpack_clip_radii;

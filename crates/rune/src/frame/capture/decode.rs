@@ -124,10 +124,10 @@ pub(crate) fn decode_region_to_straight_rgba(
             for row in 0..rh as usize {
                 let slice = row_slice(src, row_bytes, ry, row, x_off, src_row_span)?;
                 for px in slice.as_chunks::<8>().0 {
-                    let r = half::f16::from_le_bytes([px[0], px[1]]).to_f32();
-                    let g = half::f16::from_le_bytes([px[2], px[3]]).to_f32();
-                    let b = half::f16::from_le_bytes([px[4], px[5]]).to_f32();
-                    let a = half::f16::from_le_bytes([px[6], px[7]]).to_f32().clamp(0.0, 1.0);
+                    let r = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                    let g = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                    let b = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                    let a = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[6], px[7]])).clamp(0.0, 1.0);
                     if a <= 0.0 || !a.is_finite() {
                         out.extend_from_slice(&[0, 0, 0, 0]);
                     } else {
@@ -229,10 +229,10 @@ pub(crate) fn decode_region_to_straight_linear(
             for row in 0..rh as usize {
                 let slice = row_slice(src, row_bytes, ry, row, x_off, src_row_span)?;
                 for px in slice.as_chunks::<8>().0 {
-                    let r = half::f16::from_le_bytes([px[0], px[1]]).to_f32();
-                    let g = half::f16::from_le_bytes([px[2], px[3]]).to_f32();
-                    let b = half::f16::from_le_bytes([px[4], px[5]]).to_f32();
-                    let a = half::f16::from_le_bytes([px[6], px[7]]).to_f32();
+                    let r = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                    let g = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                    let b = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                    let a = crate::render::f16_bits_to_f32(u16::from_le_bytes([px[6], px[7]]));
                     if a <= 0.0 || !a.is_finite() {
                         out.push([0.0; 4]);
                     } else if a == 1.0 {
