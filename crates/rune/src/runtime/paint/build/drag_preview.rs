@@ -31,6 +31,7 @@ pub(in crate::runtime) struct AppDragPreviewState {
     pointer_left: bool,
     drawn_id: Option<AppDragId>,
     drawn_rect: Option<[f32; 4]>,
+    drawn_occluders: Vec<crate::runtime::Occluder>,
     view_read: u8,
     last_committed: Option<(AppDragId, Option<[f32; 2]>)>,
 }
@@ -45,10 +46,12 @@ impl AppDragPreviewState {
     #[inline] pub(in crate::runtime) fn set_pointer_left(&mut self, left: bool) { self.pointer_left = left; }
     #[inline] pub(in crate::runtime) fn pointer_left(&self) -> bool { self.pointer_left }
     #[inline] pub(in crate::runtime) fn clear_session(&mut self) { self.armed_source_rect = None; self.builder = None; self.dirty = false; self.pointer_left = false; }
-    #[inline] pub(in crate::runtime) fn clear_all(&mut self) { self.clear_session(); self.drawn_id = None; self.drawn_rect = None; }
+    #[inline] pub(in crate::runtime) fn clear_all(&mut self) { self.clear_session(); self.drawn_id = None; self.drawn_rect = None; self.drawn_occluders.clear(); }
     #[inline] pub(in crate::runtime) fn set_drawn(&mut self, id: AppDragId, rect: [f32; 4]) { self.drawn_id = Some(id); self.drawn_rect = Some(rect); }
-    #[inline] pub(in crate::runtime) fn clear_drawn(&mut self) { self.drawn_id = None; self.drawn_rect = None; }
+    #[inline] pub(in crate::runtime) fn set_drawn_occluders(&mut self, occs: Vec<crate::runtime::Occluder>) { self.drawn_occluders = occs; }
+    #[inline] pub(in crate::runtime) fn clear_drawn(&mut self) { self.drawn_id = None; self.drawn_rect = None; self.drawn_occluders.clear(); }
     #[inline] pub(in crate::runtime) fn drawn_rect(&self) -> Option<[f32; 4]> { self.drawn_rect }
+    #[inline] pub(in crate::runtime) fn drawn_occluders(&self) -> &[crate::runtime::Occluder] { &self.drawn_occluders }
     #[inline] pub(in crate::runtime) fn has_stale_drawn(&self) -> bool { self.drawn_id.is_some_and(|id| !crate::app_drag::is_global_id(id)) }
     #[inline] pub(in crate::runtime) fn note_view_commit(&mut self, read: u8, drag: Option<(AppDragId, Option<[f32; 2]>)>) { self.view_read = read; self.last_committed = drag; }
     #[inline] pub(in crate::runtime) fn view_read(&self) -> u8 { self.view_read }
@@ -462,8 +465,10 @@ impl RuntimeCore {
         } else {
             crate::el::PassiveShapeMode::Peek
         };
-        RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
-            rt.carry_paint(true).paint_preview_nodes(origin, s);
+        let drawn_occluders = RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
+            let mut carry = rt.carry_paint(true);
+            carry.paint_preview_nodes(origin, s);
+            carry.collect_preview_occluders(prepared.opacity)
         });
 
         if wrap_layer {
@@ -477,6 +482,7 @@ impl RuntimeCore {
         prepared.scene = std::mem::replace(&mut self.scene, saved_scene);
         prepared.node_index = std::mem::replace(&mut self.tree.node_index, saved_index);
         prepared.nodes = std::mem::replace(&mut self.tree.nodes, saved_nodes);
+        self.pointer.app_drag.preview.set_drawn_occluders(drawn_occluders);
     }
 
     fn paint_preview_nodes(&mut self, origin: [f32; 2], s: f32) {
