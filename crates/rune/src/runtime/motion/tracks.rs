@@ -905,10 +905,18 @@ impl RuntimeCore {
             // A horizontal viewport doesn't move vertically, even with content taller than it.
             let overflow = if axes.y() { self.scroll_overflow(i) } else { 0.0 };
             if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
+                let mut repinned = false;
                 if !active && sp.stick_bottom && self.pointer.touch_scroll().is_none()
                     && let Some(st) = self.scroll.scrolls.get_mut(&id)
                 {
+                    let was_pinned = st.pinned();
                     st.land(true);
+                    repinned = !was_pinned && st.pinned();
+                }
+                if repinned {
+                    self.disarm_stop_if_past(i);
+                } else {
+                    self.sync_stop_state(i, sp.stick_bottom);
                 }
                 moving |= active;
                 continue;
@@ -918,12 +926,20 @@ impl RuntimeCore {
                 self.scroll.requests.owns(path) && self.viewport_growing(i)
             };
             let laid = if axes.y() { self.ease_to_shrunk_end(i, overflow) } else { None };
+            let has_stop = sp.stick_bottom && axes.y() && self.tree.nodes[i].stick_bottom_stop.is_some();
+            let Some((was_pinned, was_direct, handled_stop)) = self.scroll.scrolls.get_mut(&id).map(|st| {
+                let was_direct = st.mode.hand().direct;
+                let _ = scroll_mode::step(&mut st.mode, ModeEvent::Step { x_v: st.x.coast() });
+                st.max = overflow.max(0.0);
+                let was_pinned = st.pinned();
+                (was_pinned, was_direct, was_pinned && has_stop)
+            }) else { continue };
+            if handled_stop {
+                self.step_pinned_with_stop(i, laid, was_direct);
+            }
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
-            let _ = scroll_mode::step(&mut st.mode, ModeEvent::Step { x_v: st.x.coast() });
-            st.max = overflow.max(0.0);
-            let was_pinned = st.pinned();
             match st.mode {
-                ScrollMode::Pinned(_) if sp.stick_bottom => {
+                ScrollMode::Pinned(_) if sp.stick_bottom && !handled_stop => {
                     let before = st.offset;
                     // A reader stuck on a shrinking stack's end doesn't rise with its rows' last fraction.
                     st.offset = laid.filter(|&end| st.offset <= end + 1e-6).map_or(st.max, |end| st.max.min(end));
@@ -989,6 +1005,14 @@ impl RuntimeCore {
                 st.pin();
             }
             let _ = scroll_mode::step(&mut st.mode, ModeEvent::Laid(laid));
+            let now_pinned = st.pinned();
+            if !has_stop {
+                st.stop.clear();
+            } else if !was_pinned && now_pinned {
+                self.disarm_stop_if_past(i);
+            } else if !now_pinned {
+                self.sync_stop_state(i, sp.stick_bottom);
+            }
             if sp.stick_bottom && axes.y() && slack_dt > 0.0 { moving |= self.step_slack(i, slack_dt); }
         }
         moving

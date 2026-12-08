@@ -189,42 +189,74 @@ impl RuntimeCore {
     pub(in crate::runtime) fn scroll_to_bottom(&mut self, app: &mut dyn AppDriver, requests: Vec<(String, bool)>) {
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
-        let mut targets = Vec::new();
+        struct BottomTarget {
+            id: NodeId,
+            animated: bool,
+            sticky: bool,
+            view_h: f64,
+            start: f64,
+            glide: Option<f32>,
+            prev_disarmed: Option<std::rc::Rc<str>>,
+        }
+        let mut targets: Vec<BottomTarget> = Vec::new();
         for (key, animated) in requests {
             let Some(i) = self.scroll_viewport(&key) else { continue };
             let (id, sticky, view_h) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom), f64::from(self.tree.nodes[i].local.h));
+            let active_stop = self.tree.nodes[i].stick_bottom_stop.as_ref().map(|(k, _)| std::rc::Rc::clone(k));
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
-            targets.push((id, animated, sticky, view_h, st.offset, st.glide()));
+            let prev_disarmed = targets
+                .iter()
+                .find(|t| t.id == id)
+                .map_or_else(|| st.stop.snapshot(), |t| t.prev_disarmed.clone());
+            // Temporarily disarm the active stop key while probing the bottom virtual window so
+            // intermediate `step_scroll(0.0)` calls never snap `st.offset` back up mid-request.
+            if let Some(ref stop_key) = active_stop {
+                st.stop.disarm(stop_key);
+            }
+            targets.push(BottomTarget { id, animated, sticky, view_h, start: st.offset, glide: st.glide(), prev_disarmed });
             // Stand at the bottom first so a virtual list mounts and measures its tail rows,
             // which can differ from the estimate: the trip below then ends at the true bottom.
             st.offset = st.max;
             st.pin();
         }
+        if !self.scroll.stop_reanchor.is_empty() {
+            self.scroll.stop_reanchor.retain(|(id, _)| !targets.iter().any(|t| t.id == *id));
+        }
         for _ in 0..3 {
             if !self.virtual_window_changed() { break; }
             self.commit_virtual_scroll(app, &Tx::default());
             self.step_scroll(0.0);
-            for (id, ..) in &targets {
-                if let Some(st) = self.scroll.scrolls.get_mut(id) { st.offset = st.max; }
+            for t in &targets {
+                if let Some(st) = self.scroll.scrolls.get_mut(&t.id) { st.offset = st.max; }
             }
         }
-        for (id, animated, sticky, view_h, start, glide) in targets {
-            let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
+        let mut restored = Vec::with_capacity(targets.len());
+        for t in targets {
+            let Some(st) = self.scroll.scrolls.get_mut(&t.id) else { continue };
             // A settled frame (a window showing or uncovering) lands at the end.
-            if animated && !self.reduced_motion && !self.settled && st.max - start > 0.5 {
-                st.offset = start.max(st.max - GLIDE_REACH * view_h);
-                if (st.offset - start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                st.mode = st.mode.to_glide(glide.unwrap_or(0.0), GlideTo::Bottom);
+            if t.animated && !self.reduced_motion && !self.settled && st.max - t.start > 0.5 {
+                st.offset = t.start.max(st.max - GLIDE_REACH * t.view_h);
+                if (st.offset - t.start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                st.mode = st.mode.to_glide(t.glide.unwrap_or(0.0), GlideTo::Bottom);
                 st.spring = None;
             } else {
-                if (st.max - start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                if (st.max - t.start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
                 st.offset = st.max;
-                if sticky { st.pin() } else { st.mode = st.mode.to_rest() }
+                if t.sticky { st.pin() } else { st.mode = st.mode.to_rest() }
             }
+            restored.push((t.id, t.prev_disarmed));
         }
         if self.virtual_window_changed() {
             self.commit_virtual_scroll(app, &Tx::default());
             self.step_scroll(0.0);
+        }
+        for (id, prev_disarmed) in restored {
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                st.stop.restore(prev_disarmed);
+            }
+            if let Some(&i) = self.tree.node_index.get(&id) {
+                self.disarm_stop_if_past(i);
+            }
         }
     }
 

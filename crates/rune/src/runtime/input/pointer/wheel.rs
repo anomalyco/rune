@@ -212,10 +212,13 @@ impl RuntimeCore {
         let Some(id) = self.scroll_in_chain(at, false, |st| {
             st.let_down && !st.pinned() && st.offset >= st.max - 0.5
         }) else { return };
-        if self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom)
-            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+        if let Some(&i) = self.tree.node_index.get(&id)
+            && self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom)
         {
-            st.pin();
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                st.pin();
+            }
+            self.disarm_stop_if_past(i);
         }
     }
 

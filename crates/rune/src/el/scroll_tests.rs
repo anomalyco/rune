@@ -53,3 +53,35 @@ fn scroll_x_wheel_builder_toggles_without_growing_el_or_tx() {
     assert_eq!(std::mem::size_of::<crate::El>(), 192);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
+
+#[test]
+fn stick_bottom_stop_at_normalizes_and_clears_without_growing_el_or_tx() {
+    let plain = crate::el().scroll(ScrollSpec::stick_bottom());
+    assert!(plain.cold.stick_bottom_stop.is_none());
+
+    let mut guarded = plain.stick_bottom_stop_at("reply-1", 12.0);
+    let (k, off) = guarded.cold.stick_bottom_stop.as_ref().expect("guard set");
+    assert_eq!(k.as_ref(), "reply-1");
+    assert_eq!(*off, 12.0);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0] {
+        guarded.set_stick_bottom_stop_at("reply-2", bad);
+        let (k, off) = guarded.cold.stick_bottom_stop.as_ref().expect("guard set");
+        assert_eq!(k.as_ref(), "reply-2");
+        assert_eq!(off.to_bits(), 0.0f32.to_bits());
+    }
+
+    guarded.set_stick_bottom_stop_at("reply-3", -8.0);
+    assert_eq!(guarded.cold.stick_bottom_stop.as_ref().unwrap().1, -8.0);
+
+    // Passing an empty key clears the guard.
+    guarded.set_stick_bottom_stop_at("", 4.0);
+    assert!(guarded.cold.stick_bottom_stop.is_none());
+
+    // Passing an empty key on a fresh El does not allocate ElCold.
+    let untouched = crate::el().stick_bottom_stop_at("", 4.0);
+    assert!(untouched.cold.stick_bottom_stop.is_none());
+
+    assert_eq!(std::mem::size_of::<crate::El>(), 192);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
+}

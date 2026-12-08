@@ -113,6 +113,9 @@ pub(crate) struct ElCold {
     /// `El::wheel_scrolls`: the viewport a wheel over this element scrolls, in place of what it
     /// starts on.
     pub(crate) wheel_scrolls: Option<Box<str>>,
+    /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
+    /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
+    pub(crate) stick_bottom_stop: Option<(Rc<str>, f32)>,
     /// `El::bind_path`: runs during flattening once this element's full tree path is known.
     #[allow(clippy::type_complexity)]
     pub(crate) on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,
@@ -229,6 +232,7 @@ impl Empty for ElCold {
         scroll: None,
         scroll_axes: ScrollAxes::Y,
         wheel_scrolls: None,
+        stick_bottom_stop: None,
         on_path: None,
         sticky: None,
         scroll_edges: ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false, drag_auto_scroll: None },

@@ -48,6 +48,9 @@ pub(crate) struct ScrollTables {
     wheel_line: Option<f32>,
     /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
     pub(in crate::runtime) snap_scratch: super::drawn::SnapScratch,
+    /// Viewports whose `El::stick_bottom_stop_at` fired this step while virtual lists exist,
+    /// storing `(viewport_id, stop_offset)` for pre-paint virtual mount & re-anchoring.
+    pub(in crate::runtime) stop_reanchor: Vec<(NodeId, f64)>,
 }
 
 impl ScrollTables {
@@ -70,6 +73,7 @@ impl ScrollTables {
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
             snap_scratch: Default::default(),
+            stop_reanchor: Vec::new(),
         }
     }
 

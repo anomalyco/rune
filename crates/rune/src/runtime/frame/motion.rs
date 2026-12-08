@@ -142,6 +142,7 @@ impl RuntimeCore {
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         let growth_anim = self.step_growth(step as f32);
         let scroll_anim = self.step_scroll(step as f32);
+        self.settle_stick_bottom_stops(app);
         animating |= source(growth_anim, AnimSource::GROWTH);
         animating |= source(scroll_anim, AnimSource::SCROLL);
         // A hold draws nothing while it waits: its wake asks for the one frame that ends it.
