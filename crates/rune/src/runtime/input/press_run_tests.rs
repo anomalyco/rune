@@ -3,7 +3,7 @@ use crate::runtime::input::pointer::TOUCH_MULTI_TAP_SLOP;
 use crate::runtime::input::touch_machine::TOUCH_SLOP;
 use crate::{PointerButton, TextEdit, TextStyle, col, el, row, text_input};
 
-fn touch_tap(rt: &mut Runtime<impl 'static>, id: u64, down: (f32, f32), up: (f32, f32), t: f64) {
+fn touch_tap<S: 'static>(rt: &mut Runtime<S>, id: u64, down: (f32, f32), up: (f32, f32), t: f64) {
     rt.frame.test_clock_mut().unwrap().seek(t);
     rt.touch(id, TouchPhase::Started, down.0, down.1, t);
     if up != down {
@@ -14,7 +14,7 @@ fn touch_tap(rt: &mut Runtime<impl 'static>, id: u64, down: (f32, f32), up: (f32
     rt.frame(0.0);
 }
 
-fn mouse_click(rt: &mut Runtime<impl 'static>, pt: (f32, f32), t: f64) {
+fn mouse_click<S: 'static>(rt: &mut Runtime<S>, pt: (f32, f32), t: f64) {
     rt.frame.test_clock_mut().unwrap().seek(t);
     rt.pointer_move(pt.0, pt.1);
     rt.pointer_down(pt.0, pt.1);
