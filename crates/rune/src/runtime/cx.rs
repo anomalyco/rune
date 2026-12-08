@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) mod display_features;
 pub(super) mod provided;
+pub(crate) mod viewport;
 mod window;
 
 #[derive(Clone, Copy, Debug)]
@@ -128,6 +129,7 @@ pub(crate) struct CxCore {
     /// [`Cx::zoom`], read once the view returns.
     pub(super) zoom: f32,
     pub(super) window_size: (f32, f32),
+    pub(super) viewport_metrics: viewport::ViewportMetrics,
     pub(super) window_size_read: std::cell::Cell<bool>,
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) caret_read: std::cell::Cell<bool>,
@@ -179,7 +181,7 @@ impl CxCore {
     }
 
     pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
-        self.window_size = size;
+        self.window_size = size; self.viewport_metrics = viewport::ViewportMetrics::from_window_size(size);
     }
 
     pub(crate) fn window_size(&self) -> (f32, f32) {
@@ -567,13 +569,13 @@ impl<S> Cx<S> {
     /// can extend to the screen edges.
     #[inline(always)]
     pub fn safe_area(&self) -> [f32; 4] { self.core.safe_area() }
-    /// Bottom overlap of an on-screen software keyboard in logical points (`0.0` when closed
-    /// or on desktop/headless), set by [`Runtime::set_keyboard_inset`](crate::Runtime::set_keyboard_inset).
-    ///
-    /// Kept separate from [`Self::safe_area`] (hardware system bars and display cutouts) so
-    /// [`El::on_edge_drag`](crate::El::on_edge_drag) bands do not grow with the keyboard. Views
-    /// that lift a bottom composer or pad a scroll container above the keyboard combine both with
-    /// `cx.safe_area()[2].max(cx.keyboard_inset())`. A change re-runs the view and its memos.
+    /// Overlay bottom overlap of an on-screen software keyboard in logical points (`0.0` when
+    /// closed, on desktop/headless, or when the host already shrank [`Self::window_size`] under
+    /// `resizes-content` — see [`Self::keyboard_resizes_viewport`]). Populated on Android, iOS,
+    /// and Web (from unzoomed `visualViewport`, ignoring pinch-zoom `scale > 1.01`), or via
+    /// [`Runtime::set_keyboard_inset`](crate::Runtime::set_keyboard_inset). Kept separate from
+    /// [`Self::safe_area`] so [`El::on_edge_drag`](crate::El::on_edge_drag) bands stay fixed;
+    /// combine with `cx.safe_area()[2].max(cx.keyboard_inset())`. Changes re-run the view/memos.
     #[inline(always)]
     pub fn keyboard_inset(&self) -> f32 { self.core.keyboard_inset() }
     /// The primary pointer can't hover: on the web, the browser's `(hover: none)` media query;

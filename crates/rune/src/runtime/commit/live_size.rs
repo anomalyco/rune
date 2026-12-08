@@ -640,6 +640,7 @@ impl RuntimeCore {
             app,
             viewport: self.viewport,
             window_size: self.cx_window_size(),
+            viewport_metrics: cx::viewport::ViewportMetrics::from_window_size(self.cx_window_size()),
             content_sizing,
             content_limits,
             caret: None,

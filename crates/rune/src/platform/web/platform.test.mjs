@@ -178,6 +178,17 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     visualViewport.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.map(e => e.visual), [null]);
 
+    // Boundary check: scale <= 1.01 reports visual band; scale > 1.01 is ignored as pinch-zoom.
+    events.length = 0;
+    visualViewport.scale = 1.01;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.map(e => e.visual), [[24, 386, 699]]);
+
+    events.length = 0;
+    visualViewport.scale = 1.02;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.map(e => e.visual), [null]);
+
     // Unzoomed retraction restores full layout height band.
     events.length = 0;
     visualViewport.scale = 1;

@@ -233,6 +233,9 @@ pub(crate) struct HostState {
     /// smaller than the layout viewport (e.g. an on-screen keyboard under `resizes-visual`), or
     /// `None` when the full layout viewport is visible.
     pub(in crate::runtime) visual_viewport_y: Option<(f32, f32)>,
+    /// Host overrides for `Cx::visible_viewport`, `Cx::unoccluded_viewport_size`, and
+    /// `Cx::keyboard_resizes_viewport`, in logical window points.
+    pub(in crate::runtime) viewport_state: cx::viewport::HostViewportState,
     /// Shared secondary windows queued via [`Tx::open_shared_window`] waiting for the host to
     /// promote state and launch them.
     pub(crate) pending_shared_windows: Vec<crate::el::SharedWindowRequest>,
@@ -356,6 +359,7 @@ impl HostState {
             keyboard_inset: 0.0,
             display_features: None,
             visual_viewport_y: None,
+            viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
         }

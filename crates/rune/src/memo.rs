@@ -90,6 +90,9 @@ pub(crate) use reads::read_layout;
 pub(crate) use reads::read_layout_with;
 pub(crate) use reads::read_popup_open;
 pub(crate) use reads::read_selection;
+pub(crate) use reads::read_keyboard_resizes_viewport;
+pub(crate) use reads::read_unoccluded_viewport_size;
+pub(crate) use reads::read_visible_viewport;
 pub(crate) use reads::read_window_size;
 pub(crate) use reads::recording;
 pub(crate) use reads::recording_with;
@@ -245,6 +248,7 @@ pub(crate) fn enter(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
+    viewport_metrics: crate::runtime::ViewportMetrics,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -268,7 +272,7 @@ pub(crate) fn enter(
         path: Vec::new(),
         nested: Vec::new(),
         reads: Vec::new(),
-        seen: Seen { caret, layout, window_size },
+        seen: Seen { caret, layout, window_size, viewport_metrics },
         replayed: Replayed::default(),
     };
     SCOPES.with_borrow_mut(|s| s.push(scope));
@@ -320,6 +324,7 @@ pub(crate) fn enter_partial(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
+    viewport_metrics: crate::runtime::ViewportMetrics,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -338,7 +343,7 @@ pub(crate) fn enter_partial(
         keep_nested_rows(&mut cache, &mut nested, next);
     }
     cache.nested_scratch = nested;
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, caret, layout)
 }
 
 /// Ends the view build [`enter`] began; dropped without [`Guard::finish`] (a panicking view),

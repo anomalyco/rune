@@ -95,7 +95,7 @@ impl Running {
             if self.size != next { self.last_presented = None; }
             self.size = next;
         }
-        self.app.rt_mut().set_viewport((next.0 as f32 / scale, next.1 as f32 / scale), scale);
+        self.set_surface_viewport((next.0 as f32 / scale, next.1 as f32 / scale), scale);
     }
 
     /// Puts a page's canvas where the band it just drew starts in the document. The browser's
