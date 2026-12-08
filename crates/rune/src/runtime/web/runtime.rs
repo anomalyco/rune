@@ -304,7 +304,8 @@ impl RuntimeCore {
         let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
         let test_id = self.focused_input_test_id();
         let key = self.kbd.focus.path()?;
-        Some(mirror.update_with(key, Some(access(app.states())), single_line, input_mode, autofill, peer, test_id, false))
+        let edit = access(app.states())?;
+        Some(mirror.update_with(key, Some(edit), single_line, input_mode, autofill, peer, test_id, false))
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
@@ -555,21 +556,13 @@ impl RuntimeCore {
                 ))
             })
         else { return };
-        let mut tx = self.transaction(app);
-        {
-            let edit = access(app.states());
+        let Some((changed, before_sel, after_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(lhe) = line_home_end_override { edit.set_line_home_end(lhe); }
-        }
-        let before = zeroize::Zeroizing::new(access(app.states()).text.clone());
-        let before_sel = {
-            let e = access(app.states());
-            (e.anchor, e.focus)
-        };
-        {
-            let edit = access(app.states());
+            let before = zeroize::Zeroizing::new(edit.text.clone());
+            let before_sel = (edit.anchor, edit.focus);
             let prev_budget = input_budget.map(|b| {
                 let prev = edit.input_budget();
                 edit.set_input_budget(Some(b));
@@ -577,19 +570,16 @@ impl RuntimeCore {
             });
             let len = edit.text.len();
             edit.set_selection(0, len);
-            let _ = edit.paste(&text);
+            drop(edit.paste(&text));
             if let Some(prev) = prev_budget {
                 edit.set_input_budget(prev);
             }
-        }
-        let changed = before.as_str() != access(app.states()).text.as_str();
-        let after_sel = {
-            let e = access(app.states());
-            (e.anchor, e.focus)
-        };
+            (before.as_str() != edit.text.as_str(), before_sel, (edit.anchor, edit.focus))
+        }) else { return };
+        let mut tx = self.transaction(app);
         if changed {
             if let Some(cb) = change { cb(app.states(), &mut tx); }
-            access(app.states()).mark_edited();
+            if let Some(edit) = access(app.states()) { edit.mark_edited(); }
             self.commit.dirty = true;
         }
         if before_sel != after_sel {

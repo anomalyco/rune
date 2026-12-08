@@ -12,6 +12,7 @@ mod disabled_cursor;
 mod double_decorations;
 mod draw_on;
 mod edit;
+mod edit_opt;
 mod enter_in_instant;
 mod event_markers;
 mod find_key;

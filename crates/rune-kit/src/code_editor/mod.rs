@@ -511,6 +511,16 @@ impl CodeEditor {
         self
     }
 
+    /// Fallible [`Self::on_edit`]: returning `None` drops events and focus sync when the
+    /// [`TextEdit`] is gone.
+    pub fn on_edit_opt<S: 'static>(
+        mut self,
+        f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static,
+    ) -> Self {
+        self.lens = Some(EditLens::new_opt(f));
+        self
+    }
+
     /// Called on submit (`Cmd/Ctrl+Enter`). Skipped when disabled.
     pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.on_submit = Some(TxHandler::new(f));

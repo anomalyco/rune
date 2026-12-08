@@ -413,6 +413,14 @@ impl RuntimeCore {
     /// Focuses field `path` (as a reader focuses it first) and edits it through its editor, so
     /// its change and submit handlers run as for typing.
     fn a11y_edit(&mut self, app: &mut dyn AppDriver, path: String, tx: &mut Tx, f: impl FnOnce(&mut crate::edit::TextEdit) -> crate::edit::EditOutcome) -> bool {
+        if self
+            .node(&path)
+            .and_then(|n| n.input.as_deref())
+            .and_then(|i| i.access.clone())
+            .is_some_and(|access| access(app.states()).is_none())
+        {
+            return false;
+        }
         if self.kbd.focus.path() != Some(path.as_str()) { self.set_focus(app, Some(path.clone()), true); }
         log_event!(self, "a11y edit {path}");
         self.with_focused(app, f, tx)

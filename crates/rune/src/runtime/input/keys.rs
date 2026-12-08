@@ -194,7 +194,7 @@ impl RuntimeCore {
         });
         self.with_focused_state(app, |mut state, access, tx| {
             let (secure, has_selection) = {
-                let edit = access(state.reborrow());
+                let Some(edit) = access(state.reborrow()) else { return EditOutcome::default(); };
                 edit.sync_invariants();
                 (focused_secure || edit.is_secure(), edit.has_any_selection())
             };
@@ -207,7 +207,7 @@ impl RuntimeCore {
             if let Some(content) = custom {
                 tx.copy_rich(content);
             } else {
-                let edit = access(state.reborrow());
+                let Some(edit) = access(state.reborrow()) else { return EditOutcome::default(); };
                 edit.sync_invariants();
                 if focused_secure || edit.is_secure() {
                     return EditOutcome::default();
@@ -231,11 +231,8 @@ impl RuntimeCore {
                     }
                 }
             }
-            if cut {
-                let edit = access(state);
-                if !focused_secure && !edit.is_secure() {
-                    edit.insert("");
-                }
+            if cut && let Some(edit) = access(state) && !focused_secure && !edit.is_secure() {
+                edit.insert("");
             }
             EditOutcome::default()
         }, one)
@@ -260,7 +257,7 @@ impl RuntimeCore {
             && (need_before || self.focused_index().is_some());
         let (before, visual) = match (&access, can_read_live) {
             (Some(access), true) => {
-                let edit = access(app.states());
+                let Some(edit) = access(app.states()) else { return false };
                 let before = need_before
                     .then(|| self.kbd.focus.owned().map(|path| selection::caret::CaretFollowCheck::new(path, edit)))
                     .flatten();
@@ -275,8 +272,9 @@ impl RuntimeCore {
         };
         let prev_visual = one.replace_input_visual(visual);
         let took = if let Some((access, budget)) = access.as_ref().zip(input_budget) {
+            let Some(edit) = access(app.states()) else { one.replace_input_visual(prev_visual); return false; };
             let overrides = selection::click::ViewEditOverrides { input_budget: Some(budget), ..Default::default() };
-            let saved = selection::click::SavedEditOverrides::apply(access(app.states()), overrides);
+            let saved = selection::click::SavedEditOverrides::apply(edit, overrides);
             let guard = selection::click::StateOverrideGuard::new(app, access, saved);
             Tx::took(f(guard.app.states(), ev, one), one)
         } else {
@@ -399,7 +397,7 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn with_focused(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(&mut crate::edit::TextEdit) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, &mut |state, access, _| f.take().expect("focused edit runs once")(access(state)), tx)
+        self.with_focused_state_dyn(app, &mut |state, access, _| access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), tx)
     }
 
     /// [`Self::with_focused`] for an edit that needs the app state (an app's paste hook).
@@ -434,19 +432,18 @@ impl RuntimeCore {
             return false;
         };
         let Some(access) = access else { return false };
-        let field_local = self.focused_input_local_only();
-        self.edit.input_click.clear_last();
-        let saved_overrides = {
-            let edit = access(app.states());
+        let Some((saved_overrides, before, before_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
-            crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides)
-        };
+            let saved = crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides);
+            let before = change.as_ref().map(|_| zeroize::Zeroizing::new(edit.text.clone()));
+            (saved, before, edit.carets())
+        }) else { return false };
+        let field_local = self.focused_input_local_only();
+        self.edit.input_click.clear_last();
         let guard = crate::runtime::selection::click::StateOverrideGuard::new(app, &access, saved_overrides);
-        let before = change.as_ref().map(|_| zeroize::Zeroizing::new(access(guard.app.states()).text.clone()));
-        let before_sel = access(guard.app.states()).carets();
         let prev_commit = tx.commit;
         let mut out = f(guard.app.states(), guard.access, tx);
         drop(guard);
@@ -457,16 +454,13 @@ impl RuntimeCore {
         self.edit.caret_follow = true;
         self.edit.caret_blink.activity();
         if let Some(change) = change
-            && before.as_ref().map(|s| s.as_str()) != Some(access(app.states()).text.as_str())
+            && access(app.states()).is_some_and(|e| before.as_ref().map(|s| s.as_str()) != Some(e.text.as_str()))
         {
             change(app.states(), tx);
-            access(app.states()).mark_edited();
+            if let Some(edit) = access(app.states()) { edit.mark_edited(); }
         }
-        let (after_sel, _has_sel) = {
-            let e = access(app.states());
-            (e.carets(), e.has_any_selection())
-        };
-        if before_sel != after_sel {
+        let after = access(app.states()).map(|e| (e.carets(), e.has_any_selection()));
+        if let Some((after_sel, _has_sel)) = after && before_sel != after_sel {
             if let Some(selection_change) = selection_change {
                 selection_change(app.states(), tx);
             }
@@ -507,7 +501,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn composing(&mut self, app: &mut dyn AppDriver) -> bool {
         let Some(access) = self.focused_input().map(|i| i.access.clone()) else { return self.app_ime_composing(app) };
         match access {
-            Some(access) => access(app.states()).preedit().is_some(),
+            Some(access) => access(app.states()).is_some_and(|e| e.preedit().is_some()),
             None => self.focused_input().is_some_and(|i| i.edit.preedit().is_some()),
         }
     }

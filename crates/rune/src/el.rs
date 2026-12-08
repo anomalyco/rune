@@ -99,7 +99,7 @@ pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
 pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
-pub use text::InputPress;
+pub use text::{InputPress, edit_access_opt};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
 pub use layout::GridTrack;
@@ -170,7 +170,7 @@ pub fn positioned_text(text: &crate::text::PositionedText) -> El {
     e
 }
 
-pub(crate) type EditFn = Rc<dyn for<'a> Fn(crate::states::States<'a>) -> &'a mut TextEdit>;
+pub(crate) type EditFn = Rc<dyn for<'a> Fn(crate::states::States<'a>) -> Option<&'a mut TextEdit>>;
 
 /// A growth stack (the session timeline): children are rows whose heights ease on `spring`
 /// with per-second speed limits; positions derive from the presented heights above. Rows an

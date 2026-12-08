@@ -239,7 +239,7 @@ pub use el::anchor_rect_in;
 pub use el::auto_grow;
 pub use el::{canvas, canvas_live, canvas_with, canvas_with_live};
 pub use el::col;
-pub use el::edit_access;
+pub use el::{edit_access, edit_access_opt};
 pub use el::effect;
 pub use el::el;
 pub use el::grid;

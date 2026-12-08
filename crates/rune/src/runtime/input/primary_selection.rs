@@ -193,7 +193,7 @@ impl RuntimeCore {
             if input.edit.is_secure() || self.primary_focus_secure() { return None; }
             let (a, b) = match input.access.clone() {
                 Some(access) => {
-                    let edit = access(app.states());
+                    let edit = access(app.states())?;
                     if edit.is_secure() { return None; }
                     edit.range()
                 }
@@ -225,7 +225,7 @@ impl RuntimeCore {
             Some((true, _, _)) => None,
             Some((_, _, _)) if focused_secure => None,
             Some((_, Some(access), pill_copy_text)) => {
-                let edit = access(app.states());
+                let edit = access(app.states())?;
                 if edit.is_secure() {
                     None
                 } else {

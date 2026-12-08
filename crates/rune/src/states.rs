@@ -168,6 +168,6 @@ pub(crate) fn downcast_ref<'a, S: 'static>(s: StatesRef<'a>) -> &'a S {
 }
 
 /// Pins an edit-access closure's signature, so Rust ties the returned borrow to the states.
-pub(crate) fn edit_fn<F: for<'a> Fn(States<'a>) -> &'a mut crate::edit::TextEdit>(f: F) -> F {
+pub(crate) fn edit_fn<F: for<'a> Fn(States<'a>) -> Option<&'a mut crate::edit::TextEdit>>(f: F) -> F {
     f
 }

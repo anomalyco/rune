@@ -6,6 +6,7 @@ use super::*;
 mod pills;
 pub use pills::InputPress;
 mod selection;
+pub use selection::edit_access_opt;
 mod spans;
 mod wrap;
 
